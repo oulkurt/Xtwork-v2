@@ -39,37 +39,79 @@ export function useNavigatorAvatarPresentation(signals: NavigatorWorkSignals): {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const latestSignalsRef = useRef(signals);
 
-  const signalSignature = [
-    signals.leaderStatus,
-    signals.runningCount,
-    signals.startingCount ?? 0,
-    signals.waitingCount ?? 0,
-    signals.failedCount ?? 0,
-    signals.pendingApprovalCount,
-    signals.pausedPendingCount,
-    signals.needsYouCount,
-    signals.latestCompletedKey ?? "",
-    signals.latestCompletedAtMs ?? "",
-    signals.awarenessScopeKey ?? "",
-    signals.pinnedThread?.status ?? "",
-    signals.pinnedThread?.runtimeStatus ?? "",
-    signals.pinnedThread?.activityRunStatus ?? "",
-    signals.pinnedThread?.blockedOnThreadWait ? "1" : "0",
-    signals.pinnedThread?.pendingRuntimeRequest ? "1" : "0",
-    signals.pinnedThread?.latestRunId ?? "",
-    signals.pinnedThread?.latestRunStopRequested ? "1" : "0",
-    signals.pinnedThread?.hasAwaitedBackgroundWork ? "1" : "0",
-  ].join("\0");
+  const leaderStatus = signals.leaderStatus;
+  const runningCount = signals.runningCount;
+  const startingCount = signals.startingCount;
+  const waitingCount = signals.waitingCount;
+  const failedCount = signals.failedCount;
+  const pendingApprovalCount = signals.pendingApprovalCount;
+  const pausedPendingCount = signals.pausedPendingCount;
+  const needsYouCount = signals.needsYouCount;
+  const latestCompletedKey = signals.latestCompletedKey;
+  const latestCompletedAtMs = signals.latestCompletedAtMs;
+  const awarenessScopeKey = signals.awarenessScopeKey;
+  const hasPinnedThread = Boolean(signals.pinnedThread);
+  const pinnedStatus = signals.pinnedThread?.status;
+  const pinnedRuntimeStatus = signals.pinnedThread?.runtimeStatus;
+  const pinnedActivityRunStatus = signals.pinnedThread?.activityRunStatus;
+  const pinnedBlockedOnThreadWait = signals.pinnedThread?.blockedOnThreadWait;
+  const pinnedHasPendingRuntimeRequest = Boolean(signals.pinnedThread?.pendingRuntimeRequest);
+  const pinnedLatestRunId = signals.pinnedThread?.latestRunId;
+  const pinnedLatestRunStopRequested = signals.pinnedThread?.latestRunStopRequested;
+  const pinnedHasAwaitedBackgroundWork = signals.pinnedThread?.hasAwaitedBackgroundWork;
 
   useEffect(() => {
-    latestSignalsRef.current = signals;
-  });
-
-  useEffect(() => {
+    const nextSignals: NavigatorWorkSignals = {
+      leaderStatus,
+      runningCount,
+      startingCount,
+      waitingCount,
+      failedCount,
+      pendingApprovalCount,
+      pausedPendingCount,
+      needsYouCount,
+      latestCompletedKey,
+      latestCompletedAtMs,
+      awarenessScopeKey,
+      pinnedThread: hasPinnedThread
+        ? {
+            status: pinnedStatus,
+            runtimeStatus: pinnedRuntimeStatus,
+            activityRunStatus: pinnedActivityRunStatus,
+            blockedOnThreadWait: pinnedBlockedOnThreadWait,
+            pendingRuntimeRequest: pinnedHasPendingRuntimeRequest,
+            latestRunId: pinnedLatestRunId,
+            latestRunStopRequested: pinnedLatestRunStopRequested,
+            hasAwaitedBackgroundWork: pinnedHasAwaitedBackgroundWork,
+          }
+        : null,
+    };
+    latestSignalsRef.current = nextSignals;
     const now = Date.now();
     setNowMs(now);
-    setController((prev) => stepNavigatorAvatarController(prev, latestSignalsRef.current, now));
-  }, [signalSignature]);
+    setController((prev) => stepNavigatorAvatarController(prev, nextSignals, now));
+  }, [
+    leaderStatus,
+    runningCount,
+    startingCount,
+    waitingCount,
+    failedCount,
+    pendingApprovalCount,
+    pausedPendingCount,
+    needsYouCount,
+    latestCompletedKey,
+    latestCompletedAtMs,
+    awarenessScopeKey,
+    hasPinnedThread,
+    pinnedStatus,
+    pinnedRuntimeStatus,
+    pinnedActivityRunStatus,
+    pinnedBlockedOnThreadWait,
+    pinnedHasPendingRuntimeRequest,
+    pinnedLatestRunId,
+    pinnedLatestRunStopRequested,
+    pinnedHasAwaitedBackgroundWork,
+  ]);
 
   const presentation = resolveAvatarPresentation(controller, nowMs);
 
