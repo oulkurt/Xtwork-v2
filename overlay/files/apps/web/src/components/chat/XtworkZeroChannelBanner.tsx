@@ -51,10 +51,13 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
         environmentId,
         input: { instanceId: status.instanceId, refreshModels: true },
       });
-    } finally {
+    } catch (error) {
       refreshingRef.current = false;
       setIsRefreshing(false);
+      throw error;
     }
+    refreshingRef.current = false;
+    setIsRefreshing(false);
   };
 
   return (

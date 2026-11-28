@@ -164,6 +164,8 @@ export function RemoteImHoloCard({
   const ringDashedRef = useRef<HTMLDivElement>(null);
   const emblemLayerRef = useRef<HTMLDivElement>(null);
 
+  const hoverRef = useRef({ active: false, fx: 0.34, fy: 0.22 });
+  const inputFocusedRef = useRef(false);
   const flippedRef = useRef(flipped);
   const prevFlippedRef = useRef(flipped);
   useEffect(() => {
@@ -181,9 +183,6 @@ export function RemoteImHoloCard({
       }
     }
   }, [flipped]);
-
-  const hoverRef = useRef({ active: false, fx: 0.34, fy: 0.22 });
-  const inputFocusedRef = useRef(false);
 
   useEffect(() => {
     const sceneEl = sceneRef.current;

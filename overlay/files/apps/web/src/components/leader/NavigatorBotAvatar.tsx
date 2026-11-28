@@ -38,7 +38,6 @@ export function useNavigatorAvatarPresentation(signals: NavigatorWorkSignals): {
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const latestSignalsRef = useRef(signals);
-  latestSignalsRef.current = signals;
 
   const signalSignature = [
     signals.leaderStatus,
@@ -61,6 +60,10 @@ export function useNavigatorAvatarPresentation(signals: NavigatorWorkSignals): {
     signals.pinnedThread?.latestRunStopRequested ? "1" : "0",
     signals.pinnedThread?.hasAwaitedBackgroundWork ? "1" : "0",
   ].join("\0");
+
+  useEffect(() => {
+    latestSignalsRef.current = signals;
+  });
 
   useEffect(() => {
     const now = Date.now();
