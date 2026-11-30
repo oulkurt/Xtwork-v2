@@ -115,10 +115,10 @@ const sidebarSource = readFileSync(join(t3, sidebarPath), "utf8");
 const wordmark = sidebarSource.match(/      <T3Wordmark[\s\S]+?\n      <\/span>/)?.[0];
 if (!wordmark) throw new Error(`Brand wordmark anchor missing in ${sidebarPath}`);
 overlayFile(sidebarPath, [
-  ['import { T3Wordmark } from "../T3Wordmark";', 'import { TodoPanel } from "../plugins/TodoPanel";\nimport { APP_BASE_NAME } from "../../branding";'],
+  ['import { T3Wordmark } from "../T3Wordmark";', 'import { PluginSidebarSlots } from "../plugins/PluginSidebarSlots";\nimport { APP_BASE_NAME } from "../../branding";'],
   ['aria-label={gt("T3 Code home")}', 'aria-label={gt("Home")}'],
   [wordmark, '      <img src="/favicon-32x32.png" alt="" className="size-4 self-center" />\n      <span className={cn("truncate", onBackdrop && "text-white")}>{APP_BASE_NAME}</span>'],
-  ['        <>\n          <SidebarUtilityItem\n            icon={<SettingsIcon />}', '        <>\n          {window.desktopBridge ? <TodoPanel /> : null}\n          <SidebarUtilityItem\n            icon={<SettingsIcon />}'],
+  ['        <>\n          <SidebarUtilityItem\n            icon={<SettingsIcon />}', '        <>\n          {window.desktopBridge ? <PluginSidebarSlots /> : null}\n          <SidebarUtilityItem\n            icon={<SettingsIcon />}'],
 ]);
 const welcomePath = "apps/web/src/components/onboarding/WelcomePage.tsx";
 const welcomeSource = readFileSync(join(t3, welcomePath), "utf8");

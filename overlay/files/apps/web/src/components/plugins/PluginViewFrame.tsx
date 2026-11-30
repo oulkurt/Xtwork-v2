@@ -1,0 +1,186 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Button } from "../ui/button";
+import {
+  callPluginView,
+  dispatchPluginsChanged,
+  fetchPluginViewHtml,
+  pluginsChangedEvent,
+  pluginViewsNotifyEvent,
+  setPluginEnabled,
+  setPluginFolder,
+} from "./pluginClient";
+
+const CHANNEL = "xtwork:plugin-view";
+
+function currentTheme(): "dark" | "light" {
+  return typeof document !== "undefined" && document.documentElement.classList.contains("dark")
+    ? "dark"
+    : "light";
+}
+
+export function PluginViewFrame({
+  pluginId,
+  viewId,
+  title,
+}: {
+  readonly pluginId: string;
+  readonly viewId: string;
+  readonly title: string;
+}) {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const [html, setHtml] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const postToFrame = useCallback((payload: Record<string, unknown>) => {
+    iframeRef.current?.contentWindow?.postMessage({ channel: CHANNEL, ...payload }, "*");
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setHtml(null);
+    setError(null);
+    void fetchPluginViewHtml(pluginId, viewId, controller.signal)
+      .then((content) => {
+        if (!controller.signal.aborted) {
+          setHtml(content);
+        }
+      })
+      .catch((cause) => {
+        if (!controller.signal.aborted) {
+          setError(cause instanceof Error ? cause.message : "无法加载插件视图");
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [pluginId, viewId, reloadTick]);
+
+  useEffect(() => {
+    let active = true;
+
+    async function handleMessage(event: MessageEvent) {
+      const frame = iframeRef.current?.contentWindow;
+      const request = event.data;
+      if (!frame || event.source !== frame || request?.channel !== CHANNEL) return;
+
+      const reply = (payload: Record<string, unknown>) => {
+        if (active && frame === iframeRef.current?.contentWindow) {
+          frame.postMessage(
+            {
+              channel: CHANNEL,
+              ...(request.id !== undefined ? { id: request.id } : {}),
+              ...payload,
+            },
+            "*",
+          );
+        }
+      };
+
+      if (request.type === "hello") {
+        const theme = currentTheme();
+        reply({ theme, value: { pluginId, viewId, theme } });
+        return;
+      }
+
+      if (request.type === "call") {
+        if (typeof request.method !== "string" || request.method.length === 0) {
+          reply({ error: "Invalid plugin method." });
+          return;
+        }
+        try {
+          const value = await callPluginView(pluginId, request.method, request.input ?? {});
+          reply({ value });
+        } catch (cause) {
+          reply({ error: cause instanceof Error ? cause.message : "插件调用失败" });
+        }
+        return;
+      }
+
+      if (request.type === "pickFolder") {
+        try {
+          const folderPath = await window.desktopBridge?.pickFolder?.();
+          if (!folderPath) {
+            reply({ value: { cancelled: true } });
+            return;
+          }
+          const updated = await setPluginFolder(pluginId, folderPath);
+          if (!updated.enabled) {
+            await setPluginEnabled(pluginId, true, true);
+          }
+          dispatchPluginsChanged();
+          reply({ value: { cancelled: false, path: folderPath } });
+        } catch (cause) {
+          reply({ error: cause instanceof Error ? cause.message : "文件夹授权失败" });
+        }
+      }
+    }
+
+    const onViewsNotify = (event: Event) => {
+      const detail = (event as CustomEvent<{ pluginId?: string } | undefined>).detail;
+      if (!detail?.pluginId || detail.pluginId === pluginId) {
+        postToFrame({ type: "notify" });
+      }
+    };
+
+    const onPluginsChanged = () => {
+      postToFrame({ type: "notify" });
+    };
+
+    const observer =
+      typeof MutationObserver !== "undefined" && typeof document !== "undefined"
+        ? new MutationObserver(() => {
+            postToFrame({ theme: currentTheme() });
+          })
+        : null;
+    if (observer && typeof document !== "undefined") {
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["class"],
+      });
+    }
+
+    window.addEventListener("message", handleMessage);
+    window.addEventListener(pluginViewsNotifyEvent, onViewsNotify);
+    window.addEventListener(pluginsChangedEvent, onPluginsChanged);
+    return () => {
+      active = false;
+      observer?.disconnect();
+      window.removeEventListener("message", handleMessage);
+      window.removeEventListener(pluginViewsNotifyEvent, onViewsNotify);
+      window.removeEventListener(pluginsChangedEvent, onPluginsChanged);
+    };
+  }, [pluginId, viewId, postToFrame]);
+
+  if (error !== null) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm text-muted-foreground">
+        <p role="alert" className="text-destructive">
+          {error}
+        </p>
+        <Button size="sm" variant="outline" onClick={() => setReloadTick((tick) => tick + 1)}>
+          重试
+        </Button>
+      </div>
+    );
+  }
+
+  if (html === null) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
+        正在加载插件界面…
+      </div>
+    );
+  }
+
+  return (
+    <iframe
+      ref={iframeRef}
+      title={title}
+      sandbox="allow-scripts allow-forms"
+      srcDoc={html}
+      className="min-h-0 w-full flex-1 border-0"
+      onLoad={() => postToFrame({ theme: currentTheme() })}
+    />
+  );
+}

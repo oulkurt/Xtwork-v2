@@ -1,0 +1,720 @@
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index b1a4076e..1082b47e 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -1403,6 +1403,7 @@ export const layerTools = Layer.mergeAll(
+   layerHtmlToolkit,
+   layerMessageToolkit,
+   XtworkPluginMcp.layer,
++  XtworkPluginMcp.visibilityLayer,
+   XtworkImMcp.layer,
+   McpServer.visibility(({ method, target }) =>
+     Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
+index f4662076..be816dbd 100644
+--- a/apps/server/src/orchestration-v2/ProjectionStore.ts
++++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
+@@ -1,4 +1,4 @@
+-import { readTodoCreateReceipt } from "@t3tools/shared/xtworkTodoReceipt";
++import { readPluginActionReceipt } from "@t3tools/shared/xtworkPluginReceipt";
+ import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
+ import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
+ import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
+@@ -3074,7 +3074,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+                 ${payloadJson},
+                 ${
+                   event.payload.type === "dynamic_tool" &&
+-                  (isInlineWorkOutput(payloadJson) || readTodoCreateReceipt(event.payload) !== null)
++                  (isInlineWorkOutput(payloadJson) || readPluginActionReceipt(event.payload) !== null)
+                     ? 1
+                     : 0
+                 }
+diff --git a/apps/server/src/orchestration-v2/WireProjection.ts b/apps/server/src/orchestration-v2/WireProjection.ts
+index d8939b28..c3f2d209 100644
+--- a/apps/server/src/orchestration-v2/WireProjection.ts
++++ b/apps/server/src/orchestration-v2/WireProjection.ts
+@@ -1,4 +1,4 @@
+-import { readTodoCreateReceipt } from "@t3tools/shared/xtworkTodoReceipt";
++import { readPluginActionReceipt } from "@t3tools/shared/xtworkPluginReceipt";
+ import { readCodingAgentBlockedResult } from "@t3tools/shared/xtworkCodingAgentBlocked";
+ import type {
+   CheckpointId,
+@@ -196,7 +196,7 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
+       };
+     case "dynamic_tool": {
+       const { output: rawOutput, ...projected } = item;
+-      const receipt = readTodoCreateReceipt(item);
++      const receipt = readPluginActionReceipt(item);
+       const blockedCodingAgent =
+         receipt === null ? readCodingAgentBlockedResult(item) : null;
+       const output =
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 4b25a8e9..5e1e6c2b 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -7,6 +7,7 @@ import { m } from "../i18n/messages";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { useGT, useMessages } from "gt-react";
+ import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
++import { PluginApprovalBanner } from "./plugins/PluginApprovalBanner";
+ import type { ReactNode } from "react";
+ import { LeaderSupervisoryBar } from "./leader/LeaderSupervisoryBar";
+ import { workspaceAreaProps } from "../lib/workspaceFocus";
+@@ -3745,6 +3746,10 @@ export default function ChatView(props: ChatViewProps) {
+                         : undefined
+                     }
+                   >
++                    <PluginApprovalBanner
++                      environmentId={activeThread.environmentId}
++                      threadId={activeThread.id}
++                    />
+                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                     <div className="relative">
+                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
+diff --git a/apps/web/src/components/ComposerPromptEditorTiptap.tsx b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+index e54703d8..3c02aa4d 100644
+--- a/apps/web/src/components/ComposerPromptEditorTiptap.tsx
++++ b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+@@ -595,13 +595,14 @@ const ComposerContextReferenceExtension = Node.create({
+   },
+ });
+ 
+-function ComposerContextReferenceNodeView({ node }: NodeViewProps) {
++function ComposerContextReferenceNodeView({ node, deleteNode }: NodeViewProps) {
+   return (
+     <NodeViewWrapper as="span" className={CHIP_NODE_SELECTION_CLASS_NAME}>
+       <ComposerContextReferenceChip
+         kind={(node.attrs.kind as string) ?? ""}
+         contextId={(node.attrs.contextId as string) ?? ""}
+         label={(node.attrs.label as string) ?? ""}
++        onRemove={deleteNode}
+       />
+     </NodeViewWrapper>
+   );
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 51462f2b..d69ec3c3 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -293,7 +293,12 @@ import {
+ } from "./preparingComposerImages";
+ import { ComposerControlsBar } from "./ComposerControlsBar";
+ import { composerCommandKeyHandler } from "./composerCommandKey";
+-import { todoContextRecords, todoContextReference } from "../plugins/todoContext";
++import {
++  pluginContextRecords,
++  pluginContextReference,
++  registerPluginContextItem,
++  resolveAndCachePluginContext,
++} from "../plugins/pluginContext";
+ import { usePromptSuggestion } from "./usePromptSuggestion";
+ import { useFreshSessionArmed } from "./freshSessionArms";
+ 
+@@ -1133,7 +1138,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       composerReviewComments.length +
+       composerThreadContexts.length +
+       composerEnvironmentContexts.length +
+-      todoContextRecords(prompt).length,
++      pluginContextRecords(prompt).length,
+   });
+   const composerTriggerKind = composerTrigger?.kind ?? null;
+   const compactSlashCommandAvailable =
+@@ -1969,14 +1974,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     });
+     const { snapshot, trigger } = resolveActiveComposerTrigger();
+     if (!trigger) return;
+-    if (item.type === "todo-item") {
++    if (item.type === "plugin-context") {
+       if (
+         trigger.kind !== "path" ||
+         !composerMenuItemsRef.current.some((candidate) => candidate.id === item.id)
+       ) {
+         return;
+       }
+-      const replacement = `${todoContextReference(item.todoId, item.label)} `;
++      const contextId = registerPluginContextItem({
++        pluginId: item.pluginId,
++        kind: item.kind,
++        id: item.itemId,
++        label: item.label,
++      });
++      void resolveAndCachePluginContext(item.kind, contextId, item.label);
++      const replacement = `${pluginContextReference(item.kind, item.itemId, item.label)} `;
+       const end = extendReplacementRangeForTrailingSpace(
+         snapshot.value,
+         trigger.rangeEnd,
+diff --git a/apps/web/src/components/chat/ComposerCommandMenu.tsx b/apps/web/src/components/chat/ComposerCommandMenu.tsx
+index 3e5a2f42..32c2d7e7 100644
+--- a/apps/web/src/components/chat/ComposerCommandMenu.tsx
++++ b/apps/web/src/components/chat/ComposerCommandMenu.tsx
+@@ -17,10 +17,13 @@ import {
+ } from "@t3tools/contracts";
+ import {
+   BlocksIcon,
++  CalendarIcon,
++  FileTextIcon,
+   FolderIcon,
+   ListTodoIcon,
+   MessagesSquareIcon,
+   PackageIcon,
++  PuzzleIcon,
+   SettingsIcon,
+   UserRoundIcon,
+   type LucideIcon,
+@@ -42,8 +45,10 @@ import { resolvePullRequestState } from "../pullRequest/pullRequestPresentation"
+ export type ComposerCommandItem =
+   | {
+       id: string;
+-      type: "todo-item";
+-      todoId: string;
++      type: "plugin-context";
++      pluginId: string;
++      kind: string;
++      itemId: string;
+       label: string;
+       description: string;
+     }
+@@ -249,8 +254,16 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
+           theme={props.resolvedTheme}
+         />
+       ) : null}
+-      {props.item.type === "todo-item" ? (
+-        <ListTodoIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
++      {props.item.type === "plugin-context" ? (
++        props.item.kind === "todo-item" ? (
++          <ListTodoIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
++        ) : props.item.kind === "calendar-event" ? (
++          <CalendarIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
++        ) : props.item.kind === "obsidian-note" ? (
++          <FileTextIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
++        ) : (
++          <PuzzleIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
++        )
+       ) : null}
+       {props.item.type === "thread" ? (
+         <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+index bb6c04ef..e86a23b2 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
++++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+@@ -1,4 +1,4 @@
+-import { readTodoCreateReceipt } from "@t3tools/shared/xtworkTodoReceipt";
++import { readPluginActionReceipt } from "@t3tools/shared/xtworkPluginReceipt";
+ import * as DateTime from "effect/DateTime";
+ import { msg } from "gt-react";
+ import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
+@@ -303,8 +303,8 @@ export function liveWorkEntryLabel(
+   return workEntryDisplayLabel(entry, workspaceRoot, resolve);
+ }
+ 
+-function hasTodoReceipt(entry: WorkLogEntry): boolean {
+-  return readTodoCreateReceipt(entry.projectedItem?.item ?? entry.structuredPayload) !== null;
++function hasPluginReceipt(entry: WorkLogEntry): boolean {
++  return readPluginActionReceipt(entry.projectedItem?.item ?? entry.structuredPayload) !== null;
+ }
+ 
+ export function workEntryIsVisibleInGroup(
+@@ -312,7 +312,7 @@ export function workEntryIsVisibleInGroup(
+   expandedToolGroupEntry = false,
+ ): boolean {
+   if (entry.itemType === "reasoning") return Boolean(entry.detail?.trim());
+-  if (hasTodoReceipt(entry)) return true;
++  if (hasPluginReceipt(entry)) return true;
+   return (
+     (expandedToolGroupEntry &&
+       (entry.toolLifecycleStatus === "inProgress" ||
+@@ -1742,7 +1742,7 @@ export function deriveMessagesTimelineRows(
+         entry.entry.itemType === "system_notice" ||
+         entry.entry.itemType === "notification" ||
+         entry.entry.itemType === "todo_list" ||
+-        hasTodoReceipt(entry.entry) ||
++        hasPluginReceipt(entry.entry) ||
+         entry.entry.questionAnswer !== undefined ||
+         isPendingApproval(entry.entry) ||
+         !runIdIsActiveResponse(entry.entry.runId) ||
+@@ -2059,7 +2059,7 @@ export function deriveMessagesTimelineRows(
+         timelineEntry.entry.itemType === "system_notice" ||
+         timelineEntry.entry.itemType === "notification" ||
+         timelineEntry.entry.itemType === "todo_list" ||
+-        hasTodoReceipt(timelineEntry.entry) ||
++        hasPluginReceipt(timelineEntry.entry) ||
+         timelineEntry.entry.questionAnswer !== undefined
+       ) {
+         nextRows.push({
+@@ -2086,7 +2086,7 @@ export function deriveMessagesTimelineRows(
+           nextEntry.entry.itemType === "system_notice" ||
+           nextEntry.entry.itemType === "notification" ||
+           nextEntry.entry.itemType === "todo_list" ||
+-          hasTodoReceipt(nextEntry.entry) ||
++          hasPluginReceipt(nextEntry.entry) ||
+           nextEntry.entry.questionAnswer !== undefined ||
+           isPendingApproval(nextEntry.entry) ||
+           activeWorkEntryIds.has(nextEntry.id) ||
+diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+index c6f3fdb1..9c9d5324 100644
+--- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
++++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+@@ -1,7 +1,7 @@
+ import { isElectron } from "../../env";
+ import { usePrimaryEnvironmentId } from "../../state/environments";
+-import { readTodoCreateReceipt } from "@t3tools/shared/xtworkTodoReceipt";
+-import { TodoActionReceipt } from "../plugins/TodoActionReceipt";
++import { readPluginActionReceipt } from "@t3tools/shared/xtworkPluginReceipt";
++import { PluginActionReceipt } from "../plugins/PluginActionReceipt";
+ import {
+   CodingAgentBlockedActionCard,
+   readCodingAgentBlockedResult,
+@@ -238,8 +238,15 @@ export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEn
+   const primaryEnvironmentId = usePrimaryEnvironmentId();
+   const item = props.workEntry.projectedItem?.item ?? props.workEntry.structuredPayload;
+   if (isElectron && ctx.activeThreadEnvironmentId === primaryEnvironmentId) {
+-    const todo = readTodoCreateReceipt(item);
+-    if (todo) return <TodoActionReceipt key={todo.id} item={todo} />;
++    const receipt = readPluginActionReceipt(item);
++    if (receipt) {
++      return (
++        <PluginActionReceipt
++          key={receipt.kind === "obsidian__write" ? receipt.path : receipt.id}
++          item={receipt}
++        />
++      );
++    }
+   }
+   const blockedCodingAgent = readCodingAgentBlockedResult(item);
+   if (blockedCodingAgent !== null) {
+diff --git a/apps/web/src/components/chat/UserMessageContextChips.tsx b/apps/web/src/components/chat/UserMessageContextChips.tsx
+index 906bc82c..fe7fe14a 100644
+--- a/apps/web/src/components/chat/UserMessageContextChips.tsx
++++ b/apps/web/src/components/chat/UserMessageContextChips.tsx
+@@ -1,5 +1,5 @@
+-import { TodoContextChip } from "../plugins/TodoContextChip";
+-import { todoContextKind } from "../plugins/todoContext";
++import { PluginContextChip } from "../plugins/PluginContextChip";
++import { isPluginContextKind } from "../plugins/pluginContext";
+ import { msg, T, useGT, useMessages } from "gt-react";
+ import type { MessageResolver } from "~/i18n/messages";
+ import { useNativeFileDrag } from "../../useNativeFileDrag";
+@@ -575,8 +575,9 @@ export function UserMessageContextReferenceChip(props: {
+     contextId: props.reference.contextId as ComposerContextId,
+     label: props.reference.label,
+   });
+-  if (props.reference.kind === todoContextKind)
+-    return <TodoContextChip label={props.reference.label} />;
++  if (isPluginContextKind(props.reference.kind)) {
++    return <PluginContextChip kind={props.reference.kind} label={props.reference.label} />;
++  }
+   return userMessageContextPresentationRegistry.render(props.reference.kind, props.record, {
+     environmentId: activeThreadEnvironmentId,
+     reference: props.reference,
+diff --git a/apps/web/src/components/chat/useComposerMenuItems.ts b/apps/web/src/components/chat/useComposerMenuItems.ts
+index 75e28089..ef83a987 100644
+--- a/apps/web/src/components/chat/useComposerMenuItems.ts
++++ b/apps/web/src/components/chat/useComposerMenuItems.ts
+@@ -48,7 +48,7 @@ import {
+   matchesPullRequestQuery,
+   rankPullRequestMatches,
+ } from "../pullRequest/pullRequestList.logic";
+-import { useTodoMentions } from "../plugins/useTodoMentions";
++import { usePluginMentions } from "../plugins/usePluginMentions";
+ import type { ComposerCommandItem } from "./ComposerCommandMenu";
+ import { matchComposerModelItems } from "./composerModelMentions";
+ import type { ModelEsque } from "./providerIconUtils";
+@@ -128,7 +128,7 @@ export function useComposerMenuItems({
+   const settledPullRequestTextQuery =
+     pullRequestTextQuery === debouncedPullRequestTextQuery ? pullRequestTextQuery : null;
+   const isPathTrigger = composerTriggerKind === "path";
+-  const todoMentions = useTodoMentions(
++  const pluginMentions = usePluginMentions(
+     environmentId,
+     isPathTrigger && questionAttachmentTarget === null ? pathTriggerQuery : null,
+   );
+@@ -219,7 +219,7 @@ export function useComposerMenuItems({
+     if (!composerTrigger) return [];
+     if (composerTrigger.kind === "path") {
+       return [
+-        ...todoMentions,
++        ...pluginMentions,
+         ...matchComposerThreadItems(
+           {
+             shells: environmentThreadShells,
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index 8de742ad..3c2ac1e8 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -1,4 +1,8 @@
+-import { todoContextRecords } from "../plugins/todoContext";
++import {
++  ensurePluginContextPayloadsResolved,
++  hasPluginContextReferences,
++  pluginContextRecords,
++} from "../plugins/pluginContext";
+ import { msg } from "gt-react";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { m } from "~/i18n/messages";
+@@ -592,7 +596,7 @@ export function useComposerSend(input: ComposerSendInput) {
+           sendCtx.reviewComments.length +
+           sendCtx.threadContexts.length +
+           sendCtx.environmentContexts.length +
+-          todoContextRecords(prompt).length,
++          pluginContextRecords(prompt).length,
+       });
+       // An answer's text and attachments live in the question's draft, apart from this one.
+       if (
+@@ -638,12 +642,15 @@ export function useComposerSend(input: ComposerSendInput) {
+       }
+       const started = await settlePromise(async () => {
+         if (!hasSendableContent) return onSideChat(undefined);
+-        const attachments = await prepareTurnAttachments({
+-          environmentId,
+-          attachments: snapshot.attachments,
+-          usesAttachmentUploads: capabilities.supportsAttachmentUploads,
+-          draftTarget: composerDraftTarget,
+-        });
++        const [attachments] = await Promise.all([
++          prepareTurnAttachments({
++            environmentId,
++            attachments: snapshot.attachments,
++            usesAttachmentUploads: capabilities.supportsAttachmentUploads,
++            draftTarget: composerDraftTarget,
++          }),
++          ensurePluginContextPayloadsResolved(snapshot.messageText),
++        ]);
+         // `onSideChat` forks the thread on screen, which may have changed during the upload.
+         if (currentRouteThreadKeyRef.current !== routeThreadKey) return false;
+         const attachmentIds = boundAttachmentIds(attachments, snapshot.attachments);
+@@ -836,7 +843,7 @@ export function useComposerSend(input: ComposerSendInput) {
+         composerReviewComments.length +
+         composerThreadContexts.length +
+         composerEnvironmentContexts.length +
+-        todoContextRecords(promptForSend).length,
++        pluginContextRecords(promptForSend).length,
+     });
+     const feedbackCommand =
+       ctxSelectedProvider === "codex" &&
+@@ -906,6 +913,7 @@ export function useComposerSend(input: ComposerSendInput) {
+       composerReviewComments.length === 0 &&
+       composerThreadContexts.length === 0 &&
+       composerEnvironmentContexts.length === 0 &&
++      !hasPluginContextReferences(trimmed) &&
+       replyTo === null;
+     if (freshSessionAvailable && composerHoldsOnlyText && isClearComposerCommand(trimmed)) {
+       armFreshSession(routeThreadKey);
+@@ -1010,6 +1018,10 @@ export function useComposerSend(input: ComposerSendInput) {
+           attachmentId: attachmentIds[index] ?? attachment.id,
+         })),
+       });
++    await ensurePluginContextPayloadsResolved(messageTextForSend);
++    if (currentRouteThreadKeyRef.current !== routeThreadKey) {
++      return;
++    }
+     const outgoingMessageContext = buildOutgoingMessageContext(
+       composerAttachmentsSnapshot.map((attachment) => attachment.id),
+     );
+diff --git a/apps/web/src/components/chat/useQueuedRunEdit.ts b/apps/web/src/components/chat/useQueuedRunEdit.ts
+index 5991c4d8..59acc9ea 100644
+--- a/apps/web/src/components/chat/useQueuedRunEdit.ts
++++ b/apps/web/src/components/chat/useQueuedRunEdit.ts
+@@ -1,4 +1,4 @@
+-import { todoContextKind } from "../plugins/todoContext";
++import { ensurePluginContextPayloadsResolved, isPluginContextKind } from "../plugins/pluginContext";
+ import { msg } from "gt-react";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { m } from "~/i18n/messages";
+@@ -148,13 +148,14 @@ async function submitQueuedRunEdit(input: {
+       readImage: readFileAsDataUrl,
+       uploadFiles,
+     });
++    await ensurePluginContextPayloadsResolved(editText);
+     if (input.draftChanged())
+       return m(msg("Draft changed while preparing this message. Review it and save again."));
+     // The edit draft owns thread and machine mentions, so a chip removed while editing is dropped.
+     const keptRecords = (editing.context?.records ?? []).filter(
+       (record) =>
+         !isDraftOwnedRecord(record) &&
+-        record.kind !== todoContextKind &&
++        !isPluginContextKind(record.kind) &&
+         (!("attachmentId" in record) ||
+           editing.existingAttachments.some((attachment) => attachment.id === record.attachmentId)),
+     );
+diff --git a/apps/web/src/components/composerContextPresentation.tsx b/apps/web/src/components/composerContextPresentation.tsx
+index c64d2f4e..606f024f 100644
+--- a/apps/web/src/components/composerContextPresentation.tsx
++++ b/apps/web/src/components/composerContextPresentation.tsx
+@@ -12,8 +12,8 @@ import { MessageCircleIcon, MousePointerClickIcon } from "lucide-react";
+ import { createContext, type ReactElement, type ReactNode, use } from "react";
+ import { msg, T, useGT, useMessages } from "gt-react";
+ import type { MessageResolver } from "../i18n/messages";
+-import { TodoContextChip } from "./plugins/TodoContextChip";
+-import { todoContextKind } from "./plugins/todoContext";
++import { PluginContextChip } from "./plugins/PluginContextChip";
++import { isPluginContextKind } from "./plugins/pluginContext";
+ import { ComposerContextActionsContext } from "./composerContextActions";
+ 
+ import type { ComposerFileAttachment, ComposerImageAttachment } from "~/composerDraftStore";
+@@ -583,9 +583,14 @@ export function ComposerContextReferenceChip(props: {
+   kind: string;
+   contextId: string;
+   label: string;
++  onRemove?: (() => void) | undefined;
+ }): ReactElement {
+   const records = use(ComposerContextRecordsContext);
+-  if (props.kind === todoContextKind) return <TodoContextChip label={props.label} />;
++  if (isPluginContextKind(props.kind)) {
++    return (
++      <PluginContextChip kind={props.kind} label={props.label} onRemove={props.onRemove} />
++    );
++  }
+   return composerContextPresentationRegistry.render(props.kind, records.get(props.contextId), {
+     label: props.label,
+   });
+diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+index cf019d7d..2a1355e7 100644
+--- a/apps/web/src/components/settings/SettingsScopeSentence.tsx
++++ b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+@@ -55,6 +55,7 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
+   "/settings/diffs",
+   "/settings/snap-shot",
+   "/settings/channels",
++  "/settings/plugins",
+   "/settings/remote-connections",
+   "/settings/connections",
+   // Access picks its environment on the page itself.
+diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+index 0715d253..bac76d54 100644
+--- a/apps/web/src/components/settings/SettingsSidebarNav.tsx
++++ b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+@@ -29,6 +29,7 @@ import {
+   KeyRoundIcon,
+   MicIcon,
+   PaletteIcon,
++  PuzzleIcon,
+   SearchIcon,
+   ServerIcon,
+   Settings2Icon,
+@@ -103,6 +104,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
+   "/settings/keybindings": KeyboardIcon,
+   "/settings/snap-shot": SnapShotIcon,
+   "/settings/channels": CpuIcon,
++  "/settings/plugins": PuzzleIcon,
+   "/settings/providers": BotIcon,
+   "/settings/threads": MessagesSquareIcon,
+   "/settings/browser": GlobeIcon,
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index 7f6eaeb7..bc5f38ad 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -28,6 +28,7 @@ export type SettingsPath =
+   | "/settings/keybindings"
+   | "/settings/snap-shot"
+   | "/settings/channels"
++  | "/settings/plugins"
+   | "/settings/providers"
+   | "/settings/threads"
+   | "/settings/browser"
+@@ -105,6 +106,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
+   "/settings/keybindings": msg("Keybindings"),
+   "/settings/snap-shot": msg("SnapShots"),
+   "/settings/channels": msg("Model channels"),
++  "/settings/plugins": msg("Plugins"),
+   "/settings/providers": msg("Providers"),
+   "/settings/threads": msg("Threads"),
+   "/settings/browser": msg("Browser"),
+@@ -155,6 +157,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
+     heading: msg("Agents"),
+     paths: [
+       "/settings/channels",
++      "/settings/plugins",
+       "/settings/providers",
+       "/settings/threads",
+       "/settings/browser",
+@@ -1476,6 +1479,12 @@ export const SETTINGS_SEARCH_ITEMS = [
+       "wecom oidc api key oauth codex copilot grok xai anthropic openai deepseek gemini kimi zhipu minimax qwen xiaomi 模型渠道 企业微信 团队模型 订阅",
+     ],
+   },
++  {
++    id: "plugins",
++    title: msg("Plugins"),
++    to: "/settings/plugins",
++    searchTerms: ["plugins todo calendar obsidian appearance vault 扩展 插件 待办 日程 笔记 主题"],
++  },
+   {
+     id: "archive",
+     title: msg("Archived threads"),
+@@ -1499,6 +1508,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
+   "/settings/snap-shot": null,
+   "/settings/keybindings": null,
+   "/settings/channels": null,
++  "/settings/plugins": null,
+   "/settings/providers": null,
+   "/settings/threads": null,
+   "/settings/browser": null,
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index 2ba12765..aeb8988c 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -2,6 +2,7 @@
+   "ec12ab09b6db5c40": "选择界面显示语言。",
+   "22b5bc4b64f18ca9": "远程连接",
+   "435c0011b2e8fea7": "模型渠道",
++  "c1b7649ac731ed07": "插件",
+   "d7e7974a9dfe58e5": "选择文件夹（按住 Shift 点击）",
+   "cf2e3864206551a5": "开发者功能",
+   "029c28229b003dbc": "显示开发者功能",
+diff --git a/apps/web/src/lib/composerContextRecords.ts b/apps/web/src/lib/composerContextRecords.ts
+index a9dee297..09abdc1f 100644
+--- a/apps/web/src/lib/composerContextRecords.ts
++++ b/apps/web/src/lib/composerContextRecords.ts
+@@ -48,7 +48,7 @@ import {
+   type TerminalContextDraft,
+ } from "./terminalContext";
+ import type { ReviewCommentContext } from "~/reviewCommentContext";
+-import { todoContextRecords } from "../components/plugins/todoContext";
++import { pluginContextRecords } from "../components/plugins/pluginContext";
+ import type { MessageResolver } from "~/i18n/messages";
+ import { changeRequestTermKind } from "~/components/pullRequest/changeRequestTerm";
+ 
+@@ -552,7 +552,7 @@ export function buildMessageContext(input: {
+     ),
+     ...(input.attachments ?? []).map(attachmentContextRecord),
+   ];
+-  if (input.prompt) records.push(...todoContextRecords(input.prompt));
++  if (input.prompt) records.push(...pluginContextRecords(input.prompt));
+   return records.length === 0 ? undefined : { version: 1, records };
+ }
+ 
+diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
+index 6746af2a..5e0cdf52 100644
+--- a/apps/web/src/routeTree.gen.ts
++++ b/apps/web/src/routeTree.gen.ts
+@@ -35,6 +35,7 @@ import { Route as ChatSettingsScheduledTasksRouteImport } from './routes/_chat.s
+ import { Route as ChatSettingsRemoteConnectionsRouteImport } from './routes/_chat.settings.remote-connections'
+ import { Route as ChatSettingsProvidersRouteImport } from './routes/_chat.settings.providers'
+ import { Route as ChatSettingsProjectsRouteImport } from './routes/_chat.settings.projects'
++import { Route as ChatSettingsPluginsRouteImport } from './routes/_chat.settings.plugins'
+ import { Route as ChatSettingsOpenSourceLicensesRouteImport } from './routes/_chat.settings.open-source-licenses'
+ import { Route as ChatSettingsMaintenanceRouteImport } from './routes/_chat.settings.maintenance'
+ import { Route as ChatSettingsLabsRouteImport } from './routes/_chat.settings.labs'
+@@ -189,6 +190,11 @@ const ChatSettingsProjectsRoute = ChatSettingsProjectsRouteImport.update({
+   path: '/projects',
+   getParentRoute: () => ChatSettingsRoute,
+ } as any)
++const ChatSettingsPluginsRoute = ChatSettingsPluginsRouteImport.update({
++  id: '/plugins',
++  path: '/plugins',
++  getParentRoute: () => ChatSettingsRoute,
++} as any)
+ const ChatSettingsOpenSourceLicensesRoute =
+   ChatSettingsOpenSourceLicensesRouteImport.update({
+     id: '/open-source-licenses',
+@@ -327,6 +333,7 @@ export interface FileRoutesByFullPath {
+   '/settings/labs': typeof ChatSettingsLabsRoute
+   '/settings/maintenance': typeof ChatSettingsMaintenanceRoute
+   '/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
++  '/settings/plugins': typeof ChatSettingsPluginsRoute
+   '/settings/projects': typeof ChatSettingsProjectsRoute
+   '/settings/providers': typeof ChatSettingsProvidersRoute
+   '/settings/remote-connections': typeof ChatSettingsRemoteConnectionsRoute
+@@ -374,6 +381,7 @@ export interface FileRoutesByTo {
+   '/settings/labs': typeof ChatSettingsLabsRoute
+   '/settings/maintenance': typeof ChatSettingsMaintenanceRoute
+   '/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
++  '/settings/plugins': typeof ChatSettingsPluginsRoute
+   '/settings/projects': typeof ChatSettingsProjectsRoute
+   '/settings/providers': typeof ChatSettingsProvidersRoute
+   '/settings/remote-connections': typeof ChatSettingsRemoteConnectionsRoute
+@@ -423,6 +431,7 @@ export interface FileRoutesById {
+   '/_chat/settings/labs': typeof ChatSettingsLabsRoute
+   '/_chat/settings/maintenance': typeof ChatSettingsMaintenanceRoute
+   '/_chat/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
++  '/_chat/settings/plugins': typeof ChatSettingsPluginsRoute
+   '/_chat/settings/projects': typeof ChatSettingsProjectsRoute
+   '/_chat/settings/providers': typeof ChatSettingsProvidersRoute
+   '/_chat/settings/remote-connections': typeof ChatSettingsRemoteConnectionsRoute
+@@ -472,6 +481,7 @@ export interface FileRouteTypes {
+     | '/settings/labs'
+     | '/settings/maintenance'
+     | '/settings/open-source-licenses'
++    | '/settings/plugins'
+     | '/settings/projects'
+     | '/settings/providers'
+     | '/settings/remote-connections'
+@@ -519,6 +529,7 @@ export interface FileRouteTypes {
+     | '/settings/labs'
+     | '/settings/maintenance'
+     | '/settings/open-source-licenses'
++    | '/settings/plugins'
+     | '/settings/projects'
+     | '/settings/providers'
+     | '/settings/remote-connections'
+@@ -567,6 +578,7 @@ export interface FileRouteTypes {
+     | '/_chat/settings/labs'
+     | '/_chat/settings/maintenance'
+     | '/_chat/settings/open-source-licenses'
++    | '/_chat/settings/plugins'
+     | '/_chat/settings/projects'
+     | '/_chat/settings/providers'
+     | '/_chat/settings/remote-connections'
+@@ -777,6 +789,13 @@ declare module '@tanstack/react-router' {
+       preLoaderRoute: typeof ChatSettingsProjectsRouteImport
+       parentRoute: typeof ChatSettingsRoute
+     }
++    '/_chat/settings/plugins': {
++      id: '/_chat/settings/plugins'
++      path: '/plugins'
++      fullPath: '/settings/plugins'
++      preLoaderRoute: typeof ChatSettingsPluginsRouteImport
++      parentRoute: typeof ChatSettingsRoute
++    }
+     '/_chat/settings/open-source-licenses': {
+       id: '/_chat/settings/open-source-licenses'
+       path: '/open-source-licenses'
+@@ -939,6 +958,7 @@ interface ChatSettingsRouteChildren {
+   ChatSettingsLabsRoute: typeof ChatSettingsLabsRoute
+   ChatSettingsMaintenanceRoute: typeof ChatSettingsMaintenanceRoute
+   ChatSettingsOpenSourceLicensesRoute: typeof ChatSettingsOpenSourceLicensesRoute
++  ChatSettingsPluginsRoute: typeof ChatSettingsPluginsRoute
+   ChatSettingsProjectsRoute: typeof ChatSettingsProjectsRoute
+   ChatSettingsProvidersRoute: typeof ChatSettingsProvidersRoute
+   ChatSettingsRemoteConnectionsRoute: typeof ChatSettingsRemoteConnectionsRoute
+@@ -971,6 +991,7 @@ const ChatSettingsRouteChildren: ChatSettingsRouteChildren = {
+   ChatSettingsLabsRoute: ChatSettingsLabsRoute,
+   ChatSettingsMaintenanceRoute: ChatSettingsMaintenanceRoute,
+   ChatSettingsOpenSourceLicensesRoute: ChatSettingsOpenSourceLicensesRoute,
++  ChatSettingsPluginsRoute: ChatSettingsPluginsRoute,
+   ChatSettingsProjectsRoute: ChatSettingsProjectsRoute,
+   ChatSettingsProvidersRoute: ChatSettingsProvidersRoute,
+   ChatSettingsRemoteConnectionsRoute: ChatSettingsRemoteConnectionsRoute,
+diff --git a/apps/web/src/routes/_chat.tsx b/apps/web/src/routes/_chat.tsx
+index c65ed390..b5207b0b 100644
+--- a/apps/web/src/routes/_chat.tsx
++++ b/apps/web/src/routes/_chat.tsx
+@@ -7,6 +7,7 @@ import { SidebarInset } from "../components/ui/sidebar";
+ import { resolveThreadRouteTarget } from "../threadRoutes";
+ import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
+ import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
++import { PluginRuntimeSync } from "../components/plugins/PluginRuntimeSync";
+ import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
+ 
+ function ChatRouteLayout() {
+@@ -14,6 +15,7 @@ function ChatRouteLayout() {
+   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
+   return (
+     <>
++      <PluginRuntimeSync />
+       {shownTarget?.kind === "server" && !modalOpen ? (
+         <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
+       ) : null}
+diff --git a/packages/shared/package.json b/packages/shared/package.json
+index 227993fc..34ca6182 100644
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -147,6 +147,10 @@
+       "types": "./src/terminalOutput.ts",
+       "import": "./src/terminalOutput.ts"
+     },
++    "./xtworkPluginReceipt": {
++      "types": "./src/xtworkPluginReceipt.ts",
++      "import": "./src/xtworkPluginReceipt.ts"
++    },
+     "./xtworkTodoReceipt": {
+       "types": "./src/xtworkTodoReceipt.ts",
+       "import": "./src/xtworkTodoReceipt.ts"
