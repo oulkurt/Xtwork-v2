@@ -1,8 +1,8 @@
 # ADR-007 · 冻结插件的通信、授权与持久化边界
 
-- **Date** 2026-11-19
-- **Status** Proposed
-- **Evidence** Confirmed · 已有设计和待办预览。正式兼容范围为 Unknown。
+- **Date** 2026-11-19（2026-11-30 同步 M2/M3 实现状态）
+- **Status** Proposed（等待 PD-01 公开插件契约冻结与打包端到端验收）
+- **Evidence** Confirmed · M2 插件运行时与 M3 三款内置插件代码及单元/集成/浏览器测试已在本分支实现；公开契约冻结（PD-01）与打包真机验收待完成。
 
 ## Context
 
@@ -24,13 +24,13 @@ moejs 和首发内置插件范围已经明确。规划提出由 T3 服务端监�
 
 ## Consequences and Trade-offs
 
-- 预览的 T3 → Go 宿主使用 JSONL 请求，Go 宿主 → worker 使用版本 `1.3` 信封，插件 manifest 的 `api` 是 `1`。内置待办申请 `storage`、`agent.tools`。MCP 调用需要对话上下文。待办创建要求标题，预览的时刻需要搭配本地日期。 [T3 插件桥](https://github.com/oulkurt/Xtwork-v2/blob/488b882a6e6d24b379384b33eb6cec667574c2f5/overlay/files/apps/server/src/mcp/XtworkPluginHost.ts) · [worker 客户端](https://github.com/oulkurt/Xtwork-v2/blob/488b882a6e6d24b379384b33eb6cec667574c2f5/plugin-host/worker_client.go) · [待办 manifest](https://github.com/oulkurt/Xtwork-v2/blob/488b882a6e6d24b379384b33eb6cec667574c2f5/plugins/todo/plugin.json) · [协议 schema](https://github.com/oulkurt/Xtwork-v2/tree/488b882a6e6d24b379384b33eb6cec667574c2f5/plugin-host/protocol/v1) · [MCP 注册](https://github.com/oulkurt/Xtwork-v2/blob/488b882a6e6d24b379384b33eb6cec667574c2f5/overlay/files/apps/server/src/mcp/XtworkPluginMcp.ts)
-- 预览面板由不透明源 iframe 发 `postMessage`，父页面核对来源并转发 `list`、`create`。 `GET/POST /api/xtwork/todo` 校验 Bearer 和对应 scope，写入额外要求 `desktop-bootstrap` 主体。 [面板代码](https://github.com/oulkurt/Xtwork-v2/blob/488b882a6e6d24b379384b33eb6cec667574c2f5/overlay/files/apps/web/src/components/plugins/TodoPanel.tsx) · [待办 HTTP 服务](https://github.com/oulkurt/Xtwork-v2/blob/488b882a6e6d24b379384b33eb6cec667574c2f5/overlay/files/apps/server/src/mcp/XtworkPluginService.ts)
-- **Confirmed** · 同一 MCP 会话内重发同一创建请求会返回已有待办。重连后发出的新请求和模型重新发起的调用仍算新操作。正式冻结前还需验证权限撤销、笔记出站和第三方隔离。 [待办去重范围](../plugin-tools.md#当前边界) · [插件通路验收](../plan/10-里程碑与验收.md#m2--插件通路)
+- T3 → Go 宿主使用 stdio JSONL 请求与异步事件推送（`server.notify` / `server.viewsNotify` / `server.snapshotChanged`），Go 宿主 → worker 使用版本 `1.3` 信封，内置插件（`todo`、`calendar`、`obsidian`）清单已统一迁至 `api: 2`（见 [ADR-010](010-plugin-v2-runtime.md)）。桌面 `confirm: true` 调用由 `XtworkPluginApprovals` 与 `PluginApprovalBanner` 在对话内联挂起审批，IM/受保护线程由 `XtworkImMcp` 仅放行 `app__current_time` 与 `todo__*`。 [T3 插件桥](../../overlay/files/apps/server/src/mcp/XtworkPluginHost.ts) · [worker 客户端](../../plugin-host/worker_client.go) · [待办 manifest](../../plugins/todo/plugin.json) · [协议 v2 schema](../../plugin-host/protocol/v2/plugin-manifest.schema.json) · [MCP 注册](../../overlay/files/apps/server/src/mcp/XtworkPluginMcp.ts)
+- 视图由 `PluginViewFrame` 在不透明源 `sandbox="allow-scripts"` iframe 中通过 `xtwork:plugin-view` `postMessage` 转发调用；`/api/xtwork/plugins/*` 与 `/api/xtwork/plugins/events` SSE（保留兼容路由 `/api/xtwork/todo`）校验 Bearer 与作用域，写入额外要求 `desktop-bootstrap` 主体。 [PluginViewFrame](../../overlay/files/apps/web/src/components/plugins/PluginViewFrame.tsx) · [插件 HTTP 服务](../../overlay/files/apps/server/src/mcp/XtworkPluginService.ts) · [插件设置页](../../overlay/files/apps/web/src/components/settings/XtworkPluginsSettings.tsx)
+- **Confirmed** · 同一 MCP 会话内重发同一创建请求会返回已有待办或日程；Obsidian 写入受 `confirm: true`、`os.OpenRoot` 与 `expectedSha256` 乐观并发保护。正式冻结（PD-01）前仍需完成打包 macOS/Windows 真机验收与第三方隔离边界评估。 [待办去重与边界](../plugin-tools.md#会话隔离去重与审批边界) · [插件通路验收](../plan/10-里程碑与验收.md#m2--插件通路)
 
 ## Migration Implications
 
-预览待办存入 `userdata/plugins/todo/storage.json`，由 Go 宿主写入独立 JSON 文件。规划提出了另外的目录及注册表布局。冻结时核对预览待办读回、插件数据版本和能力批准记录的承接。 [预览宿主路径](https://github.com/oulkurt/Xtwork-v2/blob/488b882a6e6d24b379384b33eb6cec667574c2f5/overlay/files/apps/server/src/mcp/XtworkPluginHost.ts#L39-L49) · [宿主存储](https://github.com/oulkurt/Xtwork-v2/blob/488b882a6e6d24b379384b33eb6cec667574c2f5/plugin-host/storage.go) · [规划存储](../plan/05-插件系统.md#9-存储)
+Go 宿主已落地统一持久化布局：`<dataDir>/registry.json`（启用状态、已授予能力与 `folderPath`）、`<dataDir>/audit.jsonl`（1 MiB 压缩轮转）、`<dataDir>/installed/<id>/`（`.staging-*` 原子安装替换）与 `<dataDir>/<id>/storage.json` / `schedules.json`。公开契约冻结时需基于当前字段确认跨版本数据兼容策略。 [宿主注册表](../../plugin-host/registry.go) · [宿主存储](../../plugin-host/storage.go) · [规划存储](../plan/05-插件系统.md#9-存储实建)
 
 ## Related Decisions
 

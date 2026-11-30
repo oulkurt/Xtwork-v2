@@ -1,15 +1,24 @@
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import { ServerConfig } from "../config.ts";
 import { requestUrl } from "../requestUrl.ts";
-import { pluginHostOptions, XtworkPluginHost } from "./XtworkPluginHost.ts";
+import { XtworkPluginApprovals } from "./XtworkPluginApprovals.ts";
+import {
+  isRecord,
+  PluginHostRpcError,
+  pluginHostOptions,
+  XtworkPluginHost,
+} from "./XtworkPluginHost.ts";
 
 class PluginHostRequestError extends Schema.TaggedError<
   PluginHostRequestError,
@@ -22,43 +31,304 @@ export const pluginHostError = (cause: unknown) =>
     message: cause instanceof Error ? cause.message : "The plugin host request failed.",
   });
 
-export class XtworkPlugins extends Context.Service<
-  XtworkPlugins,
-  { readonly host: XtworkPluginHost | undefined }
->()("t3/mcp/XtworkPluginService/XtworkPlugins") {}
+export interface XtworkPluginEvent {
+  readonly event:
+    | "plugin.notify"
+    | "plugin.viewsNotify"
+    | "plugin.snapshotChanged"
+    | "plugin.approvalChanged";
+  readonly data: unknown;
+}
+
+export class XtworkPluginEvents {
+  private readonly listeners = new Set<(event: XtworkPluginEvent) => void>();
+
+  emit(event: XtworkPluginEvent): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch {}
+    }
+  }
+
+  subscribe(listener: (event: XtworkPluginEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+}
+
+export interface XtworkPluginsValue {
+  readonly host: XtworkPluginHost | undefined;
+  readonly approvals: XtworkPluginApprovals;
+  readonly events: XtworkPluginEvents;
+  readonly syncTools: () => Effect.Effect<void>;
+}
+
+const syncHandlers = new WeakMap<XtworkPluginsValue, () => Effect.Effect<void>>();
+
+export const registerPluginToolSync = (
+  service: XtworkPluginsValue,
+  handler: () => Effect.Effect<void>,
+): void => {
+  syncHandlers.set(service, handler);
+};
+
+export const makeXtworkPlugins = (options?: {
+  readonly host?: XtworkPluginHost | undefined;
+  readonly approvals?: XtworkPluginApprovals | undefined;
+  readonly events?: XtworkPluginEvents | undefined;
+  readonly syncTools?: (() => Effect.Effect<void>) | undefined;
+}): XtworkPluginsValue => {
+  const approvals = options?.approvals ?? new XtworkPluginApprovals();
+  const events = options?.events ?? new XtworkPluginEvents();
+  const service: XtworkPluginsValue = {
+    host: options?.host,
+    approvals,
+    events,
+    syncTools: () => {
+      if (options?.syncTools !== undefined) return options.syncTools();
+      const handler = syncHandlers.get(service);
+      return handler !== undefined ? handler() : Effect.void;
+    },
+  };
+  return service;
+};
+
+export class XtworkPlugins extends Context.Service<XtworkPlugins, XtworkPluginsValue>()(
+  "t3/mcp/XtworkPluginService/XtworkPlugins",
+) {}
+
+const wirePluginHostEvents = (
+  host: XtworkPluginHost | undefined,
+  approvals: XtworkPluginApprovals,
+  events: XtworkPluginEvents,
+  syncTools: () => Effect.Effect<void>,
+) => {
+  const unsubApprovals = approvals.onChange(() => {
+    events.emit({
+      event: "plugin.approvalChanged",
+      data: { approvals: approvals.list() },
+    });
+  });
+  const unsubHost =
+    host === undefined
+      ? () => undefined
+      : host.onEvent((event, payload) => {
+          if (event === "server.notify") {
+            events.emit({ event: "plugin.notify", data: payload });
+          } else if (event === "server.viewsNotify") {
+            events.emit({ event: "plugin.viewsNotify", data: payload });
+          } else if (event === "server.snapshotChanged") {
+            events.emit({ event: "plugin.snapshotChanged", data: payload });
+            void Effect.runPromise(syncTools().pipe(Effect.ignore));
+          }
+        });
+  return () => {
+    unsubHost();
+    unsubApprovals();
+  };
+};
 
 export const layer = Layer.effect(
   XtworkPlugins,
   Effect.gen(function* () {
     const config = yield* ServerConfig;
+    const approvals = new XtworkPluginApprovals();
+    const events = new XtworkPluginEvents();
     const options = yield* Effect.try({
       try: () => pluginHostOptions(config.stateDir),
       catch: pluginHostError,
     }).pipe(
       Effect.catch((error) => Effect.logWarning("Invalid Xtwork plugin host configuration", error)),
     );
-    if (options === undefined) return { host: undefined };
+    if (options === undefined) {
+      const service = makeXtworkPlugins({ approvals, events });
+      yield* Effect.acquireRelease(
+        Effect.sync(() => wirePluginHostEvents(undefined, approvals, events, service.syncTools)),
+        (dispose) => Effect.sync(dispose),
+      );
+      return service;
+    }
     const host = yield* Effect.acquireRelease(
       Effect.sync(() => new XtworkPluginHost(options)),
-      (host) => Effect.promise(() => host.close()),
+      (instance) => Effect.promise(() => instance.close()),
     );
-    return { host };
+    const service = makeXtworkPlugins({ host, approvals, events });
+    yield* Effect.acquireRelease(
+      Effect.sync(() => wirePluginHostEvents(host, approvals, events, service.syncTools)),
+      (dispose) => Effect.sync(dispose),
+    );
+    return service;
   }),
 );
 
 const routePath = "/api/xtwork/todo";
-const response = (payload: unknown, status: number) =>
+const response = (payload: unknown, status = 200) =>
   HttpServerResponse.jsonUnsafe(payload, { status, headers: { "cache-control": "no-store" } });
-const errorResponse = (message: string, status: number) => response({ error: message }, status);
+const errorResponse = (
+  message: string,
+  status: number,
+  extra?: { readonly code?: string | undefined; readonly details?: unknown },
+) =>
+  response(
+    {
+      error: message,
+      ...(extra?.code !== undefined ? { code: extra.code } : {}),
+      ...(extra?.details !== undefined ? { details: extra.details } : {}),
+    },
+    status,
+  );
 const filters = ["all", "today", "week", "done", "overdue"];
 const decodeJson = Schema.decodeUnknownEffect(Schema.Json);
-const writeMethods = ["POST", "PATCH", "DELETE"];
+const decodeJsonString = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Json));
+const writeMethods = ["POST", "PATCH", "PUT", "DELETE"];
+const MAX_CONTEXT_ITEM_CHARS = 8000;
+const VIEW_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+const HEARTBEAT_INTERVAL = Duration.seconds(25);
+
+const findRpcError = (error: unknown): PluginHostRpcError | undefined => {
+  if (error instanceof PluginHostRpcError) return error;
+  if (isRecord(error) && error.cause instanceof PluginHostRpcError) return error.cause;
+  return undefined;
+};
+
+const statusForRpcCode = (code: string | undefined): number => {
+  switch (code) {
+    case "plugin_not_found":
+      return 404;
+    case "plugin_not_enabled":
+    case "capabilities_changed":
+    case "folder_not_selected":
+      return 409;
+    case "capability_denied":
+      return 403;
+    case "quota_exceeded":
+      return 429;
+    case "plugin_timeout":
+      return 504;
+    default:
+      return 400;
+  }
+};
+
+const pluginFailureResponse = (error: unknown) => {
+  const rpcError = findRpcError(error);
+  if (rpcError !== undefined) {
+    return errorResponse(rpcError.message, statusForRpcCode(rpcError.code), {
+      code: rpcError.code,
+      details: rpcError.details,
+    });
+  }
+  const message = error instanceof Error ? error.message : "The plugin host request failed.";
+  return errorResponse(message, 400);
+};
+
+const authorizeRequest = Effect.fn("XtworkPlugins.authorize")(function* (writing: boolean) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  if (parseBearerToken(request) === null) {
+    return { ok: false as const, response: errorResponse("Sign in to access plugins.", 401) };
+  }
+  const auth = yield* EnvironmentAuth;
+  const bearerRequest = request.modify({ headers: Headers.remove(request.headers, "cookie") });
+  const session = yield* auth.authenticateHttpRequest(bearerRequest).pipe(Effect.option);
+  if (Option.isNone(session)) {
+    return { ok: false as const, response: errorResponse("Sign in to access plugins.", 401) };
+  }
+  if (
+    !session.value.scopes.includes(
+      writing ? AuthOrchestrationOperateScope : AuthOrchestrationReadScope,
+    ) ||
+    (writing && session.value.subject !== "desktop-bootstrap")
+  ) {
+    return {
+      ok: false as const,
+      response: errorResponse("This session does not have permission to access plugins.", 403),
+    };
+  }
+  return { ok: true as const, request, session: session.value };
+});
+
+const readJsonObject = Effect.fn("XtworkPlugins.readJsonObject")(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  maxKiB = 64,
+) {
+  const decoded = yield* request.json.pipe(
+    Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(maxKiB)),
+    Effect.flatMap(decodeJson),
+    Effect.option,
+  );
+  if (Option.isNone(decoded) || !isRecord(decoded.value)) {
+    return Option.none<Record<string, unknown>>();
+  }
+  return Option.some(decoded.value);
+});
+
+const readOptionalJsonObject = Effect.fn("XtworkPlugins.readOptionalJsonObject")(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  maxKiB = 64,
+) {
+  const raw = yield* request.text.pipe(
+    Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(maxKiB)),
+    Effect.option,
+  );
+  if (Option.isNone(raw)) return Option.none<Record<string, unknown>>();
+  const trimmed = raw.value.trim();
+  if (trimmed.length === 0) return Option.some<Record<string, unknown>>({});
+  const parsed = yield* decodeJsonString(trimmed).pipe(Effect.option);
+  if (Option.isNone(parsed) || !isRecord(parsed.value)) {
+    return Option.none<Record<string, unknown>>();
+  }
+  return Option.some<Record<string, unknown>>(parsed.value);
+});
+
+const capContextPayload = (
+  kind: string,
+  payload: Readonly<Record<string, unknown>>,
+): Record<string, unknown> => {
+  const next: Record<string, unknown> = { ...payload };
+  if (kind === "obsidian-note") {
+    next.untrustedReference = true;
+  }
+  let truncated = next.truncated === true;
+  let currentText = typeof next.text === "string" ? next.text : undefined;
+  if (currentText !== undefined) {
+    const chars = Array.from(currentText);
+    if (chars.length > MAX_CONTEXT_ITEM_CHARS) {
+      currentText = chars.slice(0, MAX_CONTEXT_ITEM_CHARS).join("");
+      next.text = currentText;
+      truncated = true;
+    }
+  }
+  if (truncated) {
+    next.truncated = true;
+  }
+  let serialized = JSON.stringify(next);
+  if (serialized.length > MAX_CONTEXT_ITEM_CHARS && currentText !== undefined) {
+    next.truncated = true;
+    serialized = JSON.stringify(next);
+    const excess = serialized.length - MAX_CONTEXT_ITEM_CHARS;
+    const textChars: ReadonlyArray<string> = Array.from(currentText);
+    const keep = Math.max(0, textChars.length - excess - 32);
+    let boundedText: string = textChars.slice(0, keep).join("");
+    next.text = boundedText;
+    serialized = JSON.stringify(next);
+    while (serialized.length > MAX_CONTEXT_ITEM_CHARS && boundedText.length > 0) {
+      const chars: ReadonlyArray<string> = Array.from(boundedText);
+      boundedText = chars.slice(0, Math.max(0, chars.length - 64)).join("");
+      next.text = boundedText;
+      serialized = JSON.stringify(next);
+    }
+  }
+  return next;
+};
 
 const serveTodo = Effect.fn("XtworkPlugins.serveTodo")(function* (
   host: XtworkPluginHost | undefined,
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
-  // The panel dispatches through an authenticated host page, never from its iframe.
   if (parseBearerToken(request) === null) return errorResponse("Sign in to view your todos.", 401);
   const auth = yield* EnvironmentAuth;
   const bearerRequest = request.modify({ headers: Headers.remove(request.headers, "cookie") });
@@ -136,13 +406,408 @@ const serveTodo = Effect.fn("XtworkPlugins.serveTodo")(function* (
   );
 });
 
+const listPluginsHandler = Effect.fn("XtworkPlugins.listPlugins")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(false);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const host = plugins.host;
+  return yield* Effect.tryPromise({
+    try: (signal) => host.listPlugins(signal),
+    catch: pluginHostError,
+  }).pipe(
+    Effect.match({
+      onFailure: pluginFailureResponse,
+      onSuccess: (items) => response({ plugins: items }, 200),
+    }),
+  );
+});
+
+const enablePluginHandler = Effect.fn("XtworkPlugins.enablePlugin")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(true);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const params = yield* HttpRouter.params;
+  const pluginId = params.id;
+  if (!pluginId) return errorResponse("Plugin id is required.", 400);
+  const body = yield* readJsonObject(authResult.request);
+  if (Option.isNone(body) || typeof body.value.enabled !== "boolean") {
+    return errorResponse("Expected a JSON body with boolean enabled.", 400);
+  }
+  const approveCapabilities = body.value.approveCapabilities === true;
+  const enabled = body.value.enabled;
+  const host = plugins.host;
+  const result = yield* Effect.tryPromise({
+    try: (signal) => host.setPluginEnabled(pluginId, enabled, approveCapabilities, signal),
+    catch: pluginHostError,
+  }).pipe(Effect.result);
+  if (result._tag === "Failure") return pluginFailureResponse(result.failure);
+  yield* plugins.syncTools().pipe(Effect.ignore);
+  return response({ plugin: result.success }, 200);
+});
+
+const setFolderHandler = Effect.fn("XtworkPlugins.setFolder")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(true);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const params = yield* HttpRouter.params;
+  const pluginId = params.id;
+  if (!pluginId) return errorResponse("Plugin id is required.", 400);
+  const body = yield* readJsonObject(authResult.request);
+  if (Option.isNone(body) || typeof body.value.folderPath !== "string") {
+    return errorResponse("Expected a JSON body with string folderPath.", 400);
+  }
+  const folderPath = body.value.folderPath;
+  const host = plugins.host;
+  const result = yield* Effect.tryPromise({
+    try: (signal) => host.setPluginFolder(pluginId, folderPath, signal),
+    catch: pluginHostError,
+  }).pipe(Effect.result);
+  if (result._tag === "Failure") return pluginFailureResponse(result.failure);
+  yield* plugins.syncTools().pipe(Effect.ignore);
+  return response({ plugin: result.success }, 200);
+});
+
+const reloadPluginHandler = Effect.fn("XtworkPlugins.reloadPlugin")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(true);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const params = yield* HttpRouter.params;
+  const pluginId = params.id;
+  if (!pluginId) return errorResponse("Plugin id is required.", 400);
+  const host = plugins.host;
+  const result = yield* Effect.tryPromise({
+    try: (signal) => host.reloadPlugin(pluginId, signal),
+    catch: pluginHostError,
+  }).pipe(Effect.result);
+  if (result._tag === "Failure") return pluginFailureResponse(result.failure);
+  yield* plugins.syncTools().pipe(Effect.ignore);
+  return response({ plugin: result.success }, 200);
+});
+
+const installPluginHandler = Effect.fn("XtworkPlugins.installPlugin")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(true);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const body = yield* readJsonObject(authResult.request);
+  if (
+    Option.isNone(body) ||
+    typeof body.value.sourceDir !== "string" ||
+    body.value.sourceDir.trim().length === 0
+  ) {
+    return errorResponse("Expected a JSON body with non-empty sourceDir.", 400);
+  }
+  const sourceDir = body.value.sourceDir;
+  const approveCapabilities = body.value.approveCapabilities === true;
+  const host = plugins.host;
+  const result = yield* Effect.tryPromise({
+    try: (signal) => host.installPlugin(sourceDir, approveCapabilities, signal),
+    catch: pluginHostError,
+  }).pipe(Effect.result);
+  if (result._tag === "Failure") return pluginFailureResponse(result.failure);
+  yield* plugins.syncTools().pipe(Effect.ignore);
+  return response({ plugin: result.success }, 201);
+});
+
+const uninstallPluginHandler = Effect.fn("XtworkPlugins.uninstallPlugin")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(true);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const params = yield* HttpRouter.params;
+  const pluginId = params.id;
+  if (!pluginId) return errorResponse("Plugin id is required.", 400);
+  const url = requestUrl(authResult.request);
+  if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
+  const body = yield* readOptionalJsonObject(authResult.request, 16);
+  if (Option.isNone(body)) return errorResponse("Expected a JSON object body.", 400);
+  const deleteData =
+    body.value.deleteData === true || url.value.searchParams.get("deleteData") === "true";
+  const host = plugins.host;
+  const result = yield* Effect.tryPromise({
+    try: (signal) => host.uninstallPlugin(pluginId, deleteData, signal),
+    catch: pluginHostError,
+  }).pipe(Effect.result);
+  if (result._tag === "Failure") return pluginFailureResponse(result.failure);
+  yield* plugins.syncTools().pipe(Effect.ignore);
+  return response(result.success, 200);
+});
+
+const viewCallHandler = Effect.fn("XtworkPlugins.viewCall")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(true);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const params = yield* HttpRouter.params;
+  const pluginId = params.id;
+  if (!pluginId) return errorResponse("Plugin id is required.", 400);
+  const body = yield* readJsonObject(authResult.request, 256);
+  if (
+    Option.isNone(body) ||
+    typeof body.value.method !== "string" ||
+    body.value.method.trim().length === 0
+  ) {
+    return errorResponse("Expected a JSON body with method.", 400);
+  }
+  const method = body.value.method;
+  const input = (body.value.input ?? {}) as Schema.Json;
+  const host = plugins.host;
+  return yield* Effect.tryPromise({
+    try: (signal) => host.callView({ pluginId, method }, input, signal),
+    catch: pluginHostError,
+  }).pipe(
+    Effect.match({
+      onFailure: pluginFailureResponse,
+      onSuccess: (value) => response(value, 200),
+    }),
+  );
+});
+
+const viewAssetHandler = Effect.fn("XtworkPlugins.viewAsset")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(false);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const params = yield* HttpRouter.params;
+  const pluginId = params.id;
+  const viewId = params.viewId;
+  if (!pluginId || !viewId) return errorResponse("Plugin id and viewId are required.", 400);
+  const url = requestUrl(authResult.request);
+  if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
+  const assetPath = url.value.searchParams.get("asset") ?? undefined;
+  const host = plugins.host;
+  return yield* Effect.tryPromise({
+    try: (signal) => host.getViewAsset(pluginId, viewId, assetPath, signal),
+    catch: pluginHostError,
+  }).pipe(
+    Effect.match({
+      onFailure: pluginFailureResponse,
+      onSuccess: (asset) => {
+        const bytes = new Uint8Array(Buffer.from(asset.bodyBase64, "base64"));
+        return HttpServerResponse.uint8Array(bytes, {
+          status: 200,
+          contentType: asset.contentType || "text/html; charset=utf-8",
+          headers: {
+            "cache-control": "no-store",
+            "content-security-policy": VIEW_CSP,
+            "x-content-type-options": "nosniff",
+          },
+        });
+      },
+    }),
+  );
+});
+
+const contextSearchHandler = Effect.fn("XtworkPlugins.contextSearch")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(false);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const url = requestUrl(authResult.request);
+  if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
+  const query = url.value.searchParams.get("query") ?? "";
+  const pluginId = url.value.searchParams.get("pluginId") ?? undefined;
+  const kind = url.value.searchParams.get("kind") ?? undefined;
+  const rawLimit = url.value.searchParams.get("limit");
+  let limit: number | undefined;
+  if (rawLimit !== null) {
+    limit = Number(rawLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      return errorResponse("Invalid context search limit.", 400);
+    }
+  }
+  const host = plugins.host;
+  return yield* Effect.tryPromise({
+    try: (signal) =>
+      host.searchContext(
+        {
+          ...(pluginId !== undefined ? { pluginId } : {}),
+          ...(kind !== undefined ? { kind } : {}),
+          query,
+          ...(limit !== undefined ? { limit } : {}),
+        },
+        signal,
+      ),
+    catch: pluginHostError,
+  }).pipe(
+    Effect.match({
+      onFailure: pluginFailureResponse,
+      onSuccess: (items) => response({ items }, 200),
+    }),
+  );
+});
+
+const contextResolveHandler = Effect.fn("XtworkPlugins.contextResolve")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(true);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const body = yield* readJsonObject(authResult.request, 32);
+  if (
+    Option.isNone(body) ||
+    typeof body.value.pluginId !== "string" ||
+    !body.value.pluginId ||
+    typeof body.value.kind !== "string" ||
+    !body.value.kind ||
+    typeof body.value.id !== "string" ||
+    !body.value.id
+  ) {
+    return errorResponse("Expected pluginId, kind, and id.", 400);
+  }
+  const pluginId = body.value.pluginId;
+  const kind = body.value.kind;
+  const id = body.value.id;
+  const host = plugins.host;
+  return yield* Effect.tryPromise({
+    try: (signal) => host.resolveContext({ pluginId, kind, id }, signal),
+    catch: pluginHostError,
+  }).pipe(
+    Effect.match({
+      onFailure: pluginFailureResponse,
+      onSuccess: (resolved) =>
+        response(
+          {
+            ...resolved,
+            payload: capContextPayload(
+              resolved.kind || kind,
+              isRecord(resolved.payload) ? resolved.payload : {},
+            ),
+          },
+          200,
+        ),
+    }),
+  );
+});
+
+const listApprovalsHandler = Effect.fn("XtworkPlugins.listApprovals")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(false);
+  if (!authResult.ok) return authResult.response;
+  const url = requestUrl(authResult.request);
+  if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
+  const threadId = url.value.searchParams.get("threadId") ?? undefined;
+  return response({ approvals: plugins.approvals.list(threadId) }, 200);
+});
+
+const decideApprovalHandler = Effect.fn("XtworkPlugins.decideApproval")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(true);
+  if (!authResult.ok) return authResult.response;
+  const params = yield* HttpRouter.params;
+  const id = params.id;
+  if (!id) return errorResponse("Approval id is required.", 400);
+  const body = yield* readJsonObject(authResult.request, 16);
+  if (Option.isNone(body) || typeof body.value.approved !== "boolean") {
+    return errorResponse("Expected a JSON body with boolean approved.", 400);
+  }
+  const decided = plugins.approvals.decide(id, body.value.approved);
+  if (!decided) return errorResponse("Approval request not found.", 404);
+  return response({ decided: true }, 200);
+});
+
+const auditPluginsHandler = Effect.fn("XtworkPlugins.auditPlugins")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(false);
+  if (!authResult.ok) return authResult.response;
+  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  const url = requestUrl(authResult.request);
+  if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
+  const pluginId = url.value.searchParams.get("pluginId") ?? undefined;
+  const rawLimit = url.value.searchParams.get("limit");
+  let limit: number | undefined;
+  if (rawLimit !== null) {
+    limit = Number(rawLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      return errorResponse("Invalid audit limit.", 400);
+    }
+  }
+  const host = plugins.host;
+  return yield* Effect.tryPromise({
+    try: (signal) => host.auditPlugins(pluginId, limit, signal),
+    catch: pluginHostError,
+  }).pipe(
+    Effect.match({
+      onFailure: pluginFailureResponse,
+      onSuccess: (records) => response({ records }, 200),
+    }),
+  );
+});
+
+const eventsStreamHandler = Effect.fn("XtworkPlugins.eventsStream")(function* (
+  plugins: XtworkPluginsValue,
+) {
+  const authResult = yield* authorizeRequest(false);
+  if (!authResult.ok) return authResult.response;
+  const eventStream = Stream.callback<string>((queue) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const unsubscribe = plugins.events.subscribe((event) => {
+          Queue.offerUnsafe(
+            queue,
+            `event: ${event.event}\ndata: ${JSON.stringify(event.data ?? {})}\n\n`,
+          );
+        });
+        Queue.offerUnsafe(queue, ": connected\n\n");
+        return unsubscribe;
+      }),
+      (unsubscribe) => Effect.sync(unsubscribe),
+    ),
+  );
+  const heartbeat = Stream.tick(HEARTBEAT_INTERVAL).pipe(Stream.map(() => ": ping\n\n"));
+  return HttpServerResponse.stream(
+    eventStream.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }), Stream.encodeText),
+    {
+      contentType: "text/event-stream",
+      headers: {
+        "cache-control": "no-store, no-transform",
+        "x-accel-buffering": "no",
+      },
+    },
+  );
+});
+
 export const route = Layer.unwrap(
-  Effect.map(XtworkPlugins, ({ host }) =>
+  Effect.map(XtworkPlugins, (plugins) =>
     Layer.mergeAll(
-      HttpRouter.add("GET", routePath, serveTodo(host)),
-      HttpRouter.add("POST", routePath, serveTodo(host)),
-      HttpRouter.add("PATCH", routePath, serveTodo(host)),
-      HttpRouter.add("DELETE", routePath, serveTodo(host)),
+      HttpRouter.add("GET", routePath, serveTodo(plugins.host)),
+      HttpRouter.add("POST", routePath, serveTodo(plugins.host)),
+      HttpRouter.add("PATCH", routePath, serveTodo(plugins.host)),
+      HttpRouter.add("DELETE", routePath, serveTodo(plugins.host)),
+      HttpRouter.add("GET", "/api/xtwork/plugins", listPluginsHandler(plugins)),
+      HttpRouter.add("POST", "/api/xtwork/plugins/install", installPluginHandler(plugins)),
+      HttpRouter.add("GET", "/api/xtwork/plugins/context/search", contextSearchHandler(plugins)),
+      HttpRouter.add("POST", "/api/xtwork/plugins/context/resolve", contextResolveHandler(plugins)),
+      HttpRouter.add("GET", "/api/xtwork/plugins/approvals", listApprovalsHandler(plugins)),
+      HttpRouter.add(
+        "POST",
+        "/api/xtwork/plugins/approvals/:id/decide",
+        decideApprovalHandler(plugins),
+      ),
+      HttpRouter.add("GET", "/api/xtwork/plugins/audit", auditPluginsHandler(plugins)),
+      HttpRouter.add("GET", "/api/xtwork/plugins/events", eventsStreamHandler(plugins)),
+      HttpRouter.add("POST", "/api/xtwork/plugins/:id/enable", enablePluginHandler(plugins)),
+      HttpRouter.add("POST", "/api/xtwork/plugins/:id/folder", setFolderHandler(plugins)),
+      HttpRouter.add("POST", "/api/xtwork/plugins/:id/reload", reloadPluginHandler(plugins)),
+      HttpRouter.add("POST", "/api/xtwork/plugins/:id/view-call", viewCallHandler(plugins)),
+      HttpRouter.add("GET", "/api/xtwork/plugins/:id/view/:viewId", viewAssetHandler(plugins)),
+      HttpRouter.add("DELETE", "/api/xtwork/plugins/:id", uninstallPluginHandler(plugins)),
     ),
   ),
 );

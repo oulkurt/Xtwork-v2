@@ -69,7 +69,9 @@ export const imToolAllowed = (
   isProtected?: boolean,
 ) =>
   (isProtected ?? (threadId !== undefined && isImThread(threadId)))
-    ? (Object.hasOwn(schemas, tool) && (!listing || tool !== "im__native_policy")) || /^todo__[a-z]+$/u.test(tool)
+    ? (Object.hasOwn(schemas, tool) && (!listing || tool !== "im__native_policy")) ||
+      tool === "app__current_time" ||
+      /^todo__[a-z]+$/u.test(tool)
     : !tool.startsWith("im__");
 
 export async function runImTool(service: ToolService, execution: ImExecution, name: ToolName, args: BridgePayload, signal: AbortSignal) {

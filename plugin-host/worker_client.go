@@ -8,14 +8,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/oulkurt/Xtwork-v2/plugin-host/internal/protocol"
 )
 
-// The host processes one request at a time. While a worker handles a request,
-// it can call back for its own storage capabilities over the same connection.
 type workerClient struct {
 	cmd       *exec.Cmd
 	input     io.WriteCloser
@@ -24,12 +23,13 @@ type workerClient struct {
 	reader    *protocol.Reader
 	writer    *protocol.Writer
 	plugin    *pluginEntry
+	host      *host
 	outSeq    protocol.Sequence
 	inSeq     protocol.Sequence
 	requestID uint64
 }
 
-func startWorker(ctx context.Context, executable string, codec *protocol.Codec, plugin *pluginEntry) (_ *workerClient, resultErr error) {
+func startWorker(ctx context.Context, executable string, codec *protocol.Codec, plugin *pluginEntry, h *host) (_ *workerClient, resultErr error) {
 	dir, err := os.MkdirTemp("", "xtwork-plugin-")
 	if err != nil {
 		return nil, err
@@ -59,7 +59,7 @@ func startWorker(ctx context.Context, executable string, codec *protocol.Codec, 
 	}
 	worker := &workerClient{
 		cmd: cmd, input: input, workDir: dir,
-		codec: codec, plugin: plugin,
+		codec: codec, plugin: plugin, host: h,
 		reader: protocol.NewReader(output), writer: protocol.NewWriter(input),
 	}
 	defer func() {
@@ -85,14 +85,33 @@ func startWorker(ctx context.Context, executable string, codec *protocol.Codec, 
 }
 
 func (w *workerClient) close() {
+	if w == nil {
+		return
+	}
 	_ = w.input.Close()
-	_ = w.cmd.Process.Kill()
+	if w.cmd.Process != nil {
+		_ = w.cmd.Process.Kill()
+	}
 	_ = w.cmd.Wait()
 	_ = os.RemoveAll(w.workDir)
 }
 
+func invokeTimeoutFor(req protocol.PluginInvokeRequest) time.Duration {
+	switch req.Kind {
+	case "context":
+		if req.Name == "suggest" {
+			return 3 * time.Second
+		}
+		return 8 * time.Second
+	case "view":
+		return 15 * time.Second
+	default:
+		return 35 * time.Second
+	}
+}
+
 func (w *workerClient) invoke(ctx context.Context, req protocol.PluginInvokeRequest) (json.RawMessage, error) {
-	value, err := w.request(ctx, 35*time.Second, "plugin.invoke", req)
+	value, err := w.request(ctx, invokeTimeoutFor(req), "plugin.invoke", req)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +125,11 @@ func (w *workerClient) invoke(ctx context.Context, req protocol.PluginInvokeRequ
 func (w *workerClient) request(ctx context.Context, timeout time.Duration, method string, payload any) (any, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	stop := context.AfterFunc(ctx, func() { _ = w.cmd.Process.Kill() })
+	stop := context.AfterFunc(ctx, func() {
+		if w.cmd.Process != nil {
+			_ = w.cmd.Process.Kill()
+		}
+	})
 	defer stop()
 	w.requestID++
 	id := "h-r" + strconv.FormatUint(w.requestID, 10)
@@ -149,7 +172,6 @@ func (w *workerClient) request(ctx context.Context, timeout time.Duration, metho
 				return nil, err
 			}
 		case protocol.KindEvent, protocol.KindCancel:
-			// Worker diagnostics and canceled capability calls need no response.
 		}
 	}
 }
@@ -168,11 +190,54 @@ func (w *workerClient) send(ctx context.Context, envelope protocol.Envelope, pay
 func (w *workerClient) capability(ctx context.Context, message *protocol.Message) error {
 	call := message.Payload.(*protocol.CapabilityCallRequest)
 	envelope := protocol.Envelope{Kind: protocol.KindResponse, ID: message.Envelope.ID, Method: "capability.call"}
-	if call.Capability != "storage" || w.plugin.storage == nil {
-		envelope.Error = wireError(protocol.CodeCapabilityDenied)
-		return w.send(ctx, envelope, nil)
+	var (
+		value   json.RawMessage
+		failure *protocol.Error
+	)
+	switch call.Capability {
+	case "storage":
+		if !slices.Contains(w.plugin.load.Capabilities, "storage") || w.plugin.storage == nil {
+			failure = wireError(protocol.CodeCapabilityDenied)
+		} else {
+			var res []byte
+			res, failure = w.plugin.storage.call(call.Method, call.Params)
+			value = res
+		}
+	case "schedule":
+		if !slices.Contains(w.plugin.load.Capabilities, "schedule") || w.plugin.schedule == nil {
+			failure = wireError(protocol.CodeCapabilityDenied)
+		} else {
+			var res []byte
+			res, failure = w.plugin.schedule.call(call.Method, call.Params)
+			value = res
+		}
+	case "notify":
+		if !slices.Contains(w.plugin.load.Capabilities, "notify") || w.plugin.notify == nil {
+			failure = wireError(protocol.CodeCapabilityDenied)
+		} else {
+			var res []byte
+			res, failure = w.plugin.notify.call(call.Method, call.Params)
+			value = res
+		}
+	case "fs.folder":
+		if !slices.Contains(w.plugin.load.Capabilities, "fs.folder") || w.plugin.folder == nil {
+			failure = wireError(protocol.CodeCapabilityDenied)
+		} else {
+			var res []byte
+			res, failure = w.plugin.folder.call(call.Method, call.Params, w.plugin.activeCallApproved)
+			value = res
+		}
+	case "views":
+		if !w.plugin.load.View || call.Method != "notify" || w.host == nil {
+			failure = wireError(protocol.CodeCapabilityDenied)
+		} else {
+			var res []byte
+			res, failure = w.host.handleViewsNotify(w.plugin.load.PluginID, call.Params)
+			value = res
+		}
+	default:
+		failure = wireError(protocol.CodeCapabilityDenied)
 	}
-	value, failure := w.plugin.storage.call(call.Method, call.Params)
 	if failure != nil {
 		envelope.Error = failure
 		return w.send(ctx, envelope, nil)

@@ -8,7 +8,22 @@ describe("XtworkImMcp policy exposure", () => {
     expect(imToolAllowed("local-thread", "im__reply", true)).toBe(false);
   });
 
-  it("keeps todo tools available for scoped records", () => {
+  it("keeps todo tools and app__current_time available in IM threads", () => {
     expect(imToolAllowed("xtwork-im-group-thread", "todo__list", true)).toBe(true);
+    expect(imToolAllowed("xtwork-im-group-thread", "app__current_time", true)).toBe(true);
+    expect(imToolAllowed("xtwork-im-group-thread", "app__current_time", false)).toBe(true);
+    expect(imToolAllowed("local-thread", "app__current_time", true)).toBe(true);
+  });
+
+  it("disallows calendar and obsidian plugin tools in protected/IM threads", () => {
+    expect(imToolAllowed("xtwork-im-dm-thread", "calendar__create", true)).toBe(false);
+    expect(imToolAllowed("xtwork-im-group-thread", "calendar__list", false)).toBe(false);
+    expect(imToolAllowed("xtwork-im-dm-thread", "obsidian__search", true)).toBe(false);
+    expect(imToolAllowed("xtwork-im-group-thread", "obsidian__read", false)).toBe(false);
+    expect(imToolAllowed("xtwork-im-group-thread", "obsidian__write", false)).toBe(false);
+    expect(imToolAllowed("local-thread", "calendar__create", true, true)).toBe(false);
+    expect(imToolAllowed("local-thread", "obsidian__write", false, true)).toBe(false);
+    expect(imToolAllowed("local-thread", "calendar__create", true, false)).toBe(true);
+    expect(imToolAllowed("local-thread", "obsidian__read", true, false)).toBe(true);
   });
 });

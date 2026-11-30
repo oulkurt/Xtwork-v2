@@ -1,0 +1,121 @@
+{
+  "id": "obsidian",
+  "name": "Obsidian 笔记",
+  "version": "1.0.0",
+  "api": 2,
+  "kind": "functional",
+  "description": "检索、阅读和确认写入本地 Obsidian 笔记库。",
+  "icon": "book-open",
+  "worker": "worker.js",
+  "capabilities": [
+    "storage",
+    "agent.tools",
+    "fs.folder",
+    "context"
+  ],
+  "contributes": {
+    "tools": [
+      {
+        "name": "search",
+        "title": "搜索笔记",
+        "description": "Search markdown notes inside the connected Obsidian vault by filename or content.",
+        "readOnly": true,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Keyword or phrase to search in note filenames and contents."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 10,
+              "description": "Maximum number of matches to return."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "query"
+          ]
+        },
+        "confirm": false
+      },
+      {
+        "name": "read",
+        "title": "读取笔记",
+        "description": "Read a markdown note from the connected Obsidian vault by relative path, capped at 8000 characters.",
+        "readOnly": true,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "description": "Relative path of the note inside the Obsidian vault."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ]
+        },
+        "confirm": false
+      },
+      {
+        "name": "write",
+        "title": "写入笔记",
+        "description": "Write updated content to a markdown note in the connected Obsidian vault using optimistic SHA-256 conflict detection.",
+        "surface": "chip",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "description": "Relative path of the note inside the Obsidian vault."
+            },
+            "content": {
+              "type": "string",
+              "maxLength": 200000,
+              "description": "Full updated markdown content to write."
+            },
+            "expectedSha256": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "SHA-256 digest returned by obsidian__read to guard against concurrent edits."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "content",
+            "expectedSha256"
+          ]
+        },
+        "confirm": true
+      }
+    ],
+    "contextKinds": [
+      {
+        "kind": "obsidian-note",
+        "label": "笔记",
+        "mentionable": true
+      }
+    ],
+    "views": [
+      {
+        "id": "obsidian",
+        "title": "Obsidian 笔记",
+        "placement": "panel",
+        "entry": "ui/obsidian.html"
+      }
+    ]
+  }
+}

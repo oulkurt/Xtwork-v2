@@ -162,8 +162,8 @@ func (d *Desktop) InstallUpdate(expectedVersion string) updateActionResult {
 }
 
 func (d *Desktop) emitUpdateState(state updateState) {
-	if d.window != nil {
-		_ = updateEvent.Emit(d.window, state)
+	if win := d.currentWindow(); win != nil {
+		_ = updateEvent.Emit(win, state)
 	}
 }
 

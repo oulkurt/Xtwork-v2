@@ -260,6 +260,15 @@ func (b *backend) bearerToken(ctx context.Context) (string, error) {
 	return session.Token, nil
 }
 
+func (b *backend) invalidateToken(token string) {
+	b.authMu.Lock()
+	defer b.authMu.Unlock()
+	if b.token == token {
+		b.token = ""
+		b.expiresAt = time.Time{}
+	}
+}
+
 func bootstrapToken(secret string, now time.Time) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	fmt.Fprintf(mac, "t3-desktop-bootstrap:%d", now.Unix()/(12*60*60))

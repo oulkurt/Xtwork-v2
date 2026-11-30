@@ -35,9 +35,16 @@ type Manifest struct {
 	Contributes  Contributions `json:"contributes"`
 }
 type Contributions struct {
-	Tools []Tool `json:"tools"`
-	Views []View `json:"views"`
-	Theme *Theme `json:"theme"`
+	Tools        []Tool        `json:"tools"`
+	Views        []View        `json:"views"`
+	ContextKinds []ContextKind `json:"contextKinds"`
+	Theme        *Theme        `json:"theme"`
+}
+
+type ContextKind struct {
+	Kind        string `json:"kind"`
+	Label       string `json:"label"`
+	Mentionable bool   `json:"mentionable"`
 }
 
 type Theme struct {
@@ -50,6 +57,8 @@ type Tool struct {
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
 	Confirm     bool            `json:"confirm"`
+	ReadOnly    bool            `json:"readOnly"`
+	Surface     string          `json:"surface"`
 }
 type View struct {
 	ID        string `json:"id"`
@@ -279,10 +288,36 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 			problems.add("plugin.json", base+"/entry", "View entry file is missing or invalid.")
 		}
 	}
+	if len(result.Contributes.ContextKinds) > 0 && !contains(result.Capabilities, "context") {
+		problems.add("plugin.json", "/capabilities", "Context kinds require context capability.")
+	}
+	contextKindsSeen := map[string]bool{}
+	for i, ck := range result.Contributes.ContextKinds {
+		base := fmt.Sprintf("/contributes/contextKinds/%d", i)
+		if isBuiltinContextKind(ck.Kind) {
+			problems.add("plugin.json", base+"/kind", "Context kind collides with a built-in kind.")
+		}
+		if ck.Kind != result.ID && !strings.HasPrefix(ck.Kind, result.ID+"-") {
+			problems.add("plugin.json", base+"/kind", "Context kind must equal plugin id or start with plugin id and '-'.")
+		}
+		if contextKindsSeen[ck.Kind] {
+			problems.add("plugin.json", base+"/kind", "Duplicate context kind.")
+		}
+		contextKindsSeen[ck.Kind] = true
+	}
 	if err := problems.err(); err != nil {
 		return Manifest{}, err
 	}
 	return result, nil
+}
+
+func isBuiltinContextKind(kind string) bool {
+	switch kind {
+	case "image", "file", "terminal", "element", "preview-annotation", "review-comment", "mention", "skill", "thread", "environment", "response":
+		return true
+	default:
+		return false
+	}
 }
 func requireFile(fsys fs.FS, name string) error {
 	if !fs.ValidPath(name) || strings.Contains(name, "\\") || path.Clean(name) != name {
