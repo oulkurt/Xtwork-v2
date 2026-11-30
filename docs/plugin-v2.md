@@ -1,51 +1,70 @@
-# 插件 v2 第一阶段
+# 插件 v2 运行时与管理界面
 
-插件 v2 使用一个 `plugin.json` 目录格式和两条运行轨道。
+插件 v2 使用统一目录格式（`plugin.json`）与功能/外观双轨执行，并已接入 M2 插件运行时能力与 `/settings/plugins` 管理页。
 
-## 功能插件
+## `api: 2` 清单与双轨模型
 
-`kind: "functional"` 的插件进入 Go `plugin-host` 的功能注册表。它可以声明 worker、能力、工具和视图。工具继续通过已有的 moejs worker 和 MCP 通路执行，插件存储按插件 ID 隔离。
+`plugin-host/protocol/v2/plugin-manifest.schema.json` 以 `kind` 作为强判别键：
 
-功能插件在宿主快照中返回 `kind`、能力、工具和视图状态。worker 仍按需启动，外观插件不会进入这个路径。
+- **`kind: "functional"`**：声明 `worker`、`capabilities`（`storage`、`agent.tools`、`notify`、`schedule`、`usage.read`、`fs.folder`、`context`）及 `contributes`（`tools`、`views`、`contextKinds`）。
+  - `contributes.tools[]` 支持 `confirm`、`readOnly` 与 `surface: "chip"`（写入类工具在对话时间线显示结构化回执）。
+  - `contributes.contextKinds[]` 声明 `kind`、`label` 与 `mentionable`，用于 `@` 上下文检索与引用。
+- **`kind: "appearance"`**：禁止 `worker`、功能能力与工具/视图贡献，只允许静态 `contributes.theme`（`id` 与最多 64 个合法 token）。外观插件不启动 worker、不创建 iframe、不执行 JavaScript 或任意 CSS。
 
-## 外观插件
+## Go 插件宿主（`plugin-host/`）
 
-`kind: "appearance"` 的插件不启动 worker。Go 宿主只登记它的主题 ID 和 token 快照，`plugins.list` 返回静态信息供 Web 侧使用。
+### 注册表与权限再确认（`registry.go`、`host.go`）
 
-Web 侧 `applyAppearancePluginTheme` 只接受共享主题角色和合法主题颜色，通过声明式图层栈叠加到现有 `--app-theme-*` 变量并保持 `data-xtwork-theme-tokens` 激活、剥离内置窗口渐变，同时同步浏览器/壳层底色。未知角色或非法颜色会被拒绝；幂等清理函数只移除自身插件层并按当前最新基础主题与剩余插件重新投影。
+- **持久化注册表**：`<dataDir>/registry.json` 记录各插件的 `pluginId`、`source`、`sourceDir`、`enabled`、`revision`、`grantedCapabilities` 与 `folderPath`。
+- **默认启用策略**：内置功能插件预授予除 `fs.folder` 外的声明能力；声明 `fs.folder` 的插件（如 `obsidian`）在未选定目录前保持停用与未授予 `fs.folder`。本地插件默认不预授任何能力。
+- **能力再确认**：`plugins.setEnabled` / `plugins.install` 校验 `grantedCapabilities` 与当前清单能力的差集（`pendingCapabilities`）。存在未授予能力时返回 `capabilities_changed`（HTTP 409）并在错误详情携带 `pendingCapabilities`，须显式传入 `approveCapabilities: true` 才会启用。
 
-外观插件没有 iframe、JavaScript、HTML 或任意 CSS 注入入口。
+### 宿主能力与生命周期
 
-## 功能插件模态视图
+| 模块 | 实现文件 | 行为与约束 |
+|---|---|---|
+| 目录沙箱 | `plugin-host/folder.go` | 使用 `os.OpenRoot` 约束在授权目录内并拒绝符号链接逃逸；单文件读写上限 256 KiB；`write` 必须带 `approved: true` 与 `expectedSha256` 条件校验，冲突返回 `{ written: false, currentSha256, path }` |
+| 定时回调 | `plugin-host/schedule.go` | 状态持久化在 `<dataDir>/<id>/schedules.json`（每插件最多 256 条）；支持 IANA 时区 `daily` / `weekly` / `monthly` 重复周期，重启后补发最近 7 天内错过的任务 |
+| 系统通知 | `plugin-host/notify.go`、`shell/notifications.go` | 按每分钟 10 条滑动窗口限流（超限返回 `quota_exceeded`），发射 `server.notify` 事件；`shell/notifications.go` 后台 SSE 监听 `/api/xtwork/plugins/events` 的 `plugin.notify` 帧，按通知 `id` LRU 去重（1024 条）后调用 `mygo.NewNotification` 投递系统通知 |
+| 视图资源 | `plugin-host/host.go` | `views.asset` 通过 `os.OpenRoot` 读取插件 `ui/` 目录下静态资源，阻止目录逃逸与符号链接，返回 `contentType` 与 `bodyBase64` |
+| 上下文桥 | `plugin-host/host.go` | 提供 `context.search`、`context.resolve` 与 `context.suggest`；支持对声明 `context` 能力与 `contextKinds` 的已启用插件按 `kind` / `pluginId` 检索和解析 |
+| 本地生命周期 | `plugin-host/registry.go`、`host.go` | `plugins.install` / `plugins.reload` 先拷贝并校验到 `installed/.staging-*`，通过后原子替换目标目录（`swapDirectoryAtomic` + `.backup-*` 回滚），启动时清理遗留 `.staging-*` / `.backup-*`；`plugins.uninstall` 支持 `deleteData` 且禁止卸载内置插件 |
+| 审计日志 | `plugin-host/audit.go` | 记录工具调用、上下文解析、通知等事件至 `<dataDir>/audit.jsonl`（单文件 1 MiB 压缩轮转，内存保留最近 1000 条），通过 `plugins.audit` 查询（最多 500 条） |
+| 进程监管 | `plugin-host/host.go` | worker 按需启动并在空闲 5 分钟后自动回收（`defaultIdleTimeout`）；10 分钟内连续崩溃 5 次触发熔断并标记为 `failed`（禁用或重载后重置计数） |
 
-`PluginModalHost` 基于现有 `AppRouteModal`，使用相同的遮罩、Esc、焦点回收和关闭按钮。它只允许一个插件模态视图处于活动状态，并把内容放在工作区顶部工具栏的安全区下面。内置待办面板已经切换到这个承载层，因此关闭按钮不会和桌面侧栏按钮重叠。
+## 服务端插件桥与隔离（`overlay/files/apps/server/src/`）
 
-## 插件列表请求
+- **进程与事件桥（`XtworkPluginHost.ts`）**：通过 stdio JSONL 监管 `plugin-host`，转发 `server.notify`、`server.viewsNotify`、`server.snapshotChanged` 异步事件。
+- **会话 MCP 桥（`XtworkPluginMcp.ts`）**：
+  - 内置只读时间工具 `app__current_time`，返回本机当前日期、时间、星期、IANA 时区与 UTC 偏移。
+  - 动态同步已启用工具列表并发送 `notifications/tools/list_changed`，配合 `visibilityLayer` 隐藏已停用或未加载插件的工具。
+  - 声明 `confirm: true` 或触发受保护规则的工具调用在执行前挂起等待批准：桌面对话走 `XtworkPluginApprovals`（180 秒超时，前端 `PluginApprovalBanner` 审批）；IM 或受保护线程走 `XtworkIm.approvals.require`。
+- **IM/受保护线程隔离（`XtworkImMcp.ts`）**：`imToolAllowed` 执行 fail-closed 策略，受保护线程仅允许 `im__*`（列表时隐藏 `im__native_policy`）、`app__current_time` 与 `todo__*`；`calendar__*` 与 `obsidian__*` 在 IM/受保护线程中不可见且禁止调用。
+- **HTTP 控制面与 SSE（`XtworkPluginService.ts`）**：
+  - 保留向后兼容路由 `/api/xtwork/todo`（`GET`/`POST`/`PATCH`/`DELETE`）。
+  - 挂载 `/api/xtwork/plugins`、`POST /api/xtwork/plugins/install`、`GET /api/xtwork/plugins/context/search`、`POST /api/xtwork/plugins/context/resolve`、`GET /api/xtwork/plugins/approvals`、`POST /api/xtwork/plugins/approvals/:id/decide`、`GET /api/xtwork/plugins/audit`、`GET /api/xtwork/plugins/events`（SSE，25 秒心跳）、`POST /api/xtwork/plugins/:id/enable`、`POST /api/xtwork/plugins/:id/folder`、`POST /api/xtwork/plugins/:id/reload`、`POST /api/xtwork/plugins/:id/view-call`、`GET /api/xtwork/plugins/:id/view/:viewId`、`DELETE /api/xtwork/plugins/:id`。
+  - 视图 HTML 响应强制携带严格 CSP（`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`）；写接口与上下文解析要求 `desktop-bootstrap` 会话主体及操作权限。
 
-插件宿主的 JSONL 请求 `plugins.list` 返回统一快照。功能插件和外观插件都包含 `pluginId`、`name`、`version`、`kind` 和 `state`。功能插件额外返回 `capabilities`、`tools`、`view`，外观插件额外返回 `theme`。
+## Web UI 与 `/settings/plugins`（`overlay/files/apps/web/src/`）
 
-## 验证
+- **视图与槽位**：`PluginSidebarSlots` 动态展示所有已启用且含 `panel` 视图的插件入口并挂载 `PluginModalHost`（基于 `AppRouteModal` 单活跃模态承载）；`PluginViewFrame` 通过不透明源 iframe 与 `xtwork:plugin-view` `postMessage` RPC 协议转发 `hello`、`call` 与 `pickFolder`，并响应 `xtwork:plugin-views-notify` 刷新视图。
+- **对话回执与审批**：`PluginActionReceipt` 统一渲染 `todo__create`、`calendar__create` 与 `obsidian__write` 的结构化回执，支持跳转对应面板及条件撤销（仅在记录未被修改时删除）；`PluginApprovalBanner` 在桌面对话底部内联展示 `XtworkPluginApprovals` 待审批请求并提交批准或拒绝。
+- **上下文引用与主题同步**：`usePluginMentions` + `pluginContext` + `PluginContextChip` 将所有已启用插件的 `@` 候选项接入输入框，解析载荷执行单条 8,000 字符（`MAX_PLUGIN_CONTEXT_ITEM_CHARS`）与单消息合计 24,000 字符（`MAX_PLUGIN_CONTEXT_TOTAL_CHARS`）预算截断；`PluginRuntimeSync` 监听 `/api/xtwork/plugins/events` SSE 并在启用/停用外观插件时实时调用 `applyAppearancePluginTheme` 同步主题层与上下文类型。
+- **插件设置页（`routes/_chat.settings.plugins.tsx`、`XtworkPluginsSettings.tsx`）**：提供功能插件开关、权限再确认弹窗（展示 `pendingCapabilities`）、文件夹权限选择器与云端模型出站隐私说明、外观插件色板预览与开关、近期调用审计记录，以及开发者模式下的本地插件安装/重载/卸载（含可选「同时删除插件数据」）。
+
+## 验证状态
+
+本分支已完成以下自动化验证（真机打包环境下的 macOS/Windows 系统通知、目录选择器与睡眠唤醒补发端到端人工验收仍待执行）：
 
 ```sh
 cd plugin-host
-go test ./...
 go vet ./...
+go test -race ./...
 ```
-
-前端主题应用器的测试在生成的 T3 worktree 中运行：
 
 ```sh
-cd apps/web
-bunx vp test run --project unit src/appearancePlugin.test.ts
+cd shell
+go test ./...
 ```
 
-待办面板和模态承载的浏览器验证：
-
-```sh
-cd apps/web
-bunx vp test run --project browser src/components/plugins/TodoPanel.browser.test.tsx src/components/AppRouteModal.browser.test.tsx
-```
-
-## 当前范围
-
-第一阶段已经完成静态注册和应用边界。插件目录安装、Reload、能力重新授权和主题管理页面仍由后续 PR 接入。远程安装、市场、自动升级回滚和动态视觉挂件不在本阶段。
+服务端与 Web 单元/浏览器测试位于 `overlay/files/apps/server/src/mcp/XtworkPlugin*.test.ts`、`overlay/files/apps/server/src/im/XtworkImMcp.test.ts` 与 `overlay/files/apps/web/src/components/plugins/*.test.ts(x)` / `XtworkPluginsSettings.browser.test.tsx`，由 `scripts/prepare.mjs` 叠加至 `.build/t3code/` 后运行。

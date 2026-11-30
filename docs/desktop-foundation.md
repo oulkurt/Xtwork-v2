@@ -55,13 +55,13 @@ cd im-bridge && npm test
 
 工具型插件的当前范围、重试幂等规则和验证命令见 [工具型插件](plugin-tools.md)。
 
-待办的 worker 和加载逻辑来自旧 xtwork 的 moejs 插件运行时。T3 启动独立 Go 宿主，经 JSONL 查询和调用工具。Pi 会话通过 T3 注入的 MCP 扩展发现 `todo__create`、`todo__list`、`todo__update`、`todo__complete` 和 `todo__delete`。侧栏的「待办」面板经同一宿主读取和修改待办。面板在不透明源 iframe 中运行，宿主页面转发固定的读写消息。
+待办（`todo`）、日程（`calendar`）和 Obsidian 笔记（`obsidian`）均以 `api: 2` 功能插件接入 Go 宿主与 moejs worker。T3 启动独立 Go 宿主，经 JSONL 查询和调用工具；Pi 会话通过 T3 注入的 MCP 扩展发现 `app__current_time` 与已启用插件的工具。侧栏插件槽位（`PluginSidebarSlots`）经同一宿主打开沙箱 iframe 面板，`/settings/plugins` 提供插件开关、权限再确认、vault 目录选择与隐私说明、外观插件切换、近期调用记录和开发者本地插件管理。
 
-验证时在对话里说「记一条待办：周五前发季度报告」，对话会显示待办操作回执。通过回执打开面板或撤销，再打开「待办」查看结果，重开应用再检查一次。输入 @ 搜索待办标题，可以把待办引用到下一条消息。可通过 `XTWORK_PLUGINS_DISABLED=todo` 验证禁用状态。日程、Obsidian 和其它插件后续按工具、界面的顺序接入。
+验证时可在对话里创建待办（含提醒）或日程，对话会显示 `PluginActionReceipt` 操作回执与撤销；连接本地 Obsidian vault 后可通过 `@` 检索引用笔记或经 `PluginApprovalBanner` 显式确认后条件写入。可通过 `XTWORK_PLUGINS_DISABLED=todo` 验证禁用状态。
 
-这一版支持创建、筛选、编辑、完成和删除。聊天创建的记录带对话来源。待办面板每次读取一页，可以用「加载更多」查看后续记录。提醒留待对应插件能力接入。
+待办和日程均支持创建、筛选、编辑、删除与到期系统通知提醒（7 天内错过重启补发）。
 
-待办面板允许 iframe 触发表单提交事件，以支持回车新增和保存编辑。面板的 CSP 禁止原生表单提交，实际写入通过宿主页面转发。
+插件面板允许 iframe 通过 `xtwork:plugin-view` `postMessage` 协议转发调用；面板的 CSP 禁止原生表单提交，实际读写由宿主页面转交 `/api/xtwork/plugins/*`。
 
 可用 Magpie 的 DeepSeek 线路自动验收。脚本启动独立 T3 实例，由默认 Pi 创建一条待办，验证请求去重键。重启服务后在原对话里查回这条待办，并检查退出时子进程回收。
 
