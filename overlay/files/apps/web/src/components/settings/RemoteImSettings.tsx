@@ -378,10 +378,9 @@ export function RemoteImSettings() {
         if (!controller.signal.aborted) {
           setError(cause instanceof Error ? cause.message : "远程连接暂不可用。");
         }
-      } finally {
-        if (!controller.signal.aborted) {
-          timer = setTimeout(() => void poll(), pollIntervalRef.current);
-        }
+      }
+      if (!controller.signal.aborted) {
+        timer = setTimeout(() => void poll(), pollIntervalRef.current);
       }
     };
     void poll();
@@ -401,23 +400,31 @@ export function RemoteImSettings() {
     } else {
       setError("");
     }
+    const cleanupAction = () => {
+      activeActionsRef.current.delete(actionToken);
+      setBusy(activeActionsRef.current.size > 0);
+    };
     try {
       await action();
       appliedSnapshotSeqRef.current = ++snapshotSeqRef.current;
-      if (scopedPlatform && startGen !== startGenRef.current[scopedPlatform]) return;
+      if (scopedPlatform && startGen !== startGenRef.current[scopedPlatform]) {
+        cleanupAction();
+        return;
+      }
       await refresh();
     } catch (cause) {
-      if (scopedPlatform && startGen !== startGenRef.current[scopedPlatform]) return;
+      if (scopedPlatform && startGen !== startGenRef.current[scopedPlatform]) {
+        cleanupAction();
+        return;
+      }
       const message = cause instanceof Error ? cause.message : "操作失败，请重试。";
       if (scopedPlatform) {
         setCardErrors((current) => ({ ...current, [scopedPlatform]: message }));
       } else {
         setError(message);
       }
-    } finally {
-      activeActionsRef.current.delete(actionToken);
-      setBusy(activeActionsRef.current.size > 0);
     }
+    cleanupAction();
   }
 
   function cancelPendingSession(platform: Channel) {
@@ -450,6 +457,11 @@ export function RemoteImSettings() {
     setOnboardings((current) => ({ ...current, [platform]: { platform, state: "connecting" } }));
     return perform(async () => {
       let bound = false;
+      const cleanupUnbound = () => {
+        if (unboundStartsRef.current[platform] === generation) {
+          delete unboundStartsRef.current[platform];
+        }
+      };
       try {
         const value = await request("onboarding/start", {
           platform,
@@ -460,6 +472,7 @@ export function RemoteImSettings() {
         const returnedId = record ? tokenValue(record, "onboardingId", "sessionId", "id") : undefined;
         if (startGenRef.current[platform] !== generation) {
           if (returnedId) void request("onboarding/cancel", { sessionId: returnedId }).catch(() => undefined);
+          cleanupUnbound();
           return;
         }
         if (record) {
@@ -474,6 +487,7 @@ export function RemoteImSettings() {
           });
         }
       } catch (cause) {
+        cleanupUnbound();
         if (startGenRef.current[platform] !== generation) return;
         if (!bound) {
           const message = cause instanceof Error ? cause.message : "操作失败，请重试。";
@@ -484,11 +498,8 @@ export function RemoteImSettings() {
           });
         }
         throw cause;
-      } finally {
-        if (unboundStartsRef.current[platform] === generation) {
-          delete unboundStartsRef.current[platform];
-        }
       }
+      cleanupUnbound();
     }, platform);
   }
 

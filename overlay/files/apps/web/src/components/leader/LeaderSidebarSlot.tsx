@@ -272,15 +272,14 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
                 : "加载领航员列表失败。",
           );
         }
-      } finally {
-        inFlight = false;
-        if (!controller.signal.aborted) {
-          if (rerunRequested) {
-            rerunRequested = false;
-            void runFetch();
-          } else {
-            scheduleNext();
-          }
+      }
+      inFlight = false;
+      if (!controller.signal.aborted) {
+        if (rerunRequested) {
+          rerunRequested = false;
+          void runFetch();
+        } else {
+          scheduleNext();
         }
       }
     };
@@ -411,9 +410,8 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
             ? "Failed to open Navigator thread."
             : "打开领航员对话失败。",
       );
-    } finally {
-      setOpeningId(null);
     }
+    setOpeningId(null);
   }
 
   async function handleCreateSubmit(event: FormEvent) {
@@ -470,10 +468,9 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
           ? `Navigator created, but refreshing the list failed: ${refreshCause instanceof Error ? refreshCause.message : "unknown error"}`
           : `领航员已创建，但刷新列表失败：${refreshCause instanceof Error ? refreshCause.message : "未知错误"}`,
       );
-    } finally {
-      if (createSubmitEpochRef.current === submitEpoch) {
-        setSubmitting(false);
-      }
+    }
+    if (createSubmitEpochRef.current === submitEpoch) {
+      setSubmitting(false);
     }
 
     if (createdId && createSubmitEpochRef.current === submitEpoch) {

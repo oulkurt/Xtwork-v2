@@ -329,9 +329,8 @@ export function XtworkProviderProvisioningSection({
           ? cause.message
           : t("启动安装失败，请稍后重试。", "Could not start installation."),
       );
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   };
 
   const handleCancel = async () => {
@@ -345,9 +344,8 @@ export function XtworkProviderProvisioningSection({
       setStatus(nextState);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("取消安装失败。", "Could not cancel."));
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   };
 
   const handleUninstall = async () => {
@@ -371,9 +369,8 @@ export function XtworkProviderProvisioningSection({
       onProvisioned?.();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("卸载失败。", "Could not uninstall."));
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   };
 
   const option = plan?.selectedOption;

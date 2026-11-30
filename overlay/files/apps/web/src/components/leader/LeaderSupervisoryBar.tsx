@@ -304,10 +304,24 @@ export function LeaderSupervisoryBar({
         clearTimeout(timer);
         timer = undefined;
       }
+      const finishSync = () => {
+        inFlight = false;
+        if (!controller.signal.aborted) {
+          if (rerunRequested) {
+            rerunRequested = false;
+            void runSync();
+          } else {
+            scheduleNext();
+          }
+        }
+      };
       inFlight = true;
       try {
         const listRes = await leaderRequest<{ leaders?: LeaderListItem[] }>("leaders", undefined, controller.signal);
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted) {
+          finishSync();
+          return;
+        }
         const list = Array.isArray(listRes.leaders) ? listRes.leaders : [];
         setAllLeaders(list);
         const match = list.find((item) => item.leader.pinnedThreadId === threadId);
@@ -316,6 +330,7 @@ export function LeaderSupervisoryBar({
           setOverview(null);
           setLoadedThreadId(null);
           setLoadError("");
+          finishSync();
           return;
         }
         setMatchedLeaderId(match.leader.id);
@@ -344,17 +359,8 @@ export function LeaderSupervisoryBar({
                 : "加载领航员控制栏失败。",
           );
         }
-      } finally {
-        inFlight = false;
-        if (!controller.signal.aborted) {
-          if (rerunRequested) {
-            rerunRequested = false;
-            void runSync();
-          } else {
-            scheduleNext();
-          }
-        }
       }
+      finishSync();
     };
 
     const onChanged = () => {
@@ -624,9 +630,8 @@ export function LeaderSupervisoryBar({
           ? `Action succeeded, but refreshing status failed: ${refreshCause instanceof Error ? refreshCause.message : "please retry."}`
           : `操作已生效，但刷新状态失败：${refreshCause instanceof Error ? refreshCause.message : "请稍后重试。"}`,
       );
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   }
 
   async function handleSaveConfig(event: FormEvent) {
@@ -744,9 +749,8 @@ export function LeaderSupervisoryBar({
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : isEn ? "Failed to archive Navigator." : "归档领航员失败。");
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   }
 
   async function handleCopyDiagnostics() {
