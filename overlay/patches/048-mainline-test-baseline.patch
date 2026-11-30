@@ -240,7 +240,7 @@ index 349294ba..a372b811 100644
          }),
        );
 diff --git a/apps/server/src/provider/agentContextBudget.json b/apps/server/src/provider/agentContextBudget.json
-index 9f57022d..ffa2f04b 100644
+index 9f57022d..83523ab2 100644
 --- a/apps/server/src/provider/agentContextBudget.json
 +++ b/apps/server/src/provider/agentContextBudget.json
 @@ -1,5 +1,5 @@
@@ -248,7 +248,7 @@ index 9f57022d..ffa2f04b 100644
    "claudeSystemAppendBytes": 6066,
    "codexAdditionalContextBytes": 7461,
 -  "mcpToolListJsonBytes": 52191
-+  "mcpToolListJsonBytes": 52200
++  "mcpToolListJsonBytes": 52413
  }
 diff --git a/apps/server/src/pullRequest/PullRequestService.test.ts b/apps/server/src/pullRequest/PullRequestService.test.ts
 index 827acef8..0b96f921 100644
