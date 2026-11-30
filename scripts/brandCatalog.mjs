@@ -150,7 +150,7 @@ const USER_VISIBLE_BRAND_LEAKS = [
   "Checking Pi CLI availability",
   "Pi CLI (`pi`)",
   "Pi is disabled in",
-  "Pi default (",
+  "Pi default",
   "pi --mode rpc",
   'label: "Pi"',
   'label:"Pi"',

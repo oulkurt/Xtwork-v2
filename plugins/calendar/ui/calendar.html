@@ -8,8 +8,8 @@
     color-scheme: light dark;
     font: 13.5px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --bg: #ffffff;
-    --surface: #f6f6f7;
     --ink: #292929;
+    --surface: color-mix(in srgb, var(--ink) 5%, var(--bg));
     --muted: #686d76;
     --line: rgba(41, 41, 41, 0.12);
     --faint: rgba(41, 41, 41, 0.05);
@@ -22,8 +22,8 @@
   }
   :root[data-theme="dark"] {
     --bg: #232323;
-    --surface: #2b2b2e;
     --ink: #e4e4e4;
+    --surface: color-mix(in srgb, var(--ink) 6%, var(--bg));
     --muted: #a1a1aa;
     --line: rgba(255, 255, 255, 0.12);
     --faint: rgba(255, 255, 255, 0.06);
@@ -41,7 +41,7 @@
   input[type="checkbox"] { width: auto; }
   input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
   textarea { min-height: 70px; resize: vertical; }
-  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; font-size: 13px; transition: background-color 140ms ease, opacity 140ms ease; }
+  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; font-size: 13px; transition: opacity 140ms ease; }
   button:hover { background: var(--faint); }
   button:disabled { cursor: progress; opacity: .58; }
   .primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); font-weight: 500; }
@@ -50,7 +50,7 @@
   .filters { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
   .filters::-webkit-scrollbar { display: none; }
   .filters button { white-space: nowrap; border-color: transparent; color: var(--muted); padding: 5px 10px; font-size: 12.5px; }
-  .filters button[aria-pressed="true"] { color: var(--ink); background: var(--surface); border-color: var(--line); font-weight: 500; }
+  .filters button[aria-pressed="true"] { color: var(--ink); background: color-mix(in srgb, var(--accent) 16%, var(--bg)); border-color: color-mix(in srgb, var(--accent) 36%, transparent); font-weight: 550; }
   #status { margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   #status.error { color: var(--danger); }
   .day-group { margin-top: 14px; }
@@ -175,15 +175,15 @@
     }
     if (!tokens || typeof tokens !== "object") return;
     const rootStyle = document.documentElement.style;
-    const bg = tokens.card || tokens.background;
+    const isPlainColor = (v) => typeof v === "string" && v.length > 0 && !/gradient\(|url\(/i.test(v);
+    const bg = isPlainColor(tokens.card) ? tokens.card : isPlainColor(tokens.background) ? tokens.background : "";
     if (bg) rootStyle.setProperty("--bg", bg);
-    if (tokens.background) rootStyle.setProperty("--surface", tokens.background);
-    if (tokens.foreground) rootStyle.setProperty("--ink", tokens.foreground);
-    if (tokens.mutedForeground) rootStyle.setProperty("--muted", tokens.mutedForeground);
-    if (tokens.border) rootStyle.setProperty("--line", tokens.border);
-    if (tokens.primary) rootStyle.setProperty("--accent", tokens.primary);
-    if (tokens.primaryForeground) rootStyle.setProperty("--accent-fg", tokens.primaryForeground);
-    if (tokens.destructive) rootStyle.setProperty("--danger", tokens.destructive);
+    if (isPlainColor(tokens.foreground)) rootStyle.setProperty("--ink", tokens.foreground);
+    if (isPlainColor(tokens.mutedForeground)) rootStyle.setProperty("--muted", tokens.mutedForeground);
+    if (isPlainColor(tokens.border)) rootStyle.setProperty("--line", tokens.border);
+    if (isPlainColor(tokens.primary)) rootStyle.setProperty("--accent", tokens.primary);
+    if (isPlainColor(tokens.primaryForeground)) rootStyle.setProperty("--accent-fg", tokens.primaryForeground);
+    if (isPlainColor(tokens.destructive)) rootStyle.setProperty("--danger", tokens.destructive);
     if (tokens.radius) rootStyle.setProperty("--radius", tokens.radius);
   }
 

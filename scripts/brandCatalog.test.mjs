@@ -143,6 +143,7 @@ test("assertNoLeakedUserVisibleBrand rejects leaked server, prompt, SVG, and UI 
       'export const msg = "Allow access through T3 Connect with your T3 account.";\n',
       'export const svg = "M33.4509 93V47.56H15.5309V37H64.3309";\n',
       'export const pi = "Path to the Pi coding agent binary.";\n',
+      'export const piDefault = "Pi default";\n',
       'export const piLabel = { label: "Pi" };\n',
       'export const piSvg = "M165.29 165.29H517.36V400H400V517.36";\n',
     ]) {

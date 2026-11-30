@@ -65,6 +65,27 @@ export function readHostThemeTokens(): PluginHostThemeTokens {
   return tokens;
 }
 
+function withInitialHostTheme(rawHtml: string): string {
+  const theme = currentTheme();
+  const tokens = readHostThemeTokens();
+  const vars: string[] = [`color-scheme:${theme}`];
+  const isPlainColor = (v: string | undefined): v is string =>
+    Boolean(v && !/gradient\(|url\(/i.test(v));
+  const bg = isPlainColor(tokens.card) ? tokens.card : isPlainColor(tokens.background) ? tokens.background : undefined;
+  if (bg) vars.push(`--bg:${bg}`);
+  if (isPlainColor(tokens.foreground)) vars.push(`--ink:${tokens.foreground}`);
+  if (isPlainColor(tokens.mutedForeground)) vars.push(`--muted:${tokens.mutedForeground}`);
+  if (isPlainColor(tokens.border)) vars.push(`--line:${tokens.border}`);
+  if (isPlainColor(tokens.primary)) vars.push(`--accent:${tokens.primary}`);
+  if (isPlainColor(tokens.primaryForeground)) vars.push(`--accent-fg:${tokens.primaryForeground}`);
+  if (isPlainColor(tokens.destructive)) vars.push(`--danger:${tokens.destructive}`);
+  if (tokens.radius) vars.push(`--radius:${tokens.radius}`);
+  return rawHtml.replace(
+    /<html\b(?![^>]*data-theme=)/i,
+    `<html data-theme="${theme}" style="${vars.join(";").replaceAll('"', "'")}"`,
+  );
+}
+
 export function PluginViewFrame({
   pluginId,
   viewId,
@@ -233,7 +254,7 @@ export function PluginViewFrame({
       ref={iframeRef}
       title={title}
       sandbox="allow-scripts allow-forms"
-      srcDoc={html}
+      srcDoc={withInitialHostTheme(html)}
       className="min-h-0 w-full flex-1 border-0"
       onLoad={postThemeSync}
     />

@@ -342,6 +342,15 @@ index 86a8e63d..4a5b87ac 100644
    showInteractionModeToggle: false,
    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
    reportsContextWindow: true,
+@@ -70,7 +70,7 @@ const PI_DEFAULT_MODEL: ServerProviderModel = {
+ 
+ const PI_DEFAULT_MODEL: ServerProviderModel = {
+   slug: "default",
+-  name: "Pi default",
++  name: "小瞳 默认",
+   isCustom: false,
+   capabilities: EMPTY_PI_MODEL_CAPABILITIES,
+ };
 @@ -361,8 +361,8 @@ const describeUnavailablePiModel = Effect.fn("PiProviderStatus.describeUnavailab
      launchArgs: ReadonlyArray<string>,
      model: { readonly provider: string; readonly id: string },
@@ -620,3 +629,33 @@ index 591b1539..b3465847 100644
          providerSettingsForm: { clearWhenEmpty: "omit" },
        }),
      ),
+diff --git a/apps/web/src/components/settings/ProviderSettingsForm.tsx b/apps/web/src/components/settings/ProviderSettingsForm.tsx
+index 6848be47..6113a338 100644
+--- a/apps/web/src/components/settings/ProviderSettingsForm.tsx
++++ b/apps/web/src/components/settings/ProviderSettingsForm.tsx
+@@ -213,10 +213,10 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
+     msg("Leave blank to let T3 Code spawn the server when needed."),
+   ],
+   ["Stored separately on the host.", msg("Stored separately on the host.")],
+-  ["Path to the Pi coding agent binary.", msg("Path to the Pi coding agent binary.")],
++  ["Path to the 小瞳 Agent binary.", msg("Path to the 小瞳 Agent binary.")],
+   [
+-    "Additional CLI arguments passed to pi --mode rpc on session start.",
+-    msg("Additional CLI arguments passed to pi --mode rpc on session start."),
++    "Additional CLI arguments passed to 小瞳 Agent on session start.",
++    msg("Additional CLI arguments passed to 小瞳 Agent on session start."),
+   ],
+   [
+     "Scoped to one repository, project, or workspace. Create it in that item's Bitbucket settings.",
+diff --git a/apps/web/src/components/settings/providerStatus.ts b/apps/web/src/components/settings/providerStatus.ts
+index 36a31b0f..f7023b5e 100644
+--- a/apps/web/src/components/settings/providerStatus.ts
++++ b/apps/web/src/components/settings/providerStatus.ts
+@@ -33,6 +33,7 @@ export function providerAuthLabel(
+   resolve: MessageResolver = m,
+ ): string | undefined {
+   if (auth.type === "customEndpoint") return resolve(msg("Custom API endpoint"));
++  if (auth.type === "pi") return "小瞳 Agent";
+   return auth.label ?? auth.type;
+ }
+

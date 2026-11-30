@@ -8,8 +8,8 @@
     color-scheme: light dark;
     font: 13.5px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --bg: #ffffff;
-    --surface: #f6f6f7;
     --ink: #292929;
+    --surface: color-mix(in srgb, var(--ink) 5%, var(--bg));
     --muted: #686d76;
     --line: rgba(41, 41, 41, 0.12);
     --faint: rgba(41, 41, 41, 0.05);
@@ -24,8 +24,8 @@
   }
   :root[data-theme="dark"] {
     --bg: #232323;
-    --surface: #2b2b2e;
     --ink: #e4e4e4;
+    --surface: color-mix(in srgb, var(--ink) 6%, var(--bg));
     --muted: #a1a1aa;
     --line: rgba(255, 255, 255, 0.12);
     --faint: rgba(255, 255, 255, 0.06);
@@ -40,7 +40,7 @@
   input, button { box-sizing: border-box; font: inherit; border-radius: 8px; }
   input { min-width: 0; width: 100%; color: var(--ink); background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; font-size: 13px; }
   input:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
-  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; white-space: nowrap; font-size: 13px; transition: background-color 140ms ease, opacity 140ms ease; }
+  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; white-space: nowrap; font-size: 13px; transition: opacity 140ms ease; }
   button:hover { background: var(--faint); }
   button:disabled { cursor: progress; opacity: .58; }
   .primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); font-weight: 500; }
@@ -116,10 +116,7 @@
   </div>
 
   <div id="workspace" class="workspace" hidden>
-    <div>
-      <ul id="file-list" class="file-list" aria-label="笔记列表"></ul>
-      <div id="empty-list" class="empty-box" hidden>未找到匹配的 Markdown 笔记</div>
-    </div>
+    <ul id="file-list" class="file-list" aria-label="笔记列表"></ul>
     <article id="preview" class="preview-pane" aria-label="笔记预览" hidden>
       <header class="preview-header">
         <h2 id="preview-title" class="preview-title"></h2>
@@ -129,6 +126,7 @@
       <div id="preview-body" class="markdown-body"></div>
     </article>
   </div>
+  <div id="empty-list" class="empty-box" hidden>该目录下暂无可展示的 Markdown 笔记</div>
 
   <p id="privacy-foot" class="privacy-foot" hidden>
     出站提示：仅当你在对话中引用或检索笔记时，相关片段会随请求发送至当前云端模型服务商。
@@ -170,15 +168,15 @@
     }
     if (!tokens || typeof tokens !== "object") return;
     const rootStyle = document.documentElement.style;
-    const bg = tokens.card || tokens.background;
+    const isPlainColor = (v) => typeof v === "string" && v.length > 0 && !/gradient\(|url\(/i.test(v);
+    const bg = isPlainColor(tokens.card) ? tokens.card : isPlainColor(tokens.background) ? tokens.background : "";
     if (bg) rootStyle.setProperty("--bg", bg);
-    if (tokens.background) rootStyle.setProperty("--surface", tokens.background);
-    if (tokens.foreground) rootStyle.setProperty("--ink", tokens.foreground);
-    if (tokens.mutedForeground) rootStyle.setProperty("--muted", tokens.mutedForeground);
-    if (tokens.border) rootStyle.setProperty("--line", tokens.border);
-    if (tokens.primary) rootStyle.setProperty("--accent", tokens.primary);
-    if (tokens.primaryForeground) rootStyle.setProperty("--accent-fg", tokens.primaryForeground);
-    if (tokens.destructive) rootStyle.setProperty("--danger", tokens.destructive);
+    if (isPlainColor(tokens.foreground)) rootStyle.setProperty("--ink", tokens.foreground);
+    if (isPlainColor(tokens.mutedForeground)) rootStyle.setProperty("--muted", tokens.mutedForeground);
+    if (isPlainColor(tokens.border)) rootStyle.setProperty("--line", tokens.border);
+    if (isPlainColor(tokens.primary)) rootStyle.setProperty("--accent", tokens.primary);
+    if (isPlainColor(tokens.primaryForeground)) rootStyle.setProperty("--accent-fg", tokens.primaryForeground);
+    if (isPlainColor(tokens.destructive)) rootStyle.setProperty("--danger", tokens.destructive);
     if (tokens.radius) rootStyle.setProperty("--radius", tokens.radius);
   }
 
@@ -439,6 +437,10 @@
       li.append(btn);
       return li;
     }));
+    workspace.hidden = entries.length === 0;
+    emptyList.textContent = searchInput.value.trim()
+      ? "未找到匹配的 Markdown 笔记"
+      : "该目录下暂无 Markdown 笔记，请先在笔记库中添加 .md 文件";
     emptyList.hidden = entries.length !== 0;
   }
 
@@ -479,7 +481,7 @@
     } else {
       const res = await call("list", { prefix: "", limit: 200 });
       entries = res.entries || [];
-      setStatus(entries.length ? `共 ${entries.length} 篇笔记` : "该目录下暂无 Markdown 笔记");
+      setStatus(entries.length ? `共 ${entries.length} 篇笔记` : "已连接（0 篇笔记）");
     }
     renderFileList();
     if (selectedPath && !entries.some((e) => e.path === selectedPath)) {
@@ -502,6 +504,7 @@
     privacyFoot.hidden = true;
     searchRow.hidden = true;
     workspace.hidden = true;
+    emptyList.hidden = true;
     preview.hidden = true;
     emptyVault.hidden = false;
     setStatus("等待授权本地 Obsidian 笔记库");
