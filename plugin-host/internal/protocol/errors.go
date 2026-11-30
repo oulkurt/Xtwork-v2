@@ -21,6 +21,7 @@ const (
 	CodeCapabilityDenied      Code = "capability_denied"
 	CodeQuotaExceeded         Code = "quota_exceeded"
 	CodeFolderNotSelected     Code = "folder_not_selected"
+	CodeCapabilitiesChanged   Code = "capabilities_changed"
 	CodePluginError           Code = "plugin_error"
 )
 

@@ -189,7 +189,7 @@ func newWorker(p *peer, req *protocol.PluginLoadRequest) (*runtimeWorker, protoc
 		return nil, response, err
 	}
 	w := &runtimeWorker{peer: p, rt: rt, loop: loop, mod: mod}
-	if err = w.install(req.Capabilities); err != nil {
+	if err = w.install(req.Capabilities, req.View); err != nil {
 		return nil, response, err
 	}
 	ready := make(chan struct{})
@@ -273,7 +273,7 @@ func (w *runtimeWorker) describe(req *protocol.PluginLoadRequest) (protocol.Plug
 	for _, entry := range []struct {
 		name   string
 		target *bool
-	}{{"onView", &response.View}, {"onSchedule", &response.Schedule}} {
+	}{{"onView", &response.View}, {"onSchedule", &response.Schedule}, {"onContext", &response.Context}} {
 		v, ok := w.rt.Export(entry.name)
 		if ok && !v.IsUndefined() {
 			if !engine.IsCallable(v) {
@@ -300,21 +300,42 @@ func (w *runtimeWorker) describe(req *protocol.PluginLoadRequest) (protocol.Plug
 		}
 		return response, errors.New("plugin.json declares the schedule capability but the worker does not export onSchedule")
 	}
+	if response.Context != req.Context {
+		if response.Context {
+			return response, errors.New("worker exports onContext but plugin.json does not declare the context capability")
+		}
+		return response, errors.New("plugin.json declares the context capability but the worker does not export onContext")
+	}
 	return response, nil
 }
 
 func (w *runtimeWorker) invoke(req *protocol.PluginInvokeRequest) ([]byte, error) {
 	duration := 30 * time.Second
-	if req.Kind == "view" {
+	switch req.Kind {
+	case "view":
 		duration = 10 * time.Second
+	case "context":
+		switch req.Name {
+		case "suggest":
+			duration = time.Second
+		case "search", "resolve":
+			duration = 5 * time.Second
+		default:
+			return nil, wireError(protocol.CodeSchemaInvalid)
+		}
+	case "tool", "schedule":
+	default:
+		return nil, wireError(protocol.CodeSchemaInvalid)
 	}
 	done := make(chan result, 1)
 	w.loop.RunOnLoop(func(rt *moejs.Runtime) {
 		hookName := "onView"
-		if req.Kind == "schedule" {
+		switch req.Kind {
+		case "schedule":
 			hookName = "onSchedule"
-		}
-		if req.Kind == "tool" {
+		case "context":
+			hookName = "onContext"
+		case "tool":
 			hookName = "tools"
 		}
 		v, ok := rt.Export(hookName)
@@ -414,7 +435,7 @@ func (w *runtimeWorker) invoke(req *protocol.PluginInvokeRequest) ([]byte, error
 	}
 }
 
-func (w *runtimeWorker) install(capabilities []string) error {
+func (w *runtimeWorker) install(capabilities []string, hasView bool) error {
 	granted := map[string]bool{}
 	for _, c := range capabilities {
 		granted[c] = true
@@ -423,10 +444,15 @@ func (w *runtimeWorker) install(capabilities []string) error {
 	for _, spec := range []struct {
 		capability, member string
 		methods            []string
+		enabled            bool
 	}{
-		{"storage", "storage", []string{"get", "getMany", "set", "delete", "list"}}, {"schedule", "schedule", []string{"set", "cancel", "list"}}, {"usage.read", "usage", []string{"query"}}, {"fs.folder", "folder", []string{"status", "list", "read", "search", "write"}}, {"", "views", []string{"notify"}},
+		{"storage", "storage", []string{"get", "getMany", "set", "delete", "list"}, granted["storage"]},
+		{"schedule", "schedule", []string{"set", "cancel", "list"}, granted["schedule"]},
+		{"usage.read", "usage", []string{"query"}, granted["usage.read"]},
+		{"fs.folder", "folder", []string{"status", "list", "read", "search", "write"}, granted["fs.folder"]},
+		{"views", "views", []string{"notify"}, hasView},
 	} {
-		if spec.capability != "" && !granted[spec.capability] {
+		if !spec.enabled {
 			continue
 		}
 		methods := map[string]any{}

@@ -31,6 +31,7 @@ type PluginLoadRequest struct {
 	Tools        []string     `json:"tools"`
 	View         bool         `json:"view"`
 	Schedule     bool         `json:"schedule"`
+	Context      bool         `json:"context"`
 	TimeZone     string       `json:"timeZone,omitzero"`
 }
 
@@ -38,6 +39,7 @@ type PluginLoadResponse struct {
 	Tools    []string `json:"tools"`
 	View     bool     `json:"view"`
 	Schedule bool     `json:"schedule"`
+	Context  bool     `json:"context"`
 }
 
 type PluginInvokeRequest struct {
