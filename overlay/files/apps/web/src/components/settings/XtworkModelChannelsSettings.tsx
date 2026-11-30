@@ -342,13 +342,24 @@ export function XtworkModelChannelsSettings() {
     const controller = new AbortController();
     loadAbortRef.current = controller;
 
+    const finishLoad = () => {
+      if (seq === loadSeqRef.current) {
+        if (loadAbortRef.current === controller) {
+          loadAbortRef.current = null;
+        }
+        if (!silent) setLoading(false);
+      }
+    };
     if (!silent) setLoading(true);
     try {
       const next = await channelsApi<ModelChannelsStateView>("state", {
         signal: controller.signal,
       });
       // Ignore superseded / out-of-order responses so slow polls never overwrite newer state.
-      if (seq !== loadSeqRef.current) return;
+      if (seq !== loadSeqRef.current) {
+        finishLoad();
+        return;
+      }
       setState(next);
       setLoadError(null);
       const prevPhase = prevCompanyPhaseRef.current;
@@ -366,18 +377,15 @@ export function XtworkModelChannelsSettings() {
         setCompanyError(next.companyAuth.error);
       }
     } catch (error) {
-      if (seq !== loadSeqRef.current || controller.signal.aborted) return;
+      if (seq !== loadSeqRef.current || controller.signal.aborted) {
+        finishLoad();
+        return;
+      }
       if (!silent) {
         setLoadError(error instanceof Error ? error.message : "加载模型渠道配置失败");
       }
-    } finally {
-      if (seq === loadSeqRef.current) {
-        if (loadAbortRef.current === controller) {
-          loadAbortRef.current = null;
-        }
-        if (!silent) setLoading(false);
-      }
     }
+    finishLoad();
   }, []);
 
   useEffect(() => {
@@ -474,9 +482,8 @@ export function XtworkModelChannelsSettings() {
         (error.code === "CALLBACK_PORT_IN_USE" || error.status === 409);
       setCompanyPortConflict(isConflict);
       setCompanyError(error instanceof Error ? error.message : "启动企业微信登录失败");
-    } finally {
-      setCompanyBusy(false);
     }
+    setCompanyBusy(false);
   };
 
   const handleCancelCompanyLogin = async () => {
@@ -488,9 +495,11 @@ export function XtworkModelChannelsSettings() {
       );
       applyAuthoritativeCompanyAuth(res.companyAuth);
       setCompanyError(null);
-    } finally {
+    } catch (error) {
       setCompanyBusy(false);
+      throw error;
     }
+    setCompanyBusy(false);
   };
 
   const handleSyncCompanyModels = async () => {
@@ -510,9 +519,8 @@ export function XtworkModelChannelsSettings() {
       }
     } catch (error) {
       setCompanyError(error instanceof Error ? error.message : "同步公司模型失败");
-    } finally {
-      setCompanyBusy(false);
     }
+    setCompanyBusy(false);
   };
 
   const handleConfirmCompanyLogout = async () => {
@@ -530,9 +538,8 @@ export function XtworkModelChannelsSettings() {
     } catch (error) {
       setCompanyError(error instanceof Error ? error.message : "退出公司登录失败");
       setCompanyLogoutOpen(false);
-    } finally {
-      setCompanyBusy(false);
     }
+    setCompanyBusy(false);
   };
 
   // ============================================================================
@@ -587,9 +594,8 @@ export function XtworkModelChannelsSettings() {
           message: error instanceof Error ? error.message : "连接测试失败",
         },
       }));
-    } finally {
-      setTestingId(null);
     }
+    setTestingId(null);
   };
 
   const handleQueryQuota = async (channel: RedactedChannelView) => {
@@ -611,9 +617,8 @@ export function XtworkModelChannelsSettings() {
           error: error instanceof Error ? error.message : "查询额度失败",
         },
       }));
-    } finally {
-      setQuotaLoadingId(null);
     }
+    setQuotaLoadingId(null);
   };
 
   const handleConfirmDeleteChannel = async () => {
@@ -630,9 +635,8 @@ export function XtworkModelChannelsSettings() {
     } catch (error) {
       setChannelActionError(error instanceof Error ? error.message : "删除渠道失败");
       setDeleteTarget(null);
-    } finally {
-      setDeleteBusy(false);
     }
+    setDeleteBusy(false);
   };
 
   const handleLogoutOAuthChannel = async (channel: RedactedChannelView) => {
@@ -759,9 +763,8 @@ export function XtworkModelChannelsSettings() {
         success: false,
         message: error instanceof Error ? error.message : "连接测试失败",
       });
-    } finally {
-      setFormTesting(false);
     }
+    setFormTesting(false);
   };
 
   const handleFormFetchModels = async () => {
@@ -784,6 +787,7 @@ export function XtworkModelChannelsSettings() {
       });
       if (!res.success) {
         setFormError(res.message);
+        setFormFetching(false);
         return;
       }
       const existingEnabled = new Map(draft.models.map((m) => [m.id, m.enabled]));
@@ -803,9 +807,8 @@ export function XtworkModelChannelsSettings() {
       setFormTestResult({ success: true, message: res.message });
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "拉取模型列表失败");
-    } finally {
-      setFormFetching(false);
     }
+    setFormFetching(false);
   };
 
   const handleAddCustomModel = () => {
@@ -847,9 +850,8 @@ export function XtworkModelChannelsSettings() {
       setDraft(null);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "保存渠道失败");
-    } finally {
-      setFormSaving(false);
     }
+    setFormSaving(false);
   };
 
   // ============================================================================
@@ -889,9 +891,8 @@ export function XtworkModelChannelsSettings() {
       }
     } catch (error) {
       setOauthError(error instanceof Error ? error.message : "启动 OAuth 订阅登录失败");
-    } finally {
-      setOauthStarting(false);
     }
+    setOauthStarting(false);
   };
 
   const handleSubmitOAuthManualCallback = async () => {
