@@ -496,7 +496,8 @@ try {
     await page.getByText(curatedLabel, { exact: true }).first().waitFor({ state: "visible" });
   }
   const ordinaryProvidersText = await page.locator("body").innerText();
-  assert.match(ordinaryProvidersText, /Built-in Assistant|内置助手|小瞳/);
+  assert.match(ordinaryProvidersText, /小瞳/);
+  assert.equal(/\bPi\b/.test(ordinaryProvidersText), false, `Found unexpected Pi label: ${ordinaryProvidersText}`);
   assert.match(ordinaryProvidersText, /Claude/);
   for (const devOnlyDriver of ["Cursor", "OpenCode", "Grok", "Antigravity", "Kiro", "Muse"]) {
     assert.equal(
@@ -581,16 +582,55 @@ try {
   console.log("Passed local folder selection, the bundled Pi turn, ordinary Diff/Browser panel menu, and Cmd+Shift+J shortcut.");
 
   await button("待办").click();
-  await page.getByTitle("待办事项").waitFor({ state: "visible" });
-  const todoPanel = page.frameLocator('iframe[title="待办事项"]');
+  await page.getByTitle("待办").waitFor({ state: "visible" });
+  const todoPanel = page.frameLocator('iframe[title="待办"]');
   await todoPanel.getByRole("textbox", { name: "待办内容" }).fill("Desktop UI regression check");
   await todoPanel.getByRole("textbox", { name: "待办内容" }).press("Enter");
   await todoPanel
     .getByText("Desktop UI regression check", { exact: true })
     .waitFor({ state: "visible" });
-  await page.screenshot({ path: join(testOutput, "todo-panel.png") });
+  const todoNoPurple = await todoPanel.locator("body").evaluate((body) => {
+    const html = body.ownerDocument.documentElement;
+    const styleText = Array.from(body.ownerDocument.querySelectorAll("style"))
+      .map((s) => s.textContent ?? "")
+      .join("\n")
+      .toLowerCase();
+    const accent = html.style.getPropertyValue("--accent").trim();
+    return {
+      hasHardcodedPurple: styleText.includes("#6d58d9") || styleText.includes("109, 88, 217"),
+      hasAccentToken: accent.length > 0,
+    };
+  });
+  assert.equal(todoNoPurple.hasHardcodedPurple, false);
+  assert.equal(todoNoPurple.hasAccentToken, true);
+  await page.screenshot({ path: join(testOutput, "todo-panel-light.png") });
   await button("Close").click();
-  await page.getByTitle("待办事项").waitFor({ state: "hidden" });
+  await page.getByTitle("待办").waitFor({ state: "hidden" });
+
+  await button("日程").click();
+  await page.getByTitle("日程").waitFor({ state: "visible" });
+  const calendarPanel = page.frameLocator('iframe[title="日程"]');
+  await calendarPanel.locator("#new-btn").click();
+  await calendarPanel.locator("#event-title").fill("Desktop calendar check");
+  await calendarPanel.getByRole("button", { name: "保存", exact: true }).click();
+  await calendarPanel
+    .getByText("Desktop calendar check", { exact: true })
+    .waitFor({ state: "visible" });
+  const calendarNoPurple = await calendarPanel.locator("body").evaluate((body) => {
+    const styleText = Array.from(body.ownerDocument.querySelectorAll("style"))
+      .map((s) => s.textContent ?? "")
+      .join("\n")
+      .toLowerCase();
+    return {
+      hasHardcodedPurple: styleText.includes("#6d58d9") || styleText.includes("109, 88, 217"),
+      hasAccentToken: body.ownerDocument.documentElement.style.getPropertyValue("--accent").trim().length > 0,
+    };
+  });
+  assert.equal(calendarNoPurple.hasHardcodedPurple, false);
+  assert.equal(calendarNoPurple.hasAccentToken, true);
+  await page.screenshot({ path: join(testOutput, "calendar-panel-light.png") });
+  await button("Close").click();
+  await page.getByTitle("日程").waitFor({ state: "hidden" });
 
   const conversationPath = new URL(page.url()).hash.slice(1);
   await go("/settings/scheduled-tasks");
@@ -607,10 +647,109 @@ try {
   await page.getByRole("option", { name: /中文/ }).click();
   await page.getByRole("switch", { name: "显示开发者功能" }).waitFor();
   await page.screenshot({ path: join(testOutput, "general-settings-zh.png") });
+
+  await settingsNav("appearance").click();
+  await page.getByRole("button", { name: "使用浅色模式", exact: true }).click();
+  await page.waitForFunction(() => !document.documentElement.classList.contains("dark"));
+
+  await settingsNav("plugins").click();
+  await page.getByText("待办", { exact: true }).first().waitFor({ state: "visible" });
+  await page.getByText("日程", { exact: true }).first().waitFor({ state: "visible" });
+  await page.getByText("Obsidian 笔记", { exact: true }).first().waitFor({ state: "visible" });
+  await page.getByText("在对话中检索与引用上下文 (@)", { exact: true }).first().waitFor({ state: "visible" });
+  const pluginsText = await page.locator("body").innerText();
+  assert.equal(pluginsText.includes("外观插件"), false);
+  assert.equal(/\bPi\b/.test(pluginsText), false);
+  await page.screenshot({ path: join(testOutput, "plugins-settings-light.png") });
+
+  await page.getByRole("button", { name: "选择文件夹", exact: true }).click();
+  await page.getByRole("button", { name: "更换文件夹", exact: true }).waitFor({ state: "visible" });
+  if ((await page.getByText("已启用", { exact: true }).count()) < 3) {
+    await page.getByRole("switch", { name: "启用 Obsidian 笔记" }).click();
+    const consentBtn = page.getByRole("button", { name: "确认并授予", exact: true });
+    await Promise.race([
+      consentBtn.waitFor({ state: "visible" }).then(() => consentBtn.click()),
+      page.waitForFunction(
+        () =>
+          Array.from(document.querySelectorAll('[data-slot="badge"]')).filter(
+            (el) => el.textContent?.trim() === "已启用",
+          ).length >= 3,
+      ),
+    ]);
+  }
+  await page.getByRole("button", { name: "打开面板", exact: true }).nth(1).click();
+  await page.getByTitle("Obsidian 笔记").waitFor({ state: "visible" });
+  const obsidianPanel = page.frameLocator('iframe[title="Obsidian 笔记"]');
+  await obsidianPanel.locator("#search-input").waitFor({ state: "visible" });
+  await page.screenshot({ path: join(testOutput, "obsidian-panel-light.png") });
+  await page.keyboard.press("Escape");
+  await page.getByTitle("Obsidian 笔记").waitFor({ state: "hidden" });
+
   await settingsNav("remote-connections").click();
   await page.locator('[data-testid="holo-card-feishu"]').waitFor({ state: "visible" });
   await page.locator('[data-testid="holo-card-wecom"]').waitFor({ state: "visible" });
   await page.locator('[data-testid="holo-card-wechat"]').waitFor({ state: "visible" });
+  const cardBox = await page.locator('[data-testid="holo-card-feishu"]').boundingBox();
+  assert.ok(cardBox && cardBox.height >= 240 && cardBox.height <= 320, `Unexpected remote card height: ${cardBox?.height}`);
+  await page.screenshot({ path: join(testOutput, "remote-connections-light.png") });
+  await page.locator('[data-testid="holo-card-feishu"]').getByRole("heading", { name: "飞书" }).click();
+  await delay(300);
+  await page.screenshot({ path: join(testOutput, "remote-connections-qr-light.png") });
+
+  await settingsNav("appearance").click();
+  await page.getByRole("button", { name: "使用深色模式", exact: true }).click();
+  await page.waitForFunction(() => document.documentElement.classList.contains("dark"));
+
+  await settingsNav("remote-connections").click();
+  await page.locator('[data-testid="holo-card-feishu"]').waitFor({ state: "visible" });
+  await page.screenshot({ path: join(testOutput, "remote-connections-dark.png") });
+
+  await settingsNav("plugins").click();
+  await page.getByText("待办", { exact: true }).first().waitFor({ state: "visible" });
+  await page.screenshot({ path: join(testOutput, "plugins-settings-dark.png") });
+
+  await go(conversationPath);
+  await page.locator("[data-chat-composer-form]").waitFor({ state: "visible" });
+  await page.screenshot({ path: join(testOutput, "ordinary-home-dark.png") });
+  await button("待办").click();
+  await page.getByTitle("待办").waitFor({ state: "visible" });
+  const darkTodoPanel = page.frameLocator('iframe[title="待办"]');
+  await darkTodoPanel.getByText("Desktop UI regression check", { exact: true }).waitFor({ state: "visible" });
+  await darkTodoPanel.locator("button.primary:not([disabled])").first().waitFor({ state: "visible" });
+  const darkIframeStyles = await darkTodoPanel.locator("body").evaluate((body) => {
+    const html = body.ownerDocument.documentElement;
+    const filterBtn = body.querySelector('.filters button[aria-pressed="true"]');
+    const primaryBtn = body.querySelector("button.primary");
+    return {
+      datasetTheme: html.dataset.theme,
+      filterBg: filterBtn ? getComputedStyle(filterBtn).backgroundColor : "",
+      filterFg: filterBtn ? getComputedStyle(filterBtn).color : "",
+      primaryBg: primaryBtn ? getComputedStyle(primaryBtn).backgroundColor : "",
+      primaryFg: primaryBtn ? getComputedStyle(primaryBtn).color : "",
+    };
+  });
+  const lightnessOf = (cssColor) => {
+    const okMatch = /^okl(?:ab|ch)\(\s*([\d.]+)/.exec(cssColor);
+    if (okMatch) return Number(okMatch[1]);
+    const srgbMatch = /^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/.exec(cssColor);
+    if (srgbMatch) return 0.2126 * Number(srgbMatch[1]) + 0.7152 * Number(srgbMatch[2]) + 0.0722 * Number(srgbMatch[3]);
+    const rgbMatch = /^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/.exec(cssColor);
+    if (rgbMatch) return (0.2126 * Number(rgbMatch[1]) + 0.7152 * Number(rgbMatch[2]) + 0.0722 * Number(rgbMatch[3])) / 255;
+    return -1;
+  };
+  assert.equal(darkIframeStyles.datasetTheme, "dark");
+  assert.ok(lightnessOf(darkIframeStyles.filterBg) >= 0 && lightnessOf(darkIframeStyles.filterBg) < 0.45, `Dark active filter background too bright: ${darkIframeStyles.filterBg}`);
+  assert.ok(lightnessOf(darkIframeStyles.filterFg) > 0.75, `Dark active filter text too dim: ${darkIframeStyles.filterFg}`);
+  assert.ok(lightnessOf(darkIframeStyles.primaryBg) > 0.65, `Dark primary button should use host dark primary accent: ${darkIframeStyles.primaryBg}`);
+  assert.ok(lightnessOf(darkIframeStyles.primaryFg) >= 0 && lightnessOf(darkIframeStyles.primaryFg) < 0.35, `Dark primary button text contrast mismatch: ${darkIframeStyles.primaryFg}`);
+  await page.screenshot({ path: join(testOutput, "todo-panel-dark.png") });
+  await page.keyboard.press("Escape");
+  await page.getByTitle("待办").waitFor({ state: "hidden" });
+
+  await go("/settings/appearance");
+  await page.getByRole("button", { name: "使用浅色模式", exact: true }).click();
+  await page.waitForFunction(() => !document.documentElement.classList.contains("dark"));
+
   await go("/");
   await page.waitForURL(/#\/draft\//);
   await page.locator("[data-chat-composer-form]").waitFor();

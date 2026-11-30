@@ -56,7 +56,7 @@ function TodoReceipt({
   }
 
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-2.5 py-1.5 text-sm">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-border/80 bg-card/85 px-3 py-2 text-sm shadow-2xs">
       <ListTodoIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1 break-words" role="status">
         {status === "undone"
@@ -116,7 +116,7 @@ function CalendarReceipt({
   const timeSummary = formatCalendarRange(item.allDay, item.startDate, item.startAt, item.endAt);
 
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-2.5 py-1.5 text-sm">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-border/80 bg-card/85 px-3 py-2 text-sm shadow-2xs">
       <CalendarIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1 space-y-0.5">
         <div className="flex flex-wrap items-center gap-1.5" role="status">
@@ -136,7 +136,7 @@ function CalendarReceipt({
           ) : null}
         </div>
         {status === "undone" ? null : (
-          <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-2 text-xs tabular-nums text-muted-foreground">
             <span>{timeSummary}</span>
             {item.location ? <span>{item.location}</span> : null}
           </div>
@@ -173,8 +173,8 @@ function ObsidianReceipt({
     <div
       className={
         hasConflict
-          ? "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-warning/40 bg-warning-surface px-2.5 py-1.5 text-sm"
-          : "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-2.5 py-1.5 text-sm"
+          ? "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-warning/40 bg-warning-surface px-3 py-2 text-sm shadow-2xs"
+          : "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-border/80 bg-card/85 px-3 py-2 text-sm shadow-2xs"
       }
     >
       <BookOpenIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />

@@ -6,59 +6,85 @@
 <style>
   :root {
     color-scheme: light dark;
-    font: 14px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    color: CanvasText;
-    --muted: color-mix(in srgb, CanvasText 62%, transparent);
-    --faint: color-mix(in srgb, CanvasText 10%, transparent);
-    --line: color-mix(in srgb, CanvasText 16%, transparent);
-    --accent: #6d58d9;
-    --accent-contrast: #fff;
-    --warn-bg: color-mix(in srgb, #d97706 14%, transparent);
-    --warn-line: color-mix(in srgb, #d97706 38%, transparent);
+    font: 13.5px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --bg: #ffffff;
+    --ink: #292929;
+    --surface: color-mix(in srgb, var(--ink) 5%, var(--bg));
+    --muted: #686d76;
+    --line: rgba(41, 41, 41, 0.12);
+    --faint: rgba(41, 41, 41, 0.05);
+    --accent: #466fbd;
+    --accent-fg: #ffffff;
+    --warn-bg: rgba(217, 119, 6, 0.1);
+    --warn-line: rgba(217, 119, 6, 0.35);
     --danger: #c43c4b;
+    --radius: 10px;
+    color: var(--ink);
+    background: var(--bg);
+  }
+  :root[data-theme="dark"] {
+    --bg: #232323;
+    --ink: #e4e4e4;
+    --surface: color-mix(in srgb, var(--ink) 6%, var(--bg));
+    --muted: #a1a1aa;
+    --line: rgba(255, 255, 255, 0.12);
+    --faint: rgba(255, 255, 255, 0.06);
+    --accent: #7daafd;
+    --accent-fg: #0b1324;
+    --warn-bg: rgba(245, 158, 11, 0.12);
+    --warn-line: rgba(245, 158, 11, 0.32);
+    --danger: #f87171;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 18px 20px 28px; display: grid; gap: 12px; }
+  body { margin: 0; padding: 18px 20px 24px; display: grid; gap: 12px; background: var(--bg); color: var(--ink); }
   input, button { box-sizing: border-box; font: inherit; border-radius: 8px; }
-  input { min-width: 0; width: 100%; color: inherit; background: color-mix(in srgb, Canvas 90%, CanvasText 10%); border: 1px solid var(--line); padding: 9px 11px; }
-  input:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 2px; }
-  button { border: 1px solid var(--line); padding: 8px 12px; cursor: pointer; color: inherit; background: transparent; white-space: nowrap; }
+  input { min-width: 0; width: 100%; color: var(--ink); background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; font-size: 13px; }
+  input:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
+  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; white-space: nowrap; font-size: 13px; transition: opacity 140ms ease; }
   button:hover { background: var(--faint); }
   button:disabled { cursor: progress; opacity: .58; }
-  .primary { border-color: var(--accent); color: var(--accent-contrast); background: var(--accent); }
-  .primary:hover { background: color-mix(in srgb, var(--accent) 86%, CanvasText); }
-  .vault-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--faint); }
+  .primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); font-weight: 500; }
+  .primary:hover { filter: brightness(0.95); background: var(--accent); }
+  .vault-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
   .vault-info { min-width: 0; flex: 1 1 200px; }
   .vault-state { font-weight: 600; font-size: 13px; }
   .vault-path { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-top: 2px; }
   .notice { padding: 10px 12px; border: 1px solid var(--warn-line); border-radius: 8px; background: var(--warn-bg); font-size: 12px; line-height: 1.5; }
-  .search-row { display: flex; gap: 8px; }
-  .search-row[hidden], .workspace[hidden], #empty-vault[hidden], #empty-list[hidden], #preview[hidden] { display: none; }
-  #status { min-height: 20px; margin: 0; color: var(--muted); font-size: 12px; }
+  .privacy-foot { font-size: 11.5px; color: var(--muted); padding: 2px 2px 0; }
+  .search-row { display: flex; gap: 8px; align-items: center; }
+  .search-row[hidden], .workspace[hidden], #empty-vault[hidden], #empty-list[hidden], #preview[hidden], #notice-prominent[hidden], #privacy-foot[hidden], #frontmatter[hidden] { display: none; }
+  #status { margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   #status.error { color: var(--danger); }
-  .workspace { display: grid; grid-template-columns: minmax(180px, 240px) minmax(0, 1fr); gap: 14px; align-items: start; }
-  .file-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 10px; max-height: 62vh; overflow: auto; }
+  .workspace { display: grid; grid-template-columns: minmax(190px, 240px) minmax(0, 1fr); gap: 12px; align-items: start; }
+  .file-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: var(--radius); max-height: 62vh; overflow: auto; background: var(--bg); }
   .file-list li + li { border-top: 1px solid var(--line); }
-  .file-btn { width: 100%; text-align: left; border: 0; border-radius: 0; padding: 10px 12px; display: grid; gap: 2px; }
-  .file-btn[aria-current="true"] { background: var(--faint); }
+  .file-btn { width: 100%; text-align: left; border: 0; border-radius: 0; padding: 10px 12px; display: grid; gap: 2px; white-space: normal; }
+  .file-btn[aria-current="true"] { background: var(--surface); box-shadow: inset 2px 0 0 var(--accent); }
   .file-title { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
   .file-path { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
   .file-snippet { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-top: 2px; }
-  .preview-pane { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-height: 220px; max-height: 62vh; overflow: auto; }
+  .preview-pane { border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; min-height: 240px; max-height: 62vh; overflow: auto; background: var(--bg); }
   .preview-header { padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
-  .preview-title { margin: 0; font-size: 16px; }
-  .preview-meta { margin-top: 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .preview-title { margin: 0; font-size: 16px; font-weight: 650; }
+  .preview-meta { margin-top: 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .frontmatter { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .fm-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); font-size: 11.5px; color: var(--muted); }
   .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 { margin: 14px 0 6px; line-height: 1.35; }
   .markdown-body h1 { font-size: 18px; }
-  .markdown-body h2 { font-size: 16px; }
+  .markdown-body h2 { font-size: 15.5px; }
   .markdown-body h3 { font-size: 14px; }
   .markdown-body p { margin: 8px 0; overflow-wrap: anywhere; }
-  .markdown-body ul { margin: 6px 0; padding-left: 20px; }
-  .markdown-body blockquote { margin: 8px 0; padding: 4px 10px; border-left: 3px solid var(--accent); color: var(--muted); }
-  .markdown-body pre { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: var(--faint); overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-  .markdown-body code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: var(--faint); padding: 1px 4px; border-radius: 4px; }
+  .markdown-body ul, .markdown-body ol { margin: 6px 0; padding-left: 20px; }
+  .markdown-body li.task { list-style: none; margin-left: -18px; display: flex; align-items: baseline; gap: 6px; }
+  .markdown-body hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+  .markdown-body blockquote { margin: 8px 0; padding: 4px 12px; border-left: 3px solid var(--accent); color: var(--muted); }
+  .markdown-body pre { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .markdown-body code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: var(--surface); padding: 1px 4px; border-radius: 4px; }
   .markdown-body pre code { background: transparent; padding: 0; }
-  .empty-box { padding: 28px 14px; text-align: center; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); }
+  .markdown-body a { color: var(--accent); text-underline-offset: 2px; }
+  .wikilink { display: inline; border: 0; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-size: inherit; white-space: normal; }
+  .wikilink:hover { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+  .empty-box { padding: 30px 14px; text-align: center; border: 1px dashed var(--line); border-radius: var(--radius); color: var(--muted); }
   @media (max-width: 620px) {
     body { padding-inline: 14px; }
     .workspace { grid-template-columns: 1fr; }
@@ -74,7 +100,7 @@
     <button id="connect-btn" class="primary" type="button">连接笔记库</button>
   </section>
 
-  <aside class="notice" role="note">
+  <aside id="notice-prominent" class="notice" role="note">
     隐私与出站说明：使用云端模型时，附给对话或检索读取的笔记片段会随模型请求发送至所选模型服务商；未连接或未引用前不会读取本地目录。
   </aside>
 
@@ -90,24 +116,29 @@
   </div>
 
   <div id="workspace" class="workspace" hidden>
-    <div>
-      <ul id="file-list" class="file-list" aria-label="笔记列表"></ul>
-      <div id="empty-list" class="empty-box" hidden>未找到匹配的 Markdown 笔记</div>
-    </div>
+    <ul id="file-list" class="file-list" aria-label="笔记列表"></ul>
     <article id="preview" class="preview-pane" aria-label="笔记预览" hidden>
       <header class="preview-header">
         <h2 id="preview-title" class="preview-title"></h2>
         <div id="preview-meta" class="preview-meta"></div>
+        <div id="frontmatter" class="frontmatter" hidden></div>
       </header>
       <div id="preview-body" class="markdown-body"></div>
     </article>
   </div>
+  <div id="empty-list" class="empty-box" hidden>该目录下暂无可展示的 Markdown 笔记</div>
+
+  <p id="privacy-foot" class="privacy-foot" hidden>
+    出站提示：仅当你在对话中引用或检索笔记时，相关片段会随请求发送至当前云端模型服务商。
+  </p>
 
 <script>
   const channel = "xtwork:plugin-view";
   const vaultState = document.querySelector("#vault-state");
   const vaultPath = document.querySelector("#vault-path");
   const connectBtn = document.querySelector("#connect-btn");
+  const noticeProminent = document.querySelector("#notice-prominent");
+  const privacyFoot = document.querySelector("#privacy-foot");
   const searchRow = document.querySelector("#search-row");
   const searchInput = document.querySelector("#search-input");
   const refreshBtn = document.querySelector("#refresh-btn");
@@ -119,15 +150,36 @@
   const preview = document.querySelector("#preview");
   const previewTitle = document.querySelector("#preview-title");
   const previewMeta = document.querySelector("#preview-meta");
+  const frontmatterEl = document.querySelector("#frontmatter");
   const previewBody = document.querySelector("#preview-body");
 
   let nextId = 0;
   let busy = false;
+  let pendingRefresh = false;
   let connected = false;
   let selectedPath = "";
   let entries = [];
   let searchTimer = null;
   const pending = new Map();
+
+  function applyHostTokens(theme, tokens) {
+    if (theme === "dark" || theme === "light") {
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    }
+    if (!tokens || typeof tokens !== "object") return;
+    const rootStyle = document.documentElement.style;
+    const isPlainColor = (v) => typeof v === "string" && v.length > 0 && !/gradient\(|url\(/i.test(v);
+    const bg = isPlainColor(tokens.card) ? tokens.card : isPlainColor(tokens.background) ? tokens.background : "";
+    if (bg) rootStyle.setProperty("--bg", bg);
+    if (isPlainColor(tokens.foreground)) rootStyle.setProperty("--ink", tokens.foreground);
+    if (isPlainColor(tokens.mutedForeground)) rootStyle.setProperty("--muted", tokens.mutedForeground);
+    if (isPlainColor(tokens.border)) rootStyle.setProperty("--line", tokens.border);
+    if (isPlainColor(tokens.primary)) rootStyle.setProperty("--accent", tokens.primary);
+    if (isPlainColor(tokens.primaryForeground)) rootStyle.setProperty("--accent-fg", tokens.primaryForeground);
+    if (isPlainColor(tokens.destructive)) rootStyle.setProperty("--danger", tokens.destructive);
+    if (tokens.radius) rootStyle.setProperty("--radius", tokens.radius);
+  }
 
   function rpc(message) {
     const id = ++nextId;
@@ -155,11 +207,33 @@
     finally {
       busy = false;
       document.querySelectorAll("button, input").forEach((el) => { el.disabled = false; });
+      if (pendingRefresh) {
+        pendingRefresh = false;
+        void perform(() => loadVault());
+      }
     }
   }
 
+  function parseFrontmatter(text) {
+    const normalized = String(text || "").replace(/\r\n/g, "\n");
+    if (!normalized.startsWith("---\n")) return { meta: [], body: normalized };
+    const end = normalized.indexOf("\n---\n", 4);
+    if (end === -1) return { meta: [], body: normalized };
+    const rawBlock = normalized.slice(4, end);
+    const meta = [];
+    for (const line of rawBlock.split("\n")) {
+      const idx = line.indexOf(":");
+      if (idx <= 0) continue;
+      const key = line.slice(0, idx).trim();
+      const value = line.slice(idx + 1).trim();
+      if (key && value) meta.push({ key, value: value.replace(/^\[|\]$/g, "") });
+    }
+    return { meta: meta.slice(0, 8), body: normalized.slice(end + 5) };
+  }
+
   function appendInlineMarkdown(container, text) {
-    const parts = String(text || "").split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+    const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[\[[^\]]+\]\]|\[[^\]]+\]\([^)]+\))/g;
+    const parts = String(text || "").split(pattern);
     for (const part of parts) {
       if (!part) continue;
       if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
@@ -170,16 +244,66 @@
         const strong = document.createElement("strong");
         strong.textContent = part.slice(2, -2);
         container.append(strong);
+      } else if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+        const em = document.createElement("em");
+        em.textContent = part.slice(1, -1);
+        container.append(em);
+      } else if (part.startsWith("[[") && part.endsWith("]]") && part.length > 4) {
+        const rawTarget = part.slice(2, -2);
+        const [targetPath, alias] = rawTarget.split("|");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "wikilink";
+        btn.textContent = (alias || targetPath).trim();
+        btn.addEventListener("click", () => void perform(() => followWikilink(targetPath.trim())));
+        container.append(btn);
       } else {
-        container.append(document.createTextNode(part));
+        const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
+        if (linkMatch) {
+          const href = linkMatch[2].trim();
+          if (/^https?:\/\//i.test(href)) {
+            const a = document.createElement("a");
+            a.href = href;
+            a.target = "_blank";
+            a.rel = "noreferrer";
+            a.textContent = linkMatch[1];
+            container.append(a);
+          } else {
+            container.append(document.createTextNode(linkMatch[1]));
+          }
+        } else {
+          container.append(document.createTextNode(part));
+        }
       }
     }
   }
 
+  async function followWikilink(target) {
+    if (!target) return;
+    const needle = target.toLowerCase().replace(/\.md$/i, "");
+    const localHit = entries.find((entry) => {
+      const p = entry.path.toLowerCase().replace(/\.md$/i, "");
+      const name = p.split("/").pop() || p;
+      return p === needle || name === needle || (entry.title || "").toLowerCase() === needle;
+    });
+    if (localHit) {
+      await openNote(localHit.path);
+      return;
+    }
+    const res = await call("search", { query: target, limit: 5 });
+    const match = (res.matches || [])[0];
+    if (match) {
+      await openNote(match.path);
+    } else {
+      setStatus(`未找到双链目标：${target}`, true);
+    }
+  }
+
   function renderMarkdown(container, text) {
-    const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+    const lines = String(text || "").split("\n");
     const nodes = [];
     let listEl = null;
+    let listTag = null;
     let inCode = false;
     let codeLines = [];
 
@@ -187,6 +311,7 @@
       if (listEl) {
         nodes.push(listEl);
         listEl = null;
+        listTag = null;
       }
     };
 
@@ -215,6 +340,11 @@
         flushList();
         continue;
       }
+      if (/^([-*_])\1{2,}$/.test(trimmed)) {
+        flushList();
+        nodes.push(document.createElement("hr"));
+        continue;
+      }
       const heading = /^(#{1,4})\s+(.+)$/.exec(trimmed);
       if (heading) {
         flushList();
@@ -223,11 +353,45 @@
         nodes.push(el);
         continue;
       }
+      const task = /^[-*+]\s+\[([ xX])\]\s+(.+)$/.exec(trimmed);
+      if (task) {
+        if (!listEl || listTag !== "ul") {
+          flushList();
+          listEl = document.createElement("ul");
+          listTag = "ul";
+        }
+        const li = document.createElement("li");
+        li.className = "task";
+        const box = document.createElement("span");
+        box.textContent = task[1].toLowerCase() === "x" ? "☑" : "☐";
+        box.setAttribute("aria-hidden", "true");
+        const span = document.createElement("span");
+        appendInlineMarkdown(span, task[2]);
+        li.append(box, span);
+        listEl.append(li);
+        continue;
+      }
       const bullet = /^[-*+]\s+(.+)$/.exec(trimmed);
       if (bullet) {
-        if (!listEl) listEl = document.createElement("ul");
+        if (!listEl || listTag !== "ul") {
+          flushList();
+          listEl = document.createElement("ul");
+          listTag = "ul";
+        }
         const li = document.createElement("li");
         appendInlineMarkdown(li, bullet[1]);
+        listEl.append(li);
+        continue;
+      }
+      const ordered = /^\d+\.\s+(.+)$/.exec(trimmed);
+      if (ordered) {
+        if (!listEl || listTag !== "ol") {
+          flushList();
+          listEl = document.createElement("ol");
+          listTag = "ol";
+        }
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, ordered[1]);
         listEl.append(li);
         continue;
       }
@@ -278,6 +442,10 @@
       li.append(btn);
       return li;
     }));
+    workspace.hidden = entries.length === 0;
+    emptyList.textContent = searchInput.value.trim()
+      ? "未找到匹配的 Markdown 笔记"
+      : "该目录下暂无 Markdown 笔记，请先在笔记库中添加 .md 文件";
     emptyList.hidden = entries.length !== 0;
   }
 
@@ -287,10 +455,25 @@
     const note = await call("read", { path });
     previewTitle.textContent = note.title || note.path;
     const metaParts = [note.path];
-    if (note.updatedAt) metaParts.push(`更新：${note.updatedAt}`);
-    if (note.sha256) metaParts.push(`SHA-256: ${note.sha256.slice(0, 12)}`);
+    if (note.updatedAt) metaParts.push(`更新 ${note.updatedAt.slice(0, 16).replace("T", " ")}`);
+    if (note.sha256) metaParts.push(`SHA-256 ${note.sha256.slice(0, 10)}`);
     previewMeta.textContent = metaParts.join(" · ");
-    renderMarkdown(previewBody, note.text || "");
+
+    const parsed = parseFrontmatter(note.text || "");
+    if (parsed.meta.length > 0) {
+      frontmatterEl.replaceChildren(...parsed.meta.map((entry) => {
+        const pill = document.createElement("span");
+        pill.className = "fm-pill";
+        pill.textContent = `${entry.key}: ${entry.value}`;
+        return pill;
+      }));
+      frontmatterEl.hidden = false;
+    } else {
+      frontmatterEl.replaceChildren();
+      frontmatterEl.hidden = true;
+    }
+
+    renderMarkdown(previewBody, parsed.body);
     preview.hidden = false;
   }
 
@@ -303,7 +486,7 @@
     } else {
       const res = await call("list", { prefix: "", limit: 200 });
       entries = res.entries || [];
-      setStatus(entries.length ? `共 ${entries.length} 篇 Markdown 笔记` : "该目录下暂无 Markdown 笔记");
+      setStatus(entries.length ? `共 ${entries.length} 篇笔记` : "已连接（0 篇笔记）");
     }
     renderFileList();
     if (selectedPath && !entries.some((e) => e.path === selectedPath)) {
@@ -322,8 +505,11 @@
     vaultState.textContent = "未连接笔记库";
     vaultPath.textContent = "请选择本地 Obsidian 笔记库文件夹";
     connectBtn.textContent = "连接笔记库";
+    noticeProminent.hidden = false;
+    privacyFoot.hidden = true;
     searchRow.hidden = true;
     workspace.hidden = true;
+    emptyList.hidden = true;
     preview.hidden = true;
     emptyVault.hidden = false;
     setStatus("等待授权本地 Obsidian 笔记库");
@@ -349,6 +535,8 @@
     vaultState.textContent = "已连接笔记库";
     vaultPath.textContent = state.path || "本地授权目录";
     connectBtn.textContent = "更换笔记库";
+    noticeProminent.hidden = true;
+    privacyFoot.hidden = false;
     emptyVault.hidden = true;
     searchRow.hidden = false;
     workspace.hidden = false;
@@ -358,12 +546,15 @@
   window.addEventListener("message", (event) => {
     const payload = event.data;
     if (event.source !== parent || payload?.channel !== channel) return;
-    if (payload.theme === "dark" || payload.theme === "light") {
-      document.documentElement.style.colorScheme = payload.theme;
-      return;
+    if (payload.theme || payload.tokens) {
+      applyHostTokens(payload.theme, payload.tokens);
     }
     if (payload.type === "notify" || payload.event === "views.notify" || payload.type === "snapshotChanged") {
-      void perform(() => loadVault());
+      if (busy) {
+        pendingRefresh = true;
+      } else {
+        void perform(() => loadVault());
+      }
       return;
     }
     const request = pending.get(payload.id);
@@ -396,6 +587,7 @@
     if (connected) void perform(() => refreshNotes());
   });
 
+  parent.postMessage({ channel, id: ++nextId, type: "hello" }, "*");
   void perform(() => loadVault());
 </script>
 </body>

@@ -1,6 +1,6 @@
 # 插件 v2 运行时与管理界面
 
-插件 v2 使用统一目录格式（`plugin.json`）与功能/外观双轨执行，并已接入 M2 插件运行时能力与 `/settings/plugins` 管理页。
+插件 v2 使用统一目录格式（`plugin.json`）与功能/外观双轨执行，已完成 M2 插件运行时、`POST /api/xtwork/plugins/context/suggest` 推荐端点、宿主主题 Token 注入同步、`/settings/plugins` 管理页与 `PD-01` 契约冻结。完整冻结规范见 [v2 插件契约（PD-01）](plugin-contract-v2.md)。
 
 ## `api: 2` 清单与双轨模型
 
@@ -42,19 +42,19 @@
 - **IM/受保护线程隔离（`XtworkImMcp.ts`）**：`imToolAllowed` 执行 fail-closed 策略，受保护线程仅允许 `im__*`（列表时隐藏 `im__native_policy`）、`app__current_time` 与 `todo__*`；`calendar__*` 与 `obsidian__*` 在 IM/受保护线程中不可见且禁止调用。
 - **HTTP 控制面与 SSE（`XtworkPluginService.ts`）**：
   - 保留向后兼容路由 `/api/xtwork/todo`（`GET`/`POST`/`PATCH`/`DELETE`）。
-  - 挂载 `/api/xtwork/plugins`、`POST /api/xtwork/plugins/install`、`GET /api/xtwork/plugins/context/search`、`POST /api/xtwork/plugins/context/resolve`、`GET /api/xtwork/plugins/approvals`、`POST /api/xtwork/plugins/approvals/:id/decide`、`GET /api/xtwork/plugins/audit`、`GET /api/xtwork/plugins/events`（SSE，25 秒心跳）、`POST /api/xtwork/plugins/:id/enable`、`POST /api/xtwork/plugins/:id/folder`、`POST /api/xtwork/plugins/:id/reload`、`POST /api/xtwork/plugins/:id/view-call`、`GET /api/xtwork/plugins/:id/view/:viewId`、`DELETE /api/xtwork/plugins/:id`。
+  - 挂载 `/api/xtwork/plugins`、`POST /api/xtwork/plugins/install`、`GET /api/xtwork/plugins/context/search`、`POST /api/xtwork/plugins/context/resolve`、`POST /api/xtwork/plugins/context/suggest`、`GET /api/xtwork/plugins/approvals`、`POST /api/xtwork/plugins/approvals/:id/decide`、`GET /api/xtwork/plugins/audit`、`GET /api/xtwork/plugins/events`（SSE，25 秒心跳）、`POST /api/xtwork/plugins/:id/enable`、`POST /api/xtwork/plugins/:id/folder`、`POST /api/xtwork/plugins/:id/reload`、`POST /api/xtwork/plugins/:id/view-call`、`GET /api/xtwork/plugins/:id/view/:viewId`、`DELETE /api/xtwork/plugins/:id`。
   - 视图 HTML 响应强制携带严格 CSP（`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`）；写接口与上下文解析要求 `desktop-bootstrap` 会话主体及操作权限。
 
 ## Web UI 与 `/settings/plugins`（`overlay/files/apps/web/src/`）
 
-- **视图与槽位**：`PluginSidebarSlots` 动态展示所有已启用且含 `panel` 视图的插件入口并挂载 `PluginModalHost`（基于 `AppRouteModal` 单活跃模态承载）；`PluginViewFrame` 通过不透明源 iframe 与 `xtwork:plugin-view` `postMessage` RPC 协议转发 `hello`、`call` 与 `pickFolder`，并响应 `xtwork:plugin-views-notify` 刷新视图。
+- **视图与槽位**：`PluginSidebarSlots` 动态展示所有已启用且含 `panel` 视图的插件入口并挂载 `PluginModalHost`（基于 `AppRouteModal` 单活跃模态承载）；`PluginViewFrame` 在不透明源 iframe 中挂载插件视图，挂载前通过 `withInitialHostTheme` 预注入当前宿主 `data-theme` 与 CSS Design Tokens（避免切深色/浅色模式首帧与 140ms 过渡期出现对比度瞬时失真），通过 `xtwork:plugin-view` `postMessage` 协议响应视图发起的 `hello`、`call`、`pickFolder` 请求，并在主题变更或收到 `xtwork:plugin-views-notify` 事件时向视图推送 `{ theme, tokens }`、`applyHostTokens` 更新与 `{ type: "notify" }` 刷新信号。
 - **对话回执与审批**：`PluginActionReceipt` 统一渲染 `todo__create`、`calendar__create` 与 `obsidian__write` 的结构化回执，支持跳转对应面板及条件撤销（仅在记录未被修改时删除）；`PluginApprovalBanner` 在桌面对话底部内联展示 `XtworkPluginApprovals` 待审批请求并提交批准或拒绝。
-- **上下文引用与主题同步**：`usePluginMentions` + `pluginContext` + `PluginContextChip` 将所有已启用插件的 `@` 候选项接入输入框，解析载荷执行单条 8,000 字符（`MAX_PLUGIN_CONTEXT_ITEM_CHARS`）与单消息合计 24,000 字符（`MAX_PLUGIN_CONTEXT_TOTAL_CHARS`）预算截断；`PluginRuntimeSync` 监听 `/api/xtwork/plugins/events` SSE 并在启用/停用外观插件时实时调用 `applyAppearancePluginTheme` 同步主题层与上下文类型。
-- **插件设置页（`routes/_chat.settings.plugins.tsx`、`XtworkPluginsSettings.tsx`）**：提供功能插件开关、权限再确认弹窗（展示 `pendingCapabilities`）、文件夹权限选择器与云端模型出站隐私说明、外观插件色板预览与开关、近期调用审计记录，以及开发者模式下的本地插件安装/重载/卸载（含可选「同时删除插件数据」）。
+- **上下文引用与主题同步**：`XtworkPluginService` 暴露 `/api/xtwork/plugins/context/search`、`resolve` 与 `suggest` 三个上下文端点；`usePluginMentions` + `pluginContext` + `PluginContextChip` 将所有已启用插件的 `@` 候选项接入输入框，解析载荷执行单条 8,000 字符（`MAX_PLUGIN_CONTEXT_ITEM_CHARS`）与单消息合计 24,000 字符（`MAX_PLUGIN_CONTEXT_TOTAL_CHARS`）预算截断；`PluginRuntimeSync` 监听 `/api/xtwork/plugins/events` SSE 并在启用/停用外观插件时实时调用 `applyAppearancePluginTheme` 同步主题层与上下文类型。
+- **插件设置页（`routes/_chat.settings.plugins.tsx`、`XtworkPluginsSettings.tsx`）**：提供纯中文无残余英文 slop 的功能插件开关、权限再确认弹窗（展示 `pendingCapabilities`）、文件夹权限选择器与云端模型出站隐私说明、外观插件色板预览与开关、近期调用审计记录，以及开发者模式下的本地插件安装/重载/卸载（含可选「同时删除插件数据」）。
 
 ## 验证状态
 
-本分支已完成以下自动化验证（真机打包环境下的 macOS/Windows 系统通知、目录选择器与睡眠唤醒补发端到端人工验收仍待执行）：
+本分支已完成以下自动化验证与 macOS `.app` 实包界面/宿主端到端验证（Windows 打包环境真机人工验收按平台交付另行执行）：
 
 ```sh
 cd plugin-host

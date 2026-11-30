@@ -2,7 +2,6 @@ import { describe, expect, it } from "vite-plus/test";
 import { accessTarget, applyOnboardingEvent, resolveChannelStatus } from "./RemoteImSettings";
 import {
   formatOnboardingFailure,
-  REMOTE_IM_CARD_DESCRIPTION,
   REMOTE_IM_CHANNEL_ORDER,
   REMOTE_IM_CHANNELS,
 } from "./remoteImThemes";
@@ -94,9 +93,11 @@ describe("RemoteImSettings", () => {
     expect(formatOnboardingFailure("expired")).toContain("已过期");
   });
 
-  it("exposes Feishu, WeCom, and WeChat cards with the exact description and manual support flags", () => {
+  it("exposes Feishu, WeCom, and WeChat cards with platform-specific descriptions and manual support flags", () => {
     expect(REMOTE_IM_CHANNEL_ORDER).toEqual(["feishu", "wecom", "wechat"]);
-    expect(REMOTE_IM_CARD_DESCRIPTION).toBe("点击翻转扫描二维码即刻连接你的聊天软件");
+    expect(REMOTE_IM_CHANNELS.feishu.description).toBe("扫码快速授权，或填写开放平台应用凭据");
+    expect(REMOTE_IM_CHANNELS.wecom.description).toBe("支持企业微信扫码与机器人凭据接入");
+    expect(REMOTE_IM_CHANNELS.wechat.description).toBe("使用个人微信扫一扫快速绑定");
     expect(REMOTE_IM_CHANNELS.feishu.supportsManual).toBe(true);
     expect(REMOTE_IM_CHANNELS.wecom.supportsManual).toBe(true);
     expect(REMOTE_IM_CHANNELS.wechat.supportsManual).toBe(false);

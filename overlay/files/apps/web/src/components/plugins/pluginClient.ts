@@ -387,6 +387,25 @@ export async function resolvePluginContext(
   });
 }
 
+export async function suggestPluginContext(
+  params: {
+    readonly text: string;
+    readonly pluginId?: string;
+    readonly limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<PluginContextItem>> {
+  const data = await requestJson<{ readonly items: ReadonlyArray<PluginContextItem> }>(
+    "/api/xtwork/plugins/context/suggest",
+    {
+      method: "POST",
+      body: params,
+      signal,
+    },
+  );
+  return Array.isArray(data.items) ? data.items : [];
+}
+
 export async function listPluginApprovals(
   threadId?: string,
   signal?: AbortSignal,

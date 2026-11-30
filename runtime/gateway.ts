@@ -1902,13 +1902,25 @@ export async function startBundledPi(
       };
     });
 
+  const bundledPiDir = dirname(launcher);
+  const systemPromptPath = join(bundledPiDir, "system-prompt.md");
+  const skillsDir = join(bundledPiDir, "skills");
+  const [hasSystemPrompt, hasSkills] = await Promise.all([
+    pathExists(systemPromptPath),
+    pathExists(skillsDir),
+  ]);
+  const launchArgParts = [
+    "--offline --no-approve --no-extensions --no-skills --no-prompt-templates",
+    ...(hasSkills ? [`--skill ${quoteCliArg(skillsDir)}`] : []),
+    hasSystemPrompt
+      ? `--system-prompt ${quoteCliArg(systemPromptPath)}`
+      : `--system-prompt ${quoteCliArg("你是小瞳 Agent，运行在小瞳 Work 桌面客户端内的内置智能体。")}`,
+  ];
+
   return {
     config: {
       binaryPath: launcher,
-      launchArgs: [
-        "--offline --no-approve --no-extensions --no-skills --no-prompt-templates",
-        '--append-system-prompt "You are 小瞳 (XiaoTong), the built-in assistant in 小瞳 Work. Help the user with everyday tasks."',
-      ].join(" "),
+      launchArgs: launchArgParts.join(" "),
     },
     environment: [
       { name: GATEWAY_TOKEN_ENV, value: gatewayToken, sensitive: true },
@@ -1930,6 +1942,19 @@ export async function startBundledPi(
     updateChannels,
     close: closeGateway,
   };
+}
+
+async function pathExists(targetPath: string) {
+  try {
+    await access(targetPath, constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function quoteCliArg(value: string) {
+  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("$", "\\$").replaceAll("`", "\\`")}"`;
 }
 
 async function writeRuntimeConfig(path: string, config: object) {

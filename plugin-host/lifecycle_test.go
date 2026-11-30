@@ -299,6 +299,15 @@ func TestViewsAssetContextAndAuditLog(t *testing.T) {
 		t.Fatalf("unexpected context.suggest result: %+v", sItems)
 	}
 
+	suggestSingleResp := h.dispatch(t.Context(), request{Method: "context.suggest", Params: json.RawMessage(`{"pluginId":"ctx-plugin","text":"hello"}`)})
+	if suggestSingleResp.Error != nil {
+		t.Fatal(suggestSingleResp.Error)
+	}
+	sSingleItems := suggestSingleResp.Result.([]contextSearchItem)
+	if len(sSingleItems) != 1 || sSingleItems[0].PluginID != "ctx-plugin" || sSingleItems[0].ID != "d2" {
+		t.Fatalf("unexpected targeted context.suggest result: %+v", sSingleItems)
+	}
+
 	timeoutResp := h.dispatch(t.Context(), request{Method: "context.suggest", Params: json.RawMessage(`{"pluginId":"ctx-plugin","text":"hang"}`)})
 	if timeoutResp.Error == nil || timeoutResp.Error.Code != protocol.CodePluginTimeout {
 		t.Fatalf("expected 1s plugin_timeout on context.suggest hang, got %+v", timeoutResp)

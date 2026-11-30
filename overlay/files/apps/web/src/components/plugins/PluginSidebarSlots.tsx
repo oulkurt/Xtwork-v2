@@ -20,6 +20,11 @@ interface PanelPluginEntry {
 }
 
 const BUILTIN_ORDER = ["todo", "calendar", "obsidian"];
+const BUILTIN_TITLES: Readonly<Record<string, string>> = {
+  todo: "待办",
+  calendar: "日程",
+  obsidian: "Obsidian 笔记",
+};
 
 function pluginOrder(pluginId: string): number {
   const index = BUILTIN_ORDER.indexOf(pluginId);
@@ -131,7 +136,7 @@ export function PluginSidebarSlots() {
         setActivePanel({
           pluginId: targetPluginId,
           viewId: detail?.viewId ?? targetPluginId,
-          title: targetPluginId,
+          title: BUILTIN_TITLES[targetPluginId] ?? targetPluginId,
           iconKey: targetPluginId,
         });
       }

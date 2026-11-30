@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowLeftIcon,
   CheckCircle2Icon,
+  CheckIcon,
+  CopyIcon,
   ExternalLinkIcon,
   KeyRoundIcon,
   Loader2Icon,
@@ -226,7 +228,13 @@ async function request(path: string, payload?: Record<string, unknown>, signal?:
   return value;
 }
 
-function StatusPill({ label, tone }: { readonly label: string; readonly tone: "connected" | "warning" | "error" | "idle" }) {
+function StatusPill({
+  label,
+  tone,
+}: {
+  readonly label: string;
+  readonly tone: "connected" | "warning" | "error" | "idle";
+}) {
   const dotColor =
     tone === "connected"
       ? "bg-emerald-500"
@@ -234,16 +242,9 @@ function StatusPill({ label, tone }: { readonly label: string; readonly tone: "c
         ? "bg-amber-500"
         : tone === "error"
           ? "bg-rose-500"
-          : "bg-current opacity-40";
+          : "bg-muted-foreground/45";
   return (
-    <span
-      className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-2xs font-medium"
-      style={{
-        backgroundColor: "var(--holo-chip-bg)",
-        borderColor: "var(--holo-chip-border)",
-        color: "var(--holo-ink)",
-      }}
-    >
+    <span className="inline-flex items-center gap-1.5 rounded-full border border-border/75 bg-background/80 px-2.5 py-0.5 text-[11px] font-medium text-foreground">
       <span className={`size-1.5 rounded-full ${dotColor}`} aria-hidden="true" />
       {label}
     </span>
@@ -260,6 +261,7 @@ export function RemoteImSettings() {
   const [available, setAvailable] = useState<boolean>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [copiedClaim, setCopiedClaim] = useState(false);
   const [flippedModes, setFlippedModes] = useState<Partial<Record<Channel, CardFaceMode>>>({});
   const [onboardings, setOnboardings] = useState<Partial<Record<Channel, Onboarding>>>({});
   const [cardErrors, setCardErrors] = useState<Partial<Record<Channel, string>>>({});
@@ -503,7 +505,6 @@ export function RemoteImSettings() {
     }, platform);
   }
 
-  // Start QR onboarding whenever a card is flipped to QR mode and the bridge is ready.
   useEffect(() => {
     if (!desktop || !available) return;
     for (const platform of REMOTE_IM_CHANNEL_ORDER) {
@@ -557,6 +558,14 @@ export function RemoteImSettings() {
     void perform(() => request("onboarding/submitCode", { sessionId: active.id, code }), platform);
   }
 
+  function copyClaimCode(code: string) {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(code).then(() => {
+      setCopiedClaim(true);
+      setTimeout(() => setCopiedClaim(false), 1800);
+    }).catch(() => undefined);
+  }
+
   const renderBackFace = (platform: Channel) => {
     const meta = REMOTE_IM_CHANNELS[platform];
     const mode = flippedModes[platform] ?? "qr";
@@ -586,17 +595,11 @@ export function RemoteImSettings() {
     const isFailed = session?.state === "failed";
 
     return (
-      <div className="flex min-h-0 flex-1 flex-col justify-between gap-3">
-        {/* Back Header */}
+      <div className="flex min-h-0 flex-1 flex-col justify-between gap-2.5">
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            className="inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            style={{
-              backgroundColor: "var(--holo-control-bg)",
-              borderColor: "var(--holo-chip-border)",
-              color: "var(--holo-ink)",
-            }}
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-border/75 bg-background/80 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => flipCardToFront(platform)}
           >
             <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
@@ -606,12 +609,7 @@ export function RemoteImSettings() {
           {meta.supportsManual ? (
             <button
               type="button"
-              className="inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              style={{
-                backgroundColor: "var(--holo-control-bg)",
-                borderColor: "var(--holo-chip-border)",
-                color: "var(--holo-ink)",
-              }}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-border/75 bg-background/80 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={() => (mode === "manual" ? openQrCard(platform) : openManualCard(platform))}
             >
               {mode === "manual" ? (
@@ -629,59 +627,45 @@ export function RemoteImSettings() {
           ) : null}
         </div>
 
-        {/* Back Main Body */}
         <div
           data-holo-interactive="true"
-          className="flex min-h-0 flex-1 flex-col items-center justify-center rounded-2xl border p-3.5 text-center"
-          style={{
-            backgroundColor: "var(--holo-back-panel-bg)",
-            borderColor: "var(--holo-back-panel-border)",
-          }}
+          className="flex min-h-0 flex-1 flex-col items-center justify-center rounded-xl border border-border/70 bg-background/70 p-3.5 text-center"
         >
           {!desktop ? (
-            <p className="text-xs leading-relaxed" style={{ color: "var(--holo-ink-muted)" }}>
-              请在桌面端使用远程连接功能。
-            </p>
+            <p className="text-xs leading-relaxed text-muted-foreground">请在桌面端使用远程连接功能。</p>
           ) : available === undefined ? (
             <div className="flex flex-col items-center gap-2">
-              <Loader2Icon className="size-5 animate-spin opacity-75" aria-hidden="true" />
-              <p className="text-xs" style={{ color: "var(--holo-ink-muted)" }}>
-                正在读取连接状态…
-              </p>
+              <Loader2Icon className="size-5 animate-spin text-muted-foreground" aria-hidden="true" />
+              <p className="text-xs text-muted-foreground">正在读取连接状态…</p>
             </div>
           ) : !available ? (
-            <div className="flex flex-col items-center gap-2.5">
-              <p className="text-xs leading-relaxed" style={{ color: "var(--holo-ink-muted)" }}>
-                远程连接服务暂不可用，请稍后重试。
-              </p>
-            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">远程连接服务暂不可用，请稍后重试。</p>
           ) : isPairing ? (
             <div className="flex w-full flex-col items-center gap-2.5">
               {liveClaim ? (
                 <>
-                  <span className="text-xs font-medium" style={{ color: "var(--holo-ink)" }}>
-                    发送认领码完成绑定
-                  </span>
-                  <output
-                    className="rounded-xl border px-4 py-2 font-mono text-2xl font-bold tracking-[0.22em]"
-                    style={{
-                      backgroundColor: "var(--holo-chip-bg)",
-                      borderColor: "var(--holo-chip-border)",
-                      color: "var(--holo-ink)",
-                    }}
-                  >
-                    {liveClaim}
-                  </output>
-                  <p className="text-2xs leading-relaxed" style={{ color: "var(--holo-ink-muted)" }}>
+                  <span className="text-xs font-medium text-foreground">发送认领码完成绑定</span>
+                  <div className="flex items-center gap-1.5">
+                    <output className="rounded-lg border border-border bg-card px-3.5 py-1.5 font-mono text-xl font-bold tracking-[0.2em] text-foreground">
+                      {liveClaim}
+                    </output>
+                    <button
+                      type="button"
+                      aria-label="复制认领码"
+                      onClick={() => copyClaimCode(liveClaim)}
+                      className="inline-flex size-8 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      {copiedClaim ? <CheckIcon className="size-3.5 text-emerald-500" /> : <CopyIcon className="size-3.5" />}
+                    </button>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
                     在{meta.name}里私聊机器人发送上方 6 位认领码
                   </p>
                 </>
               ) : (
                 <>
-                  <span className="text-xs font-medium" style={{ color: "var(--holo-ink)" }}>
-                    认领码已失效
-                  </span>
-                  <p className="text-2xs leading-relaxed" style={{ color: "var(--holo-ink-muted)" }}>
+                  <span className="text-xs font-medium text-foreground">认领码已失效</span>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
                     请刷新认领码后，在{meta.name}里私聊机器人重新发送
                   </p>
                   {matchedConnectionId ? (
@@ -703,29 +687,24 @@ export function RemoteImSettings() {
           ) : isSucceeded ? (
             <div className="flex flex-col items-center gap-2">
               <CheckCircle2Icon className="size-8 text-emerald-500" aria-hidden="true" />
-              <p className="text-sm font-semibold" style={{ color: "var(--holo-ink)" }}>
-                {meta.name}已连接
-              </p>
+              <p className="text-sm font-semibold text-foreground">{meta.name}已连接</p>
               <Button size="sm" variant="outline" onClick={() => flipCardToFront(platform)}>
                 完成
               </Button>
             </div>
           ) : mode === "manual" && meta.supportsManual ? (
             <form
-              className="flex w-full flex-col gap-2.5 text-left"
+              className="flex w-full flex-col gap-2 text-left"
               onSubmit={(event) => submitCredentials(platform, event)}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold" style={{ color: "var(--holo-ink)" }}>
-                  {meta.name} · 手动凭据
-                </span>
+                <span className="text-xs font-semibold text-foreground">{meta.name} · 手动凭据</span>
                 {meta.setupUrl ? (
                   <a
                     href={meta.setupUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-0.5 text-2xs underline opacity-80 hover:opacity-100"
-                    style={{ color: "var(--holo-ink)" }}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground underline hover:text-foreground"
                   >
                     开放平台
                     <ExternalLinkIcon className="size-2.5" aria-hidden="true" />
@@ -733,18 +712,18 @@ export function RemoteImSettings() {
                 ) : null}
               </div>
 
-              <label className="grid gap-1 text-2xs font-medium" style={{ color: "var(--holo-ink)" }}>
+              <label className="grid gap-1 text-[11px] font-medium text-foreground">
                 {meta.identifier}
                 <Input
                   name="identifier"
                   placeholder={meta.identifierPlaceholder}
                   autoComplete="off"
                   required
-                  className="h-8 bg-background/90 text-xs text-foreground"
+                  className="h-8 bg-background text-xs text-foreground"
                 />
               </label>
 
-              <label className="grid gap-1 text-2xs font-medium" style={{ color: "var(--holo-ink)" }}>
+              <label className="grid gap-1 text-[11px] font-medium text-foreground">
                 {meta.secret}
                 <Input
                   name="secret"
@@ -752,12 +731,12 @@ export function RemoteImSettings() {
                   placeholder={meta.secretPlaceholder}
                   autoComplete="off"
                   required
-                  className="h-8 bg-background/90 text-xs text-foreground"
+                  className="h-8 bg-background text-xs text-foreground"
                 />
               </label>
 
               {localError || (isFailed && session?.message) ? (
-                <p className="text-2xs leading-snug text-destructive" role="alert">
+                <p className="text-[11px] leading-snug text-destructive" role="alert">
                   {localError || session?.message}
                 </p>
               ) : null}
@@ -780,13 +759,11 @@ export function RemoteImSettings() {
             </form>
           ) : isNeedsCode ? (
             <form
-              className="flex w-full flex-col gap-2.5 text-left"
+              className="flex w-full flex-col gap-2 text-left"
               onSubmit={(event) => submitCode(platform, event)}
             >
-              <span className="text-xs font-semibold" style={{ color: "var(--holo-ink)" }}>
-                输入手机验证码
-              </span>
-              <p className="text-2xs leading-relaxed" style={{ color: "var(--holo-ink-muted)" }}>
+              <span className="text-xs font-semibold text-foreground">输入手机验证码</span>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
                 请在手机上查看{meta.name}发送的验证码并输入
               </p>
               <Input
@@ -794,10 +771,10 @@ export function RemoteImSettings() {
                 inputMode="numeric"
                 placeholder="输入验证码"
                 required
-                className="h-8 bg-background/90 text-xs text-foreground"
+                className="h-8 bg-background text-xs text-foreground"
               />
               {localError ? (
-                <p className="text-2xs text-destructive" role="alert">
+                <p className="text-[11px] text-destructive" role="alert">
                   {localError}
                 </p>
               ) : null}
@@ -817,26 +794,21 @@ export function RemoteImSettings() {
             </div>
           ) : session?.state === "scanned" ? (
             <div className="flex flex-col items-center gap-2">
-              <Loader2Icon className="size-6 animate-spin opacity-80" aria-hidden="true" />
-              <p className="text-xs font-medium" style={{ color: "var(--holo-ink)" }}>
-                已扫码，请在手机上确认
-              </p>
+              <Loader2Icon className="size-6 animate-spin text-muted-foreground" aria-hidden="true" />
+              <p className="text-xs font-medium text-foreground">已扫码，请在手机上确认</p>
             </div>
           ) : session?.qr ? (
             <div className="flex flex-col items-center gap-2">
-              <div className="rounded-xl bg-white p-2.5 shadow-sm">
-                <QRCodeSvg size={152} marginSize={2} title={`${meta.name}连接二维码`} value={session.qr} />
+              <div className="rounded-xl border border-border/50 bg-white p-2 shadow-xs">
+                <QRCodeSvg size={136} marginSize={2} title={`${meta.name}连接二维码`} value={session.qr} />
               </div>
-              <p className="text-2xs font-medium" style={{ color: "var(--holo-ink-muted)" }}>
-                {meta.scanHint}
-              </p>
+              <p className="text-[11px] font-medium text-muted-foreground">{meta.scanHint}</p>
               {(session.desktopLink ?? session.qr).startsWith("http") && platform === "feishu" ? (
                 <a
                   href={session.desktopLink ?? session.qr}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-2xs underline opacity-80 hover:opacity-100"
-                  style={{ color: "var(--holo-ink)" }}
+                  className="inline-flex items-center gap-1 text-[11px] text-foreground underline opacity-80 hover:opacity-100"
                 >
                   在浏览器中打开授权
                   <ExternalLinkIcon className="size-2.5" aria-hidden="true" />
@@ -845,23 +817,19 @@ export function RemoteImSettings() {
             </div>
           ) : (
             <div className="flex flex-col items-center gap-2">
-              <Loader2Icon className="size-5 animate-spin opacity-75" aria-hidden="true" />
-              <p className="text-xs" style={{ color: "var(--holo-ink-muted)" }}>
-                正在获取{meta.name}二维码…
-              </p>
+              <Loader2Icon className="size-5 animate-spin text-muted-foreground" aria-hidden="true" />
+              <p className="text-xs text-muted-foreground">正在获取{meta.name}二维码…</p>
             </div>
           )}
         </div>
 
-        {/* Back Footer */}
-        <div className="flex items-center justify-between text-2xs" style={{ color: "var(--holo-ink-muted)" }}>
+        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
           <span>{meta.name}</span>
           {mode === "qr" && session?.qr && !isSucceeded && !isPairing ? (
             <button
               type="button"
               disabled={busy}
-              className="inline-flex items-center gap-1 hover:underline disabled:opacity-50"
-              style={{ color: "var(--holo-ink)" }}
+              className="inline-flex items-center gap-1 text-foreground hover:underline disabled:opacity-50"
               onClick={() => void startOnboarding(platform)}
             >
               <RotateCcwIcon className="size-3" aria-hidden="true" />
@@ -906,17 +874,22 @@ export function RemoteImSettings() {
           </p>
         ) : null}
 
-        <div className="grid grid-cols-1 gap-7 pt-1 pb-4 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 pt-1 pb-2 sm:grid-cols-2 lg:grid-cols-3">
           {REMOTE_IM_CHANNEL_ORDER.map((platform) => {
             const status = resolveChannelStatus(platform, connections, available !== false);
             const flipped = flippedModes[platform] !== undefined;
             const meta = REMOTE_IM_CHANNELS[platform];
+            const firstMatch = connections.find((item) => item.platform === platform);
+            const summaryParts = firstMatch
+              ? [firstMatch.botName || firstMatch.name, firstMatch.claimCode ? `认领码 ${firstMatch.claimCode}` : undefined].filter(Boolean)
+              : [];
             return (
               <RemoteImHoloCard
                 key={platform}
                 channel={platform}
                 flipped={flipped}
                 statusBadge={<StatusPill label={status.label} tone={status.tone} />}
+                connectedSummary={summaryParts.length > 0 ? summaryParts.join(" · ") : undefined}
                 onFlipQr={() => openQrCard(platform)}
                 {...(meta.supportsManual ? { onFlipManual: () => openManualCard(platform) } : {})}
                 onFlipFront={() => flipCardToFront(platform)}

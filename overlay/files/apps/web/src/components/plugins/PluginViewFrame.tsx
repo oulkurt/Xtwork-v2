@@ -12,10 +12,78 @@ import {
 
 const CHANNEL = "xtwork:plugin-view";
 
+export interface PluginHostThemeTokens {
+  readonly background?: string;
+  readonly card?: string;
+  readonly foreground?: string;
+  readonly mutedForeground?: string;
+  readonly border?: string;
+  readonly primary?: string;
+  readonly primaryForeground?: string;
+  readonly accent?: string;
+  readonly accentForeground?: string;
+  readonly destructive?: string;
+  readonly radius?: string;
+}
+
 function currentTheme(): "dark" | "light" {
   return typeof document !== "undefined" && document.documentElement.classList.contains("dark")
     ? "dark"
     : "light";
+}
+
+function readCssToken(style: CSSStyleDeclaration, name: string): string | undefined {
+  const value = style.getPropertyValue(name).trim();
+  return value.length > 0 ? value : undefined;
+}
+
+export function readHostThemeTokens(): PluginHostThemeTokens {
+  if (typeof document === "undefined" || typeof getComputedStyle === "undefined") {
+    return {};
+  }
+  const style = getComputedStyle(document.documentElement);
+  const tokens: Record<string, string> = {};
+  const map: ReadonlyArray<readonly [keyof PluginHostThemeTokens, string]> = [
+    ["background", "--background"],
+    ["card", "--card"],
+    ["foreground", "--foreground"],
+    ["mutedForeground", "--muted-foreground"],
+    ["border", "--border"],
+    ["primary", "--primary"],
+    ["primaryForeground", "--primary-foreground"],
+    ["accent", "--accent"],
+    ["accentForeground", "--accent-foreground"],
+    ["destructive", "--destructive"],
+    ["radius", "--radius"],
+  ];
+  for (const [key, cssVar] of map) {
+    const val = readCssToken(style, cssVar);
+    if (val !== undefined) {
+      tokens[key] = val;
+    }
+  }
+  return tokens;
+}
+
+function withInitialHostTheme(rawHtml: string): string {
+  const theme = currentTheme();
+  const tokens = readHostThemeTokens();
+  const vars: string[] = [`color-scheme:${theme}`];
+  const isPlainColor = (v: string | undefined): v is string =>
+    Boolean(v && !/gradient\(|url\(/i.test(v));
+  const bg = isPlainColor(tokens.card) ? tokens.card : isPlainColor(tokens.background) ? tokens.background : undefined;
+  if (bg) vars.push(`--bg:${bg}`);
+  if (isPlainColor(tokens.foreground)) vars.push(`--ink:${tokens.foreground}`);
+  if (isPlainColor(tokens.mutedForeground)) vars.push(`--muted:${tokens.mutedForeground}`);
+  if (isPlainColor(tokens.border)) vars.push(`--line:${tokens.border}`);
+  if (isPlainColor(tokens.primary)) vars.push(`--accent:${tokens.primary}`);
+  if (isPlainColor(tokens.primaryForeground)) vars.push(`--accent-fg:${tokens.primaryForeground}`);
+  if (isPlainColor(tokens.destructive)) vars.push(`--danger:${tokens.destructive}`);
+  if (tokens.radius) vars.push(`--radius:${tokens.radius}`);
+  return rawHtml.replace(
+    /<html\b(?![^>]*data-theme=)/i,
+    `<html data-theme="${theme}" style="${vars.join(";").replaceAll('"', "'")}"`,
+  );
 }
 
 export function PluginViewFrame({
@@ -35,6 +103,13 @@ export function PluginViewFrame({
   const postToFrame = useCallback((payload: Record<string, unknown>) => {
     iframeRef.current?.contentWindow?.postMessage({ channel: CHANNEL, ...payload }, "*");
   }, []);
+
+  const postThemeSync = useCallback(() => {
+    postToFrame({
+      theme: currentTheme(),
+      tokens: readHostThemeTokens(),
+    });
+  }, [postToFrame]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -79,7 +154,8 @@ export function PluginViewFrame({
 
       if (request.type === "hello") {
         const theme = currentTheme();
-        reply({ theme, value: { pluginId, viewId, theme } });
+        const tokens = readHostThemeTokens();
+        reply({ theme, tokens, value: { pluginId, viewId, theme, tokens } });
         return;
       }
 
@@ -130,13 +206,13 @@ export function PluginViewFrame({
     const observer =
       typeof MutationObserver !== "undefined" && typeof document !== "undefined"
         ? new MutationObserver(() => {
-            postToFrame({ theme: currentTheme() });
+            postThemeSync();
           })
         : null;
     if (observer && typeof document !== "undefined") {
       observer.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ["class"],
+        attributeFilter: ["class", "style", "data-theme-id", "data-xtwork-theme-tokens"],
       });
     }
 
@@ -150,7 +226,7 @@ export function PluginViewFrame({
       window.removeEventListener(pluginViewsNotifyEvent, onViewsNotify);
       window.removeEventListener(pluginsChangedEvent, onPluginsChanged);
     };
-  }, [pluginId, viewId, postToFrame]);
+  }, [pluginId, viewId, postToFrame, postThemeSync]);
 
   if (error !== null) {
     return (
@@ -178,9 +254,9 @@ export function PluginViewFrame({
       ref={iframeRef}
       title={title}
       sandbox="allow-scripts allow-forms"
-      srcDoc={html}
+      srcDoc={withInitialHostTheme(html)}
       className="min-h-0 w-full flex-1 border-0"
-      onLoad={() => postToFrame({ theme: currentTheme() })}
+      onLoad={postThemeSync}
     />
   );
 }

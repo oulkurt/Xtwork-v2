@@ -58,6 +58,21 @@ const CAPABILITY_LABELS: Readonly<Record<string, string>> = {
   context: "在对话中检索与引用上下文 (@)",
 };
 
+const AUDIT_KIND_LABELS: Readonly<Record<string, string>> = {
+  tool: "工具",
+  context: "上下文",
+  view: "视图",
+  schedule: "定时",
+  notify: "通知",
+};
+
+function formatAuditTime(ts: string): string {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return ts;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 function hasPanelView(plugin: PluginSnapshot): boolean {
   return (
     Boolean(plugin.views?.some((view) => view.placement === "panel")) ||
@@ -382,6 +397,7 @@ export function XtworkPluginsSettings() {
   const functionalPlugins = plugins.filter((plugin) => plugin.kind === "functional");
   const appearancePlugins = plugins.filter((plugin) => plugin.kind === "appearance");
   const localPlugins = plugins.filter((plugin) => plugin.source === "local");
+  const pluginNamesById = new Map(plugins.map((plugin) => [plugin.pluginId, plugin.name]));
 
   if (!desktopSupported) {
     return (
@@ -432,12 +448,12 @@ export function XtworkPluginsSettings() {
                 title={
                   <span className="flex flex-wrap items-center gap-2">
                     <span>{plugin.name}</span>
-                    <Badge variant="outline" size="sm">
-                      v{plugin.version}
-                    </Badge>
-                    <Badge variant="secondary" size="sm">
-                      {plugin.source === "local" ? "本地" : "内置"}
-                    </Badge>
+                    <span className="text-xs font-normal text-muted-foreground">v{plugin.version}</span>
+                    {plugin.source === "local" ? (
+                      <Badge variant="secondary" size="sm">
+                        本地
+                      </Badge>
+                    ) : null}
                     <Badge
                       variant={
                         plugin.enabled
@@ -462,8 +478,8 @@ export function XtworkPluginsSettings() {
                       {plugin.capabilities.length > 0 ? (
                         <div className="flex flex-wrap gap-1.5">
                           {plugin.capabilities.map((capability) => (
-                            <Badge key={capability} variant="outline" size="sm">
-                              {capability}
+                            <Badge key={capability} variant="outline" size="sm" title={capability}>
+                              {CAPABILITY_LABELS[capability] ?? capability}
                             </Badge>
                           ))}
                         </div>
@@ -539,65 +555,67 @@ export function XtworkPluginsSettings() {
         )}
       </SettingsSection>
 
-      <SettingsSection id="plugins-appearance" title="外观插件">
-        {appearancePlugins.length === 0 ? (
-          <div className="px-4 py-4 text-sm text-muted-foreground">暂无外观插件。</div>
-        ) : (
-          appearancePlugins.map((plugin) => {
-            const swatches = themeSwatchColors(plugin);
-            const pluginError = pluginErrors[plugin.pluginId];
-            const busy = busyPluginId === plugin.pluginId;
-            return (
-              <SettingsRow
-                key={plugin.pluginId}
-                title={
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span>{plugin.name}</span>
-                    <Badge variant="outline" size="sm">
-                      v{plugin.version}
-                    </Badge>
-                    <Badge variant="secondary" size="sm">
-                      {plugin.source === "local" ? "本地" : "内置"}
-                    </Badge>
-                  </span>
-                }
-                description={plugin.description}
-                status={
-                  swatches.length > 0 || pluginError ? (
-                    <div className="space-y-2 pt-1">
-                      {swatches.length > 0 ? (
-                        <div className="flex items-center gap-1.5" aria-label="主题色板预览">
-                          {swatches.map((color) => (
-                            <span
-                              key={color}
-                              className="inline-block size-4 rounded-full border border-border/80"
-                              style={{ backgroundColor: color }}
-                              title={color}
-                            />
-                          ))}
-                        </div>
+      {appearancePlugins.length > 0 || developerFeatures ? (
+        <SettingsSection id="plugins-appearance" title="外观插件">
+          {appearancePlugins.length === 0 ? (
+            <div className="px-4 py-4 text-sm text-muted-foreground">暂无外观插件。</div>
+          ) : (
+            appearancePlugins.map((plugin) => {
+              const swatches = themeSwatchColors(plugin);
+              const pluginError = pluginErrors[plugin.pluginId];
+              const busy = busyPluginId === plugin.pluginId;
+              return (
+                <SettingsRow
+                  key={plugin.pluginId}
+                  title={
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span>{plugin.name}</span>
+                      <span className="text-xs font-normal text-muted-foreground">v{plugin.version}</span>
+                      {plugin.source === "local" ? (
+                        <Badge variant="secondary" size="sm">
+                          本地
+                        </Badge>
                       ) : null}
-                      {pluginError ? (
-                        <div role="alert" className="text-xs text-destructive">
-                          {pluginError.message}
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null
-                }
-                control={
-                  <Switch
-                    aria-label={`启用主题 ${plugin.name}`}
-                    checked={plugin.enabled}
-                    disabled={busy}
-                    onCheckedChange={(checked) => void handleToggleAppearance(plugin, checked)}
-                  />
-                }
-              />
-            );
-          })
-        )}
-      </SettingsSection>
+                    </span>
+                  }
+                  description={plugin.description}
+                  status={
+                    swatches.length > 0 || pluginError ? (
+                      <div className="space-y-2 pt-1">
+                        {swatches.length > 0 ? (
+                          <div className="flex items-center gap-1.5" aria-label="主题色板预览">
+                            {swatches.map((color) => (
+                              <span
+                                key={color}
+                                className="inline-block size-4 rounded-full border border-border/80"
+                                style={{ backgroundColor: color }}
+                                title={color}
+                              />
+                            ))}
+                          </div>
+                        ) : null}
+                        {pluginError ? (
+                          <div role="alert" className="text-xs text-destructive">
+                            {pluginError.message}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null
+                  }
+                  control={
+                    <Switch
+                      aria-label={`启用主题 ${plugin.name}`}
+                      checked={plugin.enabled}
+                      disabled={busy}
+                      onCheckedChange={(checked) => void handleToggleAppearance(plugin, checked)}
+                    />
+                  }
+                />
+              );
+            })
+          )}
+        </SettingsSection>
+      ) : null}
 
       {developerFeatures ? (
         <SettingsSection
@@ -713,9 +731,11 @@ export function XtworkPluginsSettings() {
               >
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-medium text-foreground">{record.pluginId}</span>
+                    <span className="font-medium text-foreground">
+                      {pluginNamesById.get(record.pluginId) ?? record.pluginId}
+                    </span>
                     <Badge variant="outline" size="sm">
-                      {record.kind}
+                      {AUDIT_KIND_LABELS[record.kind] ?? record.kind}
                     </Badge>
                     <span className="font-mono text-foreground">{record.name}</span>
                     <Badge variant={record.ok ? "success" : "error"} size="sm">
@@ -727,7 +747,9 @@ export function XtworkPluginsSettings() {
                   ) : null}
                   {record.error ? <p className="text-destructive">{record.error}</p> : null}
                 </div>
-                <span className="shrink-0 font-mono text-muted-foreground">{record.ts}</span>
+                <span className="shrink-0 font-mono tabular-nums text-muted-foreground" title={record.ts}>
+                  {formatAuditTime(record.ts)}
+                </span>
               </div>
             ))}
           </div>

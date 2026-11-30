@@ -11,6 +11,8 @@ vi.mock(import("../../environments/primary/desktopAuth"), () => ({
 
 afterEach(() => {
   document.documentElement.classList.remove("dark");
+  document.documentElement.removeAttribute("data-theme-id");
+  document.documentElement.style.removeProperty("--primary");
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -98,13 +100,23 @@ it("loads plugin view HTML with Bearer auth and bridges view-call, pickFolder, t
   });
   await frame.getByText('picked:{"cancelled":false,"path":"/Users/test/Vault"}').click();
 
+  document.documentElement.style.setProperty("--primary", "#466fbd");
+  document.documentElement.setAttribute("data-theme-id", "ocean");
   document.documentElement.classList.add("dark");
   dispatchPluginViewsNotify("obsidian");
 
   await vi.waitFor(() => {
-    expect(receivedByIframe).toContainEqual({
+    const themeMessage = receivedByIframe.find(
+      (entry): entry is { readonly channel: string; readonly theme: string; readonly tokens?: { readonly primary?: string } } =>
+        typeof entry === "object" &&
+        entry !== null &&
+        "theme" in entry &&
+        (entry as { theme?: string }).theme === "dark",
+    );
+    expect(themeMessage).toMatchObject({
       channel: "xtwork:plugin-view",
       theme: "dark",
+      tokens: expect.objectContaining({ primary: "#466fbd" }),
     });
     expect(receivedByIframe).toContainEqual({
       channel: "xtwork:plugin-view",

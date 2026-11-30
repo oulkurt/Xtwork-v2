@@ -244,6 +244,22 @@ it.effect("serves control-plane lifecycle, view assets with CSP, context resolve
           text: "x".repeat(9500),
         },
       }),
+      suggestContext: async (params) => [
+        {
+          pluginId: params.pluginId ?? "obsidian",
+          kind: "obsidian-note",
+          id: "note-1.md",
+          label: "Note 1",
+          description: params.text,
+        },
+        {
+          pluginId: params.pluginId ?? "obsidian",
+          kind: "obsidian-note",
+          id: "note-2.md",
+          label: "Note 2",
+          description: params.text,
+        },
+      ],
       auditPlugins: async () => [
         {
           ts: "2026-11-30T10:00:00Z",
@@ -406,6 +422,39 @@ it.effect("serves control-plane lifecycle, view assets with CSP, context resolve
     expect(resolvedJson.payload.truncated).toBe(true);
     expect(resolvedJson.payload.untrustedReference).toBe(true);
     expect(JSON.stringify(resolvedJson.payload).length).toBeLessThanOrEqual(8000);
+
+    const suggestRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/api/xtwork/plugins/context/suggest", {
+          method: "POST",
+          headers: authHeader,
+          body: JSON.stringify({ pluginId: "obsidian", text: "季度复盘", limit: 1 }),
+        }),
+      ),
+    );
+    expect(suggestRes.status).toBe(200);
+    expect(yield* Effect.promise(() => suggestRes.json())).toEqual({
+      items: [
+        {
+          pluginId: "obsidian",
+          kind: "obsidian-note",
+          id: "note-1.md",
+          label: "Note 1",
+          description: "季度复盘",
+        },
+      ],
+    });
+
+    const invalidSuggestRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/api/xtwork/plugins/context/suggest", {
+          method: "POST",
+          headers: authHeader,
+          body: JSON.stringify({ text: "hello", limit: 99 }),
+        }),
+      ),
+    );
+    expect(invalidSuggestRes.status).toBe(400);
 
     const pendingPromise = approvals.require({
       threadId: "thread-a",

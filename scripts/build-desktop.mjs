@@ -4,7 +4,7 @@ import { createReadStream } from "node:fs";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertNoLeakedUserVisibleBrand } from "./brandCatalog.mjs";
+import { assertNoLeakedRuntimeBrand, assertNoLeakedUserVisibleBrand } from "./brandCatalog.mjs";
 import { brand, build, lock, overlay, readJson, root, run, t3 } from "./project.mjs";
 
 if (process.platform !== "darwin" || process.arch !== "arm64") {
@@ -173,6 +173,11 @@ const app = join(release, `${brand.displayName}.app`);
 run("codesign", ["--verify", "--strict", app]);
 const appResources = join(app, "Contents", "Resources");
 assertNoLeakedUserVisibleBrand(join(appResources, "server", "dist"));
+const packagedPiRuntime = join(appResources, "runtime", "pi");
+if (!existsSync(join(packagedPiRuntime, "system-prompt.md")) || !existsSync(join(packagedPiRuntime, "skills"))) {
+  throw new Error(`Bundled XiaoTong Agent runtime prompt or skills missing under ${packagedPiRuntime}`);
+}
+assertNoLeakedRuntimeBrand(packagedPiRuntime);
 run(join(appResources, "node", "bin", "node"), [join(appResources, "server", "dist", "bin.mjs"), "--version"]);
 run(join(appResources, "runtime", "pi", "pi"), ["--version"]);
 {
@@ -198,6 +203,42 @@ run(join(appResources, "runtime", "pi", "pi"), ["--version"]);
     }
   } finally {
     rmSync(nodeSmoke, { recursive: true, force: true });
+  }
+}
+
+{
+  const pluginSmoke = mkdtempSync(join(tmpdir(), "xtwork-plugin-smoke-"));
+  try {
+    const hostBin = join(appResources, "plugin-host", "xtwork-plugin-host");
+    const hostProbe = spawnSync(
+      hostBin,
+      ["serve", "--plugins-dir", join(appResources, "plugins"), "--data-dir", pluginSmoke],
+      {
+        input: '{"jsonrpc":"2.0","id":1,"method":"plugins.list","params":{}}\n',
+        encoding: "utf8",
+        timeout: 15_000,
+        killSignal: "SIGKILL",
+      },
+    );
+    if (hostProbe.error) throw hostProbe.error;
+    const responseLine = hostProbe.stdout.trim().split("\n").find((line) => line.startsWith("{"));
+    if (hostProbe.status !== 0 || !responseLine) {
+      throw new Error(
+        `Packaged xtwork-plugin-host failed (status=${hostProbe.status}): ${hostProbe.stderr || hostProbe.stdout}`,
+      );
+    }
+    const parsed = JSON.parse(responseLine);
+    const pluginIds = Array.isArray(parsed.result)
+      ? parsed.result.map((entry) => entry?.pluginId)
+      : [];
+    for (const requiredId of ["todo", "calendar", "obsidian"]) {
+      if (!pluginIds.includes(requiredId)) {
+        throw new Error(`Packaged xtwork-plugin-host did not load built-in plugin '${requiredId}': ${responseLine}`);
+      }
+    }
+    console.log(`Packaged xtwork-plugin-host verified built-in plugins: ${pluginIds.join(", ")}`);
+  } finally {
+    rmSync(pluginSmoke, { recursive: true, force: true });
   }
 }
 

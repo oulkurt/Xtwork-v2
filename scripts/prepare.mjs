@@ -74,7 +74,6 @@ if (existsSync(join(runtimeDir, "gateway.ts"))) {
     cpSync(join(runtimeDir, file), join(target, file));
   }
 }
-cpSync(join(root, "plugins", "todo", "ui", "todo.html"), join(t3, "apps/web/src/components/plugins/todo.html"));
 
 const quotedName = JSON.stringify(brand.name);
 const quotedLabel = JSON.stringify(brand.stageLabel);

@@ -196,7 +196,8 @@ it("manages functional, fs.folder, appearance plugins, and audit logs while hidi
   try {
     await using screen = await render(<XtworkPluginsSettings />);
 
-    await expect.element(screen.getByText("待办")).toBeVisible();
+    await expect.element(screen.getByText("待办").first()).toBeVisible();
+    await expect.element(screen.getByText("在对话中检索与引用上下文 (@)").first()).toBeVisible();
     await expect.element(screen.getByText("云端模型出站隐私说明")).toBeVisible();
     await expect.element(screen.getByText("todo__create")).toBeVisible();
     expect(document.body.textContent).not.toContain("本地开发插件");
@@ -347,4 +348,31 @@ it("shows developer local plugins section when developer features are enabled an
   await vi.waitFor(() => {
     expect(uninstallCalls).toEqual([{ pluginId: "my-local", deleteData: true }]);
   });
+});
+
+it("hides empty appearance plugins section in ordinary mode", async () => {
+  devState.enabled = false;
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    pickFolder: vi.fn(async () => "/Users/test/ObsidianVault"),
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/xtwork/plugins") {
+        return Response.json({
+          plugins: basePlugins().filter((p) => p.kind !== "appearance"),
+        });
+      }
+      if (url === "/api/xtwork/plugins/audit?limit=100") {
+        return Response.json({ records: [] });
+      }
+      return Response.json({});
+    }),
+  );
+
+  await using screen = await render(<XtworkPluginsSettings />);
+  await expect.element(screen.getByText("待办")).toBeVisible();
+  expect(document.body.textContent).not.toContain("外观插件");
 });
