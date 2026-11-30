@@ -28,6 +28,7 @@ if (!existsSync(t3)) {
     throw new Error(`Expected a generated T3 worktree at ${t3}`);
   }
   run("git", ["-C", t3, "reset", "--hard", lock.commit]);
+  run("git", ["-C", t3, "clean", "-fd"]);
 }
 
 const patchDir = join(overlay, "patches");
