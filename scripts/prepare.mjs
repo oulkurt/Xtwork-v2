@@ -27,7 +27,7 @@ if (!existsSync(t3)) {
   if (gitOutput(t3, "rev-parse", "--show-toplevel") !== t3) {
     throw new Error(`Expected a generated T3 worktree at ${t3}`);
   }
-  run("git", ["-C", t3, "reset", "--hard", lock.commit]);
+  run("git", ["-C", t3, "-c", "core.trustctime=false", "reset", "--hard", lock.commit]);
   run("git", ["-C", t3, "clean", "-fd"]);
 }
 
@@ -39,7 +39,7 @@ const patches = existsSync(patchDir)
     })
   : [];
 for (const patch of patches) {
-  run("git", ["-C", t3, "apply", "--index", join(patchDir, patch)]);
+  run("git", ["-C", t3, "-c", "core.trustctime=false", "apply", "--index", join(patchDir, patch)]);
 }
 for (const dir of ["files", "packages"]) {
   const from = join(overlay, dir);
