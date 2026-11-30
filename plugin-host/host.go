@@ -1986,7 +1986,10 @@ func (h *host) contextSuggest(ctx context.Context, params contextSuggestParams) 
 			OK:       perr == nil,
 			Error:    errorCodeOf(perr),
 		})
-		return raw, perr
+		if perr != nil {
+			return nil, perr
+		}
+		return parseContextItems(raw, p, ""), nil
 	}
 
 	results := make([]contextSearchItem, 0)

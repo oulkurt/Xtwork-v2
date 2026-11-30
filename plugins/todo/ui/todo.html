@@ -178,6 +178,7 @@
   let editingId = null;
   let deleteId = null;
   let busy = false;
+  let pendingRefresh = false;
   let loadedItems = [];
   const pending = new Map();
 
@@ -222,6 +223,10 @@
     finally {
       busy = false;
       document.querySelectorAll("button, input, textarea, select").forEach((element) => { element.disabled = false; });
+      if (pendingRefresh) {
+        pendingRefresh = false;
+        void perform(() => load());
+      }
     }
   }
 
@@ -382,7 +387,11 @@
       applyHostTokens(payload.theme, payload.tokens);
     }
     if (payload.type === "notify" || payload.event === "views.notify") {
-      void perform(() => load());
+      if (busy) {
+        pendingRefresh = true;
+      } else {
+        void perform(() => load());
+      }
       return;
     }
     const request = pending.get(payload.id);

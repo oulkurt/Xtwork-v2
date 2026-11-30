@@ -21,12 +21,12 @@
 | `version` | SemVer 2.0 字符串 | 插件版本；仅安装/升级校验，不改变运行时存储路径 |
 | `api` | 字面量 `2` | 契约主版本，不兼容变更须升级主版本号 |
 | `kind` | `"functional"` \| `"appearance"` | 插件类型二选一（`oneOf`） |
-| `description` | 可选字符串，长度 `<= 200` | 插件简介 |
-| `icon` | 可选，`^[a-z0-9-]+$` | 图标标识符 |
+| `description` | 必填字符串，长度 `<= 200` | 插件简介 |
+| `icon` | 必填，`^[a-z0-9-]+$` | 图标标识符 |
 
 ### 1.2 功能插件（`kind: "functional"`）
 
-必须包含 `worker`（运行入口定义）与 `capabilities`（权限声明列表），可选包含 `contributes`：
+必须包含 `worker`（运行入口定义）、`capabilities`（权限声明列表）与 `contributes`（可为空对象 `{}`）：
 
 - **`capabilities` 合法集合**：
   - `storage`：读写插件私有隔离存储 `<dataDir>/<id>/storage.json`
@@ -38,7 +38,7 @@
   - `context`：提供对话上下文检索、解析与推荐接口（`context.search` / `context.resolve` / `context.suggest`）
 - **`contributes` 约束**：
   - `tools`：最多 `16` 个工具；每个工具可声明 `readOnly`、`confirm`（需要人工审批）、`surface: "chip"`（回执胶囊渲染）
-  - `views`：最多 `4` 个视图；槽位（`slot`）为 `"panel"`、`"sidebar"` 或 `"settings"`
+  - `views`：最多 `4` 个视图；展示位置（`placement`）为 `"panel"`、`"sidebar"` 或 `"settings"`
   - `contextKinds`：最多 `8` 个上下文类型标识
 
 ### 1.3 外观主题插件（`kind: "appearance"`）
@@ -99,7 +99,7 @@ Go 插件宿主（`xtwork-plugin-host serve`）以行分隔 JSON-RPC 2.0 通信�
 | `POST /api/xtwork/plugins/context/resolve` | 转发 `context.resolve` |
 | `POST /api/xtwork/plugins/context/suggest` | 转发 `context.suggest` |
 | `GET /api/xtwork/plugins/events` | SSE 事件流（25 秒心跳），推送 `plugin.notify`、`plugin.viewsNotify`、`plugin.snapshotChanged` 与 `plugin.approvalChanged` |
-| `GET/POST/DELETE /api/xtwork/todo` | 历史待办兼容路由 |
+| `GET/POST/PATCH/DELETE /api/xtwork/todo` | 历史待办兼容路由 |
 
 ---
 

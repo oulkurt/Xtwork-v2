@@ -155,6 +155,7 @@
 
   let nextId = 0;
   let busy = false;
+  let pendingRefresh = false;
   let connected = false;
   let selectedPath = "";
   let entries = [];
@@ -206,6 +207,10 @@
     finally {
       busy = false;
       document.querySelectorAll("button, input").forEach((el) => { el.disabled = false; });
+      if (pendingRefresh) {
+        pendingRefresh = false;
+        void perform(() => loadVault());
+      }
     }
   }
 
@@ -545,7 +550,11 @@
       applyHostTokens(payload.theme, payload.tokens);
     }
     if (payload.type === "notify" || payload.event === "views.notify" || payload.type === "snapshotChanged") {
-      void perform(() => loadVault());
+      if (busy) {
+        pendingRefresh = true;
+      } else {
+        void perform(() => loadVault());
+      }
       return;
     }
     const request = pending.get(payload.id);

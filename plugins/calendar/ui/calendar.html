@@ -164,6 +164,7 @@
   let editingId = null;
   let deleteId = null;
   let busy = false;
+  let pendingRefresh = false;
   let loadedItems = [];
   let searchTimer = null;
   const pending = new Map();
@@ -209,6 +210,10 @@
     finally {
       busy = false;
       document.querySelectorAll("button, input, textarea, select").forEach((el) => { el.disabled = false; });
+      if (pendingRefresh) {
+        pendingRefresh = false;
+        void perform(() => load());
+      }
     }
   }
 
@@ -448,7 +453,11 @@
       applyHostTokens(payload.theme, payload.tokens);
     }
     if (payload.type === "notify" || payload.event === "views.notify") {
-      void perform(() => load());
+      if (busy) {
+        pendingRefresh = true;
+      } else {
+        void perform(() => load());
+      }
       return;
     }
     const request = pending.get(payload.id);
@@ -493,7 +502,7 @@
         ? { startDate: eventStartDate.value, startAt: "", endAt: "" }
         : {
             startAt: toLocalIsoWithOffset(eventStartAt.value),
-            ...(eventEndAt.value ? { endAt: toLocalIsoWithOffset(eventEndAt.value) } : {}),
+            ...(eventEndAt.value ? { endAt: toLocalIsoWithOffset(eventEndAt.value) } : (editingId ? { endAt: "" } : {})),
           }),
     };
     void perform(async () => {

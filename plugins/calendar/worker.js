@@ -347,7 +347,7 @@ const actions = {
     };
     const endWasOmitted =
       !nextAllDay &&
-      changes.endAt === undefined &&
+      (changes.endAt === undefined || changes.endAt === "") &&
       !candidate.endAt;
     const normalized = normalizeEventTimes(candidate, endWasOmitted);
     const item = {

@@ -42,7 +42,7 @@
 - **IM/受保护线程隔离（`XtworkImMcp.ts`）**：`imToolAllowed` 执行 fail-closed 策略，受保护线程仅允许 `im__*`（列表时隐藏 `im__native_policy`）、`app__current_time` 与 `todo__*`；`calendar__*` 与 `obsidian__*` 在 IM/受保护线程中不可见且禁止调用。
 - **HTTP 控制面与 SSE（`XtworkPluginService.ts`）**：
   - 保留向后兼容路由 `/api/xtwork/todo`（`GET`/`POST`/`PATCH`/`DELETE`）。
-  - 挂载 `/api/xtwork/plugins`、`POST /api/xtwork/plugins/install`、`GET /api/xtwork/plugins/context/search`、`POST /api/xtwork/plugins/context/resolve`、`GET /api/xtwork/plugins/approvals`、`POST /api/xtwork/plugins/approvals/:id/decide`、`GET /api/xtwork/plugins/audit`、`GET /api/xtwork/plugins/events`（SSE，25 秒心跳）、`POST /api/xtwork/plugins/:id/enable`、`POST /api/xtwork/plugins/:id/folder`、`POST /api/xtwork/plugins/:id/reload`、`POST /api/xtwork/plugins/:id/view-call`、`GET /api/xtwork/plugins/:id/view/:viewId`、`DELETE /api/xtwork/plugins/:id`。
+  - 挂载 `/api/xtwork/plugins`、`POST /api/xtwork/plugins/install`、`GET /api/xtwork/plugins/context/search`、`POST /api/xtwork/plugins/context/resolve`、`POST /api/xtwork/plugins/context/suggest`、`GET /api/xtwork/plugins/approvals`、`POST /api/xtwork/plugins/approvals/:id/decide`、`GET /api/xtwork/plugins/audit`、`GET /api/xtwork/plugins/events`（SSE，25 秒心跳）、`POST /api/xtwork/plugins/:id/enable`、`POST /api/xtwork/plugins/:id/folder`、`POST /api/xtwork/plugins/:id/reload`、`POST /api/xtwork/plugins/:id/view-call`、`GET /api/xtwork/plugins/:id/view/:viewId`、`DELETE /api/xtwork/plugins/:id`。
   - 视图 HTML 响应强制携带严格 CSP（`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`）；写接口与上下文解析要求 `desktop-bootstrap` 会话主体及操作权限。
 
 ## Web UI 与 `/settings/plugins`（`overlay/files/apps/web/src/`）
