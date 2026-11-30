@@ -86,7 +86,10 @@
         <div class="field"><label for="edit-due">截止日期</label><input id="edit-due" name="due" type="date"></div>
         <div class="field"><label for="edit-time">时间</label><input id="edit-time" name="time" type="time"></div>
       </div>
-      <div class="field"><label for="edit-priority">优先级</label><select id="edit-priority" name="priority"><option value="none">无</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></div>
+      <div class="row">
+        <div class="field"><label for="edit-priority">优先级</label><select id="edit-priority" name="priority"><option value="none">无</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></div>
+        <div class="field"><label for="edit-reminder">提醒时间</label><input id="edit-reminder" name="reminderAt" type="datetime-local"></div>
+      </div>
       <div class="field"><label for="edit-notes">备注</label><textarea id="edit-notes" name="notes" maxlength="2000" placeholder="补充说明（可选）"></textarea></div>
       <div class="editor-actions"><button id="cancel-edit" type="button">取消</button><button class="primary" type="submit">保存</button></div>
     </form>
@@ -98,7 +101,11 @@
   <button type="button" id="more" hidden>加载更多</button>
 
 <script>
-  const channel = "xtwork:todo";
+  const PLUGIN_VIEW_CHANNEL = "xtwork:plugin-view";
+  const LEGACY_CHANNEL = "xtwork:todo";
+  let activeChannel = window.name === LEGACY_CHANNEL ? LEGACY_CHANNEL : PLUGIN_VIEW_CHANNEL;
+  let seenPluginView = window.name === PLUGIN_VIEW_CHANNEL;
+
   const form = document.querySelector("#create-form");
   const field = document.querySelector("#new-title");
   const status = document.querySelector("#status");
@@ -111,6 +118,7 @@
   const editDue = document.querySelector("#edit-due");
   const editTime = document.querySelector("#edit-time");
   const editPriority = document.querySelector("#edit-priority");
+  const editReminder = document.querySelector("#edit-reminder");
   const editNotes = document.querySelector("#edit-notes");
   let nextOffset = null;
   let nextId = 0;
@@ -121,11 +129,28 @@
   let loadedItems = [];
   const pending = new Map();
 
+  function toLegacyParams(method, input) {
+    const params = { ...(input || {}) };
+    if ("id" in params && !("todoId" in params)) {
+      params.todoId = params.id;
+      delete params.id;
+    }
+    return params;
+  }
+
+  function postRpc(id, method, input) {
+    if (activeChannel === LEGACY_CHANNEL) {
+      parent.postMessage({ channel: LEGACY_CHANNEL, id, method, ...toLegacyParams(method, input) }, "*");
+      return;
+    }
+    parent.postMessage({ channel: PLUGIN_VIEW_CHANNEL, id, type: "call", method, input: input || {} }, "*");
+  }
+
   function call(method, params) {
     const id = ++nextId;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      parent.postMessage({ channel, id, method, ...params }, "*");
+      pending.set(id, { resolve, reject, method, input: params || {} });
+      postRpc(id, method, params);
     });
   }
 
@@ -151,6 +176,35 @@
     return [item.due, item.time].filter(Boolean).join(" ");
   }
 
+  function formatReminder(iso) {
+    if (!iso) return "";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso;
+    const pad = (n) => String(n).padStart(2, "0");
+    return `提醒：${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function toDateTimeLocal(iso) {
+    if (!iso) return "";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function toLocalIsoWithOffset(localValue) {
+    if (!localValue) return "";
+    const date = new Date(localValue);
+    if (Number.isNaN(date.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    const offsetMin = -date.getTimezoneOffset();
+    const sign = offsetMin >= 0 ? "+" : "-";
+    const abs = Math.abs(offsetMin);
+    const hh = pad(Math.floor(abs / 60));
+    const mm = pad(abs % 60);
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:00${sign}${hh}:${mm}`;
+  }
+
   function render() {
     items.replaceChildren(...loadedItems.map((item) => {
       const row = document.createElement("li");
@@ -159,7 +213,7 @@
       check.className = `check${item.done ? " done" : ""}`;
       check.type = "button";
       check.setAttribute("aria-label", item.done ? "重新打开" : "标记完成");
-      check.addEventListener("click", () => perform(async () => { await call("complete", { todoId: item.id, done: !item.done }); await load(); }));
+      check.addEventListener("click", () => perform(async () => { await call("complete", { id: item.id, done: !item.done }); await load(); }));
       const content = document.createElement("div");
       content.className = "content";
       const title = document.createElement("div");
@@ -170,6 +224,8 @@
       meta.className = "meta";
       const due = formatDue(item);
       if (due) { const value = document.createElement("span"); value.textContent = due; meta.append(value); }
+      const reminder = formatReminder(item.reminderAt);
+      if (reminder) { const value = document.createElement("span"); value.textContent = reminder; meta.append(value); }
       if (item.group) { const value = document.createElement("span"); value.textContent = item.group; meta.append(value); }
       if (item.priority && item.priority !== "none") { const value = document.createElement("span"); value.textContent = `优先级：${item.priority}`; meta.append(value); }
       if (meta.childElementCount) content.append(meta);
@@ -182,7 +238,7 @@
         confirmDelete.type = "button";
         confirmDelete.className = "delete";
         confirmDelete.textContent = "确认删除";
-        confirmDelete.addEventListener("click", () => perform(async () => { await call("delete", { todoId: item.id }); await load(); }));
+        confirmDelete.addEventListener("click", () => perform(async () => { await call("delete", { id: item.id }); await load(); }));
         const cancelDelete = document.createElement("button");
         cancelDelete.type = "button";
         cancelDelete.textContent = "取消";
@@ -219,6 +275,7 @@
     editDue.value = item.due || "";
     editTime.value = item.time || "";
     editPriority.value = item.priority || "none";
+    editReminder.value = toDateTimeLocal(item.reminderAt);
     editNotes.value = item.notes || "";
     editor.hidden = false;
     editTitle.focus();
@@ -229,12 +286,33 @@
 
   window.addEventListener("message", (event) => {
     const payload = event.data;
-    if (event.source !== parent || payload?.channel !== channel) return;
-    if (payload.theme === "dark" || payload.theme === "light") { document.documentElement.style.colorScheme = payload.theme; return; }
+    if (event.source !== parent) return;
+    if (payload?.channel === LEGACY_CHANNEL) {
+      if (!seenPluginView && activeChannel !== LEGACY_CHANNEL) {
+        activeChannel = LEGACY_CHANNEL;
+        for (const [id, entry] of pending.entries()) {
+          postRpc(id, entry.method, entry.input);
+        }
+      }
+    } else if (payload?.channel === PLUGIN_VIEW_CHANNEL) {
+      seenPluginView = true;
+      activeChannel = PLUGIN_VIEW_CHANNEL;
+    } else {
+      return;
+    }
+    if (payload.theme === "dark" || payload.theme === "light") {
+      document.documentElement.style.colorScheme = payload.theme;
+      return;
+    }
+    if (payload.type === "notify" || payload.event === "views.notify") {
+      void perform(() => load());
+      return;
+    }
     const request = pending.get(payload.id);
     if (!request) return;
     pending.delete(payload.id);
-    if (payload.error) request.reject(new Error(payload.error)); else request.resolve(payload.value);
+    if (payload.error) request.reject(new Error(typeof payload.error === "string" ? payload.error : payload.error.message || "操作失败"));
+    else request.resolve(payload.value);
   });
 
   document.querySelectorAll("[data-filter]").forEach((button) => button.addEventListener("click", () => {
@@ -248,7 +326,7 @@
   more.addEventListener("click", () => { if (nextOffset !== null) void perform(() => load(nextOffset)); });
   document.querySelector("#cancel-edit").addEventListener("click", closeEditor);
   form.addEventListener("submit", (event) => { event.preventDefault(); const title = field.value.trim(); if (title) void perform(async () => { await call("create", { title }); form.reset(); activeFilter = "all"; document.querySelectorAll("[data-filter]").forEach((item) => item.setAttribute("aria-pressed", String(item.dataset.filter === "all"))); await load(); field.focus(); }); });
-  editForm.addEventListener("submit", (event) => { event.preventDefault(); if (!editingId) return; void perform(async () => { await call("update", { todoId: editingId, title: editTitle.value.trim(), due: editDue.value, time: editTime.value, priority: editPriority.value, notes: editNotes.value }); closeEditor(); await load(); }); });
+  editForm.addEventListener("submit", (event) => { event.preventDefault(); if (!editingId) return; void perform(async () => { await call("update", { id: editingId, title: editTitle.value.trim(), due: editDue.value, time: editTime.value, priority: editPriority.value, reminderAt: toLocalIsoWithOffset(editReminder.value), notes: editNotes.value }); closeEditor(); await load(); }); });
   void perform(() => load());
 </script>
 </body>
