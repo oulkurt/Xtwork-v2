@@ -9,14 +9,18 @@
   "worker": "worker.js",
   "capabilities": [
     "storage",
-    "agent.tools"
+    "agent.tools",
+    "schedule",
+    "notify",
+    "context"
   ],
   "contributes": {
     "tools": [
       {
         "name": "create",
         "title": "新建待办",
-        "description": "Create a todo with a title and optional notes, group, local due date, time, and priority.",
+        "description": "Create a todo with a title and optional notes, group, local due date, time, priority, and reminder timestamp.",
+        "surface": "chip",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -50,6 +54,10 @@
                 "medium",
                 "high"
               ]
+            },
+            "reminderAt": {
+              "type": "string",
+              "description": "Optional ISO 8601 timestamp with timezone offset for reminder, or empty string to clear."
             }
           },
           "additionalProperties": false,
@@ -63,6 +71,7 @@
         "name": "list",
         "title": "列出待办",
         "description": "List todos by filter, optional group or title query, or read one todo by ID. Today and week use the user local timezone; week includes today and the following six days.",
+        "readOnly": true,
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -127,7 +136,8 @@
             "group": { "type": "string", "maxLength": 40 },
             "due": { "type": "string", "description": "User local timezone date YYYY-MM-DD, or empty to clear." },
             "time": { "type": "string", "description": "User local timezone time HH:MM; requires due, or empty to clear." },
-            "priority": { "type": "string", "enum": ["none", "low", "medium", "high"] }
+            "priority": { "type": "string", "enum": ["none", "low", "medium", "high"] },
+            "reminderAt": { "type": "string", "description": "ISO 8601 timestamp with timezone offset for reminder, or empty string to clear." }
           },
           "additionalProperties": false,
           "required": ["id"]
@@ -163,6 +173,13 @@
           "required": ["id"]
         },
         "confirm": false
+      }
+    ],
+    "contextKinds": [
+      {
+        "kind": "todo-item",
+        "label": "待办",
+        "mentionable": true
       }
     ],
     "views": [
