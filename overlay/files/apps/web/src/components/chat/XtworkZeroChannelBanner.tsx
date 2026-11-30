@@ -10,10 +10,6 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
 import { RefreshIcon } from "../ui/refresh-icon";
 
-/**
- * True when the built-in `xtworkPi` assistant has zero configured/enabled models and needs
- * first-run channel setup (WeCom company login or personal API/OAuth channel).
- */
 export function isXtworkZeroChannelStatus(status: ServerProvider | null): boolean {
   if (!status || status.instanceId !== BUILT_IN_ASSISTANT_ID || status.status === "disabled") {
     return false;
@@ -67,7 +63,7 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
     >
       <Alert variant="warning" role="status" surface="glass" controlAlignment="first-line">
         <CpuIcon />
-        <AlertTitle>欢迎使用小瞳 — 请先配置模型渠道</AlertTitle>
+        <AlertTitle>欢迎使用小瞳，请先配置模型渠道</AlertTitle>
         <AlertDescription>
           <div className="flex flex-col gap-2">
             <p className="text-xs leading-relaxed">

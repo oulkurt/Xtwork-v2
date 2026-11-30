@@ -65,14 +65,14 @@ it("displays pending plugin approval cards and submits approval decisions", asyn
     <PluginApprovalBanner environmentId={EnvironmentId.make("local")} threadId="thread-1" />,
   );
 
-  await expect.element(screen.getByText("插件 obsidian 请求执行 obsidian__write")).toBeVisible();
-  await expect.element(screen.getByText("文件：notes/spec.md")).toBeVisible();
+  await expect.element(screen.getByText("Obsidian 笔记请求写入文件")).toBeVisible();
+  await expect.element(screen.getByText("notes/spec.md")).toBeVisible();
+  await expect.element(screen.getByText("# Hello")).toBeVisible();
+  await expect.element(screen.getByText("查看原始参数")).toBeVisible();
 
   await screen.getByRole("button", { name: "批准" }).click();
   await vi.waitFor(() => {
     expect(decisions).toEqual([{ id: "req-1", approved: true }]);
   });
-  await expect
-    .element(screen.getByText("插件 obsidian 请求执行 obsidian__write"))
-    .not.toBeInTheDocument();
+  await expect.element(screen.getByText("Obsidian 笔记请求写入文件")).not.toBeInTheDocument();
 });

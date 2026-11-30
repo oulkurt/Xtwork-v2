@@ -1,6 +1,8 @@
 export const REMOTE_IM_CHANNELS = {
   feishu: {
     name: "飞书",
+    description: "扫码快速授权，或填写开放平台应用凭据",
+    capabilityTag: "扫码 / 凭据",
     scanHint: "打开飞书扫一扫",
     identifier: "App ID",
     identifierPlaceholder: "cli_a1b2c3d4e5f6",
@@ -9,10 +11,11 @@ export const REMOTE_IM_CHANNELS = {
     setupUrl: "https://open.feishu.cn/app",
     setupLabel: "前往飞书开放平台",
     supportsManual: true,
-    swayPhase: 0,
   },
   wecom: {
     name: "企业微信",
+    description: "支持企业微信扫码与机器人凭据接入",
+    capabilityTag: "扫码 / 凭据",
     scanHint: "打开企业微信扫一扫",
     identifier: "Bot ID",
     identifierPlaceholder: "输入机器人 Bot ID",
@@ -21,10 +24,11 @@ export const REMOTE_IM_CHANNELS = {
     setupUrl: undefined,
     setupLabel: undefined,
     supportsManual: true,
-    swayPhase: 2.1,
   },
   wechat: {
     name: "微信",
+    description: "使用个人微信扫一扫快速绑定",
+    capabilityTag: "仅扫码",
     scanHint: "打开微信扫一扫",
     identifier: undefined,
     identifierPlaceholder: undefined,
@@ -33,15 +37,12 @@ export const REMOTE_IM_CHANNELS = {
     setupUrl: undefined,
     setupLabel: undefined,
     supportsManual: false,
-    swayPhase: 4.2,
   },
 } as const;
 
 export type RemoteImChannel = keyof typeof REMOTE_IM_CHANNELS;
 
 export const REMOTE_IM_CHANNEL_ORDER: readonly RemoteImChannel[] = ["feishu", "wecom", "wechat"];
-
-export const REMOTE_IM_CARD_DESCRIPTION = "点击翻转扫描二维码即刻连接你的聊天软件";
 
 export const REMOTE_IM_STATE_LABELS: Readonly<Record<string, string>> = {
   connecting: "连接中",

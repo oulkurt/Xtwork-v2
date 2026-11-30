@@ -3,6 +3,7 @@ import { ShieldAlertIcon } from "lucide-react";
 import { memo, useCallback, useEffect, useState } from "react";
 import { isElectron } from "../../env";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
   acquirePluginEventStream,
@@ -11,11 +12,26 @@ import {
   type PluginApprovalRequest,
 } from "./pluginClient";
 
+const TOOL_ACTION_TITLES: Readonly<Record<string, string>> = {
+  obsidian__write: "Obsidian 笔记请求写入文件",
+  todo__delete: "待办插件请求删除条目",
+  calendar__delete: "日程插件请求删除事件",
+};
+
+function formatApprovalTitle(approval: PluginApprovalRequest): string {
+  return (
+    TOOL_ACTION_TITLES[approval.toolName] ??
+    `插件 ${approval.pluginId} 请求执行 ${approval.toolName}`
+  );
+}
+
 function formatApprovalPreview(approval: PluginApprovalRequest): {
   readonly filePath: string | null;
-  readonly paramsText: string;
+  readonly contentPreview: string | null;
+  readonly rawParamsText: string;
 } {
   let filePath: string | null = null;
+  let contentPreview: string | null = null;
   if (
     typeof approval.input === "object" &&
     approval.input !== null &&
@@ -25,19 +41,25 @@ function formatApprovalPreview(approval: PluginApprovalRequest): {
     if (typeof record.path === "string" && record.path.length > 0) {
       filePath = record.path;
     }
+    if (typeof record.content === "string" && record.content.length > 0) {
+      contentPreview =
+        record.content.length > 900 ? `${record.content.slice(0, 900)}…` : record.content;
+    }
     try {
       const formatted = JSON.stringify(approval.input, null, 2);
       if (formatted) {
         return {
           filePath,
-          paramsText: formatted.length > 1500 ? `${formatted.slice(0, 1500)}…` : formatted,
+          contentPreview,
+          rawParamsText: formatted.length > 1500 ? `${formatted.slice(0, 1500)}…` : formatted,
         };
       }
     } catch {}
   }
   return {
     filePath,
-    paramsText: approval.inputSummary,
+    contentPreview,
+    rawParamsText: approval.inputSummary,
   };
 }
 
@@ -139,28 +161,45 @@ export const PluginApprovalBanner = memo(function PluginApprovalBanner({
     <div className="mb-2 flex max-h-80 flex-col gap-2 overflow-auto" data-testid="plugin-approval-banner">
       {approvals.map((approval) => {
         const preview = formatApprovalPreview(approval);
+        const title = formatApprovalTitle(approval);
         const busy = submittingId === approval.id;
         return (
           <section
             key={approval.id}
             aria-label={`插件操作确认：${approval.toolName}`}
-            className="rounded-lg border border-warning/40 bg-background p-3 text-xs shadow-xs"
+            className="rounded-xl border border-warning/40 bg-card p-3.5 text-xs shadow-xs"
           >
-            <div className="flex items-center gap-1.5 font-medium text-foreground">
+            <div className="flex flex-wrap items-center gap-2 font-medium text-foreground">
               <ShieldAlertIcon aria-hidden className="size-4 shrink-0 text-warning" />
-              <span>
-                插件 {approval.pluginId} 请求执行 {approval.toolName}
-              </span>
+              <span>{title}</span>
+              {preview.filePath ? (
+                <Badge variant="outline" size="sm" className="font-mono">
+                  {preview.filePath}
+                </Badge>
+              ) : null}
             </div>
-            {preview.filePath ? (
-              <p className="mt-1.5 font-mono text-muted-foreground">文件：{preview.filePath}</p>
-            ) : null}
-            {preview.paramsText ? (
-              <pre className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded border bg-muted/40 p-2 font-mono text-[11px]">
-                {preview.paramsText}
+            {preview.contentPreview ? (
+              <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-background/70 p-2.5 text-[11px] leading-relaxed text-foreground">
+                {preview.contentPreview}
               </pre>
             ) : null}
-            <div className="mt-2 flex flex-wrap gap-2">
+            {preview.rawParamsText ? (
+              preview.contentPreview ? (
+                <details className="mt-1.5">
+                  <summary className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
+                    查看原始参数
+                  </summary>
+                  <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-muted/40 p-2 font-mono text-[11px]">
+                    {preview.rawParamsText}
+                  </pre>
+                </details>
+              ) : (
+                <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-muted/40 p-2 font-mono text-[11px]">
+                  {preview.rawParamsText}
+                </pre>
+              )
+            ) : null}
+            <div className="mt-2.5 flex flex-wrap gap-2">
               <Button
                 size="xs"
                 variant="default"

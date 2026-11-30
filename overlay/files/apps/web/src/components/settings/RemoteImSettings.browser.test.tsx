@@ -113,27 +113,21 @@ it("flips cards to QR on general click and to manual credentials on top-right th
     router: "/settings/remote-connections",
   });
 
-  // All 3 cards render with the exact single description sentence.
-  const descriptions = page.getByText("点击翻转扫描二维码即刻连接你的聊天软件", { exact: true });
-  await expect.element(descriptions.nth(0)).toBeVisible();
-  await expect.element(descriptions.nth(1)).toBeVisible();
-  await expect.element(descriptions.nth(2)).toBeVisible();
+  await expect.element(page.getByText("扫码快速授权，或填写开放平台应用凭据", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("支持企业微信扫码与机器人凭据接入", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("使用个人微信扫一扫快速绑定", { exact: true })).toBeVisible();
 
   const feishuCard = page.getByTestId("holo-card-feishu");
   const wecomCard = page.getByTestId("holo-card-wecom");
   const wechatCard = page.getByTestId("holo-card-wechat");
 
-  // Top-right three-dots exist on Feishu and WeCom, not on WeChat (iLink is QR-only).
   await expect.element(page.getByRole("button", { name: "手动填入飞书凭据" })).toBeVisible();
   await expect.element(page.getByRole("button", { name: "手动填入企业微信凭据" })).toBeVisible();
   await expect.element(page.getByRole("button", { name: "手动填入微信凭据" })).not.toBeInTheDocument();
 
-  // Wait for status polling to mark bridge available.
   await expect.element(page.getByText("选择下方卡片接入你的聊天软件")).toBeVisible();
 
-  // 1. Clicking anywhere on the Feishu card body flips to QR and starts QR onboarding.
-  // Use { force: true } because the holo card continuously sways in 3D via RAF.
-  await feishuCard.getByRole("heading", { name: "飞书" }).click({ force: true });
+  await feishuCard.getByRole("heading", { name: "飞书" }).click();
   await expect.element(feishuCard).toHaveAttribute("data-flipped", "true");
   await expect.element(page.getByRole("img", { name: "飞书连接二维码" })).toBeVisible();
   expect(requests.some((r) => r.path === "onboarding/start" && r.body?.platform === "feishu" && r.body?.mode === "qr")).toBe(true);
@@ -146,7 +140,7 @@ it("flips cards to QR on general click and to manual credentials on top-right th
   });
 
   // 2. Clicking top-right three-dots on WeCom flips directly to manual credentials WITHOUT QR start.
-  await page.getByRole("button", { name: "手动填入企业微信凭据" }).click({ force: true });
+  await page.getByRole("button", { name: "手动填入企业微信凭据" }).click();
   await expect.element(wecomCard).toHaveAttribute("data-flipped", "true");
   expect(requests.some((r) => r.path === "onboarding/start" && r.body?.platform === "wecom")).toBe(false);
 
@@ -166,7 +160,7 @@ it("flips cards to QR on general click and to manual credentials on top-right th
   ).toBe(true);
 
   // 3. Keyboard Enter flips WeChat to QR and Escape flips back.
-  const wechatFront = wechatCard.element().querySelector<HTMLElement>(".xtwork-holo-face-front");
+  const wechatFront = wechatCard.element().querySelector<HTMLElement>(".xtwork-remote-face");
   expect(wechatFront).not.toBeNull();
   wechatFront!.focus();
   await userEvent.keyboard("{Enter}");
@@ -239,16 +233,15 @@ it("starts QR once readiness arrives and lets manual credentials retry after a s
     router: "/settings/remote-connections",
   });
 
-  // Flip Feishu BEFORE the first status request resolves; once ready, QR must start automatically.
   const feishuCard = page.getByTestId("holo-card-feishu");
-  await feishuCard.getByRole("heading", { name: "飞书" }).click({ force: true });
+  await feishuCard.getByRole("heading", { name: "飞书" }).click();
   await expect.element(feishuCard).toHaveAttribute("data-flipped", "true");
   resolveStatus();
   await expect.element(page.getByRole("img", { name: "飞书连接二维码" })).toBeVisible();
 
   // Manual start error must show the error AND leave the submit button enabled for retry.
   const wecomCard = page.getByTestId("holo-card-wecom");
-  await page.getByRole("button", { name: "手动填入企业微信凭据" }).click({ force: true });
+  await page.getByRole("button", { name: "手动填入企业微信凭据" }).click();
   await wecomCard.getByPlaceholder("输入机器人 Bot ID").fill("bad-id");
   await wecomCard.getByPlaceholder("输入机器人 Secret").fill("bad-secret");
   await wecomCard.getByRole("button", { name: "验证并连接" }).click();
@@ -416,11 +409,9 @@ it("handles unbound event polls, stale manual failures, and live claim refresh/c
     router: "/settings/remote-connections",
   });
 
-  // S7: Wait until poll #2 is in flight, start Feishu QR, let poll #2 receive qr_ready while start is unbound,
-  // then resolve start. Cursor must not have advanced early, so Feishu QR renders on the next refresh.
   await inFlightPollReady;
   const feishuCard = page.getByTestId("holo-card-feishu");
-  await feishuCard.getByRole("heading", { name: "飞书" }).click({ force: true });
+  await feishuCard.getByRole("heading", { name: "飞书" }).click();
   await feishuStartReady;
   releaseInFlightPoll();
   await new Promise((resolve) => setTimeout(resolve, 40));
@@ -429,7 +420,7 @@ it("handles unbound event polls, stale manual failures, and live claim refresh/c
 
   // S8: Submit manual WeCom credentials, switch to QR before manual rejects, verify QR stays visible after stale failure.
   const wecomCard = page.getByTestId("holo-card-wecom");
-  await page.getByRole("button", { name: "手动填入企业微信凭据" }).click({ force: true });
+  await page.getByRole("button", { name: "手动填入企业微信凭据" }).click();
   await wecomCard.getByPlaceholder("输入机器人 Bot ID").fill("stale-id");
   await wecomCard.getByPlaceholder("输入机器人 Secret").fill("stale-sec");
   await wecomCard.getByRole("button", { name: "验证并连接" }).click();
