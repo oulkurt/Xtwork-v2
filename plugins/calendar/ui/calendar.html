@@ -6,62 +6,86 @@
 <style>
   :root {
     color-scheme: light dark;
-    font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    color: CanvasText;
-    --muted: color-mix(in srgb, CanvasText 62%, transparent);
-    --faint: color-mix(in srgb, CanvasText 12%, transparent);
-    --line: color-mix(in srgb, CanvasText 16%, transparent);
-    --accent: #6d58d9;
-    --accent-contrast: #fff;
+    font: 13.5px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --bg: #ffffff;
+    --surface: #f6f6f7;
+    --ink: #292929;
+    --muted: #686d76;
+    --line: rgba(41, 41, 41, 0.12);
+    --faint: rgba(41, 41, 41, 0.05);
+    --accent: #466fbd;
+    --accent-fg: #ffffff;
     --danger: #c43c4b;
+    --radius: 10px;
+    color: var(--ink);
+    background: var(--bg);
+  }
+  :root[data-theme="dark"] {
+    --bg: #232323;
+    --surface: #2b2b2e;
+    --ink: #e4e4e4;
+    --muted: #a1a1aa;
+    --line: rgba(255, 255, 255, 0.12);
+    --faint: rgba(255, 255, 255, 0.06);
+    --accent: #7daafd;
+    --accent-fg: #0b1324;
+    --danger: #f87171;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 20px 22px 28px; }
+  body { margin: 0; padding: 18px 20px 28px; background: var(--bg); color: var(--ink); }
   .toolbar { display: flex; gap: 8px; align-items: center; }
   .toolbar input { flex: 1 1 auto; }
   .toolbar button { flex: 0 0 auto; }
   input, textarea, select, button { box-sizing: border-box; font: inherit; border-radius: 8px; }
-  input, textarea, select { min-width: 0; width: 100%; color: inherit; background: color-mix(in srgb, Canvas 90%, CanvasText 10%); border: 1px solid var(--line); padding: 9px 11px; }
+  input, textarea, select { min-width: 0; width: 100%; color: var(--ink); background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; font-size: 13px; }
   input[type="checkbox"] { width: auto; }
-  input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 2px; }
-  textarea { min-height: 72px; resize: vertical; }
-  button { border: 1px solid var(--line); padding: 8px 11px; cursor: pointer; color: inherit; background: transparent; }
+  input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
+  textarea { min-height: 70px; resize: vertical; }
+  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; font-size: 13px; transition: background-color 140ms ease, opacity 140ms ease; }
   button:hover { background: var(--faint); }
   button:disabled { cursor: progress; opacity: .58; }
-  .primary { border-color: var(--accent); color: var(--accent-contrast); background: var(--accent); }
-  .primary:hover { background: color-mix(in srgb, var(--accent) 86%, CanvasText); }
-  .filters { display: flex; gap: 4px; overflow-x: auto; padding: 14px 0 8px; scrollbar-width: none; }
+  .primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); font-weight: 500; }
+  .primary:hover { filter: brightness(0.95); background: var(--accent); }
+  .toolbar-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 0 8px; }
+  .filters { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
   .filters::-webkit-scrollbar { display: none; }
-  .filters button { white-space: nowrap; border-color: transparent; color: var(--muted); padding: 6px 9px; }
-  .filters button[aria-pressed="true"] { color: CanvasText; background: var(--faint); border-color: var(--line); }
-  #status { min-height: 22px; margin: 8px 0 4px; color: var(--muted); }
+  .filters button { white-space: nowrap; border-color: transparent; color: var(--muted); padding: 5px 10px; font-size: 12.5px; }
+  .filters button[aria-pressed="true"] { color: var(--ink); background: var(--surface); border-color: var(--line); font-weight: 500; }
+  #status { margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   #status.error { color: var(--danger); }
-  ul { list-style: none; margin: 0; padding: 0; }
-  li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 13px 0; border-top: 1px solid var(--line); }
-  li:first-child { border-top: 0; }
+  .day-group { margin-top: 14px; }
+  .day-group:first-child { margin-top: 4px; }
+  .day-header { font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 4px 6px; border-bottom: 1px solid var(--line); }
+  ul.day-list { list-style: none; margin: 0; padding: 0; }
+  ul.day-list li { display: grid; grid-template-columns: minmax(96px, auto) minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 11px 6px; border-top: 1px solid var(--line); border-radius: 8px; transition: background-color 120ms ease; }
+  ul.day-list li:first-child { border-top: 0; }
+  ul.day-list li:hover { background: var(--faint); }
+  .time-pill { font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--accent); background: color-mix(in srgb, var(--accent) 11%, transparent); padding: 3px 8px; border-radius: 6px; text-align: center; white-space: nowrap; margin-top: 1px; }
   .content { min-width: 0; }
-  .title { font-weight: 600; overflow-wrap: anywhere; }
-  .meta { display: flex; flex-wrap: wrap; gap: 5px 10px; margin-top: 4px; color: var(--muted); font-size: 12px; }
-  .meta span { overflow-wrap: anywhere; }
+  .title { font-weight: 550; overflow-wrap: anywhere; line-height: 1.45; }
+  .meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; color: var(--muted); font-size: 12px; }
+  .pill { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); }
   .notes { margin: 6px 0 0; color: var(--muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .actions { display: flex; gap: 3px; }
-  .actions button { border-color: transparent; color: var(--muted); padding: 5px 6px; }
+  .actions { display: flex; gap: 4px; }
+  .actions button { border-color: transparent; color: var(--muted); padding: 4px 8px; font-size: 12px; }
   .actions .delete:hover { color: var(--danger); }
   #more { display: block; width: 100%; margin-top: 10px; }
-  #more[hidden] { display: none; }
-  #empty { padding: 34px 8px; text-align: center; color: var(--muted); }
-  #editor { margin: 12px 0 16px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--faint); }
-  #editor h2 { margin: 0 0 12px; font-size: 14px; }
-  .field { display: grid; gap: 5px; margin-top: 10px; }
+  #more[hidden], #editor[hidden], #empty[hidden] { display: none; }
+  #empty { padding: 36px 14px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); margin-top: 8px; display: grid; gap: 10px; justify-items: center; }
+  #editor { margin: 10px 0 14px; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+  #editor h2 { margin: 0 0 10px; font-size: 13.5px; font-weight: 600; }
+  .field { display: grid; gap: 4px; margin-top: 8px; }
   .field:first-of-type { margin-top: 0; }
   .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; color: var(--muted); font-size: 13px; }
   label { color: var(--muted); font-size: 12px; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-  @media (max-width: 460px) {
+  @media (max-width: 520px) {
     body { padding-inline: 14px; }
     .row { grid-template-columns: 1fr; }
-    .actions button { font-size: 12px; }
+    .toolbar-meta { flex-direction: column; align-items: flex-start; gap: 6px; }
+    ul.day-list li { grid-template-columns: minmax(0, 1fr) auto; }
+    .time-pill { grid-column: 1 / -1; justify-self: start; }
   }
 </style>
 <body>
@@ -70,12 +94,15 @@
     <button id="new-btn" class="primary" type="button">新建日程</button>
   </div>
 
-  <nav class="filters" aria-label="日程筛选">
-    <button type="button" data-filter="upcoming" aria-pressed="true">即将到来</button>
-    <button type="button" data-filter="today" aria-pressed="false">今天</button>
-    <button type="button" data-filter="week" aria-pressed="false">本周</button>
-    <button type="button" data-filter="all" aria-pressed="false">全部</button>
-  </nav>
+  <div class="toolbar-meta">
+    <nav class="filters" aria-label="日程筛选">
+      <button type="button" data-filter="upcoming" aria-pressed="true">即将到来</button>
+      <button type="button" data-filter="today" aria-pressed="false">今天</button>
+      <button type="button" data-filter="week" aria-pressed="false">本周</button>
+      <button type="button" data-filter="all" aria-pressed="false">全部</button>
+    </nav>
+    <p id="status" role="status">正在读取日程…</p>
+  </div>
 
   <section id="editor" hidden aria-labelledby="editor-title">
     <h2 id="editor-title">新建日程</h2>
@@ -85,31 +112,36 @@
       <div id="allday-fields" class="field" hidden>
         <label for="event-startdate">日期</label><input id="event-startdate" name="startDate" type="date">
       </div>
-      <div id="timed-fields" class="row">
-        <div class="field"><label for="event-startat">开始时间</label><input id="event-startat" name="startAt" type="datetime-local"></div>
-        <div class="field"><label for="event-endat">结束时间（留空默认 +30 分钟）</label><input id="event-endat" name="endAt" type="datetime-local"></div>
+      <div id="timed-fields" class="row" style="margin-top:8px">
+        <div class="field" style="margin-top:0"><label for="event-startat">开始时间</label><input id="event-startat" name="startAt" type="datetime-local"></div>
+        <div class="field" style="margin-top:0"><label for="event-endat">结束时间（留空默认 +30 分钟）</label><input id="event-endat" name="endAt" type="datetime-local"></div>
       </div>
-      <div class="row">
-        <div class="field"><label for="event-location">地点</label><input id="event-location" name="location" maxlength="200" placeholder="会议室或线上链接（可选）"></div>
-        <div class="field"><label for="event-reminder">提醒时间</label><input id="event-reminder" name="reminderAt" type="datetime-local"></div>
+      <div class="row" style="margin-top:8px">
+        <div class="field" style="margin-top:0"><label for="event-location">地点</label><input id="event-location" name="location" maxlength="200" placeholder="会议室或线上链接（可选）"></div>
+        <div class="field" style="margin-top:0"><label for="event-reminder">提醒时间</label><input id="event-reminder" name="reminderAt" type="datetime-local"></div>
       </div>
       <div class="field"><label for="event-notes">备注</label><textarea id="event-notes" name="notes" maxlength="2000" placeholder="议程或补充说明（可选）"></textarea></div>
       <div class="editor-actions"><button id="cancel-edit" type="button">取消</button><button class="primary" type="submit">保存</button></div>
     </form>
   </section>
 
-  <p id="status" role="status">正在读取日程…</p>
-  <ul id="items" aria-label="日程列表"></ul>
-  <p id="empty" hidden></p>
+  <div id="groups" aria-label="日程列表"></div>
+  <div id="empty" hidden>
+    <span id="empty-text"></span>
+    <button id="empty-create" class="primary" type="button">新建日程</button>
+  </div>
   <button type="button" id="more" hidden>加载更多</button>
 
 <script>
   const channel = "xtwork:plugin-view";
+  const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
   const searchInput = document.querySelector("#search-input");
   const newBtn = document.querySelector("#new-btn");
   const status = document.querySelector("#status");
-  const items = document.querySelector("#items");
+  const groupsContainer = document.querySelector("#groups");
   const empty = document.querySelector("#empty");
+  const emptyText = document.querySelector("#empty-text");
+  const emptyCreate = document.querySelector("#empty-create");
   const more = document.querySelector("#more");
   const editor = document.querySelector("#editor");
   const editorTitle = document.querySelector("#editor-title");
@@ -126,6 +158,7 @@
   const eventNotes = document.querySelector("#event-notes");
 
   let nextOffset = null;
+  let totalCount = 0;
   let nextId = 0;
   let activeFilter = "upcoming";
   let editingId = null;
@@ -134,6 +167,25 @@
   let loadedItems = [];
   let searchTimer = null;
   const pending = new Map();
+
+  function applyHostTokens(theme, tokens) {
+    if (theme === "dark" || theme === "light") {
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    }
+    if (!tokens || typeof tokens !== "object") return;
+    const rootStyle = document.documentElement.style;
+    const bg = tokens.card || tokens.background;
+    if (bg) rootStyle.setProperty("--bg", bg);
+    if (tokens.background) rootStyle.setProperty("--surface", tokens.background);
+    if (tokens.foreground) rootStyle.setProperty("--ink", tokens.foreground);
+    if (tokens.mutedForeground) rootStyle.setProperty("--muted", tokens.mutedForeground);
+    if (tokens.border) rootStyle.setProperty("--line", tokens.border);
+    if (tokens.primary) rootStyle.setProperty("--accent", tokens.primary);
+    if (tokens.primaryForeground) rootStyle.setProperty("--accent-fg", tokens.primaryForeground);
+    if (tokens.destructive) rootStyle.setProperty("--danger", tokens.destructive);
+    if (tokens.radius) rootStyle.setProperty("--radius", tokens.radius);
+  }
 
   function call(method, input) {
     const id = ++nextId;
@@ -189,22 +241,48 @@
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
   }
 
-  function formatEventTime(item) {
-    if (item.allDay) return `${item.startDate} 全天`;
-    if (!item.startAt) return item.startDate || "";
-    const startText = formatDisplayDateTime(item.startAt);
-    if (!item.endAt) return startText;
-    const endDate = new Date(item.endAt);
-    const startDate = new Date(item.startAt);
+  function itemDateKey(item) {
+    if (!item.allDay && item.startAt) {
+      const date = new Date(item.startAt);
+      if (!Number.isNaN(date.getTime())) {
+        const pad = (n) => String(n).padStart(2, "0");
+        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+      }
+    }
+    return item.startDate || "未定日期";
+  }
+
+  function formatDayHeading(dateKey) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return dateKey;
+    const now = new Date();
     const pad = (n) => String(n).padStart(2, "0");
+    const todayKey = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const tomorrowKey = `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth() + 1)}-${pad(tomorrow.getDate())}`;
+    const [y, m, d] = dateKey.split("-").map(Number);
+    const weekday = WEEKDAYS[new Date(y, m - 1, d).getDay()] || "";
+    if (dateKey === todayKey) return `今天 · ${dateKey} ${weekday}`;
+    if (dateKey === tomorrowKey) return `明天 · ${dateKey} ${weekday}`;
+    return `${dateKey} ${weekday}`;
+  }
+
+  function formatTimePill(item) {
+    if (item.allDay) return "全天";
+    if (!item.startAt) return "待定";
+    const start = new Date(item.startAt);
+    if (Number.isNaN(start.getTime())) return item.startDate || "待定";
+    const pad = (n) => String(n).padStart(2, "0");
+    const startHM = `${pad(start.getHours())}:${pad(start.getMinutes())}`;
+    if (!item.endAt) return startHM;
+    const end = new Date(item.endAt);
+    if (Number.isNaN(end.getTime())) return startHM;
     const sameDay =
-      startDate.getFullYear() === endDate.getFullYear() &&
-      startDate.getMonth() === endDate.getMonth() &&
-      startDate.getDate() === endDate.getDate();
-    const endText = sameDay
-      ? `${pad(endDate.getHours())}:${pad(endDate.getMinutes())}`
-      : formatDisplayDateTime(item.endAt);
-    return `${startText} - ${endText}`;
+      start.getFullYear() === end.getFullYear() &&
+      start.getMonth() === end.getMonth() &&
+      start.getDate() === end.getDate();
+    return sameDay
+      ? `${startHM}–${pad(end.getHours())}:${pad(end.getMinutes())}`
+      : `${startHM} 起`;
   }
 
   function toggleAllDayInputs() {
@@ -250,74 +328,102 @@
   }
 
   function render() {
-    items.replaceChildren(...loadedItems.map((item) => {
-      const row = document.createElement("li");
-      const content = document.createElement("div");
-      content.className = "content";
-      const title = document.createElement("div");
-      title.className = "title";
-      title.textContent = item.title;
-      content.append(title);
+    const grouped = new Map();
+    for (const item of loadedItems) {
+      const key = itemDateKey(item);
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(item);
+    }
 
-      const meta = document.createElement("div");
-      meta.className = "meta";
-      const when = document.createElement("span");
-      when.textContent = formatEventTime(item);
-      meta.append(when);
-      if (item.location) {
-        const loc = document.createElement("span");
-        loc.textContent = `地点：${item.location}`;
-        meta.append(loc);
-      }
-      if (item.reminderAt) {
-        const rem = document.createElement("span");
-        rem.textContent = `提醒：${formatDisplayDateTime(item.reminderAt)}`;
-        meta.append(rem);
-      }
-      content.append(meta);
-      if (item.notes) {
-        const notes = document.createElement("p");
-        notes.className = "notes";
-        notes.textContent = item.notes;
-        content.append(notes);
+    const sections = [];
+    for (const [dateKey, dayItems] of grouped.entries()) {
+      const section = document.createElement("section");
+      section.className = "day-group";
+      const header = document.createElement("div");
+      header.className = "day-header";
+      header.textContent = formatDayHeading(dateKey);
+      const list = document.createElement("ul");
+      list.className = "day-list";
+
+      for (const item of dayItems) {
+        const row = document.createElement("li");
+        const timePill = document.createElement("span");
+        timePill.className = "time-pill";
+        timePill.textContent = formatTimePill(item);
+
+        const content = document.createElement("div");
+        content.className = "content";
+        const title = document.createElement("div");
+        title.className = "title";
+        title.textContent = item.title;
+        content.append(title);
+
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        if (item.location) {
+          const loc = document.createElement("span");
+          loc.className = "pill";
+          loc.textContent = `地点 ${item.location}`;
+          meta.append(loc);
+        }
+        if (item.reminderAt) {
+          const rem = document.createElement("span");
+          rem.className = "pill";
+          rem.textContent = `提醒 ${formatDisplayDateTime(item.reminderAt)}`;
+          meta.append(rem);
+        }
+        if (meta.childElementCount) content.append(meta);
+        if (item.notes) {
+          const notes = document.createElement("p");
+          notes.className = "notes";
+          notes.textContent = item.notes;
+          content.append(notes);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.textContent = "编辑";
+        edit.addEventListener("click", () => openEditor(item));
+        actions.append(edit);
+
+        if (deleteId === item.id) {
+          const confirmDelete = document.createElement("button");
+          confirmDelete.type = "button";
+          confirmDelete.className = "delete";
+          confirmDelete.textContent = "确认删除";
+          confirmDelete.addEventListener("click", () => perform(async () => { await call("delete", { id: item.id }); await load(); }));
+          const cancelDelete = document.createElement("button");
+          cancelDelete.type = "button";
+          cancelDelete.textContent = "取消";
+          cancelDelete.addEventListener("click", () => { deleteId = null; render(); });
+          actions.append(confirmDelete, cancelDelete);
+        } else {
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "delete";
+          remove.textContent = "删除";
+          remove.addEventListener("click", () => { deleteId = item.id; render(); });
+          actions.append(remove);
+        }
+
+        row.append(timePill, content, actions);
+        list.append(row);
       }
 
-      const actions = document.createElement("div");
-      actions.className = "actions";
-      const edit = document.createElement("button");
-      edit.type = "button";
-      edit.textContent = "编辑";
-      edit.addEventListener("click", () => openEditor(item));
-      actions.append(edit);
+      section.append(header, list);
+      sections.push(section);
+    }
 
-      if (deleteId === item.id) {
-        const confirmDelete = document.createElement("button");
-        confirmDelete.type = "button";
-        confirmDelete.className = "delete";
-        confirmDelete.textContent = "确认删除";
-        confirmDelete.addEventListener("click", () => perform(async () => { await call("delete", { id: item.id }); await load(); }));
-        const cancelDelete = document.createElement("button");
-        cancelDelete.type = "button";
-        cancelDelete.textContent = "取消";
-        cancelDelete.addEventListener("click", () => { deleteId = null; render(); });
-        actions.append(confirmDelete, cancelDelete);
-      } else {
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.className = "delete";
-        remove.textContent = "删除";
-        remove.addEventListener("click", () => { deleteId = item.id; render(); });
-        actions.append(remove);
-      }
-
-      row.append(content, actions);
-      return row;
-    }));
+    groupsContainer.replaceChildren(...sections);
     empty.hidden = loadedItems.length !== 0;
     if (!loadedItems.length) {
-      empty.textContent = searchInput.value.trim() ? "没有匹配的日程" : "暂无日程安排";
+      emptyText.textContent = searchInput.value.trim() ? "没有匹配的日程" : "当前筛选下暂无日程安排";
+      emptyCreate.hidden = Boolean(searchInput.value.trim());
     }
-    setStatus(loadedItems.length ? `共 ${loadedItems.length} 条日程` : "");
+    const count = totalCount || loadedItems.length;
+    setStatus(count ? `共 ${count} 条` : "");
   }
 
   async function load(offset = 0) {
@@ -329,6 +435,7 @@
       offset,
     });
     loadedItems = offset === 0 ? result.items : loadedItems.concat(result.items);
+    totalCount = typeof result.total === "number" ? result.total : loadedItems.length;
     nextOffset = result.nextOffset;
     more.hidden = nextOffset === null;
     render();
@@ -337,9 +444,8 @@
   window.addEventListener("message", (event) => {
     const payload = event.data;
     if (event.source !== parent || payload?.channel !== channel) return;
-    if (payload.theme === "dark" || payload.theme === "light") {
-      document.documentElement.style.colorScheme = payload.theme;
-      return;
+    if (payload.theme || payload.tokens) {
+      applyHostTokens(payload.theme, payload.tokens);
     }
     if (payload.type === "notify" || payload.event === "views.notify") {
       void perform(() => load());
@@ -365,6 +471,7 @@
     searchTimer = setTimeout(() => { void perform(() => load()); }, 200);
   });
   newBtn.addEventListener("click", () => openEditor(null));
+  emptyCreate.addEventListener("click", () => openEditor(null));
   eventAllDay.addEventListener("change", toggleAllDayInputs);
   document.querySelector("#cancel-edit").addEventListener("click", closeEditor);
   more.addEventListener("click", () => { if (nextOffset !== null) void perform(() => load(nextOffset)); });
@@ -400,6 +507,7 @@
     });
   });
 
+  parent.postMessage({ channel, id: ++nextId, type: "hello" }, "*");
   void perform(() => load());
 </script>
 </body>

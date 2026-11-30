@@ -6,108 +6,157 @@
 <style>
   :root {
     color-scheme: light dark;
-    font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    color: CanvasText;
-    --muted: color-mix(in srgb, CanvasText 62%, transparent);
-    --faint: color-mix(in srgb, CanvasText 12%, transparent);
-    --line: color-mix(in srgb, CanvasText 16%, transparent);
-    --accent: #6d58d9;
-    --accent-contrast: #fff;
+    font: 13.5px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --bg: #ffffff;
+    --surface: #f6f6f7;
+    --ink: #292929;
+    --muted: #686d76;
+    --line: rgba(41, 41, 41, 0.12);
+    --faint: rgba(41, 41, 41, 0.05);
+    --accent: #466fbd;
+    --accent-fg: #ffffff;
     --danger: #c43c4b;
+    --radius: 10px;
+    color: var(--ink);
+    background: var(--bg);
+  }
+  :root[data-theme="dark"] {
+    --bg: #232323;
+    --surface: #2b2b2e;
+    --ink: #e4e4e4;
+    --muted: #a1a1aa;
+    --line: rgba(255, 255, 255, 0.12);
+    --faint: rgba(255, 255, 255, 0.06);
+    --accent: #7daafd;
+    --accent-fg: #0b1324;
+    --danger: #f87171;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 20px 22px 28px; }
-  #create-form { display: flex; gap: 8px; }
-  #create-form > button { flex: 0 0 auto; }
+  body { margin: 0; padding: 18px 20px 28px; background: var(--bg); color: var(--ink); }
+  #create-form { display: grid; gap: 10px; }
+  .create-bar { display: flex; gap: 8px; align-items: center; }
+  .create-bar > input { flex: 1 1 auto; }
+  .create-bar > button { flex: 0 0 auto; }
+  #create-options { padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); display: grid; gap: 10px; }
+  #create-options[hidden], #editor[hidden], #more[hidden], #empty[hidden] { display: none; }
   input, textarea, select, button { box-sizing: border-box; font: inherit; border-radius: 8px; }
-  input, textarea, select { min-width: 0; width: 100%; color: inherit; background: color-mix(in srgb, Canvas 90%, CanvasText 10%); border: 1px solid var(--line); padding: 9px 11px; }
-  input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 2px; }
-  textarea { min-height: 72px; resize: vertical; }
-  button { border: 1px solid var(--line); padding: 8px 11px; cursor: pointer; color: inherit; background: transparent; }
+  input, textarea, select { min-width: 0; width: 100%; color: var(--ink); background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; font-size: 13px; }
+  input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
+  textarea { min-height: 70px; resize: vertical; }
+  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; font-size: 13px; transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease; }
   button:hover { background: var(--faint); }
   button:disabled { cursor: progress; opacity: .58; }
-  .primary { border-color: var(--accent); color: var(--accent-contrast); background: var(--accent); }
-  .primary:hover { background: color-mix(in srgb, var(--accent) 86%, CanvasText); }
-  .filters { display: flex; gap: 4px; overflow-x: auto; padding: 18px 0 10px; scrollbar-width: none; }
+  .primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); font-weight: 500; }
+  .primary:hover { filter: brightness(0.95); background: var(--accent); }
+  .ghost-toggle[aria-expanded="true"] { background: var(--faint); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .toolbar-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 0 8px; }
+  .filters { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
   .filters::-webkit-scrollbar { display: none; }
-  .filters button { white-space: nowrap; border-color: transparent; color: var(--muted); padding: 6px 9px; }
-  .filters button[aria-pressed="true"] { color: CanvasText; background: var(--faint); border-color: var(--line); }
-  #status { min-height: 22px; margin: 8px 0 4px; color: var(--muted); }
+  .filters button { white-space: nowrap; border-color: transparent; color: var(--muted); padding: 5px 10px; font-size: 12.5px; }
+  .filters button[aria-pressed="true"] { color: var(--ink); background: var(--surface); border-color: var(--line); font-weight: 500; }
+  #status { margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   #status.error { color: var(--danger); }
-  ul { list-style: none; margin: 0; padding: 0; }
-  li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 13px 0; border-top: 1px solid var(--line); }
+  ul { list-style: none; margin: 4px 0 0; padding: 0; }
+  li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 11px 8px; border-top: 1px solid var(--line); border-radius: 8px; transition: background-color 120ms ease; }
   li:first-child { border-top: 0; }
-  .check { width: 26px; height: 26px; padding: 0; border-radius: 50%; margin-top: 1px; }
-  .check.done { color: var(--accent-contrast); border-color: var(--accent); background: var(--accent); }
-  .check.done::after { content: ""; display: inline-block; width: 8px; height: 4px; border-left: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: translateY(-1px) rotate(-45deg); }
+  li:hover { background: var(--faint); }
+  .check { width: 22px; height: 22px; padding: 0; border-radius: 50%; margin-top: 2px; display: inline-flex; align-items: center; justify-content: center; }
+  .check.done { color: var(--accent-fg); border-color: var(--accent); background: var(--accent); }
+  .check.done::after { content: ""; display: inline-block; width: 7px; height: 4px; border-left: 1.8px solid currentColor; border-bottom: 1.8px solid currentColor; transform: translateY(-1px) rotate(-45deg); }
   .content { min-width: 0; }
-  .title { font-weight: 600; overflow-wrap: anywhere; }
+  .title { font-weight: 550; overflow-wrap: anywhere; line-height: 1.45; }
   .done .title { color: var(--muted); text-decoration: line-through; }
-  .meta { display: flex; flex-wrap: wrap; gap: 5px 8px; margin-top: 4px; color: var(--muted); font-size: 12px; }
-  .meta span { overflow-wrap: anywhere; }
+  .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .dot-high { background: #ef4444; }
+  .dot-medium { background: #f59e0b; }
+  .dot-low { background: #64748b; }
   .notes { margin: 6px 0 0; color: var(--muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .actions { display: flex; gap: 3px; }
-  .actions button { border-color: transparent; color: var(--muted); padding: 5px 6px; }
+  .actions { display: flex; gap: 4px; }
+  .actions button { border-color: transparent; color: var(--muted); padding: 4px 8px; font-size: 12px; }
   .actions .delete:hover { color: var(--danger); }
   #more { display: block; width: 100%; margin-top: 10px; }
-  #more[hidden] { display: none; }
-  #empty { padding: 34px 8px; text-align: center; color: var(--muted); }
-  #editor { margin: 4px 0 16px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--faint); }
-  #editor h2 { margin: 0 0 12px; font-size: 14px; }
-  .field { display: grid; gap: 5px; margin-top: 10px; }
-  .field:first-of-type { margin-top: 0; }
+  #empty { padding: 38px 12px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); margin-top: 8px; }
+  #editor { margin: 8px 0 14px; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+  #editor h2 { margin: 0 0 10px; font-size: 13.5px; font-weight: 600; }
+  .field { display: grid; gap: 4px; }
   label { color: var(--muted); font-size: 12px; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-  @media (max-width: 420px) {
+  .row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+  @media (max-width: 480px) {
     body { padding-inline: 14px; }
-    .actions button { font-size: 12px; }
+    .row, .row-3 { grid-template-columns: 1fr; }
+    .toolbar-meta { flex-direction: column; align-items: flex-start; gap: 6px; }
   }
 </style>
 <body>
   <form id="create-form">
-    <input id="new-title" name="title" aria-label="待办内容" required maxlength="200" placeholder="接下来要做什么？">
-    <button class="primary" type="submit">添加</button>
+    <div class="create-bar">
+      <input id="new-title" name="title" aria-label="待办内容" required maxlength="200" placeholder="接下来要做什么？">
+      <button id="toggle-options" class="ghost-toggle" type="button" aria-expanded="false" aria-controls="create-options">更多选项</button>
+      <button class="primary" type="submit">添加</button>
+    </div>
+    <div id="create-options" hidden>
+      <div class="row-3">
+        <div class="field"><label for="new-due">截止日期</label><input id="new-due" name="due" type="date"></div>
+        <div class="field"><label for="new-time">时间</label><input id="new-time" name="time" type="time"></div>
+        <div class="field"><label for="new-priority">优先级</label><select id="new-priority" name="priority"><option value="none">无</option><option value="low">低优先级</option><option value="medium">中优先级</option><option value="high">高优先级</option></select></div>
+      </div>
+      <div class="row">
+        <div class="field"><label for="new-group">分组</label><input id="new-group" name="group" maxlength="40" placeholder="例如：工作、生活"></div>
+        <div class="field"><label for="new-reminder">提醒时间</label><input id="new-reminder" name="reminderAt" type="datetime-local"></div>
+      </div>
+    </div>
   </form>
 
-  <nav class="filters" aria-label="待办筛选">
-    <button type="button" data-filter="all" aria-pressed="true">未完成</button>
-    <button type="button" data-filter="today" aria-pressed="false">今天</button>
-    <button type="button" data-filter="week" aria-pressed="false">本周</button>
-    <button type="button" data-filter="overdue" aria-pressed="false">逾期</button>
-    <button type="button" data-filter="done" aria-pressed="false">已完成</button>
-  </nav>
+  <div class="toolbar-meta">
+    <nav class="filters" aria-label="待办筛选">
+      <button type="button" data-filter="all" aria-pressed="true">未完成</button>
+      <button type="button" data-filter="today" aria-pressed="false">今天</button>
+      <button type="button" data-filter="week" aria-pressed="false">本周</button>
+      <button type="button" data-filter="overdue" aria-pressed="false">逾期</button>
+      <button type="button" data-filter="done" aria-pressed="false">已完成</button>
+    </nav>
+    <p id="status" role="status">正在读取待办…</p>
+  </div>
 
   <section id="editor" hidden aria-labelledby="editor-title">
     <h2 id="editor-title">编辑待办</h2>
     <form id="edit-form">
       <div class="field"><label for="edit-title">标题</label><input id="edit-title" name="title" required maxlength="200"></div>
-      <div class="row">
+      <div class="row" style="margin-top:8px">
         <div class="field"><label for="edit-due">截止日期</label><input id="edit-due" name="due" type="date"></div>
         <div class="field"><label for="edit-time">时间</label><input id="edit-time" name="time" type="time"></div>
       </div>
-      <div class="row">
-        <div class="field"><label for="edit-priority">优先级</label><select id="edit-priority" name="priority"><option value="none">无</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></div>
+      <div class="row-3" style="margin-top:8px">
+        <div class="field"><label for="edit-priority">优先级</label><select id="edit-priority" name="priority"><option value="none">无</option><option value="low">低优先级</option><option value="medium">中优先级</option><option value="high">高优先级</option></select></div>
+        <div class="field"><label for="edit-group">分组</label><input id="edit-group" name="group" maxlength="40"></div>
         <div class="field"><label for="edit-reminder">提醒时间</label><input id="edit-reminder" name="reminderAt" type="datetime-local"></div>
       </div>
-      <div class="field"><label for="edit-notes">备注</label><textarea id="edit-notes" name="notes" maxlength="2000" placeholder="补充说明（可选）"></textarea></div>
+      <div class="field" style="margin-top:8px"><label for="edit-notes">备注</label><textarea id="edit-notes" name="notes" maxlength="2000" placeholder="补充说明（可选）"></textarea></div>
       <div class="editor-actions"><button id="cancel-edit" type="button">取消</button><button class="primary" type="submit">保存</button></div>
     </form>
   </section>
 
-  <p id="status" role="status">正在读取待办…</p>
   <ul id="items" aria-label="待办列表"></ul>
   <p id="empty" hidden></p>
   <button type="button" id="more" hidden>加载更多</button>
 
 <script>
-  const PLUGIN_VIEW_CHANNEL = "xtwork:plugin-view";
-  const LEGACY_CHANNEL = "xtwork:todo";
-  let activeChannel = window.name === LEGACY_CHANNEL ? LEGACY_CHANNEL : PLUGIN_VIEW_CHANNEL;
-  let seenPluginView = window.name === PLUGIN_VIEW_CHANNEL;
+  const CHANNEL = "xtwork:plugin-view";
+  const PRIORITY_LABELS = { high: "高优先级", medium: "中优先级", low: "低优先级" };
 
   const form = document.querySelector("#create-form");
   const field = document.querySelector("#new-title");
+  const toggleOptionsBtn = document.querySelector("#toggle-options");
+  const createOptions = document.querySelector("#create-options");
+  const newDue = document.querySelector("#new-due");
+  const newTime = document.querySelector("#new-time");
+  const newPriority = document.querySelector("#new-priority");
+  const newGroup = document.querySelector("#new-group");
+  const newReminder = document.querySelector("#new-reminder");
   const status = document.querySelector("#status");
   const items = document.querySelector("#items");
   const empty = document.querySelector("#empty");
@@ -118,9 +167,12 @@
   const editDue = document.querySelector("#edit-due");
   const editTime = document.querySelector("#edit-time");
   const editPriority = document.querySelector("#edit-priority");
+  const editGroup = document.querySelector("#edit-group");
   const editReminder = document.querySelector("#edit-reminder");
   const editNotes = document.querySelector("#edit-notes");
+
   let nextOffset = null;
+  let totalCount = 0;
   let nextId = 0;
   let activeFilter = "all";
   let editingId = null;
@@ -129,28 +181,30 @@
   let loadedItems = [];
   const pending = new Map();
 
-  function toLegacyParams(method, input) {
-    const params = { ...(input || {}) };
-    if ("id" in params && !("todoId" in params)) {
-      params.todoId = params.id;
-      delete params.id;
+  function applyHostTokens(theme, tokens) {
+    if (theme === "dark" || theme === "light") {
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
     }
-    return params;
+    if (!tokens || typeof tokens !== "object") return;
+    const rootStyle = document.documentElement.style;
+    const bg = tokens.card || tokens.background;
+    if (bg) rootStyle.setProperty("--bg", bg);
+    if (tokens.background) rootStyle.setProperty("--surface", tokens.background);
+    if (tokens.foreground) rootStyle.setProperty("--ink", tokens.foreground);
+    if (tokens.mutedForeground) rootStyle.setProperty("--muted", tokens.mutedForeground);
+    if (tokens.border) rootStyle.setProperty("--line", tokens.border);
+    if (tokens.primary) rootStyle.setProperty("--accent", tokens.primary);
+    if (tokens.primaryForeground) rootStyle.setProperty("--accent-fg", tokens.primaryForeground);
+    if (tokens.destructive) rootStyle.setProperty("--danger", tokens.destructive);
+    if (tokens.radius) rootStyle.setProperty("--radius", tokens.radius);
   }
 
-  function postRpc(id, method, input) {
-    if (activeChannel === LEGACY_CHANNEL) {
-      parent.postMessage({ channel: LEGACY_CHANNEL, id, method, ...toLegacyParams(method, input) }, "*");
-      return;
-    }
-    parent.postMessage({ channel: PLUGIN_VIEW_CHANNEL, id, type: "call", method, input: input || {} }, "*");
-  }
-
-  function call(method, params) {
+  function call(method, input) {
     const id = ++nextId;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject, method, input: params || {} });
-      postRpc(id, method, params);
+      pending.set(id, { resolve, reject });
+      parent.postMessage({ channel: CHANNEL, id, type: "call", method, input: input || {} }, "*");
     });
   }
 
@@ -181,7 +235,7 @@
     const date = new Date(iso);
     if (Number.isNaN(date.getTime())) return iso;
     const pad = (n) => String(n).padStart(2, "0");
-    return `提醒：${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    return `提醒 ${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
   }
 
   function toDateTimeLocal(iso) {
@@ -222,17 +276,49 @@
       content.append(title);
       const meta = document.createElement("div");
       meta.className = "meta";
+      if (item.priority && item.priority !== "none" && PRIORITY_LABELS[item.priority]) {
+        const pill = document.createElement("span");
+        pill.className = "pill";
+        const dot = document.createElement("span");
+        dot.className = `dot dot-${item.priority}`;
+        dot.setAttribute("aria-hidden", "true");
+        pill.append(dot, document.createTextNode(PRIORITY_LABELS[item.priority]));
+        meta.append(pill);
+      }
       const due = formatDue(item);
-      if (due) { const value = document.createElement("span"); value.textContent = due; meta.append(value); }
+      if (due) {
+        const pill = document.createElement("span");
+        pill.className = "pill";
+        pill.textContent = `截止 ${due}`;
+        meta.append(pill);
+      }
       const reminder = formatReminder(item.reminderAt);
-      if (reminder) { const value = document.createElement("span"); value.textContent = reminder; meta.append(value); }
-      if (item.group) { const value = document.createElement("span"); value.textContent = item.group; meta.append(value); }
-      if (item.priority && item.priority !== "none") { const value = document.createElement("span"); value.textContent = `优先级：${item.priority}`; meta.append(value); }
+      if (reminder) {
+        const pill = document.createElement("span");
+        pill.className = "pill";
+        pill.textContent = reminder;
+        meta.append(pill);
+      }
+      if (item.group) {
+        const pill = document.createElement("span");
+        pill.className = "pill";
+        pill.textContent = item.group;
+        meta.append(pill);
+      }
       if (meta.childElementCount) content.append(meta);
-      if (item.notes) { const notes = document.createElement("p"); notes.className = "notes"; notes.textContent = item.notes; content.append(notes); }
+      if (item.notes) {
+        const notes = document.createElement("p");
+        notes.className = "notes";
+        notes.textContent = item.notes;
+        content.append(notes);
+      }
       const actions = document.createElement("div");
       actions.className = "actions";
-      const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "编辑"; edit.addEventListener("click", () => openEditor(item)); actions.append(edit);
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.textContent = "编辑";
+      edit.addEventListener("click", () => openEditor(item));
+      actions.append(edit);
       if (deleteId === item.id) {
         const confirmDelete = document.createElement("button");
         confirmDelete.type = "button";
@@ -256,14 +342,18 @@
       return row;
     }));
     empty.hidden = loadedItems.length !== 0;
-    if (!loadedItems.length) empty.textContent = activeFilter === "done" ? "还没有已完成的待办" : "这里还没有待办";
-    setStatus(loadedItems.length ? (activeFilter === "done" ? "已完成" : "未完成") : "");
+    if (!loadedItems.length) {
+      empty.textContent = activeFilter === "done" ? "还没有已完成的待办" : "当前视图暂无待办事项";
+    }
+    const count = totalCount || loadedItems.length;
+    setStatus(count ? (activeFilter === "done" ? `已完成 ${count} 项` : `共 ${count} 项`) : "");
   }
 
   async function load(offset = 0) {
     if (offset === 0) deleteId = null;
     const result = await call("list", { filter: activeFilter, offset, fullNotes: true });
     loadedItems = offset === 0 ? result.items : loadedItems.concat(result.items);
+    totalCount = typeof result.total === "number" ? result.total : loadedItems.length;
     nextOffset = result.nextOffset;
     more.hidden = nextOffset === null;
     render();
@@ -275,6 +365,7 @@
     editDue.value = item.due || "";
     editTime.value = item.time || "";
     editPriority.value = item.priority || "none";
+    editGroup.value = item.group || "";
     editReminder.value = toDateTimeLocal(item.reminderAt);
     editNotes.value = item.notes || "";
     editor.hidden = false;
@@ -286,23 +377,9 @@
 
   window.addEventListener("message", (event) => {
     const payload = event.data;
-    if (event.source !== parent) return;
-    if (payload?.channel === LEGACY_CHANNEL) {
-      if (!seenPluginView && activeChannel !== LEGACY_CHANNEL) {
-        activeChannel = LEGACY_CHANNEL;
-        for (const [id, entry] of pending.entries()) {
-          postRpc(id, entry.method, entry.input);
-        }
-      }
-    } else if (payload?.channel === PLUGIN_VIEW_CHANNEL) {
-      seenPluginView = true;
-      activeChannel = PLUGIN_VIEW_CHANNEL;
-    } else {
-      return;
-    }
-    if (payload.theme === "dark" || payload.theme === "light") {
-      document.documentElement.style.colorScheme = payload.theme;
-      return;
+    if (event.source !== parent || payload?.channel !== CHANNEL) return;
+    if (payload.theme || payload.tokens) {
+      applyHostTokens(payload.theme, payload.tokens);
     }
     if (payload.type === "notify" || payload.event === "views.notify") {
       void perform(() => load());
@@ -315,6 +392,12 @@
     else request.resolve(payload.value);
   });
 
+  toggleOptionsBtn.addEventListener("click", () => {
+    const expanded = createOptions.hidden;
+    createOptions.hidden = !expanded;
+    toggleOptionsBtn.setAttribute("aria-expanded", String(expanded));
+  });
+
   document.querySelectorAll("[data-filter]").forEach((button) => button.addEventListener("click", () => {
     if (activeFilter === button.dataset.filter) return;
     activeFilter = button.dataset.filter;
@@ -325,8 +408,55 @@
 
   more.addEventListener("click", () => { if (nextOffset !== null) void perform(() => load(nextOffset)); });
   document.querySelector("#cancel-edit").addEventListener("click", closeEditor);
-  form.addEventListener("submit", (event) => { event.preventDefault(); const title = field.value.trim(); if (title) void perform(async () => { await call("create", { title }); form.reset(); activeFilter = "all"; document.querySelectorAll("[data-filter]").forEach((item) => item.setAttribute("aria-pressed", String(item.dataset.filter === "all"))); await load(); field.focus(); }); });
-  editForm.addEventListener("submit", (event) => { event.preventDefault(); if (!editingId) return; void perform(async () => { await call("update", { id: editingId, title: editTitle.value.trim(), due: editDue.value, time: editTime.value, priority: editPriority.value, reminderAt: toLocalIsoWithOffset(editReminder.value), notes: editNotes.value }); closeEditor(); await load(); }); });
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const title = field.value.trim();
+    if (!title) return;
+    const due = newDue.value;
+    const time = due ? newTime.value : "";
+    const priority = newPriority.value;
+    const group = newGroup.value.trim();
+    const reminderAt = toLocalIsoWithOffset(newReminder.value);
+    void perform(async () => {
+      await call("create", {
+        title,
+        ...(due ? { due } : {}),
+        ...(time ? { time } : {}),
+        ...(priority && priority !== "none" ? { priority } : {}),
+        ...(group ? { group } : {}),
+        ...(reminderAt ? { reminderAt } : {}),
+      });
+      form.reset();
+      createOptions.hidden = true;
+      toggleOptionsBtn.setAttribute("aria-expanded", "false");
+      activeFilter = "all";
+      document.querySelectorAll("[data-filter]").forEach((item) => item.setAttribute("aria-pressed", String(item.dataset.filter === "all")));
+      await load();
+      field.focus();
+    });
+  });
+
+  editForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!editingId) return;
+    void perform(async () => {
+      await call("update", {
+        id: editingId,
+        title: editTitle.value.trim(),
+        due: editDue.value,
+        time: editDue.value ? editTime.value : "",
+        priority: editPriority.value,
+        group: editGroup.value.trim(),
+        reminderAt: toLocalIsoWithOffset(editReminder.value),
+        notes: editNotes.value,
+      });
+      closeEditor();
+      await load();
+    });
+  });
+
+  parent.postMessage({ channel: CHANNEL, id: ++nextId, type: "hello" }, "*");
   void perform(() => load());
 </script>
 </body>
