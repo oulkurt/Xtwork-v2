@@ -92,15 +92,18 @@ function themeSwatchColors(plugin: PluginSnapshot): ReadonlyArray<string> {
 function DiagnosticsList({ diagnostics }: { readonly diagnostics: ReadonlyArray<PluginDiagnostic> }) {
   if (diagnostics.length === 0) return null;
   return (
-    <ul className="mt-2 space-y-1 rounded-md border border-destructive/30 bg-destructive/5 p-2 font-mono text-xs text-destructive">
+    <span
+      role="list"
+      className="mt-2 block space-y-1 rounded-md border border-destructive/30 bg-destructive/5 p-2 font-mono text-xs text-destructive"
+    >
       {diagnostics.map((diag, index) => (
-        <li key={`${diag.file}:${diag.pointer}:${index}`}>
+        <span key={`${diag.file}:${diag.pointer}:${index}`} role="listitem" className="block">
           {diag.file ? `[${diag.file}] ` : ""}
           {diag.pointer ? `${diag.pointer}: ` : ""}
           {diag.message}
-        </li>
+        </span>
       ))}
-    </ul>
+    </span>
   );
 }
 
@@ -449,62 +452,67 @@ export function XtworkPluginsSettings() {
                     </Badge>
                   </span>
                 }
-                description={
-                  <div className="space-y-2">
-                    {plugin.description ? <p>{plugin.description}</p> : null}
-                    {plugin.capabilities.length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {plugin.capabilities.map((capability) => (
-                          <Badge key={capability} variant="outline" size="sm">
-                            {capability}
-                          </Badge>
-                        ))}
-                      </div>
-                    ) : null}
-                    {usesFolder ? (
-                      <div className="space-y-2 pt-1">
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <FolderOpenIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                          <span className="break-all text-foreground">
-                            {plugin.folderPath ? plugin.folderPath : "尚未连接本地文件夹"}
-                          </span>
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            disabled={busy}
-                            onClick={() => void handlePickFolder(plugin)}
-                          >
-                            {plugin.folderPath ? "更换文件夹" : "选择文件夹"}
-                          </Button>
-                          {plugin.folderPath ? (
+                description={plugin.description}
+                status={
+                  plugin.capabilities.length > 0 ||
+                  usesFolder ||
+                  errorMessage ||
+                  pluginError?.diagnostics.length ? (
+                    <div className="space-y-2 pt-1">
+                      {plugin.capabilities.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {plugin.capabilities.map((capability) => (
+                            <Badge key={capability} variant="outline" size="sm">
+                              {capability}
+                            </Badge>
+                          ))}
+                        </div>
+                      ) : null}
+                      {usesFolder ? (
+                        <div className="space-y-2 pt-1">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <FolderOpenIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                            <span className="break-all text-foreground">
+                              {plugin.folderPath ? plugin.folderPath : "尚未连接本地文件夹"}
+                            </span>
                             <Button
                               size="xs"
-                              variant="ghost"
+                              variant="outline"
                               disabled={busy}
-                              onClick={() => void handleDisconnectFolder(plugin)}
+                              onClick={() => void handlePickFolder(plugin)}
                             >
-                              断开连接
+                              {plugin.folderPath ? "更换文件夹" : "选择文件夹"}
                             </Button>
-                          ) : null}
+                            {plugin.folderPath ? (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                disabled={busy}
+                                onClick={() => void handleDisconnectFolder(plugin)}
+                              >
+                                断开连接
+                              </Button>
+                            ) : null}
+                          </div>
+                          <Alert variant="warning">
+                            <AlertTriangleIcon />
+                            <AlertTitle>云端模型出站隐私说明</AlertTitle>
+                            <AlertDescription>
+                              使用云端模型时，附给对话或模型检索读取的本地文件夹片段会发送至所选模型服务商；未连接或未引用前不会读取本地目录。
+                            </AlertDescription>
+                          </Alert>
                         </div>
-                        <Alert variant="warning">
-                          <AlertTriangleIcon />
-                          <AlertTitle>云端模型出站隐私说明</AlertTitle>
-                          <AlertDescription>
-                            使用云端模型时，附给对话或模型检索读取的本地文件夹片段会发送至所选模型服务商；未连接或未引用前不会读取本地目录。
-                          </AlertDescription>
-                        </Alert>
-                      </div>
-                    ) : null}
-                    {errorMessage ? (
-                      <div role="alert" className="text-xs text-destructive">
-                        {errorMessage}
-                      </div>
-                    ) : null}
-                    {pluginError?.diagnostics.length ? (
-                      <DiagnosticsList diagnostics={pluginError.diagnostics} />
-                    ) : null}
-                  </div>
+                      ) : null}
+                      {errorMessage ? (
+                        <div role="alert" className="text-xs text-destructive">
+                          {errorMessage}
+                        </div>
+                      ) : null}
+                      {pluginError?.diagnostics.length ? (
+                        <DiagnosticsList diagnostics={pluginError.diagnostics} />
+                      ) : null}
+                    </div>
+                  ) : null
                 }
                 control={
                   <div className="flex items-center gap-2">
@@ -553,27 +561,29 @@ export function XtworkPluginsSettings() {
                     </Badge>
                   </span>
                 }
-                description={
-                  <div className="space-y-2">
-                    {plugin.description ? <p>{plugin.description}</p> : null}
-                    {swatches.length > 0 ? (
-                      <div className="flex items-center gap-1.5" aria-label="主题色板预览">
-                        {swatches.map((color) => (
-                          <span
-                            key={color}
-                            className="inline-block size-4 rounded-full border border-border/80"
-                            style={{ backgroundColor: color }}
-                            title={color}
-                          />
-                        ))}
-                      </div>
-                    ) : null}
-                    {pluginError ? (
-                      <div role="alert" className="text-xs text-destructive">
-                        {pluginError.message}
-                      </div>
-                    ) : null}
-                  </div>
+                description={plugin.description}
+                status={
+                  swatches.length > 0 || pluginError ? (
+                    <div className="space-y-2 pt-1">
+                      {swatches.length > 0 ? (
+                        <div className="flex items-center gap-1.5" aria-label="主题色板预览">
+                          {swatches.map((color) => (
+                            <span
+                              key={color}
+                              className="inline-block size-4 rounded-full border border-border/80"
+                              style={{ backgroundColor: color }}
+                              title={color}
+                            />
+                          ))}
+                        </div>
+                      ) : null}
+                      {pluginError ? (
+                        <div role="alert" className="text-xs text-destructive">
+                          {pluginError.message}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null
                 }
                 control={
                   <Switch
@@ -637,7 +647,7 @@ export function XtworkPluginsSettings() {
                       </Badge>
                     </span>
                   }
-                  description={
+                  status={
                     <div className="space-y-2">
                       <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
                         <Checkbox
