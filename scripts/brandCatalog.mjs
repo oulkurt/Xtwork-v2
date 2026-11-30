@@ -145,6 +145,30 @@ const USER_VISIBLE_BRAND_LEAKS = [
   "T3 Connect remote access",
   "with T3 Connect and run permission",
   "M33.4509 93V47.56H15.5309",
+  "Path to the Pi coding agent binary.",
+  "Pi 编码智能体",
+  "Checking Pi CLI availability",
+  "Pi CLI (`pi`)",
+  "Pi is disabled in",
+  "Pi default (",
+  "pi --mode rpc",
+  'label: "Pi"',
+  'label:"Pi"',
+  'displayName: "Pi"',
+  'displayName:"Pi"',
+  "M165.29 165.29H517.36V400H400V517.36",
+  "running inside pi, a coding agent harness",
+];
+
+const RUNTIME_BRAND_LEAKS = [
+  "Proma",
+  "$PROMA_CLI",
+  "@proma/",
+  "PROMA_DEV",
+  "running inside pi, a coding agent harness",
+  "Pi documentation",
+  "pi-coding-agent",
+  "proma-coach",
 ];
 
 export function replaceBrandString(value, brandName) {
@@ -170,7 +194,18 @@ export function replaceBrandString(value, brandName) {
     .replaceAll("T3 home folder", () => `${brandName} home folder`)
     .replaceAll("T3 主目录", () => `${brandName} 主目录`)
     .replaceAll("T3 requests zero data retention", () => `${brandName} requests zero data retention`)
-    .replaceAll("T3 会请求不保留数据", () => `${brandName} 会请求不保留数据`);
+    .replaceAll("T3 会请求不保留数据", () => `${brandName} 会请求不保留数据`)
+    .replaceAll("Pi coding agent", "小瞳 Agent")
+    .replaceAll("Pi 编码智能体", "小瞳 Agent")
+    .replaceAll("pi --mode rpc", "小瞳 Agent")
+    .replaceAll("agente de código Pi", "agente de código 小瞳 Agent")
+    .replaceAll("Pi コーディングエージェント", "小瞳 Agent コーディングエージェント")
+    .replaceAll("Pi 코딩 에이전트", "小瞳 Agent 코딩 에이전트")
+    .replaceAll("Pi-Coding-Agenten", "小瞳 Agent-Coding-Agenten")
+    .replaceAll("kodagenten Pi", "kodagenten 小瞳 Agent")
+    .replaceAll("agente de programación Pi", "agente de programación 小瞳 Agent")
+    .replaceAll("агента Pi", "агента 小瞳 Agent")
+    .replaceAll("agent de code Pi", "agent de code 小瞳 Agent");
 }
 
 /**
@@ -327,5 +362,33 @@ export function assertNoLeakedUserVisibleBrand(distDir) {
   }
   if (leaks.length > 0) {
     throw new Error(`Found user-visible upstream brand strings in ${distDir}:\n${leaks.join("\n")}`);
+  }
+}
+
+export function assertNoLeakedRuntimeBrand(piRuntimeDir) {
+  const leaks = [];
+  const promptPath = join(piRuntimeDir, "system-prompt.md");
+  const promptText = readFileSync(promptPath, "utf8");
+  for (const phrase of [...RUNTIME_BRAND_LEAKS, "T3 Code"]) {
+    if (promptText.toLowerCase().includes(phrase.toLowerCase())) {
+      leaks.push(`system-prompt.md: ${phrase}`);
+    }
+  }
+  const skillsDir = join(piRuntimeDir, "skills");
+  for (const entry of readdirSync(skillsDir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !/\.(?:md|txt|py|sh|mjs|js)$/i.test(entry.name)) {
+      continue;
+    }
+    const filePath = join(entry.parentPath, entry.name);
+    const content = readFileSync(filePath, "utf8");
+    const lowered = content.toLowerCase();
+    for (const phrase of RUNTIME_BRAND_LEAKS) {
+      if (lowered.includes(phrase.toLowerCase())) {
+        leaks.push(`${relative(piRuntimeDir, filePath)}: ${phrase}`);
+      }
+    }
+  }
+  if (leaks.length > 0) {
+    throw new Error(`Found leaked runtime brand strings in ${piRuntimeDir}:\n${leaks.join("\n")}`);
   }
 }

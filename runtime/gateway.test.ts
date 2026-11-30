@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2378,6 +2378,38 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       }
     } finally {
       await stub.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects quoted --system-prompt and --skill paths with spaces and disables global discovery", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-prompt-"));
+    try {
+      const piDir = join(dir, "小瞳 Work v2.app", "Contents", "Resources", "runtime", "pi");
+      const binaryPath = join(piDir, "pi");
+      const shellPath = join(piDir, "pi-shell");
+      const systemPromptPath = join(piDir, "system-prompt.md");
+      const skillsDir = join(piDir, "skills");
+      mkdirSync(skillsDir, { recursive: true });
+      writeFileSync(binaryPath, "#!/bin/sh\nexit 0\n");
+      writeFileSync(shellPath, "#!/bin/sh\nexit 0\n");
+      chmodSync(binaryPath, 0o755);
+      chmodSync(shellPath, 0o755);
+      writeFileSync(systemPromptPath, "# 小瞳 Agent\n");
+
+      const runtime = await startBundledPi(binaryPath, join(dir, "data"), {});
+      try {
+        assert.match(runtime.config.launchArgs, /--no-skills\b/);
+        assert.equal(runtime.config.launchArgs.includes("--append-system-prompt"), false);
+        assert.equal(runtime.config.launchArgs.includes(`--skill "${skillsDir}"`), true);
+        assert.equal(
+          runtime.config.launchArgs.includes(`--system-prompt "${systemPromptPath}"`),
+          true,
+        );
+      } finally {
+        await runtime.close();
+      }
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

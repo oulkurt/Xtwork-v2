@@ -1,0 +1,622 @@
+diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+index cf8adb7a..773a4cfb 100644
+--- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+@@ -722,9 +722,12 @@ function ThreadDetailBody(
+   );
+   const extensionStatus = props.extensionStatuses?.length
+     ? {
+-        label: `Pi · ${props.extensionStatuses.map((status) => status.text).join(" · ")}`,
++        label: `小瞳 Agent · ${props.extensionStatuses.map((status) => status.text).join(" · ")}`,
+         onPress: () =>
+-          Dialog.alert("Pi", props.extensionStatuses?.map((status) => status.text).join("\n\n")),
++          Dialog.alert(
++            "小瞳 Agent",
++            props.extensionStatuses?.map((status) => status.text).join("\n\n"),
++          ),
+       }
+     : null;
+   const backgroundLine = ((): ThreadStatusLineModel | null => {
+diff --git a/apps/mobile/src/features/usage/usageProviders.ts b/apps/mobile/src/features/usage/usageProviders.ts
+index 93825830..2ada1d0d 100644
+--- a/apps/mobile/src/features/usage/usageProviders.ts
++++ b/apps/mobile/src/features/usage/usageProviders.ts
+@@ -25,7 +25,7 @@ export const PROVIDER_LABEL: Record<UsageProviderKind, string> = {
+   cursor: "Cursor",
+   opencode: "OpenCode",
+   antigravity: "Antigravity",
+-  pi: "Pi",
++  pi: "小瞳 Agent",
+   muse: "Muse Code",
+ };
+ 
+diff --git a/apps/mobile/src/lib/modelOptions.ts b/apps/mobile/src/lib/modelOptions.ts
+index b1cb2e5b..9c5a93ed 100644
+--- a/apps/mobile/src/lib/modelOptions.ts
++++ b/apps/mobile/src/lib/modelOptions.ts
+@@ -81,7 +81,7 @@ function providerDisplayLabel(provider: {
+   if (provider.displayName) return provider.displayName;
+   if (provider.driver === "codex") return "Codex";
+   if (provider.driver === "claudeAgent") return "Claude";
+-  if (provider.driver === "pi") return "Pi";
++  if (provider.driver === "pi") return "小瞳 Agent";
+   return provider.instanceId;
+ }
+ 
+diff --git a/apps/web/src/components/onboarding/WelcomePage.tsx b/apps/web/src/components/onboarding/WelcomePage.tsx
+index 5c1b4218..d6420b18 100644
+--- a/apps/web/src/components/onboarding/WelcomePage.tsx
++++ b/apps/web/src/components/onboarding/WelcomePage.tsx
+@@ -1950,7 +1950,7 @@ function ImportCandidateRow({
+ const IMPORT_SOURCE_NAMES: Record<AgentSessionSource, string> = {
+   claudeAgent: "Claude Code",
+   codex: "Codex",
+-  pi: "Pi",
++  pi: "小瞳 Agent",
+ };
+ function useImportSourcesLabel() {
+   return new Intl.ListFormat(useLocale(), { type: "conjunction" }).format(
+diff --git a/apps/web/src/components/usage/usageProviders.ts b/apps/web/src/components/usage/usageProviders.ts
+index ba86171e..517ed114 100644
+--- a/apps/web/src/components/usage/usageProviders.ts
++++ b/apps/web/src/components/usage/usageProviders.ts
+@@ -38,7 +38,7 @@ export const PROVIDER_PRESENTATION = {
+     driverKind: ProviderDriverKind.make("antigravity"),
+   },
+   pi: {
+-    label: "Pi",
++    label: "小瞳 Agent",
+     color: "#4d9f8a",
+     driverKind: ProviderDriverKind.make("pi"),
+   },
+diff --git a/packages/contracts/src/model.ts b/packages/contracts/src/model.ts
+index 1a2a519e..4486404c 100644
+--- a/packages/contracts/src/model.ts
++++ b/packages/contracts/src/model.ts
+@@ -204,6 +204,6 @@ export const PROVIDER_DISPLAY_NAMES: Partial<Record<ProviderDriverKind, string>>
+   [KIRO_DRIVER_KIND]: "Kiro",
+   [MUSE_DRIVER_KIND]: "Muse Code",
+   [ACP_REGISTRY_DRIVER_KIND]: "ACP Registry",
+-  [PI_DRIVER_KIND]: "Pi",
++  [PI_DRIVER_KIND]: "小瞳 Agent",
+   [OPENCODE_DRIVER_KIND]: "OpenCode",
+ };
+diff --git a/packages/provider-pi/src/client.ts b/packages/provider-pi/src/client.ts
+index 6d5ac4f3..cacdda9f 100644
+--- a/packages/provider-pi/src/client.ts
++++ b/packages/provider-pi/src/client.ts
+@@ -5,18 +5,18 @@ import { PiSettings } from "./settings.ts";
+ 
+ export const piClient = defineProviderClient({
+   driverKind: ProviderDriverKind.make("pi"),
+-  label: "Pi",
++  label: "小瞳 Agent",
+   acpRegistryAgentIds: ["pi-acp"],
+   settingsSchema: PiSettings,
+   icon: {
+-    viewBox: "165.29 165.29 469.43 469.43",
++    viewBox: "0 0 24 24",
+     fill: { light: "#0F0F0F", dark: "#F5F5F5" },
+     paths: [
+       {
+-        d: "M165.29 165.29H517.36V400H400V517.36H282.65V634.72H165.29ZM282.65 282.65V400H400V282.65Z",
++        d: "M12 4.5C7.4 4.5 3.6 7.5 2 12c1.6 4.5 5.4 7.5 10 7.5s8.4-3 10-7.5c-1.6-4.5-5.4-7.5-10-7.5Zm0 12.2A4.7 4.7 0 1 1 12 7.3a4.7 4.7 0 0 1 0 9.4Z",
+         fillRule: "evenodd",
+       },
+-      { d: "M517.36 400H634.72V634.72H517.36Z" },
++      { d: "M12 9.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8Z" },
+     ],
+   },
+ });
+diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
+index 309c5fed..7bf5d64a 100644
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -106,7 +106,7 @@ const MAX_EXTENSION_STATUSES = 32;
+ const MAX_EXTENSION_STATUS_KEY_LENGTH = 256;
+ const MAX_EXTENSION_STATUS_TEXT_LENGTH = 4096;
+ const PI_UNSOLICITED_ACTIVITY_ERROR =
+-  "Pi started agent work outside an active T3 turn. The session was stopped to prevent invisible tool execution.";
++  "小瞳 Agent started agent work outside an active T3 turn. The session was stopped to prevent invisible tool execution.";
+ const SETTLE_PROBE_MAX_ATTEMPTS = 3;
+ const SETTLE_PROBE_RETRY_DELAY = Duration.millis(100);
+ 
+@@ -691,17 +691,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+           if (pendingPromptResponsesDrained !== null)
+             yield* Deferred.fail(
+               pendingPromptResponsesDrained,
+-              protocolError("Pi session closed while awaiting prompt acknowledgment"),
++              protocolError("小瞳 Agent session closed while awaiting prompt acknowledgment"),
+             );
+           if (extensionStatusReset !== null)
+             yield* Deferred.fail(
+               extensionStatusReset.ready,
+-              protocolError("Pi session closed during status reset"),
++              protocolError("小瞳 Agent session closed during status reset"),
+             );
+           if (rollbackBarrier !== null)
+             yield* Deferred.fail(
+               rollbackBarrier,
+-              protocolError("Pi session closed during rollback"),
++              protocolError("小瞳 Agent session closed during rollback"),
+             );
+         }),
+       );
+@@ -970,7 +970,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+       const lifecycleRequest = Effect.fn("PiAdapter.lifecycleRequest")(
+         function* (record: PiRpcRecord) {
+           if (extensionStatusReset !== null)
+-            return yield* protocolError("A Pi session lifecycle request is already pending");
++            return yield* protocolError("A 小瞳 Agent session lifecycle request is already pending");
+           const reset = {
+             previous: sessionEntity.extensionStatuses ?? [],
+             touched: new Set<string>(),
+@@ -982,7 +982,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+             if (
+               !(yield* Queue.offer(connection.events, { type: "t3.extension_status_reset", reset }))
+             )
+-              return yield* protocolError("Pi transport closed during status reset");
++              return yield* protocolError("小瞳 Agent transport closed during status reset");
+             yield* Deferred.await(reset.ready);
+             const result = yield* request(record, PI_SESSION_TIMEOUT_MS);
+             if (recordField(result, "cancelled") === true) {
+diff --git a/packages/provider-pi/src/server/driver.ts b/packages/provider-pi/src/server/driver.ts
+index 325b500a..4190e1d6 100644
+--- a/packages/provider-pi/src/server/driver.ts
++++ b/packages/provider-pi/src/server/driver.ts
+@@ -77,7 +77,7 @@ const withInstanceIdentity =
+ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+   driverKind: DRIVER_KIND,
+   metadata: {
+-    displayName: "Pi",
++    displayName: "小瞳 Agent",
+     supportsMultipleInstances: true,
+   },
+   usage: piUsageReader,
+@@ -135,7 +135,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+           new ProviderDriverError({
+             driver: DRIVER_KIND,
+             instanceId,
+-            detail: "Failed to build Pi orchestration adapter.",
++            detail: "Failed to build 小瞳 Agent orchestration adapter.",
+             cause,
+           }),
+       ),
+@@ -179,7 +179,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+           new ProviderDriverError({
+             driver: DRIVER_KIND,
+             instanceId,
+-            detail: "Failed to build Pi snapshot.",
++            detail: "Failed to build 小瞳 Agent snapshot.",
+             cause,
+           }),
+       ),
+@@ -205,7 +205,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+                     new ProviderDriverError({
+                       driver: DRIVER_KIND,
+                       instanceId,
+-                      detail: "Failed to discover Pi workspace commands.",
++                      detail: "Failed to discover 小瞳 Agent workspace commands.",
+                       cause,
+                     }),
+                 ),
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index b34c66c0..04f1fb68 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -263,7 +263,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     projectTrustChecked = true;
+     if (ctx.isProjectTrusted() || process.argv.some((arg) => arg === "--no-approve" || arg === "-na")) return;
+     ctx.ui.notify(
+-      \`Pi did not load project settings, extensions, skills, prompts, MCP servers or system prompt files for \${ctx.cwd} because the folder is not trusted. To load them, run the configured Pi binary there with the same PI_CODING_AGENT_DIR (if set), trust the folder or its parent with /trust, then start a new thread in that same worktree. To trust every project, add --approve to Pi's launch arguments in T3 Code settings; to keep them off without this notice, add --no-approve.\`,
++      \`小瞳 Agent did not load project settings, extensions, skills, prompts, MCP servers or system prompt files for \${ctx.cwd} because the folder is not trusted. To trust every project, add --approve to 小瞳 Agent launch arguments in T3 Code settings; to keep them off without this notice, add --no-approve.\`,
+       "warning",
+     );
+   });
+diff --git a/packages/provider-pi/src/server/mcpInjection.test.ts b/packages/provider-pi/src/server/mcpInjection.test.ts
+index f419f9c2..38af04a6 100644
+--- a/packages/provider-pi/src/server/mcpInjection.test.ts
++++ b/packages/provider-pi/src/server/mcpInjection.test.ts
+@@ -141,7 +141,7 @@ describe("pi T3 MCP injection", () => {
+     if (!reservedMode.ok) {
+       assert.match(
+         reservedMode.message,
+-        /^Pi launch argument '--mode' is controlled by .+ and cannot be overridden\.$/,
++        /^小瞳 Agent launch argument '--mode' is controlled by .+ and cannot be overridden\.$/,
+       );
+     }
+     assert.deepInclude(resolvePiLaunchArgs("--session old.jsonl"), { ok: false });
+@@ -152,7 +152,7 @@ describe("pi T3 MCP injection", () => {
+   it("rejects --provider without --model, which Pi 1.0 refuses at startup", () => {
+     const rejection = {
+       ok: false,
+-      message: "Pi launch argument '--provider' requires '--model'.",
++      message: "小瞳 Agent launch argument '--provider' requires '--model'.",
+     };
+     assert.deepInclude(resolvePiLaunchArgs("--provider openrouter"), rejection);
+     assert.deepInclude(resolvePiLaunchArgs("--provider=openrouter --models gpt-6"), rejection);
+diff --git a/packages/provider-pi/src/server/mcpInjection.ts b/packages/provider-pi/src/server/mcpInjection.ts
+index 679b81ac..7acd9666 100644
+--- a/packages/provider-pi/src/server/mcpInjection.ts
++++ b/packages/provider-pi/src/server/mcpInjection.ts
+@@ -112,19 +112,19 @@ export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution
+     if (reserved !== undefined) {
+       return {
+         ok: false,
+-        message: `Pi launch argument '${reserved}' is controlled by T3 Code and cannot be overridden.`,
++        message: `小瞳 Agent launch argument '${reserved}' is controlled by T3 Code and cannot be overridden.`,
+       };
+     }
+     if (arg === "--") {
+       return {
+         ok: false,
+-        message: "Pi launch arguments cannot include positional prompts.",
++        message: "小瞳 Agent launch arguments cannot include positional prompts.",
+       };
+     }
+     if (PI_ARGUMENTS_WITH_VALUES.has(arg)) {
+       const value = args[index + 1];
+       if (value === undefined) {
+-        return { ok: false, message: `Pi launch argument '${arg}' requires a value.` };
++        return { ok: false, message: `小瞳 Agent launch argument '${arg}' requires a value.` };
+       }
+       if (arg === "--provider") hasProvider = true;
+       if (arg === "--model") hasModel = true;
+@@ -146,15 +146,15 @@ export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution
+       continue;
+     }
+     if (arg.startsWith("-")) {
+-      return { ok: false, message: `Pi launch argument '${arg}' is not supported by T3 Code.` };
++      return { ok: false, message: `小瞳 Agent launch argument '${arg}' is not supported by T3 Code.` };
+     }
+     return {
+       ok: false,
+-      message: `Pi launch arguments cannot include positional prompt '${arg}'.`,
++      message: `小瞳 Agent launch arguments cannot include positional prompt '${arg}'.`,
+     };
+   }
+   if (hasProvider && !hasModel) {
+-    return { ok: false, message: "Pi launch argument '--provider' requires '--model'." };
++    return { ok: false, message: "小瞳 Agent launch argument '--provider' requires '--model'." };
+   }
+   return { ok: true, args };
+ }
+diff --git a/packages/provider-pi/src/server/status.test.ts b/packages/provider-pi/src/server/status.test.ts
+index 3c562b46..4cfefab0 100644
+--- a/packages/provider-pi/src/server/status.test.ts
++++ b/packages/provider-pi/src/server/status.test.ts
+@@ -182,7 +182,7 @@ describe("PiProvider", () => {
+       );
+       assert.equal(snapshot.status, "error");
+       assert.equal(snapshot.version, "0.84.2");
+-      assert.include(snapshot.message ?? "", `Pi ${MINIMUM_PI_VERSION} or newer`);
++      assert.include(snapshot.message ?? "", `小瞳 Agent ${MINIMUM_PI_VERSION} or newer`);
+     }).pipe(Effect.provide(NodeServices.layer)),
+   );
+ 
+@@ -215,7 +215,7 @@ describe("PiProvider", () => {
+       versionDelay: "Infinity",
+       status: "error",
+       version: null,
+-      message: "Pi CLI is installed but timed out while running `pi --version`.",
++      message: "小瞳 Agent runtime timed out while checking its version.",
+       probesAfterVersion: false,
+     },
+   ] as const)("gives `pi --version` 10 s when it $label", (row) =>
+@@ -264,7 +264,7 @@ describe("PiProvider", () => {
+       version: "1.4.0",
+       activeModel: { provider: "openai", id: "gpt-5" },
+       authCheck: '{"status":"not_ready","provider":"openai","reason":"credentials_not_configured"}',
+-      message: "Pi default (openai/gpt-5) has no credentials configured for openai.",
++      message: "小瞳 Agent default (openai/gpt-5) has no credentials configured for openai.",
+     },
+     {
+       label: "a pinned model with a runtime --api-key",
+@@ -272,14 +272,14 @@ describe("PiProvider", () => {
+       launchArgs: "--provider openai --model gpt-5 --api-key fake-key",
+       activeModel: { provider: "openai", id: "gpt-5" },
+       authCheck: undefined,
+-      message: "Pi default (openai/gpt-5) uses openai, which has no available models in Pi.",
++      message: "小瞳 Agent default (openai/gpt-5) uses openai, which has no available models in 小瞳 Agent.",
+     },
+     {
+       label: "a pinned model whose provider auth check cannot find",
+       version: "1.4.0",
+       activeModel: { provider: "openai", id: "gpt-5" },
+       authCheck: '{"status":"not_ready","provider":"openai","reason":"provider_not_found"}',
+-      message: "Pi default (openai/gpt-5) uses openai, which has no available models in Pi.",
++      message: "小瞳 Agent default (openai/gpt-5) uses openai, which has no available models in 小瞳 Agent.",
+     },
+     {
+       label: "an uncatalogued model id of a provider with credentials",
+diff --git a/packages/provider-pi/src/server/status.ts b/packages/provider-pi/src/server/status.ts
+index 86a8e63d..4a5b87ac 100644
+--- a/packages/provider-pi/src/server/status.ts
++++ b/packages/provider-pi/src/server/status.ts
+@@ -52,7 +52,7 @@ import {
+ } from "./commands.ts";
+ 
+ const PI_PRESENTATION = {
+-  displayName: "Pi",
++  displayName: "小瞳 Agent",
+   showInteractionModeToggle: false,
+   supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+   reportsContextWindow: true,
+@@ -361,8 +361,8 @@ const describeUnavailablePiModel = Effect.fn("PiProviderStatus.describeUnavailab
+     launchArgs: ReadonlyArray<string>,
+     model: { readonly provider: string; readonly id: string },
+   ) {
+-    const label = `Pi default (${model.provider}/${model.id})`;
+-    const unavailable = `${label} uses ${model.provider}, which has no available models in Pi. Choose another model, or check that provider's setup and the Pi launch arguments.`;
++    const label = `小瞳 Agent default (${model.provider}/${model.id})`;
++    const unavailable = `${label} uses ${model.provider}, which has no available models in 小瞳 Agent. Choose another model, or check that provider's setup and launch arguments.`;
+     if (launchArgs.includes("--api-key")) {
+       return unavailable;
+     }
+@@ -389,7 +389,7 @@ const describeUnavailablePiModel = Effect.fn("PiProviderStatus.describeUnavailab
+       (check) => check.reason === "credentials_not_configured",
+     );
+     return missingCredentials
+-      ? `${label} has no credentials configured for ${model.provider}. Choose another model, or run \`pi\` in a terminal and use /login or configure its API key.`
++      ? `${label} has no credentials configured for ${model.provider}. Choose another model or configure credentials in 小瞳 Work settings.`
+       : unavailable;
+   },
+ );
+@@ -410,7 +410,7 @@ export const buildInitialPiProviderSnapshot = Effect.fn(
+         version: null,
+         status: "warning",
+         auth: { status: "unknown" },
+-        message: "Pi is disabled in T3 Code settings.",
++        message: "小瞳 Agent is disabled in T3 Code settings.",
+       },
+     });
+   }
+@@ -424,7 +424,7 @@ export const buildInitialPiProviderSnapshot = Effect.fn(
+       version: null,
+       status: "warning",
+       auth: { status: "unknown" },
+-      message: "Checking Pi CLI availability...",
++      message: "Checking 小瞳 Agent runtime availability...",
+     },
+   });
+ });
+@@ -448,7 +448,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+         version: null,
+         status: "warning",
+         auth: { status: "unknown" },
+-        message: "Pi is disabled in T3 Code settings.",
++        message: "小瞳 Agent is disabled in T3 Code settings.",
+       },
+     });
+   }
+@@ -463,7 +463,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+ 
+   if (Result.isFailure(versionResult)) {
+     const error = versionResult.failure;
+-    yield* Effect.logWarning("Pi CLI health check failed.", { errorTag: error._tag });
++    yield* Effect.logWarning("小瞳 Agent runtime health check failed.", { errorTag: error._tag });
+     return buildServerProvider({
+       presentation: PI_PRESENTATION,
+       enabled: piSettings.enabled,
+@@ -475,8 +475,8 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+         status: "error",
+         auth: { status: "unknown" },
+         message: isCommandMissingCause(error)
+-          ? "Pi CLI (`pi`) is not installed or not on PATH. Install with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`."
+-          : "Failed to execute Pi CLI health check.",
++          ? "小瞳 Agent runtime is unavailable. Reinstall or repair T3 Code."
++          : "Failed to execute 小瞳 Agent runtime health check.",
+       },
+     });
+   }
+@@ -492,7 +492,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+         version: null,
+         status: "error",
+         auth: { status: "unknown" },
+-        message: "Pi CLI is installed but timed out while running `pi --version`.",
++        message: "小瞳 Agent runtime timed out while checking its version.",
+       },
+     });
+   }
+@@ -510,7 +510,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+         version,
+         status: "error",
+         auth: { status: "unknown" },
+-        message: "Pi CLI is installed but failed to run.",
++        message: "小瞳 Agent runtime failed to run.",
+       },
+     });
+   }
+@@ -526,7 +526,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+         version: null,
+         status: "error",
+         auth: { status: "unknown" },
+-        message: `T3 Code could not determine the Pi version. Pi ${MINIMUM_PI_VERSION} or newer is required.`,
++        message: `T3 Code could not determine the 小瞳 Agent version. 小瞳 Agent ${MINIMUM_PI_VERSION} or newer is required.`,
+       },
+     });
+   }
+@@ -542,7 +542,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+         version,
+         status: "error",
+         auth: { status: "unknown" },
+-        message: `Pi ${version} is unsupported. Update to Pi ${MINIMUM_PI_VERSION} or newer.`,
++        message: `小瞳 Agent ${version} is unsupported. Update to 小瞳 Agent ${MINIMUM_PI_VERSION} or newer.`,
+       },
+     });
+   }
+@@ -594,7 +594,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+         status: "ready",
+         auth: { status: "unknown" },
+         message:
+-          "Pi is available, but T3 Code could not refresh its models and commands. The live session will retry startup.",
++          "小瞳 Agent is available, but T3 Code could not refresh its models and commands. The live session will retry startup.",
+       },
+     });
+   }
+diff --git a/packages/provider-pi/src/server/textGeneration.test.ts b/packages/provider-pi/src/server/textGeneration.test.ts
+index 6c977eee..cde4cbe9 100644
+--- a/packages/provider-pi/src/server/textGeneration.test.ts
++++ b/packages/provider-pi/src/server/textGeneration.test.ts
+@@ -128,7 +128,7 @@ it.effect("names the model and the disabled extensions when Pi cannot load it",
+       .pipe(Effect.flip);
+ 
+     assert.equal(error._tag, "TextGenerationError");
+-    assert.include(error.detail, "Pi rejected model 'demo/demo-model'");
++    assert.include(error.detail, "小瞳 Agent rejected model 'demo/demo-model'");
+     assert.include(error.detail, "Model not found: demo/demo-model");
+     assert.include(error.detail, "--no-extensions");
+     assert.isUndefined(pi.received.find((record) => record["type"] === "prompt"));
+@@ -195,7 +195,10 @@ it.effect("reports Pi's turn error when the reply is empty", () =>
+     const error = yield* generateCommitMessage([failedTurn]).pipe(Effect.flip);
+ 
+     assert.equal(error._tag, "TextGenerationError");
+-    assert.equal(error.detail, "Pi could not generate text: the model provider returned HTTP 401.");
++    assert.equal(
++      error.detail,
++      "小瞳 Agent could not generate text: the model provider returned HTTP 401.",
++    );
+   }),
+ );
+ 
+@@ -205,7 +208,10 @@ it.effect("keeps Pi's raw error text out of the error", () =>
+       failedTurnWith("Invalid API key sk-test-SECRET123"),
+     ]).pipe(Effect.flip);
+ 
+-    assert.equal(error.detail, "Pi could not generate text: the model provider reported an error.");
++    assert.equal(
++      error.detail,
++      "小瞳 Agent could not generate text: the model provider reported an error.",
++    );
+     assert.notInclude(error.message, "SECRET123");
+   }),
+ );
+@@ -228,7 +234,7 @@ it.effect("drops an earlier error once a later attempt succeeds", () =>
+       { type: "message_end", message: { role: "assistant", stopReason: "stop" } },
+     ]).pipe(Effect.flip);
+ 
+-    assert.equal(error.detail, "Pi returned empty output.");
++    assert.equal(error.detail, "小瞳 Agent returned empty output.");
+   }),
+ );
+ 
+@@ -268,7 +274,7 @@ it.effect.each([
+       });
+       if (version === "0.84.2") {
+         const error = yield* generation.pipe(Effect.flip);
+-        assert.include(error.detail, "Pi 0.84.3 or newer");
++        assert.include(error.detail, "小瞳 Agent 0.84.3 or newer");
+         assert.deepEqual(pi.received, []);
+         return;
+       }
+diff --git a/packages/provider-pi/src/server/textGeneration.ts b/packages/provider-pi/src/server/textGeneration.ts
+index dbc80cdf..b0bc6098 100644
+--- a/packages/provider-pi/src/server/textGeneration.ts
++++ b/packages/provider-pi/src/server/textGeneration.ts
+@@ -25,8 +25,8 @@ const isTextGenerationError = Schema.is(TextGenerationError);
+ const piTurnErrorDetail = (errorMessage: string | undefined) => {
+   const status = errorMessage?.match(/^([45]\d\d)\b/)?.[1];
+   return status === undefined
+-    ? "Pi could not generate text: the model provider reported an error."
+-    : `Pi could not generate text: the model provider returned HTTP ${status}.`;
++    ? "小瞳 Agent could not generate text: the model provider reported an error."
++    : `小瞳 Agent could not generate text: the model provider returned HTTP ${status}.`;
+ };
+ 
+ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* (
+@@ -51,7 +51,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function*
+         if (version === null || compareSemverVersions(version, MINIMUM_PI_VERSION) < 0) {
+           return yield* new TextGenerationError({
+             operation,
+-            detail: `Pi ${MINIMUM_PI_VERSION} or newer is required for text generation thinking options. Update Pi and try again.`,
++            detail: `小瞳 Agent ${MINIMUM_PI_VERSION} or newer is required for text generation thinking options. Update 小瞳 Agent and try again.`,
+           });
+         }
+       }
+@@ -90,7 +90,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function*
+         if (parsed === null) {
+           return yield* new TextGenerationError({
+             operation,
+-            detail: `Pi model '${modelSelection.model}' must use provider/model format.`,
++            detail: `小瞳 Agent model '${modelSelection.model}' must use provider/model format.`,
+           });
+         }
+         yield* connection
+@@ -102,10 +102,9 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function*
+                 ? new TextGenerationError({
+                     operation,
+                     detail:
+-                      `Pi rejected model '${modelSelection.model}': ${error.detail ?? "unknown error"}. ` +
+-                      "If the model comes from a Pi extension or package, text generation cannot use it " +
+-                      "because it runs Pi with --no-extensions. Pick a built-in Pi model or one defined " +
+-                      "in Pi's models.json.",
++                      `小瞳 Agent rejected model '${modelSelection.model}': ${error.detail ?? "unknown error"}. ` +
++                      "If the model comes from an extension or package, text generation cannot use it " +
++                      "because it runs with --no-extensions. Pick a configured channel model.",
+                     cause: error,
+                   })
+                 : error,
+@@ -148,10 +147,10 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function*
+       if (!text) {
+         return yield* new TextGenerationError({
+           operation,
+-          detail: turnError ?? "Pi returned empty output.",
++          detail: turnError ?? "小瞳 Agent returned empty output.",
+         });
+       }
+-      return yield* TextGenerationOperations.decodeJsonReply(request, "Pi", text);
++      return yield* TextGenerationOperations.decodeJsonReply(request, "小瞳 Agent", text);
+     },
+     (effect, request) => {
+       const { operation } = request;
+@@ -160,7 +159,9 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function*
+         Effect.flatMap(
+           Option.match({
+             onNone: () =>
+-              Effect.fail(new TextGenerationError({ operation, detail: "Pi request timed out." })),
++              Effect.fail(
++                new TextGenerationError({ operation, detail: "小瞳 Agent request timed out." }),
++              ),
+             onSome: (value) => Effect.succeed(value),
+           }),
+         ),
+@@ -169,7 +170,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function*
+             ? cause
+             : new TextGenerationError({
+                 operation,
+-                detail: "Pi text generation failed.",
++                detail: "小瞳 Agent text generation failed.",
+                 cause,
+               }),
+         ),
+@@ -180,6 +181,6 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function*
+ 
+   return TextGenerationOperations.fromRunner(
+     "PiTextGeneration",
+-    TextGenerationOperations.withoutInvestigation("Pi", runPiJson),
++    TextGenerationOperations.withoutInvestigation("小瞳 Agent", runPiJson),
+   );
+ });
+diff --git a/packages/provider-pi/src/settings.ts b/packages/provider-pi/src/settings.ts
+index 591b1539..b3465847 100644
+--- a/packages/provider-pi/src/settings.ts
++++ b/packages/provider-pi/src/settings.ts
+@@ -17,15 +17,15 @@ export const PiSettings = makeProviderSettingsSchema(
+     binaryPath: makeBinaryPathSetting("pi").pipe(
+       Schema.annotateKey({
+         title: "Binary path",
+-        description: "Path to the Pi coding agent binary.",
+-        providerSettingsForm: { placeholder: "pi", clearWhenEmpty: "omit" },
++        description: "Path to the 小瞳 Agent binary.",
++        providerSettingsForm: { placeholder: "小瞳 Agent", clearWhenEmpty: "omit" },
+       }),
+     ),
+     launchArgs: TrimmedString.pipe(
+       Schema.withDecodingDefault(Effect.succeed("")),
+       Schema.annotateKey({
+         title: "Launch arguments",
+-        description: "Additional CLI arguments passed to pi --mode rpc on session start.",
++        description: "Additional CLI arguments passed to 小瞳 Agent on session start.",
+         providerSettingsForm: { clearWhenEmpty: "omit" },
+       }),
+     ),

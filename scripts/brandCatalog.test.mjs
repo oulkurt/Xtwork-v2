@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  assertNoLeakedRuntimeBrand,
   assertNoLeakedUserVisibleBrand,
   brandTranslationCatalog,
   buildBrandedMessageKeys,
@@ -47,7 +48,7 @@ test("buildBrandedMessageKeys remaps all upstream T3 Code, T3 thread, and bare T
   assert.ok(overlayZh);
 
   const pairs = buildBrandedMessageKeys(enCatalog, "小瞳 Work");
-  assert.equal(pairs.length, 282);
+  assert.equal(pairs.length, 284);
 
   const brandedEn = brandTranslationCatalog(enCatalog, "小瞳 Work", pairs);
   const brandedZh = brandTranslationCatalog(zhCatalog, "小瞳 Work", pairs);
@@ -58,6 +59,8 @@ test("buildBrandedMessageKeys remaps all upstream T3 Code, T3 thread, and bare T
   assert.equal(overlayZh["1f9cf5bf4b81c465"].includes("已知的小瞳 Work 操作"), true);
   assert.equal(overlayZh["207267a58d3542ba"].includes("小瞳 Work 会请求不保留数据"), true);
   assert.equal(overlayZh["207267a58d3542ba"].includes("OpenRouter"), true);
+  assert.equal(brandedEn[pairs.find(([old]) => old === "41bf44b0cfbc4394")?.[1] ?? ""], "Path to the 小瞳 Agent binary.");
+  assert.equal(brandedZh[pairs.find(([old]) => old === "41bf44b0cfbc4394")?.[1] ?? ""], "小瞳 Agent可执行文件的路径。");
 
   for (const [oldKey, newKey] of pairs) {
     assert.notEqual(newKey, oldKey);
@@ -139,10 +142,30 @@ test("assertNoLeakedUserVisibleBrand rejects leaked server, prompt, SVG, and UI 
       'export const msg = "Approve and revoke devices that reach this host through T3 Connect.";\n',
       'export const msg = "Allow access through T3 Connect with your T3 account.";\n',
       'export const svg = "M33.4509 93V47.56H15.5309V37H64.3309";\n',
+      'export const pi = "Path to the Pi coding agent binary.";\n',
+      'export const piLabel = { label: "Pi" };\n',
+      'export const piSvg = "M165.29 165.29H517.36V400H400V517.36";\n',
     ]) {
       writeFileSync(cleanFile, leaked);
       assert.throws(() => assertNoLeakedUserVisibleBrand(dir));
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("assertNoLeakedRuntimeBrand validates bundled XiaoTong runtime prompt and skills", () => {
+  assert.doesNotThrow(() => assertNoLeakedRuntimeBrand(join(root, "runtime", "pi")));
+
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-runtime-brand-"));
+  try {
+    mkdirSync(join(dir, "skills", "demo"), { recursive: true });
+    writeFileSync(join(dir, "system-prompt.md"), "# 小瞳 Agent\n");
+    writeFileSync(join(dir, "skills", "demo", "SKILL.md"), "---\nname: demo\n---\nOK\n");
+    assert.doesNotThrow(() => assertNoLeakedRuntimeBrand(dir));
+
+    writeFileSync(join(dir, "skills", "demo", "SKILL.md"), "Use $PROMA_CLI here\n");
+    assert.throws(() => assertNoLeakedRuntimeBrand(dir));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
