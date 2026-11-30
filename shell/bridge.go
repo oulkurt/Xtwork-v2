@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -17,10 +18,35 @@ type Desktop struct {
 	server  *backend
 	window  *mygo.Window
 	dataDir string
+	brand   branding
 
-	updateMu  sync.Mutex
-	updates   updateState
-	candidate *mygo.Update
+	windowMu        sync.Mutex
+	updateMu        sync.Mutex
+	updates         updateState
+	candidate       *mygo.Update
+	notifyShow      func(mygo.NotificationOptions) error
+	notifySupported func() bool
+	notifyWg        sync.WaitGroup
+}
+
+func (d *Desktop) currentWindow() *mygo.Window {
+	d.windowMu.Lock()
+	defer d.windowMu.Unlock()
+	return d.window
+}
+
+func (d *Desktop) setWindow(win *mygo.Window) {
+	d.windowMu.Lock()
+	defer d.windowMu.Unlock()
+	d.window = win
+}
+
+func (d *Desktop) clearWindow(win *mygo.Window) {
+	d.windowMu.Lock()
+	defer d.windowMu.Unlock()
+	if d.window == win {
+		d.window = nil
+	}
 }
 
 func (d *Desktop) GetLocalEnvironmentBearerToken(ctx context.Context) (string, error) {
@@ -28,17 +54,29 @@ func (d *Desktop) GetLocalEnvironmentBearerToken(ctx context.Context) (string, e
 }
 
 func (d *Desktop) RevealWindow() {
-	if d.window != nil {
-		d.window.Show()
-		d.window.Focus()
+	if win := d.currentWindow(); win != nil {
+		win.Show()
+		win.Focus()
+		return
+	}
+	if d.server != nil && mygo.App.IsReady() {
+		mygo.RunOnMain(func() {
+			if win := d.currentWindow(); win != nil {
+				win.Show()
+				win.Focus()
+				return
+			}
+			d.openWindow(d.brand)
+		})
 	}
 }
 
 func (d *Desktop) GetWindowCornerRadius() float64 {
-	if d.window == nil {
+	win := d.currentWindow()
+	if win == nil {
 		return 0
 	}
-	return d.window.CornerRadius()
+	return win.CornerRadius()
 }
 
 func (d *Desktop) SetTheme(theme string) {
@@ -47,6 +85,58 @@ func (d *Desktop) SetTheme(theme string) {
 
 func (d *Desktop) GiveBadgeCount(count int) {
 	mygo.App.SetBadgeCount(count)
+}
+
+type notificationOptions struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Subtitle string `json:"subtitle"`
+	Body     string `json:"body"`
+	Silent   bool   `json:"silent"`
+	Group    string `json:"group"`
+}
+
+func normalizeNotificationOptions(opts notificationOptions) (mygo.NotificationOptions, error) {
+	title := strings.TrimSpace(opts.Title)
+	if title == "" {
+		return mygo.NotificationOptions{}, errors.New("notification title is required")
+	}
+	return mygo.NotificationOptions{
+		ID:       strings.TrimSpace(opts.ID),
+		Title:    title,
+		Subtitle: strings.TrimSpace(opts.Subtitle),
+		Body:     strings.TrimSpace(opts.Body),
+		Silent:   opts.Silent,
+		Group:    strings.TrimSpace(opts.Group),
+	}, nil
+}
+
+func (d *Desktop) ShowNotification(opts notificationOptions) error {
+	mygoOpts, err := normalizeNotificationOptions(opts)
+	if err != nil {
+		return err
+	}
+	if d.notifyShow != nil {
+		return d.notifyShow(mygoOpts)
+	}
+	if !mygo.App.IsReady() {
+		return errors.New("desktop application is not ready")
+	}
+	n := mygo.NewNotification(mygoOpts)
+	n.OnClick(func() {
+		d.RevealWindow()
+	})
+	return n.Show()
+}
+
+func (d *Desktop) NotificationsSupported() bool {
+	if d.notifySupported != nil {
+		return d.notifySupported()
+	}
+	if !mygo.App.IsReady() {
+		return false
+	}
+	return mygo.NotificationsSupported()
 }
 
 func (d *Desktop) OpenExternal(rawURL string) bool {
@@ -64,7 +154,7 @@ func (d *Desktop) PickFolder(opts folderOptions) (*string, error) {
 		return nil, nil
 	}
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent: d.window, DefaultPath: opts.InitialPath, Directory: true, CreateDirectories: true,
+		Parent: d.currentWindow(), DefaultPath: opts.InitialPath, Directory: true, CreateDirectories: true,
 	})
 	if err != nil || len(paths) == 0 {
 		return nil, err
@@ -91,10 +181,11 @@ type contextMenuPoint struct {
 func (d *Desktop) ShowContextMenu(items []contextMenuItem, point *contextMenuPoint) *string {
 	var selected *string
 	menu := mygo.NewMenu(nativeMenuItems(items, func(id string) { selected = &id }))
+	win := d.currentWindow()
 	if point == nil {
-		menu.Popup(d.window)
+		menu.Popup(win)
 	} else {
-		menu.PopupAt(d.window, int(math.Round(point.X)), int(math.Round(point.Y)))
+		menu.PopupAt(win, int(math.Round(point.X)), int(math.Round(point.Y)))
 	}
 	return selected
 }

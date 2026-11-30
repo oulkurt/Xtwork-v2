@@ -48,15 +48,23 @@ func run() error {
 		return err
 	}
 	defer server.stop()
-	desktop := &Desktop{server: server, dataDir: cfg.dataDir}
+	desktop := &Desktop{server: server, dataDir: cfg.dataDir, brand: cfg.brand}
 	desktop.updates = initialUpdateState(cfg.brand.Version)
 	mygo.Bind(desktop)
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { server.stop() })
+	notifyCtx, stopNotifications := context.WithCancel(shutdown)
+	defer desktop.waitNotifications()
+	defer stopNotifications()
+	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		stopNotifications()
+		server.stop()
+	})
 	mygo.App.OnSecondInstance(func([]string, string) { desktop.RevealWindow() })
 	mygo.App.OnActivate(func(bool) { desktop.RevealWindow() })
+	mygo.App.OnNotificationClick(func(string) { desktop.RevealWindow() })
 
 	mygo.App.WhenReady(func() {
 		desktop.openWindow(cfg.brand)
+		desktop.startNotificationSubscriber(notifyCtx)
 		go func() {
 			<-shutdown.Done()
 			mygo.App.Quit()
@@ -108,8 +116,12 @@ func (d *Desktop) openWindow(brand branding) {
 		TrustedOrigins: []string{d.server.origin},
 		PreloadScript:  "(" + preload + ")(" + string(init) + ");",
 	}
+	d.brand = brand
 	win := mygo.NewWindow(opts)
-	d.window = win
+	d.setWindow(win)
+	win.OnClosed(func() {
+		d.clearWindow(win)
+	})
 	page := win.Page()
 	page.OnWillNavigate(func(e *mygo.NavigateEvent) {
 		if isSameOrigin(e.URL, d.server.origin) {

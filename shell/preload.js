@@ -91,6 +91,8 @@
     getPreferredSystemLanguages: () => init.preferredLanguages.slice(),
     getPathForFile: () => "",
     revealWindow: () => call("RevealWindow"),
+    showNotification: (options) => call("ShowNotification", options),
+    notificationsSupported: () => call("NotificationsSupported"),
     setNotificationBadge: ({ count }) => call("GiveBadgeCount", count),
     onNotificationBadgeClear: onUnavailable,
     onTrackpadScrollBegin: onUnavailable,

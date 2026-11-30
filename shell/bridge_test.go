@@ -295,3 +295,140 @@ const source = fs.readFileSync(0, "utf8");
 		t.Fatalf("preload.js runtime verification failed: %v: %s", err, string(out))
 	}
 }
+
+func TestNotificationsSupportedHeadlessAndDelegate(t *testing.T) {
+	desktop := &Desktop{}
+	if desktop.NotificationsSupported() {
+		t.Fatal("expected NotificationsSupported() to be false when headless app is not ready")
+	}
+	desktop.notifySupported = func() bool { return true }
+	if !desktop.NotificationsSupported() {
+		t.Fatal("expected NotificationsSupported() to return true from delegate")
+	}
+	desktop.notifySupported = func() bool { return false }
+	if desktop.NotificationsSupported() {
+		t.Fatal("expected NotificationsSupported() to return false from delegate")
+	}
+}
+
+func TestShowNotificationValidationAndDelivery(t *testing.T) {
+	var called bool
+	desktop := &Desktop{
+		notifyShow: func(opts mygo.NotificationOptions) error {
+			called = true
+			return nil
+		},
+	}
+	if err := desktop.ShowNotification(notificationOptions{Title: "   ", Body: "body"}); err == nil {
+		t.Fatal("expected error for blank notification title")
+	}
+	if called {
+		t.Fatal("notifier should not be called when validation fails")
+	}
+
+	var got mygo.NotificationOptions
+	desktop.notifyShow = func(opts mygo.NotificationOptions) error {
+		got = opts
+		return nil
+	}
+	err := desktop.ShowNotification(notificationOptions{
+		ID:       " note-1 ",
+		Title:    " Hello ",
+		Subtitle: " Sub ",
+		Body:     " World ",
+		Silent:   true,
+		Group:    " todo ",
+	})
+	if err != nil {
+		t.Fatalf("unexpected ShowNotification error: %v", err)
+	}
+	if got.ID != "note-1" || got.Title != "Hello" || got.Subtitle != "Sub" || got.Body != "World" || !got.Silent || got.Group != "todo" {
+		t.Fatalf("unexpected normalized options: %+v", got)
+	}
+
+	headless := &Desktop{}
+	if err := headless.ShowNotification(notificationOptions{Title: "Hello"}); err == nil {
+		t.Fatal("expected error when headless desktop app is not ready")
+	}
+	headless.RevealWindow()
+}
+
+func TestPreloadExposesNotificationBridge(t *testing.T) {
+	for _, needle := range []string{
+		`showNotification: (options) => call("ShowNotification", options)`,
+		`notificationsSupported: () => call("NotificationsSupported")`,
+	} {
+		if !strings.Contains(preload, needle) {
+			t.Fatalf("preload.js missing expected snippet: %s", needle)
+		}
+	}
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const source = fs.readFileSync(0, "utf8");
+
+(async () => {
+  const calls = [];
+  const win = {
+    addEventListener: () => {},
+    mygo: {
+      call: (method, ...args) => {
+        calls.push({ method, args });
+        if (method === "Desktop.NotificationsSupported") return Promise.resolve(true);
+        if (method === "Desktop.ShowNotification") return Promise.resolve(null);
+        return Promise.resolve(0);
+      },
+      on: () => () => {},
+    },
+  };
+  win.top = win;
+  class FakeCSSStyleSheet { replaceSync() {} }
+  const sandbox = {
+    window: win,
+    location: { origin: "http://127.0.0.1:43123" },
+    navigator: { language: "zh-CN" },
+    document: { documentElement: null, adoptedStyleSheets: [], addEventListener: () => {} },
+    CSSStyleSheet: FakeCSSStyleSheet,
+    Object,
+    Number,
+    setTimeout,
+    clearTimeout,
+  };
+  const fn = vm.runInNewContext("(" + source + ")", sandbox);
+  fn({
+    origin: "http://127.0.0.1:43123",
+    wsOrigin: "ws://127.0.0.1:43123",
+    bootstrapToken: "tok",
+    platform: "darwin",
+    preferredLanguages: ["zh-CN"],
+    backendLogPath: "/tmp/backend.log",
+    branding: { baseName: "小瞳 Work", displayName: "小瞳 Work", stageLabel: "" },
+  });
+
+  const supported = await win.desktopBridge.notificationsSupported();
+  assert.strictEqual(supported, true);
+  await win.desktopBridge.showNotification({ id: "n1", title: "Test", body: "Body", silent: true, group: "g1" });
+
+  const supportedCall = calls.find((c) => c.method === "Desktop.NotificationsSupported");
+  assert.ok(supportedCall);
+  assert.deepStrictEqual(supportedCall.args, []);
+
+  const showCall = calls.find((c) => c.method === "Desktop.ShowNotification");
+  assert.ok(showCall);
+  assert.deepStrictEqual(showCall.args, [{ id: "n1", title: "Test", body: "Body", silent: true, group: "g1" }]);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodePath, "-e", script)
+	cmd.Stdin = strings.NewReader(preload)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("preload.js notification runtime verification failed: %v: %s", err, string(out))
+	}
+}
