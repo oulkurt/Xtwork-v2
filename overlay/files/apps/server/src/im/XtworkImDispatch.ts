@@ -9,8 +9,8 @@ import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
-import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
 import { type BridgePayload, isRecord } from "./XtworkImBridgeHost.ts";
+import { resolveDefaultXiaotongModelSelection } from "./XtworkNavigatorScope.ts";
 import {
   DEFAULT_LEADER_ID,
   ImDispatchAuthority,
@@ -130,6 +130,7 @@ export const dispatchIdentity = (
   );
   const context: TurnExecutionContext = normalizeExecutionContext({
     source: "im",
+    triggerOrigin: "im_inbound",
     leaderId,
     bindingId,
     bindingEpoch,
@@ -335,7 +336,7 @@ export const makeDispatcher = Effect.fnUntraced(function* (
         try: () => memory.read(context.companionScope, undefined, leaderId),
         catch: imError,
       });
-      const modelSelection = { instanceId: PI_INSTANCE_ID, model: `${MODEL_PROVIDER}/${STANDARD_MODEL}` };
+      const modelSelection = yield* resolveDefaultXiaotongModelSelection(settings);
       const content = typeof payload.formatted === "string"
         ? payload.formatted
         : typeof payload.body === "string"

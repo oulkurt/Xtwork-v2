@@ -1,0 +1,851 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalJsonInEffect:off effectTryWithoutCatch:off
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Etag from "effect/http/Etag";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
+import { McpSchema, McpServer } from "effect/ai";
+import { describe, expect, it } from "vite-plus/test";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { XtworkPluginApprovals } from "../mcp/XtworkPluginApprovals.ts";
+import type { PluginTool, XtworkPluginHost } from "../mcp/XtworkPluginHost.ts";
+import * as XtworkPluginMcp from "../mcp/XtworkPluginMcp.ts";
+import { makeXtworkPlugins, XtworkPluginEvents, XtworkPlugins } from "../mcp/XtworkPluginService.ts";
+import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
+import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+import { runImTool } from "./XtworkImMcp.ts";
+import {
+  DEFAULT_LEADER_ID,
+  ImApprovals,
+  computePolicyDigest,
+  desktopContext,
+  narrowDelegatedPolicy,
+  normalizeExecutionContext,
+  type Execution,
+} from "./XtworkImSecurity.ts";
+import {
+  XtworkIm,
+  route as xtworkImRoute,
+  setActiveXtworkPolicyHook,
+  syncBridgeBindingsOnce,
+  type XtworkPolicyHook,
+} from "./XtworkImService.ts";
+import { buildCountsOnlyAwareness, buildOwnerNeedsYou } from "./XtworkLeaderAwareness.ts";
+import { makeLeaderStore } from "./XtworkLeaderStore.ts";
+import {
+  assertNavigatorProjectAccess,
+  assertNavigatorThreadAccess,
+  deriveDesktopNavigatorTriggerOrigin,
+  evaluateNavigatorThreadAccess,
+  isNavigatorProjectAllowed,
+  resolveDefaultXiaotongModelSelection,
+} from "./XtworkNavigatorScope.ts";
+
+function makeAwarenessThread(input: {
+  readonly id: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly status?: AgentAwarenessThread["status"];
+  readonly activityRunStatus?: AgentAwarenessThread["activityRunStatus"];
+  readonly parentThreadId?: string | null;
+  readonly rootThreadId?: string;
+}): AgentAwarenessThread {
+  const now = DateTime.nowUnsafe();
+  return {
+    id: ThreadId.make(input.id),
+    projectId: ProjectId.make(input.projectId),
+    title: input.title,
+    status: input.status ?? "running",
+    activityRunStatus: input.activityRunStatus ?? "running",
+    lineage: {
+      parentThreadId: input.parentThreadId ? ThreadId.make(input.parentThreadId) : null,
+      rootThreadId: ThreadId.make(input.rootThreadId ?? input.id),
+      relationshipToParent: input.parentThreadId ? "subagent" : null,
+    },
+    latestRunBackgroundWake: false,
+    latestRunStopRequested: false,
+    modelSelection: { instanceId: PI_INSTANCE_ID, model: "custom/model-a" } as AgentAwarenessThread["modelSelection"],
+    pendingBackgroundTasks: [],
+    pendingRuntimeRequest: null,
+    settledOverride: null,
+    updatedAt: now,
+    creationSource: "web",
+    latestRunCompletedAt: null,
+    archivedAt: null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    pendingGuestMessageCount: 0,
+    activeRunId: null,
+    latestRunId: null,
+    hasActionableProposedPlan: false,
+  };
+}
+
+function makeDesktopAuthLayer() {
+  return Layer.succeed(EnvironmentAuth, {
+    authenticateHttpRequest: () =>
+      Effect.succeed({
+        subject: "desktop-bootstrap",
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      }),
+  } as unknown as EnvironmentAuth["Service"]);
+}
+
+function makeHookFromStore(store: Awaited<ReturnType<typeof makeLeaderStore extends (...args: never[]) => Effect.Effect<infer A, unknown, unknown> ? () => Promise<A> : never>>): XtworkPolicyHook {
+  return {
+    isProtectedThread: store.isProtectedThreadSync,
+    resolveProviderPolicy: store.resolveProviderPolicySync,
+    hasPersistedRunPolicy: store.hasRunPolicySync,
+    bindRunPolicyInTxn: (commandId, threadId, runId) =>
+      store.bindRunPolicySql(commandId, threadId, runId) as never,
+    publishBoundRunPolicySync: store.publishBoundRunPolicySync,
+    recordNativeThreadPolicy: (threadId, nativeThreadId, policyDigest) =>
+      store.recordNativeThreadPolicy(threadId, nativeThreadId, policyDigest) as never,
+    getProtectedContext: store.getProtectedContextSync,
+    findLeaderByDesktopThread: store.findLeaderByDesktopThreadSync,
+    resolveRunTriggerOrigin: store.resolveRunTriggerOriginSync,
+  };
+}
+
+describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure", () => {
+  it("defaults new leaders to awarenessScope=none, seeds fresh leader-default as all_local, preserves upgrades, and fails closed on corrupted scope JSON", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* makeLeaderStore();
+
+        const defaultLeader = yield* store.ensureDefaultLeader();
+        expect(defaultLeader.awarenessScope).toEqual({ kind: "all_local", projectIds: [] });
+        expect(defaultLeader.dispatchProjectIds).toEqual([]);
+
+        const created = yield* store.createLeader({
+          id: "leader-eng",
+          name: "研发领航员",
+          dispatchProjectIds: ["proj-a", "proj-a", " ", "proj-b"],
+        });
+        expect(created.awarenessScope).toEqual({ kind: "none", projectIds: [] });
+        expect(created.dispatchProjectIds).toEqual(["proj-a", "proj-b"]);
+
+        yield* store.updateLeader(DEFAULT_LEADER_ID, {
+          awarenessScope: { kind: "projects", projectIds: ["proj-custom"] },
+        });
+        const reloadedDefault = yield* store.ensureDefaultLeader();
+        expect(reloadedDefault.awarenessScope).toEqual({ kind: "projects", projectIds: ["proj-custom"] });
+
+        yield* sql`UPDATE xtwork_leaders SET awareness_scope_json = ${'{"kind":"corrupt_kind","projectIds":["proj-x"]}'} WHERE id = ${"leader-eng"}`;
+        const corruptKindLeader = yield* store.getLeader("leader-eng");
+        expect(corruptKindLeader?.awarenessScope).toEqual({ kind: "none", projectIds: [] });
+
+        yield* sql`UPDATE xtwork_leaders SET awareness_scope_json = ${"{not-json"} WHERE id = ${"leader-eng"}`;
+        const corruptJsonLeader = yield* store.getLeader("leader-eng");
+        expect(corruptJsonLeader?.awarenessScope).toEqual({ kind: "none", projectIds: [] });
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("backfills trigger_origin on migration, keeps computePolicyDigest stable, separates desktop policies from protected threads, and enforces one-way protection lock", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const legacyImCtx = normalizeExecutionContext({
+          source: "im",
+          leaderId: DEFAULT_LEADER_ID,
+          bindingId: "bind-1",
+          bindingEpoch: 1,
+          connectionId: "conn-1",
+          chatId: "chat-1",
+          chatKind: "dm",
+          senderRole: "owner",
+          replyAudience: "owner_dm",
+          isolatedWorkspaceRoot: "/tmp/im-1",
+          companionScope: "private",
+        });
+        const imWithOrigin = normalizeExecutionContext({
+          ...legacyImCtx,
+          triggerOrigin: "im_inbound",
+        });
+        expect(imWithOrigin.policyDigest).toBe(computePolicyDigest(legacyImCtx));
+
+        yield* sql`CREATE TABLE xtwork_run_policies (
+          policy_id TEXT PRIMARY KEY,
+          run_id TEXT UNIQUE,
+          command_id TEXT UNIQUE NOT NULL,
+          thread_id TEXT NOT NULL,
+          policy_digest TEXT NOT NULL,
+          policy_json TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        )`;
+        const now = 1_700_000_000_000;
+        yield* sql`INSERT INTO xtwork_run_policies (
+          policy_id, run_id, command_id, thread_id, policy_digest, policy_json, created_at
+        ) VALUES (
+          ${"pol-legacy-im"}, ${"run-legacy-im"}, ${"cmd-legacy-im"}, ${"xtwork-im-dm-legacy"},
+          ${legacyImCtx.policyDigest!}, ${JSON.stringify(legacyImCtx)}, ${now}
+        )`;
+        yield* sql`INSERT INTO xtwork_run_policies (
+          policy_id, run_id, command_id, thread_id, policy_digest, policy_json, created_at
+        ) VALUES (
+          ${"pol-legacy-desk"}, ${"run-legacy-desk"}, ${"cmd-legacy-desk"}, ${"xtwork-leader-leader-default-111"},
+          ${computePolicyDigest(desktopContext)}, ${JSON.stringify(desktopContext)}, ${now + 1}
+        )`;
+
+        const store = yield* makeLeaderStore();
+        expect(store.resolveRunTriggerOriginSync("xtwork-im-dm-legacy", "run-legacy-im")).toBe("im_inbound");
+        expect(store.resolveRunTriggerOriginSync("xtwork-leader-leader-default-111", "run-legacy-desk")).toBe("desktop_user");
+
+        const desktopThread = "xtwork-leader-leader-default-222";
+        const persistedDesktop = yield* store.persistPolicyBeforeLaunch({
+          commandId: "cmd-desk-auto",
+          threadId: desktopThread,
+          context: { ...desktopContext, leaderId: DEFAULT_LEADER_ID, triggerOrigin: "auto" },
+        });
+        expect(persistedDesktop.triggerOrigin).toBe("auto");
+        expect(store.isProtectedThreadSync(desktopThread)).toBe(false);
+        const boundDesktop = yield* store.bindRunPolicy("cmd-desk-auto", desktopThread, "run-desk-auto");
+        expect(boundDesktop.runId).toBe("run-desk-auto");
+        expect(store.resolveRunTriggerOriginSync(desktopThread, "run-desk-auto")).toBe("auto");
+
+        const prefixlessProtected = "thread-derived-im-999";
+        yield* store.persistPolicyBeforeLaunch({
+          commandId: "cmd-prot-1",
+          threadId: prefixlessProtected,
+          context: imWithOrigin,
+        });
+        expect(store.isProtectedThreadSync(prefixlessProtected)).toBe(true);
+
+        const downgradeResult = yield* store
+          .persistPolicyBeforeLaunch({
+            commandId: "cmd-downgrade",
+            threadId: prefixlessProtected,
+            context: { ...desktopContext, leaderId: DEFAULT_LEADER_ID, triggerOrigin: "desktop_user" },
+          })
+          .pipe(Effect.result);
+        expect(downgradeResult._tag).toBe("Failure");
+
+        const narrowed = narrowDelegatedPolicy(
+          { ...desktopContext, triggerOrigin: "auto" },
+          { source: "desktop", triggerOrigin: "desktop_user" },
+        );
+        expect(narrowed.triggerOrigin).toBe("auto");
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("batches GET /leaders across 5 leaders in O(1), validates awarenessScope/dispatchProjectIds with 400, aggregates pluginApprovals, populates real projectTitle, and archives old pinned thread on reset-session", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        yield* leaders.ensureDefaultLeader();
+        yield* leaders.updateLeader(DEFAULT_LEADER_ID, {
+          pinnedThreadId: "xtwork-leader-leader-default-old",
+          awarenessScope: { kind: "projects", projectIds: ["proj-alpha"] },
+        });
+        for (let i = 1; i <= 4; i += 1) {
+          yield* leaders.createLeader({
+            id: `leader-sub-${i}`,
+            name: `专项领航员 ${i}`,
+            awarenessScope: { kind: "projects", projectIds: ["proj-alpha"] },
+          });
+        }
+
+        const rpcCounts = new Map<string, number>();
+        const host = {
+          available: true,
+          request: async (method: string, params?: Record<string, unknown>) => {
+            rpcCounts.set(method, (rpcCounts.get(method) ?? 0) + 1);
+            if (method === "connections.list") {
+              return {
+                connections: [
+                  {
+                    id: "conn-1",
+                    platform: "feishu",
+                    lifecycleState: "active",
+                    state: "connected",
+                    leaderId: DEFAULT_LEADER_ID,
+                    bindingId: "stale-bind",
+                    bindingEpoch: 0,
+                    leaderPaused: false,
+                  },
+                ],
+              };
+            }
+            if (method === "connections.syncBindings") {
+              return {
+                connections: [
+                  {
+                    id: "conn-1",
+                    platform: "feishu",
+                    lifecycleState: "active",
+                    state: "connected",
+                    leaderId: DEFAULT_LEADER_ID,
+                    bindingId: (params?.bindings as Array<{ bindingId: string }> | undefined)?.[0]?.bindingId,
+                    bindingEpoch: (params?.bindings as Array<{ bindingEpoch: number }> | undefined)?.[0]?.bindingEpoch,
+                    leaderPaused: false,
+                  },
+                ],
+              };
+            }
+            if (method === "paused.list") {
+              const allItems = [
+                { id: "p-1", leaderId: DEFAULT_LEADER_ID, connectionId: "conn-1", platform: "feishu", chatId: "c1", chatKind: "dm", body: "hi", createdAt: 1 },
+                { id: "p-2", leaderId: "leader-sub-1", connectionId: "conn-1", platform: "feishu", chatId: "c2", chatKind: "dm", body: "yo", createdAt: 2 },
+              ];
+              const filterLeaderId = typeof params?.leaderId === "string" ? params.leaderId : undefined;
+              return {
+                items: filterLeaderId ? allItems.filter((item) => item.leaderId === filterLeaderId) : allItems,
+                heldCount: 0,
+              };
+            }
+            return {};
+          },
+        };
+
+        let snapshotCalls = 0;
+        let projectShellCalls = 0;
+        const dispatched: Array<Record<string, unknown>> = [];
+        const pluginApprovals = new XtworkPluginApprovals();
+        const approvalPromise = pluginApprovals.require({
+          threadId: "xtwork-leader-leader-default-old",
+          pluginId: "obsidian",
+          toolName: "obsidian__write",
+          input: { path: "note.md" },
+        });
+        approvalPromise.catch(() => undefined);
+
+        const serviceLayer = Layer.succeed(XtworkIm, {
+          host: host as never,
+          leaders,
+          approvals: new ImApprovals(),
+          pluginApprovals,
+          pendingBindingSyncs: new Map<string, string>(),
+          projection: {
+            getAgentAwarenessSnapshot: () => {
+              snapshotCalls += 1;
+              return Effect.succeed({
+                snapshotSequence: 42,
+                threads: [
+                  makeAwarenessThread({
+                    id: "thread-alpha-1",
+                    projectId: "proj-alpha",
+                    title: "Alpha Feature",
+                  }),
+                  makeAwarenessThread({
+                    id: "thread-beta-1",
+                    projectId: "proj-beta",
+                    title: "Beta Secret",
+                  }),
+                ],
+              });
+            },
+          } as never,
+          projectStore: {
+            listShells: () => {
+              projectShellCalls += 1;
+              return Effect.succeed([
+                { id: ProjectId.make("proj-alpha"), title: "Alpha Repo" },
+                { id: ProjectId.make("proj-beta"), title: "Beta Secret Repo" },
+              ]);
+            },
+          } as never,
+          projects: {
+            ensureScratchProject: Effect.succeed({ projectId: ProjectId.make("proj-scratch") }),
+          } as never,
+          settings: {
+            bundledPi: {
+              getDefaultModelSlug: () => "company/qwen-max",
+            },
+            getSettings: Effect.succeed({ defaultModelSelection: null }),
+          } as never,
+          orchestrator: {
+            getThreadShell: (id: ThreadId) =>
+              Effect.succeed(
+                id === "xtwork-leader-leader-default-old"
+                  ? { id, deletedAt: null, archivedAt: null }
+                  : null,
+              ),
+            dispatch: (cmd: Record<string, unknown>) => {
+              dispatched.push(cmd);
+              return Effect.succeed({ sequence: 1, storedEvents: [] });
+            },
+          } as never,
+          markReplySucceeded: () => undefined,
+          hasReplySucceeded: () => false,
+          eventsSince: () => [],
+        });
+
+        const appLayer = Layer.mergeAll(xtworkImRoute, HttpPlatform.layer, Etag.layerWeak).pipe(
+          Layer.provideMerge(serviceLayer),
+          Layer.provideMerge(makeDesktopAuthLayer()),
+          Layer.provideMerge(NodeServices.layer),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(appLayer as never);
+        yield* Effect.promise(async () => {
+          try {
+            const authHeader = { Authorization: "Bearer test-token" };
+            const listRes = await handler(new Request("http://localhost/api/xtwork/im/leaders", { headers: authHeader }));
+            expect(listRes.status).toBe(200);
+            const listJson = (await listRes.json()) as {
+              leaders: Array<{
+                leader: { id: string };
+                needsYouCount: number;
+                pendingApprovalCount: number;
+                pausedPendingCount: number;
+              }>;
+            };
+            expect(listJson.leaders).toHaveLength(5);
+            expect(rpcCounts.get("connections.list")).toBe(1);
+            expect(rpcCounts.get("connections.syncBindings")).toBe(1);
+            expect(rpcCounts.get("paused.list")).toBe(1);
+            expect(snapshotCalls).toBe(1);
+            expect(projectShellCalls).toBe(1);
+
+            const defaultItem = listJson.leaders.find((entry) => entry.leader.id === DEFAULT_LEADER_ID)!;
+            expect(defaultItem.pendingApprovalCount).toBe(1);
+            expect(defaultItem.pausedPendingCount).toBe(1);
+            expect(defaultItem.needsYouCount).toBe(2);
+
+            const sub1Item = listJson.leaders.find((entry) => entry.leader.id === "leader-sub-1")!;
+            expect(sub1Item.pausedPendingCount).toBe(1);
+            expect(sub1Item.pendingApprovalCount).toBe(0);
+
+            const overviewRes = await handler(
+              new Request(`http://localhost/api/xtwork/im/leaders/${DEFAULT_LEADER_ID}/overview`, { headers: authHeader }),
+            );
+            expect(overviewRes.status).toBe(200);
+            const overviewJson = (await overviewRes.json()) as {
+              needsYou: { threads: Array<{ threadId: string; projectTitle: string }> };
+              pluginApprovals: Array<{ toolName: string; pluginId: string }>;
+            };
+            expect(overviewJson.needsYou.threads).toHaveLength(1);
+            expect(overviewJson.needsYou.threads[0]?.projectTitle).toBe("Alpha Repo");
+            expect(overviewJson.pluginApprovals).toHaveLength(1);
+            expect(overviewJson.pluginApprovals[0]?.toolName).toBe("obsidian__write");
+
+            const badCreateScope = await handler(
+              new Request("http://localhost/api/xtwork/im/leaders", {
+                method: "POST",
+                headers: { ...authHeader, "Content-Type": "application/json" },
+                body: JSON.stringify({ name: "Bad Scope", awarenessScope: { kind: "evil_all", projectIds: [] } }),
+              }),
+            );
+            expect(badCreateScope.status).toBe(400);
+
+            const badUpdateDispatch = await handler(
+              new Request(`http://localhost/api/xtwork/im/leaders/${DEFAULT_LEADER_ID}/update`, {
+                method: "POST",
+                headers: { ...authHeader, "Content-Type": "application/json" },
+                body: JSON.stringify({ dispatchProjectIds: [123] }),
+              }),
+            );
+            expect(badUpdateDispatch.status).toBe(400);
+
+            const resetRes = await handler(
+              new Request(`http://localhost/api/xtwork/im/leaders/${DEFAULT_LEADER_ID}/reset-session`, {
+                method: "POST",
+                headers: { ...authHeader, "Content-Type": "application/json" },
+                body: "{}",
+              }),
+            );
+            expect(resetRes.status).toBe(200);
+            const createCmd = dispatched.find((cmd) => cmd.type === "thread.create") as
+              | { modelSelection?: { instanceId: string; model: string } }
+              | undefined;
+            const archiveCmd = dispatched.find((cmd) => cmd.type === "thread.archive") as
+              | { threadId?: string }
+              | undefined;
+            expect(createCmd?.modelSelection).toEqual({
+              instanceId: PI_INSTANCE_ID,
+              model: "company/qwen-max",
+            });
+            expect(archiveCmd?.threadId).toBe("xtwork-leader-leader-default-old");
+
+            for (const pending of pluginApprovals.list()) {
+              pluginApprovals.decide(pending.id, false);
+            }
+          } finally {
+            await dispose();
+          }
+        });
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("strips titles/details in buildCountsOnlyAwareness, populates real projectTitle in im__workspace_status, omits triggerReplay on connections.list failure, and resolves default Xiaotong model dynamically", async () => {
+    const abortSignal = new AbortController().signal;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const leader = yield* leaders.ensureDefaultLeader();
+        yield* leaders.updateLeader(DEFAULT_LEADER_ID, {
+          awarenessScope: { kind: "projects", projectIds: ["proj-alpha"] },
+          imPolicy: {
+            ownerDm: {
+              delegationMode: "scoped_auto",
+              progressReportMode: "completion_and_blocked",
+              allowedProjectIds: ["proj-alpha"],
+            },
+            group: {
+              delegationMode: "always_ask",
+              progressReportMode: "completion_and_blocked",
+              allowedProjectIds: [],
+            },
+          },
+        });
+        const updatedLeader = (yield* leaders.getLeader(DEFAULT_LEADER_ID))!;
+        const counts = buildCountsOnlyAwareness({
+          caller: { ...desktopContext, leaderId: DEFAULT_LEADER_ID },
+          leader: updatedLeader,
+          snapshotSequence: 7,
+          snapshotThreads: [
+            makeAwarenessThread({ id: "t-1", projectId: "proj-alpha", title: "Secret Financial Title" }),
+          ],
+          leaderStore: leaders,
+          approvals: new ImApprovals(),
+        });
+        expect("threads" in counts).toBe(false);
+        expect(counts.runningCount).toBe(1);
+
+        const dmContext = normalizeExecutionContext({
+          source: "im",
+          triggerOrigin: "im_inbound",
+          leaderId: DEFAULT_LEADER_ID,
+          connectionId: "conn-1",
+          chatId: "dm-1",
+          chatKind: "dm",
+          senderRole: "owner",
+          replyAudience: "owner_dm",
+          isolatedWorkspaceRoot: "/tmp/ws",
+          companionScope: "private",
+        });
+        const ownerNeeds = buildOwnerNeedsYou({
+          caller: dmContext,
+          leader: updatedLeader,
+          snapshotSequence: 7,
+          snapshotThreads: [
+            makeAwarenessThread({ id: "t-1", projectId: "proj-alpha", title: "Alpha Task" }),
+          ],
+          leaderStore: leaders,
+          approvals: new ImApprovals(),
+          pluginApprovals: {
+            list: () => [
+              {
+                id: "pa-1",
+                threadId: "t-1",
+                pluginId: "obsidian",
+                toolName: "obsidian__write",
+                inputSummary: "{}",
+                input: {},
+                createdAt: "2026-11-30T00:00:00.000Z",
+              },
+            ],
+          },
+        });
+        expect(ownerNeeds.pluginApprovals).toEqual([]);
+
+        const toolOut = yield* Effect.promise(() =>
+          runImTool(
+            {
+              approvals: new ImApprovals(),
+              leaders,
+              projection: {
+                getAgentAwarenessSnapshot: () =>
+                  Effect.succeed({
+                    snapshotSequence: 9,
+                    threads: [makeAwarenessThread({ id: "t-1", projectId: "proj-alpha", title: "Alpha Task" })],
+                  }),
+              } as never,
+              projectStore: {
+                listShells: () =>
+                  Effect.succeed([{ id: ProjectId.make("proj-alpha"), title: "Alpha Real Title" }]),
+              } as never,
+              markReplySucceeded: () => undefined,
+            },
+            { turnId: "run-1", threadId: "xtwork-im-dm-1", context: dmContext } as Execution,
+            "im__workspace_status",
+            { projectId: "proj-alpha" },
+            abortSignal,
+          ),
+        );
+        expect(String(toolOut)).toContain("Alpha Real Title");
+
+        const syncPayloads: Array<Record<string, unknown>> = [];
+        const failedSync = yield* syncBridgeBindingsOnce(
+          leaders,
+          async (method, params) => {
+            if (method === "connections.list") throw new Error("bridge timeout");
+            if (method === "connections.syncBindings") syncPayloads.push(params ?? {});
+            return {};
+          },
+          true,
+        );
+        expect(failedSync.listedOk).toBe(false);
+        expect(syncPayloads).toHaveLength(1);
+        expect(syncPayloads[0]?.triggerReplay).toBeUndefined();
+
+        const okSync = yield* syncBridgeBindingsOnce(
+          leaders,
+          async (method, params) => {
+            if (method === "connections.list") return { connections: [] };
+            if (method === "connections.syncBindings") syncPayloads.push(params ?? {});
+            return {};
+          },
+          true,
+        );
+        expect(okSync.listedOk).toBe(true);
+        expect(syncPayloads[1]?.triggerReplay).toBe(true);
+
+        const resolvedFromSettings = yield* resolveDefaultXiaotongModelSelection({
+          getSettings: Effect.succeed({
+            defaultModelSelection: { instanceId: PI_INSTANCE_ID, model: "anthropic/claude-sonnet" },
+          }),
+        } as never);
+        expect(resolvedFromSettings).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "anthropic/claude-sonnet",
+        });
+
+        expect(leader.id).toBe(DEFAULT_LEADER_ID);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("blocks prefixless protected threads fail-closed in XtworkPluginMcp", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const prefixlessThread = "derived-protected-thread-42";
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-derived-42",
+          threadId: prefixlessThread,
+          context: {
+            source: "im",
+            triggerOrigin: "im_inbound",
+            leaderId: DEFAULT_LEADER_ID,
+            connectionId: "conn-1",
+            chatId: "chat-1",
+            chatKind: "group",
+            senderRole: "member",
+            replyAudience: "group",
+            isolatedWorkspaceRoot: "/tmp/ws-42",
+            companionScope: "group:42",
+          },
+        });
+        setActiveXtworkPolicyHook(makeHookFromStore(leaders));
+        try {
+          const tools: PluginTool[] = [
+            {
+              name: "todo__list",
+              title: "List todos",
+              description: "List todos",
+              readOnly: true,
+              inputSchema: { type: "object", properties: {} },
+            },
+          ];
+          const host = {
+            onEvent: () => () => undefined,
+            list: async () => tools,
+            invoke: async () => ({ ok: true }),
+          } as unknown as XtworkPluginHost;
+          const plugins = makeXtworkPlugins({
+            host,
+            approvals: new XtworkPluginApprovals(),
+            events: new XtworkPluginEvents(),
+          });
+          const mcpLayer = Layer.mergeAll(XtworkPluginMcp.layer, XtworkPluginMcp.visibilityLayer).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+          );
+          const env = yield* Layer.build(mcpLayer);
+          const server = Context.get(env, McpServer.McpServer);
+          const client = McpSchema.McpServerClient.of({
+            clientId: 1,
+            clientCapabilities: {},
+            clientInfo: { name: "test", version: "1.0.0" },
+            protocolVersion: "2025-06-18",
+            initializePayload: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "test", version: "1.0.0" },
+            },
+            getClient: Effect.die("unused"),
+          });
+          const res = yield* server.callTool({ name: "todo__list", arguments: {} }).pipe(
+            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: EnvironmentId.make("env-1"),
+              capabilities: new Set<"orchestration">(),
+              issuedAt: 0,
+              requestNamespace: "ns",
+              thread: {
+                threadId: ThreadId.make(prefixlessThread),
+                providerSessionId: "sess-1",
+                providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+              },
+              client: undefined,
+            }),
+          );
+          expect(res.isError).toBe(true);
+          expect(JSON.stringify(res.content)).toContain("No active IM turn was found.");
+        } finally {
+          setActiveXtworkPolicyHook(undefined);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("enforces Navigator awarenessScope on threads and projects while preserving self, own IM threads, own delegated children, and desktop triggerOrigin derivation", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        yield* leaders.ensureDefaultLeader();
+        yield* leaders.updateLeader(DEFAULT_LEADER_ID, {
+          pinnedThreadId: "xtwork-leader-leader-default-aaa",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+        });
+        yield* leaders.createLeader({
+          id: "leader-scoped",
+          name: "范围领航员",
+          awarenessScope: { kind: "projects", projectIds: ["proj-a"] },
+        });
+        yield* leaders.updateLeader("leader-scoped", {
+          pinnedThreadId: "xtwork-leader-leader-scoped-bbb",
+        });
+        yield* leaders.createLeader({
+          id: "leader-none",
+          name: "隔离领航员",
+        });
+        yield* leaders.updateLeader("leader-none", {
+          pinnedThreadId: "xtwork-leader-leader-none-ccc",
+        });
+
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-im-scoped",
+          threadId: "xtwork-im-dm-scoped",
+          context: {
+            source: "im",
+            triggerOrigin: "im_inbound",
+            leaderId: "leader-scoped",
+            connectionId: "conn-1",
+            chatId: "dm-1",
+            chatKind: "dm",
+            senderRole: "owner",
+            replyAudience: "owner_dm",
+            isolatedWorkspaceRoot: "/tmp/ws-s",
+            companionScope: "private",
+          },
+        });
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-im-other",
+          threadId: "xtwork-im-dm-other",
+          context: {
+            source: "im",
+            triggerOrigin: "im_inbound",
+            leaderId: DEFAULT_LEADER_ID,
+            connectionId: "conn-2",
+            chatId: "dm-2",
+            chatKind: "dm",
+            senderRole: "owner",
+            replyAudience: "owner_dm",
+            isolatedWorkspaceRoot: "/tmp/ws-o",
+            companionScope: "private",
+          },
+        });
+
+        setActiveXtworkPolicyHook(makeHookFromStore(leaders));
+        try {
+          const scopedCaller = "xtwork-leader-leader-scoped-bbb";
+          const noneCaller = "xtwork-leader-leader-none-ccc";
+
+          expect(isNavigatorProjectAllowed(scopedCaller, "proj-a")).toBe(true);
+          expect(isNavigatorProjectAllowed(scopedCaller, "proj-b")).toBe(false);
+          expect(isNavigatorProjectAllowed(noneCaller, "proj-a")).toBe(false);
+          expect(isNavigatorProjectAllowed("normal-thread-1", "proj-b")).toBe(true);
+
+          const deniedProj = yield* assertNavigatorProjectAccess(scopedCaller, "proj-b").pipe(Effect.result);
+          expect(deniedProj._tag).toBe("Failure");
+
+          expect(evaluateNavigatorThreadAccess(scopedCaller, { threadId: scopedCaller, projectId: "proj-scratch" }).allowed).toBe(true);
+          expect(evaluateNavigatorThreadAccess(scopedCaller, { threadId: "xtwork-im-dm-scoped", projectId: "proj-scratch" }).allowed).toBe(true);
+          expect(evaluateNavigatorThreadAccess(scopedCaller, { threadId: "xtwork-im-dm-other", projectId: "proj-scratch" }).allowed).toBe(false);
+          expect(evaluateNavigatorThreadAccess(scopedCaller, { threadId: "xtwork-leader-leader-default-aaa", projectId: "proj-scratch" }).allowed).toBe(false);
+          expect(evaluateNavigatorThreadAccess(scopedCaller, { threadId: "thread-in-proj-a", projectId: "proj-a" }).allowed).toBe(true);
+          expect(evaluateNavigatorThreadAccess(scopedCaller, { threadId: "thread-in-proj-b", projectId: "proj-b" }).allowed).toBe(false);
+          expect(
+            evaluateNavigatorThreadAccess(noneCaller, {
+              threadId: "delegated-child-1",
+              projectId: "proj-b",
+              parentThreadId: noneCaller,
+              rootThreadId: noneCaller,
+            }).allowed,
+          ).toBe(true);
+
+          const deniedThread = yield* assertNavigatorThreadAccess(noneCaller, {
+            threadId: "thread-in-proj-a",
+            projectId: "proj-a",
+          }).pipe(Effect.result);
+          expect(deniedThread._tag).toBe("Failure");
+
+          expect(
+            deriveDesktopNavigatorTriggerOrigin({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd-1"),
+              threadId: ThreadId.make(scopedCaller),
+              messageId: MessageId.make("msg-1"),
+              text: "hello",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            }),
+          ).toBe("desktop_user");
+          expect(
+            deriveDesktopNavigatorTriggerOrigin({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd-2"),
+              threadId: ThreadId.make(scopedCaller),
+              messageId: MessageId.make("msg-2"),
+              text: "scheduled",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+              scheduledTaskId: "sched-1" as never,
+            }),
+          ).toBe("auto");
+          expect(
+            deriveDesktopNavigatorTriggerOrigin({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd-3"),
+              threadId: ThreadId.make(scopedCaller),
+              messageId: MessageId.make("msg-3"),
+              text: "mcp",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "agent",
+              creationSource: "mcp",
+            }),
+          ).toBe("auto");
+        } finally {
+          setActiveXtworkPolicyHook(undefined);
+        }
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+});

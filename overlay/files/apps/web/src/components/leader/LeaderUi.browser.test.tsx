@@ -1591,3 +1591,155 @@ it("keeps AppRouteModal and its Close button below Windows MyGo titlebar via bot
     root.style.removeProperty("--mygo-titlebar-controls-bottom");
   }
 });
+
+it("supports optional project checkboxes in quick-create, pluginApprovals and none empty state in Needs You, and skips redundant GET leaders on steady-state polls", async () => {
+  stubDesktopBridge();
+  const createdPayloads: Record<string, unknown>[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/api/xtwork/im/leaders") && init?.method === "POST") {
+        createdPayloads.push(body ?? {});
+        return json({ leader: secondLeaderItem.leader });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders")) {
+        return json({ leaders: [sampleLeaderItem] });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/leader-eng/open-thread")) {
+        return json({ threadId: "xtwork-leader-leader-eng-xyz789" });
+      }
+      return json({});
+    }),
+  );
+
+  await page.viewport(1280, 900);
+  {
+    await using _sidebar = await render(
+      <LeaderSidebarSlot
+        availableProjects={[
+          { id: "proj-alpha", title: "Alpha Repo" },
+          { id: "proj-beta", title: "Beta Repo" },
+        ]}
+        onOpenThread={() => undefined}
+      />,
+      { router: "/" },
+    );
+    await expect.element(page.getByTestId("leader-sidebar-slot")).toBeVisible();
+    await page.getByTestId("leader-create-trigger").click();
+    await expect.element(page.getByTestId("leader-create-projects")).toBeVisible();
+    await page.getByTestId("leader-create-name").fill("隔离助手");
+    await page.getByRole("button", { name: "创建", exact: true }).click();
+    await vi.waitFor(() => {
+      expect(createdPayloads).toHaveLength(1);
+      expect(createdPayloads[0]?.awarenessScope).toEqual({ kind: "none", projectIds: [] });
+    });
+
+    await page.getByTestId("leader-create-trigger").click();
+    await page.getByTestId("leader-create-name").fill("项目助手");
+    await page.getByTestId("leader-create-project-proj-alpha").click();
+    await page.getByRole("button", { name: "创建", exact: true }).click();
+    await vi.waitFor(() => {
+      expect(createdPayloads).toHaveLength(2);
+      expect(createdPayloads[1]?.awarenessScope).toEqual({ kind: "projects", projectIds: ["proj-alpha"] });
+    });
+  }
+
+  let leadersGets = 0;
+  let overviewGets = 0;
+  const pluginDecisions: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const noneLeader: LeaderListItem = {
+    ...secondLeaderItem,
+    leader: {
+      ...secondLeaderItem.leader,
+      pinnedThreadId: "xtwork-leader-leader-eng-none1",
+      awarenessScope: { kind: "none", projectIds: [] },
+    },
+  };
+  let remainingPluginApprovals = [
+    {
+      id: "pa-obs-1",
+      threadId: "xtwork-leader-leader-eng-none1",
+      pluginId: "obsidian",
+      toolName: "obsidian__write",
+      inputSummary: '{"path":"daily.md"}',
+      createdAt: "2026-11-30T10:00:00.000Z",
+    },
+  ];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.includes("/api/xtwork/plugins/approvals/pa-obs-1/decide")) {
+        pluginDecisions.push({ url, body: body ?? {} });
+        remainingPluginApprovals = [];
+        return json({ decided: true });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders")) {
+        leadersGets += 1;
+        return json({ leaders: [noneLeader] });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/leader-eng/overview")) {
+        overviewGets += 1;
+        return json({
+          leader: noneLeader.leader,
+          bindings: [],
+          boundPlatforms: [],
+          connections: [],
+          pausedPending: [],
+          needsYou: {
+            snapshotSequence: 5,
+            needsYouCount: 0,
+            runningCount: 0,
+            completedCount: 0,
+            failedCount: 0,
+            pendingApprovalCount: remainingPluginApprovals.length,
+            threads: [],
+          },
+          approvals: [],
+          pluginApprovals: remainingPluginApprovals,
+        });
+      }
+      return json({});
+    }),
+  );
+
+  await using _bar = await render(
+    <LeaderSupervisoryBar
+      threadId="xtwork-leader-leader-eng-none1"
+      environmentId={EnvironmentId.make("local")}
+      availableProjects={[{ id: "proj-alpha", title: "Alpha Repo" }]}
+    />,
+    { router: "/local/xtwork-leader-leader-eng-none1" },
+  );
+  await expect.element(page.getByTestId("leader-supervisory-bar")).toBeVisible();
+  expect(leadersGets).toBe(1);
+  expect(overviewGets).toBe(1);
+
+  await new Promise((resolve) => setTimeout(resolve, 2700));
+  expect(overviewGets).toBeGreaterThanOrEqual(2);
+  expect(leadersGets).toBe(1);
+
+  await page.getByRole("button", { name: "Needs You (1)" }).click();
+  await expect.element(page.getByTestId("leader-plugin-approvals")).toBeVisible();
+  await expect.element(page.getByTestId("leader-needs-you-empty-none")).toBeVisible();
+
+  await page.getByTestId("leader-plugin-approval-pa-obs-1").getByRole("button", { name: "允许一次" }).click();
+  await vi.waitFor(() => {
+    expect(pluginDecisions).toHaveLength(1);
+    expect(pluginDecisions[0]?.body).toEqual({
+      approved: true,
+      threadId: "xtwork-leader-leader-eng-none1",
+    });
+  });
+
+  await page.getByTestId("leader-needs-you-configure-scope").click();
+  await expect.element(page.getByTestId("leader-config-panel")).toBeVisible();
+});
+

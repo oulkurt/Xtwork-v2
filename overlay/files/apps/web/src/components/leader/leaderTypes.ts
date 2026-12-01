@@ -83,6 +83,7 @@ export interface LeaderProfile {
   readonly status: "active" | "paused" | "archived";
   readonly pinnedThreadId: string | null;
   readonly awarenessScope: LeaderAwarenessScope;
+  readonly dispatchProjectIds?: readonly string[];
   readonly ownerDmDesktopGrants: readonly string[];
   readonly imPolicy?: ImDelegationPolicy;
   readonly createdAt: number;
@@ -161,6 +162,16 @@ export interface LeaderApprovalItem {
   readonly contentPreview?: string;
 }
 
+export interface LeaderPluginApprovalItem {
+  readonly id: string;
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly pluginId: string;
+  readonly toolName: string;
+  readonly inputSummary: string;
+  readonly createdAt: string;
+}
+
 export interface LeaderPausedItem {
   readonly id: string;
   readonly connectionId: string;
@@ -197,6 +208,7 @@ export interface LeaderOverview {
     readonly threads: readonly LeaderScopedThread[];
   };
   readonly approvals: readonly LeaderApprovalItem[];
+  readonly pluginApprovals?: readonly LeaderPluginApprovalItem[];
 }
 
 export function navigatorChannelLabel(platform: RemoteImChannel, lang: NavigatorLang): string {
