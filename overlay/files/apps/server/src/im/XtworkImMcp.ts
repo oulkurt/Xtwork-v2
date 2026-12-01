@@ -42,7 +42,7 @@ const schemas = {
 } as const;
 
 type ToolName = keyof typeof schemas;
-type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "leaders" | "projection" | "markReplySucceeded">;
+type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "leaders" | "projection" | "projectStore" | "markReplySucceeded">;
 type ImExecution = NonNullable<Effect.Success<ReturnType<NonNullable<XtworkIm["Service"]["dispatch"]>["resolveExecution"]>>>;
 const readOnly = new Set<ToolName>(["im__read", "im__search", "im__contact_list", "im__memory_read", "im__workspace_status"]);
 const rpcMethods = {
@@ -108,6 +108,14 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
     const snapshot = service.projection
       ? await Effect.runPromise(service.projection.getAgentAwarenessSnapshot())
       : { snapshotSequence: 0, threads: [] };
+    const projectTitleById = service.projectStore
+      ? await Effect.runPromise(
+          service.projectStore.listShells().pipe(
+            Effect.map((shells) => new Map<string, string>(shells.map((shell) => [shell.id, shell.title]))),
+            Effect.orElseSucceed(() => new Map<string, string>()),
+          ),
+        )
+      : undefined;
     const leader = service.leaders.getLeaderSync(leaderId);
     if (!leader || leader.status === "archived") {
       throw new Error("Navigator is unavailable.");
@@ -148,6 +156,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
         leader: effectiveLeader,
         snapshotSequence: snapshot.snapshotSequence,
         snapshotThreads: snapshot.threads,
+        ...(projectTitleById ? { projectTitleById } : {}),
         leaderStore: service.leaders,
         approvals: service.approvals,
       });
@@ -168,6 +177,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       leader,
       snapshotSequence: snapshot.snapshotSequence,
       snapshotThreads: snapshot.threads,
+      ...(projectTitleById ? { projectTitleById } : {}),
       leaderStore: service.leaders,
       approvals: service.approvals,
     });

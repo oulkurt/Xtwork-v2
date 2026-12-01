@@ -12,12 +12,14 @@ import * as Semaphore from "effect/Semaphore";
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { randomUUID } from "node:crypto";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
+import type { XtworkPluginApprovals } from "../mcp/XtworkPluginApprovals.ts";
+import { XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { forkParked } from "../serverActivation.ts";
-import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
-import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { bridgeOptions, type BridgePayload, isRecord, XtworkImBridgeHost } from "./XtworkImBridgeHost.ts";
 import { activeStatuses, decodeInbound, isTerminal, makeDispatcher, type ImDispatcher } from "./XtworkImDispatch.ts";
 import { MAX_COMPANION_FILE_BYTES, XtworkImMemory, memoryScope } from "./XtworkImMemory.ts";
@@ -26,23 +28,35 @@ import {
   containsLeaderArchivedError,
   containsLeaderPausedError,
   desktopContext,
+  extractLeaderIdFromDesktopThread,
   hashArgs,
   imError,
   ImApprovals,
   isImThread,
   normalizeExecutionContext,
+  parseAwarenessScopeStrict,
+  parseDispatchProjectIdsStrict,
   resolveProgressReportMode,
   sanitizeImDelegationPolicy,
   untrustedEnvelope,
-  type AwarenessScope,
   type ImDelegationPolicy,
   type ImError,
   type ImProgressReportMode,
   type ReplyAudience,
+  type TriggerOrigin,
   type TurnExecutionContext,
 } from "./XtworkImSecurity.ts";
-import { makeLeaderStore, sanitizeBindingPlatform, type LeaderStore, type PersistedRunPolicy, type ProviderPolicyState } from "./XtworkLeaderStore.ts";
+import {
+  makeLeaderStore,
+  sanitizeBindingPlatform,
+  type LeaderBindingRecord,
+  type LeaderRecord,
+  type LeaderStore,
+  type PersistedRunPolicy,
+  type ProviderPolicyState,
+} from "./XtworkLeaderStore.ts";
 import { buildOwnerNeedsYou, redactDiagnosticText } from "./XtworkLeaderAwareness.ts";
+import { resolveDefaultXiaotongModelSelection } from "./XtworkNavigatorScope.ts";
 
 export interface XtworkPolicyHook {
   readonly isProtectedThread: (threadId: string | undefined) => boolean;
@@ -64,6 +78,13 @@ export interface XtworkPolicyHook {
     policyDigest: string,
   ) => Effect.Effect<void, ImError>;
   readonly getProtectedContext: (threadId: string | undefined) => TurnExecutionContext | undefined;
+  readonly findLeaderByDesktopThread?: (threadId: string) => LeaderRecord | undefined;
+  readonly resolveRunTriggerOrigin?: (threadId: string, runId?: string | null) => TriggerOrigin | null;
+  readonly persistDesktopRunPolicy?: (input: {
+    readonly commandId: string;
+    readonly threadId: string;
+    readonly triggerOrigin: TriggerOrigin;
+  }) => Effect.Effect<PersistedRunPolicy, ImError>;
 }
 
 let activePolicyHook: XtworkPolicyHook | undefined;
@@ -76,6 +97,33 @@ export function isProtectedXtworkThread(threadId: string | undefined): boolean {
   if (!threadId) return false;
   if (activePolicyHook) return activePolicyHook.isProtectedThread(threadId);
   return isImThread(threadId);
+}
+
+export function getXtworkProtectedContext(threadId: string | undefined): TurnExecutionContext | undefined {
+  if (!threadId) return undefined;
+  return activePolicyHook?.getProtectedContext(threadId);
+}
+
+export function findXtworkLeaderByDesktopThread(threadId: string): LeaderRecord | undefined {
+  return activePolicyHook?.findLeaderByDesktopThread?.(threadId);
+}
+
+export function resolveXtworkRunTriggerOrigin(threadId: string, runId?: string | null): TriggerOrigin | null {
+  if (activePolicyHook?.resolveRunTriggerOrigin) {
+    return activePolicyHook.resolveRunTriggerOrigin(threadId, runId);
+  }
+  return isProtectedXtworkThread(threadId) ? "im_inbound" : null;
+}
+
+export function persistXtworkDesktopRunPolicy(input: {
+  readonly commandId: string;
+  readonly threadId: string;
+  readonly triggerOrigin: TriggerOrigin;
+}): Effect.Effect<PersistedRunPolicy | undefined, ImError> {
+  if (activePolicyHook?.persistDesktopRunPolicy) {
+    return activePolicyHook.persistDesktopRunPolicy(input);
+  }
+  return Effect.undefined;
 }
 
 export function resolveXtworkProviderPolicy(
@@ -126,8 +174,11 @@ interface ImService {
   readonly dispatch?: ImDispatcher;
   readonly leaders?: LeaderStore;
   readonly projection?: ProjectionStoreV2["Service"];
+  readonly projectStore?: ProjectStoreV2["Service"];
   readonly orchestrator?: OrchestratorV2["Service"];
   readonly projects?: ManagedProjectFolders["Service"];
+  readonly settings?: ServerSettingsService["Service"];
+  readonly pluginApprovals?: Pick<XtworkPluginApprovals, "list">;
   readonly approvals: ImApprovals;
   readonly pendingBindingSyncs?: Map<string, string>;
   readonly markReplySucceeded: (turnId: string) => void;
@@ -649,14 +700,80 @@ const makeDeliveryWorker = (
   }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced("1 second")));
 };
 
+export const syncBridgeBindingsOnce = Effect.fnUntraced(function* (
+  leaders: LeaderStore,
+  callRaw: (method: string, params?: BridgePayload, signal?: AbortSignal) => Promise<unknown>,
+  triggerReplay = false,
+) {
+  const defaultLdr = yield* leaders.ensureDefaultLeader();
+  const allLeaders = yield* leaders.listLeaders();
+  const leaderById = new Map(allLeaders.map((l) => [l.id, l]));
+  const leaderPauseGenerations = Object.fromEntries(allLeaders.map((l) => [l.id, l.pauseGeneration]));
+  const leaderPausedById = Object.fromEntries(allLeaders.map((l) => [l.id, l.status === "paused"]));
+  const leaderPauseVersions = Object.fromEntries(allLeaders.map((l) => [l.id, l.pauseVersion]));
+  const leaderStates = Object.fromEntries(
+    allLeaders.map((l) => [
+      l.id,
+      { paused: l.status === "paused", pauseGeneration: l.pauseGeneration, pauseVersion: l.pauseVersion },
+    ]),
+  );
+  const listedRes = yield* tryWork((signal) => callRaw("connections.list", {}, signal)).pipe(Effect.result);
+  const listedOk =
+    listedRes._tag === "Success" &&
+    isRecord(listedRes.success) &&
+    Array.isArray(listedRes.success.connections);
+  const listed = listedOk ? (listedRes.success.connections as unknown[]) : [];
+  const bindingsPayload: Array<Record<string, unknown>> = [];
+  for (const conn of listed) {
+    if (!isRecord(conn) || typeof conn.id !== "string") continue;
+    const connPlatform = sanitizeBindingPlatform(conn.platform) ?? undefined;
+    const claimed = isConnectionClaimed(conn);
+    const binding = yield* leaders
+      .ensureBinding(conn.id, DEFAULT_LEADER_ID, connPlatform, claimed)
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (!binding) continue;
+    const leaderRecord = leaderById.get(binding.leaderId);
+    const leaderPaused = leaderRecord?.status === "paused";
+    bindingsPayload.push({
+      connectionId: conn.id,
+      leaderId: binding.leaderId,
+      bindingId: binding.bindingId,
+      bindingEpoch: binding.epoch,
+      leaderPaused,
+      pauseGeneration: leaderRecord?.pauseGeneration ?? 0,
+      pauseVersion: leaderRecord?.pauseVersion ?? 0,
+    });
+  }
+  yield* tryWork((signal) =>
+    callRaw(
+      "connections.syncBindings",
+      {
+        bindings: bindingsPayload,
+        leaderStates,
+        leaderPauseGenerations,
+        leaderPausedById,
+        leaderPauseVersions,
+        defaultLeaderPaused: defaultLdr.status === "paused",
+        defaultLeaderPauseGeneration: defaultLdr.pauseGeneration,
+        defaultLeaderPauseVersion: defaultLdr.pauseVersion,
+        ...(triggerReplay && listedOk ? { triggerReplay: true } : {}),
+      },
+      signal,
+    ),
+  ).pipe(Effect.ignore);
+  return { listedOk, syncedCount: bindingsPayload.length };
+});
+
 export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   const approvals = new ImApprovals();
   const pendingBindingSyncs = new Map<string, string>();
   const events: BridgeEvent[] = [];
   const repliedTurns = new Set<string>();
   const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
+  const projectStore = Option.getOrUndefined(yield* Effect.serviceOption(ProjectStoreV2));
   const orchestrator = Option.getOrUndefined(yield* Effect.serviceOption(OrchestratorV2));
   const projects = Option.getOrUndefined(yield* Effect.serviceOption(ManagedProjectFolders));
+  const settings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
   const leaders = yield* makeLeaderStore().pipe(Effect.orElseSucceed(() => undefined));
 
   if (leaders) {
@@ -670,6 +787,19 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
       recordNativeThreadPolicy: (threadId, nativeThreadId, policyDigest) =>
         leaders.recordNativeThreadPolicy(threadId, nativeThreadId, policyDigest).pipe(Effect.mapError(imError)),
       getProtectedContext: leaders.getProtectedContextSync,
+      findLeaderByDesktopThread: leaders.findLeaderByDesktopThreadSync,
+      resolveRunTriggerOrigin: leaders.resolveRunTriggerOriginSync,
+      persistDesktopRunPolicy: ({ commandId, threadId, triggerOrigin }) => {
+        const leader = leaders.findLeaderByDesktopThreadSync(threadId);
+        const leaderId = leader?.id ?? extractLeaderIdFromDesktopThread(threadId) ?? DEFAULT_LEADER_ID;
+        return leaders
+          .persistPolicyBeforeLaunch({
+            commandId,
+            threadId,
+            context: { ...desktopContext, leaderId, triggerOrigin },
+          })
+          .pipe(Effect.mapError(imError));
+      },
     };
     yield* Effect.acquireRelease(
       Effect.sync(() => {
@@ -688,8 +818,10 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     pendingBindingSyncs,
     ...(leaders ? { leaders } : {}),
     ...(projection ? { projection } : {}),
+    ...(projectStore ? { projectStore } : {}),
     ...(orchestrator ? { orchestrator } : {}),
     ...(projects ? { projects } : {}),
+    ...(settings ? { settings } : {}),
     markReplySucceeded: (turnId: string) => { repliedTurns.add(turnId); },
     hasReplySucceeded: (turnId: string) => repliedTurns.has(turnId),
     eventsSince: (after: number) => events.filter((item) => item.sequence > after),
@@ -711,65 +843,6 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   const queue = yield* Queue.unbounded<BridgeEvent>();
   const epoch = (yield* Clock.currentTimeMillis) * 1000;
   let sequence = epoch;
-  const syncBridgeBindings = Effect.fnUntraced(function* (
-    callRaw: (method: string, params?: BridgePayload, signal?: AbortSignal) => Promise<unknown>,
-    triggerReplay = false,
-  ) {
-    const defaultLdr = yield* leaders.ensureDefaultLeader();
-    const allLeaders = yield* leaders.listLeaders();
-    const leaderById = new Map(allLeaders.map((l) => [l.id, l]));
-    const leaderPauseGenerations = Object.fromEntries(allLeaders.map((l) => [l.id, l.pauseGeneration]));
-    const leaderPausedById = Object.fromEntries(allLeaders.map((l) => [l.id, l.status === "paused"]));
-    const leaderPauseVersions = Object.fromEntries(allLeaders.map((l) => [l.id, l.pauseVersion]));
-    const leaderStates = Object.fromEntries(
-      allLeaders.map((l) => [
-        l.id,
-        { paused: l.status === "paused", pauseGeneration: l.pauseGeneration, pauseVersion: l.pauseVersion },
-      ]),
-    );
-    const listed = yield* tryWork((signal) => callRaw("connections.list", {}, signal)).pipe(
-      Effect.map((val) => (isRecord(val) && Array.isArray(val.connections) ? val.connections : [])),
-      Effect.orElseSucceed(() => []),
-    );
-    const bindingsPayload: Array<Record<string, unknown>> = [];
-    for (const conn of listed) {
-      if (!isRecord(conn) || typeof conn.id !== "string") continue;
-      const connPlatform = sanitizeBindingPlatform(conn.platform) ?? undefined;
-      const claimed = isConnectionClaimed(conn);
-      const binding = yield* leaders
-        .ensureBinding(conn.id, DEFAULT_LEADER_ID, connPlatform, claimed)
-        .pipe(Effect.orElseSucceed(() => undefined));
-      if (!binding) continue;
-      const leaderRecord = leaderById.get(binding.leaderId);
-      const leaderPaused = leaderRecord?.status === "paused";
-      bindingsPayload.push({
-        connectionId: conn.id,
-        leaderId: binding.leaderId,
-        bindingId: binding.bindingId,
-        bindingEpoch: binding.epoch,
-        leaderPaused,
-        pauseGeneration: leaderRecord?.pauseGeneration ?? 0,
-        pauseVersion: leaderRecord?.pauseVersion ?? 0,
-      });
-    }
-    yield* tryWork((signal) =>
-      callRaw(
-        "connections.syncBindings",
-        {
-          bindings: bindingsPayload,
-          leaderStates,
-          leaderPauseGenerations,
-          leaderPausedById,
-          leaderPauseVersions,
-          defaultLeaderPaused: defaultLdr.status === "paused",
-          defaultLeaderPauseGeneration: defaultLdr.pauseGeneration,
-          defaultLeaderPauseVersion: defaultLdr.pauseVersion,
-          ...(triggerReplay ? { triggerReplay: true } : {}),
-        },
-        signal,
-      ),
-    ).pipe(Effect.ignore);
-  });
 
   const runSync = Effect.runPromiseWith(yield* Effect.context<never>());
   const host = yield* Effect.acquireRelease(
@@ -787,7 +860,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           }
         },
         async (callRaw) => {
-          await runSync(syncBridgeBindings(callRaw, true));
+          await runSync(syncBridgeBindingsOnce(leaders, callRaw, true));
         },
       );
       host.start();
@@ -826,6 +899,14 @@ const response = (value: unknown, status = 200) =>
   HttpServerResponse.jsonUnsafe(value ?? {}, { status, headers: { "cache-control": "no-store" } });
 const failure = (error: string, status: number) => response({ error }, status);
 
+const loadProjectTitleById = (projectStore?: ProjectStoreV2["Service"]) =>
+  projectStore
+    ? projectStore.listShells().pipe(
+        Effect.map((shells) => new Map<string, string>(shells.map((shell) => [shell.id, shell.title]))),
+        Effect.orElseSucceed(() => new Map<string, string>()),
+      )
+    : Effect.succeed(new Map<string, string>());
+
 const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
   service: ImService,
   leaderId: string,
@@ -836,15 +917,20 @@ const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
   }
   const leader = yield* service.leaders.getLeader(leaderId);
   if (!leader || leader.status === "archived") return yield* imError("Leader not found.");
-  if (!forceNew && leader.pinnedThreadId) {
+  let previousActiveThreadId: ThreadId | undefined;
+  if (leader.pinnedThreadId) {
     const existing = yield* service.orchestrator.getThreadShell(ThreadId.make(leader.pinnedThreadId)).pipe(
       Effect.orElseSucceed(() => null),
     );
     if (existing !== null && existing.deletedAt === null && existing.archivedAt === null) {
-      return { leader, threadId: leader.pinnedThreadId };
+      if (!forceNew) {
+        return { leader, threadId: leader.pinnedThreadId };
+      }
+      previousActiveThreadId = ThreadId.make(leader.pinnedThreadId);
     }
   }
   const { projectId } = yield* service.projects.ensureScratchProject;
+  const modelSelection = yield* resolveDefaultXiaotongModelSelection(service.settings);
   const threadId = ThreadId.make(`xtwork-leader-${leader.id}-${randomUUID().slice(0, 8)}`);
   const commandId = CommandId.make(`leader-thread:${leader.id}:${Date.now()}:${randomUUID().slice(0, 6)}`);
   yield* service.orchestrator.dispatch({
@@ -853,7 +939,7 @@ const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
     threadId,
     projectId,
     title: leader.name,
-    modelSelection: { instanceId: PI_INSTANCE_ID, model: `${MODEL_PROVIDER}/${STANDARD_MODEL}` },
+    modelSelection,
     worktreePath: null,
     branch: null,
     runtimeMode: "approval-required",
@@ -862,24 +948,36 @@ const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
     creationSource: "server",
   });
   const updated = (yield* service.leaders.updateLeader(leader.id, { pinnedThreadId: threadId })) ?? leader;
+  if (forceNew && previousActiveThreadId !== undefined) {
+    yield* service.orchestrator
+      .dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make(`leader-archive:${leader.id}:${Date.now()}:${randomUUID().slice(0, 6)}`),
+        threadId: previousActiveThreadId,
+      })
+      .pipe(Effect.ignore);
+  }
   return { leader: updated, threadId };
 });
 
-const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, leaderId: string) {
-  if (!service.leaders) return yield* imError("Leader service is unavailable.");
-  const leader =
-    (yield* service.leaders.getLeader(leaderId)) ??
-    (leaderId === DEFAULT_LEADER_ID ? yield* service.leaders.ensureDefaultLeader() : undefined);
-  if (!leader) return yield* imError("Leader not found.");
-  const bindings = yield* service.leaders.listBindings(leader.id);
+interface ConnectionSyncState {
+  readonly rawConnections: readonly unknown[];
+  readonly confirmedByConnId: ReadonlyMap<string, Record<string, unknown>>;
+  readonly syncSucceeded: boolean;
+  readonly syncAttemptPauseVersionByConn: ReadonlyMap<string, number>;
+}
+
+const syncConnectionsWithLeaders = Effect.fnUntraced(function* (
+  service: ImService,
+  allLeaders: readonly LeaderRecord[],
+): Effect.fn.Return<ConnectionSyncState> {
+  const leadersStore = service.leaders!;
   const rawConnections = service.host?.available
     ? yield* call(service.host, "connections.list", {}).pipe(
         Effect.map((val) => (isRecord(val) && Array.isArray(val.connections) ? val.connections : [])),
         Effect.orElseSucceed(() => []),
       )
     : [];
-  // Ensure every active bridge connection has a Leader binding & synced pause state (S4/S6).
-  const allLeaders = yield* service.leaders.listLeaders();
   const leaderById = new Map(allLeaders.map((l) => [l.id, l]));
   const leaderPauseGenerations = Object.fromEntries(allLeaders.map((l) => [l.id, l.pauseGeneration]));
   const leaderPausedById = Object.fromEntries(allLeaders.map((l) => [l.id, l.status === "paused"]));
@@ -896,11 +994,11 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
     if (isRecord(conn) && typeof conn.id === "string") {
       const connPlatform = sanitizeBindingPlatform(conn.platform) ?? undefined;
       const claimed = isConnectionClaimed(conn);
-      const binding = yield* service.leaders.ensureBinding(conn.id, DEFAULT_LEADER_ID, connPlatform, claimed).pipe(
+      const binding = yield* leadersStore.ensureBinding(conn.id, DEFAULT_LEADER_ID, connPlatform, claimed).pipe(
         Effect.orElseSucceed(() => undefined),
       );
       if (binding && ((connPlatform && binding.platform !== connPlatform) || (claimed && !binding.claimed))) {
-        yield* service.leaders
+        yield* leadersStore
           .recordBindingPlatform(conn.id, connPlatform ?? binding.platform ?? "", claimed)
           .pipe(Effect.ignore);
       }
@@ -944,32 +1042,27 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
       confirmedByConnId = extractConfirmedBindings(syncRes.success);
     }
   }
-  const pausedPending = service.host?.available
-    ? yield* call(service.host, "paused.list", { leaderId: leader.id }).pipe(
-        Effect.map((val) => (isRecord(val) && Array.isArray(val.items) ? val.items : [])),
-        Effect.orElseSucceed(() => []),
-      )
-    : [];
+  return { rawConnections, confirmedByConnId, syncSucceeded, syncAttemptPauseVersionByConn };
+});
 
-  const snapshot = service.projection
-    ? yield* service.projection.getAgentAwarenessSnapshot().pipe(
-        Effect.orElseSucceed(() => ({ snapshotSequence: 0, threads: [] })),
-      )
-    : { snapshotSequence: 0, threads: [] };
-
-  const latestLeader = (yield* service.leaders.getLeader(leader.id)) ?? leader;
-  const refreshedBindings = yield* service.leaders.listBindings(latestLeader.id);
+const resolveLeaderConnections = (
+  service: ImService,
+  leader: LeaderRecord,
+  latestLeader: LeaderRecord,
+  refreshedBindings: readonly LeaderBindingRecord[],
+  syncState: ConnectionSyncState,
+) => {
   const bindingByConnId = new Map(refreshedBindings.map((b) => [b.connectionId, b]));
-  const connections = yield* Effect.forEach(
-    rawConnections.filter((conn) => isRecord(conn) && typeof conn.id === "string" && bindingByConnId.has(conn.id)),
+  return Effect.forEach(
+    syncState.rawConnections.filter((conn) => isRecord(conn) && typeof conn.id === "string" && bindingByConnId.has(conn.id)),
     (conn) => {
       if (!isRecord(conn) || typeof conn.id !== "string") return Effect.succeed(conn);
       const b = bindingByConnId.get(conn.id);
       if (!b) return Effect.succeed(conn);
-      const freshConn = confirmedByConnId.get(conn.id) ?? conn;
-      const syncedInThisCall = syncSucceeded && confirmedByConnId.has(conn.id);
+      const freshConn = syncState.confirmedByConnId.get(conn.id) ?? conn;
+      const syncedInThisCall = syncState.syncSucceeded && syncState.confirmedByConnId.has(conn.id);
       const confirmedPauseVersion = syncedInThisCall
-        ? (syncAttemptPauseVersionByConn.get(conn.id) ?? leader.pauseVersion)
+        ? (syncState.syncAttemptPauseVersionByConn.get(conn.id) ?? leader.pauseVersion)
         : leader.pauseVersion;
       const hasUnconfirmedPending = !syncedInThisCall && service.pendingBindingSyncs?.has(conn.id) === true;
       const tupleMatches =
@@ -1002,14 +1095,46 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
       );
     },
   );
+};
+
+const fetchLeaderOverview = Effect.fnUntraced(function* (
+  service: ImService,
+  leaderId: string,
+  pluginApprovals?: Pick<XtworkPluginApprovals, "list">,
+) {
+  if (!service.leaders) return yield* imError("Leader service is unavailable.");
+  const leader =
+    (yield* service.leaders.getLeader(leaderId)) ??
+    (leaderId === DEFAULT_LEADER_ID ? yield* service.leaders.ensureDefaultLeader() : undefined);
+  if (!leader) return yield* imError("Leader not found.");
+  const allLeaders = yield* service.leaders.listLeaders();
+  const syncState = yield* syncConnectionsWithLeaders(service, allLeaders);
+  const pausedPending = service.host?.available
+    ? yield* call(service.host, "paused.list", { leaderId: leader.id }).pipe(
+        Effect.map((val) => (isRecord(val) && Array.isArray(val.items) ? val.items : [])),
+        Effect.orElseSucceed(() => []),
+      )
+    : [];
+  const snapshot = service.projection
+    ? yield* service.projection.getAgentAwarenessSnapshot().pipe(
+        Effect.orElseSucceed(() => ({ snapshotSequence: 0, threads: [] })),
+      )
+    : { snapshotSequence: 0, threads: [] };
+  const projectTitleById = yield* loadProjectTitleById(service.projectStore);
+
+  const latestLeader = (yield* service.leaders.getLeader(leader.id)) ?? leader;
+  const refreshedBindings = yield* service.leaders.listBindings(latestLeader.id);
+  const connections = yield* resolveLeaderConnections(service, leader, latestLeader, refreshedBindings, syncState);
 
   const ownerNeedsYou = buildOwnerNeedsYou({
     caller: { ...desktopContext, leaderId: latestLeader.id },
     leader: latestLeader,
     snapshotSequence: snapshot.snapshotSequence,
     snapshotThreads: snapshot.threads,
+    projectTitleById,
     leaderStore: service.leaders,
     approvals: service.approvals,
+    pluginApprovals,
   });
 
   const boundPlatforms = yield* service.leaders.listBoundPlatforms(latestLeader.id);
@@ -1022,7 +1147,79 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
     pausedPending,
     needsYou: ownerNeedsYou.awareness,
     approvals: ownerNeedsYou.approvals,
+    pluginApprovals: ownerNeedsYou.pluginApprovals,
   };
+});
+
+const fetchAllLeaderOverviews = Effect.fnUntraced(function* (
+  service: ImService,
+  leaders: readonly LeaderRecord[],
+  pluginApprovals?: Pick<XtworkPluginApprovals, "list">,
+) {
+  const leadersStore = service.leaders!;
+  const syncState = yield* syncConnectionsWithLeaders(service, leaders);
+  const allPaused = service.host?.available
+    ? yield* call(service.host, "paused.list", {}).pipe(
+        Effect.map((val) => (isRecord(val) && Array.isArray(val.items) ? val.items : [])),
+        Effect.orElseSucceed(() => []),
+      )
+    : [];
+  const pausedByLeaderId = new Map<string, unknown[]>();
+  for (const item of allPaused) {
+    const ownerId =
+      isRecord(item) && typeof item.leaderId === "string" && item.leaderId.length > 0
+        ? item.leaderId
+        : DEFAULT_LEADER_ID;
+    const bucket = pausedByLeaderId.get(ownerId) ?? [];
+    bucket.push(item);
+    pausedByLeaderId.set(ownerId, bucket);
+  }
+  const snapshot = service.projection
+    ? yield* service.projection.getAgentAwarenessSnapshot().pipe(
+        Effect.orElseSucceed(() => ({ snapshotSequence: 0, threads: [] })),
+      )
+    : { snapshotSequence: 0, threads: [] };
+  const projectTitleById = yield* loadProjectTitleById(service.projectStore);
+  const latestLeaders = yield* leadersStore.listLeaders();
+  const latestLeaderById = new Map(latestLeaders.map((item) => [item.id, item]));
+  const allBindings = yield* leadersStore.listBindings();
+  const bindingsByLeaderId = new Map<string, LeaderBindingRecord[]>();
+  for (const binding of allBindings) {
+    const bucket = bindingsByLeaderId.get(binding.leaderId) ?? [];
+    bucket.push(binding);
+    bindingsByLeaderId.set(binding.leaderId, bucket);
+  }
+  const boundPlatformsByLeader = yield* leadersStore.listAllBoundPlatformsByLeader();
+
+  return yield* Effect.forEach(leaders, (leader) =>
+    Effect.gen(function* () {
+      const latestLeader = latestLeaderById.get(leader.id) ?? leader;
+      const refreshedBindings = bindingsByLeaderId.get(latestLeader.id) ?? [];
+      const connections = yield* resolveLeaderConnections(service, leader, latestLeader, refreshedBindings, syncState);
+      const pausedPending = pausedByLeaderId.get(latestLeader.id) ?? [];
+      const ownerNeedsYou = buildOwnerNeedsYou({
+        caller: { ...desktopContext, leaderId: latestLeader.id },
+        leader: latestLeader,
+        snapshotSequence: snapshot.snapshotSequence,
+        snapshotThreads: snapshot.threads,
+        projectTitleById,
+        leaderStore: leadersStore,
+        approvals: service.approvals,
+        pluginApprovals,
+      });
+      const boundPlatforms = boundPlatformsByLeader.get(latestLeader.id) ?? [];
+      return {
+        leader: latestLeader,
+        bindings: refreshedBindings,
+        boundPlatforms,
+        connections,
+        pausedPending,
+        needsYou: ownerNeedsYou.awareness,
+        approvals: ownerNeedsYou.approvals,
+        pluginApprovals: ownerNeedsYou.pluginApprovals,
+      };
+    }),
+  );
 });
 
 const syncLeaderStateAndBindingsToBridge = (
@@ -1254,6 +1451,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
 
   if (isLeaderPath) {
     if (!service.leaders) return failure("领航员服务暂不可用。", 503);
+    const pluginApprovals =
+      service.pluginApprovals ?? Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins))?.approvals;
     const segments = rawPath.split("/").filter(Boolean);
     const body = writing
       ? yield* request.json.pipe(
@@ -1266,33 +1465,31 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     if (!writing && segments.length === 1) {
       yield* service.leaders.ensureDefaultLeader();
       const leaders = yield* service.leaders.listLeaders();
-      const items = yield* Effect.forEach(leaders, (leader) =>
-        fetchLeaderOverview(service, leader.id).pipe(
-          Effect.map((overview) => {
-            const nonApprovalNeedsYou = overview.needsYou.threads.filter(
-              (t) =>
-                t.pendingApprovalCount === 0 &&
-                (t.phase === "waiting_for_approval" || t.phase === "waiting_for_input" || t.phase === "failed"),
-            ).length;
-            return {
-              leader: overview.leader,
-              bindings: overview.bindings,
-              boundPlatforms: overview.boundPlatforms,
-              connections: overview.connections,
-              needsYouCount: overview.approvals.length + overview.pausedPending.length + nonApprovalNeedsYou,
-              startingCount: overview.needsYou.startingCount,
-              runningCount: overview.needsYou.runningCount,
-              waitingCount: overview.needsYou.waitingCount,
-              failedCount: overview.needsYou.failedCount,
-              completedCount: overview.needsYou.completedCount,
-              latestCompletedKey: overview.needsYou.latestCompletedKey,
-              latestCompletedAtMs: overview.needsYou.latestCompletedAtMs,
-              pendingApprovalCount: overview.approvals.length,
-              pausedPendingCount: overview.pausedPending.length,
-            };
-          }),
-        ),
-      );
+      const overviews = yield* fetchAllLeaderOverviews(service, leaders, pluginApprovals);
+      const items = overviews.map((overview) => {
+        const nonApprovalNeedsYou = overview.needsYou.threads.filter(
+          (t) =>
+            t.pendingApprovalCount === 0 &&
+            (t.phase === "waiting_for_approval" || t.phase === "waiting_for_input" || t.phase === "failed"),
+        ).length;
+        const pendingApprovalCount = overview.approvals.length + overview.pluginApprovals.length;
+        return {
+          leader: overview.leader,
+          bindings: overview.bindings,
+          boundPlatforms: overview.boundPlatforms,
+          connections: overview.connections,
+          needsYouCount: pendingApprovalCount + overview.pausedPending.length + nonApprovalNeedsYou,
+          startingCount: overview.needsYou.startingCount,
+          runningCount: overview.needsYou.runningCount,
+          waitingCount: overview.needsYou.waitingCount,
+          failedCount: overview.needsYou.failedCount,
+          completedCount: overview.needsYou.completedCount,
+          latestCompletedKey: overview.needsYou.latestCompletedKey,
+          latestCompletedAtMs: overview.needsYou.latestCompletedAtMs,
+          pendingApprovalCount,
+          pausedPendingCount: overview.pausedPending.length,
+        };
+      });
       return response({ leaders: items });
     }
 
@@ -1303,19 +1500,16 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (roleText !== undefined && Buffer.byteLength(roleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
         return failure("角色说明不能超过 64 KiB。", 400);
       }
-      const awarenessScope = isRecord(params.awarenessScope)
-        ? ({
-            kind:
-              params.awarenessScope.kind === "none" ||
-              params.awarenessScope.kind === "projects" ||
-              params.awarenessScope.kind === "all_local"
-                ? params.awarenessScope.kind
-                : "all_local",
-            projectIds: Array.isArray(params.awarenessScope.projectIds)
-              ? params.awarenessScope.projectIds.filter((id): id is string => typeof id === "string")
-              : [],
-          } satisfies AwarenessScope)
-        : undefined;
+      const parsedScope =
+        params.awarenessScope !== undefined ? parseAwarenessScopeStrict(params.awarenessScope) : undefined;
+      if (parsedScope !== undefined && !parsedScope.ok) {
+        return failure(parsedScope.error, 400);
+      }
+      const parsedDispatchProjects =
+        params.dispatchProjectIds !== undefined ? parseDispatchProjectIdsStrict(params.dispatchProjectIds) : undefined;
+      if (parsedDispatchProjects !== undefined && !parsedDispatchProjects.ok) {
+        return failure(parsedDispatchProjects.error, 400);
+      }
       const imPolicy = isRecord(params.imPolicy) ? sanitizeImDelegationPolicy(params.imPolicy) : undefined;
       const newLeaderId = `leader-${randomUUID().slice(0, 8)}`;
       if (service.memory && roleText) {
@@ -1332,7 +1526,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           name,
           ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
           ...(roleText !== undefined ? { role: roleText } : {}),
-          ...(awarenessScope ? { awarenessScope } : {}),
+          ...(parsedScope?.ok ? { awarenessScope: parsedScope.value } : {}),
+          ...(parsedDispatchProjects?.ok ? { dispatchProjectIds: parsedDispatchProjects.value } : {}),
           ...(imPolicy ? { imPolicy } : {}),
         })
         .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
@@ -1346,13 +1541,13 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     const subAction = segments[2] ?? "overview";
 
     if (!writing && subAction === "overview") {
-      return yield* fetchLeaderOverview(service, leaderId).pipe(
+      return yield* fetchLeaderOverview(service, leaderId, pluginApprovals).pipe(
         Effect.match({ onSuccess: (val) => response(val), onFailure: (err) => failure(err.message, 400) }),
       );
     }
 
     if (!writing && subAction === "diagnostics") {
-      return yield* fetchLeaderOverview(service, leaderId).pipe(
+      return yield* fetchLeaderOverview(service, leaderId, pluginApprovals).pipe(
         Effect.map((overview) => {
           const payload = {
             generatedAt: new Date().toISOString(),
@@ -1361,6 +1556,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               name: overview.leader.name,
               status: overview.leader.status,
               awarenessScope: overview.leader.awarenessScope,
+              dispatchProjectIds: overview.leader.dispatchProjectIds,
               imPolicy: overview.leader.imPolicy,
             },
             connections: overview.connections.map((conn) =>
@@ -1379,7 +1575,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             needsYou: {
               needsYouCount: overview.needsYou.needsYouCount,
               runningCount: overview.needsYou.runningCount,
-              pendingApprovalCount: overview.needsYou.pendingApprovalCount,
+              pendingApprovalCount: overview.approvals.length + overview.pluginApprovals.length,
               pausedPendingCount: overview.pausedPending.length,
             },
           };
@@ -1573,6 +1769,16 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (roleText !== undefined && Buffer.byteLength(roleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
         return failure("角色说明不能超过 64 KiB。", 400);
       }
+      const parsedScope =
+        params.awarenessScope !== undefined ? parseAwarenessScopeStrict(params.awarenessScope) : undefined;
+      if (parsedScope !== undefined && !parsedScope.ok) {
+        return failure(parsedScope.error, 400);
+      }
+      const parsedDispatchProjects =
+        params.dispatchProjectIds !== undefined ? parseDispatchProjectIdsStrict(params.dispatchProjectIds) : undefined;
+      if (parsedDispatchProjects !== undefined && !parsedDispatchProjects.ok) {
+        return failure(parsedDispatchProjects.error, 400);
+      }
       return yield* withLeaderLock(
         service,
         leaderId,
@@ -1580,19 +1786,6 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           const leadersStore = service.leaders!;
           const existing = yield* leadersStore.getLeader(leaderId);
           if (!existing || existing.status === "archived") return failure("找不到对应的领航员。", 404);
-          const awarenessScope = isRecord(params.awarenessScope)
-            ? ({
-                kind:
-                  params.awarenessScope.kind === "none" ||
-                  params.awarenessScope.kind === "projects" ||
-                  params.awarenessScope.kind === "all_local"
-                    ? params.awarenessScope.kind
-                    : "all_local",
-                projectIds: Array.isArray(params.awarenessScope.projectIds)
-                  ? params.awarenessScope.projectIds.filter((id): id is string => typeof id === "string")
-                  : [],
-              } satisfies AwarenessScope)
-            : undefined;
           const rawPolicy = isRecord(params.imPolicy) ? params.imPolicy : undefined;
           const rawOwnerDm = rawPolicy && isRecord(rawPolicy.ownerDm) ? rawPolicy.ownerDm : undefined;
           const rawGroup = rawPolicy && isRecord(rawPolicy.group) ? rawPolicy.group : undefined;
@@ -1624,7 +1817,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             ...(typeof params.name === "string" ? { name: params.name } : {}),
             ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
             ...(roleText !== undefined ? { role: roleText } : {}),
-            ...(awarenessScope ? { awarenessScope } : {}),
+            ...(parsedScope?.ok ? { awarenessScope: parsedScope.value } : {}),
+            ...(parsedDispatchProjects?.ok ? { dispatchProjectIds: parsedDispatchProjects.value } : {}),
             ...(imPolicy ? { imPolicy } : {}),
           });
           if (!updated) return failure("找不到对应的领航员。", 404);

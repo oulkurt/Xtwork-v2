@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useProjects, useQuietThreadShells } from "../../state/entities";
+import { decidePluginApproval } from "../plugins/pluginClient";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import {
@@ -155,7 +156,7 @@ function NavigatorHeaderAvatar({
       startingCount: overview.needsYou.startingCount,
       waitingCount: overview.needsYou.waitingCount,
       failedCount: overview.needsYou.failedCount,
-      pendingApprovalCount: overview.approvals.length,
+      pendingApprovalCount: overview.approvals.length + (overview.pluginApprovals?.length ?? 0),
       pausedPendingCount: overview.pausedPending.length,
       needsYouCount: totalAttention,
       latestCompletedKey: overview.needsYou.latestCompletedKey,
@@ -282,6 +283,8 @@ export function LeaderSupervisoryBar({
     let timer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
     let rerunRequested = false;
+    let rerunNeedsList = false;
+    let resolvedLeaderId: string | null = null;
 
     const isHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
 
@@ -290,14 +293,15 @@ export function LeaderSupervisoryBar({
       if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = undefined;
-        void runSync();
+        void runSync(false);
       }, 2500);
     };
 
-    const runSync = async () => {
+    const runSync = async (forceRefreshList: boolean) => {
       if (controller.signal.aborted) return;
       if (inFlight) {
         rerunRequested = true;
+        if (forceRefreshList) rerunNeedsList = true;
         return;
       }
       if (timer !== undefined) {
@@ -308,8 +312,10 @@ export function LeaderSupervisoryBar({
         inFlight = false;
         if (!controller.signal.aborted) {
           if (rerunRequested) {
+            const nextForce = rerunNeedsList;
             rerunRequested = false;
-            void runSync();
+            rerunNeedsList = false;
+            void runSync(nextForce);
           } else {
             scheduleNext();
           }
@@ -317,6 +323,30 @@ export function LeaderSupervisoryBar({
       };
       inFlight = true;
       try {
+        if (!forceRefreshList && resolvedLeaderId !== null) {
+          const detail = await leaderRequest<LeaderOverview>(
+            `leaders/${resolvedLeaderId}/overview`,
+            undefined,
+            controller.signal,
+          );
+          if (controller.signal.aborted) {
+            finishSync();
+            return;
+          }
+          if (detail.leader.pinnedThreadId === threadId) {
+            setOverview(detail);
+            setLoadedThreadId(threadId);
+            setLoadError("");
+            const pendingNotice = pendingNavigatorNoticeByLeaderId.get(detail.leader.id);
+            if (pendingNotice) {
+              pendingNavigatorNoticeByLeaderId.delete(detail.leader.id);
+              setNotice(pendingNotice);
+            }
+            finishSync();
+            return;
+          }
+          resolvedLeaderId = null;
+        }
         const listRes = await leaderRequest<{ leaders?: LeaderListItem[] }>("leaders", undefined, controller.signal);
         if (controller.signal.aborted) {
           finishSync();
@@ -326,6 +356,7 @@ export function LeaderSupervisoryBar({
         setAllLeaders(list);
         const match = list.find((item) => item.leader.pinnedThreadId === threadId);
         if (!match) {
+          resolvedLeaderId = null;
           setMatchedLeaderId(null);
           setOverview(null);
           setLoadedThreadId(null);
@@ -333,6 +364,7 @@ export function LeaderSupervisoryBar({
           finishSync();
           return;
         }
+        resolvedLeaderId = match.leader.id;
         setMatchedLeaderId(match.leader.id);
         const detail = await leaderRequest<LeaderOverview>(
           `leaders/${match.leader.id}/overview`,
@@ -364,7 +396,7 @@ export function LeaderSupervisoryBar({
     };
 
     const onChanged = () => {
-      void runSync();
+      void runSync(true);
     };
     const onVisibility = () => {
       if (isHidden()) {
@@ -373,15 +405,15 @@ export function LeaderSupervisoryBar({
           timer = undefined;
         }
       } else {
-        void runSync();
+        void runSync(false);
       }
     };
     syncNowRef.current = () => {
-      void runSync();
+      void runSync(true);
     };
     window.addEventListener("xtwork:leaders-changed", onChanged);
     document.addEventListener("visibilitychange", onVisibility);
-    void runSync();
+    void runSync(true);
     return () => {
       syncNowRef.current = null;
       window.removeEventListener("xtwork:leaders-changed", onChanged);
@@ -468,6 +500,7 @@ export function LeaderSupervisoryBar({
     };
   }, [expanded, configOpen, notice, error, confirmingArchive, diagnosticsFallback]);
 
+  const pluginApprovals = overview?.pluginApprovals ?? [];
   const nonApprovalNeedsYou =
     overview?.needsYou.threads.filter(
       (t) =>
@@ -476,6 +509,7 @@ export function LeaderSupervisoryBar({
     ).length ?? 0;
   const totalAttention =
     (overview?.approvals.length ?? 0) +
+    pluginApprovals.length +
     (overview?.pausedPending.length ?? 0) +
     nonApprovalNeedsYou;
 
@@ -1106,6 +1140,59 @@ export function LeaderSupervisoryBar({
         </div>
       ) : null}
 
+      {pluginApprovals.length > 0 ? (
+        <div data-testid="leader-plugin-approvals" className="space-y-2">
+          <h3 className="text-xs font-semibold text-foreground">
+            {isEn ? "Pending plugin approvals" : "待批准的插件操作"}
+          </h3>
+          {pluginApprovals.map((item) => (
+            <div
+              key={item.id}
+              data-testid={`leader-plugin-approval-${item.id}`}
+              className="flex flex-col gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <AlertCircleIcon className="size-3.5 text-amber-600" aria-hidden="true" />
+                  <span className="font-mono font-semibold text-foreground">{item.toolName}</span>
+                  <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                    {item.pluginId}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await decidePluginApproval(item.id, true, item.threadId);
+                      }, isEn ? "Plugin action approved once." : "已单次批准插件操作。")
+                    }
+                  >
+                    {isEn ? "Allow once" : "允许一次"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await decidePluginApproval(item.id, false, item.threadId);
+                      }, isEn ? "Plugin action declined." : "已拒绝插件操作。")
+                    }
+                  >
+                    {isEn ? "Decline" : "拒绝"}
+                  </Button>
+                </div>
+              </div>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted/60 p-2 font-mono text-[11px] text-foreground">
+                {item.inputSummary}
+              </pre>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
       {overview.pausedPending.length > 0 ? (
         <div className="space-y-2">
           <h3 className="text-xs font-semibold text-foreground">
@@ -1201,9 +1288,31 @@ export function LeaderSupervisoryBar({
             : `受权范围任务动态（${overview.needsYou.threads.length}）`}
         </h3>
         {overview.needsYou.threads.length === 0 ? (
-          <p className="text-xs text-muted-foreground">
-            {isEn ? "No active or blocked tasks need your attention right now." : "当前没有需要关注的进行中或待处理任务。"}
-          </p>
+          leader.awarenessScope.kind === "none" ? (
+            <div
+              data-testid="leader-needs-you-empty-none"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-border/80 bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+            >
+              <span>
+                {isEn
+                  ? "This Navigator is currently scoped to its own conversations only. Add local project folders to monitor workspace activity."
+                  : "当前领航员未绑定本机项目文件夹，仅查看自有远程与委派任务。"}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="leader-needs-you-configure-scope"
+                onClick={openConfigPanel}
+              >
+                {isEn ? "Configure scope" : "配置关注范围"}
+              </Button>
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {isEn ? "No active or blocked tasks need your attention right now." : "当前没有需要关注的进行中或待处理任务。"}
+            </p>
+          )
         ) : (
           <div className="grid gap-1.5">
             {visibleNeedsYouThreads.map((item) => (
