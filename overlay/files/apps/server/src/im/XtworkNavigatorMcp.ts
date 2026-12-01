@@ -25,6 +25,7 @@ import type { InquiryStatus, NavigatorInquiriesStore } from "./XtworkNavigatorIn
 import { sanitizeItemPriority, sanitizeItemStatus, type NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
 import type { NavigatorPatrolService } from "./XtworkNavigatorPatrol.ts";
 import { listNavigatorTemplates } from "./XtworkNavigatorTemplates.ts";
+import { sanitizeSquadHandoffAction, type SquadStore } from "./XtworkSquadStore.ts";
 
 export const BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR: ReadonlySet<string> = new Set([
   "t3_thread_launch",
@@ -58,6 +59,7 @@ export interface NavigatorControlPlaneRuntime {
   readonly home: XtworkNavigatorHome;
   readonly crewScheduler: CrewScheduler;
   readonly patrols: NavigatorPatrolService;
+  readonly squads?: SquadStore;
 }
 
 let activeControlPlaneRuntime: NavigatorControlPlaneRuntime | undefined;
@@ -285,6 +287,55 @@ const schemas = {
     readOnly: true,
     properties: {},
     required: [] as const,
+  },
+  navigator__squads_list: {
+    description: "List orthogonal Squad routing groups that this Navigator belongs to.",
+    readOnly: true,
+    properties: {},
+    required: [] as const,
+  },
+  navigator__squad_get: {
+    description: "Read Squad topology, member stop watermarks, frozen items, and recent handoffs.",
+    readOnly: true,
+    properties: {
+      squadId: { type: "string" },
+    },
+    required: ["squadId"] as const,
+  },
+  navigator__squad_handoff: {
+    description: "Send a bounded hop-1 handoff to another Navigator in the same Squad (escalates to Needs You if crossing privilege tiers or project boundaries).",
+    readOnly: false,
+    properties: {
+      squadId: { type: "string" },
+      toLeaderId: { type: "string" },
+      title: { type: "string" },
+      message: { type: "string" },
+      requestedAction: { type: "string", enum: ["consult", "review", "dispatch"] },
+      itemId: { type: "string" },
+      projectId: { type: "string" },
+      parentHandoffId: { type: "string" },
+    },
+    required: ["squadId", "toLeaderId", "title", "message"] as const,
+  },
+  navigator__squad_stop_member: {
+    description: "Stop one Squad member at the current sequence watermark without cancelling sibling members.",
+    readOnly: false,
+    properties: {
+      squadId: { type: "string" },
+      targetLeaderId: { type: "string" },
+      reason: { type: "string" },
+    },
+    required: ["squadId", "targetLeaderId"] as const,
+  },
+  navigator__squad_freeze_item: {
+    description: "Freeze or unfreeze an item within a Squad so stale handoffs cannot continue on it.",
+    readOnly: false,
+    properties: {
+      squadId: { type: "string" },
+      itemId: { type: "string" },
+      frozen: { type: "boolean" },
+    },
+    required: ["squadId", "itemId", "frozen"] as const,
   },
 } as const;
 
@@ -722,6 +773,82 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
     }
     case "navigator__templates_list": {
       return toolResult({ templates: listNavigatorTemplates() });
+    }
+    case "navigator__squads_list": {
+      if (!runtime.squads) return toolResult({ squads: [] });
+      const squads = yield* runtime.squads.listSquads({ leaderId: leader.id });
+      return toolResult({ squads });
+    }
+    case "navigator__squad_get": {
+      if (!runtime.squads) return toolResult("Squad routing service is unavailable.", true);
+      const squadId = typeof args.squadId === "string" ? args.squadId : "";
+      const squad = yield* runtime.squads.getSquad(squadId);
+      if (!squad || !squad.members.some((m) => m.leaderId === leader.id)) {
+        return toolResult("Squad not found for this Navigator.", true);
+      }
+      return toolResult({ squad });
+    }
+    case "navigator__squad_handoff": {
+      if (!runtime.squads) return toolResult("Squad routing service is unavailable.", true);
+      const squadId = typeof args.squadId === "string" ? args.squadId : "";
+      const toLeaderId = typeof args.toLeaderId === "string" ? args.toLeaderId : "";
+      const title = typeof args.title === "string" ? args.title : "";
+      const message = typeof args.message === "string" ? args.message : "";
+      const handedOff = yield* runtime.squads
+        .requestHandoff({
+          squadId,
+          fromLeaderId: leader.id,
+          toLeaderId,
+          title,
+          message,
+          requestedAction: sanitizeSquadHandoffAction(args.requestedAction),
+          ...(typeof args.itemId === "string" ? { itemId: args.itemId } : {}),
+          ...(typeof args.projectId === "string" ? { projectId: args.projectId } : {}),
+          ...(typeof args.parentHandoffId === "string" ? { parentHandoffId: args.parentHandoffId } : {}),
+          callerOrigin: caller.triggerOrigin,
+        })
+        .pipe(Effect.result);
+      return handedOff._tag === "Success"
+        ? toolResult(handedOff.success)
+        : toolResult(
+            handedOff.failure instanceof Error ? handedOff.failure.message : "Squad handoff failed.",
+            true,
+          );
+    }
+    case "navigator__squad_stop_member": {
+      if (!runtime.squads) return toolResult("Squad routing service is unavailable.", true);
+      const squadId = typeof args.squadId === "string" ? args.squadId : "";
+      const targetLeaderId = typeof args.targetLeaderId === "string" ? args.targetLeaderId : "";
+      const squad = yield* runtime.squads.getSquad(squadId);
+      if (!squad || (squad.hubLeaderId !== leader.id && targetLeaderId !== leader.id)) {
+        return toolResult("Only the Squad hub Navigator or the member itself may stop a Squad member.", true);
+      }
+      const stopped = yield* runtime.squads
+        .stopMember({
+          squadId,
+          leaderId: targetLeaderId,
+          ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+        })
+        .pipe(Effect.result);
+      return stopped._tag === "Success"
+        ? toolResult({ squad: stopped.success })
+        : toolResult(stopped.failure instanceof Error ? stopped.failure.message : "Failed to stop Squad member.", true);
+    }
+    case "navigator__squad_freeze_item": {
+      if (!runtime.squads) return toolResult("Squad routing service is unavailable.", true);
+      const squadId = typeof args.squadId === "string" ? args.squadId : "";
+      const itemId = typeof args.itemId === "string" ? args.itemId : "";
+      const frozen = args.frozen !== false;
+      const squad = yield* runtime.squads.getSquad(squadId);
+      if (!squad || !squad.members.some((m) => m.leaderId === leader.id)) {
+        return toolResult("Squad not found for this Navigator.", true);
+      }
+      const updated = yield* runtime.squads
+        .setItemFrozen({ squadId, itemId, frozen })
+        .pipe(Effect.result);
+      return updated._tag === "Success"
+        ? toolResult({ squad: updated.success })
+        : toolResult(updated.failure instanceof Error ? updated.failure.message : "Failed to update frozen item.", true);
     }
   }
 });

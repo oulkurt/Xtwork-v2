@@ -506,6 +506,7 @@ export class XtworkNavigatorHome {
     readonly triggerOrigin: TriggerOrigin;
     readonly itemsSummaryText?: string;
     readonly crewSummaryText?: string;
+    readonly squadsSummaryText?: string;
     readonly pendingInquiriesCount?: number;
   }): Promise<string> {
     const [manifest, soul, crew, privMem] = await Promise.all([
@@ -537,6 +538,9 @@ export class XtworkNavigatorHome {
     }
     if (input.crewSummaryText) {
       parts.push(`<navigator_crew_slots>\n${escapePromptSectionXml(input.crewSummaryText.slice(0, 1000))}\n</navigator_crew_slots>`);
+    }
+    if (input.squadsSummaryText) {
+      parts.push(`<navigator_squads>\n${escapePromptSectionXml(input.squadsSummaryText.slice(0, 1500))}\n</navigator_squads>`);
     }
     if ((input.pendingInquiriesCount ?? 0) > 0) {
       parts.push(`<navigator_pending_inquiries count="${input.pendingInquiriesCount}" />`);

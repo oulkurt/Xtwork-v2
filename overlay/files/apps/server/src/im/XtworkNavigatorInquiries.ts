@@ -14,7 +14,7 @@ import {
   type NavigatorPluginToolPolicy,
 } from "./XtworkImSecurity.ts";
 
-export type InquiryKind = "ask" | "offer" | "peer_create" | "crew_dispatch" | "memory_guard";
+export type InquiryKind = "ask" | "offer" | "peer_create" | "crew_dispatch" | "memory_guard" | "squad_handoff";
 export type InquiryStatus = "pending" | "accepted" | "rejected" | "cancelled";
 
 export interface AskOption {
@@ -76,12 +76,31 @@ export interface MemoryGuardInquiryPayload {
   readonly diffPreview: string;
 }
 
+export interface SquadHandoffInquiryPayload {
+  readonly handoffId: string;
+  readonly squadId: string;
+  readonly squadName: string;
+  readonly fromLeaderId: string;
+  readonly fromLeaderName: string;
+  readonly toLeaderId: string;
+  readonly toLeaderName: string;
+  readonly title: string;
+  readonly message: string;
+  readonly requestedAction: "consult" | "review" | "dispatch";
+  readonly projectId?: string;
+  readonly projectTitle?: string;
+  readonly itemId?: string;
+  readonly hopCount: number;
+  readonly escalationReasons: readonly string[];
+}
+
 export type InquiryPayload =
   | AskInquiryPayload
   | OfferInquiryPayload
   | PeerCreateInquiryPayload
   | CrewDispatchInquiryPayload
-  | MemoryGuardInquiryPayload;
+  | MemoryGuardInquiryPayload
+  | SquadHandoffInquiryPayload;
 
 export interface NavigatorInquiryRecord {
   readonly id: string;
@@ -131,7 +150,8 @@ function sanitizeInquiryKind(raw: string): InquiryKind {
     raw === "offer" ||
     raw === "peer_create" ||
     raw === "crew_dispatch" ||
-    raw === "memory_guard"
+    raw === "memory_guard" ||
+    raw === "squad_handoff"
   ) {
     return raw;
   }
@@ -291,6 +311,42 @@ export function validateInquiryPayload(kind: InquiryKind, raw: unknown): Inquiry
       title: typeof raw.title === "string" ? raw.title : "Crew task",
       prompt: typeof raw.prompt === "string" ? raw.prompt : "",
       ...(typeof raw.itemId === "string" ? { itemId: raw.itemId } : {}),
+    };
+  }
+  if (kind === "squad_handoff") {
+    if (
+      !isRecord(raw) ||
+      typeof raw.handoffId !== "string" ||
+      typeof raw.squadId !== "string" ||
+      typeof raw.fromLeaderId !== "string" ||
+      typeof raw.toLeaderId !== "string"
+    ) {
+      throw new Error("Squad handoff inquiry payload is incomplete.");
+    }
+    const action =
+      raw.requestedAction === "consult" ||
+      raw.requestedAction === "review" ||
+      raw.requestedAction === "dispatch"
+        ? raw.requestedAction
+        : "consult";
+    return {
+      handoffId: raw.handoffId,
+      squadId: raw.squadId,
+      squadName: typeof raw.squadName === "string" ? raw.squadName : raw.squadId,
+      fromLeaderId: raw.fromLeaderId,
+      fromLeaderName: typeof raw.fromLeaderName === "string" ? raw.fromLeaderName : raw.fromLeaderId,
+      toLeaderId: raw.toLeaderId,
+      toLeaderName: typeof raw.toLeaderName === "string" ? raw.toLeaderName : raw.toLeaderId,
+      title: typeof raw.title === "string" ? raw.title : "Squad handoff",
+      message: typeof raw.message === "string" ? raw.message : "",
+      requestedAction: action,
+      ...(typeof raw.projectId === "string" && raw.projectId ? { projectId: raw.projectId } : {}),
+      ...(typeof raw.projectTitle === "string" && raw.projectTitle ? { projectTitle: raw.projectTitle } : {}),
+      ...(typeof raw.itemId === "string" && raw.itemId ? { itemId: raw.itemId } : {}),
+      hopCount: typeof raw.hopCount === "number" && Number.isFinite(raw.hopCount) ? raw.hopCount : 1,
+      escalationReasons: Array.isArray(raw.escalationReasons)
+        ? raw.escalationReasons.filter((item): item is string => typeof item === "string")
+        : [],
     };
   }
   if (

@@ -242,6 +242,13 @@ function deriveThreadLivePhase(thread: AgentAwarenessThread): string | null {
   return view?.phase ?? null;
 }
 
+export interface ExternalSlotUsage {
+  readonly activeCount: number;
+  readonly activeByProject: Readonly<Record<string, number>>;
+  readonly activeIds: readonly string[];
+  readonly queuedCount: number;
+}
+
 export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
   readonly leaders: LeaderStore;
   readonly items: NavigatorItemsStore;
@@ -251,6 +258,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
   readonly orchestrator?: OrchestratorV2["Service"];
   readonly settings?: ServerSettingsService["Service"];
   readonly resolveTriggerOrigin?: (threadId: string, runId?: string | null) => TriggerOrigin | null;
+  readonly getExternalActiveSlots?: (nowMs: number) => Effect.Effect<ExternalSlotUsage>;
   readonly budget?: Partial<ExecutionBudget>;
 }) {
   const sql = yield* SqlClient.SqlClient;
@@ -355,7 +363,13 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       : Effect.succeed(new Map<string, AgentAwarenessThread>());
 
   const getSlotBudget = Effect.fnUntraced(function* (nowMs = Date.now()) {
-    const [snapshotByThread, rows] = yield* Effect.all([
+    const emptyExternal: ExternalSlotUsage = {
+      activeCount: 0,
+      activeByProject: {},
+      activeIds: [],
+      queuedCount: 0,
+    };
+    const [snapshotByThread, rows, external] = yield* Effect.all([
       loadSnapshotMap(),
       sql<CrewRow>`
         SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
@@ -368,10 +382,19 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         FROM xtwork_crew_runs
         WHERE state IN ('launching', 'running', 'queued')
       `,
+      deps.getExternalActiveSlots
+        ? deps.getExternalActiveSlots(nowMs).pipe(Effect.orElseSucceed(() => emptyExternal))
+        : Effect.succeed(emptyExternal),
     ]);
     const activeByProject: Record<string, number> = {};
     const activeCrewIds: string[] = [];
-    let queuedCount = 0;
+    let queuedCount = external.queuedCount;
+
+    for (const [projId, count] of Object.entries(external.activeByProject)) {
+      if (count > 0) {
+        activeByProject[projId] = (activeByProject[projId] ?? 0) + count;
+      }
+    }
 
     for (const raw of rows) {
       const crew = rowToCrew(raw);
@@ -395,7 +418,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     }
 
     return {
-      activeGlobal: activeCrewIds.length,
+      activeGlobal: activeCrewIds.length + external.activeCount,
       maxGlobal: budget.maxGlobalConcurrentCrew,
       maxPerProject: budget.maxPerProjectConcurrentCrew,
       activeByProject,

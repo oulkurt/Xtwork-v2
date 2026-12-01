@@ -28,6 +28,7 @@ import {
   setActiveCrewHookController,
   type CrewScheduler,
   type CrewSlotBudgetView,
+  type ExternalSlotUsage,
 } from "./XtworkCrewScheduler.ts";
 import { bridgeOptions, type BridgePayload, isRecord, XtworkImBridgeHost } from "./XtworkImBridgeHost.ts";
 import { activeStatuses, decodeInbound, isTerminal, makeDispatcher, type ImDispatcher } from "./XtworkImDispatch.ts";
@@ -84,6 +85,7 @@ import {
   type NavigatorInquiryRecord,
   type OfferInquiryPayload,
   type PeerCreateInquiryPayload,
+  type SquadHandoffInquiryPayload,
 } from "./XtworkNavigatorInquiries.ts";
 import {
   makeNavigatorItemsStore,
@@ -105,6 +107,12 @@ import {
 } from "./XtworkNavigatorPatrol.ts";
 import { resolveDefaultXiaotongModelSelection } from "./XtworkNavigatorScope.ts";
 import { getNavigatorTemplate, listNavigatorTemplates } from "./XtworkNavigatorTemplates.ts";
+import {
+  makeSquadStore,
+  sanitizeSquadHandoffAction,
+  sanitizeSquadTopology,
+  type SquadStore,
+} from "./XtworkSquadStore.ts";
 
 export interface XtworkPolicyHook {
   readonly isProtectedThread: (threadId: string | undefined) => boolean;
@@ -229,6 +237,7 @@ interface ImService {
   readonly inquiries?: NavigatorInquiriesStore;
   readonly crewScheduler?: CrewScheduler;
   readonly patrols?: NavigatorPatrolService;
+  readonly squads?: SquadStore;
   readonly dispatch?: ImDispatcher;
   readonly leaders?: LeaderStore;
   readonly projection?: ProjectionStoreV2["Service"];
@@ -888,6 +897,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   }
   const items = leaders ? yield* makeNavigatorItemsStore().pipe(Effect.orElseSucceed(() => undefined)) : undefined;
   const inquiries = leaders ? yield* makeNavigatorInquiriesStore().pipe(Effect.orElseSucceed(() => undefined)) : undefined;
+  let squadsRef: SquadStore | undefined;
   const crewScheduler =
     leaders && items && inquiries
       ? yield* makeCrewScheduler({
@@ -899,6 +909,15 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           ...(orchestrator ? { orchestrator } : {}),
           ...(settings ? { settings } : {}),
           resolveTriggerOrigin: resolveXtworkRunTriggerOrigin,
+          getExternalActiveSlots: (nowMs) =>
+            squadsRef
+              ? squadsRef.getActiveSlotUsage(nowMs)
+              : Effect.succeed({
+                  activeCount: 0,
+                  activeByProject: {},
+                  activeIds: [],
+                  queuedCount: 0,
+                } satisfies ExternalSlotUsage),
         }).pipe(Effect.orElseSucceed(() => undefined))
       : undefined;
   const patrols =
@@ -912,6 +931,20 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           ...(settings ? { settings } : {}),
         }).pipe(Effect.orElseSucceed(() => undefined))
       : undefined;
+  const squads =
+    leaders && items && inquiries && crewScheduler
+      ? yield* makeSquadStore({
+          leaders,
+          items,
+          inquiries,
+          crewScheduler,
+          ...(projection ? { projection } : {}),
+          ...(projectStore ? { projectStore } : {}),
+          ...(orchestrator ? { orchestrator } : {}),
+          ...(settings ? { settings } : {}),
+        }).pipe(Effect.orElseSucceed(() => undefined))
+      : undefined;
+  squadsRef = squads;
 
   if (leaders && home) {
     const defaultLeader = yield* leaders.ensureDefaultLeader();
@@ -954,7 +987,15 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   }
 
   if (leaders && items && inquiries && home && crewScheduler && patrols) {
-    const controlPlaneRuntime = { leaders, items, inquiries, home, crewScheduler, patrols };
+    const controlPlaneRuntime = {
+      leaders,
+      items,
+      inquiries,
+      home,
+      crewScheduler,
+      patrols,
+      ...(squads ? { squads } : {}),
+    };
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         setActiveNavigatorControlPlaneRuntime(controlPlaneRuntime);
@@ -1010,11 +1051,14 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           }
           const triggerOrigin =
             resolveXtworkRunTriggerOrigin(input.threadId, input.runId) ?? "desktop_user";
-          const [openItems, owedEvents, pendingInqs, slotBudget] = yield* Effect.all([
+          const [openItems, owedEvents, pendingInqs, slotBudget, squadsSummaryText] = yield* Effect.all([
             items.listItems({ leaderId: desktopLeader.id, includeClosed: false, limit: 12 }),
             items.listOwedMailEvents(desktopLeader.id).pipe(Effect.orElseSucceed(() => [])),
             inquiries.listInquiries({ leaderId: desktopLeader.id, statuses: ["pending"], limit: 20 }),
             crewScheduler.getSlotBudget(),
+            squads
+              ? squads.buildPromptSummaryForLeader(desktopLeader.id).pipe(Effect.orElseSucceed(() => ""))
+              : Effect.succeed(""),
           ]);
           const itemLines = openItems.map(
             (item) =>
@@ -1037,6 +1081,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
               triggerOrigin,
               itemsSummaryText,
               crewSummaryText,
+              ...(squadsSummaryText ? { squadsSummaryText } : {}),
               pendingInquiriesCount: pendingInqs.length,
             }),
           ).pipe(Effect.orElseSucceed(() => ""));
@@ -1054,6 +1099,9 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
       Effect.gen(function* () {
         yield* crewScheduler.reconcileCrewRuns().pipe(Effect.ignore);
         yield* crewScheduler.flushPendingDigests().pipe(Effect.ignore);
+        if (squads) {
+          yield* squads.reconcileHandoffs().pipe(Effect.ignore);
+        }
       }).pipe(Effect.repeat(Schedule.spaced("5 seconds"))),
     );
     yield* forkParked(
@@ -1073,6 +1121,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     ...(inquiries ? { inquiries } : {}),
     ...(crewScheduler ? { crewScheduler } : {}),
     ...(patrols ? { patrols } : {}),
+    ...(squads ? { squads } : {}),
     ...(leaders ? { leaders } : {}),
     ...(projection ? { projection } : {}),
     ...(projectStore ? { projectStore } : {}),
@@ -1866,8 +1915,10 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
   const rawPath = url.pathname.slice("/api/xtwork/im/".length);
   const action = rawPath.replaceAll("/", ".");
   const isLeaderPath = rawPath === "leaders" || rawPath.startsWith("leaders/");
+  const isSquadPath = rawPath === "squads" || rawPath.startsWith("squads/");
   if (
     (isLeaderPath ||
+      isSquadPath ||
       action === "navigator.catalog" ||
       ["approvals", "onboarding.events", "companion.role", "contacts", "people", "access", "paused", "connections.rebind"].includes(
         action,
@@ -2122,6 +2173,15 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               );
             }
           }
+          if (service.squads) {
+            const squadCheck = yield* service.squads.prepareArchiveForLeader(leaderId);
+            if (squadCheck.blocked) {
+              return failure(
+                `该领航员仍有 ${squadCheck.activeHandoffs.length} 个运行中 Squad 交接任务，请先停止或取消后再归档。`,
+                409,
+              );
+            }
+          }
           const currentBindings = yield* leadersStore.listBindings(leaderId);
           if (!service.host) {
             if (currentBindings.length > 0) {
@@ -2142,6 +2202,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             }
             if (service.patrols) {
               yield* service.patrols.disablePatrolsForLeader(leaderId).pipe(Effect.ignore);
+            }
+            if (service.squads) {
+              yield* service.squads.cleanupArchivedLeader(leaderId).pipe(Effect.ignore);
             }
             return response({ leader: archived.success.leader, reboundBindings: [], syncPending: false });
           }
@@ -2292,6 +2355,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           }
           if (service.patrols) {
             yield* service.patrols.disablePatrolsForLeader(leaderId).pipe(Effect.ignore);
+          }
+          if (service.squads) {
+            yield* service.squads.cleanupArchivedLeader(leaderId).pipe(Effect.ignore);
           }
           return response({ leader: archived.success.leader, reboundBindings, syncPending: false });
         }),
@@ -2710,7 +2776,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             ? [rawStatus as InquiryStatus]
             : undefined;
         const kinds: readonly InquiryKind[] | undefined =
-          rawKind && ["ask", "offer", "peer_create", "crew_dispatch", "memory_guard"].includes(rawKind)
+          rawKind &&
+          ["ask", "offer", "peer_create", "crew_dispatch", "memory_guard", "squad_handoff"].includes(rawKind)
             ? [rawKind as InquiryKind]
             : undefined;
         const list = yield* service.inquiries.listInquiries({
@@ -2913,6 +2980,37 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 })
                 .pipe(Effect.orElseSucceed(() => undefined));
               return response({ inquiry: decided.inquiry, ...(crew ? { crew } : {}) });
+            }
+
+            if (decided.inquiry.kind === "squad_handoff" && service.squads) {
+              const payload = decided.inquiry.payload as SquadHandoffInquiryPayload;
+              if (decision === "accepted") {
+                const handoff = yield* service.squads
+                  .approvePendingHandoff({
+                    handoffId: payload.handoffId,
+                    leaderId,
+                  })
+                  .pipe(Effect.result);
+                if (handoff._tag === "Failure") {
+                  const status =
+                    handoff.failure && typeof handoff.failure === "object" && "code" in handoff.failure
+                      ? 409
+                      : 400;
+                  return failure(
+                    handoff.failure instanceof Error ? handoff.failure.message : "批准 Squad 交接失败。",
+                    status,
+                  );
+                }
+                return response({ inquiry: decided.inquiry, handoff: handoff.success });
+              }
+              const handoff = yield* service.squads
+                .rejectPendingHandoff({
+                  handoffId: payload.handoffId,
+                  leaderId,
+                  reason: "Owner 拒绝了跨权交接",
+                })
+                .pipe(Effect.orElseSucceed(() => undefined));
+              return response({ inquiry: decided.inquiry, ...(handoff ? { handoff } : {}) });
             }
 
             if (decided.inquiry.itemId && service.items) {
@@ -3181,6 +3279,203 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     }
 
     return failure("找不到对应的领航员操作。", 404);
+  }
+
+  if (isSquadPath) {
+    if (!service.squads) return failure("Squad 路由服务暂不可用。", 503);
+    const squadsStore = service.squads;
+    const segments = rawPath.split("/").filter(Boolean);
+    const body = writing
+      ? yield* request.json.pipe(
+          Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(80)),
+          Effect.option,
+        )
+      : Option.some({} as unknown);
+    const params = Option.isSome(body) && isRecord(body.value) ? body.value : {};
+    const statusForSquadErr = (err: unknown) => {
+      const code = isRecord(err) && typeof err.code === "string" ? err.code : "";
+      if (code === "NOT_FOUND") return 404;
+      if (code === "FORBIDDEN_ORIGIN") return 403;
+      if (
+        code === "ACTIVE_HANDOFF" ||
+        code === "HUB_ONLY_TOPOLOGY" ||
+        code === "MAX_HOPS_EXCEEDED" ||
+        code === "ITEM_FROZEN" ||
+        code === "MEMBER_STOPPED" ||
+        code === "INVALID_STATE"
+      ) {
+        return 409;
+      }
+      return 400;
+    };
+    const squadFail = (err: unknown) =>
+      failure(err instanceof Error ? err.message : "Squad 操作失败。", statusForSquadErr(err));
+
+    if (!writing && segments.length === 1) {
+      const leaderIdFilter = url.searchParams.get("leaderId")?.trim() || undefined;
+      const includeArchived = url.searchParams.get("includeArchived") === "true";
+      const list = yield* squadsStore.listSquads({
+        ...(leaderIdFilter ? { leaderId: leaderIdFilter } : {}),
+        includeArchived,
+      });
+      const budget = service.crewScheduler
+        ? yield* service.crewScheduler.getSlotBudget()
+        : DEFAULT_CREW_BUDGET;
+      return response({ squads: list, budget });
+    }
+
+    if (writing && segments.length === 1) {
+      const memberLeaderIds = Array.isArray(params.memberLeaderIds)
+        ? params.memberLeaderIds.filter((id): id is string => typeof id === "string")
+        : [];
+      const memberRoles: Record<string, string> = {};
+      if (isRecord(params.memberRoles)) {
+        for (const [k, v] of Object.entries(params.memberRoles)) {
+          if (typeof v === "string") memberRoles[k] = v;
+        }
+      }
+      const topology =
+        params.topology !== undefined ? sanitizeSquadTopology(params.topology) ?? undefined : undefined;
+      if (params.topology !== undefined && !topology) {
+        return failure("无效的 Squad 协作拓扑（仅支持 hub_only 或 bounded_handoff）。", 400);
+      }
+      const created = yield* squadsStore
+        .createSquad({
+          ...(typeof params.id === "string" && params.id.trim() ? { id: params.id.trim() } : {}),
+          name: typeof params.name === "string" ? params.name : "",
+          ...(typeof params.description === "string" ? { description: params.description } : {}),
+          ...(topology ? { topology } : {}),
+          ...(typeof params.hubLeaderId === "string" && params.hubLeaderId.trim()
+            ? { hubLeaderId: params.hubLeaderId.trim() }
+            : {}),
+          memberLeaderIds,
+          memberRoles,
+        })
+        .pipe(Effect.result);
+      return created._tag === "Success" ? response({ squad: created.success }) : squadFail(created.failure);
+    }
+
+    const squadId = segments[1] ?? "";
+    const subAction = segments[2];
+
+    if (!writing && !subAction) {
+      const squad = yield* squadsStore.getSquad(squadId);
+      if (!squad) return failure("找不到对应的 Squad 小队。", 404);
+      return response({ squad });
+    }
+
+    if (writing && subAction === "update") {
+      const topology =
+        params.topology !== undefined ? sanitizeSquadTopology(params.topology) ?? undefined : undefined;
+      if (params.topology !== undefined && !topology) {
+        return failure("无效的 Squad 协作拓扑（仅支持 hub_only 或 bounded_handoff）。", 400);
+      }
+      const updated = yield* squadsStore
+        .updateSquad(squadId, {
+          ...(typeof params.name === "string" ? { name: params.name } : {}),
+          ...(typeof params.description === "string" ? { description: params.description } : {}),
+          ...(topology ? { topology } : {}),
+          ...(typeof params.hubLeaderId === "string" ? { hubLeaderId: params.hubLeaderId } : {}),
+        })
+        .pipe(Effect.result);
+      return updated._tag === "Success" ? response({ squad: updated.success }) : squadFail(updated.failure);
+    }
+
+    if (writing && subAction === "archive") {
+      const archived = yield* squadsStore.archiveSquad(squadId).pipe(Effect.result);
+      return archived._tag === "Success" ? response({ squad: archived.success }) : squadFail(archived.failure);
+    }
+
+    if (writing && subAction === "members") {
+      const memberLeaderId = segments[3];
+      const memberAction = segments[4];
+      if (!memberLeaderId) {
+        const leaderId = typeof params.leaderId === "string" ? params.leaderId : "";
+        const updated = yield* squadsStore
+          .upsertMember(squadId, {
+            leaderId,
+            ...(typeof params.roleLabel === "string" ? { roleLabel: params.roleLabel } : {}),
+            ...(typeof params.resume === "boolean" ? { resume: params.resume } : {}),
+          })
+          .pipe(Effect.result);
+        return updated._tag === "Success" ? response({ squad: updated.success }) : squadFail(updated.failure);
+      }
+      if (memberAction === "remove") {
+        const updated = yield* squadsStore.removeMember(squadId, memberLeaderId).pipe(Effect.result);
+        return updated._tag === "Success" ? response({ squad: updated.success }) : squadFail(updated.failure);
+      }
+      if (memberAction === "stop") {
+        const stopped = yield* squadsStore
+          .stopMember({
+            squadId,
+            leaderId: memberLeaderId,
+            ...(typeof params.reason === "string" ? { reason: params.reason } : {}),
+          })
+          .pipe(Effect.result);
+        return stopped._tag === "Success" ? response({ squad: stopped.success }) : squadFail(stopped.failure);
+      }
+      if (memberAction === "resume") {
+        const resumed = yield* squadsStore.resumeMember(squadId, memberLeaderId).pipe(Effect.result);
+        return resumed._tag === "Success" ? response({ squad: resumed.success }) : squadFail(resumed.failure);
+      }
+      return failure("找不到对应的 Squad 成员操作。", 404);
+    }
+
+    if (writing && subAction === "freeze-item") {
+      const itemId = typeof params.itemId === "string" ? params.itemId : "";
+      const updated = yield* squadsStore
+        .setItemFrozen({
+          squadId,
+          itemId,
+          frozen: params.frozen !== false,
+          ...(typeof params.leaderId === "string" && params.leaderId.trim()
+            ? { leaderId: params.leaderId.trim() }
+            : {}),
+        })
+        .pipe(Effect.result);
+      return updated._tag === "Success" ? response({ squad: updated.success }) : squadFail(updated.failure);
+    }
+
+    if (writing && subAction === "handoffs") {
+      const handoffId = segments[3];
+      const handoffAction = segments[4];
+      if (!handoffId) {
+        const existingSquad = yield* squadsStore.getSquad(squadId);
+        if (!existingSquad) return failure("找不到对应的 Squad 小队。", 404);
+        const fromLeaderId =
+          typeof params.fromLeaderId === "string" && params.fromLeaderId.trim()
+            ? params.fromLeaderId.trim()
+            : existingSquad.hubLeaderId;
+        const toLeaderId = typeof params.toLeaderId === "string" ? params.toLeaderId : "";
+        const handoff = yield* squadsStore
+          .requestHandoff({
+            squadId,
+            fromLeaderId,
+            toLeaderId,
+            title: typeof params.title === "string" ? params.title : "",
+            message: typeof params.message === "string" ? params.message : "",
+            requestedAction: sanitizeSquadHandoffAction(params.requestedAction),
+            ...(typeof params.itemId === "string" ? { itemId: params.itemId } : {}),
+            ...(typeof params.projectId === "string" ? { projectId: params.projectId } : {}),
+            ...(typeof params.parentHandoffId === "string" ? { parentHandoffId: params.parentHandoffId } : {}),
+            callerOrigin: "desktop_user",
+            bypassEscalationForDesktopOwner: params.bypassEscalationForDesktopOwner === true,
+          })
+          .pipe(Effect.result);
+        return handoff._tag === "Success" ? response(handoff.success) : squadFail(handoff.failure);
+      }
+      if (handoffAction === "cancel") {
+        const cancelled = yield* squadsStore
+          .cancelHandoff(handoffId, typeof params.reason === "string" ? params.reason : undefined)
+          .pipe(Effect.result);
+        return cancelled._tag === "Success"
+          ? response({ handoff: cancelled.success })
+          : squadFail(cancelled.failure);
+      }
+      return failure("找不到对应的 Squad 交接操作。", 404);
+    }
+
+    return failure("找不到对应的 Squad 操作。", 404);
   }
 
   if (!writing && action === "status" && !service.host?.available) {
