@@ -5,11 +5,16 @@ import {
   ClockIcon,
   FolderCogIcon,
   ListChecksIcon,
+  LockIcon,
+  PauseCircleIcon,
   PlayIcon,
   PlusIcon,
   RotateCcwIcon,
   SaveIcon,
+  SendIcon,
   Trash2Icon,
+  UnlockIcon,
+  UsersIcon,
   XCircleIcon,
   XIcon,
 } from "lucide-react";
@@ -20,6 +25,7 @@ import {
   type CrewSlotBudgetView,
   type ItemPriority,
   type ItemStatus,
+  type LeaderListItem,
   type NavigatorHomeSnapshot,
   type NavigatorItemEventRecord,
   type NavigatorItemRecord,
@@ -28,6 +34,9 @@ import {
   type NavigatorPatrolRunRecord,
   type NavigatorPatrolSummary,
   type PatrolKind,
+  type SquadHandoffAction,
+  type SquadRecord,
+  type SquadTopology,
 } from "./leaderTypes";
 
 export interface NavigatorWorkbenchDrawerProps {
@@ -40,7 +49,7 @@ export interface NavigatorWorkbenchDrawerProps {
   readonly onChanged?: () => Promise<void>;
 }
 
-type WorkbenchTab = "items" | "crew_patrols" | "home";
+type WorkbenchTab = "items" | "crew_patrols" | "squads" | "home";
 
 export function NavigatorWorkbenchDrawer({
   open,
@@ -87,12 +96,35 @@ export function NavigatorWorkbenchDrawer({
   const [draftCrewManual, setDraftCrewManual] = useState("");
   const [draftMemory, setDraftMemory] = useState("");
 
+  const [squads, setSquads] = useState<readonly SquadRecord[]>([]);
+  const [squadBudget, setSquadBudget] = useState<CrewSlotBudgetView | null>(null);
+  const [allLeaders, setAllLeaders] = useState<readonly LeaderListItem[]>([]);
+  const [newSquadName, setNewSquadName] = useState("");
+  const [newSquadTopology, setNewSquadTopology] = useState<SquadTopology>("hub_only");
+  const [newSquadMembers, setNewSquadMembers] = useState<readonly string[]>([]);
+  const [freezeInputBySquad, setFreezeInputBySquad] = useState<Readonly<Record<string, string>>>({});
+  const [handoffDraftBySquad, setHandoffDraftBySquad] = useState<
+    Readonly<
+      Record<
+        string,
+        {
+          readonly toLeaderId: string;
+          readonly title: string;
+          readonly message: string;
+          readonly requestedAction: SquadHandoffAction;
+          readonly itemId: string;
+          readonly projectId: string;
+        }
+      >
+    >
+  >({});
+
   const loadAll = useCallback(async () => {
     if (!open) return;
     setLoading(true);
     setError("");
     try {
-      const [itemsRes, crewsRes, patrolsRes, homeRes] = await Promise.all([
+      const [itemsRes, crewsRes, patrolsRes, homeRes, squadsRes, leadersRes] = await Promise.all([
         leaderRequest<{ items?: NavigatorItemRecord[]; summary?: NavigatorItemsSummary }>(
           `leaders/${leaderId}/items?includeClosed=${includeClosed ? "true" : "false"}`,
         ),
@@ -105,6 +137,10 @@ export function NavigatorWorkbenchDrawer({
           summary?: NavigatorPatrolSummary;
         }>(`leaders/${leaderId}/patrols`),
         leaderRequest<{ home?: NavigatorHomeSnapshot }>(`leaders/${leaderId}/home`),
+        leaderRequest<{ squads?: SquadRecord[]; budget?: CrewSlotBudgetView }>(
+          `squads?leaderId=${encodeURIComponent(leaderId)}`,
+        ).catch(() => ({ squads: undefined, budget: undefined })),
+        leaderRequest<{ leaders?: LeaderListItem[] }>("leaders").catch(() => ({ leaders: undefined })),
       ]);
       setItems(Array.isArray(itemsRes.items) ? itemsRes.items : []);
       setItemsSummary(itemsRes.summary ?? null);
@@ -113,6 +149,9 @@ export function NavigatorWorkbenchDrawer({
       setPatrols(Array.isArray(patrolsRes.patrols) ? patrolsRes.patrols : []);
       setRunsByPatrolId(patrolsRes.runsByPatrolId ?? {});
       setPatrolSummary(patrolsRes.summary ?? null);
+      setSquads(Array.isArray(squadsRes.squads) ? squadsRes.squads : []);
+      setSquadBudget(squadsRes.budget ?? crewsRes.budget ?? null);
+      setAllLeaders(Array.isArray(leadersRes.leaders) ? leadersRes.leaders : []);
       if (homeRes.home) {
         setHomeSnapshot(homeRes.home);
         setDraftSoul(homeRes.home.soul);
@@ -279,6 +318,87 @@ export function NavigatorWorkbenchDrawer({
     });
   }
 
+  async function handleCreateSquad(e: FormEvent) {
+    e.preventDefault();
+    if (!newSquadName.trim()) return;
+    await runWork(async () => {
+      await leaderRequest("squads", {
+        name: newSquadName.trim(),
+        topology: newSquadTopology,
+        hubLeaderId: leaderId,
+        memberLeaderIds: newSquadMembers,
+      });
+      setNewSquadName("");
+      setNewSquadMembers([]);
+      return isEn ? "Squad created." : "Squad 小队已创建。";
+    });
+  }
+
+  async function handleToggleSquadTopology(squad: SquadRecord) {
+    const nextTopology: SquadTopology = squad.topology === "hub_only" ? "bounded_handoff" : "hub_only";
+    await runWork(async () => {
+      await leaderRequest(`squads/${squad.id}/update`, { topology: nextTopology });
+      return isEn ? `Topology set to ${nextTopology}.` : `协作拓扑已切换为 ${nextTopology}。`;
+    });
+  }
+
+  async function handleFreezeSquadItem(squadId: string, itemId: string, frozen: boolean) {
+    if (!itemId.trim()) return;
+    await runWork(async () => {
+      await leaderRequest(`squads/${squadId}/freeze-item`, { itemId: itemId.trim(), frozen });
+      setFreezeInputBySquad((prev) => ({ ...prev, [squadId]: "" }));
+      return frozen
+        ? isEn
+          ? `Froze item ${itemId.trim()}.`
+          : `已冻结事项 ${itemId.trim()}。`
+        : isEn
+          ? `Unfroze item ${itemId.trim()}.`
+          : `已解冻事项 ${itemId.trim()}。`;
+    });
+  }
+
+  async function handleSendSquadHandoff(squad: SquadRecord, e: FormEvent) {
+    e.preventDefault();
+    const peers = squad.members.filter((m) => m.leaderId !== leaderId);
+    const draft = handoffDraftBySquad[squad.id] ?? {
+      toLeaderId: peers[0]?.leaderId ?? "",
+      title: "",
+      message: "",
+      requestedAction: "consult" as SquadHandoffAction,
+      itemId: "",
+      projectId: "",
+    };
+    const targetId = draft.toLeaderId || peers[0]?.leaderId || "";
+    if (!targetId || !draft.title.trim() || !draft.message.trim()) return;
+    await runWork(async () => {
+      const res = await leaderRequest<{ status?: string }>(`squads/${squad.id}/handoffs`, {
+        fromLeaderId: leaderId,
+        toLeaderId: targetId,
+        title: draft.title.trim(),
+        message: draft.message.trim(),
+        requestedAction: draft.requestedAction,
+        ...(draft.itemId.trim() ? { itemId: draft.itemId.trim() } : {}),
+        ...(draft.projectId.trim() ? { projectId: draft.projectId.trim() } : {}),
+      });
+      setHandoffDraftBySquad((prev) => ({
+        ...prev,
+        [squad.id]: {
+          ...draft,
+          toLeaderId: targetId,
+          title: "",
+          message: "",
+        },
+      }));
+      return res.status === "pending_approval"
+        ? isEn
+          ? "Escalated to Needs You for approval."
+          : "触发跨权/跨项目，已转入 Needs You 等待批准。"
+        : isEn
+          ? `Handoff ${res.status ?? "submitted"}.`
+          : `Squad 交接已提交（${res.status ?? "ok"}）。`;
+    });
+  }
+
   return (
     <div
       data-testid="navigator-workbench-drawer"
@@ -323,6 +443,17 @@ export function NavigatorWorkbenchDrawer({
             <ActivityIcon className="mr-1 size-3.5" aria-hidden="true" />
             {isEn ? "Crew & Patrols" : "Crew & 巡检"}
             {crewBudget ? ` (${crewBudget.activeGlobal}/${crewBudget.maxGlobal})` : ""}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={tab === "squads" ? "default" : "ghost"}
+            data-testid="workbench-tab-squads"
+            onClick={() => setTab("squads")}
+          >
+            <UsersIcon className="mr-1 size-3.5" aria-hidden="true" />
+            {isEn ? "Squads" : "小队 Squad"}
+            {squads.length > 0 ? ` (${squads.length})` : ""}
           </Button>
           <Button
             type="button"
@@ -750,6 +881,399 @@ export function NavigatorWorkbenchDrawer({
                   )}
                 </div>
               </div>
+            </div>
+          ) : null}
+
+          {tab === "squads" ? (
+            <div data-testid="workbench-squads-panel" className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/20 p-3">
+                <div>
+                  <div className="font-semibold text-foreground">
+                    {isEn ? "Orthogonal Squad Routing (Phase 2)" : "正交 Squad 小队路由层"}
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {isEn
+                      ? "Permissions stay separate per Navigator. Low-to-high or cross-project handoffs escalate to Needs You."
+                      : "成员权限严格正交不合并；跨档位或跨项目交接自动进 Needs You 单次确认，交接上限 max_hops=1。"}
+                  </div>
+                </div>
+                {squadBudget ? (
+                  <span data-testid="workbench-squad-budget" className="rounded bg-background px-2 py-0.5 font-mono text-[11px]">
+                    {isEn
+                      ? `Shared Slots ${squadBudget.activeGlobal}/${squadBudget.maxGlobal} · Queued ${squadBudget.queuedCount}`
+                      : `全局共用槽位 ${squadBudget.activeGlobal}/${squadBudget.maxGlobal} · 排队 ${squadBudget.queuedCount}`}
+                  </span>
+                ) : null}
+              </div>
+
+              <form onSubmit={(e) => void handleCreateSquad(e)} className="space-y-2 rounded-xl border border-border bg-muted/15 p-3">
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    data-testid="workbench-squad-name-input"
+                    value={newSquadName}
+                    onChange={(e) => setNewSquadName(e.target.value)}
+                    placeholder={isEn ? "New Squad name" : "新建 Squad 小队名称"}
+                    className="h-7 min-w-44 flex-1 rounded-md border border-input bg-background px-2 text-xs"
+                    required
+                  />
+                  <select
+                    data-testid="workbench-squad-topology-select"
+                    value={newSquadTopology}
+                    onChange={(e) => setNewSquadTopology(e.target.value as SquadTopology)}
+                    className="h-7 rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="hub_only">hub_only</option>
+                    <option value="bounded_handoff">bounded_handoff</option>
+                  </select>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    data-testid="workbench-squad-create-btn"
+                    disabled={busy || !newSquadName.trim()}
+                  >
+                    <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
+                    {isEn ? "Create Squad" : "创建 Squad"}
+                  </Button>
+                </div>
+                {allLeaders.some((entry) => entry.leader.id !== leaderId && entry.leader.status !== "archived") ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {allLeaders
+                      .filter((entry) => entry.leader.id !== leaderId && entry.leader.status !== "archived")
+                      .map((entry) => {
+                        const checked = newSquadMembers.includes(entry.leader.id);
+                        return (
+                          <label
+                            key={entry.leader.id}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px]"
+                          >
+                            <input
+                              type="checkbox"
+                              data-testid={`workbench-squad-member-checkbox-${entry.leader.id}`}
+                              checked={checked}
+                              onChange={() =>
+                                setNewSquadMembers((prev) =>
+                                  prev.includes(entry.leader.id)
+                                    ? prev.filter((id) => id !== entry.leader.id)
+                                    : [...prev, entry.leader.id],
+                                )
+                              }
+                            />
+                            <span>
+                              {entry.leader.name} ({entry.leader.capabilityTier ?? "propose"})
+                            </span>
+                          </label>
+                        );
+                      })}
+                  </div>
+                ) : null}
+              </form>
+
+              {squads.length === 0 ? (
+                <p className="py-3 text-center text-muted-foreground">
+                  {isEn ? "This Navigator is not in any Squad yet." : "当前领航员尚未加入任何 Squad 小队。"}
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {squads.map((squad) => {
+                    const peers = squad.members.filter((m) => m.leaderId !== leaderId);
+                    const draft = handoffDraftBySquad[squad.id] ?? {
+                      toLeaderId: peers[0]?.leaderId ?? "",
+                      title: "",
+                      message: "",
+                      requestedAction: "consult" as SquadHandoffAction,
+                      itemId: "",
+                      projectId: "",
+                    };
+                    const freezeText = freezeInputBySquad[squad.id] ?? "";
+                    const memberName = (id: string) =>
+                      allLeaders.find((entry) => entry.leader.id === id)?.leader.name ?? id;
+                    const memberTier = (id: string) =>
+                      allLeaders.find((entry) => entry.leader.id === id)?.leader.capabilityTier ?? "propose";
+
+                    return (
+                      <div
+                        key={squad.id}
+                        data-testid={`workbench-squad-${squad.id}`}
+                        className="space-y-2.5 rounded-xl border border-border bg-background/80 p-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-foreground">{squad.name}</span>
+                            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
+                              {squad.topology}
+                            </span>
+                            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
+                              max_hops={squad.maxHops} · seq={squad.sequence}
+                            </span>
+                            <span className="text-[10px] text-muted-foreground">
+                              hub: {memberName(squad.hubLeaderId)}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`workbench-squad-toggle-topology-${squad.id}`}
+                              disabled={busy}
+                              onClick={() => void handleToggleSquadTopology(squad)}
+                            >
+                              {squad.topology === "hub_only"
+                                ? isEn
+                                  ? "Enable bounded_handoff"
+                                  : "开放 bounded_handoff"
+                                : isEn
+                                  ? "Restrict to hub_only"
+                                  : "收紧为 hub_only"}
+                            </Button>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          {squad.members.map((member) => (
+                            <div
+                              key={member.leaderId}
+                              data-testid={`workbench-squad-member-${squad.id}-${member.leaderId}`}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5"
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-medium text-foreground">{memberName(member.leaderId)}</span>
+                                <span className="rounded bg-background px-1.5 py-0.5 font-mono text-[10px]">
+                                  {memberTier(member.leaderId)}
+                                </span>
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                                    member.status === "stopped"
+                                      ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                      : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                  }`}
+                                >
+                                  {member.status} · stop&lt;={member.stoppedThroughSequence}
+                                </span>
+                              </div>
+                              <div>
+                                {member.status === "active" ? (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid={`workbench-squad-stop-${squad.id}-${member.leaderId}`}
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void runWork(async () => {
+                                        await leaderRequest(`squads/${squad.id}/members/${member.leaderId}/stop`, {});
+                                        return isEn ? "Member stopped cleanly." : "已局部停止该成员。";
+                                      })
+                                    }
+                                  >
+                                    <PauseCircleIcon className="mr-1 size-3" aria-hidden="true" />
+                                    {isEn ? "Stop member" : "停止成员"}
+                                  </Button>
+                                ) : (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid={`workbench-squad-resume-${squad.id}-${member.leaderId}`}
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void runWork(async () => {
+                                        await leaderRequest(`squads/${squad.id}/members/${member.leaderId}/resume`, {});
+                                        return isEn ? "Member resumed." : "已恢复成员接单。";
+                                      })
+                                    }
+                                  >
+                                    <PlayIcon className="mr-1 size-3" aria-hidden="true" />
+                                    {isEn ? "Resume" : "恢复"}
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/15 p-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="text"
+                              data-testid={`workbench-squad-freeze-input-${squad.id}`}
+                              value={freezeText}
+                              onChange={(e) =>
+                                setFreezeInputBySquad((prev) => ({ ...prev, [squad.id]: e.target.value }))
+                              }
+                              placeholder={isEn ? "Freeze itemId" : "输入要冻结的事项 itemId"}
+                              className="h-7 min-w-36 flex-1 rounded-md border border-input bg-background px-2 font-mono text-[11px]"
+                            />
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`workbench-squad-freeze-btn-${squad.id}`}
+                              disabled={busy || !freezeText.trim()}
+                              onClick={() => void handleFreezeSquadItem(squad.id, freezeText, true)}
+                            >
+                              <LockIcon className="mr-1 size-3" aria-hidden="true" />
+                              {isEn ? "Freeze item" : "冻结事项"}
+                            </Button>
+                          </div>
+                          {squad.frozenItems.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {squad.frozenItems.map((fid) => (
+                                <button
+                                  key={fid}
+                                  type="button"
+                                  data-testid={`workbench-squad-unfreeze-${squad.id}-${fid}`}
+                                  disabled={busy}
+                                  onClick={() => void handleFreezeSquadItem(squad.id, fid, false)}
+                                  className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300"
+                                >
+                                  <UnlockIcon className="size-2.5" aria-hidden="true" />
+                                  {fid}
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+
+                        {peers.length > 0 ? (
+                          <form
+                            onSubmit={(e) => void handleSendSquadHandoff(squad, e)}
+                            className="grid grid-cols-1 gap-1.5 rounded-lg border border-border/60 bg-muted/15 p-2 sm:grid-cols-12"
+                          >
+                            <select
+                              data-testid={`workbench-squad-handoff-target-${squad.id}`}
+                              value={draft.toLeaderId}
+                              onChange={(e) =>
+                                setHandoffDraftBySquad((prev) => ({
+                                  ...prev,
+                                  [squad.id]: { ...draft, toLeaderId: e.target.value },
+                                }))
+                              }
+                              className="h-7 rounded-md border border-input bg-background px-2 text-xs sm:col-span-4"
+                            >
+                              {peers.map((peer) => (
+                                <option key={peer.leaderId} value={peer.leaderId}>
+                                  {memberName(peer.leaderId)} ({memberTier(peer.leaderId)})
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              data-testid={`workbench-squad-handoff-action-${squad.id}`}
+                              value={draft.requestedAction}
+                              onChange={(e) =>
+                                setHandoffDraftBySquad((prev) => ({
+                                  ...prev,
+                                  [squad.id]: {
+                                    ...draft,
+                                    requestedAction: e.target.value as SquadHandoffAction,
+                                  },
+                                }))
+                              }
+                              className="h-7 rounded-md border border-input bg-background px-2 text-xs sm:col-span-3"
+                            >
+                              <option value="consult">consult</option>
+                              <option value="review">review</option>
+                              <option value="dispatch">dispatch</option>
+                            </select>
+                            <input
+                              type="text"
+                              data-testid={`workbench-squad-handoff-item-${squad.id}`}
+                              value={draft.itemId}
+                              onChange={(e) =>
+                                setHandoffDraftBySquad((prev) => ({
+                                  ...prev,
+                                  [squad.id]: { ...draft, itemId: e.target.value },
+                                }))
+                              }
+                              placeholder={isEn ? "itemId (optional)" : "itemId（可选）"}
+                              className="h-7 rounded-md border border-input bg-background px-2 font-mono text-[11px] sm:col-span-5"
+                            />
+                            <input
+                              type="text"
+                              data-testid={`workbench-squad-handoff-title-${squad.id}`}
+                              value={draft.title}
+                              onChange={(e) =>
+                                setHandoffDraftBySquad((prev) => ({
+                                  ...prev,
+                                  [squad.id]: { ...draft, title: e.target.value },
+                                }))
+                              }
+                              placeholder={isEn ? "Handoff title" : "交接任务标题"}
+                              className="h-7 rounded-md border border-input bg-background px-2 text-xs sm:col-span-4"
+                              required
+                            />
+                            <input
+                              type="text"
+                              data-testid={`workbench-squad-handoff-msg-${squad.id}`}
+                              value={draft.message}
+                              onChange={(e) =>
+                                setHandoffDraftBySquad((prev) => ({
+                                  ...prev,
+                                  [squad.id]: { ...draft, message: e.target.value },
+                                }))
+                              }
+                              placeholder={isEn ? "Structured handoff instructions" : "交接内容说明"}
+                              className="h-7 rounded-md border border-input bg-background px-2 text-xs sm:col-span-6"
+                              required
+                            />
+                            <Button
+                              type="submit"
+                              size="sm"
+                              data-testid={`workbench-squad-handoff-send-${squad.id}`}
+                              disabled={busy || !draft.title.trim() || !draft.message.trim()}
+                              className="sm:col-span-2"
+                            >
+                              <SendIcon className="mr-1 size-3" aria-hidden="true" />
+                              {isEn ? "Send" : "交接"}
+                            </Button>
+                          </form>
+                        ) : null}
+
+                        {squad.handoffs.length > 0 ? (
+                          <div className="space-y-1">
+                            {squad.handoffs.slice(0, 6).map((h) => (
+                              <div
+                                key={h.handoffId}
+                                data-testid={`workbench-squad-handoff-${h.handoffId}`}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 px-2 py-1 text-[11px]"
+                              >
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-[10px]">seq#{h.squadSequence}</span>
+                                  <span className="font-medium text-foreground">{h.title}</span>
+                                  <span className="text-muted-foreground">
+                                    {memberName(h.fromLeaderId)} -&gt; {memberName(h.toLeaderId)}
+                                  </span>
+                                  <span className="rounded bg-muted px-1 py-0.2 font-mono text-[10px]">
+                                    {h.state}
+                                  </span>
+                                </div>
+                                {h.state === "running" || h.state === "launching" || h.state === "queued" || h.state === "pending_approval" ? (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    data-testid={`workbench-squad-handoff-cancel-${h.handoffId}`}
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void runWork(async () => {
+                                        await leaderRequest(`squads/${squad.id}/handoffs/${h.handoffId}/cancel`, {});
+                                        return isEn ? "Handoff cancelled." : "交接已取消。";
+                                      })
+                                    }
+                                  >
+                                    {isEn ? "Cancel" : "取消"}
+                                  </Button>
+                                ) : null}
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           ) : null}
 

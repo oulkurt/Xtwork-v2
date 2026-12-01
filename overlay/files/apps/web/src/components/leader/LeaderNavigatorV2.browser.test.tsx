@@ -17,6 +17,7 @@ import {
   type NavigatorItemRecord,
   type NavigatorPatrolRecord,
   type NavigatorPatrolRunRecord,
+  type SquadRecord,
 } from "./leaderTypes";
 
 vi.mock("../../environments/primary/desktopAuth", () => ({
@@ -719,4 +720,331 @@ it("handles 5 structured Needs You cards, 3-tab Workbench (Items, Crew & Patrols
   await vi.waitFor(() => {
     expect(document.body.textContent).toContain("运行中 Crew 工单");
   });
+});
+
+it("handles squad_handoff escalation card in Needs You and full Squads Workbench tab flows", async () => {
+  stubDesktopBridge();
+  const threadId = "xtwork-leader-leader-eng-sq01";
+  const calls: Array<{ path: string; body?: Record<string, unknown> }> = [];
+  const engLeader: LeaderOverview["leader"] = {
+    id: "leader-eng",
+    name: "研发领航员",
+    avatar: "研",
+    role: "技术搭档",
+    status: "active",
+    pinnedThreadId: threadId,
+    awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+    dispatchProjectIds: ["proj-1"],
+    capabilityTier: "propose",
+    pluginToolPolicy: { mode: "inherit" },
+    ownerDmDesktopGrants: [],
+    imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const secLeader: LeaderOverview["leader"] = {
+    id: "leader-sec",
+    name: "安全审查员",
+    avatar: "安",
+    role: "安全审校",
+    status: "active",
+    pinnedThreadId: "xtwork-leader-leader-sec-0001",
+    awarenessScope: { kind: "all_local", projectIds: [] },
+    dispatchProjectIds: ["proj-1", "proj-2"],
+    capabilityTier: "full_crew",
+    pluginToolPolicy: { mode: "inherit" },
+    ownerDmDesktopGrants: [],
+    imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  let inquiriesList: NavigatorInquiryRecord[] = [
+    {
+      id: "inq-sq-1",
+      leaderId: "leader-eng",
+      threadId,
+      runId: null,
+      kind: "squad_handoff",
+      status: "pending",
+      title: "Squad 跨权交接确认 · 安全审查员",
+      summary: "研发领航员 -> 安全审查员",
+      payload: {
+        handoffId: "sqh-pending-1",
+        squadId: "squad-initial",
+        squadName: "上线护航 Squad",
+        fromLeaderId: "leader-eng",
+        fromLeaderName: "研发领航员",
+        toLeaderId: "leader-sec",
+        toLeaderName: "安全审查员",
+        title: "审批高危发布检查",
+        message: "需要全权限安全检查 proj-2",
+        requestedAction: "dispatch",
+        projectId: "proj-2",
+        projectTitle: "Security Repo",
+        hopCount: 1,
+        escalationReasons: ["capability_tier_upgrade", "cross_project_dispatch_gap"],
+      },
+      payloadHash: "hash-sq-1",
+      result: null,
+      idempotencyKey: null,
+      itemId: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+      decidedAt: null,
+    },
+  ];
+  let squadsList: SquadRecord[] = [
+    {
+      id: "squad-initial",
+      name: "上线护航 Squad",
+      description: "",
+      topology: "hub_only",
+      hubLeaderId: "leader-eng",
+      maxHops: 1,
+      sequence: 1,
+      frozenItems: [],
+      status: "active",
+      createdAt: 1000,
+      updatedAt: 1000,
+      members: [
+        {
+          squadId: "squad-initial",
+          leaderId: "leader-eng",
+          roleLabel: "hub",
+          status: "active",
+          stoppedThroughSequence: 0,
+          frozenItems: [],
+          joinedAt: 1000,
+          updatedAt: 1000,
+        },
+        {
+          squadId: "squad-initial",
+          leaderId: "leader-sec",
+          roleLabel: "reviewer",
+          status: "active",
+          stoppedThroughSequence: 0,
+          frozenItems: [],
+          joinedAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+      handoffs: [],
+    },
+  ];
+  const sharedBudget: CrewSlotBudgetView = {
+    activeGlobal: 2,
+    maxGlobal: 2,
+    maxPerProject: 1,
+    activeByProject: { "proj-1": 1 },
+    activeCrewIds: ["crew-1"],
+    queuedCount: 0,
+  };
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const fullUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const urlObj = new URL(fullUrl, "http://localhost");
+      const path = urlObj.pathname.replace(/^\/api\/xtwork\/im\//, "");
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+      if (init?.method === "POST") calls.push({ path, body });
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+
+      if (path === "navigator/catalog") return json(sampleCatalog);
+      if (path === "leaders") {
+        return json({
+          leaders: [
+            {
+              leader: engLeader,
+              bindings: [],
+              connections: [],
+              needsYouCount: inquiriesList.length,
+              runningCount: 0,
+              pendingApprovalCount: 0,
+              pausedPendingCount: 0,
+              pendingInquiryCount: inquiriesList.length,
+              crewBudget: sharedBudget,
+            },
+            {
+              leader: secLeader,
+              bindings: [],
+              connections: [],
+              needsYouCount: 0,
+              runningCount: 0,
+              pendingApprovalCount: 0,
+              pausedPendingCount: 0,
+              pendingInquiryCount: 0,
+              crewBudget: sharedBudget,
+            },
+          ],
+        });
+      }
+      if (path === "leaders/leader-eng/overview") {
+        return json({
+          leader: engLeader,
+          bindings: [],
+          connections: [],
+          pausedPending: [],
+          needsYou: {
+            snapshotSequence: 1,
+            needsYouCount: inquiriesList.length,
+            runningCount: 0,
+            completedCount: 0,
+            failedCount: 0,
+            pendingApprovalCount: 0,
+            threads: [],
+          },
+          approvals: [],
+          pluginApprovals: [],
+          inquiries: inquiriesList,
+          crewBudget: sharedBudget,
+          patrolsSummary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 },
+        });
+      }
+      if (path === "leaders/leader-eng/inquiries/inq-sq-1/decide") {
+        inquiriesList = [];
+        return json({ inquiry: { id: "inq-sq-1", status: "accepted" } });
+      }
+      if (path === "leaders/leader-eng/items") {
+        return json({ items: [], summary: { openCount: 0, inProgressCount: 0, waitingUserCount: 0, snoozedCount: 0, doneCount: 0, cancelledCount: 0, owedMailCount: 0 } });
+      }
+      if (path === "leaders/leader-eng/crews") {
+        return json({ crews: [], budget: sharedBudget });
+      }
+      if (path === "leaders/leader-eng/patrols") {
+        return json({ patrols: [], runsByPatrolId: {}, summary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 } });
+      }
+      if (path === "leaders/leader-eng/home") {
+        return json({
+          home: {
+            leaderId: "leader-eng",
+            rootDir: "/tmp/leaders/leader-eng",
+            navigatorManifest: "# NAV",
+            soul: "# SOUL",
+            soulSha256: "s1",
+            crew: "# CREW",
+            crewSha256: "c1",
+            privateMemory: "# MEM",
+            privateMemorySha256: "m1",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      if (path === "squads" && !init?.method) {
+        return json({ squads: squadsList, budget: sharedBudget });
+      }
+      if (path === "squads" && init?.method === "POST") {
+        const created: SquadRecord = {
+          id: "squad-new-2",
+          name: String(body?.name ?? "Squad 2"),
+          description: "",
+          topology: body?.topology === "bounded_handoff" ? "bounded_handoff" : "hub_only",
+          hubLeaderId: "leader-eng",
+          maxHops: 1,
+          sequence: 0,
+          frozenItems: [],
+          status: "active",
+          createdAt: 2000,
+          updatedAt: 2000,
+          members: [
+            {
+              squadId: "squad-new-2",
+              leaderId: "leader-eng",
+              roleLabel: "",
+              status: "active",
+              stoppedThroughSequence: 0,
+              frozenItems: [],
+              joinedAt: 2000,
+              updatedAt: 2000,
+            },
+          ],
+          handoffs: [],
+        };
+        squadsList = [created, ...squadsList];
+        return json({ squad: created });
+      }
+      if (path === "squads/squad-initial/update") {
+        squadsList = squadsList.map((sq) =>
+          sq.id === "squad-initial" ? { ...sq, topology: "bounded_handoff" } : sq,
+        );
+        return json({ squad: squadsList.find((sq) => sq.id === "squad-initial") });
+      }
+      if (path === "squads/squad-initial/freeze-item") {
+        const itemId = String(body?.itemId ?? "");
+        squadsList = squadsList.map((sq) =>
+          sq.id === "squad-initial" ? { ...sq, frozenItems: [itemId], sequence: sq.sequence + 1 } : sq,
+        );
+        return json({ squad: squadsList.find((sq) => sq.id === "squad-initial") });
+      }
+      if (path === "squads/squad-initial/members/leader-sec/stop") {
+        squadsList = squadsList.map((sq) =>
+          sq.id === "squad-initial"
+            ? {
+                ...sq,
+                sequence: sq.sequence + 1,
+                members: sq.members.map((m) =>
+                  m.leaderId === "leader-sec"
+                    ? { ...m, status: "stopped", stoppedThroughSequence: sq.sequence + 1 }
+                    : m,
+                ),
+              }
+            : sq,
+        );
+        return json({ squad: squadsList.find((sq) => sq.id === "squad-initial") });
+      }
+      if (path === "squads/squad-initial/handoffs") {
+        return json({ status: "pending_approval" });
+      }
+      return json({});
+    }),
+  );
+
+  await page.viewport(760, 520);
+  await using _screen = await render(
+    <LeaderSupervisoryBar
+      threadId={threadId}
+      environmentId={EnvironmentId.make("local")}
+      availableProjects={[{ id: "proj-1", title: "Core App" }]}
+    />,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByRole("button", { name: "Needs You (1)" })).toBeVisible();
+  await page.getByRole("button", { name: "Needs You (1)" }).click();
+  await expect.element(page.getByTestId("navigator-inquiry-card-inq-sq-1")).toMatchTextContent(/capability_tier_upgrade/);
+  await page.getByTestId("navigator-inquiry-accept-inq-sq-1").click();
+  await vi.waitFor(() => {
+    expect(calls.some((c) => c.path === "leaders/leader-eng/inquiries/inq-sq-1/decide" && c.body?.expectedPayloadHash === "hash-sq-1")).toBe(true);
+  });
+
+  await page.getByTestId("leader-workbench-button").click();
+  await page.getByTestId("workbench-tab-squads").click();
+  await expect.element(page.getByTestId("workbench-squad-budget")).toMatchTextContent(/2\/2/);
+
+  await page.getByTestId("workbench-squad-name-input").fill("应急协同 Squad");
+  await page.getByTestId("workbench-squad-member-checkbox-leader-sec").click();
+  await page.getByTestId("workbench-squad-create-btn").click();
+  await expect.element(page.getByTestId("workbench-squad-squad-new-2")).toBeVisible();
+
+  await page.getByTestId("workbench-squad-toggle-topology-squad-initial").click();
+  await vi.waitFor(() => {
+    expect(calls.some((c) => c.path === "squads/squad-initial/update" && c.body?.topology === "bounded_handoff")).toBe(true);
+  });
+
+  await page.getByTestId("workbench-squad-freeze-input-squad-initial").fill("item-lock-9");
+  await page.getByTestId("workbench-squad-freeze-btn-squad-initial").click();
+  await expect.element(page.getByTestId("workbench-squad-unfreeze-squad-initial-item-lock-9")).toBeVisible();
+
+  await page.getByTestId("workbench-squad-handoff-title-squad-initial").fill("复查安全边界");
+  await page.getByTestId("workbench-squad-handoff-msg-squad-initial").fill("检查 proj-2 权限");
+  await page.getByTestId("workbench-squad-handoff-send-squad-initial").click();
+  await vi.waitFor(() => {
+    expect(calls.some((c) => c.path === "squads/squad-initial/handoffs" && c.body?.toLeaderId === "leader-sec")).toBe(true);
+  });
+
+  await page.getByTestId("workbench-squad-stop-squad-initial-leader-sec").click();
+  await expect.element(page.getByTestId("workbench-squad-resume-squad-initial-leader-sec")).toBeVisible();
 });

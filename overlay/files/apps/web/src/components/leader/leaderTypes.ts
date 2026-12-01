@@ -101,7 +101,13 @@ export interface NavigatorItemsSummary {
   readonly owedMailCount: number;
 }
 
-export type InquiryKind = "ask" | "offer" | "peer_create" | "crew_dispatch" | "memory_guard";
+export type InquiryKind =
+  | "ask"
+  | "offer"
+  | "peer_create"
+  | "crew_dispatch"
+  | "memory_guard"
+  | "squad_handoff";
 export type InquiryStatus = "pending" | "accepted" | "rejected" | "cancelled";
 
 export interface AskOption {
@@ -160,12 +166,97 @@ export interface MemoryGuardInquiryPayload {
   readonly diffPreview: string;
 }
 
+export interface SquadHandoffInquiryPayload {
+  readonly handoffId: string;
+  readonly squadId: string;
+  readonly squadName: string;
+  readonly fromLeaderId: string;
+  readonly fromLeaderName: string;
+  readonly toLeaderId: string;
+  readonly toLeaderName: string;
+  readonly title: string;
+  readonly message: string;
+  readonly requestedAction: "consult" | "review" | "dispatch";
+  readonly projectId?: string;
+  readonly projectTitle?: string;
+  readonly itemId?: string;
+  readonly hopCount: number;
+  readonly escalationReasons: readonly string[];
+}
+
 export type InquiryPayload =
   | AskInquiryPayload
   | OfferInquiryPayload
   | PeerCreateInquiryPayload
   | CrewDispatchInquiryPayload
-  | MemoryGuardInquiryPayload;
+  | MemoryGuardInquiryPayload
+  | SquadHandoffInquiryPayload;
+
+export type SquadTopology = "hub_only" | "bounded_handoff";
+export type SquadHandoffAction = "consult" | "review" | "dispatch";
+export type SquadHandoffState =
+  | "pending_approval"
+  | "queued"
+  | "launching"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "rejected";
+
+export interface SquadMemberRecord {
+  readonly squadId: string;
+  readonly leaderId: string;
+  readonly roleLabel: string;
+  readonly status: "active" | "stopped";
+  readonly stoppedThroughSequence: number;
+  readonly frozenItems: readonly string[];
+  readonly joinedAt: number;
+  readonly updatedAt: number;
+}
+
+export interface SquadHandoffRecord {
+  readonly handoffId: string;
+  readonly squadId: string;
+  readonly squadSequence: number;
+  readonly fromLeaderId: string;
+  readonly toLeaderId: string;
+  readonly parentHandoffId: string | null;
+  readonly hopCount: number;
+  readonly itemId: string | null;
+  readonly projectId: string | null;
+  readonly title: string;
+  readonly message: string;
+  readonly requestedAction: SquadHandoffAction;
+  readonly escalationReasons: readonly string[];
+  readonly inquiryId: string | null;
+  readonly approvalGrant: string;
+  readonly state: SquadHandoffState;
+  readonly targetThreadId: string | null;
+  readonly targetRunId: string | null;
+  readonly leaseEpoch: number;
+  readonly leaseExpiresAt: number | null;
+  readonly outcome: string | null;
+  readonly lastError: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface SquadRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly topology: SquadTopology;
+  readonly hubLeaderId: string;
+  readonly maxHops: number;
+  readonly sequence: number;
+  readonly frozenItems: readonly string[];
+  readonly status: "active" | "archived";
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly members: readonly SquadMemberRecord[];
+  readonly handoffs: readonly SquadHandoffRecord[];
+}
 
 export interface NavigatorInquiryRecord {
   readonly id: string;

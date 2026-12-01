@@ -6,6 +6,7 @@ import {
   RocketIcon,
   SparklesIcon,
   UserPlusIcon,
+  UsersIcon,
   XIcon,
 } from "lucide-react";
 import { Button } from "../ui/button";
@@ -19,6 +20,7 @@ import {
   type NavigatorInquiryRecord,
   type OfferInquiryPayload,
   type PeerCreateInquiryPayload,
+  type SquadHandoffInquiryPayload,
 } from "./leaderTypes";
 
 export interface NavigatorNeedsYouCardsProps {
@@ -126,6 +128,12 @@ function InquiryCardRow({
           icon: <BrainCircuitIcon className="size-3.5 text-rose-600" aria-hidden="true" />,
           badge: isEn ? "Memory guard" : "记忆大删减告警",
           tone: "border-rose-500/35 bg-rose-500/5",
+        };
+      case "squad_handoff":
+        return {
+          icon: <UsersIcon className="size-3.5 text-violet-600" aria-hidden="true" />,
+          badge: isEn ? "Squad escalation" : "Squad 跨权交接确认",
+          tone: "border-violet-500/35 bg-violet-500/5",
         };
     }
   })();
@@ -442,6 +450,70 @@ function InquiryCardRow({
                     onClick={() => void submitDecision("accepted")}
                   >
                     {isEn ? "Allow overwrite" : "确认覆盖写入"}
+                  </Button>
+                </div>
+              </div>
+            );
+          })()
+        : null}
+
+      {inquiry.kind === "squad_handoff"
+        ? (() => {
+            const payload = inquiry.payload as SquadHandoffInquiryPayload;
+            return (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <span className="rounded bg-background/85 px-1.5 py-0.5 font-medium text-foreground">
+                    {payload.squadName}
+                  </span>
+                  <span className="font-medium text-foreground">
+                    {payload.fromLeaderName} -&gt; {payload.toLeaderName}
+                  </span>
+                  <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] text-violet-700 dark:text-violet-300">
+                    {payload.requestedAction} · hop {payload.hopCount}/1
+                  </span>
+                  {payload.projectTitle || payload.projectId ? (
+                    <span className="rounded bg-background/85 px-1.5 py-0.5 text-[10px]">
+                      {payload.projectTitle ?? payload.projectId}
+                    </span>
+                  ) : null}
+                </div>
+                {payload.escalationReasons.length > 0 ? (
+                  <div className="flex flex-wrap gap-1">
+                    {payload.escalationReasons.map((reason) => (
+                      <span
+                        key={reason}
+                        className="rounded border border-violet-500/35 bg-background/85 px-1.5 py-0.5 font-mono text-[10px] text-violet-700 dark:text-violet-300"
+                      >
+                        {reason}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="rounded-lg bg-muted/60 p-2 text-[11px] text-foreground">
+                  {payload.message}
+                </div>
+                <div className="flex justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid={`navigator-inquiry-reject-${inquiry.id}`}
+                    disabled={disabled}
+                    onClick={() => void submitDecision("rejected")}
+                  >
+                    <XIcon className="mr-1 size-3" aria-hidden="true" />
+                    {isEn ? "Deny handoff" : "拒绝跨权交接"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid={`navigator-inquiry-accept-${inquiry.id}`}
+                    disabled={disabled}
+                    onClick={() => void submitDecision("accepted")}
+                  >
+                    <CheckIcon className="mr-1 size-3" aria-hidden="true" />
+                    {isEn ? "Approve once" : "批准本次交接"}
                   </Button>
                 </div>
               </div>
