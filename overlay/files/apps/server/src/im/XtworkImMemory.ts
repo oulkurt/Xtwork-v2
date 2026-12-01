@@ -30,10 +30,6 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-/**
- * Recursively copy individual missing files from `src` into `dst` without ever overwriting
- * existing files in `dst`. Safe to resume after partial/interrupted migrations (S10).
- */
 async function copyMissingEntries(src: string, dst: string): Promise<void> {
   let stat;
   try {
@@ -75,11 +71,6 @@ export class XtworkImMemory {
     this.root = root;
   }
 
-  /**
-   * Idempotently migrate legacy ADR-011 root companion files (`ROLE.md`, `private/`, `groups/`)
-   * into `leaders/<defaultLeaderId>/` per ADR-013 §5. Copies missing files individually so an
-   * interrupted migration finishes cleanly on restart without ever clobbering existing Leader files.
-   */
   async ensureMigrated(defaultLeaderId = DEFAULT_LEADER_ID): Promise<void> {
     if (this.migrated) return;
     const leaderId = validateLeaderId(defaultLeaderId);
@@ -141,10 +132,6 @@ export class XtworkImMemory {
     }
   }
 
-  /**
-   * Copy an Owner-approved private content snapshot into a specific group's notes directory
-   * (ADR-013 §4: snapshot-bound share, never grants live read access to `private/`).
-   */
   async writeSharedSnapshot(
     targetScope: CompanionScope,
     snapshotHash: string,

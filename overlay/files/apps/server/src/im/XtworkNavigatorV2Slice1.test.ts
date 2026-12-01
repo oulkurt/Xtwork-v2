@@ -583,7 +583,16 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
             abortSignal,
           ),
         );
-        expect(String(toolOut)).toContain("Alpha Real Title");
+        const parsedStatusOut = JSON.parse(
+          String(toolOut)
+            .split("\n")
+            .find((line) => line.startsWith("{")) ?? "{}",
+        ) as Record<string, unknown>;
+        expect("threads" in parsedStatusOut).toBe(false);
+        expect(parsedStatusOut.snapshotSequence).toBe(9);
+        expect(parsedStatusOut.runningCount).toBe(1);
+        expect(String(toolOut)).not.toContain("Alpha Task");
+        expect(String(toolOut)).not.toContain("Alpha Real Title");
 
         const syncPayloads: Array<Record<string, unknown>> = [];
         const failedSync = yield* syncBridgeBindingsOnce(
@@ -686,7 +695,32 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
             },
             getClient: Effect.die("unused"),
           });
-          const res = yield* server.callTool({ name: "todo__list", arguments: {} }).pipe(
+          const hiddenCall = yield* server.callTool({ name: "todo__list", arguments: {} }).pipe(
+            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: EnvironmentId.make("env-1"),
+              capabilities: new Set<"orchestration">(),
+              issuedAt: 0,
+              requestNamespace: "ns",
+              thread: {
+                threadId: ThreadId.make(prefixlessThread),
+                providerSessionId: "sess-1",
+                providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+              },
+              client: undefined,
+            }),
+            Effect.result,
+          );
+          expect(hiddenCall._tag).toBe("Failure");
+
+          const bareEnv = yield* Layer.build(
+            XtworkPluginMcp.layer.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+            ),
+          );
+          const bareServer = Context.get(bareEnv, McpServer.McpServer);
+          const res = yield* bareServer.callTool({ name: "todo__list", arguments: {} }).pipe(
             Effect.provideService(McpSchema.McpServerClient, client),
             Effect.provideService(McpInvocationContext.McpInvocationContext, {
               environmentId: EnvironmentId.make("env-1"),
@@ -845,6 +879,70 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
         } finally {
           setActiveXtworkPolicyHook(undefined);
         }
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("enforces strict awarenessScope parsing, preserves auto triggerOrigin under narrowDelegatedPolicy, keeps bound run policies immutable, fails closed on corrupt protected rows, and fails startup sync when connections.list errors", async () => {
+    const secMod = await import("./XtworkImSecurity.ts");
+    const imSvc = await import("./XtworkImService.ts");
+    const SqlClientMod = await import("effect/sql/SqlClient");
+
+    expect(secMod.parseAwarenessScopeStrict({ kind: "projects", projectIds: ["proj-a"] }).ok).toBe(true);
+    expect(secMod.parseAwarenessScopeStrict({ kind: "all_local", projectIds: ["proj-a"] }).ok).toBe(false);
+    expect(secMod.parseAwarenessScopeStrict({ kind: "unknown" }).ok).toBe(false);
+
+    const narrowed = secMod.narrowDelegatedPolicy(
+      { ...secMod.desktopContext, triggerOrigin: "auto" },
+      { source: "im", triggerOrigin: "desktop_user" },
+    );
+    expect(narrowed.triggerOrigin).toBe("auto");
+    expect(narrowed.source).toBe("im");
+
+    const nowMs = Date.now();
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClientMod.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        yield* leaders.ensureDefaultLeader();
+
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-imm-1",
+          runId: "run-imm-1",
+          threadId: "thread-imm-1",
+          context: secMod.desktopContext,
+        });
+        const mutateBound = yield* leaders
+          .persistPolicyBeforeLaunch({
+            commandId: "cmd-imm-1",
+            runId: "run-imm-1",
+            threadId: "thread-imm-1",
+            context: { ...secMod.desktopContext, leaderId: "leader-other" },
+          })
+          .pipe(Effect.result);
+        expect(mutateBound._tag).toBe("Failure");
+
+        yield* sql`
+          INSERT INTO xtwork_protected_threads (
+            thread_id, leader_id, binding_id, binding_epoch, policy_digest, policy_json, created_at
+          ) VALUES (
+            'thread-corrupt-prot', 'leader-default', NULL, NULL, 'digest-bad', '{not-json', ${nowMs}
+          )
+        `;
+        const reloadedLeaders = yield* makeLeaderStore();
+        expect(reloadedLeaders.isProtectedThreadSync("thread-corrupt-prot")).toBe(true);
+
+        const syncFail = yield* imSvc
+          .syncBridgeBindingsOnce(
+            leaders,
+            async () => {
+              throw new Error("bridge offline");
+            },
+            true,
+            true,
+          )
+          .pipe(Effect.result);
+        expect(syncFail._tag).toBe("Failure");
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });

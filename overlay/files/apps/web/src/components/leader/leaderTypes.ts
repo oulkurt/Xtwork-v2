@@ -702,7 +702,9 @@ export async function leaderRequest<T>(
   });
   const value = await res.json();
   if (!res.ok) {
-    throw new Error(typeof value?.error === "string" ? value.error : "领航员服务暂不可用。");
+    const err = new Error(typeof value?.error === "string" ? value.error : "领航员服务暂不可用。");
+    Object.assign(err, { status: res.status, data: value });
+    throw err;
   }
   return value as T;
 }

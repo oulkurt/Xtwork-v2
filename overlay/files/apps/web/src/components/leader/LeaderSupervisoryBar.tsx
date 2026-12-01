@@ -40,6 +40,7 @@ import {
   type LeaderListItem,
   type LeaderOverview,
   type NavigatorCatalogResponse,
+  type NavigatorItemEventRecord,
   type NavigatorPluginToolDescriptor,
   type NavigatorPluginToolPolicy,
 } from "./leaderTypes";
@@ -257,6 +258,7 @@ export function LeaderSupervisoryBar({
   const [expandedPausedIds, setExpandedPausedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [diagnosticsFallback, setDiagnosticsFallback] = useState("");
   const [drawerMaxHeight, setDrawerMaxHeight] = useState<number | null>(null);
+  const [owedMailEvents, setOwedMailEvents] = useState<readonly NavigatorItemEventRecord[]>([]);
 
   const [draftName, setDraftName] = useState("");
   const [draftAvatar, setDraftAvatar] = useState("");
@@ -492,6 +494,30 @@ export function LeaderSupervisoryBar({
       .catch(() => {});
     return () => controller.abort();
   }, [configOpen, desktop]);
+
+  useEffect(() => {
+    if (!expanded || !desktop || !overview?.leader.id) {
+      setOwedMailEvents([]);
+      return;
+    }
+    const controller = new AbortController();
+    void leaderRequest<{ owedMailEvents?: NavigatorItemEventRecord[] }>(
+      `leaders/${overview.leader.id}/items?limit=20`,
+      undefined,
+      controller.signal,
+    )
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setOwedMailEvents(Array.isArray(res.owedMailEvents) ? res.owedMailEvents : []);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setOwedMailEvents([]);
+        }
+      });
+    return () => controller.abort();
+  }, [expanded, desktop, overview?.leader.id, overview?.itemsSummary?.owedMailCount]);
 
   useEffect(() => {
     if (!expanded && !configOpen) return;
@@ -1163,6 +1189,49 @@ export function LeaderSupervisoryBar({
           await refreshOverview();
         }}
       />
+
+      {owedMailEvents.length > 0 || (overview.itemsSummary?.owedMailCount ?? 0) > 0 ? (
+        <div
+          data-testid="leader-owed-mail-events"
+          className="space-y-2 rounded-xl border border-blue-500/25 bg-blue-500/5 p-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-foreground">
+              {isEn
+                ? `Unread Item Updates (${owedMailEvents.length || (overview.itemsSummary?.owedMailCount ?? 0)})`
+                : `未读事项变更（${owedMailEvents.length || (overview.itemsSummary?.owedMailCount ?? 0)}）`}
+            </h3>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="leader-owed-mail-ack"
+              disabled={busy}
+              onClick={() =>
+                void runAction(async () => {
+                  await leaderRequest(`leaders/${leader.id}/items/ack-mail`, {
+                    ...(owedMailEvents.length > 0
+                      ? { eventIds: owedMailEvents.map((evt) => evt.eventId) }
+                      : { all: true }),
+                  });
+                  setOwedMailEvents([]);
+                }, isEn ? "Item updates acknowledged." : "已确认未读事项变更。")
+              }
+            >
+              {isEn ? "Acknowledge" : "确认已读"}
+            </Button>
+          </div>
+          {owedMailEvents.length > 0 ? (
+            <div className="space-y-1 text-[11px] text-muted-foreground">
+              {owedMailEvents.slice(0, 6).map((evt) => (
+                <div key={evt.eventId} className="truncate font-mono">
+                  [{evt.action}] {evt.itemId} ({evt.actorKind})
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {overview.approvals.length > 0 ? (
         <div className="space-y-2">

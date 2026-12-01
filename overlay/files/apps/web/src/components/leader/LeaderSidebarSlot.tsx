@@ -512,6 +512,9 @@ export function LeaderSidebarSlot({
       setNewRole("");
       setNewProjectIds([]);
       setSelectedTemplateId(null);
+      setSelectedScenarioId(null);
+      setSelectedCapabilityTier(null);
+      setEnableDefaultPatrols(true);
       setCreateError("");
       setCreating(false);
     }
@@ -731,6 +734,8 @@ export function LeaderSidebarSlot({
                       setSelectedTemplateId(null);
                       setNewRole("");
                     } else {
+                      setSelectedScenarioId(null);
+                      setSelectedCapabilityTier(null);
                       setSelectedTemplateId(tpl.id);
                       setNewRole(isEn ? tpl.promptEn : tpl.prompt);
                     }
@@ -806,6 +811,8 @@ export function LeaderSidebarSlot({
                 data-testid="leader-create-role-clear"
                 onClick={() => {
                   setSelectedTemplateId(null);
+                  setSelectedScenarioId(null);
+                  setSelectedCapabilityTier(null);
                   setNewRole("");
                 }}
                 className="shrink-0 text-foreground/70 hover:text-foreground"

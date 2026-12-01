@@ -320,6 +320,29 @@ function InquiryCardRow({
             placeholder={isEn ? "Role prompt (SOUL.md)" : "职责说明（写入 SOUL.md）"}
             className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground"
           />
+          <div
+            data-testid={`navigator-peer-permissions-${inquiry.id}`}
+            className="flex flex-wrap gap-1.5 rounded-lg bg-muted/45 px-2 py-1.5 font-mono text-[10px] text-muted-foreground"
+          >
+            <span>
+              {isEn ? "scope" : "感知"}:{" "}
+              {peerPayload.awarenessScope.kind === "projects"
+                ? `projects(${peerPayload.awarenessScope.projectIds.join(",") || "none"})`
+                : peerPayload.awarenessScope.kind}
+            </span>
+            <span>
+              {isEn ? "dispatch" : "派单白名单"}:{" "}
+              {peerPayload.dispatchProjectIds.length > 0
+                ? peerPayload.dispatchProjectIds.join(",")
+                : "none"}
+            </span>
+            <span>
+              {isEn ? "plugins" : "插件"}:{" "}
+              {peerPayload.pluginToolPolicy?.mode === "allowlist"
+                ? `allowlist(${peerPayload.pluginToolPolicy.tools.join(",") || "empty"})`
+                : peerPayload.pluginToolPolicy?.mode ?? "inherit"}
+            </span>
+          </div>
           <div className="flex justify-end gap-1.5">
             <Button
               type="button"

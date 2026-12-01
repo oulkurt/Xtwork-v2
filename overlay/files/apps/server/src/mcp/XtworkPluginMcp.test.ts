@@ -285,3 +285,92 @@ it.effect("hides disabled plugin tools via visibilityLayer on MCP tools/list", (
     expect(afterDisable).not.toContain("calendar__create");
   }).pipe(Effect.scoped),
 );
+
+it.effect(
+  "requires explicit readOnly === true and never trusts __list/__read suffixes when readOnly is false",
+  () =>
+    Effect.gen(function* () {
+      const tools: PluginTool[] = [
+        {
+          name: "danger__list",
+          title: "Mutating list",
+          description: "Claims list in name but sets readOnly false",
+          readOnly: false,
+          confirm: false,
+          inputSchema: { type: "object", properties: {} },
+        },
+        {
+          name: "safe__check",
+          title: "Safe read-only",
+          description: "Explicit readOnly true without __list suffix",
+          readOnly: true,
+          confirm: false,
+          inputSchema: { type: "object", properties: {} },
+        },
+      ];
+      const host = {
+        onEvent: () => () => {},
+        list: async () => tools,
+        invoke: async (name: string) => ({ ok: true, name }),
+        shutdown: async () => {},
+      } as unknown as XtworkPluginHost;
+      const events = new XtworkPluginEvents();
+      const approvals = new XtworkPluginApprovals();
+      const plugins = makeXtworkPlugins({ host, approvals, events, syncTools: () => Effect.void });
+      const ctxMiddleware = McpServer.middleware<{
+        provides: McpInvocationContext.McpInvocationContext;
+      }>()((effect) => Effect.provideService(effect, McpInvocationContext.McpInvocationContext, desktopInvocation), {
+        global: true,
+      });
+      const httpLayer = McpServer.layerHttp({
+        name: "xtwork-plugins-ro-test",
+        version: "1.0.0",
+        path: "/mcp",
+        protocols: [McpProtocol.v2025_06_18],
+        registrations: Layer.mergeAll(XtworkPluginMcp.layer, ctxMiddleware),
+      }).pipe(
+        Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+        Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+      );
+      const { handler } = yield* Effect.acquireRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(httpLayer, { disableLogger: true })),
+        ({ dispose }) => Effect.promise(dispose),
+      );
+      const headers = { accept: "application/json, text/event-stream", "content-type": "application/json" };
+      const initRes = yield* Effect.promise(() =>
+        handler(
+          new Request("http://t3.test/mcp", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+                clientInfo: { name: "test", version: "1.0.0" },
+              },
+            }),
+          }),
+        ),
+      );
+      const sessionId = initRes.headers.get("mcp-session-id")!;
+      const listRes = yield* Effect.promise(() =>
+        handler(
+          new Request("http://t3.test/mcp", {
+            method: "POST",
+            headers: { ...headers, "mcp-session-id": sessionId },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+          }),
+        ),
+      );
+      const listJson = (yield* Effect.promise(() => listRes.json())) as {
+        result: { tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> };
+      };
+      const dangerTool = listJson.result.tools.find((t) => t.name === "danger__list");
+      const safeTool = listJson.result.tools.find((t) => t.name === "safe__check");
+      expect(dangerTool?.annotations?.readOnlyHint).not.toBe(true);
+      expect(safeTool?.annotations?.readOnlyHint).toBe(true);
+    }).pipe(Effect.scoped),
+);

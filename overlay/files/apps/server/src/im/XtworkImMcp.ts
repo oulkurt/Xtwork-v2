@@ -19,7 +19,7 @@ import {
   scopedPath,
   untrustedEnvelope,
 } from "./XtworkImSecurity.ts";
-import { buildScopedAwareness } from "./XtworkLeaderAwareness.ts";
+import { buildCountsOnlyAwareness } from "./XtworkLeaderAwareness.ts";
 import { XtworkIm } from "./XtworkImService.ts";
 
 const field = { type: "string" } as const;
@@ -42,7 +42,7 @@ const schemas = {
 } as const;
 
 type ToolName = keyof typeof schemas;
-type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "leaders" | "projection" | "projectStore" | "markReplySucceeded">;
+type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "home" | "inquiries" | "leaders" | "projection" | "projectStore" | "markReplySucceeded">;
 type ImExecution = NonNullable<Effect.Success<ReturnType<NonNullable<XtworkIm["Service"]["dispatch"]>["resolveExecution"]>>>;
 const readOnly = new Set<ToolName>(["im__read", "im__search", "im__contact_list", "im__memory_read", "im__workspace_status"]);
 const rpcMethods = {
@@ -151,51 +151,45 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
               ownerDmDesktopGrants: [...freshLeader.ownerDmDesktopGrants, `project:${requestedProjectId}`],
             }
           : freshLeader;
-      const scoped = buildScopedAwareness({
+      const scoped = buildCountsOnlyAwareness({
         caller: context,
         leader: effectiveLeader,
         snapshotSequence: snapshot.snapshotSequence,
-        snapshotThreads: snapshot.threads,
+        snapshotThreads: requestedProjectId
+          ? snapshot.threads.filter((thread) => thread.projectId === requestedProjectId)
+          : snapshot.threads,
         ...(projectTitleById ? { projectTitleById } : {}),
         leaderStore: service.leaders,
         approvals: service.approvals,
       });
-      const threads = requestedProjectId
-        ? scoped.threads.filter((thread) => thread.projectId === requestedProjectId)
-        : scoped.threads;
       return untrustedEnvelope(
         {
-          snapshotSequence: scoped.snapshotSequence,
+          ...scoped,
           projectId: requestedProjectId ?? null,
-          threads,
         },
         context,
       );
     }
-    const scoped = buildScopedAwareness({
+    const scoped = buildCountsOnlyAwareness({
       caller: context,
       leader,
       snapshotSequence: snapshot.snapshotSequence,
-      snapshotThreads: snapshot.threads,
+      snapshotThreads: requestedProjectId
+        ? snapshot.threads.filter((thread) => thread.projectId === requestedProjectId)
+        : snapshot.threads,
       ...(projectTitleById ? { projectTitleById } : {}),
       leaderStore: service.leaders,
       approvals: service.approvals,
     });
-    const threads = requestedProjectId
-      ? scoped.threads.filter((thread) => thread.projectId === requestedProjectId)
-      : scoped.threads;
     return untrustedEnvelope(
       {
-        snapshotSequence: scoped.snapshotSequence,
+        ...scoped,
         projectId: requestedProjectId ?? null,
-        threads,
       },
       context,
     );
   }
 
-  // ADR-013 §4: Sharing private memory into a group MUST bind an exact content snapshot + hash
-  // and copy that snapshot into the group scope (never granting ongoing live read access to `private/`).
   if (
     name === "im__memory_share" ||
     (name === "im__memory_read" && context.replyAudience === "group" && memoryScope(args.scope ?? context.companionScope) === "private")
@@ -253,8 +247,64 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
     if (memoryNeedsApproval(context, scope) && (name === "im__memory_write" || scope !== "role")) {
       await approve({ ...args, scope, leaderId });
     }
-    if (name === "im__memory_read") return untrustedEnvelope(await service.memory.read(scope, note, leaderId), context);
-    await service.memory.write(scope, textField(args, "text"), note, leaderId);
+    if (name === "im__memory_read") {
+      if (service.home && scope !== "role") {
+        const readRes = await service.home.readFile({
+          leaderId,
+          kind: "memory",
+          scope,
+          ...(note ? { name: note } : {}),
+        });
+        return untrustedEnvelope(readRes.content, context);
+      }
+      return untrustedEnvelope(await service.memory.read(scope, note, leaderId), context);
+    }
+    const nextText = textField(args, "text");
+    if (service.home && scope !== "role") {
+      const writeRes = await service.home.writeMemoryChecked({
+        leaderId,
+        scope,
+        ...(note ? { note } : {}),
+        nextText,
+      });
+      if (writeRes.status === "needs_approval") {
+        const inquiry = service.inquiries
+          ? await Effect.runPromise(
+              service.inquiries.createInquiry({
+                leaderId,
+                threadId: execution.threadId ?? `xtwork-leader-${leaderId}`,
+                runId: execution.turnId,
+                kind: "memory_guard",
+                title: `IM 记忆防误删确认 (${writeRes.relativePath})`,
+                summary: `删减比例 ${Math.round(writeRes.report.shrinkRatio * 100)}%，标题变化 ${writeRes.report.previousHeadings} -> ${writeRes.report.nextHeadings}`,
+                payload: {
+                  scope,
+                  ...(note ? { note } : {}),
+                  relativePath: writeRes.relativePath,
+                  previousSha256: writeRes.report.previousSha256,
+                  nextSha256: writeRes.report.nextSha256,
+                  proposedText: nextText,
+                  shrinkRatio: writeRes.report.shrinkRatio,
+                  previousChars: writeRes.report.previousChars,
+                  nextChars: writeRes.report.nextChars,
+                  previousHeadings: writeRes.report.previousHeadings,
+                  nextHeadings: writeRes.report.nextHeadings,
+                  diffPreview: writeRes.report.diffPreview,
+                },
+                idempotencyKey: `memory_guard:${leaderId}:${scope}:${note ?? ""}:${writeRes.report.nextSha256}`,
+              }),
+            )
+          : undefined;
+        return {
+          saved: false,
+          needsApproval: true,
+          ...(inquiry ? { inquiryId: inquiry.id } : {}),
+          message: "Memory shrink exceeded degradation guard; waiting for Owner confirmation.",
+        };
+      }
+      return { saved: writeRes.status === "written" };
+    }
+    await service.memory.write(scope, nextText, note, leaderId);
     return { saved: true };
   }
 

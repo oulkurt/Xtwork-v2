@@ -53,9 +53,16 @@ export class XtworkPluginApprovals {
     return threadId === undefined ? all : all.filter((item) => item.threadId === threadId);
   }
 
-  decide(id: string, approved: boolean): boolean {
+  get(id: string): PluginApprovalRequest | undefined {
+    return this.pending.get(id)?.request;
+  }
+
+  decide(id: string, approved: boolean, expectedThreadId?: string): boolean {
     const entry = this.pending.get(id);
     if (entry === undefined) return false;
+    if (expectedThreadId !== undefined && entry.request.threadId !== expectedThreadId) {
+      return false;
+    }
     entry.finish(approved);
     return true;
   }

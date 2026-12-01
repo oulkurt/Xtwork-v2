@@ -8,8 +8,6 @@ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import type { CrewScheduler } from "./XtworkCrewScheduler.ts";
 import { isRecord, type BridgePayload } from "./XtworkImBridgeHost.ts";
 import {
-  DEFAULT_LEADER_ID,
-  extractLeaderIdFromDesktopThread,
   isLeaderDesktopThread,
   type CapabilityTier,
   type TriggerOrigin,
@@ -25,7 +23,7 @@ import type { InquiryStatus, NavigatorInquiriesStore } from "./XtworkNavigatorIn
 import { sanitizeItemPriority, sanitizeItemStatus, type NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
 import type { NavigatorPatrolService } from "./XtworkNavigatorPatrol.ts";
 import { listNavigatorTemplates } from "./XtworkNavigatorTemplates.ts";
-import { sanitizeSquadHandoffAction, type SquadStore } from "./XtworkSquadStore.ts";
+import { sanitizeSquadHandoffAction, type SquadRecord, type SquadStore } from "./XtworkSquadStore.ts";
 
 export const BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR: ReadonlySet<string> = new Set([
   "t3_thread_launch",
@@ -140,6 +138,7 @@ const schemas = {
     readOnly: false,
     properties: {
       itemId: { type: "string" },
+      expectedVersion: { type: "number" },
       linkKind: { type: "string" },
       targetId: { type: "string" },
       label: { type: "string" },
@@ -348,6 +347,90 @@ const AUTO_ALLOWED_TOOLS = new Set<string>([
   "navigator__item_flag",
 ]);
 
+export function isNavigatorToolAllowedForTier(
+  tool: string,
+  tier: CapabilityTier,
+): boolean {
+  const def = schemas[tool as NavigatorToolName];
+  if (!def) return false;
+  if (tier === "observe") {
+    return def.readOnly === true;
+  }
+  return true;
+}
+
+function resolveNavigatorToolPolicy(input: {
+  readonly threadId: string | undefined;
+  readonly runId?: string | null | undefined;
+  readonly tool: string;
+  readonly isProtected: boolean;
+}): { readonly allowed: boolean; readonly leaderId?: string; readonly triggerOrigin?: TriggerOrigin; readonly reason?: string } {
+  if (input.isProtected || !isLeaderDesktopThread(input.threadId)) {
+    return isNavigatorToolName(input.tool)
+      ? { allowed: false, reason: "Navigator tools are only available inside desktop Navigator threads." }
+      : { allowed: true };
+  }
+  const runtime = getActiveNavigatorControlPlaneRuntime();
+  if (!runtime || !input.threadId) {
+    return !isNavigatorToolName(input.tool) && !BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool)
+      ? { allowed: true }
+      : { allowed: false, reason: "Navigator control plane is unavailable." };
+  }
+  const leader =
+    findXtworkLeaderByDesktopThread(input.threadId) ??
+    runtime.leaders.findLeaderByDesktopThreadSync(input.threadId);
+  const activePinned = Boolean(
+    leader && leader.status === "active" && leader.pinnedThreadId === input.threadId,
+  );
+  if (!activePinned || !leader) {
+    return !isNavigatorToolName(input.tool) && !BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool)
+      ? { allowed: true }
+      : { allowed: false, reason: "Navigator tools require an active pinned Navigator thread." };
+  }
+  if (!isNavigatorToolName(input.tool)) {
+    return { allowed: !BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool) };
+  }
+  if (!(input.tool in schemas)) {
+    return { allowed: false, reason: `Unknown Navigator tool: ${input.tool}` };
+  }
+  const triggerOrigin =
+    resolveXtworkRunTriggerOrigin(input.threadId, input.runId) ??
+    (input.runId !== undefined && input.runId !== null ? "auto" : "desktop_user");
+  if (triggerOrigin === "im_inbound") {
+    return { allowed: false, reason: "Navigator control-plane tools are strictly forbidden during IM turns." };
+  }
+  if (leader.capabilityTier === "observe" && schemas[input.tool as NavigatorToolName].readOnly !== true) {
+    return { allowed: false, reason: "Navigator is in observe tier and only read-only Navigator tools are permitted." };
+  }
+  if (triggerOrigin === "auto" && !AUTO_ALLOWED_TOOLS.has(input.tool)) {
+    return { allowed: false, reason: "Autonomous turns are read-only and may only call read tools or navigator__item_flag." };
+  }
+  if (!isNavigatorToolAllowedForTier(input.tool, leader.capabilityTier)) {
+    return { allowed: false, reason: `Navigator tool "${input.tool}" is not allowed at capability tier "${leader.capabilityTier}".` };
+  }
+  return { allowed: true, leaderId: leader.id, triggerOrigin };
+}
+
+export function isNavigatorToolVisible(input: {
+  readonly threadId: string | undefined;
+  readonly runId?: string | null | undefined;
+  readonly tool: string;
+  readonly isProtected: boolean;
+}): boolean {
+  return resolveNavigatorToolPolicy(input).allowed;
+}
+
+function filterVisibleSquadHandoffs(squad: SquadRecord, callerLeaderId: string): SquadRecord {
+  return {
+    ...squad,
+    handoffs: squad.handoffs.filter(
+      (h) =>
+        h.fromLeaderId === callerLeaderId ||
+        (h.toLeaderId === callerLeaderId && h.state !== "pending_approval" && h.state !== "rejected"),
+    ),
+  };
+}
+
 function toolResult(value: unknown, isError = false) {
   return new McpSchema.CallToolResult({
     isError,
@@ -384,13 +467,18 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
   if (!isLeaderDesktopThread(caller.threadId)) {
     return toolResult("Navigator tools are only available inside desktop Navigator threads (xtwork-leader-*).", true);
   }
+  const leader = yield* runtime.leaders.getLeader(caller.leaderId);
+  if (!leader || leader.status !== "active" || leader.pinnedThreadId !== caller.threadId) {
+    return toolResult("Navigator was not found, is paused/archived, or thread is not the pinned session.", true);
+  }
+  if (leader.capabilityTier === "observe" && schemas[name].readOnly !== true) {
+    return toolResult("Navigator is in observe tier and only read-only tools are permitted.", true);
+  }
   if (caller.triggerOrigin === "auto" && !AUTO_ALLOWED_TOOLS.has(name)) {
     return toolResult("Autonomous turns are read-only and may only call read tools or navigator__item_flag.", true);
   }
-
-  const leader = yield* runtime.leaders.getLeader(caller.leaderId);
-  if (!leader || leader.status === "archived") {
-    return toolResult("Navigator was not found or is archived.", true);
+  if (!isNavigatorToolAllowedForTier(name, leader.capabilityTier)) {
+    return toolResult(`Navigator tool "${name}" is not allowed at capability tier "${leader.capabilityTier}".`, true);
   }
 
   switch (name) {
@@ -476,10 +564,15 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
       const itemId = typeof args.itemId === "string" ? args.itemId : "";
       const linkKind = typeof args.linkKind === "string" ? args.linkKind : "";
       const targetId = typeof args.targetId === "string" ? args.targetId : "";
+      const expectedVersion =
+        typeof args.expectedVersion === "number" && Number.isFinite(args.expectedVersion)
+          ? Math.round(args.expectedVersion)
+          : undefined;
       const updated = yield* runtime.items
         .addItemLink({
           itemId,
           leaderId: leader.id,
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
           linkKind,
           targetId,
           ...(typeof args.label === "string" ? { label: args.label } : {}),
@@ -777,7 +870,7 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
     case "navigator__squads_list": {
       if (!runtime.squads) return toolResult({ squads: [] });
       const squads = yield* runtime.squads.listSquads({ leaderId: leader.id });
-      return toolResult({ squads });
+      return toolResult({ squads: squads.map((sq) => filterVisibleSquadHandoffs(sq, leader.id)) });
     }
     case "navigator__squad_get": {
       if (!runtime.squads) return toolResult("Squad routing service is unavailable.", true);
@@ -786,7 +879,7 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
       if (!squad || !squad.members.some((m) => m.leaderId === leader.id)) {
         return toolResult("Squad not found for this Navigator.", true);
       }
-      return toolResult({ squad });
+      return toolResult({ squad: filterVisibleSquadHandoffs(squad, leader.id) });
     }
     case "navigator__squad_handoff": {
       if (!runtime.squads) return toolResult("Squad routing service is unavailable.", true);
@@ -889,16 +982,28 @@ export const layer = Layer.effectDiscard(
             if (!runtime) {
               return Effect.succeed(toolResult("Navigator control plane is unavailable.", true));
             }
-            const leader =
-              findXtworkLeaderByDesktopThread(threadId) ??
-              runtime.leaders.findLeaderByDesktopThreadSync(threadId);
-            const leaderId =
-              leader?.id ?? extractLeaderIdFromDesktopThread(threadId) ?? DEFAULT_LEADER_ID;
-            const triggerOrigin =
-              resolveXtworkRunTriggerOrigin(threadId, runId) ?? "desktop_user";
+            const policy = resolveNavigatorToolPolicy({
+              threadId,
+              runId,
+              tool: toolName,
+              isProtected: isProtectedXtworkThread(threadId),
+            });
+            if (!policy.allowed || !policy.leaderId || !policy.triggerOrigin) {
+              return Effect.succeed(
+                toolResult(
+                  policy.reason ?? "Navigator tools require an active pinned Navigator thread.",
+                  true,
+                ),
+              );
+            }
             return runNavigatorTool(
               runtime,
-              { threadId, ...(runId !== undefined ? { runId } : {}), triggerOrigin, leaderId },
+              {
+                threadId,
+                ...(runId !== undefined ? { runId } : {}),
+                triggerOrigin: policy.triggerOrigin,
+                leaderId: policy.leaderId,
+              },
               toolName,
               isRecord(input) ? input : {},
             ).pipe(

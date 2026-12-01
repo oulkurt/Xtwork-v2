@@ -387,6 +387,9 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
   yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_inquiries_idem
     ON xtwork_navigator_inquiries(idempotency_key)
     WHERE idempotency_key IS NOT NULL`;
+  yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_inquiries_peer_create_run
+    ON xtwork_navigator_inquiries(leader_id, run_id)
+    WHERE kind = 'peer_create' AND run_id IS NOT NULL`;
 
   const getInquiry = (id: string) =>
     sql<InquiryRow>`
@@ -439,14 +442,37 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
     const payloadHash = hashArgs(normalizedPayload);
     const title = input.title.trim() || input.kind;
     const summary = (input.summary ?? "").trim();
+    const normalizedRunId = typeof input.runId === "string" && input.runId.trim() ? input.runId.trim() : null;
+    if (input.kind === "peer_create" && !normalizedRunId) {
+      return yield* imError("提议新建同级领航员必须关联明确的 runId。");
+    }
     const idempotencyKey =
       input.idempotencyKey?.trim() ||
-      (input.kind === "peer_create" && input.runId ? `peer_create:${input.runId}` : null);
+      (input.kind === "peer_create" && normalizedRunId
+        ? `peer_create:${input.leaderId}:${normalizedRunId}`
+        : null);
     const now = Date.now();
     const id = `inq-${randomUUID().slice(0, 10)}`;
 
     return yield* sql.withTransaction(
       Effect.gen(function* () {
+        if (input.kind === "peer_create" && normalizedRunId) {
+          const [existingByRun] = yield* sql<InquiryRow>`
+            SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
+              kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
+              result_json AS "resultJson", idempotency_key AS "idempotencyKey", item_id AS "itemId",
+              created_at AS "createdAt", updated_at AS "updatedAt", decided_at AS "decidedAt"
+            FROM xtwork_navigator_inquiries
+            WHERE leader_id = ${input.leaderId} AND run_id = ${normalizedRunId} AND kind = 'peer_create'
+            LIMIT 1
+          `;
+          if (existingByRun) {
+            if (existingByRun.payloadHash !== payloadHash) {
+              return yield* imError("同一回合最多提议新建 1 个同级领航员，请先确认或忽略现有提案。");
+            }
+            return rowToInquiry(existingByRun);
+          }
+        }
         if (idempotencyKey) {
           const [existing] = yield* sql<InquiryRow>`
             SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
@@ -467,7 +493,7 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
             id, leader_id, thread_id, run_id, kind, status, title, summary,
             payload_json, payload_hash, result_json, idempotency_key, item_id, created_at, updated_at, decided_at
           ) VALUES (
-            ${id}, ${input.leaderId}, ${input.threadId}, ${input.runId ?? null},
+            ${id}, ${input.leaderId}, ${input.threadId}, ${normalizedRunId},
             ${input.kind}, ${"pending"}, ${title}, ${summary},
             ${payloadJson}, ${payloadHash}, ${null}, ${idempotencyKey}, ${input.itemId ?? null}, ${now}, ${now}, ${null}
           )

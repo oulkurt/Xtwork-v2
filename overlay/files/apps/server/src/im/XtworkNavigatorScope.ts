@@ -19,6 +19,7 @@ import {
   type TriggerOrigin,
 } from "./XtworkImSecurity.ts";
 import {
+  findXtworkLeaderByCrewThread,
   findXtworkLeaderByDesktopThread,
   getXtworkProtectedContext,
   isProtectedXtworkThread,
@@ -99,32 +100,84 @@ export interface NavigatorTargetThread {
   readonly rootThreadId?: string | null | undefined;
 }
 
-function resolveDesktopNavigatorContext(callerThreadId: string): {
+export interface NavigatorCallerLineage {
+  readonly parentThreadId?: string | null | undefined;
+  readonly rootThreadId?: string | null | undefined;
+}
+
+export function isScopedXtworkNavigatorCaller(
+  callerThreadId: string | undefined,
+  callerLineage?: NavigatorCallerLineage | null,
+): boolean {
+  const candidates = [
+    callerThreadId,
+    callerLineage?.parentThreadId ?? undefined,
+    callerLineage?.rootThreadId ?? undefined,
+  ];
+  for (const tid of candidates) {
+    if (!tid) continue;
+    if (isLeaderDesktopThread(tid)) return true;
+    if (findXtworkLeaderByCrewThread(tid) !== undefined) return true;
+  }
+  return false;
+}
+
+function resolveDesktopNavigatorContext(
+  callerThreadId: string,
+  callerLineage?: NavigatorCallerLineage | null,
+): {
   readonly leaderId: string;
   readonly awarenessScope: AwarenessScope;
+  readonly resolvedThreadId: string;
 } {
-  const leader = findXtworkLeaderByDesktopThread(callerThreadId);
-  if (leader && leader.status !== "archived") {
-    return {
-      leaderId: leader.id,
-      awarenessScope: leader.awarenessScope,
-    };
+  const candidates = [
+    callerThreadId,
+    callerLineage?.parentThreadId ?? undefined,
+    callerLineage?.rootThreadId ?? undefined,
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (!isProtectedXtworkThread(candidate) && isLeaderDesktopThread(candidate)) {
+      const leader = findXtworkLeaderByDesktopThread(candidate);
+      if (leader && leader.status === "active" && leader.pinnedThreadId === candidate) {
+        return {
+          leaderId: leader.id,
+          awarenessScope: leader.awarenessScope,
+          resolvedThreadId: candidate,
+        };
+      }
+      return {
+        leaderId: extractLeaderIdFromDesktopThread(candidate) ?? "",
+        awarenessScope: EMPTY_AWARENESS_SCOPE,
+        resolvedThreadId: candidate,
+      };
+    }
+    const crewOwner = findXtworkLeaderByCrewThread(candidate);
+    if (crewOwner) {
+      return {
+        leaderId: crewOwner.id,
+        awarenessScope: crewOwner.status === "active" ? crewOwner.awarenessScope : EMPTY_AWARENESS_SCOPE,
+        resolvedThreadId: crewOwner.pinnedThreadId ?? candidate,
+      };
+    }
   }
   return {
-    leaderId: extractLeaderIdFromDesktopThread(callerThreadId) ?? DEFAULT_LEADER_ID,
+    leaderId: "",
     awarenessScope: EMPTY_AWARENESS_SCOPE,
+    resolvedThreadId: callerThreadId,
   };
 }
 
 export function evaluateNavigatorThreadAccess(
   callerThreadId: string | undefined,
   target: NavigatorTargetThread,
+  callerLineage?: NavigatorCallerLineage | null,
 ): { readonly allowed: boolean; readonly reason?: string } {
-  if (!isLeaderDesktopThread(callerThreadId)) {
+  if (!isScopedXtworkNavigatorCaller(callerThreadId, callerLineage)) {
     return { allowed: true };
   }
-  const desktopThreadId = callerThreadId!;
-  const { leaderId, awarenessScope } = resolveDesktopNavigatorContext(desktopThreadId);
+  const desktopThreadId = callerThreadId ?? callerLineage?.parentThreadId ?? callerLineage?.rootThreadId ?? "";
+  const { leaderId, awarenessScope } = resolveDesktopNavigatorContext(desktopThreadId, callerLineage);
   const isProtected = isProtectedXtworkThread(target.threadId);
   const protectedCtx = isProtected ? getXtworkProtectedContext(target.threadId) : undefined;
   const replyAudience: ReplyAudience = protectedCtx?.replyAudience ?? (isProtected ? "group" : "local_only");
@@ -137,8 +190,8 @@ export function evaluateNavigatorThreadAccess(
       : null;
 
   return evaluateThreadAccess({
-    caller: { ...desktopContext, leaderId },
-    callerLeaderId: leaderId,
+    caller: { ...desktopContext, leaderId: leaderId || "__unpinned__" },
+    callerLeaderId: leaderId || "__unpinned__",
     callerThreadId: desktopThreadId,
     awarenessScope,
     action: "history_read",
@@ -160,8 +213,9 @@ export function evaluateNavigatorThreadAccess(
 export function assertNavigatorThreadAccess(
   callerThreadId: string | undefined,
   target: NavigatorTargetThread,
+  callerLineage?: NavigatorCallerLineage | null,
 ): Effect.Effect<void, OrchestratorMcpFailure> {
-  const decision = evaluateNavigatorThreadAccess(callerThreadId, target);
+  const decision = evaluateNavigatorThreadAccess(callerThreadId, target, callerLineage);
   if (decision.allowed) return Effect.void;
   return Effect.fail(
     new OrchestratorMcpFailure({
@@ -174,11 +228,13 @@ export function assertNavigatorThreadAccess(
 export function isNavigatorProjectAllowed(
   callerThreadId: string | undefined,
   projectId: string,
+  callerLineage?: NavigatorCallerLineage | null,
 ): boolean {
-  if (!isLeaderDesktopThread(callerThreadId)) {
+  if (!isScopedXtworkNavigatorCaller(callerThreadId, callerLineage)) {
     return true;
   }
-  const { awarenessScope } = resolveDesktopNavigatorContext(callerThreadId!);
+  const desktopThreadId = callerThreadId ?? callerLineage?.parentThreadId ?? callerLineage?.rootThreadId ?? "";
+  const { awarenessScope } = resolveDesktopNavigatorContext(desktopThreadId, callerLineage);
   if (awarenessScope.kind === "all_local") return true;
   if (awarenessScope.kind === "projects") {
     return awarenessScope.projectIds.includes(projectId);
@@ -189,8 +245,9 @@ export function isNavigatorProjectAllowed(
 export function assertNavigatorProjectAccess(
   callerThreadId: string | undefined,
   projectId: string,
+  callerLineage?: NavigatorCallerLineage | null,
 ): Effect.Effect<void, OrchestratorMcpFailure> {
-  if (isNavigatorProjectAllowed(callerThreadId, projectId)) return Effect.void;
+  if (isNavigatorProjectAllowed(callerThreadId, projectId, callerLineage)) return Effect.void;
   return Effect.fail(
     new OrchestratorMcpFailure({
       code: "capability_denied",

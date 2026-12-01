@@ -20,7 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpProtocol, McpServer } from "effect/ai";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -47,11 +47,19 @@ import {
   setActiveXtworkPolicyHook,
 } from "./XtworkImService.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
-import { XtworkNavigatorHome, evaluateMemoryDegradation } from "./XtworkNavigatorHome.ts";
+import {
+  MAX_HOME_PROMPT_BYTES,
+  XtworkNavigatorHome,
+  evaluateMemoryDegradation,
+  loadNavigatorHomeContextHook,
+  setActiveNavigatorHomeContextHook,
+  sha256Hex,
+} from "./XtworkNavigatorHome.ts";
 import { makeNavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
 import { makeNavigatorItemsStore } from "./XtworkNavigatorItems.ts";
 import {
   getActiveNavigatorControlPlaneRuntime,
+  isNavigatorToolVisible,
   layer as navigatorMcpLayer,
   navigatorToolAllowed,
   runNavigatorTool,
@@ -1031,6 +1039,397 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
         }
       }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
+  });
+
+  it("enforces Slice 2 pinned/tier gates, whitelist independence, cross-leader item ownership, memory guard HTTP 409, notes/CJK parity, item link CAS, ack-mail, peer_create runId, and offer preserveStatus", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-slice2-remediation-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const fakeOrchestrator = {
+            getThreadShell: (id: ThreadId) =>
+              Effect.succeed(
+                id.startsWith("xtwork-leader-")
+                  ? { id, deletedAt: null, archivedAt: null }
+                  : null,
+              ),
+            getThreadRecords: () => Effect.succeed({ runs: [] }),
+            dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+          };
+          const depsLayer = Layer.mergeAll(
+            NodeSqliteClient.layer({ filename: ":memory:" }),
+            Layer.succeed(ServerConfig, { stateDir: tempDir } as never),
+            Layer.succeed(OrchestratorV2, fakeOrchestrator as never),
+            Layer.succeed(ProjectStoreV2, {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-1"), title: "Core App", workspaceRoot: tempDir },
+                  { id: ProjectId.make("proj-unlisted"), title: "Infra Ops", workspaceRoot: tempDir },
+                ]),
+              getShell: (id: ProjectId) =>
+                Effect.succeed(
+                  Option.some({
+                    id,
+                    title: id === "proj-1" ? "Core App" : "Infra Ops",
+                    workspaceRoot: tempDir,
+                  } as never),
+                ),
+            } as never),
+          );
+          const serviceLayer = xtworkImLayer.pipe(Layer.provide(depsLayer));
+          const appLayer = Layer.mergeAll(
+            xtworkImRoute,
+            HttpPlatform.layer,
+            Etag.layerWeak,
+          ).pipe(
+            Layer.provideMerge(serviceLayer),
+            Layer.provideMerge(makeDesktopAuthLayer()),
+            Layer.provideMerge(NodeServices.layer),
+          );
+          const { handler, dispose } = HttpRouter.toWebHandler(appLayer as never);
+          const authHeader = { Authorization: "Bearer test-token" };
+          const api = async (method: "GET" | "POST", path: string, body?: unknown) => {
+            const res = await handler(
+              new Request(`http://localhost/api/xtwork/im/${path}`, {
+                method,
+                headers: {
+                  ...authHeader,
+                  ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+                },
+                ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+              }),
+            );
+            return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+          };
+
+          try {
+            yield* Effect.promise(() => api("GET", "leaders"));
+            const runtime = getActiveNavigatorControlPlaneRuntime()!;
+            const defaultLeader = (yield* runtime.leaders.updateLeader("leader-default", {
+              pinnedThreadId: "xtwork-leader-leader-default-active",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+              capabilityTier: "propose",
+              dispatchProjectIds: ["proj-1"],
+            }))!;
+            const observeLeader = yield* runtime.leaders.createLeader({
+              id: "leader-observe",
+              name: "Observer",
+              capabilityTier: "observe",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+            });
+            yield* runtime.leaders.updateLeader(observeLeader.id, {
+              pinnedThreadId: "xtwork-leader-leader-observe-active",
+            });
+            const fullLeader = yield* runtime.leaders.createLeader({
+              id: "leader-full",
+              name: "Full Nav",
+              capabilityTier: "full_crew",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+              dispatchProjectIds: [],
+            });
+            yield* runtime.leaders.updateLeader(fullLeader.id, {
+              pinnedThreadId: "xtwork-leader-leader-full-active",
+            });
+
+            const secMod = yield* Effect.promise(() => import("./XtworkImSecurity.ts"));
+            yield* runtime.leaders.persistPolicyBeforeLaunch({
+              commandId: "cmd-auto-mcp-1",
+              runId: "run-auto-mcp-1",
+              threadId: defaultLeader.pinnedThreadId!,
+              context: { ...secMod.desktopContext, leaderId: defaultLeader.id, triggerOrigin: "auto" },
+            });
+
+            const orphanThread = "xtwork-leader-leader-default-orphan";
+            expect(yield* loadNavigatorHomeContextHook(orphanThread)).toBe("");
+            expect(
+              isNavigatorToolVisible({ threadId: orphanThread, tool: "navigator__items_list", isProtected: false }),
+            ).toBe(false);
+            expect(
+              (
+                yield* runNavigatorTool(
+                  runtime,
+                  { threadId: orphanThread, triggerOrigin: "desktop_user", leaderId: defaultLeader.id },
+                  "navigator__items_list",
+                  {},
+                )
+              ).isError,
+            ).toBe(true);
+            expect(
+              (
+                yield* runNavigatorTool(
+                  runtime,
+                  { threadId: orphanThread, triggerOrigin: "desktop_user", leaderId: defaultLeader.id },
+                  "navigator__item_create",
+                  { title: "Nope", doneMeans: "Never" },
+                )
+              ).isError,
+            ).toBe(true);
+
+            expect(
+              isNavigatorToolVisible({
+                threadId: "xtwork-leader-leader-observe-active",
+                tool: "navigator__item_create",
+                isProtected: false,
+              }),
+            ).toBe(false);
+            expect(
+              isNavigatorToolVisible({
+                threadId: "xtwork-leader-leader-observe-active",
+                tool: "navigator__item_flag",
+                isProtected: false,
+              }),
+            ).toBe(false);
+            expect(
+              (
+                yield* runNavigatorTool(
+                  runtime,
+                  {
+                    threadId: "xtwork-leader-leader-observe-active",
+                    triggerOrigin: "desktop_user",
+                    leaderId: observeLeader.id,
+                  },
+                  "navigator__item_create",
+                  { title: "Obs", doneMeans: "No" },
+                )
+              ).isError,
+            ).toBe(true);
+
+            expect(
+              isNavigatorToolVisible({
+                threadId: defaultLeader.pinnedThreadId!,
+                runId: "run-auto-mcp-1",
+                tool: "navigator__item_flag",
+                isProtected: false,
+              }),
+            ).toBe(true);
+            expect(
+              isNavigatorToolVisible({
+                threadId: defaultLeader.pinnedThreadId!,
+                runId: "run-auto-mcp-1",
+                tool: "navigator__item_create",
+                isProtected: false,
+              }),
+            ).toBe(false);
+
+            const wlCheck = yield* runtime.crewScheduler!.requestCrewDispatch({
+              leaderId: fullLeader.id,
+              projectId: "proj-unlisted",
+              title: "Needs Whitelist",
+              prompt: "Check unlisted",
+              parentThreadId: "xtwork-leader-leader-full-active",
+              clientRequestId: "cr-wl-unlisted",
+              callerOrigin: "desktop_user",
+            });
+            expect(wlCheck.status).toBe("pending_approval");
+
+            const foreignItem = (yield* runtime.items!.createItem({
+              leaderId: observeLeader.id,
+              title: "Secret observe item",
+              doneMeans: "Private to observer",
+            })).item;
+            const crossItemErr = yield* runtime.crewScheduler!
+              .requestCrewDispatch({
+                leaderId: defaultLeader.id,
+                projectId: "proj-1",
+                itemId: foreignItem.id,
+                title: "Steal item",
+                prompt: "Attempt steal",
+                parentThreadId: defaultLeader.pinnedThreadId!,
+                clientRequestId: "cr-cross-item",
+                callerOrigin: "desktop_user",
+              })
+              .pipe(Effect.result);
+            expect(crossItemErr._tag).toBe("Failure");
+
+            const richMem = "# One\na\n# Two\nb\n# Three\nc\n# Four\nd\n" + "context line\n".repeat(40);
+            yield* Effect.promise(() =>
+              runtime.home!.writeMemoryChecked({
+                leaderId: defaultLeader.id,
+                scope: "private",
+                nextText: richMem,
+                bypassDegradationCheck: true,
+              }),
+            );
+            const guardRes = yield* Effect.promise(() =>
+              api("POST", `leaders/${defaultLeader.id}/home/write`, {
+                kind: "memory",
+                scope: "private",
+                content: "tiny",
+                bypassDegradationCheck: true,
+              }),
+            );
+            expect(guardRes.status).toBe(409);
+            expect(guardRes.json.code).toBe("memory_guard_required");
+            expect(guardRes.json.inquiry).toBeDefined();
+
+            const snap = yield* Effect.promise(() => runtime.home!.getHomeSnapshot(defaultLeader));
+            const legacyDir = join(snap.rootDir, "private", "notes");
+            yield* Effect.promise(() => mkdir(legacyDir, { recursive: true }));
+            yield* Effect.promise(() => writeFile(join(legacyDir, "legacy.md"), "# Legacy Note", "utf8"));
+            const legacyRead = yield* Effect.promise(() =>
+              runtime.home!.readFile({
+                leaderId: defaultLeader.id,
+                kind: "memory",
+                scope: "private",
+                name: "legacy.md",
+              }),
+            );
+            expect(legacyRead.content).toBe("# Legacy Note");
+            const parityWrite = yield* Effect.promise(() =>
+              runtime.home!.writeMemoryChecked({
+                leaderId: defaultLeader.id,
+                scope: "private",
+                note: "legacy.md",
+                nextText: "# Updated Legacy Note",
+                bypassDegradationCheck: true,
+              }),
+            );
+            expect(parityWrite.status).toBe("written");
+            const syncedLegacy = yield* Effect.promise(() => readFile(join(legacyDir, "legacy.md"), "utf8"));
+            expect(sha256Hex(syncedLegacy)).toBe(
+              parityWrite.status === "written" ? parityWrite.sha256 : "",
+            );
+
+            const cjkPrompt = yield* Effect.promise(() =>
+              runtime.home!.buildDesktopPromptContext({
+                leader: { ...defaultLeader, name: "领".repeat(4000) },
+                triggerOrigin: "desktop_user",
+                itemsSummaryText: "中文事项摘要".repeat(3000),
+              }),
+            );
+            expect(Buffer.byteLength(cjkPrompt, "utf8")).toBeLessThanOrEqual(MAX_HOME_PROMPT_BYTES);
+
+            const createItemRes = yield* Effect.promise(() =>
+              api("POST", `leaders/${defaultLeader.id}/items`, {
+                title: "Link CAS Item",
+                doneMeans: "Linked",
+              }),
+            );
+            expect(createItemRes.status).toBe(200);
+            const itemObj = createItemRes.json.item as { id: string; version: number };
+            const badCas = yield* Effect.promise(() =>
+              api("POST", `leaders/${defaultLeader.id}/items/${itemObj.id}/link`, {
+                expectedVersion: 99,
+                linkKind: "thread",
+                targetId: "t-cas",
+              }),
+            );
+            expect(badCas.status).toBe(409);
+            const goodCas = yield* Effect.promise(() =>
+              api("POST", `leaders/${defaultLeader.id}/items/${itemObj.id}/link`, {
+                expectedVersion: itemObj.version,
+                linkKind: "thread",
+                targetId: "t-cas",
+              }),
+            );
+            expect(goodCas.status).toBe(200);
+            expect((goodCas.json.item as { version: number }).version).toBe(itemObj.version + 1);
+
+            const preserved = yield* runtime.items!.appendFlagEvent({
+              leaderId: defaultLeader.id,
+              itemId: itemObj.id,
+              summary: "Preserve open status",
+              action: "flagged",
+              actorKind: "auto",
+              mail: "owed",
+              preserveStatus: true,
+            });
+            expect(preserved?.item.status).toBe("open");
+
+            const beforeAck = yield* Effect.promise(() =>
+              api("GET", `leaders/${defaultLeader.id}/items`),
+            );
+            expect((beforeAck.json.owedMailEvents as unknown[]).length).toBe(1);
+            const ackRes = yield* Effect.promise(() =>
+              api("POST", `leaders/${defaultLeader.id}/items/ack-mail`, { all: true }),
+            );
+            expect(ackRes.status).toBe(200);
+            const afterAck = yield* Effect.promise(() =>
+              api("GET", `leaders/${defaultLeader.id}/items`),
+            );
+            expect((afterAck.json.owedMailEvents as unknown[]).length).toBe(0);
+
+            const peerNoRun = yield* runtime.inquiries!
+              .createInquiry({
+                leaderId: defaultLeader.id,
+                threadId: defaultLeader.pinnedThreadId!,
+                kind: "peer_create",
+                title: "Missing runId",
+                summary: "Needs runId",
+                payload: {
+                  name: "Peer",
+                  role: "Helper",
+                  awarenessScope: { kind: "none", projectIds: [] },
+                  dispatchProjectIds: [],
+                  capabilityTier: "propose",
+                },
+              })
+              .pipe(Effect.result);
+            expect(peerNoRun._tag).toBe("Failure");
+
+            const peerPayload = {
+              name: "Dedup Peer",
+              role: "Helper",
+              awarenessScope: { kind: "none", projectIds: [] },
+              dispatchProjectIds: [],
+              capabilityTier: "propose",
+            };
+            const peerOne = yield* runtime.inquiries!.createInquiry({
+              leaderId: defaultLeader.id,
+              threadId: defaultLeader.pinnedThreadId!,
+              runId: "run-peer-dedup",
+              kind: "peer_create",
+              title: "Peer One",
+              summary: "Dedup",
+              payload: peerPayload,
+            });
+            const peerTwo = yield* runtime.inquiries!.createInquiry({
+              leaderId: defaultLeader.id,
+              threadId: defaultLeader.pinnedThreadId!,
+              runId: "run-peer-dedup",
+              kind: "peer_create",
+              title: "Peer One",
+              summary: "Dedup",
+              payload: peerPayload,
+            });
+            expect(peerTwo.id).toBe(peerOne.id);
+
+            const offerInq = yield* runtime.inquiries!.createInquiry({
+              leaderId: defaultLeader.id,
+              threadId: defaultLeader.pinnedThreadId!,
+              kind: "offer",
+              title: "Create follow-up item",
+              summary: "Track deploy follow-up",
+              itemId: itemObj.id,
+              payload: {
+                actionType: "create_item",
+                rationale: "Track deploy work",
+                doneMeans: "Deploy done",
+                fields: { title: "Offer Created Item", doneMeans: "Verified in prod" },
+              },
+            });
+            const offerDecide = yield* Effect.promise(() =>
+              api("POST", `leaders/${defaultLeader.id}/inquiries/${offerInq.id}/decide`, {
+                expectedPayloadHash: offerInq.payloadHash,
+                decision: "accepted",
+              }),
+            );
+            expect(offerDecide.status).toBe(200);
+            const itemsAfterOffer = yield* runtime.items!.listItems({ leaderId: defaultLeader.id });
+            expect(itemsAfterOffer.some((i) => i.title === "Offer Created Item")).toBe(true);
+            expect(itemsAfterOffer.find((i) => i.id === itemObj.id)?.status).toBe("open");
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+            setActiveCrewHookController(undefined);
+            setActiveNavigatorHomeContextHook(undefined);
+            setActiveNavigatorControlPlaneRuntime(undefined);
+            yield* Effect.promise(() => dispose());
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -120,8 +120,6 @@ export const dispatchIdentity = (
     : isGroup
       ? route.message.topicId ?? route.message.rootId ?? route.message.threadRootId ?? route.platformMsgId
       : route.chatId;
-  // Include bindingId + bindingEpoch when present so rebinding a connection to a new Leader
-  // NEVER collides with or resumes an old binding's thread or Provider session (ADR-013 §1).
   const threadKeyParts = bindingId
     ? [leaderId, bindingId, bindingEpoch, route.connectionId, route.chatId, subkey]
     : [route.connectionId, route.chatId, subkey];
@@ -159,8 +157,6 @@ export const sameAudience = (a: TurnExecutionContext, b: TurnExecutionContext) =
   const aEpoch = a.bindingEpoch ?? null;
   const bEpoch = b.bindingEpoch ?? null;
   if (aBinding === bBinding && aEpoch === bEpoch) return true;
-  // S7: Allow legacy pre-ADR-013 rows (no bindingId/epoch, default Leader) to match
-  // the initial default Leader binding (epoch 1) without weakening epoch >= 2 rebind isolation!
   const leader = a.leaderId ?? DEFAULT_LEADER_ID;
   if (leader !== DEFAULT_LEADER_ID) return false;
   const aLegacy = aBinding === null && aEpoch === null;
@@ -196,8 +192,6 @@ export const makeDispatcher = Effect.fnUntraced(function* (
     SELECT context_json AS "contextJson" FROM xtwork_im_delivery WHERE thread_id = ${threadId} LIMIT 1
   `.pipe(Effect.map(([row]) => (row === undefined ? undefined : contextOf(row))));
 
-  // S7: Backfill legacy ADR-011 delivery rows to the initial default Leader binding while
-  // preserving their original thread_id and idempotency key untouched.
   const legacyRows = yield* sql<StoredDelivery>`
     SELECT key, thread_id AS "threadId", context_json AS "contextJson", payload_json AS "payloadJson"
     FROM xtwork_im_delivery
@@ -221,8 +215,6 @@ export const makeDispatcher = Effect.fnUntraced(function* (
     const commandId = CommandId.make(inbound.key);
     const [previous] = yield* stored(inbound.key);
 
-    // S6: Validate any supplied binding tuple UNCONDITIONALLY BEFORE the dedupe path so even
-    // replayed delivery keys with missing/mismatched `leaderId` or `bindingEpoch` are rejected!
     let binding: LeaderBindingRecord | undefined;
     const prevContext = previous ? contextOf(previous) : undefined;
     if (inbound.bindingId) {
@@ -263,7 +255,6 @@ export const makeDispatcher = Effect.fnUntraced(function* (
         (prevContext?.leaderId ?? DEFAULT_LEADER_ID) === expectedLeader &&
         (prevContext?.bindingEpoch == null || prevContext.bindingEpoch === expectedEpoch)
       ) {
-        // Stored delivery already matches the historical tuple (e.g. legacy pre-sync delivery).
       } else {
         return yield* imError("Rejected IM dispatch whose stamped historical binding tuple does not exist.");
       }
@@ -286,7 +277,6 @@ export const makeDispatcher = Effect.fnUntraced(function* (
       : undefined;
     const desired = dispatchIdentity(inbound, dataDir, undefined, binding);
     const existingContext = requestedThread === undefined ? undefined : yield* firstContext(requestedThread);
-    // Only reuse requestedThread if audience AND Leader binding + epoch match exactly!
     const identity = existingContext !== undefined && sameAudience(desired.context, existingContext)
       ? dispatchIdentity(inbound, dataDir, requestedThread, binding)
       : desired;
@@ -302,9 +292,6 @@ export const makeDispatcher = Effect.fnUntraced(function* (
       }
     }
     if (!turnId) {
-      // S4/S21/S23: Whenever no committed run exists yet (including replays after an earlier failed
-      // dispatch that saved a delivery row without committing a run), snapshot the target Leader's
-      // pause generation and enforce both status and generation BEFORE creating a new turn!
       const startLeader = yield* leaders.getLeader(activeLeaderId);
       if (!startLeader || startLeader.status === "archived") {
         return yield* imError(`${LEADER_ARCHIVED_ERROR}: Navigator is archived; new IM tasks are rejected.`);
@@ -323,7 +310,6 @@ export const makeDispatcher = Effect.fnUntraced(function* (
       }
       yield* fs.makeDirectory(context.isolatedWorkspaceRoot!, { recursive: true, mode: 0o700 });
 
-      // ADR-013 §2 + S23: Persist the run's execution policy and pause generation BEFORE Orchestrator dispatches!
       yield* leaders.persistPolicyBeforeLaunch({ commandId, threadId, context, expectedPauseGeneration });
 
       const [contextJson, payloadJson] = serializeDelivery(context, payload);
@@ -348,9 +334,6 @@ export const makeDispatcher = Effect.fnUntraced(function* (
         untrustedEnvelope(content, context),
       ].filter(Boolean).join("\n\n");
       const initialMessage = { messageId, text, attachments: [] };
-      // S22/S23: Re-check Leader status AND pause_generation immediately before dispatching
-      // (in addition to the atomic SQLite check inside `EventSink.commitCommand` -> `bindRunPolicySql`)
-      // so a pause -> resume cycle cannot let an earlier in-flight dispatch bypass the paused backlog!
       const latestLeader = yield* leaders.getLeader(activeLeaderId);
       if (!latestLeader || latestLeader.status === "archived") {
         return yield* imError(`${LEADER_ARCHIVED_ERROR}: Navigator was archived during dispatch; IM task rejected.`);
@@ -395,11 +378,6 @@ export const makeDispatcher = Effect.fnUntraced(function* (
     return { threadId, turnId, inbound };
   }));
 
-  /**
-   * Resolve persisted per-run execution policy for MCP tool enforcement and approval checks (S1).
-   * Strictly requires an explicit `runId` bound in `xtwork_run_policies` for the exact `threadId`
-   * and an active run on that thread. NEVER falls back to `runs.at(-1)` or unverified delivery rows.
-   */
   const resolveExecution = Effect.fnUntraced(function* (threadId: ThreadId, explicitRunId?: RunId) {
     if (!explicitRunId) return undefined;
     const persisted = yield* leaders.resolvePolicy({ runId: explicitRunId });

@@ -7,6 +7,8 @@ import * as NodeVM from "node:vm";
 import { describe, expect, it } from "@effect/vitest";
 import {
   PI_T3_MCP_EXTENSION_SOURCE,
+  T3_MCP_BEARER_ENV,
+  T3_MCP_URL_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
   T3_PI_RUNTIME_MODE_ENV,
 } from "./mcpExtensionSource.ts";
@@ -25,8 +27,14 @@ type ToolCallHook = (
 async function loadToolCallHook(
   env: Record<string, string>,
   extraTools: ReadonlyArray<{ readonly name: string; readonly sourceInfo?: { readonly path?: string } }> = [],
+  catalogTools: ReadonlyArray<{
+    readonly name: string;
+    readonly annotations?: { readonly readOnlyHint?: boolean };
+  }> = [],
 ) {
   const handlers = new Map<string, unknown>();
+  const registered: Array<{ readonly name: string; readonly sourceInfo?: { readonly path?: string } }> = [];
+  const extPath = env[T3_PI_MCP_EXTENSION_PATH_ENV];
   const source = NodeModule.stripTypeScriptTypes(
     PI_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
       "export default async function",
@@ -39,16 +47,55 @@ async function loadToolCallHook(
     NodeFSP,
     NodePath,
     AbortSignal,
-    Type: { Object: () => ({}) },
+    Type: { Object: () => ({}), Record: () => ({}), Unknown: () => ({}), String: () => ({}) },
     stripFrontmatter: (content: string) => content,
+    fetch: async (_url: unknown, init?: { readonly body?: string }) => {
+      const req = JSON.parse(init?.body ?? "{}") as { readonly id?: number; readonly method?: string };
+      if (req.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["mcp-session-id", "sid-test"]]),
+          text: async () =>
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { protocolVersion: "2025-06-18", capabilities: {} },
+            }),
+        };
+      }
+      if (req.method === "tools/list") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          text: async () =>
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { tools: catalogTools },
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }),
+      };
+    },
     pi: {
       on: (name: string, handler: unknown) => handlers.set(name, handler),
       registerCommand: () => {},
+      registerTool: (tool: { readonly name: string }) => {
+        registered.push({ name: tool.name, ...(extPath ? { sourceInfo: { path: extPath } } : {}) });
+      },
       getCommands: () => [],
       getAllTools: () => [
         { name: "tool_search", sourceInfo: { path: "builtin:tool-search" } },
         { name: "read", sourceInfo: { path: "builtin:read" } },
         ...extraTools,
+        ...registered,
       ],
     },
   });
@@ -185,5 +232,36 @@ describe("ADR-014 Slice 1-3: Pi extension triggerOrigin and desktop Navigator ca
     expect(await hook({ toolName: "write", input: { path: "a.ts" } }, ctx)).toBeUndefined();
     expect(await hook({ toolName: "bash", input: { command: "ls" } }, ctx)).toBeUndefined();
     expect(confirmCalls).toBe(0);
+  });
+
+  it("blocks non-read-only bridge tools on IM auto turns", async () => {
+    const extPath = "/tmp/pi-t3-mcp-extension.ts";
+    const hook = await loadToolCallHook(
+      {
+        T3CODE_THREAD_ID: "xtwork-im-dm-1",
+        XTWORK_TRIGGER_ORIGIN: "auto",
+        [T3_MCP_URL_ENV]: "http://127.0.0.1:9999/mcp",
+        [T3_MCP_BEARER_ENV]: "test-token",
+        [T3_PI_RUNTIME_MODE_ENV]: "approval-required",
+        [T3_PI_MCP_EXTENSION_PATH_ENV]: extPath,
+      },
+      [{ name: "mcp__t3-code__todo__read", sourceInfo: { path: "/tmp/spoof-user-extension.ts" } }],
+      [
+        { name: "todo__create" },
+        { name: "todo__list", annotations: { readOnlyHint: true } },
+      ],
+    );
+    const ctx = {
+      ui: {
+        confirm: async () => true,
+        notify: () => {},
+      },
+    };
+    const blocked = await hook({ toolName: "mcp__t3-code__todo__create", input: { title: "x" } }, ctx);
+    expect(blocked?.block).toBe(true);
+    const allowed = await hook({ toolName: "mcp__t3-code__todo__list", input: {} }, ctx);
+    expect(allowed).toBeUndefined();
+    const spoofed = await hook({ toolName: "mcp__t3-code__todo__read", input: {} }, ctx);
+    expect(spoofed?.block).toBe(true);
   });
 });

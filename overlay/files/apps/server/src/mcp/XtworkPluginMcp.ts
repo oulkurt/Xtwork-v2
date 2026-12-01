@@ -17,6 +17,7 @@ import {
   type CompanionScope,
 } from "../im/XtworkImSecurity.ts";
 import {
+  findXtworkLeaderByCrewThread,
   findXtworkLeaderByDesktopThread,
   findXtworkLeaderById,
   isProtectedXtworkThread,
@@ -50,11 +51,7 @@ export const getActivePluginTools = (
 const toolError = (message: string) =>
   new McpSchema.CallToolResult({ isError: true, content: [{ type: "text", text: message }] });
 
-const isReadOnlyPluginTool = (tool: PluginTool): boolean =>
-  tool.readOnly === true ||
-  tool.name.endsWith("__list") ||
-  tool.name.endsWith("__search") ||
-  tool.name.endsWith("__read");
+const isReadOnlyPluginTool = (tool: PluginTool): boolean => tool.readOnly === true;
 
 const buildCurrentTimeResult = (nowMs: number) => {
   const dt = DateTime.makeUnsafe(nowMs);
@@ -140,15 +137,30 @@ export const visibilityLayer = McpServer.visibility(
         if (!threadId) return true;
         const execution = invocation?.imExecution;
         const protectedThread = isProtectedXtworkThread(threadId);
+        if (protectedThread && !execution) return false;
+        const leaderDesktop = !protectedThread && isLeaderDesktopThread(threadId);
+        const crewLeader = !protectedThread && !leaderDesktop ? findXtworkLeaderByCrewThread(threadId) : undefined;
         const leader = execution?.context.leaderId
           ? findXtworkLeaderById(execution.context.leaderId)
-          : !protectedThread && isLeaderDesktopThread(threadId)
+          : leaderDesktop
             ? findXtworkLeaderByDesktopThread(threadId)
-            : undefined;
-        if (!leader) return true;
+            : crewLeader;
+        if (leaderDesktop) {
+          if (!leader || leader.status !== "active" || leader.pinnedThreadId !== threadId) {
+            return false;
+          }
+        }
+        if (crewLeader && (!leader || leader.status === "archived")) {
+          return false;
+        }
+        if (!leader) return !protectedThread;
+        if (leader.status === "archived") return false;
+        const runId = invocation?.thread?.runId;
         const triggerOrigin = execution
           ? "im_inbound"
-          : (resolveXtworkRunTriggerOrigin(threadId, invocation?.thread?.runId) ?? "desktop_user");
+          : runId !== undefined
+            ? (resolveXtworkRunTriggerOrigin(threadId, runId) ?? "auto")
+            : (resolveXtworkRunTriggerOrigin(threadId) ?? "desktop_user");
         return isNavigatorPluginToolAllowed({
           policy: leader.pluginToolPolicy,
           capabilityTier: leader.capabilityTier,
@@ -257,15 +269,29 @@ export const layer = Layer.effectDiscard(
                 return Effect.succeed(toolError("No active IM turn was found."));
               }
               const protectedThread = isProtectedXtworkThread(thread.threadId);
+              const leaderDesktop = !protectedThread && isLeaderDesktopThread(thread.threadId);
+              const crewLeader =
+                !protectedThread && !leaderDesktop ? findXtworkLeaderByCrewThread(thread.threadId) : undefined;
               const leader = execution?.context.leaderId
                 ? findXtworkLeaderById(execution.context.leaderId)
-                : !protectedThread && isLeaderDesktopThread(thread.threadId)
+                : leaderDesktop
                   ? findXtworkLeaderByDesktopThread(thread.threadId)
-                  : undefined;
+                  : crewLeader;
+              if (leaderDesktop && (!leader || leader.status !== "active" || leader.pinnedThreadId !== thread.threadId)) {
+                return Effect.succeed(toolError("Plugin tools are disabled for unpinned or archived Navigator threads."));
+              }
+              if (crewLeader && (!leader || leader.status === "archived")) {
+                return Effect.succeed(toolError("Plugin tools are disabled because the owning Navigator is unavailable."));
+              }
+              if (leader?.status === "archived") {
+                return Effect.succeed(toolError("Plugin tools are disabled because the Navigator is archived."));
+              }
               if (leader) {
                 const triggerOrigin = execution
                   ? "im_inbound"
-                  : (resolveXtworkRunTriggerOrigin(thread.threadId, thread.runId) ?? "desktop_user");
+                  : thread.runId !== undefined
+                    ? (resolveXtworkRunTriggerOrigin(thread.threadId, thread.runId) ?? "auto")
+                    : (resolveXtworkRunTriggerOrigin(thread.threadId) ?? "desktop_user");
                 if (
                   !isNavigatorPluginToolAllowed({
                     policy: leader.pluginToolPolicy,

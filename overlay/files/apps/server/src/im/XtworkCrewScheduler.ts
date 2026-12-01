@@ -1,13 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import {
   CommandId,
-  EnvironmentId,
   MessageId,
   ProjectId,
   ThreadId,
   type ModelSelection,
 } from "@t3tools/contracts";
-import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -19,6 +18,7 @@ import type { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import type { AgentAwarenessThread, ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import type { ServerSettingsService } from "../serverSettings.ts";
 import {
+  desktopContext,
   effectiveCapabilityTierForOrigin,
   imError,
   type TriggerOrigin,
@@ -27,22 +27,17 @@ import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
 import type { NavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
 import type { NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
 import { resolveDefaultXiaotongModelSelection } from "./XtworkNavigatorScope.ts";
+import {
+  ACTIVE_SNAPSHOT_PHASES,
+  DEFAULT_CREW_BUDGET,
+  deriveThreadLivePhase,
+  getOrCreateSharedSlotArbiter,
+  type CrewSlotBudgetView,
+  type ExecutionBudget,
+  type SlotArbiter,
+} from "./XtworkSlotArbiter.ts";
 
-export interface ExecutionBudget {
-  readonly maxGlobalConcurrentCrew: number;
-  readonly maxPerProjectConcurrentCrew: number;
-  readonly maxAutoDelegationsPerCrew: number;
-  readonly launchLeaseTtlMs: number;
-  readonly digestDebounceMs: number;
-}
-
-export const DEFAULT_CREW_BUDGET: ExecutionBudget = Object.freeze({
-  maxGlobalConcurrentCrew: 2,
-  maxPerProjectConcurrentCrew: 1,
-  maxAutoDelegationsPerCrew: 1,
-  launchLeaseTtlMs: 30_000,
-  digestDebounceMs: 4_000,
-});
+export { DEFAULT_CREW_BUDGET, type CrewSlotBudgetView, type ExecutionBudget } from "./XtworkSlotArbiter.ts";
 
 export type CrewRunState =
   | "pending_approval"
@@ -80,15 +75,6 @@ export interface CrewRunRecord {
   readonly updatedAt: number;
 }
 
-export interface CrewSlotBudgetView {
-  readonly activeGlobal: number;
-  readonly maxGlobal: number;
-  readonly maxPerProject: number;
-  readonly activeByProject: Readonly<Record<string, number>>;
-  readonly activeCrewIds: readonly string[];
-  readonly queuedCount: number;
-}
-
 export interface CrewDispatchResult {
   readonly status: "launched" | "queued" | "pending_approval";
   readonly crew: CrewRunRecord;
@@ -117,12 +103,14 @@ export interface CrewHookController {
   readonly checkDelegationAllowed: (
     threadId: string | undefined,
     runId?: string | null | undefined,
+    clientRequestId?: string | null | undefined,
   ) => Effect.Effect<{ readonly allowed: true } | { readonly allowed: false; readonly message: string }>;
   readonly withAutoDelegation: <A, E, R>(
     threadId: string | undefined,
     runId: string | null | undefined,
     effect: Effect.Effect<A, E, R>,
     onDenied?: (message: string) => E,
+    clientRequestId?: string | null | undefined,
   ) => Effect.Effect<A, E, R>;
   readonly getCrewByThreadId: (threadId: string) => Effect.Effect<CrewRunRecord | undefined>;
 }
@@ -136,11 +124,21 @@ export function setActiveCrewHookController(controller: CrewHookController | und
 export function checkNavigatorDelegationAllowedHook(
   threadId: string | undefined,
   runId?: string | null | undefined,
+  clientRequestId?: string | null | undefined,
 ): Effect.Effect<{ readonly allowed: true } | { readonly allowed: false; readonly message: string }> {
   if (!activeCrewHookController) return Effect.succeed({ allowed: true });
   return activeCrewHookController
-    .checkDelegationAllowed(threadId, runId)
-    .pipe(Effect.orElseSucceed(() => ({ allowed: true as const })));
+    .checkDelegationAllowed(threadId, runId, clientRequestId)
+    .pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        () =>
+          Effect.succeed({
+            allowed: false as const,
+            message: "无法验证外部编码委派配额，已安全拒绝执行。",
+          }),
+      ),
+    );
 }
 
 export function withCrewAutoDelegationHook<A, E, R>(
@@ -148,9 +146,10 @@ export function withCrewAutoDelegationHook<A, E, R>(
   runId: string | null | undefined,
   effect: Effect.Effect<A, E, R>,
   onDenied?: (message: string) => E,
+  clientRequestId?: string | null | undefined,
 ): Effect.Effect<A, E, R> {
   if (!activeCrewHookController) return effect;
-  return activeCrewHookController.withAutoDelegation(threadId, runId, effect, onDenied);
+  return activeCrewHookController.withAutoDelegation(threadId, runId, effect, onDenied, clientRequestId);
 }
 
 type CrewRow = {
@@ -231,17 +230,6 @@ function isProjectInAwarenessScope(leader: LeaderRecord, projectId: string): boo
   return false;
 }
 
-const ACTIVE_SNAPSHOT_PHASES = new Set(["starting", "running", "waiting_for_approval", "waiting_for_input"]);
-
-function deriveThreadLivePhase(thread: AgentAwarenessThread): string | null {
-  const view = projectThreadAwarenessV2({
-    environmentId: EnvironmentId.make("local"),
-    project: { title: "project" },
-    thread,
-  });
-  return view?.phase ?? null;
-}
-
 export interface ExternalSlotUsage {
   readonly activeCount: number;
   readonly activeByProject: Readonly<Record<string, number>>;
@@ -253,6 +241,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
   readonly leaders: LeaderStore;
   readonly items: NavigatorItemsStore;
   readonly inquiries: NavigatorInquiriesStore;
+  readonly slotArbiter?: SlotArbiter;
   readonly projection?: ProjectionStoreV2["Service"];
   readonly projectStore?: ProjectStoreV2["Service"];
   readonly orchestrator?: OrchestratorV2["Service"];
@@ -262,8 +251,18 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
   readonly budget?: Partial<ExecutionBudget>;
 }) {
   const sql = yield* SqlClient.SqlClient;
-  const budget: ExecutionBudget = { ...DEFAULT_CREW_BUDGET, ...(deps.budget ?? {}) };
+  const slotArbiter =
+    deps.slotArbiter ??
+    (yield* getOrCreateSharedSlotArbiter(
+      deps.budget !== undefined ? { budget: deps.budget } : undefined,
+    ));
+  const budget: ExecutionBudget = { ...slotArbiter.budget, ...(deps.budget ?? {}) };
   const promoteLock = Semaphore.makeUnsafe(1);
+  const crewByThreadCache = new Map<string, CrewRunRecord>();
+  const setCrewCache = (record: CrewRunRecord | undefined) => {
+    if (!record) return;
+    crewByThreadCache.set(record.threadId, record);
+  };
 
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_crew_runs (
     crew_id TEXT PRIMARY KEY,
@@ -273,7 +272,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     project_id TEXT NOT NULL,
     parent_thread_id TEXT NOT NULL,
     parent_run_id TEXT,
-    client_request_id TEXT NOT NULL UNIQUE,
+    client_request_id TEXT NOT NULL,
     title TEXT NOT NULL,
     prompt TEXT NOT NULL,
     state TEXT NOT NULL,
@@ -286,12 +285,35 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     digest_due_at INTEGER,
     last_error TEXT,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    UNIQUE(leader_id, client_request_id)
   )`;
+  yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_crew_leader_client_req
+    ON xtwork_crew_runs(leader_id, client_request_id)`;
   yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_crew_leader_state
     ON xtwork_crew_runs(leader_id, state, created_at ASC)`;
   yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_crew_digest
     ON xtwork_crew_runs(digest_state, digest_due_at)`;
+  yield* sql`CREATE TABLE IF NOT EXISTS xtwork_crew_delegations (
+    crew_id TEXT NOT NULL,
+    client_request_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (crew_id, client_request_id)
+  )`;
+
+  const existingRows = yield* sql<CrewRow>`
+    SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
+      project_id AS "projectId", parent_thread_id AS "parentThreadId", parent_run_id AS "parentRunId",
+      client_request_id AS "clientRequestId", title, prompt, state, approval_grant AS "approvalGrant",
+      lease_epoch AS "leaseEpoch", lease_expires_at AS "leaseExpiresAt",
+      auto_coding_used AS "autoCodingUsed", terminal_outcome AS "terminalOutcome",
+      digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
+      created_at AS "createdAt", updated_at AS "updatedAt"
+    FROM xtwork_crew_runs
+  `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<CrewRow>));
+  for (const row of existingRows) {
+    setCrewCache(rowToCrew(row));
+  }
 
   const getCrew = (crewId: string) =>
     sql<CrewRow>`
@@ -303,7 +325,13 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
         created_at AS "createdAt", updated_at AS "updatedAt"
       FROM xtwork_crew_runs WHERE crew_id = ${crewId} LIMIT 1
-    `.pipe(Effect.map(([row]) => (row ? rowToCrew(row) : undefined)));
+    `.pipe(
+      Effect.map(([row]) => {
+        const rec = row ? rowToCrew(row) : undefined;
+        setCrewCache(rec);
+        return rec;
+      }),
+    );
 
   const getCrewByThreadId = (threadId: string) =>
     sql<CrewRow>`
@@ -315,9 +343,18 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
         created_at AS "createdAt", updated_at AS "updatedAt"
       FROM xtwork_crew_runs WHERE thread_id = ${threadId} LIMIT 1
-    `.pipe(Effect.map(([row]) => (row ? rowToCrew(row) : undefined)));
+    `.pipe(
+      Effect.map(([row]) => {
+        const rec = row ? rowToCrew(row) : undefined;
+        setCrewCache(rec);
+        return rec;
+      }),
+    );
 
-  const getCrewByClientRequestId = (clientRequestId: string) =>
+  const getCrewByThreadIdSync = (threadId: string): CrewRunRecord | undefined =>
+    crewByThreadCache.get(threadId);
+
+  const getCrewByClientRequestId = (leaderId: string, clientRequestId: string) =>
     sql<CrewRow>`
       SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
         project_id AS "projectId", parent_thread_id AS "parentThreadId", parent_run_id AS "parentRunId",
@@ -326,8 +363,14 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         auto_coding_used AS "autoCodingUsed", terminal_outcome AS "terminalOutcome",
         digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
         created_at AS "createdAt", updated_at AS "updatedAt"
-      FROM xtwork_crew_runs WHERE client_request_id = ${clientRequestId} LIMIT 1
-    `.pipe(Effect.map(([row]) => (row ? rowToCrew(row) : undefined)));
+      FROM xtwork_crew_runs WHERE leader_id = ${leaderId} AND client_request_id = ${clientRequestId} LIMIT 1
+    `.pipe(
+      Effect.map(([row]) => {
+        const rec = row ? rowToCrew(row) : undefined;
+        setCrewCache(rec);
+        return rec;
+      }),
+    );
 
   const listCrews = (input?: {
     readonly leaderId?: string;
@@ -363,68 +406,12 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       : Effect.succeed(new Map<string, AgentAwarenessThread>());
 
   const getSlotBudget = Effect.fnUntraced(function* (nowMs = Date.now()) {
-    const emptyExternal: ExternalSlotUsage = {
-      activeCount: 0,
-      activeByProject: {},
-      activeIds: [],
-      queuedCount: 0,
-    };
-    const [snapshotByThread, rows, external] = yield* Effect.all([
-      loadSnapshotMap(),
-      sql<CrewRow>`
-        SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
-          project_id AS "projectId", parent_thread_id AS "parentThreadId", parent_run_id AS "parentRunId",
-          client_request_id AS "clientRequestId", title, prompt, state, approval_grant AS "approvalGrant",
-          lease_epoch AS "leaseEpoch", lease_expires_at AS "leaseExpiresAt",
-          auto_coding_used AS "autoCodingUsed", terminal_outcome AS "terminalOutcome",
-          digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
-          created_at AS "createdAt", updated_at AS "updatedAt"
-        FROM xtwork_crew_runs
-        WHERE state IN ('launching', 'running', 'queued')
-      `,
-      deps.getExternalActiveSlots
-        ? deps.getExternalActiveSlots(nowMs).pipe(Effect.orElseSucceed(() => emptyExternal))
-        : Effect.succeed(emptyExternal),
-    ]);
-    const activeByProject: Record<string, number> = {};
-    const activeCrewIds: string[] = [];
-    let queuedCount = external.queuedCount;
-
-    for (const [projId, count] of Object.entries(external.activeByProject)) {
-      if (count > 0) {
-        activeByProject[projId] = (activeByProject[projId] ?? 0) + count;
-      }
-    }
-
-    for (const raw of rows) {
-      const crew = rowToCrew(raw);
-      if (crew.state === "queued") {
-        queuedCount += 1;
-        continue;
-      }
-      const snapThread = snapshotByThread.get(crew.threadId);
-      const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
-      const activeFromSnapshot = livePhase !== null && ACTIVE_SNAPSHOT_PHASES.has(livePhase);
-      const activeFromLease =
-        crew.state === "launching" &&
-        crew.leaseExpiresAt !== null &&
-        crew.leaseExpiresAt > nowMs;
-      const activeWithoutProjection =
-        (deps.projection === undefined || snapThread === undefined) && crew.state === "running";
-      if (activeFromSnapshot || activeFromLease || activeWithoutProjection) {
-        activeCrewIds.push(crew.crewId);
-        activeByProject[crew.projectId] = (activeByProject[crew.projectId] ?? 0) + 1;
-      }
-    }
-
-    return {
-      activeGlobal: activeCrewIds.length + external.activeCount,
-      maxGlobal: budget.maxGlobalConcurrentCrew,
-      maxPerProject: budget.maxPerProjectConcurrentCrew,
-      activeByProject,
-      activeCrewIds,
-      queuedCount,
-    } satisfies CrewSlotBudgetView;
+    const snapshotByThread = yield* loadSnapshotMap();
+    return yield* slotArbiter.getBudgetView({
+      nowMs,
+      snapshotByThread,
+      hasProjection: deps.projection !== undefined,
+    });
   });
 
   const recordCrewTerminal = Effect.fnUntraced(function* (input: {
@@ -442,22 +429,31 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         last_error = ${input.lastError ?? null},
         lease_expires_at = NULL,
         digest_state = CASE WHEN digest_state = 'none' THEN 'pending' ELSE digest_state END,
-        digest_due_at = COALESCE(digest_due_at, ${dueAt}),
+        digest_due_at = ${dueAt},
         updated_at = ${input.nowMs}
       WHERE crew_id = ${input.crew.crewId} AND state IN ('launching', 'running')
       RETURNING crew_id AS "crewId"
     `;
-    if (updated.length > 0 && input.crew.itemId) {
-      yield* deps.items
-        .appendFlagEvent({
-          leaderId: input.crew.leaderId,
-          itemId: input.crew.itemId,
-          summary: `Crew「${input.crew.title}」已${input.nextState === "completed" ? "完成" : "失败"}：${input.outcome}`,
-          action: "crew_finished",
-          actorKind: "system",
-          mail: input.nextState === "failed" ? "owed" : "none",
-        })
-        .pipe(Effect.ignore);
+    if (updated.length > 0) {
+      yield* sql`
+        UPDATE xtwork_crew_runs
+        SET digest_due_at = ${dueAt}
+        WHERE leader_id = ${input.crew.leaderId} AND digest_state = 'pending'
+      `;
+      yield* getCrew(input.crew.crewId);
+      if (input.crew.itemId) {
+        yield* deps.items
+          .appendFlagEvent({
+            leaderId: input.crew.leaderId,
+            itemId: input.crew.itemId,
+            summary: `Crew「${input.crew.title}」已${input.nextState === "completed" ? "完成" : "失败"}：${input.outcome}`,
+            action: "crew_finished",
+            actorKind: "system",
+            mail: input.nextState === "failed" ? "owed" : "none",
+            ...(input.nextState === "completed" ? { preserveStatus: true } : {}),
+          })
+          .pipe(Effect.ignore);
+      }
     }
   });
 
@@ -470,7 +466,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       yield* sql`
         UPDATE xtwork_crew_runs
         SET state = 'running', lease_expires_at = NULL, updated_at = ${nowMs}
-        WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch}
+        WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
       `;
       return (yield* getCrew(crew.crewId))!;
     }
@@ -509,11 +505,30 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       return (yield* getCrew(crew.crewId))!;
     }
 
-    yield* sql`
+    const updatedRows = yield* sql<{ readonly crewId: string }>`
       UPDATE xtwork_crew_runs
       SET state = 'running', lease_expires_at = NULL, updated_at = ${Date.now()}
       WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+      RETURNING crew_id AS "crewId"
     `;
+    if (updatedRows.length === 0) {
+      const { runs } = yield* deps.orchestrator
+        .getThreadRecords(ThreadId.make(crew.threadId), ["runs"])
+        .pipe(Effect.orElseSucceed(() => ({ runs: [] })));
+      for (const run of runs) {
+        if (run.status === "running" || run.status === "starting" || run.status === "queued") {
+          yield* deps.orchestrator
+            .dispatch({
+              type: "run.interrupt",
+              threadId: ThreadId.make(crew.threadId),
+              runId: run.id,
+              commandId: CommandId.make(`crew-revoke:${crew.crewId}:e${leaseEpoch}`),
+              reason: "Crew launch lease revoked before start completed.",
+            })
+            .pipe(Effect.ignore);
+        }
+      }
+    }
     return (yield* getCrew(crew.crewId))!;
   });
 
@@ -536,6 +551,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
 
         for (const raw of activeRows) {
           const crew = rowToCrew(raw);
+          setCrewCache(crew);
           const snapThread = snapshotByThread.get(crew.threadId);
           const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
           if (crew.state === "launching") {
@@ -545,6 +561,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                 SET state = 'running', lease_expires_at = NULL, updated_at = ${nowMs}
                 WHERE crew_id = ${crew.crewId} AND state = 'launching'
               `;
+              yield* getCrew(crew.crewId);
               continue;
             }
             if (livePhase === "completed" || livePhase === "failed") {
@@ -577,43 +594,113 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
               lastError: failed ? "Crew run failed." : null,
               nowMs,
             });
+            continue;
+          }
+          if (!snapThread && deps.orchestrator) {
+            const { runs } = yield* deps.orchestrator
+              .getThreadRecords(ThreadId.make(crew.threadId), ["runs"])
+              .pipe(Effect.orElseSucceed(() => ({ runs: [] })));
+            const hasLiveRun = runs.some(
+              (r) => r.status === "running" || r.status === "starting" || r.status === "queued",
+            );
+            const lastRun = runs.at(-1);
+            if (!hasLiveRun && lastRun) {
+              const failed = lastRun.status === "failed";
+              yield* recordCrewTerminal({
+                crew,
+                nextState: failed ? "failed" : "completed",
+                outcome: failed ? "执行失败" : "已完成",
+                lastError: failed ? "Crew run failed." : null,
+                nowMs,
+              });
+            }
           }
         }
 
-        const queuedRows = yield* sql<CrewRow>`
-          SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
-            project_id AS "projectId", parent_thread_id AS "parentThreadId", parent_run_id AS "parentRunId",
-            client_request_id AS "clientRequestId", title, prompt, state, approval_grant AS "approvalGrant",
-            lease_epoch AS "leaseEpoch", lease_expires_at AS "leaseExpiresAt",
-            auto_coding_used AS "autoCodingUsed", terminal_outcome AS "terminalOutcome",
-            digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
-            created_at AS "createdAt", updated_at AS "updatedAt"
-          FROM xtwork_crew_runs
-          WHERE state = 'queued'
-          ORDER BY created_at ASC
-        `;
-        let currentBudget = yield* getSlotBudget(nowMs);
-        for (const raw of queuedRows) {
-          if (currentBudget.activeGlobal >= budget.maxGlobalConcurrentCrew) break;
-          const crew = rowToCrew(raw);
-          const ownerLeader = yield* deps.leaders.getLeader(crew.leaderId);
-          if (!ownerLeader || ownerLeader.status !== "active") continue;
-          const projectActive = currentBudget.activeByProject[crew.projectId] ?? 0;
-          if (projectActive >= budget.maxPerProjectConcurrentCrew) continue;
+        const reservedToLaunch: Array<{ readonly crew: CrewRunRecord; readonly leaseEpoch: number }> = [];
+        yield* slotArbiter.withReservationTxn(
+          Effect.gen(function* () {
+            const usage = yield* slotArbiter.computeUsageInTxn({
+              nowMs,
+              snapshotByThread,
+              hasProjection: deps.projection !== undefined,
+            });
+            let activeGlobal = usage.activeGlobal;
+            const activeByProject: Record<string, number> = { ...usage.activeByProject };
+            const queuedRows = yield* sql<CrewRow>`
+              SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
+                project_id AS "projectId", parent_thread_id AS "parentThreadId", parent_run_id AS "parentRunId",
+                client_request_id AS "clientRequestId", title, prompt, state, approval_grant AS "approvalGrant",
+                lease_epoch AS "leaseEpoch", lease_expires_at AS "leaseExpiresAt",
+                auto_coding_used AS "autoCodingUsed", terminal_outcome AS "terminalOutcome",
+                digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
+                created_at AS "createdAt", updated_at AS "updatedAt"
+              FROM xtwork_crew_runs
+              WHERE state = 'queued'
+              ORDER BY created_at ASC
+            `;
 
-          const leaseExpiresAt = nowMs + budget.launchLeaseTtlMs;
-          const nextEpoch = crew.leaseEpoch + 1;
-          const [reserved] = yield* sql<{ readonly crewId: string }>`
-            UPDATE xtwork_crew_runs
-            SET state = 'launching', lease_epoch = ${nextEpoch}, lease_expires_at = ${leaseExpiresAt}, updated_at = ${nowMs}
-            WHERE crew_id = ${crew.crewId} AND state = 'queued'
-            RETURNING crew_id AS "crewId"
-          `;
-          if (!reserved) continue;
-          yield* launchReservedCrew(crew, nextEpoch, nowMs);
-          currentBudget = yield* getSlotBudget(Date.now());
+            for (const raw of queuedRows) {
+              const crew = rowToCrew(raw);
+              const ownerLeader = yield* deps.leaders.getLeader(crew.leaderId);
+              if (ownerLeader?.status === "paused") {
+                continue;
+              }
+              const authorized =
+                ownerLeader !== undefined &&
+                ownerLeader.status === "active" &&
+                ownerLeader.capabilityTier !== "observe" &&
+                isProjectInAwarenessScope(ownerLeader, crew.projectId) &&
+                (crew.approvalGrant === "explicit" ||
+                  ((ownerLeader.capabilityTier === "scoped_dispatch" ||
+                    ownerLeader.capabilityTier === "full_crew") &&
+                    ownerLeader.dispatchProjectIds.includes(crew.projectId)));
+              if (!authorized) {
+                yield* sql`
+                  UPDATE xtwork_crew_runs
+                  SET state = 'cancelled',
+                    lease_expires_at = NULL,
+                    terminal_outcome = '领航员权限或派单白名单已收紧，排队工单已取消',
+                    digest_state = 'skipped',
+                    updated_at = ${nowMs}
+                  WHERE crew_id = ${crew.crewId} AND state = 'queued'
+                `;
+                setCrewCache({ ...crew, state: "cancelled", leaseExpiresAt: null });
+                continue;
+              }
+              if (activeGlobal >= usage.maxGlobal) break;
+              const projectActive = activeByProject[crew.projectId] ?? 0;
+              if (projectActive >= usage.maxPerProject) continue;
+
+              const leaseExpiresAt = nowMs + budget.launchLeaseTtlMs;
+              const nextEpoch = crew.leaseEpoch + 1;
+              const [reserved] = yield* sql<{ readonly crewId: string }>`
+                UPDATE xtwork_crew_runs
+                SET state = 'launching', lease_epoch = ${nextEpoch}, lease_expires_at = ${leaseExpiresAt}, updated_at = ${nowMs}
+                WHERE crew_id = ${crew.crewId} AND state = 'queued' AND lease_epoch = ${crew.leaseEpoch}
+                RETURNING crew_id AS "crewId"
+              `;
+              if (!reserved) continue;
+              const updatedRec: CrewRunRecord = {
+                ...crew,
+                state: "launching",
+                leaseEpoch: nextEpoch,
+                leaseExpiresAt,
+                updatedAt: nowMs,
+              };
+              setCrewCache(updatedRec);
+              activeGlobal += 1;
+              activeByProject[crew.projectId] = projectActive + 1;
+              reservedToLaunch.push({ crew: updatedRec, leaseEpoch: nextEpoch });
+            }
+          }),
+        );
+
+        for (const entry of reservedToLaunch) {
+          yield* launchReservedCrew(entry.crew, entry.leaseEpoch, nowMs);
         }
-        return currentBudget;
+
+        return yield* getSlotBudget(Date.now());
       }),
     );
   });
@@ -624,15 +711,19 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     readonly title: string;
     readonly prompt: string;
     readonly itemId?: string | null;
-    readonly parentThreadId: string;
+    readonly parentThreadId?: string;
     readonly parentRunId?: string | null;
     readonly clientRequestId: string;
-    readonly callerOrigin: TriggerOrigin;
+    readonly callerOrigin?: TriggerOrigin;
+    readonly triggerOrigin?: TriggerOrigin;
+    readonly bypassWhitelist?: boolean;
+    readonly deferLaunch?: boolean;
   }) {
-    if (input.callerOrigin === "auto" || input.callerOrigin === "im_inbound") {
+    const effectiveOrigin = input.callerOrigin ?? input.triggerOrigin ?? "desktop_user";
+    if (effectiveOrigin === "auto" || effectiveOrigin === "im_inbound") {
       return yield* imError("自动巡检与 IM 入站回合不可直接派发 Crew 工单。");
     }
-    const existing = yield* getCrewByClientRequestId(input.clientRequestId);
+    const existing = yield* getCrewByClientRequestId(input.leaderId, input.clientRequestId);
     if (existing) {
       return {
         status:
@@ -649,12 +740,12 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     if (!leader || leader.status !== "active") {
       return yield* imError("目标领航员不存在或处于暂停/归档状态。");
     }
-    if (!isProjectInAwarenessScope(leader, input.projectId)) {
+    if (!input.bypassWhitelist && !isProjectInAwarenessScope(leader, input.projectId)) {
       return yield* imError("目标文件夹不在该领航员的授权感知范围内。");
     }
 
-    const effectiveTier = effectiveCapabilityTierForOrigin(leader.capabilityTier, input.callerOrigin);
-    if (effectiveTier === "observe") {
+    const effectiveTier = effectiveCapabilityTierForOrigin(leader.capabilityTier, effectiveOrigin);
+    if (!input.bypassWhitelist && effectiveTier === "observe") {
       return yield* imError("当前领航员处于只读观察档位（observe），不允许派发 Crew 工单。");
     }
 
@@ -664,74 +755,101 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       return yield* imError("Crew 工单标题与执行指令不能为空。");
     }
 
+    let validatedItemId: string | null = null;
+    if (input.itemId && input.itemId.trim()) {
+      const trimmedItemId = input.itemId.trim();
+      const ownedItem = yield* deps.items.getItem(trimmedItemId);
+      if (!ownedItem || ownedItem.leaderId !== leader.id) {
+        return yield* imError("指定的事项不存在或不属于当前领航员。");
+      }
+      validatedItemId = ownedItem.id;
+    }
+
     const isWhitelisted =
-      (effectiveTier === "scoped_dispatch" && leader.dispatchProjectIds.includes(input.projectId)) ||
-      (effectiveTier === "full_crew" &&
-        (leader.dispatchProjectIds.includes(input.projectId) || leader.awarenessScope.kind === "all_local"));
-    const approvalGrant: CrewApprovalGrant = isWhitelisted ? "whitelist" : "explicit";
+      input.bypassWhitelist === true ||
+      ((effectiveTier === "scoped_dispatch" || effectiveTier === "full_crew") &&
+        leader.dispatchProjectIds.includes(input.projectId));
+    const approvalGrant: CrewApprovalGrant =
+      input.bypassWhitelist === true ? "explicit" : isWhitelisted ? "whitelist" : "explicit";
     const initialState: CrewRunState = isWhitelisted ? "queued" : "pending_approval";
 
     const now = Date.now();
     const crewId = `crew-${randomUUID().slice(0, 10)}`;
     const threadId = `xtwork-crew-${leader.id}-${randomUUID().slice(0, 8)}`;
+    const parentThreadId = input.parentThreadId ?? leader.pinnedThreadId ?? `xtwork-leader-${leader.id}`;
 
-    yield* sql`
-      INSERT INTO xtwork_crew_runs (
-        crew_id, thread_id, leader_id, item_id, project_id, parent_thread_id, parent_run_id,
-        client_request_id, title, prompt, state, approval_grant, lease_epoch, lease_expires_at,
-        auto_coding_used, terminal_outcome, digest_state, digest_due_at, last_error, created_at, updated_at
-      ) VALUES (
-        ${crewId}, ${threadId}, ${leader.id}, ${input.itemId ?? null}, ${input.projectId},
-        ${input.parentThreadId}, ${input.parentRunId ?? null}, ${input.clientRequestId},
-        ${title}, ${prompt}, ${initialState}, ${approvalGrant}, 0, ${null},
-        0, ${null}, 'none', ${null}, ${null}, ${now}, ${now}
-      )
-    `;
+    let inquiryId: string | undefined;
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql`
+          INSERT INTO xtwork_crew_runs (
+            crew_id, thread_id, leader_id, item_id, project_id, parent_thread_id, parent_run_id,
+            client_request_id, title, prompt, state, approval_grant, lease_epoch, lease_expires_at,
+            auto_coding_used, terminal_outcome, digest_state, digest_due_at, last_error, created_at, updated_at
+          ) VALUES (
+            ${crewId}, ${threadId}, ${leader.id}, ${validatedItemId}, ${input.projectId},
+            ${parentThreadId}, ${input.parentRunId ?? null}, ${input.clientRequestId},
+            ${title}, ${prompt}, ${initialState}, ${approvalGrant}, 0, ${null},
+            0, ${null}, 'none', ${null}, ${null}, ${now}, ${now}
+          )
+        `;
 
-    if (input.itemId) {
-      yield* deps.items
-        .addItemLink({
-          itemId: input.itemId,
-          leaderId: leader.id,
-          linkKind: "crew",
-          targetId: crewId,
-          label: title,
-          actorKind: "navigator",
-          actorRunId: input.parentRunId ?? null,
-        })
-        .pipe(Effect.ignore);
-    }
+        if (validatedItemId) {
+          yield* deps.items.addItemLink({
+            itemId: validatedItemId,
+            leaderId: leader.id,
+            linkKind: "crew",
+            targetId: crewId,
+            label: title,
+            actorKind: "navigator",
+            actorRunId: input.parentRunId ?? null,
+          });
+        }
 
+        if (!isWhitelisted) {
+          let projectTitle: string | undefined;
+          if (deps.projectStore) {
+            const shell = yield* deps.projectStore
+              .getShell(ProjectId.make(input.projectId))
+              .pipe(Effect.map(Option.getOrUndefined), Effect.orElseSucceed(() => undefined));
+            projectTitle = shell?.title;
+          }
+          const inquiry = yield* deps.inquiries.createInquiry({
+            leaderId: leader.id,
+            threadId: parentThreadId,
+            runId: input.parentRunId ?? null,
+            kind: "crew_dispatch",
+            title: `派单确认：${title}`,
+            summary: `目标项目：${projectTitle ?? input.projectId}`,
+            payload: {
+              crewId,
+              projectId: input.projectId,
+              ...(projectTitle ? { projectTitle } : {}),
+              title,
+              prompt,
+              ...(validatedItemId ? { itemId: validatedItemId } : {}),
+            },
+            idempotencyKey: `crew_dispatch:${crewId}`,
+            itemId: validatedItemId,
+          });
+          inquiryId = inquiry.id;
+        }
+      }),
+    );
+
+    const inserted = (yield* getCrew(crewId))!;
     if (!isWhitelisted) {
-      let projectTitle: string | undefined;
-      if (deps.projectStore) {
-        const shell = yield* deps.projectStore
-          .getShell(ProjectId.make(input.projectId))
-          .pipe(Effect.map(Option.getOrUndefined), Effect.orElseSucceed(() => undefined));
-        projectTitle = shell?.title;
-      }
-      const inquiry = yield* deps.inquiries.createInquiry({
-        leaderId: leader.id,
-        threadId: input.parentThreadId,
-        runId: input.parentRunId ?? null,
-        kind: "crew_dispatch",
-        title: `派单确认：${title}`,
-        summary: `目标项目：${projectTitle ?? input.projectId}`,
-        payload: {
-          crewId,
-          projectId: input.projectId,
-          ...(projectTitle ? { projectTitle } : {}),
-          title,
-          prompt,
-          ...(input.itemId ? { itemId: input.itemId } : {}),
-        },
-        idempotencyKey: `crew_dispatch:${crewId}`,
-        itemId: input.itemId ?? null,
-      });
       return {
         status: "pending_approval" as const,
-        crew: (yield* getCrew(crewId))!,
-        inquiryId: inquiry.id,
+        crew: inserted,
+        inquiryId,
+      };
+    }
+
+    if (input.deferLaunch) {
+      return {
+        status: "queued" as const,
+        crew: inserted,
       };
     }
 
@@ -747,6 +865,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     readonly crewId: string;
     readonly leaderId: string;
     readonly addProjectToWhitelist?: boolean;
+    readonly deferLaunch?: boolean;
   }) {
     const crew = yield* getCrew(input.crewId);
     if (!crew || crew.leaderId !== input.leaderId) {
@@ -766,6 +885,10 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       SET state = 'queued', approval_grant = 'explicit', updated_at = ${now}
       WHERE crew_id = ${input.crewId} AND leader_id = ${input.leaderId} AND state = 'pending_approval'
     `;
+    const queued = (yield* getCrew(input.crewId))!;
+    if (input.deferLaunch) {
+      return queued;
+    }
     yield* reconcileCrewRuns(now);
     return (yield* getCrew(input.crewId))!;
   });
@@ -779,6 +902,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     yield* sql`
       UPDATE xtwork_crew_runs
       SET state = 'cancelled',
+        lease_expires_at = NULL,
         terminal_outcome = ${input.reason ?? "Owner 拒绝了派单请求"},
         digest_state = 'skipped',
         updated_at = ${now}
@@ -800,7 +924,23 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       return crew;
     }
     const now = Date.now();
-    if (crew.state === "running" && deps.orchestrator) {
+    const prevState = crew.state;
+    yield* sql`
+      UPDATE xtwork_navigator_inquiries
+      SET status = 'cancelled', updated_at = ${now}, decided_at = ${now}
+      WHERE leader_id = ${input.leaderId} AND idempotency_key = ${`crew_dispatch:${crew.crewId}`} AND status = 'pending'
+    `;
+    yield* sql`
+      UPDATE xtwork_crew_runs
+      SET state = 'cancelled',
+        lease_expires_at = NULL,
+        terminal_outcome = ${input.reason ?? "已取消"},
+        digest_state = 'skipped',
+        updated_at = ${now}
+      WHERE crew_id = ${crew.crewId} AND state IN ('pending_approval', 'queued', 'launching', 'running')
+    `;
+    const cancelled = (yield* getCrew(crew.crewId))!;
+    if ((prevState === "launching" || prevState === "running") && deps.orchestrator) {
       const { runs } = yield* deps.orchestrator
         .getThreadRecords(ThreadId.make(crew.threadId), ["runs"])
         .pipe(Effect.orElseSucceed(() => ({ runs: [] })));
@@ -817,32 +957,36 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
           .pipe(Effect.ignore);
       }
     }
-    yield* sql`
-      UPDATE xtwork_crew_runs
-      SET state = 'cancelled',
-        lease_expires_at = NULL,
-        terminal_outcome = ${input.reason ?? "已取消"},
-        digest_state = 'skipped',
-        updated_at = ${now}
-      WHERE crew_id = ${crew.crewId}
-    `;
     yield* reconcileCrewRuns(now);
-    return (yield* getCrew(crew.crewId))!;
+    return cancelled;
   });
 
   const prepareArchiveForLeader = Effect.fnUntraced(function* (leaderId: string) {
     yield* reconcileCrewRuns(Date.now());
-    const active = yield* listCrews({
+    const blocking = yield* listCrews({
       leaderId,
-      states: ["launching", "running"],
+      states: ["launching", "running", "queued"],
     });
-    if (active.length > 0) {
+    if (blocking.length > 0) {
       return {
         blocked: true as const,
-        activeCrews: active,
+        activeCrews: blocking,
+        reason: `该领航员仍有 ${blocking.length} 个运行或排队中的 Crew 工单，请等待或手动取消后再归档。`,
       };
     }
+    return {
+      blocked: false as const,
+      cancelledCrewIds: [] as readonly string[],
+    };
+  });
+
+  const cleanupArchivedLeader = Effect.fnUntraced(function* (leaderId: string) {
     const now = Date.now();
+    yield* sql`
+      UPDATE xtwork_navigator_inquiries
+      SET status = 'cancelled', updated_at = ${now}, decided_at = ${now}
+      WHERE leader_id = ${leaderId} AND kind = 'crew_dispatch' AND status = 'pending'
+    `;
     const cancelled = yield* sql<{ readonly crewId: string }>`
       UPDATE xtwork_crew_runs
       SET state = 'cancelled',
@@ -853,10 +997,10 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       WHERE leader_id = ${leaderId} AND state IN ('queued', 'pending_approval')
       RETURNING crew_id AS "crewId"
     `;
-    return {
-      blocked: false as const,
-      cancelledCrewIds: cancelled.map((r) => r.crewId),
-    };
+    for (const row of cancelled) {
+      yield* getCrew(row.crewId);
+    }
+    return cancelled.map((r) => r.crewId);
   });
 
   const flushPendingDigests = Effect.fnUntraced(function* (nowMs = Date.now()) {
@@ -895,15 +1039,15 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         continue;
       }
 
-      const claimed = yield* sql<{ readonly crewId: string }>`
-        UPDATE xtwork_crew_runs
-        SET digest_state = 'dispatched', updated_at = ${nowMs}
-        WHERE ${sql.in("crew_id", crewIds)} AND digest_state = 'pending'
-        RETURNING crew_id AS "crewId"
-      `;
-      if (claimed.length === 0) continue;
-
       if (deps.orchestrator) {
+        const commandId = CommandId.make(`crew-digest:${leaderId}:${nowMs}:${randomUUID().slice(0, 6)}`);
+        yield* deps.leaders
+          .persistPolicyBeforeLaunch({
+            commandId,
+            threadId: leader.pinnedThreadId,
+            context: { ...desktopContext, leaderId, triggerOrigin: "auto" },
+          })
+          .pipe(Effect.ignore);
         const modelSelection = yield* resolveDefaultXiaotongModelSelection(deps.settings);
         const lines = crews.map(
           (c) =>
@@ -915,10 +1059,10 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
           ...lines,
           `</crew_digest_auto>`,
         ].join("\n");
-        yield* deps.orchestrator
+        const dispatched = yield* deps.orchestrator
           .dispatch({
             type: "message.dispatch",
-            commandId: CommandId.make(`crew-digest:${leaderId}:${nowMs}:${randomUUID().slice(0, 6)}`),
+            commandId,
             threadId: ThreadId.make(leader.pinnedThreadId),
             messageId: MessageId.make(`crew-digest-msg:${nowMs}:${randomUUID().slice(0, 6)}`),
             text: summaryPrompt,
@@ -928,9 +1072,27 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
             creationSource: "server",
             dispatchMode: { type: "queue_after_active" },
           })
-          .pipe(Effect.ignore);
+          .pipe(Effect.result);
+        if (dispatched._tag === "Failure") {
+          const nextDue = Date.now() + budget.digestDebounceMs;
+          yield* sql`
+            UPDATE xtwork_crew_runs
+            SET digest_due_at = ${nextDue}, updated_at = ${Date.now()}
+            WHERE ${sql.in("crew_id", crewIds)} AND digest_state = 'pending'
+          `;
+          continue;
+        }
       }
-      dispatchedCount += 1;
+
+      const marked = yield* sql<{ readonly crewId: string }>`
+        UPDATE xtwork_crew_runs
+        SET digest_state = 'dispatched', updated_at = ${nowMs}
+        WHERE ${sql.in("crew_id", crewIds)} AND digest_state = 'pending'
+        RETURNING crew_id AS "crewId"
+      `;
+      if (marked.length > 0) {
+        dispatchedCount += 1;
+      }
     }
     return dispatchedCount;
   });
@@ -938,6 +1100,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
   const checkDelegationAllowed = Effect.fnUntraced(function* (
     threadId: string | undefined,
     runId?: string | null | undefined,
+    clientRequestId?: string | null | undefined,
   ): Effect.fn.Return<{ readonly allowed: true } | { readonly allowed: false; readonly message: string }> {
     if (!threadId) return { allowed: true as const };
     const origin = deps.resolveTriggerOrigin?.(threadId, runId) ?? null;
@@ -947,8 +1110,34 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         message: "自动汇总/巡检回合（auto）禁止发起外部编码委派。",
       };
     }
-    const crew = yield* getCrewByThreadId(threadId).pipe(Effect.orElseSucceed(() => undefined));
+    const crewRes = yield* getCrewByThreadId(threadId).pipe(Effect.result);
+    if (crewRes._tag === "Failure") {
+      return {
+        allowed: false as const,
+        message: "无法读取 Crew 委派额度状态，已安全拒绝执行。",
+      };
+    }
+    const crew = crewRes.success;
     if (!crew) return { allowed: true as const };
+    const cleanClientReqId =
+      typeof clientRequestId === "string" && clientRequestId.trim() ? clientRequestId.trim() : undefined;
+    if (cleanClientReqId) {
+      const existingDelRes = yield* sql<{ readonly clientRequestId: string }>`
+        SELECT client_request_id AS "clientRequestId"
+        FROM xtwork_crew_delegations
+        WHERE crew_id = ${crew.crewId} AND client_request_id = ${cleanClientReqId}
+        LIMIT 1
+      `.pipe(Effect.result);
+      if (existingDelRes._tag === "Failure") {
+        return {
+          allowed: false as const,
+          message: "无法校对幂等委派记录，已安全拒绝执行。",
+        };
+      }
+      if (existingDelRes.success.length > 0) {
+        return { allowed: true as const };
+      }
+    }
     if (crew.autoCodingUsed >= budget.maxAutoDelegationsPerCrew) {
       yield* deps.inquiries
         .createInquiry({
@@ -981,44 +1170,94 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     runId: string | null | undefined,
     effect: Effect.Effect<A, E, R>,
     onDenied?: (message: string) => E,
+    clientRequestId?: string | null | undefined,
   ): Effect.Effect<A, E, R> => {
     if (!threadId) return effect;
     const deniedFailure = (message: string) =>
       Effect.fail(onDenied ? onDenied(message) : (imError(message) as unknown as E));
     return Effect.gen(function* () {
-      const gate = yield* checkDelegationAllowed(threadId, runId);
+      const cleanClientReqId =
+        typeof clientRequestId === "string" && clientRequestId.trim() ? clientRequestId.trim() : undefined;
+      const gate = yield* checkDelegationAllowed(threadId, runId, cleanClientReqId);
       if (!gate.allowed) {
         return yield* deniedFailure(gate.message);
       }
-      const crew = yield* getCrewByThreadId(threadId).pipe(Effect.orElseSucceed(() => undefined));
+      const crewRes = yield* getCrewByThreadId(threadId).pipe(Effect.result);
+      if (crewRes._tag === "Failure") {
+        return yield* deniedFailure("无法读取 Crew 委派状态，已拒绝执行。");
+      }
+      const crew = crewRes.success;
       if (!crew) {
         return yield* effect;
       }
       const now = Date.now();
-      const reservedRows = yield* sql<{ readonly crewId: string }>`
-        UPDATE xtwork_crew_runs
-        SET auto_coding_used = auto_coding_used + 1, updated_at = ${now}
-        WHERE crew_id = ${crew.crewId} AND auto_coding_used < ${budget.maxAutoDelegationsPerCrew}
-        RETURNING crew_id AS "crewId"
-      `.pipe(Effect.orElseSucceed(() => [] as readonly { readonly crewId: string }[]));
-      if (reservedRows.length === 0) {
+      const reserveRes = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            if (cleanClientReqId) {
+              const existingDel = yield* sql<{ readonly clientRequestId: string }>`
+                SELECT client_request_id AS "clientRequestId"
+                FROM xtwork_crew_delegations
+                WHERE crew_id = ${crew.crewId} AND client_request_id = ${cleanClientReqId}
+                LIMIT 1
+              `;
+              if (existingDel.length > 0) {
+                return { reserved: true as const, reusedIdempotent: true as const };
+              }
+            }
+            const reservedRows = yield* sql<{ readonly crewId: string }>`
+              UPDATE xtwork_crew_runs
+              SET auto_coding_used = auto_coding_used + 1, updated_at = ${now}
+              WHERE crew_id = ${crew.crewId} AND auto_coding_used < ${budget.maxAutoDelegationsPerCrew}
+              RETURNING crew_id AS "crewId"
+            `;
+            if (reservedRows.length === 0) {
+              return { reserved: false as const, reusedIdempotent: false as const };
+            }
+            if (cleanClientReqId) {
+              yield* sql`
+                INSERT INTO xtwork_crew_delegations (crew_id, client_request_id, created_at)
+                VALUES (${crew.crewId}, ${cleanClientReqId}, ${now})
+              `;
+            }
+            return { reserved: true as const, reusedIdempotent: false as const };
+          }),
+        )
+        .pipe(Effect.result);
+      if (reserveRes._tag === "Failure") {
+        return yield* deniedFailure("预占 Crew 编码委派名额失败，已拒绝执行。");
+      }
+      if (!reserveRes.success.reserved) {
         return yield* deniedFailure(
           `每个 Crew 工单最多自动委派 ${budget.maxAutoDelegationsPerCrew} 次外部编码任务。`,
         );
       }
+      const reusedIdempotent = reserveRes.success.reusedIdempotent;
       const tracker = RemoteLaunchDispatchTracker.make();
       const res = yield* effect.pipe(
         Effect.provideService(RemoteLaunchDispatchTracker, tracker),
         Effect.result,
       );
       if (res._tag === "Failure") {
-        if (!tracker.wasDispatched()) {
-          yield* sql`
-            UPDATE xtwork_crew_runs
-            SET auto_coding_used = CASE WHEN auto_coding_used > 0 THEN auto_coding_used - 1 ELSE 0 END,
-              updated_at = ${Date.now()}
-            WHERE crew_id = ${crew.crewId}
-          `.pipe(Effect.ignore);
+        if (!reusedIdempotent && !tracker.wasDispatched()) {
+          yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* sql`
+                  UPDATE xtwork_crew_runs
+                  SET auto_coding_used = CASE WHEN auto_coding_used > 0 THEN auto_coding_used - 1 ELSE 0 END,
+                    updated_at = ${Date.now()}
+                  WHERE crew_id = ${crew.crewId}
+                `;
+                if (cleanClientReqId) {
+                  yield* sql`
+                    DELETE FROM xtwork_crew_delegations
+                    WHERE crew_id = ${crew.crewId} AND client_request_id = ${cleanClientReqId}
+                  `;
+                }
+              }),
+            )
+            .pipe(Effect.ignore);
         }
         yield* deps.inquiries
           .createInquiry({
@@ -1045,7 +1284,9 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
   return {
     budget,
     getCrew,
+    getCrewById: getCrew,
     getCrewByThreadId,
+    getCrewByThreadIdSync,
     listCrews,
     getSlotBudget,
     reconcileCrewRuns,
@@ -1054,6 +1295,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     rejectPendingCrew,
     cancelCrew,
     prepareArchiveForLeader,
+    cleanupArchivedLeader,
     flushPendingDigests,
     checkDelegationAllowed,
     withAutoDelegation,

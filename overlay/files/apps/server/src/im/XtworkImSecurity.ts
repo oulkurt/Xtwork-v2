@@ -227,8 +227,15 @@ export function parseAwarenessScopeStrict(
   if (raw.kind !== "none" && raw.kind !== "projects" && raw.kind !== "all_local") {
     return { ok: false, error: "不支持的状态感知范围类型。" };
   }
-  if (raw.projectIds !== undefined && (!Array.isArray(raw.projectIds) || raw.projectIds.some((item) => typeof item !== "string"))) {
+  if (
+    raw.projectIds !== undefined &&
+    (!Array.isArray(raw.projectIds) ||
+      raw.projectIds.some((item) => typeof item !== "string" || item.trim().length === 0))
+  ) {
     return { ok: false, error: "状态感知文件夹列表格式无效。" };
+  }
+  if (raw.kind !== "projects" && Array.isArray(raw.projectIds) && raw.projectIds.length > 0) {
+    return { ok: false, error: "非指定文件夹模式不可携带文件夹列表。" };
   }
   const projectIds = raw.kind === "projects" ? sanitizeProjectIds(raw.projectIds) : [];
   return { ok: true, value: { kind: raw.kind, projectIds } };
@@ -436,10 +443,6 @@ const TRIGGER_ORIGIN_RANK: Readonly<Record<TriggerOrigin, number>> = {
   desktop_user: 2,
 };
 
-/**
- * Delegated tasks and scheduled triggers may only inherit or narrow parent policy
- * (ADR-013 §2). They can never widen audience, source, workspace, or companion scope.
- */
 export function narrowDelegatedPolicy(
   parent: TurnExecutionContext,
   requested?: Partial<TurnExecutionContext>,
@@ -454,11 +457,13 @@ export function narrowDelegatedPolicy(
   const parentOrigin = resolveTriggerOrigin(normalizedParent.triggerOrigin, normalizedParent.source);
   const reqOrigin = requested?.triggerOrigin ?? parentOrigin;
   const triggerOrigin: TriggerOrigin =
-    source === "im"
-      ? "im_inbound"
-      : TRIGGER_ORIGIN_RANK[reqOrigin] <= TRIGGER_ORIGIN_RANK[parentOrigin]
-        ? reqOrigin
-        : parentOrigin;
+    parentOrigin === "auto" || reqOrigin === "auto"
+      ? "auto"
+      : source === "im"
+        ? "im_inbound"
+        : TRIGGER_ORIGIN_RANK[reqOrigin] <= TRIGGER_ORIGIN_RANK[parentOrigin]
+          ? reqOrigin
+          : parentOrigin;
   const senderRole =
     normalizedParent.senderRole !== "owner"
       ? normalizedParent.senderRole
@@ -495,9 +500,6 @@ export function narrowDelegatedPolicy(
   });
 }
 
-/**
- * Forces a fresh Pi session whenever policy digests differ across runs on the same thread.
- */
 export function canReuseProviderSession(
   sessionPolicyDigest: string | null | undefined,
   nextPolicyDigest: string | null | undefined,
@@ -507,10 +509,6 @@ export function canReuseProviderSession(
   return a === b;
 }
 
-/**
- * Unified server access policy (ADR-013 §3): runs BEFORE querying, counting, paging,
- * or returning titles/blockers/snippets. Prevents guessed-ID and cross-group leaks.
- */
 export function evaluateThreadAccess(input: {
   readonly caller: TurnExecutionContext;
   readonly callerLeaderId?: string;
@@ -572,7 +570,6 @@ export function evaluateThreadAccess(input: {
     return { allowed: true };
   }
 
-  // 3. Desktop local_only Owner: own Leader remote threads + authorized local awareness scope.
   if (caller.source === "desktop" && caller.senderRole === "owner") {
     if (callerThreadId && target.threadId === callerThreadId) {
       return { allowed: true };
@@ -716,7 +713,6 @@ export interface ApprovalRequest {
   readonly targetScope?: CompanionScope;
   readonly targetChatId?: string;
   readonly targetChatName?: string;
-  /** Complete immutable snapshot content for snapshot-bound approvals (S9: never truncated). */
   readonly contentSnapshot?: string;
   readonly contentPreview?: string;
 }
@@ -739,7 +735,6 @@ export class ImApprovals {
     readonly finish: (approved: boolean) => void;
   }>();
 
-  /** Full approval payloads including raw tool args — strictly for verified desktop Owner views. */
   list(): ApprovalRequest[] {
     return [...this.pending.values()].map(({ request }) => request);
   }
@@ -755,10 +750,6 @@ export class ImApprovals {
     return false;
   }
 
-  /**
-   * Scoped status-only summary for `status_read` callers (ADR-013 §3):
-   * exposes ONLY counts per authorized thread — NEVER raw tool `details` or previews.
-   */
   listStatusSummary(allowedThreadIds?: ReadonlySet<string>): ApprovalStatusSummary {
     const counts: Record<string, number> = {};
     let totalCount = 0;
@@ -777,7 +768,6 @@ export class ImApprovals {
   decide(id: string, approved: boolean, verify: ApprovalDecisionVerify): boolean {
     const entry = this.pending.get(id);
     if (!entry) return false;
-    // S8: Verification is strictly mandatory at the decision boundary.
     if (!verify || !verify.desktopOwnerVerified) return false;
     if (!verify.expectedRunId || entry.request.turnId !== verify.expectedRunId) return false;
     if (!verify.expectedAudience || entry.request.replyAudience !== verify.expectedAudience) return false;

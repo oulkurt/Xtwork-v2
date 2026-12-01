@@ -5,13 +5,28 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { lstat, realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import type { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import type { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import type { ServerSettingsService } from "../serverSettings.ts";
 import { isRecord } from "./XtworkImBridgeHost.ts";
-import { hashArgs, imError } from "./XtworkImSecurity.ts";
+import {
+  desktopContext,
+  evaluateThreadAccess,
+  extractLeaderIdFromDesktopThread,
+  hashArgs,
+  imError,
+  inside,
+  isLeaderDesktopThread,
+} from "./XtworkImSecurity.ts";
+import {
+  findXtworkLeaderByDesktopThread,
+  getXtworkProtectedContext,
+  isProtectedXtworkThread,
+} from "./XtworkImService.ts";
 import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
 import type { NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
 import { resolveDefaultXiaotongModelSelection } from "./XtworkNavigatorScope.ts";
@@ -451,12 +466,41 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         ? yield* deps.projection.getAgentAwarenessSnapshot().pipe(Effect.orElseSucceed(() => ({ snapshotSequence: 0, threads: [] })))
         : { snapshotSequence: 0, threads: [] };
       const projectIdsAllowed = new Set(authorizedProjects.map((p) => p.id));
-      const scopeAllowsAny = leader.awarenessScope.kind === "all_local" && patrol.projectIds.length === 0;
+      const callerThreadId = leader.pinnedThreadId ?? `xtwork-leader-${leader.id}-patrol`;
       const findings: Array<Record<string, unknown>> = [];
       for (const thread of snapshot.threads) {
         if (thread.archivedAt !== null) continue;
         if (leader.awarenessScope.kind === "none") continue;
-        if (!scopeAllowsAny && !projectIdsAllowed.has(thread.projectId)) continue;
+        if (patrol.projectIds.length > 0 && !projectIdsAllowed.has(thread.projectId)) continue;
+        const isProtected = isProtectedXtworkThread(thread.id);
+        const protectedCtx = isProtected ? getXtworkProtectedContext(thread.id) : undefined;
+        const isLeaderDesktop = !isProtected && isLeaderDesktopThread(thread.id);
+        const access = evaluateThreadAccess({
+          caller: { ...desktopContext, leaderId: leader.id },
+          callerLeaderId: leader.id,
+          callerThreadId,
+          awarenessScope: leader.awarenessScope,
+          action: "history_read",
+          target: {
+            threadId: thread.id,
+            projectId: thread.projectId ?? null,
+            isProtected,
+            isLeaderDesktop,
+            replyAudience: protectedCtx?.replyAudience ?? (isProtected ? "group" : "local_only"),
+            leaderId: isProtected
+              ? (protectedCtx?.leaderId ?? "__unassigned__")
+              : isLeaderDesktop
+                ? (findXtworkLeaderByDesktopThread(thread.id)?.id ??
+                    extractLeaderIdFromDesktopThread(thread.id) ??
+                    "__unassigned__")
+                : null,
+            connectionId: protectedCtx?.connectionId ?? null,
+            chatId: protectedCtx?.chatId ?? null,
+            parentThreadId: thread.lineage.parentThreadId ?? null,
+            rootThreadId: thread.lineage.rootThreadId ?? null,
+          },
+        });
+        if (!access.allowed) continue;
         const view = projectThreadAwarenessV2({
           environmentId: EnvironmentId.make("local"),
           project: { title: thread.projectId },
@@ -486,14 +530,41 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       };
     }
 
+    const validateGitRepoContainment = async (workspaceRoot: string): Promise<boolean> => {
+      const topRes = await runCommand({
+        command: "git",
+        args: ["rev-parse", "--show-toplevel"],
+        cwd: workspaceRoot,
+        timeoutMs: 5_000,
+      }).catch(() => ({ stdout: "", stderr: "", ok: false }));
+      if (!topRes.ok) return false;
+      const topLevel = topRes.stdout.trim();
+      if (!topLevel) return false;
+      try {
+        const wsStat = await lstat(workspaceRoot);
+        if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) return false;
+        const [realTop, realWs] = await Promise.all([realpath(topLevel), realpath(workspaceRoot)]);
+        return inside(realTop, realWs);
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+          return inside(resolve(topLevel), resolve(workspaceRoot));
+        }
+        return false;
+      }
+    };
+
     if (patrol.kind === "git_repo_health") {
       const findings: Array<Record<string, unknown>> = [];
       for (const proj of authorizedProjects) {
         if (!proj.workspaceRoot) continue;
+        const contained = yield* Effect.tryPromise(() =>
+          validateGitRepoContainment(proj.workspaceRoot),
+        ).pipe(Effect.orElseSucceed(() => false));
+        if (!contained) continue;
         const statusRes = yield* Effect.tryPromise(() =>
           runCommand({
             command: "git",
-            args: ["status", "--porcelain"],
+            args: ["status", "--porcelain", "--", "."],
             cwd: proj.workspaceRoot,
             timeoutMs: 5_000,
           }),
@@ -536,50 +607,103 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
 
     if (patrol.kind === "pr_ci_watch") {
       const findings: Array<Record<string, unknown>> = [];
+      const errors: string[] = [];
       for (const proj of authorizedProjects) {
         if (!proj.workspaceRoot) continue;
-        const ghRes = yield* Effect.tryPromise(() =>
+        const runsRes = yield* Effect.tryPromise(() =>
           runCommand({
             command: "gh",
             args: ["run", "list", "--status", "failure", "--limit", "5", "--json", "databaseId,name,headBranch,url"],
             cwd: proj.workspaceRoot,
             timeoutMs: 5_000,
           }),
-        ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "", ok: false })));
-        if (!ghRes.ok || !ghRes.stdout.trim()) continue;
-        const runs = parseJsonArray(ghRes.stdout);
-        if (runs && runs.length > 0) {
-          findings.push({
-            projectId: proj.id,
-            projectTitle: proj.title,
-            failedRuns: runs.slice(0, 5),
-          });
+        ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "gh run list execution failed", ok: false })));
+        if (!runsRes.ok) {
+          errors.push(`${proj.title}: ${runsRes.stderr.trim() || "gh run list failed"}`);
+        } else if (runsRes.stdout.trim()) {
+          const runs = parseJsonArray(runsRes.stdout);
+          if (runs === null) {
+            errors.push(`${proj.title}: invalid gh run list JSON`);
+          } else if (runs.length > 0) {
+            findings.push({
+              kind: "ci_failures",
+              projectId: proj.id,
+              projectTitle: proj.title,
+              failedRuns: runs.slice(0, 5),
+            });
+          }
         }
+
+        const prsRes = yield* Effect.tryPromise(() =>
+          runCommand({
+            command: "gh",
+            args: ["pr", "list", "--state", "open", "--limit", "10", "--json", "number,title,headRefName,reviewDecision,url,updatedAt"],
+            cwd: proj.workspaceRoot,
+            timeoutMs: 5_000,
+          }),
+        ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "gh pr list execution failed", ok: false })));
+        if (!prsRes.ok) {
+          errors.push(`${proj.title}: ${prsRes.stderr.trim() || "gh pr list failed"}`);
+        } else if (prsRes.stdout.trim()) {
+          const prs = parseJsonArray(prsRes.stdout);
+          if (prs === null) {
+            errors.push(`${proj.title}: invalid gh pr list JSON`);
+          } else if (prs.length > 0) {
+            findings.push({
+              kind: "open_prs",
+              projectId: proj.id,
+              projectTitle: proj.title,
+              openPrs: prs.slice(0, 10),
+            });
+          }
+        }
+      }
+      if (errors.length > 0) {
+        return {
+          findings,
+          error: errors.join("; "),
+          headline: `PR/CI 巡检执行失败：${errors.join("; ")}`,
+        };
       }
       return {
         findings,
         headline:
           findings.length > 0
-            ? `检测到 ${findings.length} 个仓库存在 CI 失败运行`
-            : "未检测到新增 CI 失败",
+            ? `检测到 ${findings.length} 项 PR 或 CI 告警`
+            : "未检测到开放 PR 异常或 CI 失败",
       };
     }
 
-    const closedItems = yield* deps.items.listItems({
+    const trackedItems = (yield* deps.items.listItems({
       leaderId: leader.id,
       statuses: ["done", "open", "in_progress", "waiting_user"],
       includeClosed: true,
       limit: 50,
-    });
+    })).filter((item) => item.sourceOrigin !== "patrol");
     const since = patrol.lastRunAt ?? 0;
-    const changedItems = closedItems.filter((item) => item.updatedAt > since);
+    const changedItems: typeof trackedItems = [];
+    for (const item of trackedItems) {
+      if (item.updatedAt <= since) continue;
+      if (item.createdAt > since) {
+        changedItems.push(item);
+        continue;
+      }
+      const events = yield* deps.items.getItemEvents(item.id).pipe(Effect.orElseSucceed(() => []));
+      if (events.some((evt) => evt.createdAt > since && evt.actorKind !== "patrol")) {
+        changedItems.push(item);
+      }
+    }
     const repoCommits: Array<Record<string, unknown>> = [];
     for (const proj of authorizedProjects) {
       if (!proj.workspaceRoot) continue;
+      const contained = yield* Effect.tryPromise(() =>
+        validateGitRepoContainment(proj.workspaceRoot),
+      ).pipe(Effect.orElseSucceed(() => false));
+      if (!contained) continue;
       const logRes = yield* Effect.tryPromise(() =>
         runCommand({
           command: "git",
-          args: ["log", "-n", "5", "--oneline", `--since=${Math.floor(since / 1000)}`],
+          args: ["log", "-n", "5", "--oneline", `--since=${Math.floor(since / 1000)}`, "--", "."],
           cwd: proj.workspaceRoot,
           timeoutMs: 5_000,
         }),
@@ -630,8 +754,26 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
     }
 
     const precheck = yield* runDeterministicPrecheck(patrol, leader, startedAt);
-    const fingerprint = hashArgs({ kind: patrol.kind, findings: precheck.findings });
     const nextRunAt = patrol.enabled ? startedAt + patrol.intervalMinutes * 60_000 : null;
+    if ("error" in precheck && precheck.error) {
+      const finishedAt = Date.now();
+      const runId = `prun-${randomUUID().slice(0, 10)}`;
+      yield* sql`
+        UPDATE xtwork_navigator_patrols
+        SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt},
+          last_status = 'error', last_summary = ${precheck.headline}, updated_at = ${finishedAt}
+        WHERE id = ${patrol.id}
+      `;
+      yield* sql`
+        INSERT INTO xtwork_navigator_patrol_runs (
+          run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+        ) VALUES (
+          ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, 'error', 1, ${patrol.lastFingerprint}, ${precheck.headline}, ${null}
+        )
+      `;
+      return (yield* listPatrolRuns(patrol.id, 1))[0]!;
+    }
+    const fingerprint = hashArgs({ kind: patrol.kind, findings: precheck.findings });
 
     if (precheck.findings.length === 0 || (!options?.force && fingerprint === patrol.lastFingerprint)) {
       const finishedAt = Date.now();
@@ -680,6 +822,14 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         }
       }
       if (!threadBusy) {
+        const wakeCommandId = CommandId.make(`patrol-wake:${patrol.id}:${startedAt}`);
+        yield* deps.leaders
+          .persistPolicyBeforeLaunch({
+            commandId: wakeCommandId,
+            threadId: leader.pinnedThreadId,
+            context: { ...desktopContext, leaderId: leader.id, triggerOrigin: "auto" },
+          })
+          .pipe(Effect.ignore);
         const modelSelection = yield* resolveDefaultXiaotongModelSelection(deps.settings);
         const prompt = [
           `<navigator_patrol_auto patrolId="${patrol.id}" kind="${patrol.kind}">`,
@@ -690,7 +840,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         const sent = yield* deps.orchestrator
           .dispatch({
             type: "message.dispatch",
-            commandId: CommandId.make(`patrol-wake:${patrol.id}:${startedAt}`),
+            commandId: wakeCommandId,
             threadId: ThreadId.make(leader.pinnedThreadId),
             messageId: MessageId.make(`patrol-msg:${patrol.id}:${startedAt}`),
             text: prompt,

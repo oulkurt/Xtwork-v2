@@ -570,11 +570,9 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
             : sanitizeItemPriority(current.priority);
         const nextCancelledBy =
           nextStatus === "cancelled"
-            ? currentStatus === "cancelled"
-              ? current.cancelledBy ?? (actorKind === "owner" ? "owner" : "system")
-              : actorKind === "owner"
-                ? "owner"
-                : "system"
+            ? actorKind === "owner"
+              ? "owner"
+              : (current.cancelledBy ?? "system")
             : null;
         const nextClosedAt =
           nextStatus === "done" || nextStatus === "cancelled"
@@ -624,6 +622,30 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
               ? "owed"
               : "none");
 
+        const changes: Record<string, { readonly from: unknown; readonly to: unknown }> = {};
+        if (nextTitle !== current.title) {
+          changes.title = { from: current.title, to: nextTitle };
+        }
+        if (nextDescription !== current.description) {
+          changes.description = { from: current.description, to: nextDescription };
+        }
+        if (nextDoneMeans !== current.doneMeans) {
+          changes.doneMeans = { from: current.doneMeans, to: nextDoneMeans };
+        }
+        if (nextStatus !== currentStatus) {
+          changes.status = { from: currentStatus, to: nextStatus };
+        }
+        if (nextPriority !== sanitizeItemPriority(current.priority)) {
+          changes.priority = { from: sanitizeItemPriority(current.priority), to: nextPriority };
+        }
+        const prevSnoozed = current.snoozedUntil !== null ? Number(current.snoozedUntil) : null;
+        if (nextSnoozedUntil !== prevSnoozed) {
+          changes.snoozedUntil = { from: prevSnoozed, to: nextSnoozedUntil };
+        }
+        if (nextCancelledBy !== (current.cancelledBy ?? null)) {
+          changes.cancelledBy = { from: current.cancelledBy ?? null, to: nextCancelledBy };
+        }
+
         const event = yield* insertEventRow({
           itemId: input.itemId,
           leaderId: input.leaderId,
@@ -634,6 +656,7 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
             fromStatus: currentStatus,
             toStatus: nextStatus,
             ...(nextSnoozedUntil !== null ? { snoozedUntil: nextSnoozedUntil } : {}),
+            ...(Object.keys(changes).length > 0 ? { changes } : {}),
             ...(input.note ? { note: input.note } : {}),
           },
           mail,
@@ -669,16 +692,13 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
   const addItemLink = Effect.fnUntraced(function* (input: {
     readonly itemId: string;
     readonly leaderId: string;
+    readonly expectedVersion?: number;
     readonly linkKind: string;
     readonly targetId: string;
     readonly label?: string;
     readonly actorKind?: ItemActorKind;
     readonly actorRunId?: string | null;
   }) {
-    const existing = yield* fetchItemRow(input.itemId);
-    if (!existing || existing.leaderId !== input.leaderId) {
-      return yield* imError("找不到对应的事项。");
-    }
     const now = Date.now();
     const linkKind = input.linkKind.trim();
     const targetId = input.targetId.trim();
@@ -687,6 +707,29 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     }
     return yield* sql.withTransaction(
       Effect.gen(function* () {
+        const existing = yield* fetchItemRow(input.itemId);
+        if (!existing || existing.leaderId !== input.leaderId) {
+          return yield* imError("找不到对应的事项。");
+        }
+        if (input.expectedVersion !== undefined) {
+          const [casRow] = yield* sql<{ readonly id: string }>`
+            UPDATE xtwork_items
+            SET version = version + 1, updated_at = ${now}
+            WHERE id = ${input.itemId} AND leader_id = ${input.leaderId} AND version = ${input.expectedVersion}
+            RETURNING id
+          `;
+          if (!casRow) {
+            return yield* imError(
+              `事项版本冲突（期望 v${input.expectedVersion}，实际 v${existing.version}），请刷新后重试。`,
+            );
+          }
+        } else {
+          yield* sql`
+            UPDATE xtwork_items
+            SET version = version + 1, updated_at = ${now}
+            WHERE id = ${input.itemId} AND leader_id = ${input.leaderId}
+          `;
+        }
         yield* sql`
           INSERT INTO xtwork_item_links (
             id, item_id, link_kind, target_id, label, created_at
@@ -721,6 +764,7 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     readonly actorKind?: ItemActorKind;
     readonly actorRunId?: string | null;
     readonly mail?: ItemMailState;
+    readonly preserveStatus?: boolean;
   }) {
     const now = Date.now();
     const actorKind = input.actorKind ?? "auto";
@@ -733,8 +777,9 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
             return undefined;
           }
           const currentStatus = sanitizeItemStatus(existing.status);
-          const nextStatus: ItemStatus =
-            currentStatus === "cancelled" && existing.cancelledBy === "owner" && actorKind !== "owner"
+          const nextStatus: ItemStatus = input.preserveStatus
+            ? currentStatus
+            : currentStatus === "cancelled" && existing.cancelledBy === "owner" && actorKind !== "owner"
               ? "cancelled"
               : currentStatus === "open" || currentStatus === "in_progress"
                 ? "waiting_user"

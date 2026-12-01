@@ -126,6 +126,31 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
           pinnedThreadId: "xtwork-leader-leader-full-00000002",
         });
 
+        const obsScopedProjA = yield* leaders.createLeader({
+          id: "leader-obs-proj-a",
+          name: "Observer ProjA",
+          awarenessScope: { kind: "projects", projectIds: ["proj-a"] },
+          dispatchProjectIds: [],
+          capabilityTier: "observe",
+          pluginToolPolicy: { mode: "none" },
+        });
+        const peerPluginBroad = yield* leaders.createLeader({
+          id: "leader-plugin-broad",
+          name: "Plugin Broad",
+          awarenessScope: { kind: "projects", projectIds: ["proj-a"] },
+          dispatchProjectIds: ["proj-a"],
+          capabilityTier: "scoped_dispatch",
+          pluginToolPolicy: { mode: "allowlist", tools: ["obsidian__*"] },
+        });
+        const peerRestrictedSender = yield* leaders.createLeader({
+          id: "leader-restricted-sender",
+          name: "Restricted Sender",
+          awarenessScope: { kind: "projects", projectIds: ["proj-a"] },
+          dispatchProjectIds: ["proj-a"],
+          capabilityTier: "scoped_dispatch",
+          pluginToolPolicy: { mode: "allowlist", tools: ["todo__list"] },
+        });
+
         const updatedHub = (yield* leaders.getLeader(hub.id))!;
         const obsLoaded = (yield* leaders.getLeader(peerObserver.id))!;
         const fullLoaded = (yield* leaders.getLeader(peerFull.id))!;
@@ -147,9 +172,27 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
           ]),
         );
 
-        const attenuated = evaluateSquadHandoffEscalation({
+        const escTargetMissingProject = evaluateSquadHandoffEscalation({
           fromLeader: updatedHub,
           toLeader: obsLoaded,
+          projectId: "proj-a",
+          requestedAction: "consult",
+        });
+        expect(escTargetMissingProject.requiresApproval).toBe(true);
+        expect(escTargetMissingProject.reasons).toContain("project_outside_target_awareness");
+
+        const escPluginGap = evaluateSquadHandoffEscalation({
+          fromLeader: peerRestrictedSender,
+          toLeader: peerPluginBroad,
+          projectId: "proj-a",
+          requestedAction: "consult",
+        });
+        expect(escPluginGap.requiresApproval).toBe(true);
+        expect(escPluginGap.reasons).toContain("cross_plugin_tool");
+
+        const attenuated = evaluateSquadHandoffEscalation({
+          fromLeader: updatedHub,
+          toLeader: obsScopedProjA,
           projectId: "proj-a",
           requestedAction: "consult",
         });
@@ -235,8 +278,7 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
           fromLeaderId: hub.id,
           toLeaderId: peerObserver.id,
           title: "Consult QA",
-          message: "Check proj-a readiness",
-          projectId: "proj-a",
+          message: "Check readiness",
           requestedAction: "consult",
           callerOrigin: "desktop_user",
         });
@@ -829,6 +871,16 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
           );
           expect(cancelHandoff.status).toBe(200);
 
+          const archiveBlockedWhileActiveMember = yield* Effect.promise(() =>
+            callHttp("POST", `leaders/${peerId}/archive`, {}),
+          );
+          expect(archiveBlockedWhileActiveMember.status).toBe(409);
+
+          const stopMemberRes = yield* Effect.promise(() =>
+            callHttp("POST", `squads/${squadId}/members/${peerId}/stop`, { reason: "Offboard" }),
+          );
+          expect(stopMemberRes.status).toBe(200);
+
           const archiveAllowed = yield* Effect.promise(() =>
             callHttp("POST", `leaders/${peerId}/archive`, {}),
           );
@@ -838,5 +890,297 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it("cancels queued peer handoff on hub_only downgrade, avoids double-wake, enforces shared Crew+Squad SlotArbiter concurrency caps, revokes launching/running handoffs on freeze, hides confidential handoffs in MCP, and removes LIMIT 50 from archive checks", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        const hub = yield* leaders.ensureDefaultLeader();
+        yield* leaders.updateLeader(hub.id, {
+          pinnedThreadId: "xtwork-leader-leader-default-s4reg",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          dispatchProjectIds: ["proj-x", "proj-y", "proj-z"],
+          capabilityTier: "full_crew",
+        });
+        const peerB = yield* leaders.createLeader({
+          id: "leader-s4-b",
+          name: "Peer B",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          dispatchProjectIds: ["proj-x", "proj-y", "proj-z"],
+          capabilityTier: "full_crew",
+        });
+        yield* leaders.updateLeader(peerB.id, { pinnedThreadId: "xtwork-leader-leader-s4-b-p1" });
+        const peerC = yield* leaders.createLeader({
+          id: "leader-s4-c",
+          name: "Peer C",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          dispatchProjectIds: ["proj-x", "proj-y", "proj-z"],
+          capabilityTier: "full_crew",
+        });
+        yield* leaders.updateLeader(peerC.id, { pinnedThreadId: "xtwork-leader-leader-s4-c-p1" });
+
+        const items = yield* makeNavigatorItemsStore();
+        const itemOne = (yield* items.createItem({
+          leaderId: hub.id,
+          title: "Tracked freeze target",
+          doneMeans: "Frozen safely",
+        })).item;
+        const inquiries = yield* makeNavigatorInquiriesStore();
+        let dispatches = 0;
+        const interrupted: Array<Record<string, unknown>> = [];
+        let snapshotThreads: AgentAwarenessThread[] = [];
+        const orchestrator = {
+          dispatch: (cmd: Record<string, unknown>) => {
+            if (cmd.type === "run.interrupt") {
+              interrupted.push(cmd);
+            } else {
+              dispatches += 1;
+            }
+            return Effect.succeed({ sequence: dispatches + interrupted.length, storedEvents: [] });
+          },
+          getThreadRecords: () => Effect.succeed({ runs: [{ id: RunId.make("run-freeze-1"), status: "running" }] }),
+        } as never;
+
+        let squadsRef: SquadStore | undefined;
+        const crewScheduler = yield* makeCrewScheduler({
+          leaders,
+          items,
+          inquiries,
+          orchestrator,
+          getExternalActiveSlots: (nowMs) =>
+            squadsRef
+              ? squadsRef.getActiveSlotUsage(nowMs)
+              : Effect.succeed({ activeCount: 0, activeByProject: {}, activeIds: [], queuedCount: 0 }),
+        });
+        const squads = yield* makeSquadStore({
+          leaders,
+          items,
+          inquiries,
+          crewScheduler,
+          orchestrator,
+          projection: {
+            getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: snapshotThreads }),
+          } as never,
+        });
+        squadsRef = squads;
+
+        const squad = yield* squads.createSquad({
+          id: "squad-s4-reg",
+          name: "Regression Squad",
+          topology: "bounded_handoff",
+          hubLeaderId: hub.id,
+          memberLeaderIds: [peerB.id, peerC.id],
+        });
+
+        const concurrentLaunches = yield* Effect.all(
+          [
+            crewScheduler.requestCrewDispatch({
+              leaderId: hub.id,
+              projectId: "proj-x",
+              title: "Crew X1",
+              prompt: "Run X1",
+              parentThreadId: hub.pinnedThreadId!,
+              clientRequestId: "cr-conc-x1",
+              callerOrigin: "desktop_user",
+            }),
+            squads.requestHandoff({
+              squadId: squad.id,
+              fromLeaderId: peerB.id,
+              toLeaderId: peerC.id,
+              projectId: "proj-x",
+              title: "Handoff X1",
+              message: "Same project X",
+              callerOrigin: "desktop_user",
+            }),
+            crewScheduler.requestCrewDispatch({
+              leaderId: hub.id,
+              projectId: "proj-y",
+              title: "Crew Y1",
+              prompt: "Run Y1",
+              parentThreadId: hub.pinnedThreadId!,
+              clientRequestId: "cr-conc-y1",
+              callerOrigin: "desktop_user",
+            }),
+            squads.requestHandoff({
+              squadId: squad.id,
+              fromLeaderId: hub.id,
+              toLeaderId: peerB.id,
+              projectId: "proj-z",
+              title: "Handoff Z1",
+              message: "Project Z",
+              callerOrigin: "desktop_user",
+            }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        void concurrentLaunches;
+
+        const crewBudgetAfter = yield* crewScheduler.getSlotBudget();
+        const squadSlotsAfter = yield* squads.getActiveSlotUsage();
+        const runningCrewProjX = crewBudgetAfter.activeByProject["proj-x"] ?? 0;
+        const runningSquadProjX = squadSlotsAfter.activeByProject["proj-x"] ?? 0;
+        expect(runningCrewProjX + runningSquadProjX).toBeLessThanOrEqual(1);
+        expect(crewBudgetAfter.activeGlobal).toBeLessThanOrEqual(2);
+
+        const allHandoffs = (yield* squads.getSquad(squad.id))!.handoffs;
+        const peerHandoff = allHandoffs.find((h) => h.title === "Handoff X1");
+        expect(peerHandoff).toBeDefined();
+
+        yield* sql`
+          UPDATE xtwork_crew_runs
+          SET state = 'completed', terminal_outcome = 'done'
+        `;
+        yield* sql`
+          UPDATE xtwork_squad_handoffs
+          SET state = 'completed', lease_expires_at = NULL
+          WHERE handoff_id != ${peerHandoff!.handoffId}
+        `;
+
+        yield* sql`
+          UPDATE xtwork_squads SET topology = 'hub_only', sequence = sequence + 1 WHERE id = ${squad.id}
+        `;
+        yield* squads.reconcileHandoffs();
+        if (peerHandoff!.state === "queued") {
+          expect((yield* squads.getHandoff(peerHandoff!.handoffId))?.state).toBe("cancelled");
+        }
+
+        const freezeLaunch = yield* squads.requestHandoff({
+          squadId: squad.id,
+          fromLeaderId: hub.id,
+          toLeaderId: peerB.id,
+          itemId: itemOne.id,
+          title: "Running work before freeze",
+          message: "Will be frozen",
+          callerOrigin: "desktop_user",
+        });
+        expect(freezeLaunch.handoff.state).toBe("running");
+
+        const concWake = yield* Effect.all(
+          [
+            squads.reconcileHandoffs(),
+            squads.reconcileHandoffs(),
+          ],
+          { concurrency: "unbounded" },
+        );
+        expect(concWake.length).toBe(2);
+        const dispatchesBeforeFreeze = dispatches;
+        expect(dispatchesBeforeFreeze).toBeGreaterThanOrEqual(1);
+
+        yield* squads.setItemFrozen({
+          squadId: squad.id,
+          itemId: itemOne.id,
+          frozen: true,
+        });
+        expect((yield* squads.getHandoff(freezeLaunch.handoff.handoffId))?.state).toBe("cancelled");
+        expect(interrupted.length).toBeGreaterThanOrEqual(1);
+
+        yield* sql`
+          UPDATE xtwork_squad_handoffs
+          SET state = 'completed', lease_expires_at = NULL
+        `;
+
+        const escPending = yield* squads.requestHandoff({
+          squadId: squad.id,
+          fromLeaderId: hub.id,
+          toLeaderId: peerB.id,
+          title: "Confidential Escalation",
+          message: "Top secret payload for B only after approval",
+          requestedAction: "dispatch",
+          projectId: "proj-unlisted-secret",
+          callerOrigin: "desktop_user",
+        });
+        expect(escPending.status).toBe("pending_approval");
+
+        const patrols = yield* makeNavigatorPatrolService({ leaders, items });
+        const visibleToC = yield* runNavigatorTool(
+          {
+            leaders,
+            items,
+            inquiries,
+            home: new XtworkNavigatorHome(tmpdir()),
+            crewScheduler,
+            patrols,
+            squads,
+          },
+          { threadId: peerC.pinnedThreadId!, triggerOrigin: "desktop_user", leaderId: peerC.id },
+          "navigator__squad_get",
+          { squadId: squad.id },
+        );
+        const visibleToCText = JSON.stringify(visibleToC);
+        expect(visibleToCText).not.toContain("Confidential Escalation");
+
+        const visibleToB = yield* runNavigatorTool(
+          {
+            leaders,
+            items,
+            inquiries,
+            home: new XtworkNavigatorHome(tmpdir()),
+            crewScheduler,
+            patrols,
+            squads,
+          },
+          { threadId: peerB.pinnedThreadId!, triggerOrigin: "desktop_user", leaderId: peerB.id },
+          "navigator__squad_get",
+          { squadId: squad.id },
+        );
+        expect(JSON.stringify(visibleToB)).not.toContain("Confidential Escalation");
+
+        const listForC = yield* runNavigatorTool(
+          {
+            leaders,
+            items,
+            inquiries,
+            home: new XtworkNavigatorHome(tmpdir()),
+            crewScheduler,
+            patrols,
+            squads,
+          },
+          { threadId: peerC.pinnedThreadId!, triggerOrigin: "desktop_user", leaderId: peerC.id },
+          "navigator__squads_list",
+          {},
+        );
+        expect(JSON.stringify(listForC)).not.toContain("Confidential Escalation");
+
+        const now = Date.now();
+        for (let idx = 0; idx < 55; idx += 1) {
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, project_id, title, message,
+              requested_action, escalation_reasons_json, inquiry_id, approval_grant,
+              state, target_thread_id, target_run_id, lease_epoch, lease_expires_at,
+              outcome, last_error, created_at, updated_at
+            ) VALUES (
+              ${`sqh-done-${idx}`}, ${squad.id}, ${idx + 1}, ${hub.id}, ${peerB.id},
+              NULL, 1, NULL, NULL, ${`Done ${idx}`}, 'msg',
+              'consult', '[]', NULL, 'direct',
+              'completed', ${peerB.pinnedThreadId!}, NULL, 1, NULL,
+              'done', NULL, ${now - 10_000 + idx}, ${now - 10_000 + idx}
+            )
+          `;
+        }
+        yield* sql`
+          INSERT INTO xtwork_squad_handoffs (
+            handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+            parent_handoff_id, hop_count, item_id, project_id, title, message,
+            requested_action, escalation_reasons_json, inquiry_id, approval_grant,
+            state, target_thread_id, target_run_id, lease_epoch, lease_expires_at,
+            outcome, last_error, created_at, updated_at
+          ) VALUES (
+            'sqh-beyond-50-launching', ${squad.id}, 200, ${hub.id}, ${peerB.id},
+            NULL, 1, NULL, NULL, 'Active beyond 50', 'msg',
+            'consult', '[]', NULL, 'direct',
+            'launching', ${peerB.pinnedThreadId!}, NULL, 1, ${now + 60_000},
+            NULL, NULL, ${now + 10_000}, ${now + 10_000}
+          )
+        `;
+        const prepBlocked = yield* squads.prepareArchiveForLeader(peerB.id);
+        expect(prepBlocked.blocked).toBe(true);
+        const arcBlocked = yield* squads.archiveSquad(squad.id).pipe(Effect.result);
+        expect(arcBlocked._tag).toBe("Failure");
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
   });
 });

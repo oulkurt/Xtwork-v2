@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ActivityIcon,
   CheckCircle2Icon,
@@ -35,6 +35,7 @@ import {
   type NavigatorPatrolSummary,
   type PatrolKind,
   type SquadHandoffAction,
+  type SquadHandoffRecord,
   type SquadRecord,
   type SquadTopology,
 } from "./leaderTypes";
@@ -95,6 +96,11 @@ export function NavigatorWorkbenchDrawer({
   const [draftSoul, setDraftSoul] = useState("");
   const [draftCrewManual, setDraftCrewManual] = useState("");
   const [draftMemory, setDraftMemory] = useState("");
+  const dirtyHomeRef = useRef<{ soul: boolean; crew: boolean; memory: boolean }>({
+    soul: false,
+    crew: false,
+    memory: false,
+  });
 
   const [squads, setSquads] = useState<readonly SquadRecord[]>([]);
   const [squadBudget, setSquadBudget] = useState<CrewSlotBudgetView | null>(null);
@@ -119,10 +125,17 @@ export function NavigatorWorkbenchDrawer({
     >
   >({});
 
-  const loadAll = useCallback(async () => {
+  useEffect(() => {
+    dirtyHomeRef.current = { soul: false, crew: false, memory: false };
+    setHomeSnapshot(null);
+  }, [leaderId]);
+
+  const loadAll = useCallback(async (silent = false) => {
     if (!open) return;
-    setLoading(true);
-    setError("");
+    if (!silent) {
+      setLoading(true);
+      setError("");
+    }
     try {
       const [itemsRes, crewsRes, patrolsRes, homeRes, squadsRes, leadersRes] = await Promise.all([
         leaderRequest<{ items?: NavigatorItemRecord[]; summary?: NavigatorItemsSummary }>(
@@ -154,20 +167,38 @@ export function NavigatorWorkbenchDrawer({
       setAllLeaders(Array.isArray(leadersRes.leaders) ? leadersRes.leaders : []);
       if (homeRes.home) {
         setHomeSnapshot(homeRes.home);
-        setDraftSoul(homeRes.home.soul);
-        setDraftCrewManual(homeRes.home.crew);
-        setDraftMemory(homeRes.home.privateMemory);
+        if (!dirtyHomeRef.current.soul) {
+          setDraftSoul(homeRes.home.soul);
+        }
+        if (!dirtyHomeRef.current.crew) {
+          setDraftCrewManual(homeRes.home.crew);
+        }
+        if (!dirtyHomeRef.current.memory) {
+          setDraftMemory(homeRes.home.privateMemory);
+        }
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : isEn ? "Failed to load workbench." : "加载工作台失败。");
+      if (!silent) {
+        setError(cause instanceof Error ? cause.message : isEn ? "Failed to load workbench." : "加载工作台失败。");
+      }
     }
-    setLoading(false);
+    if (!silent) {
+      setLoading(false);
+    }
   }, [open, leaderId, includeClosed, isEn]);
 
   useEffect(() => {
     if (!open) return;
     void loadAll();
   }, [open, loadAll]);
+
+  useEffect(() => {
+    if (!open || (tab !== "crew_patrols" && tab !== "squads")) return;
+    const timer = setInterval(() => {
+      void loadAll(true);
+    }, 4_000);
+    return () => clearInterval(timer);
+  }, [open, tab, loadAll]);
 
   useEffect(() => {
     if (!dispatchProjectId && projects[0]?.id) {
@@ -302,7 +333,10 @@ export function NavigatorWorkbenchDrawer({
     content: string,
     expectedSha256?: string,
   ) {
-    await runWork(async () => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
       await leaderRequest(`leaders/${leaderId}/home/write`, {
         kind,
         content,
@@ -310,12 +344,27 @@ export function NavigatorWorkbenchDrawer({
           ? {
               scope: "private",
               expectedSha256,
-              bypassDegradationCheck: true,
             }
           : {}),
       });
-      return isEn ? `Saved ${kind} file.` : "档案已保存。";
-    });
+      dirtyHomeRef.current = { ...dirtyHomeRef.current, [kind]: false };
+      setNotice(isEn ? `Saved ${kind} file.` : "档案已保存。");
+      await loadAll();
+      await onChanged?.();
+    } catch (cause) {
+      const errRec = cause as { status?: number; data?: { code?: string } } | null;
+      if (errRec?.status === 409 && errRec?.data?.code === "memory_guard_required") {
+        setNotice(
+          isEn
+            ? "Large memory shrink detected; confirmation card sent to Needs You."
+            : "检测到大幅记忆重写，已生成 Needs You 确认卡片，批准后才会应用。",
+        );
+        await onChanged?.();
+      } else {
+        setError(cause instanceof Error ? cause.message : isEn ? "Operation failed." : "操作失败。");
+      }
+    }
+    setBusy(false);
   }
 
   async function handleCreateSquad(e: FormEvent) {
@@ -371,7 +420,7 @@ export function NavigatorWorkbenchDrawer({
     const targetId = draft.toLeaderId || peers[0]?.leaderId || "";
     if (!targetId || !draft.title.trim() || !draft.message.trim()) return;
     await runWork(async () => {
-      const res = await leaderRequest<{ status?: string }>(`squads/${squad.id}/handoffs`, {
+      const res = await leaderRequest<{ status?: string; handoff?: SquadHandoffRecord }>(`squads/${squad.id}/handoffs`, {
         fromLeaderId: leaderId,
         toLeaderId: targetId,
         title: draft.title.trim(),
@@ -380,6 +429,14 @@ export function NavigatorWorkbenchDrawer({
         ...(draft.itemId.trim() ? { itemId: draft.itemId.trim() } : {}),
         ...(draft.projectId.trim() ? { projectId: draft.projectId.trim() } : {}),
       });
+      if (
+        res.handoff &&
+        (res.handoff.state === "failed" || res.handoff.state === "cancelled" || res.handoff.state === "rejected")
+      ) {
+        throw new Error(
+          res.handoff.lastError || res.handoff.outcome || `Squad 交接未能执行（${res.handoff.state}）。`,
+        );
+      }
       setHandoffDraftBySquad((prev) => ({
         ...prev,
         [squad.id]: {
@@ -1176,6 +1233,24 @@ export function NavigatorWorkbenchDrawer({
                               <option value="review">review</option>
                               <option value="dispatch">dispatch</option>
                             </select>
+                            <select
+                              data-testid={`workbench-squad-handoff-project-${squad.id}`}
+                              value={draft.projectId}
+                              onChange={(e) =>
+                                setHandoffDraftBySquad((prev) => ({
+                                  ...prev,
+                                  [squad.id]: { ...draft, projectId: e.target.value },
+                                }))
+                              }
+                              className="h-7 rounded-md border border-input bg-background px-2 text-xs sm:col-span-3"
+                            >
+                              <option value="">{isEn ? "No project" : "不限定项目"}</option>
+                              {projects.map((proj) => (
+                                <option key={proj.id} value={proj.id}>
+                                  {proj.title}
+                                </option>
+                              ))}
+                            </select>
                             <input
                               type="text"
                               data-testid={`workbench-squad-handoff-item-${squad.id}`}
@@ -1187,7 +1262,7 @@ export function NavigatorWorkbenchDrawer({
                                 }))
                               }
                               placeholder={isEn ? "itemId (optional)" : "itemId（可选）"}
-                              className="h-7 rounded-md border border-input bg-background px-2 font-mono text-[11px] sm:col-span-5"
+                              className="h-7 rounded-md border border-input bg-background px-2 font-mono text-[11px] sm:col-span-2"
                             />
                             <input
                               type="text"
@@ -1312,7 +1387,10 @@ export function NavigatorWorkbenchDrawer({
                   data-testid="workbench-home-soul-input"
                   rows={3}
                   value={draftSoul}
-                  onChange={(e) => setDraftSoul(e.target.value)}
+                  onChange={(e) => {
+                    dirtyHomeRef.current.soul = true;
+                    setDraftSoul(e.target.value);
+                  }}
                   className="w-full rounded-lg border border-input bg-background p-2 font-mono text-[11px]"
                 />
               </div>
@@ -1338,7 +1416,10 @@ export function NavigatorWorkbenchDrawer({
                   data-testid="workbench-home-crew-input"
                   rows={3}
                   value={draftCrewManual}
-                  onChange={(e) => setDraftCrewManual(e.target.value)}
+                  onChange={(e) => {
+                    dirtyHomeRef.current.crew = true;
+                    setDraftCrewManual(e.target.value);
+                  }}
                   className="w-full rounded-lg border border-input bg-background p-2 font-mono text-[11px]"
                 />
               </div>
@@ -1366,7 +1447,10 @@ export function NavigatorWorkbenchDrawer({
                   data-testid="workbench-home-memory-input"
                   rows={4}
                   value={draftMemory}
-                  onChange={(e) => setDraftMemory(e.target.value)}
+                  onChange={(e) => {
+                    dirtyHomeRef.current.memory = true;
+                    setDraftMemory(e.target.value);
+                  }}
                   className="w-full rounded-lg border border-input bg-background p-2 font-mono text-[11px]"
                 />
               </div>

@@ -168,16 +168,6 @@ function filterScopedPluginApprovals(input: {
   });
 }
 
-/**
- * Build a strictly audience-filtered cross-session status view from T3's atomic
- * `getAgentAwarenessSnapshot()` plus scoped `ImApprovals` counts.
- *
- * Enforces ADR-013 §3:
- * - Pre-filters threads via `evaluateThreadAccess(..., action: "status_read")` BEFORE counting,
- *   paging, or returning titles/blockers.
- * - Never exposes raw `ImApprovals.details` or approval actions in `status_read` output.
- * - Produces zero "read / delivered" side effects (unlike `t3_thread_read`).
- */
 export function buildScopedAwareness(input: ScopedAwarenessInput): ScopedAwarenessView {
   const {
     caller,
@@ -330,10 +320,6 @@ export function buildCountsOnlyAwareness(input: ScopedAwarenessInput): CountsOnl
   };
 }
 
-/**
- * Full Needs You payload for verified desktop Owner only: includes scoped awareness plus
- * raw `ImApprovals` entries belonging to this Leader so Owner can inspect args & approve.
- */
 export function buildOwnerNeedsYou(input: {
   readonly caller: TurnExecutionContext;
   readonly leader: LeaderRecord;
@@ -366,9 +352,6 @@ export function buildOwnerNeedsYou(input: {
   return { awareness, approvals, pluginApprovals };
 }
 
-/**
- * Redact tokens, secrets, and user home paths before exporting diagnostic snapshots (ADR-013 §4).
- */
 export function redactDiagnosticText(raw: string): string {
   return raw
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [REDACTED]")

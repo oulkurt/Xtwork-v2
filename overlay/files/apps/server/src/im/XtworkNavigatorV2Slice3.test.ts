@@ -42,7 +42,18 @@ import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import { setActiveCrewHookController } from "./XtworkCrewScheduler.ts";
 import { setActiveNavigatorHomeContextHook } from "./XtworkNavigatorHome.ts";
 import { makeNavigatorItemsStore } from "./XtworkNavigatorItems.ts";
-import { setActiveNavigatorControlPlaneRuntime } from "./XtworkNavigatorMcp.ts";
+import * as SqlClient from "effect/sql/SqlClient";
+import {
+  RemoteLaunchDispatchTracker,
+  checkNavigatorDelegationAllowedHook,
+  makeCrewScheduler,
+  withCrewAutoDelegationHook,
+} from "./XtworkCrewScheduler.ts";
+import { makeNavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
+import {
+  getActiveNavigatorControlPlaneRuntime,
+  setActiveNavigatorControlPlaneRuntime,
+} from "./XtworkNavigatorMcp.ts";
 import { makeNavigatorPatrolService } from "./XtworkNavigatorPatrol.ts";
 import { listNavigatorTemplates } from "./XtworkNavigatorTemplates.ts";
 
@@ -403,12 +414,11 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
         const navObserveThread = `xtwork-leader-${navObserve.id}-t1`;
         yield* leaders.updateLeader(navObserve.id, { pinnedThreadId: navObserveThread });
 
-        const navAutoThread = `xtwork-leader-${navAllowlist.id}-a0700001`;
         const autoRunCmdId = CommandId.make("cmd-auto-plugin-test");
         const autoRunId = RunId.make("run-auto-plugin-test");
         yield* leaders.persistPolicyBeforeLaunch({
           commandId: autoRunCmdId,
-          threadId: navAutoThread,
+          threadId: navAllowThread,
           context: {
             source: "desktop",
             triggerOrigin: "auto",
@@ -422,7 +432,27 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
             companionScope: "private",
           },
         });
-        yield* leaders.bindRunPolicy(autoRunCmdId, navAutoThread, autoRunId);
+        yield* leaders.bindRunPolicy(autoRunCmdId, navAllowThread, autoRunId);
+
+        const desktopRunCmdId = CommandId.make("cmd-desktop-plugin-test");
+        const desktopRunId = RunId.make("run-desktop-plugin-test");
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: desktopRunCmdId,
+          threadId: navAllowThread,
+          context: {
+            source: "desktop",
+            triggerOrigin: "desktop_user",
+            leaderId: navAllowlist.id,
+            connectionId: "desktop",
+            chatId: "desktop",
+            chatKind: "dm",
+            senderRole: "owner",
+            replyAudience: "local_only",
+            isolatedWorkspaceRoot: "",
+            companionScope: "private",
+          },
+        });
+        yield* leaders.bindRunPolicy(desktopRunCmdId, navAllowThread, desktopRunId);
 
         setActiveXtworkPolicyHook({
           isProtectedThread: leaders.isProtectedThreadSync,
@@ -585,9 +615,14 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
           expect(observeListed).toContain("todo__list");
           expect(observeListed).not.toContain("todo__create");
 
-          const autoListed = yield* Effect.promise(() => runListFor(navAutoThread, autoRunId));
+          const autoListed = yield* Effect.promise(() => runListFor(navAllowThread, autoRunId));
           expect(autoListed).toContain("todo__list");
           expect(autoListed).not.toContain("todo__create");
+
+          const unpinnedListed = yield* Effect.promise(() =>
+            runListFor(`xtwork-leader-${navAllowlist.id}-unpinned`, autoRunId),
+          );
+          expect(unpinnedListed).not.toContain("todo__list");
 
           const regularListed = yield* Effect.promise(() => runListFor("thread-regular"));
           expect(regularListed).toEqual(
@@ -607,5 +642,413 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
         }
       }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
+  });
+
+  it("records pr_ci_watch errors, skips patrol-origin items in custom_digest, revokes queued Crew on whitelist removal, preserves pending Crew across 503 offline archive, enforces delegation idempotency/fail-closed, and inherits leader pluginToolPolicy on Crew threads", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-slice3-remediation-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const defaultLeader = yield* leaders.ensureDefaultLeader();
+          yield* leaders.updateLeader(defaultLeader.id, {
+            pinnedThreadId: "xtwork-leader-leader-default-p1",
+            awarenessScope: { kind: "all_local", projectIds: [] },
+          });
+          const items = yield* makeNavigatorItemsStore();
+          const patrolDispatched: Array<Record<string, unknown>> = [];
+
+          const patrols = yield* makeNavigatorPatrolService({
+            leaders,
+            items,
+            projectStore: {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-git"), title: "Repo", workspaceRoot: tempDir } as never,
+                ]),
+            } as never,
+            orchestrator: {
+              dispatch: (cmd: Record<string, unknown>) => {
+                patrolDispatched.push(cmd);
+                return Effect.succeed({ sequence: patrolDispatched.length, storedEvents: [] });
+              },
+            } as never,
+            commandRunner: async () => ({ stdout: "", stderr: "gh auth failed", ok: false }),
+          });
+
+          const prPatrol = yield* patrols.createPatrol({
+            leaderId: defaultLeader.id,
+            name: "PR CI Err",
+            kind: "pr_ci_watch",
+            intervalMinutes: 15,
+          });
+          const prErrRun = yield* patrols.runPatrolNow(prPatrol.id, defaultLeader.id);
+          expect(prErrRun.outcome).toBe("error");
+          expect((yield* patrols.getPatrol(prPatrol.id))?.lastStatus).toBe("error");
+
+          yield* items.createItem({
+            leaderId: defaultLeader.id,
+            title: "Patrol-generated alert",
+            doneMeans: "Ack",
+            sourceOrigin: "patrol",
+          });
+          const digestPatrol = yield* patrols.createPatrol({
+            leaderId: defaultLeader.id,
+            name: "Digest No Loop",
+            kind: "custom_digest",
+            intervalMinutes: 15,
+            config: { wakeLlmOnDelta: true },
+          });
+          const digestRun = yield* patrols.runPatrolNow(digestPatrol.id, defaultLeader.id);
+          expect(digestRun.outcome).toBe("silent_clean");
+          expect(patrolDispatched).toHaveLength(0);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sqliteFileLayer = NodeSqliteClient.layer({ filename: join(tempDir, "slice3.sqlite") });
+          const depsLayer = Layer.mergeAll(
+            sqliteFileLayer,
+            Layer.succeed(ServerConfig, { stateDir: tempDir } as never),
+            Layer.succeed(OrchestratorV2, {
+              getThreadShell: () => Effect.succeed(null),
+              getThreadRecords: () => Effect.succeed({ runs: [] }),
+              dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+            } as never),
+            Layer.succeed(ProjectStoreV2, {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-a"), title: "A", workspaceRoot: tempDir } as never,
+                  { id: ProjectId.make("proj-b"), title: "B", workspaceRoot: tempDir } as never,
+                  { id: ProjectId.make("proj-c"), title: "C", workspaceRoot: tempDir } as never,
+                ]),
+              getShell: (id: ProjectId) =>
+                Effect.succeed(Option.some({ id, title: String(id), workspaceRoot: tempDir } as never)),
+            } as never),
+          );
+          const serviceLayer = xtworkImLayer.pipe(Layer.provide(depsLayer));
+          const appLayer = Layer.mergeAll(
+            xtworkImRoute,
+            HttpPlatform.layer,
+            Etag.layerWeak,
+          ).pipe(
+            Layer.provideMerge(serviceLayer),
+            Layer.provideMerge(makeDesktopAuthLayer()),
+            Layer.provideMerge(NodeServices.layer),
+          );
+          const { handler, dispose } = HttpRouter.toWebHandler(appLayer as never);
+          const authHeader = { Authorization: "Bearer test-token" };
+          try {
+            yield* Effect.promise(() =>
+              handler(new Request("http://localhost/api/xtwork/im/leaders", { headers: authHeader })),
+            );
+            const runtime = getActiveNavigatorControlPlaneRuntime()!;
+            const l1 = (yield* runtime.leaders.updateLeader("leader-default", {
+              pinnedThreadId: "xtwork-leader-leader-default-crew1",
+              capabilityTier: "scoped_dispatch",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+              dispatchProjectIds: ["proj-a", "proj-b", "proj-c"],
+            }))!;
+            const crewA = yield* runtime.crewScheduler!.requestCrewDispatch({
+              leaderId: l1.id,
+              projectId: "proj-a",
+              title: "Crew A",
+              prompt: "Run A",
+              parentThreadId: l1.pinnedThreadId!,
+              clientRequestId: "cr-s3-a",
+              callerOrigin: "desktop_user",
+            });
+            const crewB = yield* runtime.crewScheduler!.requestCrewDispatch({
+              leaderId: l1.id,
+              projectId: "proj-b",
+              title: "Crew B",
+              prompt: "Run B",
+              parentThreadId: l1.pinnedThreadId!,
+              clientRequestId: "cr-s3-b",
+              callerOrigin: "desktop_user",
+            });
+            const crewC = yield* runtime.crewScheduler!.requestCrewDispatch({
+              leaderId: l1.id,
+              projectId: "proj-c",
+              title: "Crew C Queued",
+              prompt: "Run C",
+              parentThreadId: l1.pinnedThreadId!,
+              clientRequestId: "cr-s3-c",
+              callerOrigin: "desktop_user",
+            });
+            expect(crewA.status).toBe("launched");
+            expect(crewB.status).toBe("launched");
+            expect(crewC.status).toBe("queued");
+
+            yield* runtime.leaders.updateLeader(l1.id, { dispatchProjectIds: ["proj-a", "proj-b"] });
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE xtwork_crew_runs
+              SET state = 'completed', terminal_outcome = 'done'
+              WHERE crew_id = ${crewA.crew.crewId}
+            `;
+            yield* runtime.crewScheduler!.reconcileCrewRuns();
+            expect((yield* runtime.crewScheduler!.getCrew(crewC.crew.crewId))?.state).toBe("cancelled");
+
+            const gateOk = yield* checkNavigatorDelegationAllowedHook(crewB.crew.threadId, null, "idem-del-1");
+            expect(gateOk.allowed).toBe(true);
+            yield* withCrewAutoDelegationHook(
+              crewB.crew.threadId,
+              null,
+              Effect.gen(function* () {
+                const tracker = yield* Effect.serviceOption(RemoteLaunchDispatchTracker);
+                if (Option.isSome(tracker)) tracker.value.markDispatched();
+                return "ok-1";
+              }),
+              undefined,
+              "idem-del-1",
+            );
+            const idemRetry = yield* checkNavigatorDelegationAllowedHook(crewB.crew.threadId, null, "idem-del-1");
+            expect(idemRetry.allowed).toBe(true);
+            const retryVal = yield* withCrewAutoDelegationHook(
+              crewB.crew.threadId,
+              null,
+              Effect.succeed("reused-ok"),
+              undefined,
+              "idem-del-1",
+            );
+            expect(retryVal).toBe("reused-ok");
+            const secondReqGate = yield* checkNavigatorDelegationAllowedHook(
+              crewB.crew.threadId,
+              null,
+              "idem-del-2",
+            );
+            expect(secondReqGate.allowed).toBe(false);
+
+            setActiveCrewHookController({
+              checkDelegationAllowed: () => Effect.die("db unavailable"),
+              withAutoDelegation: (_t, _r, eff) => eff,
+              getCrewByThreadId: () => Effect.die("unused"),
+            });
+            const failClosedGate = yield* checkNavigatorDelegationAllowedHook(crewB.crew.threadId, null, "x");
+            expect(failClosedGate.allowed).toBe(false);
+
+            const lOffline = yield* runtime.leaders.createLeader({
+              id: "leader-offline-503",
+              name: "Offline Archive",
+              capabilityTier: "propose",
+              awarenessScope: { kind: "projects", projectIds: ["proj-a"] },
+              dispatchProjectIds: [],
+            });
+            yield* runtime.leaders.updateLeader(lOffline.id, {
+              pinnedThreadId: "xtwork-leader-leader-offline-503-p1",
+            });
+            yield* runtime.leaders.ensureBinding("conn-offline-1", lOffline.id, "discord", true);
+            const pendingCrew = yield* runtime.crewScheduler!.requestCrewDispatch({
+              leaderId: lOffline.id,
+              projectId: "proj-a",
+              title: "Pending before 503",
+              prompt: "Should remain pending",
+              parentThreadId: "xtwork-leader-leader-offline-503-p1",
+              clientRequestId: "cr-offline-503",
+              callerOrigin: "desktop_user",
+            });
+            expect(pendingCrew.status).toBe("pending_approval");
+
+            const arcRes = yield* Effect.promise(() =>
+              handler(
+                new Request(`http://localhost/api/xtwork/im/leaders/${lOffline.id}/archive`, {
+                  method: "POST",
+                  headers: { ...authHeader, "Content-Type": "application/json" },
+                  body: JSON.stringify({}),
+                }),
+              ),
+            );
+            expect(arcRes.status).toBe(503);
+            expect((yield* runtime.crewScheduler!.getCrew(pendingCrew.crew.crewId))?.state).toBe("pending_approval");
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+            setActiveCrewHookController(undefined);
+            setActiveNavigatorHomeContextHook(undefined);
+            setActiveNavigatorControlPlaneRuntime(undefined);
+            yield* Effect.promise(() => dispose());
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: join(tempDir, "slice3.sqlite") }))),
+      );
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const navAllowlist = yield* leaders.createLeader({
+            id: "leader-crew-plug",
+            name: "Crew Plug Owner",
+            capabilityTier: "scoped_dispatch",
+            awarenessScope: { kind: "projects", projectIds: ["proj-a"] },
+            dispatchProjectIds: ["proj-a"],
+            pluginToolPolicy: { mode: "allowlist", tools: ["todo__*"] },
+          });
+          yield* leaders.updateLeader(navAllowlist.id, { pinnedThreadId: `xtwork-leader-${navAllowlist.id}-p1` });
+          const scheduler = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            orchestrator: {
+              dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+              getThreadRecords: () => Effect.succeed({ runs: [] }),
+            } as never,
+          });
+          const crew = yield* scheduler.requestCrewDispatch({
+            leaderId: navAllowlist.id,
+            projectId: "proj-a",
+            title: "Crew Inherit Plugins",
+            prompt: "Run todo tools",
+            parentThreadId: `xtwork-leader-${navAllowlist.id}-p1`,
+            clientRequestId: "cr-crew-plug",
+            callerOrigin: "desktop_user",
+          });
+          expect(crew.status).toBe("launched");
+
+          setActiveXtworkPolicyHook({
+            isProtectedThread: leaders.isProtectedThreadSync,
+            resolveProviderPolicy: leaders.resolveProviderPolicySync,
+            hasPersistedRunPolicy: leaders.hasRunPolicySync,
+            bindRunPolicyInTxn: () => Effect.die("unused"),
+            publishBoundRunPolicySync: leaders.publishBoundRunPolicySync,
+            recordNativeThreadPolicy: () => Effect.die("unused"),
+            getProtectedContext: leaders.getProtectedContextSync,
+            findLeaderByDesktopThread: leaders.findLeaderByDesktopThreadSync,
+            findLeaderByCrewThread: (tid) => {
+              const row = scheduler.getCrewByThreadIdSync(tid);
+              return row ? leaders.findLeaderByIdSync(row.leaderId) : undefined;
+            },
+            findLeaderById: leaders.findLeaderByIdSync,
+            resolveRunTriggerOrigin: leaders.resolveRunTriggerOriginSync,
+          });
+
+          const tools: PluginTool[] = [
+            {
+              name: "todo__list",
+              title: "List todos",
+              description: "List todos",
+              readOnly: true,
+              inputSchema: { type: "object", properties: {} },
+            },
+            {
+              name: "obsidian__write",
+              title: "Write obsidian",
+              description: "Write obsidian",
+              inputSchema: { type: "object", properties: {} },
+            },
+          ];
+          const host = {
+            onEvent: () => () => undefined,
+            list: async () => tools,
+            invoke: async (name: string) => ({ ok: true, name }),
+          } as unknown as XtworkPluginHost;
+          const plugins = makeXtworkPlugins({ host });
+          const activeThread = ThreadId.make(crew.crew.threadId);
+          const dynamicMiddleware = McpServer.middleware<{
+            provides: McpInvocationContext.McpInvocationContext;
+          }>()(
+            (effect) =>
+              Effect.provideService(effect, McpInvocationContext.McpInvocationContext, {
+                environmentId: EnvironmentId.make("env-1"),
+                capabilities: new Set<never>(),
+                issuedAt: 0,
+                requestNamespace: "ns",
+                thread: {
+                  threadId: activeThread,
+                  providerSessionId: `sess-${activeThread}`,
+                  providerInstanceId: ProviderInstanceId.make("pi"),
+                },
+                client: undefined,
+              }),
+            { global: true },
+          );
+          const httpLayer = McpServer.layerHttp({
+            name: "crew-plugin-test",
+            version: "1.0.0",
+            path: "/mcp",
+            protocols: [McpProtocol.v2025_06_18],
+            registrations: Layer.mergeAll(
+              XtworkPluginMcp.layer,
+              XtworkPluginMcp.visibilityLayer,
+              dynamicMiddleware,
+            ),
+          }).pipe(
+            Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+            Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+          );
+          const { handler, dispose } = yield* Effect.acquireRelease(
+            Effect.sync(() => HttpRouter.toWebHandler(httpLayer, { disableLogger: true })),
+            ({ dispose }) => Effect.promise(dispose),
+          );
+          try {
+            const headers = {
+              accept: "application/json, text/event-stream",
+              "content-type": "application/json",
+            };
+            const initRes = yield* Effect.promise(() =>
+              handler(
+                new Request("http://t3.test/mcp", {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "initialize",
+                    params: {
+                      protocolVersion: "2025-06-18",
+                      capabilities: {},
+                      clientInfo: { name: "test", version: "1.0.0" },
+                    },
+                  }),
+                }),
+              ),
+            );
+            const sid = initRes.headers.get("mcp-session-id")!;
+            const listRes = yield* Effect.promise(() =>
+              handler(
+                new Request("http://t3.test/mcp", {
+                  method: "POST",
+                  headers: { ...headers, "mcp-session-id": sid },
+                  body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+                }),
+              ),
+            );
+            const listJson = (yield* Effect.promise(() => listRes.json())) as {
+              result: { tools: Array<{ name: string }> };
+            };
+            const toolNames = listJson.result.tools.map((t) => t.name);
+            expect(toolNames).toContain("todo__list");
+            expect(toolNames).not.toContain("obsidian__write");
+
+            const blockedCrewCall = yield* Effect.promise(() =>
+              handler(
+                new Request("http://t3.test/mcp", {
+                  method: "POST",
+                  headers: { ...headers, "mcp-session-id": sid },
+                  body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 3,
+                    method: "tools/call",
+                    params: { name: "obsidian__write", arguments: {} },
+                  }),
+                }),
+              ),
+            );
+            const callJson = (yield* Effect.promise(() => blockedCrewCall.json())) as {
+              result?: { isError?: boolean };
+              error?: { message: string };
+            };
+            expect(callJson.error ?? callJson.result?.isError).toBeTruthy();
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+            yield* Effect.promise(() => dispose());
+          }
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

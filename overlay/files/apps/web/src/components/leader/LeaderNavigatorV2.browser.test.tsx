@@ -1048,3 +1048,345 @@ it("handles squad_handoff escalation card in Needs You and full Squads Workbench
   await page.getByTestId("workbench-squad-stop-squad-initial-leader-sec").click();
   await expect.element(page.getByTestId("workbench-squad-resume-squad-initial-leader-sec")).toBeVisible();
 });
+
+it("displays peer_create permissions, acknowledges owed mail events, preserves Home dirty drafts + 409 memory guard notice, and passes projectId + error on Squad handoff", async () => {
+  stubDesktopBridge();
+  const threadId = "xtwork-leader-leader-eng-reg1";
+  const calls: Array<{ path: string; body?: Record<string, unknown> }> = [];
+  const engLeader: LeaderOverview["leader"] = {
+    id: "leader-eng",
+    name: "研发领航员",
+    avatar: "研",
+    role: "技术搭档",
+    status: "active",
+    pinnedThreadId: threadId,
+    awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+    dispatchProjectIds: ["proj-1"],
+    capabilityTier: "propose",
+    pluginToolPolicy: { mode: "inherit" },
+    ownerDmDesktopGrants: [],
+    imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const secLeader: LeaderOverview["leader"] = {
+    id: "leader-sec",
+    name: "安全审查员",
+    avatar: "安",
+    role: "安全审校",
+    status: "active",
+    pinnedThreadId: "xtwork-leader-leader-sec-0001",
+    awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+    dispatchProjectIds: ["proj-1"],
+    capabilityTier: "propose",
+    pluginToolPolicy: { mode: "inherit" },
+    ownerDmDesktopGrants: [],
+    imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const inquiriesList: NavigatorInquiryRecord[] = [
+    {
+      id: "inq-peer-perm-1",
+      leaderId: "leader-eng",
+      threadId,
+      runId: "run-peer-1",
+      kind: "peer_create",
+      status: "pending",
+      title: "新建同级领航员 · 发布助手",
+      summary: "分担发布与变更核对",
+      payload: {
+        name: "发布助手",
+        role: "发布协同",
+        awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+        dispatchProjectIds: ["proj-1"],
+        capabilityTier: "scoped_dispatch",
+        pluginToolPolicy: { mode: "allowlist", tools: ["todo__list"] },
+      },
+      payloadHash: "hash-peer-perm-1",
+      result: null,
+      idempotencyKey: null,
+      itemId: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+      decidedAt: null,
+    },
+  ];
+  let owedEvents: Array<{
+    id: string;
+    seq: number;
+    eventId: string;
+    itemId: string;
+    leaderId: string;
+    action: string;
+    actorKind: "auto";
+    actorRunId: null;
+    payload: { summary: string };
+    mail: "owed" | "sent";
+    createdAt: number;
+  }> = [
+    {
+      id: "evt-owed-1",
+      seq: 1,
+      eventId: "evt-owed-1",
+      itemId: "item-1",
+      leaderId: "leader-eng",
+      action: "flagged",
+      actorKind: "auto",
+      actorRunId: null,
+      payload: { summary: "发现待确认 CI 变更" },
+      mail: "owed",
+      createdAt: 1000,
+    },
+  ];
+  let homeFetches = 0;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const fullUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const urlObj = new URL(fullUrl, "http://localhost");
+      const path = urlObj.pathname.replace(/^\/api\/xtwork\/im\//, "");
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+      if (init?.method === "POST") calls.push({ path, body });
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+      if (path === "navigator/catalog") return json(sampleCatalog);
+      if (path === "leaders") {
+        return json({
+          leaders: [
+            {
+              leader: engLeader,
+              bindings: [],
+              connections: [],
+              needsYouCount: inquiriesList.length,
+              runningCount: 0,
+              pendingApprovalCount: 0,
+              pausedPendingCount: 0,
+              pendingInquiryCount: inquiriesList.length,
+            },
+            {
+              leader: secLeader,
+              bindings: [],
+              connections: [],
+              needsYouCount: 0,
+              runningCount: 0,
+              pendingApprovalCount: 0,
+              pausedPendingCount: 0,
+              pendingInquiryCount: 0,
+            },
+          ],
+        });
+      }
+      if (path === "leaders/leader-eng/overview") {
+        return json({
+          leader: engLeader,
+          bindings: [],
+          connections: [],
+          pausedPending: [],
+          needsYou: {
+            snapshotSequence: 1,
+            needsYouCount: inquiriesList.length,
+            runningCount: 0,
+            completedCount: 0,
+            failedCount: 0,
+            pendingApprovalCount: 0,
+            threads: [],
+          },
+          approvals: [],
+          pluginApprovals: [],
+          inquiries: inquiriesList,
+          crewBudget: {
+            activeGlobal: 0,
+            maxGlobal: 2,
+            maxPerProject: 1,
+            activeByProject: {},
+            activeCrewIds: [],
+            queuedCount: 0,
+          },
+          patrolsSummary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 },
+        });
+      }
+      if (path === "leaders/leader-eng/items") {
+        return json({
+          items: [],
+          owedMailEvents: owedEvents,
+          summary: {
+            openCount: 0,
+            inProgressCount: 0,
+            waitingUserCount: 0,
+            snoozedCount: 0,
+            doneCount: 0,
+            cancelledCount: 0,
+            owedMailCount: owedEvents.length,
+          },
+        });
+      }
+      if (path === "leaders/leader-eng/items/ack-mail") {
+        owedEvents = [];
+        return json({ acknowledged: 1 });
+      }
+      if (path === "leaders/leader-eng/crews") {
+        return json({
+          crews: [],
+          budget: { activeGlobal: 0, maxGlobal: 2, maxPerProject: 1, activeByProject: {}, activeCrewIds: [], queuedCount: 0 },
+        });
+      }
+      if (path === "leaders/leader-eng/patrols") {
+        return json({ patrols: [], runsByPatrolId: {}, summary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 } });
+      }
+      if (path === "leaders/leader-eng/home") {
+        homeFetches += 1;
+        return json({
+          home: {
+            leaderId: "leader-eng",
+            rootDir: "/tmp/nav-home",
+            navigatorManifest: "capability_tier: propose",
+            soul: "# Initial SOUL",
+            soulSha256: "s1",
+            crew: "# Initial CREW",
+            crewSha256: "c1",
+            privateMemory: `# Server Memory rev ${homeFetches}`,
+            privateMemorySha256: "m1",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          } satisfies NavigatorHomeSnapshot,
+        });
+      }
+      if (path === "leaders/leader-eng/home/write") {
+        return json({ error: "需要确认大幅记忆重写", code: "memory_guard_required" }, 409);
+      }
+      if (path === "squads") {
+        return json({
+          squads: [
+            {
+              id: "squad-initial",
+              name: "护航 Squad",
+              description: "",
+              topology: "hub_only",
+              hubLeaderId: "leader-eng",
+              maxHops: 1,
+              sequence: 1,
+              frozenItems: [],
+              status: "active",
+              createdAt: 1000,
+              updatedAt: 1000,
+              members: [
+                {
+                  squadId: "squad-initial",
+                  leaderId: "leader-eng",
+                  roleLabel: "hub",
+                  status: "active",
+                  stoppedThroughSequence: 0,
+                  frozenItems: [],
+                  joinedAt: 1000,
+                  updatedAt: 1000,
+                },
+                {
+                  squadId: "squad-initial",
+                  leaderId: "leader-sec",
+                  roleLabel: "reviewer",
+                  status: "active",
+                  stoppedThroughSequence: 0,
+                  frozenItems: [],
+                  joinedAt: 1000,
+                  updatedAt: 1000,
+                },
+              ],
+              handoffs: [],
+            } satisfies SquadRecord,
+          ],
+        });
+      }
+      if (path === "squads/squad-initial/handoffs") {
+        return json({
+          status: "failed",
+          handoff: {
+            handoffId: "sqh-fail-1",
+            squadId: "squad-initial",
+            squadSequence: 2,
+            fromLeaderId: "leader-eng",
+            toLeaderId: "leader-sec",
+            parentHandoffId: null,
+            hopCount: 1,
+            itemId: null,
+            projectId: String(body?.projectId ?? ""),
+            title: String(body?.title ?? ""),
+            message: String(body?.message ?? ""),
+            requestedAction: "dispatch",
+            escalationReasons: [],
+            inquiryId: null,
+            approvalGrant: "attenuated",
+            state: "failed",
+            targetThreadId: null,
+            targetRunId: null,
+            leaseEpoch: 0,
+            leaseExpiresAt: null,
+            outcome: null,
+            lastError: "目标项目超出权限",
+            createdAt: 2000,
+            updatedAt: 2000,
+          },
+        });
+      }
+      return json({});
+    }),
+  );
+
+  await page.viewport(900, 680);
+  await using _screen = await render(
+    <LeaderSupervisoryBar
+      threadId={threadId}
+      environmentId={EnvironmentId.make("local")}
+      availableProjects={[
+        { id: "proj-1", title: "Core App" },
+        { id: "proj-2", title: "Security Repo" },
+      ]}
+    />,
+    { router: "/" },
+  );
+
+  await page.getByRole("button", { name: "Needs You (1)" }).click();
+  await expect.element(page.getByTestId("leader-owed-mail-events")).toBeVisible();
+  await expect.element(page.getByTestId("leader-owed-mail-events")).toMatchTextContent(/\[flagged\] item-1 \(auto\)/);
+  await page.getByTestId("leader-owed-mail-ack").click();
+  await vi.waitFor(() => {
+    expect(calls.some((c) => c.path === "leaders/leader-eng/items/ack-mail")).toBe(true);
+  });
+  await expect.element(page.getByTestId("leader-owed-mail-events")).not.toBeInTheDocument();
+
+  await expect.element(page.getByTestId("navigator-peer-permissions-inq-peer-perm-1")).toBeVisible();
+  await expect.element(page.getByTestId("navigator-peer-permissions-inq-peer-perm-1")).toMatchTextContent(/todo__list/);
+  await expect.element(page.getByTestId("navigator-peer-permissions-inq-peer-perm-1")).toMatchTextContent(/proj-1/);
+
+  await page.getByTestId("leader-workbench-button").click();
+  await page.getByTestId("workbench-tab-home").click();
+  const memInput = page.getByTestId("workbench-home-memory-input");
+  await memInput.fill("# Unsaved local draft");
+  await page.getByTestId("workbench-home-save-memory").click();
+  await vi.waitFor(() => {
+    const saveCall = calls.find((c) => c.path === "leaders/leader-eng/home/write" && c.body?.kind === "memory");
+    expect(saveCall).toBeDefined();
+    expect(saveCall?.body?.bypassDegradationCheck).toBeUndefined();
+    expect(document.body.textContent).toContain("检测到大幅记忆重写");
+  });
+  await expect.element(memInput).toHaveValue("# Unsaved local draft");
+
+  await page.getByTestId("workbench-tab-squads").click();
+  await page.getByTestId("workbench-squad-handoff-project-squad-initial").selectOptions("proj-2");
+  await page.getByTestId("workbench-squad-handoff-title-squad-initial").fill("跨项目安全检查");
+  await page.getByTestId("workbench-squad-handoff-msg-squad-initial").fill("检查 proj-2");
+  await page.getByTestId("workbench-squad-handoff-send-squad-initial").click();
+  await vi.waitFor(() => {
+    expect(
+      calls.some(
+        (c) =>
+          c.path === "squads/squad-initial/handoffs" &&
+          c.body?.projectId === "proj-2",
+      ),
+    ).toBe(true);
+    expect(document.body.textContent).toContain("目标项目超出权限");
+  });
+});
