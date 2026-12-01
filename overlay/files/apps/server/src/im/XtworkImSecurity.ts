@@ -40,6 +40,128 @@ export type CompanionScope = "private" | `group:${string}`;
 export type MemoryScope = CompanionScope | "role";
 export type ReplyAudience = "local_only" | "owner_dm" | "group";
 export type TriggerOrigin = "desktop_user" | "im_inbound" | "auto";
+export type CapabilityTier = "observe" | "propose" | "scoped_dispatch" | "full_crew";
+
+export const CAPABILITY_TIER_RANK: Readonly<Record<CapabilityTier, number>> = Object.freeze({
+  observe: 0,
+  propose: 1,
+  scoped_dispatch: 2,
+  full_crew: 3,
+});
+
+export function sanitizeCapabilityTier(
+  raw: unknown,
+  fallback: CapabilityTier = "propose",
+): CapabilityTier {
+  if (raw === "observe" || raw === "propose" || raw === "scoped_dispatch" || raw === "full_crew") {
+    return raw;
+  }
+  return fallback;
+}
+
+export function parseCapabilityTierStrict(
+  raw: unknown,
+): { readonly ok: true; readonly value: CapabilityTier } | { readonly ok: false; readonly error: string } {
+  if (raw === "observe" || raw === "propose" || raw === "scoped_dispatch" || raw === "full_crew") {
+    return { ok: true, value: raw };
+  }
+  return { ok: false, error: "不支持的领航员能力档位。" };
+}
+
+export function attenuateCapabilityTier(tier: CapabilityTier, cap: CapabilityTier): CapabilityTier {
+  return CAPABILITY_TIER_RANK[tier] <= CAPABILITY_TIER_RANK[cap] ? tier : cap;
+}
+
+export function effectiveCapabilityTierForOrigin(
+  tier: CapabilityTier,
+  triggerOrigin: TriggerOrigin,
+): CapabilityTier {
+  if (triggerOrigin === "auto") return "observe";
+  if (triggerOrigin === "im_inbound") return attenuateCapabilityTier(tier, "propose");
+  return tier;
+}
+
+export type NavigatorPluginToolPolicy =
+  | { readonly mode: "inherit" }
+  | { readonly mode: "none" }
+  | { readonly mode: "allowlist"; readonly tools: readonly string[] };
+
+export const DEFAULT_PLUGIN_TOOL_POLICY: NavigatorPluginToolPolicy = Object.freeze({
+  mode: "inherit",
+});
+
+const PLUGIN_TOOL_PATTERN = /^[a-z][a-z0-9_]*__(?:[a-z][a-z0-9_]*|\*)$/u;
+
+function sanitizePluginToolList(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (PLUGIN_TOOL_PATTERN.test(trimmed)) {
+        unique.add(trimmed);
+      }
+    }
+  }
+  return [...unique];
+}
+
+export function sanitizePluginToolPolicy(raw: unknown): NavigatorPluginToolPolicy {
+  if (!isRecord(raw)) return DEFAULT_PLUGIN_TOOL_POLICY;
+  if (raw.mode === "none") return { mode: "none" };
+  if (raw.mode === "allowlist") {
+    return { mode: "allowlist", tools: sanitizePluginToolList(raw.tools) };
+  }
+  return DEFAULT_PLUGIN_TOOL_POLICY;
+}
+
+export function parsePluginToolPolicyStrict(
+  raw: unknown,
+): { readonly ok: true; readonly value: NavigatorPluginToolPolicy } | { readonly ok: false; readonly error: string } {
+  if (!isRecord(raw)) {
+    return { ok: false, error: "无效的领航员插件工具授权配置。" };
+  }
+  if (raw.mode === "inherit" || raw.mode === "none") {
+    return { ok: true, value: { mode: raw.mode } };
+  }
+  if (raw.mode === "allowlist") {
+    if (
+      !Array.isArray(raw.tools) ||
+      raw.tools.some((item) => typeof item !== "string" || !PLUGIN_TOOL_PATTERN.test(item.trim()))
+    ) {
+      return { ok: false, error: "插件工具白名单格式无效。" };
+    }
+    return { ok: true, value: { mode: "allowlist", tools: sanitizePluginToolList(raw.tools) } };
+  }
+  return { ok: false, error: "不支持的插件工具授权模式。" };
+}
+
+export function isNavigatorPluginToolAllowed(input: {
+  readonly policy: NavigatorPluginToolPolicy;
+  readonly capabilityTier: CapabilityTier;
+  readonly triggerOrigin: TriggerOrigin;
+  readonly toolName: string;
+  readonly readOnly: boolean;
+}): boolean {
+  const effectiveTier = effectiveCapabilityTierForOrigin(input.capabilityTier, input.triggerOrigin);
+  if (effectiveTier === "observe" && !input.readOnly) {
+    return false;
+  }
+  if (input.policy.mode === "none") {
+    return false;
+  }
+  if (input.policy.mode === "inherit") {
+    return true;
+  }
+  for (const entry of input.policy.tools) {
+    if (entry === input.toolName) return true;
+    if (entry.endsWith("__*")) {
+      const prefix = entry.slice(0, -1);
+      if (input.toolName.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
 
 export interface AwarenessScope {
   readonly kind: "none" | "all_local" | "projects";

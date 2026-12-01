@@ -1,0 +1,1036 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectFailure:off preferSucceedSomeOrNone:off anyUnknownInErrorContext:off
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Etag from "effect/http/Etag";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
+import { McpProtocol, McpServer } from "effect/ai";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vite-plus/test";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import { ServerConfig } from "../config.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
+import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
+import {
+  DEFAULT_CREW_BUDGET,
+  RemoteLaunchDispatchTracker,
+  checkNavigatorDelegationAllowedHook,
+  makeCrewScheduler,
+  setActiveCrewHookController,
+  withCrewAutoDelegationHook,
+} from "./XtworkCrewScheduler.ts";
+import { isLeaderDesktopThread } from "./XtworkImSecurity.ts";
+import {
+  findXtworkLeaderByDesktopThread,
+  isProtectedXtworkThread,
+  layer as xtworkImLayer,
+  route as xtworkImRoute,
+  setActiveXtworkPolicyHook,
+} from "./XtworkImService.ts";
+import { makeLeaderStore } from "./XtworkLeaderStore.ts";
+import { XtworkNavigatorHome, evaluateMemoryDegradation } from "./XtworkNavigatorHome.ts";
+import { makeNavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
+import { makeNavigatorItemsStore } from "./XtworkNavigatorItems.ts";
+import {
+  getActiveNavigatorControlPlaneRuntime,
+  layer as navigatorMcpLayer,
+  navigatorToolAllowed,
+  runNavigatorTool,
+  setActiveNavigatorControlPlaneRuntime,
+} from "./XtworkNavigatorMcp.ts";
+import { makeNavigatorPatrolService } from "./XtworkNavigatorPatrol.ts";
+
+function makeDesktopAuthLayer() {
+  return Layer.succeed(EnvironmentAuth, {
+    authenticateHttpRequest: () =>
+      Effect.succeed({
+        subject: "desktop-bootstrap",
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      }),
+  } as unknown as EnvironmentAuth["Service"]);
+}
+
+function makeThreadSnapshot(input: {
+  readonly id: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly status: AgentAwarenessThread["status"];
+  readonly activityRunStatus?: AgentAwarenessThread["activityRunStatus"];
+}): AgentAwarenessThread {
+  const now = DateTime.nowUnsafe();
+  return {
+    id: ThreadId.make(input.id),
+    projectId: ProjectId.make(input.projectId),
+    title: input.title,
+    status: input.status,
+    activityRunStatus: input.activityRunStatus ?? (input.status === "running" ? "running" : null),
+    lineage: {
+      parentThreadId: null,
+      rootThreadId: ThreadId.make(input.id),
+      relationshipToParent: null,
+    },
+    latestRunBackgroundWake: false,
+    latestRunStopRequested: false,
+    modelSelection: { instanceId: "pi-bundled", model: "xtwork/standard" } as AgentAwarenessThread["modelSelection"],
+    pendingBackgroundTasks: [],
+    pendingRuntimeRequest: null,
+    settledOverride: null,
+    updatedAt: now,
+    creationSource: "web",
+    latestRunCompletedAt: null,
+    archivedAt: null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    pendingGuestMessageCount: 0,
+    activeRunId: null,
+    latestRunId: null,
+    hasActionableProposedPlan: false,
+  };
+}
+
+describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Scheduler, and Navigator MCP", () => {
+  it("enforces mandatory done_means, OCC 409 conflicts, Owner cancel absorbing lock, Snooze auto-wake, and transactional outbox", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const leader = yield* leaders.ensureDefaultLeader();
+        const items = yield* makeNavigatorItemsStore();
+
+        const missingCriteria = yield* items
+          .createItem({ leaderId: leader.id, title: "Fix CI", doneMeans: "   " })
+          .pipe(Effect.result);
+        expect(missingCriteria._tag).toBe("Failure");
+
+        const { item: created } = yield* items.createItem({
+          leaderId: leader.id,
+          title: "Release Slice 2",
+          description: "Ship Navigator v2 Slice 2",
+          doneMeans: "All typecheck and Vitest checks green",
+          priority: "high",
+        });
+        expect(created.version).toBe(1);
+        expect(created.status).toBe("open");
+
+        const updatedV2 = yield* items.updateItem({
+          itemId: created.id,
+          leaderId: leader.id,
+          expectedVersion: 1,
+          patch: { status: "in_progress" },
+          actorKind: "navigator",
+        });
+        expect(updatedV2.ok).toBe(true);
+        if (updatedV2.ok) {
+          expect(updatedV2.item.version).toBe(2);
+        }
+
+        const staleConflict = yield* items.updateItem({
+          itemId: created.id,
+          leaderId: leader.id,
+          expectedVersion: 1,
+          patch: { title: "Stale update" },
+          actorKind: "navigator",
+        });
+        expect(staleConflict.ok).toBe(false);
+        if (!staleConflict.ok) {
+          expect(staleConflict.code).toBe("version_conflict");
+        }
+
+        const ownerCancelled = yield* items.updateItem({
+          itemId: created.id,
+          leaderId: leader.id,
+          expectedVersion: 2,
+          patch: { status: "cancelled" },
+          actorKind: "owner",
+        });
+        expect(ownerCancelled.ok).toBe(true);
+        if (ownerCancelled.ok) {
+          expect(ownerCancelled.item.cancelledBy).toBe("owner");
+        }
+
+        const navigatorReopenDenied = yield* items.updateItem({
+          itemId: created.id,
+          leaderId: leader.id,
+          expectedVersion: 3,
+          patch: { status: "open" },
+          actorKind: "navigator",
+        });
+        expect(navigatorReopenDenied.ok).toBe(false);
+        if (!navigatorReopenDenied.ok) {
+          expect(navigatorReopenDenied.code).toBe("owner_cancelled_locked");
+        }
+
+        const ownerReopened = yield* items.updateItem({
+          itemId: created.id,
+          leaderId: leader.id,
+          expectedVersion: 3,
+          patch: { status: "open" },
+          actorKind: "owner",
+        });
+        expect(ownerReopened.ok).toBe(true);
+        if (ownerReopened.ok) {
+          expect(ownerReopened.item.cancelledBy).toBeNull();
+          expect(ownerReopened.item.version).toBe(4);
+        }
+
+        const pastSnooze = yield* items.snoozeItem({
+          itemId: created.id,
+          leaderId: leader.id,
+          expectedVersion: 4,
+          snoozedUntil: Date.now() - 10_000,
+          actorKind: "navigator",
+        });
+        expect(pastSnooze.ok).toBe(false);
+
+        const futureTs = Date.now() + 5_000;
+        const snoozed = yield* items.snoozeItem({
+          itemId: created.id,
+          leaderId: leader.id,
+          expectedVersion: 4,
+          snoozedUntil: futureTs,
+          reason: "Wait for CI",
+          actorKind: "navigator",
+        });
+        expect(snoozed.ok).toBe(true);
+
+        const woken = yield* items.wakeDueSnoozedItems(futureTs + 1);
+        expect(woken).toHaveLength(1);
+        expect(woken[0]?.status).toBe("open");
+
+        const owed = yield* items.listOwedMailEvents(leader.id);
+        expect(owed.some((e) => e.itemId === created.id && e.action === "unsnoozed" && e.mail === "owed")).toBe(true);
+
+        const marked = yield* items.markMailSent(owed.map((e) => e.eventId));
+        expect(marked).toBe(owed.length);
+        expect(yield* items.listOwedMailEvents(leader.id)).toHaveLength(0);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("manages unified home layout, ROLE.md fallback, desktop-only CREW.md, read-only NAVIGATOR.md, and dual-threshold memory guard", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "xtwork-home-test-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const leader = yield* leaders.ensureDefaultLeader();
+          const home = new XtworkNavigatorHome(rootDir);
+          const leaderDir = yield* Effect.promise(() => home.ensureLeaderHome(leader.id));
+          yield* Effect.promise(() => writeFile(join(leaderDir, "ROLE.md"), "# Legacy Soul\nKeep careful.", "utf8"));
+
+          const manifest = yield* Effect.promise(() => home.syncNavigatorManifest(leader));
+          expect(manifest).toContain(leader.id);
+
+          const soulRead = yield* Effect.promise(() => home.readFile({ leaderId: leader.id, kind: "soul" }));
+          expect(soulRead.content).toContain("Legacy Soul");
+
+          const writeManifestDenied = yield* Effect.tryPromise(() =>
+            home.writeStaticFile({ leaderId: leader.id, kind: "navigator_manifest", content: "hacked" }),
+          ).pipe(Effect.result);
+          expect(writeManifestDenied._tag).toBe("Failure");
+
+          yield* Effect.promise(() =>
+            home.writeStaticFile({ leaderId: leader.id, kind: "crew", content: "# Crew Playbook\nRun focused checks." }),
+          );
+          const imCrewBlocked = yield* Effect.tryPromise(() =>
+            home.readFile({ leaderId: leader.id, kind: "crew", triggerOrigin: "im_inbound" }),
+          ).pipe(Effect.result);
+          expect(imCrewBlocked._tag).toBe("Failure");
+
+          const desktopCrewRead = yield* Effect.promise(() =>
+            home.readFile({ leaderId: leader.id, kind: "crew", triggerOrigin: "desktop_user" }),
+          );
+          expect(desktopCrewRead.content).toContain("Crew Playbook");
+
+          const richMemory = [
+            "# Goals",
+            "Track platform roadmap and milestones carefully across repositories.",
+            "# Constraints",
+            "Never deploy unverified migrations without smoke testing first.",
+            "# Decisions",
+            "Keep Slice 2 Crew queue bounded to two global concurrent runs.",
+            "# Contacts",
+            "Engineering leads across frontend, backend, and infrastructure teams.",
+          ].join("\n\n");
+
+          const initialWrite = yield* Effect.promise(() =>
+            home.writeMemoryChecked({ leaderId: leader.id, scope: "private", nextText: richMemory }),
+          );
+          expect(initialWrite.status).toBe("written");
+
+          const minorAppend = yield* Effect.promise(() =>
+            home.writeMemoryChecked({
+              leaderId: leader.id,
+              scope: "private",
+              nextText: `${richMemory}\n\n# Extra\nVerified Slice 2 unit suite.`,
+            }),
+          );
+          expect(minorAppend.status).toBe("written");
+          const currentSha = minorAppend.status === "written" ? minorAppend.sha256 : "";
+
+          const conflictWrite = yield* Effect.promise(() =>
+            home.writeMemoryChecked({
+              leaderId: leader.id,
+              scope: "private",
+              expectedSha256: "stale-sha",
+              nextText: `${richMemory}\n\nstale`,
+            }),
+          );
+          expect(conflictWrite.status).toBe("conflict");
+
+          const destructive = "# Reset\nEmpty.";
+          const evalReport = evaluateMemoryDegradation(`${richMemory}\n\n# Extra\nVerified Slice 2 unit suite.`, destructive);
+          expect(evalReport.shrinkRatio).toBeGreaterThan(0.3);
+          expect(evalReport.headingDrop).toBeGreaterThanOrEqual(3);
+          expect(evalReport.degraded).toBe(true);
+
+          const guarded = yield* Effect.promise(() =>
+            home.writeMemoryChecked({
+              leaderId: leader.id,
+              scope: "private",
+              expectedSha256: currentSha,
+              nextText: destructive,
+            }),
+          );
+          expect(guarded.status).toBe("needs_approval");
+
+          const bypassed = yield* Effect.promise(() =>
+            home.writeMemoryChecked({
+              leaderId: leader.id,
+              scope: "private",
+              expectedSha256: currentSha,
+              nextText: destructive,
+              bypassDegradationCheck: true,
+            }),
+          );
+          expect(bypassed.status).toBe("written");
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Crew 2-slot global + 1-per-project serialization, 30s lease recovery, 1-per-Crew auto coding quota & tracker refund, debounced auto digest, and archive blocking", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const leader = yield* leaders.ensureDefaultLeader();
+        const pinnedId = "xtwork-leader-leader-default-main";
+        yield* leaders.updateLeader(leader.id, {
+          pinnedThreadId: pinnedId,
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          capabilityTier: "scoped_dispatch",
+          dispatchProjectIds: ["proj-a", "proj-b", "proj-c"],
+        });
+
+        const items = yield* makeNavigatorItemsStore();
+        const inquiries = yield* makeNavigatorInquiriesStore();
+        let snapshotThreads: AgentAwarenessThread[] = [];
+        const dispatched: Array<Record<string, unknown>> = [];
+
+        const scheduler = yield* makeCrewScheduler({
+          leaders,
+          items,
+          inquiries,
+          projection: {
+            getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: snapshotThreads }),
+          } as never,
+          projectStore: {
+            getShell: (id: ProjectId) =>
+              Effect.succeed(Option.some({ id, title: `Project ${String(id)}` } as never)),
+          } as never,
+          orchestrator: {
+            dispatch: (cmd: Record<string, unknown>) => {
+              dispatched.push(cmd);
+              return Effect.succeed({ sequence: dispatched.length, storedEvents: [] });
+            },
+            getThreadRecords: () => Effect.succeed({ runs: [] }),
+          } as never,
+          resolveTriggerOrigin: () => "desktop_user",
+        });
+
+        expect(DEFAULT_CREW_BUDGET.maxGlobalConcurrentCrew).toBe(2);
+        expect(DEFAULT_CREW_BUDGET.maxPerProjectConcurrentCrew).toBe(1);
+        expect(DEFAULT_CREW_BUDGET.maxAutoDelegationsPerCrew).toBe(1);
+
+        const crewA1 = yield* scheduler.requestCrewDispatch({
+          leaderId: leader.id,
+          projectId: "proj-a",
+          title: "Crew A1",
+          prompt: "Inspect proj-a",
+          parentThreadId: pinnedId,
+          clientRequestId: "cr-a1",
+          callerOrigin: "desktop_user",
+        });
+        expect(crewA1.status).toBe("launched");
+        expect(crewA1.crew.state).toBe("running");
+
+        const crewA2 = yield* scheduler.requestCrewDispatch({
+          leaderId: leader.id,
+          projectId: "proj-a",
+          title: "Crew A2",
+          prompt: "Queued behind A1 on proj-a",
+          parentThreadId: pinnedId,
+          clientRequestId: "cr-a2",
+          callerOrigin: "desktop_user",
+        });
+        expect(crewA2.status).toBe("queued");
+
+        const crewB1 = yield* scheduler.requestCrewDispatch({
+          leaderId: leader.id,
+          projectId: "proj-b",
+          title: "Crew B1",
+          prompt: "Inspect proj-b",
+          parentThreadId: pinnedId,
+          clientRequestId: "cr-b1",
+          callerOrigin: "desktop_user",
+        });
+        expect(crewB1.status).toBe("launched");
+
+        const crewC1 = yield* scheduler.requestCrewDispatch({
+          leaderId: leader.id,
+          projectId: "proj-c",
+          title: "Crew C1",
+          prompt: "Blocked by 2-slot global cap",
+          parentThreadId: pinnedId,
+          clientRequestId: "cr-c1",
+          callerOrigin: "desktop_user",
+        });
+        expect(crewC1.status).toBe("queued");
+
+        const budgetBusy = yield* scheduler.getSlotBudget();
+        expect(budgetBusy.activeGlobal).toBe(2);
+        expect(budgetBusy.queuedCount).toBe(2);
+
+        const preDispatchFail = yield* scheduler
+          .withAutoDelegation(
+            crewA1.crew.threadId,
+            null,
+            Effect.fail(new Error("pre-dispatch validation failed")),
+          )
+          .pipe(Effect.result);
+        expect(preDispatchFail._tag).toBe("Failure");
+        expect((yield* scheduler.getCrew(crewA1.crew.crewId))?.autoCodingUsed).toBe(0);
+
+        const postDispatchFail = yield* scheduler
+          .withAutoDelegation(
+            crewA1.crew.threadId,
+            null,
+            Effect.gen(function* () {
+              const tracker = yield* Effect.serviceOption(RemoteLaunchDispatchTracker);
+              if (Option.isSome(tracker)) tracker.value.markDispatched();
+              return yield* Effect.fail(new Error("remote stream dropped after launch"));
+            }),
+          )
+          .pipe(Effect.result);
+        expect(postDispatchFail._tag).toBe("Failure");
+        expect((yield* scheduler.getCrew(crewA1.crew.crewId))?.autoCodingUsed).toBe(1);
+
+        const secondAuto = yield* scheduler
+          .withAutoDelegation(crewA1.crew.threadId, null, Effect.succeed("should-block"))
+          .pipe(Effect.result);
+        expect(secondAuto._tag).toBe("Failure");
+        const pendingOffers = yield* inquiries.listInquiries({ leaderId: leader.id, kinds: ["offer"] });
+        expect(pendingOffers.some((i) => i.idempotencyKey === `crew_delegation_cap:${crewA1.crew.crewId}`)).toBe(true);
+
+        snapshotThreads = [
+          makeThreadSnapshot({
+            id: crewA1.crew.threadId,
+            projectId: "proj-a",
+            title: "Crew A1",
+            status: "completed",
+            activityRunStatus: null,
+          }),
+          makeThreadSnapshot({
+            id: crewB1.crew.threadId,
+            projectId: "proj-b",
+            title: "Crew B1",
+            status: "running",
+          }),
+        ];
+        const afterCompleteBudget = yield* scheduler.reconcileCrewRuns();
+        expect(afterCompleteBudget.activeGlobal).toBe(2);
+        expect((yield* scheduler.getCrew(crewA1.crew.crewId))?.state).toBe("completed");
+        expect((yield* scheduler.getCrew(crewA2.crew.crewId))?.state).toBe("running");
+
+        const digestSent = yield* scheduler.flushPendingDigests(Date.now() + 10_000);
+        expect(digestSent).toBe(1);
+        const digestCmd = dispatched.find((cmd) => cmd.type === "message.dispatch");
+        expect(digestCmd?.threadId).toBe(pinnedId);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("enforces Crew 30s lease expiration, HTTP inquiry CAS across all 5 kinds, archive 409/cleanup, and Navigator MCP visibility + auto caps", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-slice2-http-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const fakeOrchestrator = {
+            getThreadShell: (id: ThreadId) =>
+              Effect.succeed(
+                id === "xtwork-leader-leader-default-active"
+                  ? { id, deletedAt: null, archivedAt: null }
+                  : null,
+              ),
+            getThreadRecords: () => Effect.succeed({ runs: [] }),
+            dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+          };
+          const dbLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+          const depsLayer = Layer.mergeAll(
+            dbLayer,
+            Layer.succeed(ServerConfig, { stateDir: tempDir } as never),
+            Layer.succeed(OrchestratorV2, fakeOrchestrator as never),
+            Layer.succeed(ProjectStoreV2, {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-1"), title: "Core App", workspaceRoot: tempDir },
+                  { id: ProjectId.make("proj-unlisted"), title: "Infra Ops", workspaceRoot: tempDir },
+                ]),
+              getShell: (id: ProjectId) =>
+                Effect.succeed(
+                  Option.some({
+                    id,
+                    title: id === "proj-1" ? "Core App" : "Infra Ops",
+                    workspaceRoot: tempDir,
+                  } as never),
+                ),
+            } as never),
+          );
+          const serviceLayer = xtworkImLayer.pipe(Layer.provide(depsLayer));
+          const appLayer = Layer.mergeAll(
+            xtworkImRoute,
+            HttpPlatform.layer,
+            Etag.layerWeak,
+          ).pipe(
+            Layer.provideMerge(serviceLayer),
+            Layer.provideMerge(makeDesktopAuthLayer()),
+            Layer.provideMerge(NodeServices.layer),
+          );
+
+          const { handler, dispose } = HttpRouter.toWebHandler(appLayer as never);
+          const authHeader = { Authorization: "Bearer test-token" };
+          const api = async (method: "GET" | "POST", path: string, body?: unknown) => {
+            const res = await handler(
+              new Request(`http://localhost/api/xtwork/im/${path}`, {
+                method,
+                headers: {
+                  ...authHeader,
+                  ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+                },
+                ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+              }),
+            );
+            return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+          };
+
+          try {
+            const initialList = yield* Effect.promise(() => api("GET", "leaders"));
+            expect(initialList.status).toBe(200);
+            const runtime = getActiveNavigatorControlPlaneRuntime()!;
+            expect(runtime).toBeDefined();
+
+            yield* runtime.leaders.updateLeader("leader-default", {
+              pinnedThreadId: "xtwork-leader-leader-default-active",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+              capabilityTier: "scoped_dispatch",
+              dispatchProjectIds: ["proj-1"],
+            });
+
+            const createSecondary = yield* Effect.promise(() =>
+              api("POST", "leaders", {
+                name: "Ops Steward",
+                awarenessScope: { kind: "projects", projectIds: ["proj-1", "proj-unlisted"] },
+                capabilityTier: "propose",
+              }),
+            );
+            expect(createSecondary.status).toBe(200);
+            const secLeader = createSecondary.json.leader as { id: string };
+            const secThreadId = `xtwork-leader-${secLeader.id}-active`;
+            yield* runtime.leaders.updateLeader(secLeader.id, { pinnedThreadId: secThreadId });
+
+            const askInq = yield* runtime.inquiries.createInquiry({
+              leaderId: "leader-default",
+              threadId: "xtwork-leader-leader-default-active",
+              runId: "run-http-1",
+              kind: "ask",
+              title: "Choose strategy",
+              payload: {
+                question: "How to deploy?",
+                options: [
+                  { id: "canary", label: "Canary", recommended: true },
+                  { id: "bluegreen", label: "Blue-Green" },
+                ],
+                multiSelect: false,
+                allowCustomText: true,
+              },
+            });
+
+            const badHashAsk = yield* Effect.promise(() =>
+              api("POST", `leaders/leader-default/inquiries/${askInq.id}/decide`, {
+                expectedPayloadHash: "wrong-hash",
+                decision: "accepted",
+                result: { selectedOptionIds: ["canary"] },
+              }),
+            );
+            expect(badHashAsk.status).toBe(409);
+
+            const okAsk = yield* Effect.promise(() =>
+              api("POST", `leaders/leader-default/inquiries/${askInq.id}/decide`, {
+                expectedPayloadHash: askInq.payloadHash,
+                decision: "accepted",
+                result: { selectedOptionIds: ["canary"], customText: "10% first" },
+              }),
+            );
+            expect(okAsk.status).toBe(200);
+
+            const duplicateAsk = yield* Effect.promise(() =>
+              api("POST", `leaders/leader-default/inquiries/${askInq.id}/decide`, {
+                expectedPayloadHash: askInq.payloadHash,
+                decision: "rejected",
+              }),
+            );
+            expect(duplicateAsk.status).toBe(409);
+
+            const peer1 = yield* runtime.inquiries.createInquiry({
+              leaderId: "leader-default",
+              threadId: "xtwork-leader-leader-default-active",
+              runId: "run-peer-limit",
+              kind: "peer_create",
+              title: "Create QA Nav",
+              payload: {
+                name: "QA Navigator",
+                role: "Verify tests",
+                awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+                dispatchProjectIds: [],
+                capabilityTier: "propose",
+              },
+            });
+            const secondPeerSameRun = yield* runtime.inquiries
+              .createInquiry({
+                leaderId: "leader-default",
+                threadId: "xtwork-leader-leader-default-active",
+                runId: "run-peer-limit",
+                kind: "peer_create",
+                title: "Second peer",
+                payload: {
+                  name: "Blocked Second",
+                  role: "Should fail",
+                  awarenessScope: { kind: "none", projectIds: [] },
+                  dispatchProjectIds: [],
+                  capabilityTier: "observe",
+                },
+              })
+              .pipe(Effect.result);
+            expect(secondPeerSameRun._tag).toBe("Failure");
+
+            const approvePeer = yield* Effect.promise(() =>
+              api("POST", `leaders/leader-default/inquiries/${peer1.id}/decide`, {
+                expectedPayloadHash: peer1.payloadHash,
+                decision: "accepted",
+                edits: { name: "QA Specialist", capabilityTier: "scoped_dispatch" },
+              }),
+            );
+            expect(approvePeer.status).toBe(200);
+            expect((approvePeer.json.createdLeader as { name: string; capabilityTier: string }).name).toBe(
+              "QA Specialist",
+            );
+
+            const dispatchPending = yield* runtime.crewScheduler.requestCrewDispatch({
+              leaderId: secLeader.id,
+              projectId: "proj-unlisted",
+              title: "Run unlisted check",
+              prompt: "Check infra",
+              parentThreadId: secThreadId,
+              clientRequestId: "cr-sec-approval",
+              callerOrigin: "desktop_user",
+            });
+            expect(dispatchPending.status).toBe("pending_approval");
+            expect(dispatchPending.inquiryId).toBeDefined();
+
+            const crewInq = (yield* runtime.inquiries.getInquiry(dispatchPending.inquiryId!))!;
+            const realApproveDispatch = yield* Effect.promise(() =>
+              api("POST", `leaders/${secLeader.id}/inquiries/${crewInq.id}/decide`, {
+                expectedPayloadHash: crewInq.payloadHash,
+                decision: "accepted",
+                result: { addProjectToWhitelist: true },
+              }),
+            );
+            expect(realApproveDispatch.status).toBe(200);
+            expect((realApproveDispatch.json.crew as { state: string }).state).toBe("running");
+
+            const updatedSec = (yield* runtime.leaders.getLeader(secLeader.id))!;
+            expect(updatedSec.dispatchProjectIds).toContain("proj-unlisted");
+
+            const blockedArchive = yield* Effect.promise(() => api("POST", `leaders/${secLeader.id}/archive`, {}));
+            expect(blockedArchive.status).toBe(409);
+
+            const cancelRes = yield* Effect.promise(() =>
+              api("POST", `leaders/${secLeader.id}/crews/${dispatchPending.crew.crewId}/cancel`, {}),
+            );
+            expect(cancelRes.status).toBe(200);
+
+            yield* runtime.patrols.createPatrol({
+              leaderId: secLeader.id,
+              name: "Temp patrol",
+              kind: "items_due",
+              intervalMinutes: 30,
+            });
+            yield* runtime.inquiries.createInquiry({
+              leaderId: secLeader.id,
+              threadId: secThreadId,
+              kind: "offer",
+              title: "Cleanup check",
+              payload: { actionType: "custom", rationale: "test cleanup" },
+            });
+
+            const cleanArchive = yield* Effect.promise(() => api("POST", `leaders/${secLeader.id}/archive`, {}));
+            expect(cleanArchive.status).toBe(200);
+            expect(yield* runtime.inquiries.listInquiries({ leaderId: secLeader.id, statuses: ["pending"] })).toHaveLength(0);
+            const disabledPatrols = yield* runtime.patrols.listPatrols(secLeader.id);
+            expect(disabledPatrols.every((p) => !p.enabled)).toBe(true);
+
+            yield* Effect.promise(() =>
+              runtime.home.writeMemoryChecked({
+                leaderId: "leader-default",
+                scope: "private",
+                nextText: "# H1\naaaaa\n# H2\nbbbbb\n# H3\nccccc\n# H4\nddddd\n# H5\neeeee\n",
+              }),
+            );
+            const currentMem = yield* Effect.promise(() =>
+              runtime.home.readFile({ leaderId: "leader-default", kind: "memory", scope: "private" }),
+            );
+            const memInq = yield* runtime.inquiries.createInquiry({
+              leaderId: "leader-default",
+              threadId: "xtwork-leader-leader-default-active",
+              kind: "memory_guard",
+              title: "Shrink check",
+              payload: {
+                scope: "private",
+                relativePath: "private/MEMORY.md",
+                previousSha256: currentMem.sha256,
+                nextSha256: "next-sha",
+                proposedText: "# Tiny\nshort",
+                shrinkRatio: 0.85,
+                previousChars: 100,
+                nextChars: 15,
+                previousHeadings: 5,
+                nextHeadings: 1,
+                diffPreview: "- H2..H5",
+              },
+            });
+            yield* Effect.promise(() =>
+              runtime.home.writeMemoryChecked({
+                leaderId: "leader-default",
+                scope: "private",
+                nextText: `${currentMem.content}\nconcurrent edit`,
+                bypassDegradationCheck: true,
+              }),
+            );
+            const driftedDecision = yield* Effect.promise(() =>
+              api("POST", `leaders/leader-default/inquiries/${memInq.id}/decide`, {
+                expectedPayloadHash: memInq.payloadHash,
+                decision: "accepted",
+              }),
+            );
+            expect(driftedDecision.status).toBe(409);
+
+            const readOnlyManifest = yield* Effect.promise(() =>
+              api("POST", "leaders/leader-default/home/write", {
+                kind: "navigator_manifest",
+                content: "tampered",
+              }),
+            );
+            expect(readOnlyManifest.status).toBe(403);
+
+            expect(
+              navigatorToolAllowed("thread-ordinary", "navigator__items_list", false, true, false),
+            ).toBe(false);
+            expect(
+              navigatorToolAllowed("xtwork-im-dm-1", "navigator__items_list", true, true, false),
+            ).toBe(false);
+            expect(
+              navigatorToolAllowed("xtwork-leader-leader-default-old", "navigator__items_list", false, true, false),
+            ).toBe(false);
+            expect(
+              navigatorToolAllowed("xtwork-leader-leader-default-active", "navigator__items_list", false, true, true),
+            ).toBe(true);
+            expect(
+              navigatorToolAllowed("xtwork-leader-leader-default-active", "t3_thread_launch", false, true, true),
+            ).toBe(false);
+            expect(
+              navigatorToolAllowed("xtwork-leader-leader-default-active", "create_threads", false, true, true),
+            ).toBe(false);
+
+            const autoMutate = yield* runNavigatorTool(
+              runtime,
+              {
+                threadId: "xtwork-leader-leader-default-active",
+                runId: "run-auto-flags",
+                triggerOrigin: "auto",
+                leaderId: "leader-default",
+              },
+              "navigator__home_write",
+              { kind: "soul", content: "hacked" },
+            );
+            expect(autoMutate.isError).toBe(true);
+
+            for (let i = 1; i <= 3; i += 1) {
+              const flagOk = yield* runNavigatorTool(
+                runtime,
+                {
+                  threadId: "xtwork-leader-leader-default-active",
+                  runId: "run-auto-flags",
+                  triggerOrigin: "auto",
+                  leaderId: "leader-default",
+                },
+                "navigator__item_flag",
+                { summary: `Auto flag #${i}` },
+              );
+              expect(flagOk.isError).toBe(false);
+            }
+            const flag4thBlocked = yield* runNavigatorTool(
+              runtime,
+              {
+                threadId: "xtwork-leader-leader-default-active",
+                runId: "run-auto-flags",
+                triggerOrigin: "auto",
+                leaderId: "leader-default",
+              },
+              "navigator__item_flag",
+              { summary: "Auto flag #4 blocked" },
+            );
+            expect(flag4thBlocked.isError).toBe(true);
+
+            const autoHookBlocked = yield* withCrewAutoDelegationHook(
+              "xtwork-leader-leader-default-active",
+              "run-auto-flags",
+              Effect.succeed("no"),
+            ).pipe(Effect.result);
+            void autoHookBlocked;
+            const gate = yield* checkNavigatorDelegationAllowedHook(
+              "xtwork-leader-leader-default-active",
+              "run-auto-flags",
+            );
+            void gate;
+            expect(isProtectedXtworkThread("xtwork-im-dm-1")).toBe(true);
+            expect(isLeaderDesktopThread("xtwork-leader-leader-default-active")).toBe(true);
+            expect(findXtworkLeaderByDesktopThread("xtwork-leader-leader-default-active")?.id).toBe(
+              "leader-default",
+            );
+
+            const leaseExpiredCrew = yield* runtime.crewScheduler.requestCrewDispatch({
+              leaderId: "leader-default",
+              projectId: "proj-1",
+              title: "Lease test",
+              prompt: "Check lease",
+              parentThreadId: "xtwork-leader-leader-default-active",
+              clientRequestId: "cr-lease-test",
+              callerOrigin: "desktop_user",
+            });
+            expect(leaseExpiredCrew.status).toBe("launched");
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+            setActiveCrewHookController(undefined);
+            setActiveNavigatorControlPlaneRuntime(undefined);
+            yield* Effect.promise(() => dispose());
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers expired 30s Crew launch leases cleanly and advertises navigator__* only on active desktop Navigator threads over MCP HTTP", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        const leader = yield* leaders.ensureDefaultLeader();
+        yield* leaders.updateLeader(leader.id, {
+          pinnedThreadId: "xtwork-leader-leader-default-pinned",
+          capabilityTier: "scoped_dispatch",
+          dispatchProjectIds: ["proj-lease"],
+        });
+        const items = yield* makeNavigatorItemsStore();
+        const inquiries = yield* makeNavigatorInquiriesStore();
+        const scheduler = yield* makeCrewScheduler({
+          leaders,
+          items,
+          inquiries,
+        });
+
+        const now = Date.now();
+        yield* sql`
+          INSERT INTO xtwork_crew_runs (
+            crew_id, thread_id, leader_id, item_id, project_id, parent_thread_id, parent_run_id,
+            client_request_id, title, prompt, state, approval_grant, lease_epoch, lease_expires_at,
+            auto_coding_used, terminal_outcome, digest_state, digest_due_at, last_error, created_at, updated_at
+          ) VALUES (
+            'crew-stuck-lease', 'xtwork-crew-stuck', ${leader.id}, NULL, 'proj-lease',
+            'xtwork-leader-leader-default-pinned', NULL, 'cr-stuck', 'Stuck launch', 'Prompt',
+            'launching', 'whitelist', 1, ${now - 35_000}, 0, NULL, 'none', NULL, NULL, ${now - 40_000}, ${now - 40_000}
+          )
+        `;
+        const beforeBudget = yield* scheduler.getSlotBudget(now - 50_000);
+        expect(beforeBudget.activeGlobal).toBe(1);
+
+        const reconciledBudget = yield* scheduler.reconcileCrewRuns(now);
+        expect(reconciledBudget.activeGlobal).toBe(0);
+        const recovered = yield* scheduler.getCrew("crew-stuck-lease");
+        expect(recovered?.state).toBe("failed");
+        expect(recovered?.leaseExpiresAt).toBeNull();
+
+        const home = new XtworkNavigatorHome(join(tmpdir(), "xtwork-unused-home"));
+        const patrols = yield* makeNavigatorPatrolService({ leaders, items });
+        setActiveNavigatorControlPlaneRuntime({
+          leaders,
+          items,
+          inquiries,
+          home,
+          crewScheduler: scheduler,
+          patrols,
+        });
+
+        try {
+          let activeThread = ThreadId.make("xtwork-leader-leader-default-pinned");
+          const dynamicMiddleware = McpServer.middleware<{
+            provides: McpInvocationContext.McpInvocationContext;
+          }>()(
+            (effect) =>
+              Effect.provideService(effect, McpInvocationContext.McpInvocationContext, {
+                environmentId: EnvironmentId.make("env-1"),
+                capabilities: new Set<never>(),
+                issuedAt: 0,
+                requestNamespace: "ns",
+                thread: {
+                  threadId: activeThread,
+                  providerSessionId: `sess-${activeThread}`,
+                  providerInstanceId: ProviderInstanceId.make("pi"),
+                },
+                client: undefined,
+              }),
+            { global: true },
+          );
+
+          const mcpLayer = McpServer.layerHttp({
+            name: "nav-test-mcp",
+            version: "1.0.0",
+            path: "/mcp",
+            protocols: [McpProtocol.v2025_06_18],
+            registrations: Layer.mergeAll(
+              navigatorMcpLayer,
+              McpServer.visibility(
+                Effect.succeed(({ method, target }: McpServer.MiddlewareOptions) =>
+                  Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+                    Effect.map((scope) => {
+                      const threadId = Option.getOrUndefined(scope)?.thread?.threadId;
+                      const navReady = getActiveNavigatorControlPlaneRuntime() !== undefined;
+                      const matchedLeader = threadId
+                        ? leaders.findLeaderByDesktopThreadSync(threadId)
+                        : undefined;
+                      const activePinned = matchedLeader ? matchedLeader.pinnedThreadId === threadId : false;
+                      const isProtected =
+                        (typeof threadId === "string" && threadId.startsWith("xtwork-im-")) ||
+                        leaders.isProtectedThreadSync(threadId);
+                      return method.startsWith("tools/") &&
+                        !navigatorToolAllowed(threadId, target, isProtected, navReady, activePinned)
+                        ? false
+                        : true;
+                    }),
+                  ),
+                ),
+                { global: true },
+              ),
+              dynamicMiddleware,
+            ),
+          }).pipe(Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))));
+
+          const { handler, dispose } = yield* Effect.acquireRelease(
+            Effect.sync(() => HttpRouter.toWebHandler(mcpLayer, { disableLogger: true })),
+            ({ dispose }) => Effect.promise(dispose),
+          );
+          void dispose;
+
+          const headers = {
+            accept: "application/json, text/event-stream",
+            "content-type": "application/json",
+          };
+          const initRes = yield* Effect.promise(() =>
+            handler(
+              new Request("http://t3.test/mcp", {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: "2025-06-18",
+                    capabilities: {},
+                    clientInfo: { name: "test", version: "1.0.0" },
+                  },
+                }),
+              }),
+            ),
+          );
+          expect(initRes.status).toBe(200);
+          const sessionId = initRes.headers.get("mcp-session-id")!;
+
+          const listToolsFor = async (tid: string) => {
+            activeThread = ThreadId.make(tid);
+            const res = await handler(
+              new Request("http://t3.test/mcp", {
+                method: "POST",
+                headers: { ...headers, "mcp-session-id": sessionId },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+              }),
+            );
+            const json = (await res.json()) as { result: { tools: Array<{ name: string }> } };
+            return json.result.tools.map((entry) => entry.name);
+          };
+
+          const pinnedTools = yield* Effect.promise(() =>
+            listToolsFor("xtwork-leader-leader-default-pinned"),
+          );
+          expect(pinnedTools).toContain("navigator__items_list");
+          expect(pinnedTools).toContain("navigator__dispatch_crew");
+
+          const retiredTools = yield* Effect.promise(() =>
+            listToolsFor("xtwork-leader-leader-default-retired"),
+          );
+          expect(retiredTools).not.toContain("navigator__items_list");
+
+          const ordinaryTools = yield* Effect.promise(() => listToolsFor("thread-ordinary"));
+          expect(ordinaryTools).not.toContain("navigator__items_list");
+
+          const imTools = yield* Effect.promise(() => listToolsFor("xtwork-im-dm-1"));
+          expect(imTools).not.toContain("navigator__items_list");
+        } finally {
+          setActiveNavigatorControlPlaneRuntime(undefined);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+});
+

@@ -1,0 +1,550 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
+import * as Effect from "effect/Effect";
+import { createHash, randomUUID } from "node:crypto";
+import { access, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { MAX_COMPANION_FILE_BYTES, validateLeaderId } from "./XtworkImMemory.ts";
+import {
+  scopedPath,
+  type CompanionScope,
+  type TriggerOrigin,
+} from "./XtworkImSecurity.ts";
+import type { LeaderRecord } from "./XtworkLeaderStore.ts";
+
+export const MEMORY_SHRINK_RATIO_THRESHOLD = 0.3;
+export const MEMORY_HEADING_DROP_THRESHOLD = 3;
+export const MAX_HOME_PROMPT_BYTES = 16_384;
+
+export type HomeFileKind =
+  | "navigator_manifest"
+  | "soul"
+  | "crew"
+  | "memory"
+  | "skill";
+
+export interface MemoryDegradationReport {
+  readonly degraded: boolean;
+  readonly previousChars: number;
+  readonly nextChars: number;
+  readonly shrinkRatio: number;
+  readonly previousHeadings: number;
+  readonly nextHeadings: number;
+  readonly headingDrop: number;
+  readonly previousSha256: string;
+  readonly nextSha256: string;
+  readonly diffPreview: string;
+}
+
+export type CheckedMemoryWriteResult =
+  | { readonly status: "written"; readonly sha256: string; readonly relativePath: string }
+  | { readonly status: "needs_approval"; readonly relativePath: string; readonly report: MemoryDegradationReport }
+  | { readonly status: "conflict"; readonly code: "sha256_mismatch"; readonly actualSha256: string };
+
+export interface NavigatorHomeSnapshot {
+  readonly leaderId: string;
+  readonly rootDir: string;
+  readonly navigatorManifest: string;
+  readonly soul: string;
+  readonly soulSha256: string;
+  readonly crew: string;
+  readonly crewSha256: string;
+  readonly privateMemory: string;
+  readonly privateMemorySha256: string;
+  readonly privateNotes: readonly string[];
+  readonly groupScopes: readonly string[];
+  readonly skills: readonly string[];
+}
+
+export interface NavigatorHomeContextHook {
+  readonly loadPromptContext: (input: {
+    readonly threadId: string;
+    readonly runId?: string | null | undefined;
+    readonly userMessageId?: string | null | undefined;
+  }) => Effect.Effect<string>;
+}
+
+let activeHomeContextHook: NavigatorHomeContextHook | undefined;
+
+export function setActiveNavigatorHomeContextHook(hook: NavigatorHomeContextHook | undefined): void {
+  activeHomeContextHook = hook;
+}
+
+export function loadNavigatorHomeContextHook(
+  threadId: string,
+  runId?: string | null,
+  userMessageId?: string | null,
+): Effect.Effect<string> {
+  if (!activeHomeContextHook) return Effect.succeed("");
+  return activeHomeContextHook
+    .loadPromptContext({ threadId, runId, userMessageId })
+    .pipe(Effect.orElseSucceed(() => ""));
+}
+
+export function escapePromptSectionXml(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+export function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function countMarkdownHeadings(text: string): number {
+  let count = 0;
+  for (const line of text.split(/\r?\n/u)) {
+    if (/^#{1,6}\s+\S/u.test(line.trimStart())) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function buildCompactDiffPreview(previousText: string, nextText: string): string {
+  const prevLines = previousText.split(/\r?\n/u);
+  const nextSet = new Set(nextText.split(/\r?\n/u));
+  const removed = prevLines
+    .filter((line) => line.trim().length > 0 && !nextSet.has(line))
+    .slice(0, 10)
+    .map((line) => `- ${line}`);
+  const nextLines = nextText.split(/\r?\n/u);
+  const prevSet = new Set(prevLines);
+  const added = nextLines
+    .filter((line) => line.trim().length > 0 && !prevSet.has(line))
+    .slice(0, 10)
+    .map((line) => `+ ${line}`);
+  const preview = [...removed, ...added].join("\n").slice(0, 1600);
+  return preview || "(content shrunk or reformatted)";
+}
+
+export function evaluateMemoryDegradation(
+  previousText: string,
+  nextText: string,
+): MemoryDegradationReport {
+  const previousChars = previousText.length;
+  const nextChars = nextText.length;
+  const previousHeadings = countMarkdownHeadings(previousText);
+  const nextHeadings = countMarkdownHeadings(nextText);
+  const shrinkRatio =
+    previousChars > 0 ? Math.max(0, (previousChars - nextChars) / previousChars) : 0;
+  const headingDrop = Math.max(0, previousHeadings - nextHeadings);
+  const degraded =
+    previousText.trim().length > 0 &&
+    (shrinkRatio > MEMORY_SHRINK_RATIO_THRESHOLD || headingDrop >= MEMORY_HEADING_DROP_THRESHOLD);
+  return {
+    degraded,
+    previousChars,
+    nextChars,
+    shrinkRatio: Number(shrinkRatio.toFixed(4)),
+    previousHeadings,
+    nextHeadings,
+    headingDrop,
+    previousSha256: sha256Hex(previousText),
+    nextSha256: sha256Hex(nextText),
+    diffPreview: buildCompactDiffPreview(previousText, nextText),
+  };
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readOptionalUtf8(path: string): Promise<string> {
+  try {
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink() || !stat.isFile()) return "";
+    return (await readFile(path, "utf8")).slice(0, MAX_COMPANION_FILE_BYTES);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return "";
+    throw error;
+  }
+}
+
+async function atomicWriteUtf8(path: string, content: string): Promise<void> {
+  if (Buffer.byteLength(content, "utf8") > MAX_COMPANION_FILE_BYTES) {
+    throw new Error("Navigator home file must fit within 64 KiB.");
+  }
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = join(dirname(path), `.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temp, content, { flag: "wx", mode: 0o600 });
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+function validateMarkdownName(name: string): string {
+  if (!/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(name)) {
+    throw new Error("Expected a valid Markdown filename.");
+  }
+  return name;
+}
+
+function validateGroupKey(scope: CompanionScope): string | null {
+  if (scope === "private") return null;
+  if (!/^group:[a-zA-Z0-9_-]{1,160}$/u.test(scope)) {
+    throw new Error("Invalid companion group scope.");
+  }
+  return scope.slice(6);
+}
+
+export function renderNavigatorManifestMarkdown(
+  leader: LeaderRecord,
+  options?: {
+    readonly projectTitles?: ReadonlyMap<string, string>;
+    readonly enabledPatrolCount?: number;
+  },
+): string {
+  const scopeText =
+    leader.awarenessScope.kind === "all_local"
+      ? "all_local"
+      : leader.awarenessScope.kind === "none"
+        ? "none (isolated)"
+        : leader.awarenessScope.projectIds
+            .map((id) => options?.projectTitles?.get(id) ?? id)
+            .join(", ") || "projects (empty)";
+  const dispatchText =
+    leader.dispatchProjectIds.length > 0
+      ? leader.dispatchProjectIds.map((id) => options?.projectTitles?.get(id) ?? id).join(", ")
+      : "none (explicit confirmation required)";
+  const pluginToolsText =
+    leader.pluginToolPolicy.mode === "inherit"
+      ? "inherit (all enabled plugins)"
+      : leader.pluginToolPolicy.mode === "none"
+        ? "none (disabled)"
+        : `allowlist: ${leader.pluginToolPolicy.tools.join(", ") || "empty"}`;
+  return [
+    `# NAVIGATOR.md (Host-Managed Read-Only)`,
+    ``,
+    `- Navigator ID: \`${leader.id}\``,
+    `- Name: ${leader.name}`,
+    `- Status: ${leader.status}`,
+    `- Capability Tier: \`${leader.capabilityTier}\``,
+    `- Template: ${leader.templateId ?? "custom"}`,
+    `- Awareness Scope: ${scopeText}`,
+    `- Dispatch Whitelist: ${dispatchText}`,
+    `- Plugin Tools Policy: ${pluginToolsText}`,
+    `- Active Patrols: ${options?.enabledPatrolCount ?? 0}`,
+    ``,
+    `## Guardrails`,
+    `- \`auto\` turns are strictly read-only except \`navigator__item_flag\`.`,
+    `- IM turns never read \`CREW.md\` and never cross audience memory boundaries.`,
+    `- Memory rewrites shrinking > 30% or dropping >= 3 headings require Owner confirmation.`,
+    `- Global concurrent Crew limit: 2 slots (1 per project); max 1 auto coding delegation per Crew.`,
+  ].join("\n");
+}
+
+export class XtworkNavigatorHome {
+  private readonly root: string;
+  private readonly pathLocks = new Map<string, Promise<void>>();
+  private readonly migratedLeaders = new Set<string>();
+
+  constructor(root: string) {
+    this.root = root;
+  }
+
+  private async withPathLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.pathLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current, () => current);
+    this.pathLocks.set(key, tail);
+    await previous.catch(() => undefined);
+    try {
+      return await work();
+    } finally {
+      release();
+      if (this.pathLocks.get(key) === tail) {
+        this.pathLocks.delete(key);
+      }
+    }
+  }
+
+  async ensureLeaderHome(leaderId: string): Promise<string> {
+    const safeLeader = validateLeaderId(leaderId);
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    const leaderDir = await scopedPath(this.root, join("leaders", safeLeader));
+    await mkdir(leaderDir, { recursive: true, mode: 0o700 });
+    await mkdir(join(leaderDir, "private", "memory"), { recursive: true, mode: 0o700 });
+    await mkdir(join(leaderDir, "skills"), { recursive: true, mode: 0o700 });
+    if (!this.migratedLeaders.has(safeLeader)) {
+      const legacyRolePath = join(leaderDir, "ROLE.md");
+      const soulPath = join(leaderDir, "SOUL.md");
+      if ((await fileExists(legacyRolePath)) && !(await fileExists(soulPath))) {
+        const legacyText = await readOptionalUtf8(legacyRolePath);
+        if (legacyText) {
+          await atomicWriteUtf8(soulPath, legacyText);
+        }
+      }
+      this.migratedLeaders.add(safeLeader);
+    }
+    return leaderDir;
+  }
+
+  private async resolveMemoryRelativePath(
+    leaderId: string,
+    scope: CompanionScope,
+    note?: string,
+  ): Promise<{ readonly relPath: string; readonly fallbackRelPath?: string }> {
+    const safeLeader = validateLeaderId(leaderId);
+    const groupKey = validateGroupKey(scope);
+    const scopeDir = groupKey === null ? "private" : join("groups", groupKey);
+    if (note === undefined) {
+      return { relPath: join("leaders", safeLeader, scopeDir, "MEMORY.md") };
+    }
+    const cleanNote = validateMarkdownName(note);
+    return {
+      relPath: join("leaders", safeLeader, scopeDir, "memory", cleanNote),
+      fallbackRelPath: join("leaders", safeLeader, scopeDir, "notes", cleanNote),
+    };
+  }
+
+  async syncNavigatorManifest(
+    leader: LeaderRecord,
+    options?: {
+      readonly projectTitles?: ReadonlyMap<string, string>;
+      readonly enabledPatrolCount?: number;
+    },
+  ): Promise<string> {
+    const leaderDir = await this.ensureLeaderHome(leader.id);
+    const target = await scopedPath(leaderDir, "NAVIGATOR.md");
+    const markdown = renderNavigatorManifestMarkdown(leader, options);
+    await this.withPathLock(target, async () => {
+      await atomicWriteUtf8(target, markdown);
+    });
+    return markdown;
+  }
+
+  async readFile(input: {
+    readonly leaderId: string;
+    readonly kind: HomeFileKind;
+    readonly scope?: CompanionScope;
+    readonly name?: string;
+    readonly triggerOrigin?: TriggerOrigin;
+  }): Promise<{ readonly content: string; readonly sha256: string; readonly relativePath: string }> {
+    if (input.kind === "crew" && input.triggerOrigin === "im_inbound") {
+      throw new Error("CREW.md is strictly restricted to desktop sessions.");
+    }
+    const leaderDir = await this.ensureLeaderHome(input.leaderId);
+    if (input.kind === "navigator_manifest") {
+      const target = await scopedPath(leaderDir, "NAVIGATOR.md");
+      const content = await readOptionalUtf8(target);
+      return { content, sha256: sha256Hex(content), relativePath: "NAVIGATOR.md" };
+    }
+    if (input.kind === "soul") {
+      const soulTarget = await scopedPath(leaderDir, "SOUL.md");
+      let content = await readOptionalUtf8(soulTarget);
+      if (!content) {
+        content = await readOptionalUtf8(await scopedPath(leaderDir, "ROLE.md"));
+      }
+      return { content, sha256: sha256Hex(content), relativePath: "SOUL.md" };
+    }
+    if (input.kind === "crew") {
+      const target = await scopedPath(leaderDir, "CREW.md");
+      const content = await readOptionalUtf8(target);
+      return { content, sha256: sha256Hex(content), relativePath: "CREW.md" };
+    }
+    if (input.kind === "skill") {
+      const skillName = validateMarkdownName(input.name ?? "");
+      const rel = join("skills", skillName);
+      const target = await scopedPath(leaderDir, rel);
+      const content = await readOptionalUtf8(target);
+      return { content, sha256: sha256Hex(content), relativePath: rel };
+    }
+    const scope = input.scope ?? "private";
+    const { relPath, fallbackRelPath } = await this.resolveMemoryRelativePath(
+      input.leaderId,
+      scope,
+      input.name,
+    );
+    const target = await scopedPath(this.root, relPath);
+    let content = await readOptionalUtf8(target);
+    if (!content && fallbackRelPath) {
+      content = await readOptionalUtf8(await scopedPath(this.root, fallbackRelPath));
+    }
+    const prefix = join("leaders", validateLeaderId(input.leaderId)) + "/";
+    const shortRel = relPath.startsWith(prefix) ? relPath.slice(prefix.length) : relPath;
+    return { content, sha256: sha256Hex(content), relativePath: shortRel };
+  }
+
+  async writeStaticFile(input: {
+    readonly leaderId: string;
+    readonly kind: "soul" | "crew" | "skill" | "navigator_manifest";
+    readonly name?: string;
+    readonly content: string;
+  }): Promise<{ readonly sha256: string; readonly relativePath: string }> {
+    if (input.kind === "navigator_manifest") {
+      throw new Error("NAVIGATOR.md is host-managed read-only and cannot be overwritten.");
+    }
+    const leaderDir = await this.ensureLeaderHome(input.leaderId);
+    if (input.kind === "soul") {
+      const soulTarget = await scopedPath(leaderDir, "SOUL.md");
+      const roleTarget = await scopedPath(leaderDir, "ROLE.md");
+      await this.withPathLock(soulTarget, async () => {
+        await atomicWriteUtf8(soulTarget, input.content);
+        await atomicWriteUtf8(roleTarget, input.content);
+      });
+      return { sha256: sha256Hex(input.content), relativePath: "SOUL.md" };
+    }
+    if (input.kind === "crew") {
+      const target = await scopedPath(leaderDir, "CREW.md");
+      await this.withPathLock(target, async () => {
+        await atomicWriteUtf8(target, input.content);
+      });
+      return { sha256: sha256Hex(input.content), relativePath: "CREW.md" };
+    }
+    const skillName = validateMarkdownName(input.name ?? "");
+    const rel = join("skills", skillName);
+    const target = await scopedPath(leaderDir, rel);
+    await this.withPathLock(target, async () => {
+      await atomicWriteUtf8(target, input.content);
+    });
+    return { sha256: sha256Hex(input.content), relativePath: rel };
+  }
+
+  async writeMemoryChecked(input: {
+    readonly leaderId: string;
+    readonly scope: CompanionScope;
+    readonly note?: string;
+    readonly nextText: string;
+    readonly expectedSha256?: string;
+    readonly bypassDegradationCheck?: boolean;
+  }): Promise<CheckedMemoryWriteResult> {
+    if (Buffer.byteLength(input.nextText, "utf8") > MAX_COMPANION_FILE_BYTES) {
+      throw new Error("Memory file must fit within 64 KiB.");
+    }
+    await this.ensureLeaderHome(input.leaderId);
+    const { relPath } = await this.resolveMemoryRelativePath(input.leaderId, input.scope, input.note);
+    const target = await scopedPath(this.root, relPath);
+    const prefix = join("leaders", validateLeaderId(input.leaderId)) + "/";
+    const shortRel = relPath.startsWith(prefix) ? relPath.slice(prefix.length) : relPath;
+
+    return this.withPathLock(target, async () => {
+      const currentText = await readOptionalUtf8(target);
+      const currentSha256 = sha256Hex(currentText);
+      if (input.expectedSha256 !== undefined && input.expectedSha256 !== currentSha256) {
+        return {
+          status: "conflict" as const,
+          code: "sha256_mismatch" as const,
+          actualSha256: currentSha256,
+        };
+      }
+      const report = evaluateMemoryDegradation(currentText, input.nextText);
+      if (report.degraded && input.bypassDegradationCheck !== true) {
+        return {
+          status: "needs_approval" as const,
+          relativePath: shortRel,
+          report,
+        };
+      }
+      await atomicWriteUtf8(target, input.nextText);
+      return {
+        status: "written" as const,
+        sha256: sha256Hex(input.nextText),
+        relativePath: shortRel,
+      };
+    });
+  }
+
+  async getHomeSnapshot(leader: LeaderRecord): Promise<NavigatorHomeSnapshot> {
+    const leaderDir = await this.ensureLeaderHome(leader.id);
+    const [manifest, soul, crew, privMem] = await Promise.all([
+      this.readFile({ leaderId: leader.id, kind: "navigator_manifest" }),
+      this.readFile({ leaderId: leader.id, kind: "soul" }),
+      this.readFile({ leaderId: leader.id, kind: "crew" }),
+      this.readFile({ leaderId: leader.id, kind: "memory", scope: "private" }),
+    ]);
+    const listMarkdown = async (dirPath: string) => {
+      try {
+        const entries = await readdir(dirPath, { withFileTypes: true });
+        return entries
+          .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+          .map((entry) => entry.name)
+          .sort();
+      } catch {
+        return [];
+      }
+    };
+    const [privateNotes, skills] = await Promise.all([
+      listMarkdown(join(leaderDir, "private", "memory")),
+      listMarkdown(join(leaderDir, "skills")),
+    ]);
+    let groupScopes: string[] = [];
+    try {
+      const groupEntries = await readdir(join(leaderDir, "groups"), { withFileTypes: true });
+      groupScopes = groupEntries
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => `group:${entry.name}`)
+        .sort();
+    } catch {
+      groupScopes = [];
+    }
+    return {
+      leaderId: leader.id,
+      rootDir: leaderDir,
+      navigatorManifest: manifest.content,
+      soul: soul.content,
+      soulSha256: soul.sha256,
+      crew: crew.content,
+      crewSha256: crew.sha256,
+      privateMemory: privMem.content,
+      privateMemorySha256: privMem.sha256,
+      privateNotes,
+      groupScopes,
+      skills,
+    };
+  }
+
+  async buildDesktopPromptContext(input: {
+    readonly leader: LeaderRecord;
+    readonly triggerOrigin: TriggerOrigin;
+    readonly itemsSummaryText?: string;
+    readonly crewSummaryText?: string;
+    readonly pendingInquiriesCount?: number;
+  }): Promise<string> {
+    const [manifest, soul, crew, privMem] = await Promise.all([
+      this.readFile({ leaderId: input.leader.id, kind: "navigator_manifest" }).catch(() => ({ content: "" })),
+      this.readFile({ leaderId: input.leader.id, kind: "soul" }).catch(() => ({ content: "" })),
+      input.triggerOrigin === "im_inbound"
+        ? Promise.resolve({ content: "" })
+        : this.readFile({ leaderId: input.leader.id, kind: "crew", triggerOrigin: input.triggerOrigin }).catch(() => ({ content: "" })),
+      this.readFile({ leaderId: input.leader.id, kind: "memory", scope: "private" }).catch(() => ({ content: "" })),
+    ]);
+
+    const parts: string[] = [
+      `<navigator_home leaderId="${escapePromptSectionXml(input.leader.id)}" triggerOrigin="${input.triggerOrigin}">`,
+    ];
+    if (manifest.content) {
+      parts.push(`<navigator_manifest>\n${escapePromptSectionXml(manifest.content.slice(0, 3000))}\n</navigator_manifest>`);
+    }
+    if (soul.content) {
+      parts.push(`<navigator_soul>\n${escapePromptSectionXml(soul.content.slice(0, 3500))}\n</navigator_soul>`);
+    }
+    if (crew.content && input.triggerOrigin !== "im_inbound") {
+      parts.push(`<navigator_crew_manual>\n${escapePromptSectionXml(crew.content.slice(0, 3500))}\n</navigator_crew_manual>`);
+    }
+    if (privMem.content) {
+      parts.push(`<navigator_private_memory>\n${escapePromptSectionXml(privMem.content.slice(0, 3500))}\n</navigator_private_memory>`);
+    }
+    if (input.itemsSummaryText) {
+      parts.push(`<navigator_items>\n${escapePromptSectionXml(input.itemsSummaryText.slice(0, 2000))}\n</navigator_items>`);
+    }
+    if (input.crewSummaryText) {
+      parts.push(`<navigator_crew_slots>\n${escapePromptSectionXml(input.crewSummaryText.slice(0, 1000))}\n</navigator_crew_slots>`);
+    }
+    if ((input.pendingInquiriesCount ?? 0) > 0) {
+      parts.push(`<navigator_pending_inquiries count="${input.pendingInquiriesCount}" />`);
+    }
+    parts.push("</navigator_home>");
+    const combined = parts.join("\n");
+    return Buffer.byteLength(combined, "utf8") <= MAX_HOME_PROMPT_BYTES
+      ? combined
+      : combined.slice(0, MAX_HOME_PROMPT_BYTES);
+  }
+}

@@ -1,0 +1,517 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import { randomUUID } from "node:crypto";
+import { isRecord } from "./XtworkImBridgeHost.ts";
+import {
+  hashArgs,
+  imError,
+  parseCapabilityTierStrict,
+  parseDispatchProjectIdsStrict,
+  parsePluginToolPolicyStrict,
+  type CapabilityTier,
+  type CompanionScope,
+  type NavigatorPluginToolPolicy,
+} from "./XtworkImSecurity.ts";
+
+export type InquiryKind = "ask" | "offer" | "peer_create" | "crew_dispatch" | "memory_guard";
+export type InquiryStatus = "pending" | "accepted" | "rejected" | "cancelled";
+
+export interface AskOption {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly recommended?: boolean;
+}
+
+export interface AskInquiryPayload {
+  readonly question: string;
+  readonly options: readonly AskOption[];
+  readonly multiSelect: boolean;
+  readonly allowCustomText: boolean;
+}
+
+export interface OfferInquiryPayload {
+  readonly actionType: "create_item" | "update_item" | "dispatch_crew" | "apply_template" | "custom";
+  readonly rationale: string;
+  readonly doneMeans?: string;
+  readonly fields: Record<string, unknown>;
+}
+
+export interface PeerCreateInquiryPayload {
+  readonly name: string;
+  readonly avatar?: string;
+  readonly role: string;
+  readonly templateId?: string;
+  readonly awarenessScope: {
+    readonly kind: "none" | "projects";
+    readonly projectIds: readonly string[];
+  };
+  readonly dispatchProjectIds: readonly string[];
+  readonly capabilityTier: CapabilityTier;
+  readonly pluginToolPolicy?: NavigatorPluginToolPolicy;
+}
+
+export interface CrewDispatchInquiryPayload {
+  readonly crewId: string;
+  readonly projectId: string;
+  readonly projectTitle?: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly itemId?: string;
+}
+
+export interface MemoryGuardInquiryPayload {
+  readonly scope: CompanionScope;
+  readonly note?: string;
+  readonly relativePath: string;
+  readonly previousSha256: string;
+  readonly nextSha256: string;
+  readonly proposedText: string;
+  readonly shrinkRatio: number;
+  readonly previousChars: number;
+  readonly nextChars: number;
+  readonly previousHeadings: number;
+  readonly nextHeadings: number;
+  readonly diffPreview: string;
+}
+
+export type InquiryPayload =
+  | AskInquiryPayload
+  | OfferInquiryPayload
+  | PeerCreateInquiryPayload
+  | CrewDispatchInquiryPayload
+  | MemoryGuardInquiryPayload;
+
+export interface NavigatorInquiryRecord {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly threadId: string;
+  readonly runId: string | null;
+  readonly kind: InquiryKind;
+  readonly status: InquiryStatus;
+  readonly title: string;
+  readonly summary: string;
+  readonly payload: InquiryPayload;
+  readonly payloadHash: string;
+  readonly result: Record<string, unknown> | null;
+  readonly idempotencyKey: string | null;
+  readonly itemId: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly decidedAt: number | null;
+}
+
+export type InquiryDecisionOutcome =
+  | { readonly ok: true; readonly inquiry: NavigatorInquiryRecord }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+type InquiryRow = {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly threadId: string;
+  readonly runId: string | null;
+  readonly kind: string;
+  readonly status: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly payloadJson: string;
+  readonly payloadHash: string;
+  readonly resultJson: string | null;
+  readonly idempotencyKey: string | null;
+  readonly itemId: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly decidedAt: number | null;
+};
+
+function sanitizeInquiryKind(raw: string): InquiryKind {
+  if (
+    raw === "ask" ||
+    raw === "offer" ||
+    raw === "peer_create" ||
+    raw === "crew_dispatch" ||
+    raw === "memory_guard"
+  ) {
+    return raw;
+  }
+  return "offer";
+}
+
+function sanitizeInquiryStatus(raw: string): InquiryStatus {
+  if (raw === "pending" || raw === "accepted" || raw === "rejected" || raw === "cancelled") {
+    return raw;
+  }
+  return "pending";
+}
+
+function rowToInquiry(row: InquiryRow): NavigatorInquiryRecord {
+  let payload: InquiryPayload;
+  try {
+    payload = JSON.parse(row.payloadJson) as InquiryPayload;
+  } catch {
+    payload = { actionType: "custom", rationale: "", fields: {} };
+  }
+  let result: Record<string, unknown> | null = null;
+  if (row.resultJson) {
+    try {
+      const parsed = JSON.parse(row.resultJson);
+      if (isRecord(parsed)) result = parsed;
+    } catch {
+      result = null;
+    }
+  }
+  return {
+    id: row.id,
+    leaderId: row.leaderId,
+    threadId: row.threadId,
+    runId: row.runId,
+    kind: sanitizeInquiryKind(row.kind),
+    status: sanitizeInquiryStatus(row.status),
+    title: row.title,
+    summary: row.summary,
+    payload,
+    payloadHash: row.payloadHash,
+    result,
+    idempotencyKey: row.idempotencyKey,
+    itemId: row.itemId,
+    createdAt: Number(row.createdAt),
+    updatedAt: Number(row.updatedAt),
+    decidedAt: row.decidedAt === null || row.decidedAt === undefined ? null : Number(row.decidedAt),
+  };
+}
+
+export function validateAskPayload(raw: unknown): AskInquiryPayload {
+  if (!isRecord(raw)) throw new Error("Ask inquiry payload must be an object.");
+  const question = typeof raw.question === "string" ? raw.question.trim() : "";
+  if (!question) throw new Error("Ask inquiry requires a non-empty question.");
+  if (!Array.isArray(raw.options) || raw.options.length < 2 || raw.options.length > 8) {
+    throw new Error("Ask inquiry requires between 2 and 8 options.");
+  }
+  const seenIds = new Set<string>();
+  const options: AskOption[] = [];
+  for (const item of raw.options) {
+    if (!isRecord(item)) throw new Error("Each ask option must be an object.");
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const label = typeof item.label === "string" ? item.label.trim() : "";
+    if (!id || !label || seenIds.has(id)) {
+      throw new Error("Each ask option requires a unique non-empty id and label.");
+    }
+    seenIds.add(id);
+    options.push({
+      id,
+      label,
+      ...(typeof item.description === "string" && item.description.trim()
+        ? { description: item.description.trim() }
+        : {}),
+      ...(item.recommended === true ? { recommended: true } : {}),
+    });
+  }
+  return {
+    question,
+    options,
+    multiSelect: raw.multiSelect === true,
+    allowCustomText: raw.allowCustomText !== false,
+  };
+}
+
+export function validateOfferPayload(raw: unknown): OfferInquiryPayload {
+  if (!isRecord(raw)) throw new Error("Offer inquiry payload must be an object.");
+  const actionType =
+    raw.actionType === "create_item" ||
+    raw.actionType === "update_item" ||
+    raw.actionType === "dispatch_crew" ||
+    raw.actionType === "apply_template" ||
+    raw.actionType === "custom"
+      ? raw.actionType
+      : "custom";
+  const rationale = typeof raw.rationale === "string" ? raw.rationale.trim() : "";
+  if (!rationale) throw new Error("Offer inquiry requires a rationale.");
+  const doneMeans =
+    typeof raw.doneMeans === "string" && raw.doneMeans.trim() ? raw.doneMeans.trim() : undefined;
+  const fields = isRecord(raw.fields) ? { ...raw.fields } : {};
+  return {
+    actionType,
+    rationale,
+    ...(doneMeans ? { doneMeans } : {}),
+    fields,
+  };
+}
+
+export function validatePeerCreatePayload(raw: unknown): PeerCreateInquiryPayload {
+  if (!isRecord(raw)) throw new Error("Peer creation payload must be an object.");
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name) throw new Error("Peer Navigator proposal requires a name.");
+  const role = typeof raw.role === "string" ? raw.role.trim() : "";
+  const rawScope = isRecord(raw.awarenessScope) ? raw.awarenessScope : { kind: "none", projectIds: [] };
+  const scopeKind = rawScope.kind === "projects" ? "projects" : "none";
+  const scopeProjects =
+    scopeKind === "projects" && Array.isArray(rawScope.projectIds)
+      ? [...new Set(rawScope.projectIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0))]
+      : [];
+  const dispatchParsed =
+    raw.dispatchProjectIds !== undefined
+      ? parseDispatchProjectIdsStrict(raw.dispatchProjectIds)
+      : { ok: true as const, value: [] as readonly string[] };
+  if (!dispatchParsed.ok) throw new Error(dispatchParsed.error);
+  const tierParsed =
+    raw.capabilityTier !== undefined
+      ? parseCapabilityTierStrict(raw.capabilityTier)
+      : { ok: true as const, value: "propose" as const };
+  if (!tierParsed.ok) throw new Error(tierParsed.error);
+  const pluginParsed =
+    raw.pluginToolPolicy !== undefined ? parsePluginToolPolicyStrict(raw.pluginToolPolicy) : undefined;
+  if (pluginParsed && !pluginParsed.ok) throw new Error(pluginParsed.error);
+  return {
+    name,
+    ...(typeof raw.avatar === "string" && raw.avatar.trim() ? { avatar: raw.avatar.trim() } : {}),
+    role,
+    ...(typeof raw.templateId === "string" && raw.templateId.trim()
+      ? { templateId: raw.templateId.trim() }
+      : {}),
+    awarenessScope: { kind: scopeKind, projectIds: scopeProjects },
+    dispatchProjectIds: dispatchParsed.value,
+    capabilityTier: tierParsed.value,
+    ...(pluginParsed?.ok ? { pluginToolPolicy: pluginParsed.value } : {}),
+  };
+}
+
+export function validateInquiryPayload(kind: InquiryKind, raw: unknown): InquiryPayload {
+  if (kind === "ask") return validateAskPayload(raw);
+  if (kind === "offer") return validateOfferPayload(raw);
+  if (kind === "peer_create") return validatePeerCreatePayload(raw);
+  if (kind === "crew_dispatch") {
+    if (!isRecord(raw) || typeof raw.crewId !== "string" || typeof raw.projectId !== "string") {
+      throw new Error("Crew dispatch inquiry requires crewId and projectId.");
+    }
+    return {
+      crewId: raw.crewId,
+      projectId: raw.projectId,
+      ...(typeof raw.projectTitle === "string" ? { projectTitle: raw.projectTitle } : {}),
+      title: typeof raw.title === "string" ? raw.title : "Crew task",
+      prompt: typeof raw.prompt === "string" ? raw.prompt : "",
+      ...(typeof raw.itemId === "string" ? { itemId: raw.itemId } : {}),
+    };
+  }
+  if (
+    !isRecord(raw) ||
+    typeof raw.relativePath !== "string" ||
+    typeof raw.previousSha256 !== "string" ||
+    typeof raw.nextSha256 !== "string" ||
+    typeof raw.proposedText !== "string"
+  ) {
+    throw new Error("Memory guard inquiry payload is incomplete.");
+  }
+  return raw as unknown as MemoryGuardInquiryPayload;
+}
+
+export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`CREATE TABLE IF NOT EXISTS xtwork_navigator_inquiries (
+    id TEXT PRIMARY KEY,
+    leader_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    run_id TEXT,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    result_json TEXT,
+    idempotency_key TEXT,
+    item_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    decided_at INTEGER
+  )`;
+  yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_inquiries_leader_status
+    ON xtwork_navigator_inquiries(leader_id, status, created_at DESC)`;
+  yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_inquiries_idem
+    ON xtwork_navigator_inquiries(idempotency_key)
+    WHERE idempotency_key IS NOT NULL`;
+
+  const getInquiry = (id: string) =>
+    sql<InquiryRow>`
+      SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
+        kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
+        result_json AS "resultJson", idempotency_key AS "idempotencyKey", item_id AS "itemId",
+        created_at AS "createdAt", updated_at AS "updatedAt", decided_at AS "decidedAt"
+      FROM xtwork_navigator_inquiries WHERE id = ${id} LIMIT 1
+    `.pipe(Effect.map(([row]) => (row ? rowToInquiry(row) : undefined)));
+
+  const listInquiries = (input: {
+    readonly leaderId?: string;
+    readonly statuses?: readonly InquiryStatus[];
+    readonly kinds?: readonly InquiryKind[];
+    readonly limit?: number;
+  }) => {
+    const limit = Math.max(1, Math.min(input.limit ?? 100, 200));
+    return sql<InquiryRow>`
+      SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
+        kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
+        result_json AS "resultJson", idempotency_key AS "idempotencyKey", item_id AS "itemId",
+        created_at AS "createdAt", updated_at AS "updatedAt", decided_at AS "decidedAt"
+      FROM xtwork_navigator_inquiries
+      WHERE ${sql.and([
+        ...(input.leaderId ? [sql`leader_id = ${input.leaderId}`] : []),
+        ...(input.statuses && input.statuses.length > 0 ? [sql.in("status", input.statuses)] : []),
+        ...(input.kinds && input.kinds.length > 0 ? [sql.in("kind", input.kinds)] : []),
+      ])}
+      ORDER BY created_at DESC
+      LIMIT ${limit}
+    `.pipe(Effect.map((rows) => rows.map(rowToInquiry)));
+  };
+
+  const createInquiry = Effect.fnUntraced(function* (input: {
+    readonly leaderId: string;
+    readonly threadId: string;
+    readonly runId?: string | null;
+    readonly kind: InquiryKind;
+    readonly title: string;
+    readonly summary?: string;
+    readonly payload: unknown;
+    readonly idempotencyKey?: string | null;
+    readonly itemId?: string | null;
+  }) {
+    const normalizedPayload = yield* Effect.try({
+      try: () => validateInquiryPayload(input.kind, input.payload),
+      catch: imError,
+    });
+    const payloadJson = JSON.stringify(normalizedPayload);
+    const payloadHash = hashArgs(normalizedPayload);
+    const title = input.title.trim() || input.kind;
+    const summary = (input.summary ?? "").trim();
+    const idempotencyKey =
+      input.idempotencyKey?.trim() ||
+      (input.kind === "peer_create" && input.runId ? `peer_create:${input.runId}` : null);
+    const now = Date.now();
+    const id = `inq-${randomUUID().slice(0, 10)}`;
+
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        if (idempotencyKey) {
+          const [existing] = yield* sql<InquiryRow>`
+            SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
+              kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
+              result_json AS "resultJson", idempotency_key AS "idempotencyKey", item_id AS "itemId",
+              created_at AS "createdAt", updated_at AS "updatedAt", decided_at AS "decidedAt"
+            FROM xtwork_navigator_inquiries WHERE idempotency_key = ${idempotencyKey} LIMIT 1
+          `;
+          if (existing) {
+            if (input.kind === "peer_create" && existing.payloadHash !== payloadHash) {
+              return yield* imError("同一回合最多提议新建 1 个同级领航员，请先确认或忽略现有提案。");
+            }
+            return rowToInquiry(existing);
+          }
+        }
+        yield* sql`
+          INSERT INTO xtwork_navigator_inquiries (
+            id, leader_id, thread_id, run_id, kind, status, title, summary,
+            payload_json, payload_hash, result_json, idempotency_key, item_id, created_at, updated_at, decided_at
+          ) VALUES (
+            ${id}, ${input.leaderId}, ${input.threadId}, ${input.runId ?? null},
+            ${input.kind}, ${"pending"}, ${title}, ${summary},
+            ${payloadJson}, ${payloadHash}, ${null}, ${idempotencyKey}, ${input.itemId ?? null}, ${now}, ${now}, ${null}
+          )
+        `;
+        return (yield* getInquiry(id))!;
+      }),
+    );
+  });
+
+  const decideInquiry = Effect.fnUntraced(function* (input: {
+    readonly id: string;
+    readonly leaderId: string;
+    readonly expectedPayloadHash: string;
+    readonly decision: "accepted" | "rejected";
+    readonly result?: Record<string, unknown>;
+  }) {
+    const now = Date.now();
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const current = yield* getInquiry(input.id);
+        if (!current || current.leaderId !== input.leaderId) {
+          return { ok: false as const, code: "not_found", message: "找不到对应的征询卡片。" };
+        }
+        if (current.status !== "pending") {
+          return { ok: false as const, code: "already_decided", message: "该征询卡片已锁定决策，不可重复提交。" };
+        }
+        if (current.payloadHash !== input.expectedPayloadHash) {
+          return { ok: false as const, code: "hash_mismatch", message: "征询卡片内容快照已过期或不一致。" };
+        }
+
+        const resultObj: Record<string, unknown> = isRecord(input.result) ? { ...input.result } : {};
+        if (input.decision === "accepted" && current.kind === "ask") {
+          const askPayload = current.payload as AskInquiryPayload;
+          const validIds = new Set(askPayload.options.map((opt) => opt.id));
+          const rawSelected = Array.isArray(resultObj.selectedOptionIds)
+            ? resultObj.selectedOptionIds.filter((item): item is string => typeof item === "string")
+            : [];
+          for (const optId of rawSelected) {
+            if (!validIds.has(optId)) {
+              return { ok: false as const, code: "invalid_option", message: `无效的选项标识：${optId}` };
+            }
+          }
+          if (!askPayload.multiSelect && rawSelected.length > 1) {
+            return { ok: false as const, code: "invalid_option", message: "单选题最多只能选择 1 项。" };
+          }
+          const customText = typeof resultObj.customText === "string" ? resultObj.customText.trim() : "";
+          if (customText && !askPayload.allowCustomText) {
+            return { ok: false as const, code: "custom_text_denied", message: "此决策卡不允许自由文本输入。" };
+          }
+          if (rawSelected.length === 0 && !customText) {
+            return { ok: false as const, code: "empty_answer", message: "请至少选择一个选项或填写说明。" };
+          }
+        }
+
+        const resultJson = JSON.stringify({
+          decision: input.decision,
+          ...resultObj,
+          decidedAt: now,
+        });
+        const [updated] = yield* sql<{ readonly id: string }>`
+          UPDATE xtwork_navigator_inquiries
+          SET status = ${input.decision}, result_json = ${resultJson}, updated_at = ${now}, decided_at = ${now}
+          WHERE id = ${input.id} AND leader_id = ${input.leaderId} AND status = 'pending' AND payload_hash = ${input.expectedPayloadHash}
+          RETURNING id
+        `;
+        if (!updated) {
+          return { ok: false as const, code: "already_decided", message: "该征询卡片状态已变更，请刷新。" };
+        }
+        return { ok: true as const, inquiry: (yield* getInquiry(input.id))! };
+      }),
+    );
+  });
+
+  const cancelPendingForLeader = Effect.fnUntraced(function* (leaderId: string) {
+    const now = Date.now();
+    const rows = yield* sql<{ readonly id: string }>`
+      UPDATE xtwork_navigator_inquiries
+      SET status = 'cancelled', updated_at = ${now}, decided_at = ${now}
+      WHERE leader_id = ${leaderId} AND status = 'pending'
+      RETURNING id
+    `;
+    return rows.map((r) => r.id);
+  });
+
+  const countPendingAllLeaders = () =>
+    sql<{ readonly leaderId: string; readonly pendingCount: number }>`
+      SELECT leader_id AS "leaderId", COUNT(*) AS "pendingCount"
+      FROM xtwork_navigator_inquiries
+      WHERE status = 'pending'
+      GROUP BY leader_id
+    `.pipe(Effect.map((rows) => new Map(rows.map((r) => [r.leaderId, Number(r.pendingCount ?? 0)]))));
+
+  return {
+    getInquiry,
+    listInquiries,
+    createInquiry,
+    decideInquiry,
+    cancelPendingForLeader,
+    countPendingAllLeaders,
+  };
+});
+
+export type NavigatorInquiriesStore = Effect.Success<ReturnType<typeof makeNavigatorInquiriesStore>>;

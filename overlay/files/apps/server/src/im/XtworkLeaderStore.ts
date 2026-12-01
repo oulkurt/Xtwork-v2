@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import {
   DEFAULT_IM_DELEGATION_POLICY,
   DEFAULT_LEADER_ID,
+  DEFAULT_PLUGIN_TOOL_POLICY,
   LEADER_ARCHIVED_ERROR,
   LEADER_PAUSED_ERROR,
   extractLeaderIdFromDesktopThread,
@@ -13,10 +14,14 @@ import {
   normalizeExecutionContext,
   protectedExecution,
   resolveTriggerOrigin,
+  sanitizeCapabilityTier,
   sanitizeDispatchProjectIds,
   sanitizeImDelegationPolicy,
+  sanitizePluginToolPolicy,
   type AwarenessScope,
+  type CapabilityTier,
   type ImDelegationPolicy,
+  type NavigatorPluginToolPolicy,
   type TriggerOrigin,
   type TurnExecutionContext,
 } from "./XtworkImSecurity.ts";
@@ -35,6 +40,9 @@ export interface LeaderRecord {
   readonly pinnedThreadId: string | null;
   readonly awarenessScope: AwarenessScope;
   readonly dispatchProjectIds: readonly string[];
+  readonly capabilityTier: CapabilityTier;
+  readonly pluginToolPolicy: NavigatorPluginToolPolicy;
+  readonly templateId: string | null;
   readonly ownerDmDesktopGrants: readonly string[];
   readonly imPolicy: ImDelegationPolicy;
   readonly createdAt: number;
@@ -84,6 +92,9 @@ type LeaderRow = {
   readonly pinnedThreadId: string | null;
   readonly awarenessScopeJson: string;
   readonly dispatchProjectIdsJson?: string | null;
+  readonly capabilityTier?: string | null;
+  readonly pluginToolPolicyJson?: string | null;
+  readonly templateId?: string | null;
   readonly ownerDmGrantsJson: string;
   readonly imPolicyJson?: string | null;
   readonly createdAt: number;
@@ -178,6 +189,15 @@ function parseDispatchProjectIds(raw: string | null | undefined): readonly strin
   }
 }
 
+function parsePluginToolPolicy(raw: string | null | undefined): NavigatorPluginToolPolicy {
+  if (!raw) return DEFAULT_PLUGIN_TOOL_POLICY;
+  try {
+    return sanitizePluginToolPolicy(JSON.parse(raw));
+  } catch {
+    return DEFAULT_PLUGIN_TOOL_POLICY;
+  }
+}
+
 function parseGrants(raw: string | undefined): string[] {
   if (!raw) return [];
   try {
@@ -200,6 +220,7 @@ function parseImPolicy(raw: string | null | undefined): ImDelegationPolicy {
 function rowToLeader(row: LeaderRow): LeaderRecord {
   const status: LeaderStatus =
     row.status === "paused" || row.status === "archived" ? row.status : "active";
+  const defaultTier: CapabilityTier = row.id === DEFAULT_LEADER_ID ? "scoped_dispatch" : "propose";
   return {
     id: row.id,
     name: row.name,
@@ -211,6 +232,9 @@ function rowToLeader(row: LeaderRow): LeaderRecord {
     pinnedThreadId: row.pinnedThreadId,
     awarenessScope: parseAwarenessScope(row.awarenessScopeJson),
     dispatchProjectIds: parseDispatchProjectIds(row.dispatchProjectIdsJson),
+    capabilityTier: sanitizeCapabilityTier(row.capabilityTier, defaultTier),
+    pluginToolPolicy: parsePluginToolPolicy(row.pluginToolPolicyJson),
+    templateId: typeof row.templateId === "string" && row.templateId.length > 0 ? row.templateId : null,
     ownerDmDesktopGrants: parseGrants(row.ownerDmGrantsJson),
     imPolicy: parseImPolicy(row.imPolicyJson),
     createdAt: Number(row.createdAt),
@@ -269,6 +293,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   const defaultImPolicyJson = JSON.stringify(DEFAULT_IM_DELEGATION_POLICY);
+  const defaultPluginPolicyJson = JSON.stringify(DEFAULT_PLUGIN_TOOL_POLICY);
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leaders (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -280,6 +305,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     pinned_thread_id TEXT,
     awareness_scope_json TEXT NOT NULL DEFAULT '{"kind":"none","projectIds":[]}',
     dispatch_project_ids_json TEXT NOT NULL DEFAULT '[]',
+    capability_tier TEXT NOT NULL DEFAULT 'propose',
+    plugin_tool_policy_json TEXT NOT NULL DEFAULT '{"mode":"inherit"}',
+    template_id TEXT,
     owner_dm_grants_json TEXT NOT NULL DEFAULT '[]',
     im_policy_json TEXT NOT NULL DEFAULT '{"ownerDm":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]},"group":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]}}',
     created_at INTEGER NOT NULL,
@@ -303,6 +331,16 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   }
   if (!leaderCols.some((c) => c.name === "dispatch_project_ids_json")) {
     yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN dispatch_project_ids_json TEXT NOT NULL DEFAULT '[]'`;
+  }
+  if (!leaderCols.some((c) => c.name === "capability_tier")) {
+    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN capability_tier TEXT NOT NULL DEFAULT 'propose'`;
+    yield* sql`UPDATE xtwork_leaders SET capability_tier = 'scoped_dispatch' WHERE id = ${DEFAULT_LEADER_ID}`;
+  }
+  if (!leaderCols.some((c) => c.name === "plugin_tool_policy_json")) {
+    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN plugin_tool_policy_json TEXT NOT NULL DEFAULT '{"mode":"inherit"}'`;
+  }
+  if (!leaderCols.some((c) => c.name === "template_id")) {
+    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN template_id TEXT`;
   }
 
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_bindings (
@@ -471,6 +509,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         pinned_thread_id AS "pinnedThreadId",
         awareness_scope_json AS "awarenessScopeJson",
         dispatch_project_ids_json AS "dispatchProjectIdsJson",
+        capability_tier AS "capabilityTier",
+        plugin_tool_policy_json AS "pluginToolPolicyJson",
+        template_id AS "templateId",
         owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
@@ -482,10 +523,10 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     if (existing) return existing;
     const now = Date.now();
     yield* sql`INSERT OR IGNORE INTO xtwork_leaders (
-      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, dispatch_project_ids_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, dispatch_project_ids_json, capability_tier, plugin_tool_policy_json, template_id, owner_dm_grants_json, im_policy_json, created_at, updated_at
     ) VALUES (
       ${DEFAULT_LEADER_ID}, ${"小瞳"}, ${"瞳"}, ${""}, ${"active"}, ${null},
-      ${JSON.stringify(DEFAULT_CHIEF_OF_STAFF_AWARENESS_SCOPE)}, ${"[]"}, ${"[]"}, ${defaultImPolicyJson}, ${now}, ${now}
+      ${JSON.stringify(DEFAULT_CHIEF_OF_STAFF_AWARENESS_SCOPE)}, ${"[]"}, ${"scoped_dispatch"}, ${defaultPluginPolicyJson}, ${"chief_of_staff"}, ${"[]"}, ${defaultImPolicyJson}, ${now}, ${now}
     )`;
     const created = (yield* getLeader(DEFAULT_LEADER_ID))!;
     imPolicyByLeader.set(created.id, created.imPolicy);
@@ -500,6 +541,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       pinned_thread_id AS "pinnedThreadId",
       awareness_scope_json AS "awarenessScopeJson",
       dispatch_project_ids_json AS "dispatchProjectIdsJson",
+      capability_tier AS "capabilityTier",
+      plugin_tool_policy_json AS "pluginToolPolicyJson",
+      template_id AS "templateId",
       owner_dm_grants_json AS "ownerDmGrantsJson",
       im_policy_json AS "imPolicyJson",
       created_at AS "createdAt", updated_at AS "updatedAt"
@@ -515,6 +559,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   const getImPolicySync = (leaderId: string): ImDelegationPolicy =>
     imPolicyByLeader.get(leaderId) ?? DEFAULT_IM_DELEGATION_POLICY;
   const getLeaderSync = (leaderId: string): LeaderRecord | undefined => leaderCacheById.get(leaderId);
+  const findLeaderByIdSync = (leaderId: string): LeaderRecord | undefined => leaderCacheById.get(leaderId);
   const findLeaderByDesktopThreadSync = (threadId: string): LeaderRecord | undefined => {
     for (const leader of leaderCacheById.values()) {
       if (leader.pinnedThreadId === threadId) return leader;
@@ -530,6 +575,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         pinned_thread_id AS "pinnedThreadId",
         awareness_scope_json AS "awarenessScopeJson",
         dispatch_project_ids_json AS "dispatchProjectIdsJson",
+        capability_tier AS "capabilityTier",
+        plugin_tool_policy_json AS "pluginToolPolicyJson",
+        template_id AS "templateId",
         owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
@@ -545,6 +593,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     readonly role?: string;
     readonly awarenessScope?: AwarenessScope;
     readonly dispatchProjectIds?: readonly string[];
+    readonly capabilityTier?: CapabilityTier;
+    readonly pluginToolPolicy?: NavigatorPluginToolPolicy;
+    readonly templateId?: string | null;
     readonly imPolicy?: unknown;
   }) {
     const id = validateLeaderId(input.id ?? `leader-${randomUUID().slice(0, 8)}`);
@@ -554,13 +605,19 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const role = input.role ?? "";
     const scope = input.awarenessScope ?? DEFAULT_NEW_LEADER_AWARENESS_SCOPE;
     const dispatchProjectIds = sanitizeDispatchProjectIds(input.dispatchProjectIds);
+    const capabilityTier = sanitizeCapabilityTier(input.capabilityTier, "propose");
+    const pluginToolPolicy = sanitizePluginToolPolicy(input.pluginToolPolicy);
+    const templateId =
+      typeof input.templateId === "string" && input.templateId.trim().length > 0
+        ? input.templateId.trim()
+        : null;
     const imPolicy = sanitizeImDelegationPolicy(input.imPolicy);
     const now = Date.now();
     yield* sql`INSERT INTO xtwork_leaders (
-      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, dispatch_project_ids_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, dispatch_project_ids_json, capability_tier, plugin_tool_policy_json, template_id, owner_dm_grants_json, im_policy_json, created_at, updated_at
     ) VALUES (
       ${id}, ${name}, ${avatar}, ${role}, ${"active"}, ${null},
-      ${JSON.stringify(scope)}, ${JSON.stringify(dispatchProjectIds)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
+      ${JSON.stringify(scope)}, ${JSON.stringify(dispatchProjectIds)}, ${capabilityTier}, ${JSON.stringify(pluginToolPolicy)}, ${templateId}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
     )`;
     pauseGenerationByLeader.set(id, 0);
     imPolicyByLeader.set(id, imPolicy);
@@ -579,6 +636,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       readonly pinnedThreadId: string | null;
       readonly awarenessScope: AwarenessScope;
       readonly dispatchProjectIds: readonly string[];
+      readonly capabilityTier: CapabilityTier;
+      readonly pluginToolPolicy: NavigatorPluginToolPolicy;
+      readonly templateId: string | null;
       readonly ownerDmDesktopGrants: readonly string[];
       readonly imPolicy: ImDelegationPolicy;
     }>,
@@ -598,6 +658,17 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const updateDispatchProjects = patch.dispatchProjectIds !== undefined ? 1 : 0;
     const sanitizedDispatchProjectsJson =
       updateDispatchProjects === 1 ? JSON.stringify(sanitizeDispatchProjectIds(patch.dispatchProjectIds)) : "[]";
+    const updateCapabilityTier = patch.capabilityTier !== undefined ? 1 : 0;
+    const sanitizedCapabilityTier =
+      updateCapabilityTier === 1 ? sanitizeCapabilityTier(patch.capabilityTier, "propose") : "propose";
+    const updatePluginToolPolicy = patch.pluginToolPolicy !== undefined ? 1 : 0;
+    const sanitizedPluginToolPolicyJson =
+      updatePluginToolPolicy === 1 ? JSON.stringify(sanitizePluginToolPolicy(patch.pluginToolPolicy)) : defaultPluginPolicyJson;
+    const updateTemplateId = patch.templateId !== undefined ? 1 : 0;
+    const sanitizedTemplateId =
+      updateTemplateId === 1 && typeof patch.templateId === "string" && patch.templateId.trim().length > 0
+        ? patch.templateId.trim()
+        : null;
     const updateGrants = patch.ownerDmDesktopGrants !== undefined ? 1 : 0;
     const updateImPolicy = patch.imPolicy !== undefined ? 1 : 0;
     const sanitizedImPolicyJson =
@@ -621,6 +692,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         pinned_thread_id = CASE WHEN ${updatePinned} = 1 THEN ${patch.pinnedThreadId ?? null} ELSE pinned_thread_id END,
         awareness_scope_json = CASE WHEN ${updateScope} = 1 THEN ${JSON.stringify(patch.awarenessScope ?? DEFAULT_NEW_LEADER_AWARENESS_SCOPE)} ELSE awareness_scope_json END,
         dispatch_project_ids_json = CASE WHEN ${updateDispatchProjects} = 1 THEN ${sanitizedDispatchProjectsJson} ELSE dispatch_project_ids_json END,
+        capability_tier = CASE WHEN ${updateCapabilityTier} = 1 THEN ${sanitizedCapabilityTier} ELSE capability_tier END,
+        plugin_tool_policy_json = CASE WHEN ${updatePluginToolPolicy} = 1 THEN ${sanitizedPluginToolPolicyJson} ELSE plugin_tool_policy_json END,
+        template_id = CASE WHEN ${updateTemplateId} = 1 THEN ${sanitizedTemplateId} ELSE template_id END,
         owner_dm_grants_json = CASE WHEN ${updateGrants} = 1 THEN ${JSON.stringify(patch.ownerDmDesktopGrants ?? [])} ELSE owner_dm_grants_json END,
         im_policy_json = CASE WHEN ${updateImPolicy} = 1 THEN ${sanitizedImPolicyJson} ELSE im_policy_json END,
         updated_at = ${now}
@@ -630,6 +704,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         pinned_thread_id AS "pinnedThreadId",
         awareness_scope_json AS "awarenessScopeJson",
         dispatch_project_ids_json AS "dispatchProjectIdsJson",
+        capability_tier AS "capabilityTier",
+        plugin_tool_policy_json AS "pluginToolPolicyJson",
+        template_id AS "templateId",
         owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
@@ -945,6 +1022,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
             pinned_thread_id AS "pinnedThreadId",
             awareness_scope_json AS "awarenessScopeJson",
             dispatch_project_ids_json AS "dispatchProjectIdsJson",
+            capability_tier AS "capabilityTier",
+            plugin_tool_policy_json AS "pluginToolPolicyJson",
+            template_id AS "templateId",
             owner_dm_grants_json AS "ownerDmGrantsJson",
             im_policy_json AS "imPolicyJson",
             created_at AS "createdAt", updated_at AS "updatedAt"
@@ -1395,6 +1475,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     ensureDefaultLeader,
     getLeader,
     getLeaderSync,
+    findLeaderByIdSync,
     findLeaderByDesktopThreadSync,
     getPauseGenerationSync,
     getImPolicySync,

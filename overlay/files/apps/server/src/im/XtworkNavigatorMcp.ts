@@ -1,0 +1,788 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { McpSchema, McpServer, Tool } from "effect/ai";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import type { CrewScheduler } from "./XtworkCrewScheduler.ts";
+import { isRecord, type BridgePayload } from "./XtworkImBridgeHost.ts";
+import {
+  DEFAULT_LEADER_ID,
+  extractLeaderIdFromDesktopThread,
+  isLeaderDesktopThread,
+  type CapabilityTier,
+  type TriggerOrigin,
+} from "./XtworkImSecurity.ts";
+import {
+  findXtworkLeaderByDesktopThread,
+  isProtectedXtworkThread,
+  resolveXtworkRunTriggerOrigin,
+} from "./XtworkImService.ts";
+import type { LeaderStore } from "./XtworkLeaderStore.ts";
+import type { XtworkNavigatorHome } from "./XtworkNavigatorHome.ts";
+import type { InquiryStatus, NavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
+import { sanitizeItemPriority, sanitizeItemStatus, type NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
+import type { NavigatorPatrolService } from "./XtworkNavigatorPatrol.ts";
+import { listNavigatorTemplates } from "./XtworkNavigatorTemplates.ts";
+
+export const BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR: ReadonlySet<string> = new Set([
+  "t3_thread_launch",
+  "create_threads",
+]);
+
+export function isNavigatorToolName(tool: string): boolean {
+  return tool.startsWith("navigator__");
+}
+
+export function navigatorToolAllowed(
+  threadId: string | undefined,
+  tool: string,
+  isProtected: boolean,
+  navigatorReady: boolean,
+  activePinned = true,
+): boolean {
+  if (isProtected || !isLeaderDesktopThread(threadId)) {
+    return !isNavigatorToolName(tool);
+  }
+  if (!navigatorReady || !activePinned) {
+    return !isNavigatorToolName(tool) && !BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(tool);
+  }
+  return !BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(tool);
+}
+
+export interface NavigatorControlPlaneRuntime {
+  readonly leaders: LeaderStore;
+  readonly items: NavigatorItemsStore;
+  readonly inquiries: NavigatorInquiriesStore;
+  readonly home: XtworkNavigatorHome;
+  readonly crewScheduler: CrewScheduler;
+  readonly patrols: NavigatorPatrolService;
+}
+
+let activeControlPlaneRuntime: NavigatorControlPlaneRuntime | undefined;
+
+export function setActiveNavigatorControlPlaneRuntime(
+  runtime: NavigatorControlPlaneRuntime | undefined,
+): void {
+  activeControlPlaneRuntime = runtime;
+}
+
+export function getActiveNavigatorControlPlaneRuntime(): NavigatorControlPlaneRuntime | undefined {
+  return activeControlPlaneRuntime;
+}
+
+const MAX_AUTO_ITEM_FLAGS_PER_RUN = 3;
+const autoItemFlagsByRun = new Map<string, number>();
+
+const schemas = {
+  navigator__items_list: {
+    description: "List tracked Navigator items and their done_means criteria.",
+    readOnly: true,
+    properties: {
+      includeClosed: { type: "boolean" },
+      status: { type: "string", enum: ["open", "in_progress", "waiting_user", "snoozed", "done", "cancelled"] },
+      limit: { type: "number" },
+    },
+    required: [] as const,
+  },
+  navigator__items_get: {
+    description: "Read one Navigator item with links and event history.",
+    readOnly: true,
+    properties: {
+      itemId: { type: "string" },
+      afterSeq: { type: "number" },
+    },
+    required: ["itemId"] as const,
+  },
+  navigator__item_create: {
+    description: "Create a persistent Navigator item with mandatory done_means criteria.",
+    readOnly: false,
+    properties: {
+      title: { type: "string" },
+      doneMeans: { type: "string" },
+      description: { type: "string" },
+      priority: { type: "string", enum: ["low", "normal", "high", "urgent"] },
+      status: { type: "string", enum: ["open", "in_progress", "waiting_user"] },
+    },
+    required: ["title", "doneMeans"] as const,
+  },
+  navigator__item_update: {
+    description: "Update a Navigator item using optimistic expectedVersion CAS.",
+    readOnly: false,
+    properties: {
+      itemId: { type: "string" },
+      expectedVersion: { type: "number" },
+      status: { type: "string", enum: ["open", "in_progress", "waiting_user", "done", "cancelled"] },
+      title: { type: "string" },
+      description: { type: "string" },
+      doneMeans: { type: "string" },
+      priority: { type: "string", enum: ["low", "normal", "high", "urgent"] },
+      note: { type: "string" },
+    },
+    required: ["itemId", "expectedVersion"] as const,
+  },
+  navigator__item_snooze: {
+    description: "Snooze an item until an exact future ISO timestamp or epoch milliseconds.",
+    readOnly: false,
+    properties: {
+      itemId: { type: "string" },
+      expectedVersion: { type: "number" },
+      until: { type: "string" },
+      reason: { type: "string" },
+    },
+    required: ["itemId", "expectedVersion", "until"] as const,
+  },
+  navigator__item_link: {
+    description: "Link an item to a thread, PR, issue, or Crew run.",
+    readOnly: false,
+    properties: {
+      itemId: { type: "string" },
+      linkKind: { type: "string" },
+      targetId: { type: "string" },
+      label: { type: "string" },
+    },
+    required: ["itemId", "linkKind", "targetId"] as const,
+  },
+  navigator__item_flag: {
+    description: "Escalate a finding or anomaly from an auto or desktop turn into Needs You via transactional outbox.",
+    readOnly: false,
+    properties: {
+      itemId: { type: "string" },
+      title: { type: "string" },
+      doneMeans: { type: "string" },
+      summary: { type: "string" },
+    },
+    required: ["summary"] as const,
+  },
+  navigator__home_read: {
+    description: "Read a file inside this Navigator's unified home directory (NAVIGATOR.md, SOUL.md, CREW.md, private memory, or skills).",
+    readOnly: true,
+    properties: {
+      kind: { type: "string", enum: ["navigator_manifest", "soul", "crew", "memory", "skill"] },
+      name: { type: "string" },
+    },
+    required: ["kind"] as const,
+  },
+  navigator__home_write: {
+    description: "Write SOUL.md, CREW.md, memory (with dual-threshold degradation guard), or a skill file. NAVIGATOR.md is read-only.",
+    readOnly: false,
+    properties: {
+      kind: { type: "string", enum: ["soul", "crew", "memory", "skill"] },
+      name: { type: "string" },
+      content: { type: "string" },
+      expectedSha256: { type: "string" },
+    },
+    required: ["kind", "content"] as const,
+  },
+  navigator__inquiries_list: {
+    description: "List pending and decided structured inquiry cards in Needs You.",
+    readOnly: true,
+    properties: {
+      status: { type: "string", enum: ["pending", "accepted", "rejected", "cancelled"] },
+      limit: { type: "number" },
+    },
+    required: [] as const,
+  },
+  navigator__ask: {
+    description: "Present a structured multiple-choice decision card (--ask) in Needs You.",
+    readOnly: false,
+    properties: {
+      title: { type: "string" },
+      question: { type: "string" },
+      options: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            label: { type: "string" },
+            description: { type: "string" },
+            recommended: { type: "boolean" },
+          },
+          required: ["id", "label"],
+        },
+      },
+      multiSelect: { type: "boolean" },
+      allowCustomText: { type: "boolean" },
+      itemId: { type: "string" },
+    },
+    required: ["title", "question", "options"] as const,
+  },
+  navigator__offer: {
+    description: "Present a structured proposal card (--offer) in Needs You with rationale and done_means.",
+    readOnly: false,
+    properties: {
+      title: { type: "string" },
+      actionType: { type: "string", enum: ["create_item", "update_item", "dispatch_crew", "apply_template", "custom"] },
+      rationale: { type: "string" },
+      doneMeans: { type: "string" },
+      fields: { type: "object" },
+      itemId: { type: "string" },
+    },
+    required: ["title", "rationale"] as const,
+  },
+  navigator__propose_peer: {
+    description: "Submit a prefilled confirmation card in Needs You to create one peer Navigator (max 1 proposal per run).",
+    readOnly: false,
+    properties: {
+      name: { type: "string" },
+      avatar: { type: "string" },
+      role: { type: "string" },
+      templateId: { type: "string" },
+      projectIds: { type: "array", items: { type: "string" } },
+      dispatchProjectIds: { type: "array", items: { type: "string" } },
+      capabilityTier: { type: "string", enum: ["observe", "propose", "scoped_dispatch", "full_crew"] },
+    },
+    required: ["name"] as const,
+  },
+  navigator__dispatch_crew: {
+    description: "Schedule or request confirmation for a bounded Crew worker run in an authorized project.",
+    readOnly: false,
+    properties: {
+      projectId: { type: "string" },
+      title: { type: "string" },
+      prompt: { type: "string" },
+      itemId: { type: "string" },
+      clientRequestId: { type: "string" },
+    },
+    required: ["projectId", "title", "prompt"] as const,
+  },
+  navigator__crew_status: {
+    description: "Inspect live 2-slot Crew budget and active or queued Crew runs.",
+    readOnly: true,
+    properties: {
+      limit: { type: "number" },
+    },
+    required: [] as const,
+  },
+  navigator__crew_cancel: {
+    description: "Cancel a queued or running Crew run owned by this Navigator.",
+    readOnly: false,
+    properties: {
+      crewId: { type: "string" },
+      reason: { type: "string" },
+    },
+    required: ["crewId"] as const,
+  },
+  navigator__patrols_list: {
+    description: "List read-only patrols configured for this Navigator.",
+    readOnly: true,
+    properties: {},
+    required: [] as const,
+  },
+  navigator__patrol_trigger: {
+    description: "Trigger a deterministic precheck run for a patrol owned by this Navigator.",
+    readOnly: false,
+    properties: {
+      patrolId: { type: "string" },
+      force: { type: "boolean" },
+    },
+    required: ["patrolId"] as const,
+  },
+  navigator__templates_list: {
+    description: "List the 7 built-in Navigator scenario templates.",
+    readOnly: true,
+    properties: {},
+    required: [] as const,
+  },
+} as const;
+
+export type NavigatorToolName = keyof typeof schemas;
+
+const AUTO_ALLOWED_TOOLS = new Set<string>([
+  ...Object.entries(schemas)
+    .filter(([, def]) => def.readOnly)
+    .map(([name]) => name),
+  "navigator__item_flag",
+]);
+
+function toolResult(value: unknown, isError = false) {
+  return new McpSchema.CallToolResult({
+    isError,
+    content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }],
+    ...(isRecord(value) ? { structuredContent: value } : {}),
+  });
+}
+
+function parseSnoozeUntilMs(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d+$/u.test(trimmed)) return Number(trimmed);
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Number.NaN;
+}
+
+export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")(function* (
+  runtime: NavigatorControlPlaneRuntime,
+  caller: {
+    readonly threadId: string;
+    readonly runId?: string | null | undefined;
+    readonly triggerOrigin: TriggerOrigin;
+    readonly leaderId: string;
+  },
+  name: NavigatorToolName,
+  args: BridgePayload,
+) {
+  if (isProtectedXtworkThread(caller.threadId) || caller.triggerOrigin === "im_inbound") {
+    return toolResult("Navigator control-plane tools are strictly forbidden during IM turns.", true);
+  }
+  if (!isLeaderDesktopThread(caller.threadId)) {
+    return toolResult("Navigator tools are only available inside desktop Navigator threads (xtwork-leader-*).", true);
+  }
+  if (caller.triggerOrigin === "auto" && !AUTO_ALLOWED_TOOLS.has(name)) {
+    return toolResult("Autonomous turns are read-only and may only call read tools or navigator__item_flag.", true);
+  }
+
+  const leader = yield* runtime.leaders.getLeader(caller.leaderId);
+  if (!leader || leader.status === "archived") {
+    return toolResult("Navigator was not found or is archived.", true);
+  }
+
+  switch (name) {
+    case "navigator__items_list": {
+      const status = typeof args.status === "string" ? sanitizeItemStatus(args.status) : undefined;
+      const items = yield* runtime.items.listItems({
+        leaderId: leader.id,
+        ...(status ? { statuses: [status] } : {}),
+        includeClosed: args.includeClosed === true,
+        limit: typeof args.limit === "number" ? args.limit : 50,
+      });
+      return toolResult({ items });
+    }
+    case "navigator__items_get": {
+      const itemId = typeof args.itemId === "string" ? args.itemId : "";
+      const item = yield* runtime.items.getItem(itemId);
+      if (!item || item.leaderId !== leader.id) return toolResult("Item not found.", true);
+      const events = yield* runtime.items.getItemEvents(item.id, {
+        afterSeq: typeof args.afterSeq === "number" ? args.afterSeq : 0,
+      });
+      return toolResult({ item, events });
+    }
+    case "navigator__item_create": {
+      const title = typeof args.title === "string" ? args.title : "";
+      const doneMeans = typeof args.doneMeans === "string" ? args.doneMeans : "";
+      const created = yield* runtime.items
+        .createItem({
+          leaderId: leader.id,
+          title,
+          doneMeans,
+          ...(typeof args.description === "string" ? { description: args.description } : {}),
+          ...(typeof args.priority === "string" ? { priority: sanitizeItemPriority(args.priority) } : {}),
+          ...(typeof args.status === "string" ? { status: sanitizeItemStatus(args.status) } : {}),
+          actorKind: "navigator",
+          actorRunId: caller.runId ?? null,
+          sourceOrigin: caller.triggerOrigin,
+        })
+        .pipe(Effect.result);
+      return created._tag === "Success"
+        ? toolResult({ item: created.success.item, event: created.success.event })
+        : toolResult(created.failure.message, true);
+    }
+    case "navigator__item_update": {
+      const itemId = typeof args.itemId === "string" ? args.itemId : "";
+      const expectedVersion = typeof args.expectedVersion === "number" ? args.expectedVersion : -1;
+      const outcome = yield* runtime.items.updateItem({
+        itemId,
+        leaderId: leader.id,
+        expectedVersion,
+        patch: {
+          ...(typeof args.title === "string" ? { title: args.title } : {}),
+          ...(typeof args.description === "string" ? { description: args.description } : {}),
+          ...(typeof args.doneMeans === "string" ? { doneMeans: args.doneMeans } : {}),
+          ...(typeof args.status === "string" ? { status: sanitizeItemStatus(args.status) } : {}),
+          ...(typeof args.priority === "string" ? { priority: sanitizeItemPriority(args.priority) } : {}),
+        },
+        ...(typeof args.note === "string" ? { note: args.note } : {}),
+        actorKind: "navigator",
+        actorRunId: caller.runId ?? null,
+      });
+      return outcome.ok
+        ? toolResult({ item: outcome.item, event: outcome.event })
+        : toolResult(JSON.stringify(outcome), true);
+    }
+    case "navigator__item_snooze": {
+      const itemId = typeof args.itemId === "string" ? args.itemId : "";
+      const expectedVersion = typeof args.expectedVersion === "number" ? args.expectedVersion : -1;
+      const snoozedUntil = parseSnoozeUntilMs(args.until);
+      const outcome = yield* runtime.items.snoozeItem({
+        itemId,
+        leaderId: leader.id,
+        expectedVersion,
+        snoozedUntil,
+        ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+        actorKind: "navigator",
+        actorRunId: caller.runId ?? null,
+      });
+      return outcome.ok
+        ? toolResult({ item: outcome.item, event: outcome.event })
+        : toolResult(JSON.stringify(outcome), true);
+    }
+    case "navigator__item_link": {
+      const itemId = typeof args.itemId === "string" ? args.itemId : "";
+      const linkKind = typeof args.linkKind === "string" ? args.linkKind : "";
+      const targetId = typeof args.targetId === "string" ? args.targetId : "";
+      const updated = yield* runtime.items
+        .addItemLink({
+          itemId,
+          leaderId: leader.id,
+          linkKind,
+          targetId,
+          ...(typeof args.label === "string" ? { label: args.label } : {}),
+          actorKind: "navigator",
+          actorRunId: caller.runId ?? null,
+        })
+        .pipe(Effect.result);
+      return updated._tag === "Success"
+        ? toolResult({ item: updated.success })
+        : toolResult(updated.failure.message, true);
+    }
+    case "navigator__item_flag": {
+      const runKey = caller.runId ?? `${caller.threadId}:no-run`;
+      const used = autoItemFlagsByRun.get(runKey) ?? 0;
+      if (caller.triggerOrigin === "auto" && used >= MAX_AUTO_ITEM_FLAGS_PER_RUN) {
+        return toolResult("Autonomous turn reached the maximum of 3 item flags per turn.", true);
+      }
+      const summary = typeof args.summary === "string" ? args.summary.trim() : "";
+      if (!summary) return toolResult("Summary is required.", true);
+      const flagged = yield* runtime.items.appendFlagEvent({
+        leaderId: leader.id,
+        ...(typeof args.itemId === "string" && args.itemId ? { itemId: args.itemId } : {}),
+        ...(typeof args.title === "string" && args.title ? { title: args.title } : {}),
+        ...(typeof args.doneMeans === "string" && args.doneMeans ? { doneMeans: args.doneMeans } : {}),
+        summary,
+        actorKind: caller.triggerOrigin === "auto" ? "auto" : "navigator",
+        actorRunId: caller.runId ?? null,
+        mail: "owed",
+      });
+      if (!flagged) return toolResult("Target item was not found.", true);
+      if (caller.triggerOrigin === "auto") {
+        autoItemFlagsByRun.set(runKey, used + 1);
+      }
+      return toolResult({ item: flagged.item, event: flagged.event });
+    }
+    case "navigator__home_read": {
+      const kind = args.kind;
+      if (
+        kind !== "navigator_manifest" &&
+        kind !== "soul" &&
+        kind !== "crew" &&
+        kind !== "memory" &&
+        kind !== "skill"
+      ) {
+        return toolResult("Invalid home file kind.", true);
+      }
+      const res = yield* Effect.tryPromise(() =>
+        runtime.home.readFile({
+          leaderId: leader.id,
+          kind,
+          scope: "private",
+          ...(typeof args.name === "string" && args.name ? { name: args.name } : {}),
+          triggerOrigin: caller.triggerOrigin,
+        }),
+      ).pipe(Effect.result);
+      return res._tag === "Success"
+        ? toolResult(res.success)
+        : toolResult(res.failure instanceof Error ? res.failure.message : "Failed to read file.", true);
+    }
+    case "navigator__home_write": {
+      const kind = args.kind;
+      const content = typeof args.content === "string" ? args.content : "";
+      if (kind !== "soul" && kind !== "crew" && kind !== "memory" && kind !== "skill") {
+        return toolResult("Invalid or read-only home file kind.", true);
+      }
+      if (kind === "memory") {
+        const note = typeof args.name === "string" && args.name.trim() ? args.name.trim() : undefined;
+        const checked = yield* Effect.tryPromise(() =>
+          runtime.home.writeMemoryChecked({
+            leaderId: leader.id,
+            scope: "private",
+            ...(note ? { note } : {}),
+            nextText: content,
+            ...(typeof args.expectedSha256 === "string" ? { expectedSha256: args.expectedSha256 } : {}),
+          }),
+        ).pipe(Effect.result);
+        if (checked._tag === "Failure") {
+          return toolResult(checked.failure instanceof Error ? checked.failure.message : "Memory write failed.", true);
+        }
+        if (checked.success.status === "conflict") {
+          return toolResult(JSON.stringify(checked.success), true);
+        }
+        if (checked.success.status === "needs_approval") {
+          const { report, relativePath } = checked.success;
+          const inquiry = yield* runtime.inquiries.createInquiry({
+            leaderId: leader.id,
+            threadId: caller.threadId,
+            runId: caller.runId ?? null,
+            kind: "memory_guard",
+            title: `记忆大删减确认：${relativePath}`,
+            summary: `字符变化 ${report.previousChars} -> ${report.nextChars}（删减 ${(report.shrinkRatio * 100).toFixed(0)}%），标题减少 ${report.headingDrop} 个。`,
+            payload: {
+              scope: "private",
+              ...(note ? { note } : {}),
+              relativePath,
+              previousSha256: report.previousSha256,
+              nextSha256: report.nextSha256,
+              proposedText: content,
+              shrinkRatio: report.shrinkRatio,
+              previousChars: report.previousChars,
+              nextChars: report.nextChars,
+              previousHeadings: report.previousHeadings,
+              nextHeadings: report.nextHeadings,
+              diffPreview: report.diffPreview,
+            },
+          });
+          return toolResult({
+            status: "pending_approval",
+            inquiryId: inquiry.id,
+            report,
+          });
+        }
+        return toolResult(checked.success);
+      }
+      const written = yield* Effect.tryPromise(() =>
+        runtime.home.writeStaticFile({
+          leaderId: leader.id,
+          kind,
+          ...(typeof args.name === "string" && args.name ? { name: args.name } : {}),
+          content,
+        }),
+      ).pipe(Effect.result);
+      if (written._tag === "Failure") {
+        return toolResult(written.failure instanceof Error ? written.failure.message : "Failed to write file.", true);
+      }
+      if (kind === "soul") {
+        yield* runtime.leaders.updateLeader(leader.id, { role: content }).pipe(Effect.ignore);
+      }
+      return toolResult(written.success);
+    }
+    case "navigator__inquiries_list": {
+      const status: readonly InquiryStatus[] | undefined =
+        args.status === "pending" ||
+        args.status === "accepted" ||
+        args.status === "rejected" ||
+        args.status === "cancelled"
+          ? [args.status]
+          : undefined;
+      const inquiries = yield* runtime.inquiries.listInquiries({
+        leaderId: leader.id,
+        ...(status ? { statuses: status } : {}),
+        limit: typeof args.limit === "number" ? args.limit : 50,
+      });
+      return toolResult({ inquiries });
+    }
+    case "navigator__ask": {
+      const title = typeof args.title === "string" ? args.title : "请做决定";
+      const inquiry = yield* runtime.inquiries
+        .createInquiry({
+          leaderId: leader.id,
+          threadId: caller.threadId,
+          runId: caller.runId ?? null,
+          kind: "ask",
+          title,
+          summary: typeof args.question === "string" ? args.question : "",
+          payload: {
+            question: args.question,
+            options: args.options,
+            multiSelect: args.multiSelect === true,
+            allowCustomText: args.allowCustomText !== false,
+          },
+          ...(typeof args.itemId === "string" ? { itemId: args.itemId } : {}),
+        })
+        .pipe(Effect.result);
+      return inquiry._tag === "Success"
+        ? toolResult({ inquiry: inquiry.success })
+        : toolResult(inquiry.failure.message, true);
+    }
+    case "navigator__offer": {
+      const title = typeof args.title === "string" ? args.title : "提议操作";
+      const inquiry = yield* runtime.inquiries
+        .createInquiry({
+          leaderId: leader.id,
+          threadId: caller.threadId,
+          runId: caller.runId ?? null,
+          kind: "offer",
+          title,
+          summary: typeof args.rationale === "string" ? args.rationale : "",
+          payload: {
+            actionType: args.actionType ?? "custom",
+            rationale: args.rationale,
+            ...(typeof args.doneMeans === "string" ? { doneMeans: args.doneMeans } : {}),
+            fields: isRecord(args.fields) ? args.fields : {},
+          },
+          ...(typeof args.itemId === "string" ? { itemId: args.itemId } : {}),
+        })
+        .pipe(Effect.result);
+      return inquiry._tag === "Success"
+        ? toolResult({ inquiry: inquiry.success })
+        : toolResult(inquiry.failure.message, true);
+    }
+    case "navigator__propose_peer": {
+      const nameVal = typeof args.name === "string" ? args.name.trim() : "";
+      const projectIds = Array.isArray(args.projectIds)
+        ? args.projectIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        : [];
+      const dispatchProjectIds = Array.isArray(args.dispatchProjectIds)
+        ? args.dispatchProjectIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        : [];
+      const capabilityTier: CapabilityTier =
+        args.capabilityTier === "observe" ||
+        args.capabilityTier === "propose" ||
+        args.capabilityTier === "scoped_dispatch" ||
+        args.capabilityTier === "full_crew"
+          ? args.capabilityTier
+          : "propose";
+      const inquiry = yield* runtime.inquiries
+        .createInquiry({
+          leaderId: leader.id,
+          threadId: caller.threadId,
+          runId: caller.runId ?? null,
+          kind: "peer_create",
+          title: `提议新建领航员：${nameVal || "新领航员"}`,
+          summary: typeof args.role === "string" ? args.role : "等待桌面确认建员参数",
+          payload: {
+            name: nameVal,
+            ...(typeof args.avatar === "string" ? { avatar: args.avatar } : {}),
+            role: typeof args.role === "string" ? args.role : "",
+            ...(typeof args.templateId === "string" ? { templateId: args.templateId } : {}),
+            awarenessScope:
+              projectIds.length > 0
+                ? { kind: "projects", projectIds }
+                : { kind: "none", projectIds: [] },
+            dispatchProjectIds,
+            capabilityTier,
+          },
+        })
+        .pipe(Effect.result);
+      return inquiry._tag === "Success"
+        ? toolResult({ inquiry: inquiry.success })
+        : toolResult(inquiry.failure.message, true);
+    }
+    case "navigator__dispatch_crew": {
+      const projectId = typeof args.projectId === "string" ? args.projectId : "";
+      const title = typeof args.title === "string" ? args.title : "";
+      const prompt = typeof args.prompt === "string" ? args.prompt : "";
+      const clientRequestId =
+        typeof args.clientRequestId === "string" && args.clientRequestId.trim()
+          ? args.clientRequestId.trim()
+          : `${caller.threadId}:${caller.runId ?? "manual"}:${projectId}:${title}`;
+      const dispatched = yield* runtime.crewScheduler
+        .requestCrewDispatch({
+          leaderId: leader.id,
+          projectId,
+          title,
+          prompt,
+          ...(typeof args.itemId === "string" ? { itemId: args.itemId } : {}),
+          parentThreadId: caller.threadId,
+          parentRunId: caller.runId ?? null,
+          clientRequestId,
+          callerOrigin: caller.triggerOrigin,
+        })
+        .pipe(Effect.result);
+      return dispatched._tag === "Success"
+        ? toolResult(dispatched.success)
+        : toolResult(dispatched.failure instanceof Error ? dispatched.failure.message : "Crew dispatch failed.", true);
+    }
+    case "navigator__crew_status": {
+      const budget = yield* runtime.crewScheduler.getSlotBudget();
+      const crews = yield* runtime.crewScheduler.listCrews({
+        leaderId: leader.id,
+        limit: typeof args.limit === "number" ? args.limit : 25,
+      });
+      return toolResult({ budget, crews });
+    }
+    case "navigator__crew_cancel": {
+      const crewId = typeof args.crewId === "string" ? args.crewId : "";
+      const cancelled = yield* runtime.crewScheduler
+        .cancelCrew({
+          crewId,
+          leaderId: leader.id,
+          ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+        })
+        .pipe(Effect.result);
+      return cancelled._tag === "Success"
+        ? toolResult({ crew: cancelled.success })
+        : toolResult(cancelled.failure instanceof Error ? cancelled.failure.message : "Cancel failed.", true);
+    }
+    case "navigator__patrols_list": {
+      const patrols = yield* runtime.patrols.listPatrols(leader.id);
+      return toolResult({ patrols });
+    }
+    case "navigator__patrol_trigger": {
+      const patrolId = typeof args.patrolId === "string" ? args.patrolId : "";
+      const run = yield* runtime.patrols
+        .runPatrolNow(patrolId, leader.id, { force: args.force === true })
+        .pipe(Effect.result);
+      return run._tag === "Success"
+        ? toolResult({ run: run.success })
+        : toolResult(run.failure instanceof Error ? run.failure.message : "Patrol trigger failed.", true);
+    }
+    case "navigator__templates_list": {
+      return toolResult({ templates: listNavigatorTemplates() });
+    }
+  }
+});
+
+export const layer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    for (const [toolName, def] of Object.entries(schemas) as Array<
+      [NavigatorToolName, (typeof schemas)[NavigatorToolName]]
+    >) {
+      yield* server.addTool({
+        tool: new McpSchema.Tool({
+          name: toolName,
+          title: toolName,
+          description: def.description,
+          inputSchema: {
+            type: "object",
+            properties: def.properties as Record<string, unknown>,
+            required: [...def.required],
+            additionalProperties: false,
+          },
+          ...(def.readOnly ? { annotations: { readOnlyHint: true } } : {}),
+        }),
+        annotations: def.readOnly
+          ? Context.add(Context.empty(), Tool.Readonly, true)
+          : Context.empty(),
+        handle: (input) =>
+          Effect.withFiber((fiber) => {
+            const invocation = Option.getOrUndefined(
+              Context.getOption(fiber.context, McpInvocationContext.McpInvocationContext),
+            );
+            const threadId = invocation?.thread?.threadId;
+            const runId = invocation?.thread?.runId;
+            if (!threadId) {
+              return Effect.succeed(toolResult("Navigator tools require an active Navigator desktop thread.", true));
+            }
+            const runtime = getActiveNavigatorControlPlaneRuntime();
+            if (!runtime) {
+              return Effect.succeed(toolResult("Navigator control plane is unavailable.", true));
+            }
+            const leader =
+              findXtworkLeaderByDesktopThread(threadId) ??
+              runtime.leaders.findLeaderByDesktopThreadSync(threadId);
+            const leaderId =
+              leader?.id ?? extractLeaderIdFromDesktopThread(threadId) ?? DEFAULT_LEADER_ID;
+            const triggerOrigin =
+              resolveXtworkRunTriggerOrigin(threadId, runId) ?? "desktop_user";
+            return runNavigatorTool(
+              runtime,
+              { threadId, ...(runId !== undefined ? { runId } : {}), triggerOrigin, leaderId },
+              toolName,
+              isRecord(input) ? input : {},
+            ).pipe(
+              Effect.catch((err) =>
+                Effect.succeed(
+                  toolResult(err instanceof Error ? err.message : "Navigator tool execution failed.", true),
+                ),
+              ),
+            );
+          }),
+      });
+    }
+  }),
+);

@@ -1,0 +1,262 @@
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index 1082b47e..53b01361 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -94,7 +94,9 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
+ import { MCP_HTTP_PATH } from "../httpCors.ts";
+ import { requestUrl } from "../requestUrl.ts";
+ import * as XtworkImMcp from "../im/XtworkImMcp.ts";
+-import { isProtectedXtworkThread, XtworkIm } from "../im/XtworkImService.ts";
++import { isLeaderDesktopThread } from "../im/XtworkImSecurity.ts";
++import { findXtworkLeaderByDesktopThread, isProtectedXtworkThread, XtworkIm } from "../im/XtworkImService.ts";
++import * as XtworkNavigatorMcp from "../im/XtworkNavigatorMcp.ts";
+ import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
+ import { isPluginToolName } from "./XtworkPluginHost.ts";
+ 
+@@ -1405,13 +1407,26 @@ export const layerTools = Layer.mergeAll(
+   XtworkPluginMcp.layer,
+   XtworkPluginMcp.visibilityLayer,
+   XtworkImMcp.layer,
++  XtworkNavigatorMcp.layer,
+   McpServer.visibility(({ method, target }) =>
+     Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+       Effect.map((scope) => {
+         const invocation = Option.getOrUndefined(scope);
+         const threadId = invocation?.thread?.threadId;
+         const isProtected = isProtectedXtworkThread(threadId);
+-        return method.startsWith("tools/") && !XtworkImMcp.imToolAllowed(threadId, target, method === "tools/list", isProtected)
++        if (method.startsWith("tools/") && !XtworkImMcp.imToolAllowed(threadId, target, method === "tools/list", isProtected)) {
++          return false;
++        }
++        const navigatorReady = XtworkNavigatorMcp.getActiveNavigatorControlPlaneRuntime() !== undefined;
++        let activePinned = true;
++        if (navigatorReady && threadId && !isProtected && isLeaderDesktopThread(threadId)) {
++          const ownerLeader = findXtworkLeaderByDesktopThread(threadId);
++          activePinned =
++            ownerLeader !== undefined &&
++            ownerLeader.status === "active" &&
++            (ownerLeader.pinnedThreadId === null || ownerLeader.pinnedThreadId === threadId);
++        }
++        return method.startsWith("tools/") && !XtworkNavigatorMcp.navigatorToolAllowed(threadId, target, isProtected, navigatorReady, activePinned)
+           ? false
+           : true;
+       }),
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
+index 3035ff73..613e8bfd 100644
+--- a/apps/server/src/mcp/OrchestratorMcpService.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.ts
+@@ -90,6 +90,10 @@ import * as Ref from "effect/Ref";
+ import * as Schema from "effect/Schema";
+ import * as Stream from "effect/Stream";
+ 
++import {
++  checkNavigatorDelegationAllowedHook,
++  withCrewAutoDelegationHook,
++} from "../im/XtworkCrewScheduler.ts";
+ import { isLeaderDesktopThread } from "../im/XtworkImSecurity.ts";
+ import {
+   assertNavigatorProjectAccess,
+@@ -2746,6 +2750,17 @@ const make = Effect.gen(function* () {
+           message: imDelegationBlock.message,
+         });
+       }
++      const navigatorDelegationGate = yield* checkNavigatorDelegationAllowedHook(
++        callerScope.thread?.threadId,
++        callerScope.thread?.runId,
++      );
++      if (!navigatorDelegationGate.allowed) {
++        return yield* new OrchestratorMcpFailure({
++          code: "capability_denied",
++          blocked: true,
++          message: navigatorDelegationGate.message,
++        });
++      }
+       const environmentId =
+         input.target === undefined
+           ? undefined
+@@ -2893,10 +2908,20 @@ const make = Effect.gen(function* () {
+         yield* requireCapability(callerScope);
+         const scope = yield* requireThreadScope(callerScope, "delegate_task");
+         // The task's child runs as an ordinary thread there; this thread keeps the task.
+-        const { taskId } = yield* remoteDelegation.delegate(scope, {
+-          ...input,
+-          target: { ...input.target, environmentId },
+-        });
++        const { taskId } = yield* withCrewAutoDelegationHook(
++          scope.thread.threadId,
++          scope.thread.runId,
++          remoteDelegation.delegate(scope, {
++            ...input,
++            target: { ...input.target, environmentId },
++          }),
++          (message) =>
++            new OrchestratorMcpFailure({
++              code: "capability_denied",
++              blocked: true,
++              message,
++            }),
++        );
+         return yield* input.mode === "wait"
+           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
+           : readTask(scope, taskId, false, true);
+@@ -3127,7 +3151,7 @@ const make = Effect.gen(function* () {
+       // ThreadManagementService.dispatch is the chokepoint for this command
+       // type's own enablement check, using the same command id and its
+       // receipt-replay exemption, so no separate assert runs here.
+-      const result = yield* threadManagement
++      const dispatchLocalDelegation = threadManagement
+         .dispatch({
+           type: "delegated_task.request",
+           createdBy: "agent",
+@@ -3157,6 +3181,21 @@ const make = Effect.gen(function* () {
+                 ),
+           ),
+         );
++      const result = yield* (
++        isRetryOfAcceptedDelegation
++          ? dispatchLocalDelegation
++          : withCrewAutoDelegationHook(
++              scope.thread.threadId,
++              parentRun.id,
++              dispatchLocalDelegation,
++              (message) =>
++                new OrchestratorMcpFailure({
++                  code: "capability_denied",
++                  blocked: true,
++                  message,
++                }),
++            )
++      );
+       const taskEvent = result.storedEvents.find(
+         (stored) =>
+           stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+index c7c45464..f894151b 100644
+--- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -4,6 +4,7 @@ import {
+   recordXtworkNativeThreadPolicy,
+   resolveXtworkProviderPolicy,
+ } from "../im/XtworkImService.ts";
++import { loadNavigatorHomeContextHook } from "../im/XtworkNavigatorHome.ts";
+ import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+ import {
+   buildCodingAgentDelegationInstructions,
+@@ -1074,6 +1075,16 @@ export const layer: Layer.Layer<
+           workspaceKind: workspaceCheck.workspaceKind,
+         });
+       });
++      const navigatorHomeContext =
++        goalCommand ||
++        isCompactionCommandMessage(providerMessage) ||
++        (manualResume && unsentResumeMessage === undefined)
++          ? ""
++          : yield* loadNavigatorHomeContextHook(
++              projection.thread.id,
++              run.id,
++              providerMessage.id,
++            );
+       const tokenCap = yield* handoffTokenCapConfig.pipe(
+         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
+       );
+@@ -2036,6 +2047,7 @@ export const layer: Layer.Layer<
+             sideChatContext,
+             restartNote,
+             codingAgentInstructions,
++            navigatorHomeContext,
+           ]
+             .filter((part) => part !== "")
+             .join("\n\n");
+@@ -2129,6 +2141,7 @@ export const layer: Layer.Layer<
+         sideChatHandoff === undefined &&
+         restartNote === "" &&
+         codingAgentInstructions === "" &&
++        navigatorHomeContext === "" &&
+         !noteContinuation
+           ? session
+           : makeDeliverySession(session, startWithHandoffs);
+diff --git a/apps/server/src/peer/PeerMcpClient.ts b/apps/server/src/peer/PeerMcpClient.ts
+index 8c438ad7..a060fcc0 100644
+--- a/apps/server/src/peer/PeerMcpClient.ts
++++ b/apps/server/src/peer/PeerMcpClient.ts
+@@ -9,6 +9,7 @@ import {
+ import * as Context from "effect/Context";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
+ import * as Ref from "effect/Ref";
+ import * as Result from "effect/Result";
+ import * as Schema from "effect/Schema";
+@@ -16,6 +17,7 @@ import * as HttpBody from "effect/http/HttpBody";
+ import * as HttpClient from "effect/http/HttpClient";
+ import * as HttpClientRequest from "effect/http/HttpClientRequest";
+ 
++import { RemoteLaunchDispatchTracker } from "../im/XtworkCrewScheduler.ts";
+ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+ import * as PeerLinks from "./PeerLinks.ts";
+ 
+@@ -210,6 +212,12 @@ const make = Effect.gen(function* () {
+       if (existing === undefined) {
+         yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, sessionId));
+       }
++      if (input.tool === "t3_thread_launch") {
++        const dispatchTracker = yield* Effect.serviceOption(RemoteLaunchDispatchTracker);
++        if (Option.isSome(dispatchTracker)) {
++          dispatchTracker.value.markDispatched();
++        }
++      }
+       let response = yield* callOnce(sessionId);
+       if (response.status === 404) {
+         const renewed = yield* openSession(resolved.url, resolved.token, limitHeader);
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 84bb4fa6..7e6e9dab 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -397,14 +397,28 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+   const isNavigatorDesktop =
+     !imSession && process.env.T3CODE_THREAD_ID?.startsWith("xtwork-leader-") === true;
+ 
++  const isBridgeRegisteredTool = (name: string) => {
++    const extensionPath = env(EXTENSION_PATH_ENV);
++    return (
++      extensionPath !== undefined &&
++      typeof pi.getAllTools === "function" &&
++      pi.getAllTools().some(
++        (tool) =>
++          tool.name === name &&
++          typeof tool.sourceInfo?.path === "string" &&
++          NodePath.resolve(tool.sourceInfo.path) === NodePath.resolve(extensionPath),
++      )
++    );
++  };
++  const isNavigatorMcpTool = (name: string) =>
++    isBridgeRegisteredTool(name) && /^mcp__t3[-_]code__navigator__[a-z0-9_]+$/u.test(name);
++  const isNavigatorItemFlagTool = (name: string) =>
++    isBridgeRegisteredTool(name) && /^mcp__t3[-_]code__navigator__item_flag$/u.test(name);
++
+   pi.on("tool_call", async (event, ctx) => {
+     if (imSession) {
+       if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
+-      const extensionPath = env(EXTENSION_PATH_ENV);
+-      const isBridgeTool = extensionPath !== undefined && typeof pi.getAllTools === "function" &&
+-        pi.getAllTools().some((tool) => tool.name === event.toolName &&
+-          typeof tool.sourceInfo?.path === "string" &&
+-          NodePath.resolve(tool.sourceInfo.path) === NodePath.resolve(extensionPath));
++      const isBridgeTool = isBridgeRegisteredTool(event.toolName);
+       const toolName = isBridgeTool
+         ? catalog.find((tool) => ["mcp__t3-code__", "mcp__t3_code__"].some(
+           (prefix) => event.toolName === prefix + tool.name))?.name
+@@ -425,11 +439,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+       (event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) ||
+       isReadOnlyMcpTool(event.toolName);
+     if (isAutoTurn) {
+-      if (isReadOnlyTool) return;
++      if (isReadOnlyTool || isNavigatorItemFlagTool(event.toolName)) return;
+       return { block: true, reason: "Autonomous runs are read-only; mutations require desktop user confirmation." };
+     }
+     if (isNavigatorDesktop) {
+-      if (isReadOnlyTool) return;
++      if (isReadOnlyTool || isNavigatorMcpTool(event.toolName)) return;
+     } else {
+       const mode = runtimeMode();
+       if (mode === "full-access") return;

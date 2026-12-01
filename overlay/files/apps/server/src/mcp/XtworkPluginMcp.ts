@@ -11,10 +11,18 @@ import { McpSchema, McpServer, Tool } from "effect/ai";
 import { HttpServerRequest } from "effect/http";
 import {
   desktopContext,
+  isLeaderDesktopThread,
+  isNavigatorPluginToolAllowed,
   pluginNeedsApproval,
   type CompanionScope,
 } from "../im/XtworkImSecurity.ts";
-import { isProtectedXtworkThread, XtworkIm } from "../im/XtworkImService.ts";
+import {
+  findXtworkLeaderByDesktopThread,
+  findXtworkLeaderById,
+  isProtectedXtworkThread,
+  resolveXtworkRunTriggerOrigin,
+  XtworkIm,
+} from "../im/XtworkImService.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { isPluginToolName, isRecord, type PluginTool } from "./XtworkPluginHost.ts";
 import {
@@ -114,11 +122,41 @@ export const visibilityLayer = McpServer.visibility(
     const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
     const activeTools = getActivePluginTools(plugins);
     return ({ target }: McpServer.MiddlewareOptions) =>
-      Effect.succeed(
-        isPluginToolName(target) && target !== "app__current_time" && !target.startsWith("im__")
-          ? activeTools.has(target)
-          : true,
-      );
+      Effect.gen(function* () {
+        if (
+          !isPluginToolName(target) ||
+          target === "app__current_time" ||
+          target.startsWith("im__") ||
+          target.startsWith("navigator__")
+        ) {
+          return true;
+        }
+        const tool = activeTools.get(target);
+        if (!tool) return false;
+        const invocation = Option.getOrUndefined(
+          yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+        );
+        const threadId = invocation?.thread?.threadId;
+        if (!threadId) return true;
+        const execution = invocation?.imExecution;
+        const protectedThread = isProtectedXtworkThread(threadId);
+        const leader = execution?.context.leaderId
+          ? findXtworkLeaderById(execution.context.leaderId)
+          : !protectedThread && isLeaderDesktopThread(threadId)
+            ? findXtworkLeaderByDesktopThread(threadId)
+            : undefined;
+        if (!leader) return true;
+        const triggerOrigin = execution
+          ? "im_inbound"
+          : (resolveXtworkRunTriggerOrigin(threadId, invocation?.thread?.runId) ?? "desktop_user");
+        return isNavigatorPluginToolAllowed({
+          policy: leader.pluginToolPolicy,
+          capabilityTier: leader.capabilityTier,
+          triggerOrigin,
+          toolName: target,
+          readOnly: isReadOnlyPluginTool(tool),
+        });
+      });
   }),
   { global: true },
 );
@@ -217,6 +255,30 @@ export const layer = Layer.effectDiscard(
               const execution = invocation?.imExecution;
               if (isProtectedXtworkThread(thread.threadId) && !execution) {
                 return Effect.succeed(toolError("No active IM turn was found."));
+              }
+              const protectedThread = isProtectedXtworkThread(thread.threadId);
+              const leader = execution?.context.leaderId
+                ? findXtworkLeaderById(execution.context.leaderId)
+                : !protectedThread && isLeaderDesktopThread(thread.threadId)
+                  ? findXtworkLeaderByDesktopThread(thread.threadId)
+                  : undefined;
+              if (leader) {
+                const triggerOrigin = execution
+                  ? "im_inbound"
+                  : (resolveXtworkRunTriggerOrigin(thread.threadId, thread.runId) ?? "desktop_user");
+                if (
+                  !isNavigatorPluginToolAllowed({
+                    policy: leader.pluginToolPolicy,
+                    capabilityTier: leader.capabilityTier,
+                    triggerOrigin,
+                    toolName: currentTool.name,
+                    readOnly,
+                  })
+                ) {
+                  return Effect.succeed(
+                    toolError(`Plugin tool "${currentTool.name}" is not authorized for this Navigator.`),
+                  );
+                }
               }
               const context = execution?.context ?? desktopContext;
               const inputObject = isRecord(input) ? input : {};
