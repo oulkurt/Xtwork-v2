@@ -9,8 +9,11 @@ import {
   emitNavigatorsChanged,
   leaderRequest,
   useNavigatorLang,
+  type CapabilityTier,
   type LeaderListItem,
+  type NavigatorCatalogResponse,
   type NavigatorLang,
+  type NavigatorScenarioTemplate,
 } from "./leaderTypes";
 import {
   extractPinnedThreadSignal,
@@ -210,6 +213,10 @@ export function LeaderSidebarSlot({
   const [newRole, setNewRole] = useState("");
   const [newProjectIds, setNewProjectIds] = useState<readonly string[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [scenarioTemplates, setScenarioTemplates] = useState<readonly NavigatorScenarioTemplate[]>([]);
+  const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(null);
+  const [selectedCapabilityTier, setSelectedCapabilityTier] = useState<CapabilityTier | null>(null);
+  const [enableDefaultPatrols, setEnableDefaultPatrols] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [createError, setCreateError] = useState("");
   const lastPinnedKeyRef = useRef("");
@@ -363,6 +370,19 @@ export function LeaderSidebarSlot({
     };
   }, [menuOpen]);
 
+  useEffect(() => {
+    if (!creating || !desktop || scenarioTemplates.length > 0) return;
+    const controller = new AbortController();
+    void leaderRequest<NavigatorCatalogResponse>("navigator/catalog", undefined, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted && Array.isArray(res.templates)) {
+          setScenarioTemplates(res.templates);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [creating, desktop, scenarioTemplates.length]);
+
   if (!desktop || (leaders.length === 0 && !loadError && !creating)) return null;
 
   function openCreateForm() {
@@ -372,6 +392,9 @@ export function LeaderSidebarSlot({
     setNewRole("");
     setNewProjectIds([]);
     setSelectedTemplateId(null);
+    setSelectedScenarioId(null);
+    setSelectedCapabilityTier(null);
+    setEnableDefaultPatrols(true);
     setNewAvatar(picked.encoded);
     setCreateError("");
     setSubmitting(false);
@@ -386,6 +409,9 @@ export function LeaderSidebarSlot({
     setNewRole("");
     setNewProjectIds([]);
     setSelectedTemplateId(null);
+    setSelectedScenarioId(null);
+    setSelectedCapabilityTier(null);
+    setEnableDefaultPatrols(true);
     setCreateError("");
   }
 
@@ -451,6 +477,14 @@ export function LeaderSidebarSlot({
         name: trimmed,
         ...(newAvatar.trim() ? { avatar: newAvatar.trim() } : {}),
         ...(newRole.trim() ? { role: newRole.trim() } : {}),
+        ...(selectedScenarioId
+          ? {
+              templateId: selectedScenarioId,
+              enableDefaultPatrols,
+              lang,
+            }
+          : {}),
+        ...(selectedCapabilityTier ? { capabilityTier: selectedCapabilityTier } : {}),
         awarenessScope:
           normalizedProjectIds.length > 0
             ? { kind: "projects", projectIds: normalizedProjectIds }
@@ -712,6 +746,58 @@ export function LeaderSidebarSlot({
               );
             })}
           </div>
+          {scenarioTemplates.length > 0 ? (
+            <div data-testid="leader-create-scenarios" className="space-y-1 border-t border-sidebar-border/60 pt-1.5">
+              <div className="text-[10px] text-muted-foreground">
+                {isEn ? "Scenario templates (SOUL + patrols)" : "场景预设模板（含 SOUL 与定时巡检）"}
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {scenarioTemplates.map((tpl) => {
+                  const selected = selectedScenarioId === tpl.id;
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      data-testid={`leader-create-scenario-${tpl.id}`}
+                      aria-pressed={selected}
+                      onClick={() => {
+                        if (selected) {
+                          setSelectedScenarioId(null);
+                          setSelectedCapabilityTier(null);
+                          setNewRole("");
+                        } else {
+                          setSelectedScenarioId(tpl.id);
+                          setSelectedTemplateId(null);
+                          setSelectedCapabilityTier(tpl.defaultCapabilityTier);
+                          setNewAvatar(tpl.avatar);
+                          setNewRole(isEn ? tpl.soulMarkdownEn : tpl.soulMarkdown);
+                        }
+                      }}
+                      className={`rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
+                        selected
+                          ? "border-primary bg-primary/10 font-medium text-foreground"
+                          : "border-border/80 bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground"
+                      }`}
+                    >
+                      {isEn ? tpl.nameEn : tpl.name}
+                    </button>
+                  );
+                })}
+              </div>
+              {selectedScenarioId ? (
+                <label className="flex cursor-pointer items-center gap-1.5 text-[10px] text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    data-testid="leader-create-enable-patrols"
+                    checked={enableDefaultPatrols}
+                    onChange={(e) => setEnableDefaultPatrols(e.target.checked)}
+                    className="size-3 accent-primary"
+                  />
+                  <span>{isEn ? "Enable template patrols" : "启用模板预设巡检"}</span>
+                </label>
+              ) : null}
+            </div>
+          ) : null}
           {newRole ? (
             <div className="flex items-center justify-between gap-1 rounded-md bg-muted/40 px-2 py-1 text-[10px] text-muted-foreground">
               <span className="min-w-0 flex-1 truncate">{newRole}</span>

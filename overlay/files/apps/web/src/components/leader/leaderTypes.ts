@@ -22,6 +22,314 @@ export interface LeaderAwarenessScope {
 
 export type ImDelegationMode = "always_ask" | "scoped_auto" | "deny";
 export type ImProgressReportMode = "silent" | "completion_and_blocked" | "phase_summary";
+export type CapabilityTier = "observe" | "propose" | "scoped_dispatch" | "full_crew";
+
+export interface NavigatorPluginToolPolicy {
+  readonly mode: "inherit" | "none" | "allowlist";
+  readonly tools?: readonly string[];
+}
+
+export function normalizePluginToolPolicy(
+  policy?: NavigatorPluginToolPolicy | null,
+): NavigatorPluginToolPolicy {
+  if (!policy) return { mode: "inherit" };
+  if (policy.mode === "none") return { mode: "none" };
+  if (policy.mode === "allowlist") {
+    return {
+      mode: "allowlist",
+      tools: Array.isArray(policy.tools)
+        ? [...new Set(policy.tools.map((s) => s.trim()).filter(Boolean))]
+        : [],
+    };
+  }
+  return { mode: "inherit" };
+}
+
+export type ItemStatus = "open" | "in_progress" | "waiting_user" | "snoozed" | "done" | "cancelled";
+export type ItemPriority = "low" | "normal" | "high" | "urgent";
+
+export interface NavigatorItemLinkRecord {
+  readonly id: string;
+  readonly itemId: string;
+  readonly linkKind: string;
+  readonly targetId: string;
+  readonly label: string;
+  readonly createdAt: number;
+}
+
+export interface NavigatorItemRecord {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly title: string;
+  readonly description: string;
+  readonly doneMeans: string;
+  readonly status: ItemStatus;
+  readonly priority: ItemPriority;
+  readonly version: number;
+  readonly othersLastEventId: number;
+  readonly latestEventSeq: number;
+  readonly owedMailCount: number;
+  readonly snoozedUntil: number | null;
+  readonly cancelledBy: "owner" | "system" | null;
+  readonly sourceOrigin: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly closedAt: number | null;
+  readonly links: readonly NavigatorItemLinkRecord[];
+}
+
+export interface NavigatorItemEventRecord {
+  readonly seq: number;
+  readonly eventId: string;
+  readonly itemId: string;
+  readonly leaderId: string;
+  readonly action: string;
+  readonly actorKind: string;
+  readonly actorRunId: string | null;
+  readonly payload: Record<string, unknown>;
+  readonly mail: "none" | "owed" | "sent";
+  readonly createdAt: number;
+}
+
+export interface NavigatorItemsSummary {
+  readonly openCount: number;
+  readonly inProgressCount: number;
+  readonly waitingUserCount: number;
+  readonly snoozedCount: number;
+  readonly doneCount: number;
+  readonly cancelledCount: number;
+  readonly owedMailCount: number;
+}
+
+export type InquiryKind = "ask" | "offer" | "peer_create" | "crew_dispatch" | "memory_guard";
+export type InquiryStatus = "pending" | "accepted" | "rejected" | "cancelled";
+
+export interface AskOption {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly recommended?: boolean;
+}
+
+export interface AskInquiryPayload {
+  readonly question: string;
+  readonly options: readonly AskOption[];
+  readonly multiSelect?: boolean;
+  readonly allowCustomText?: boolean;
+}
+
+export interface OfferInquiryPayload {
+  readonly actionType: "create_item" | "update_item" | "dispatch_crew" | "apply_template" | "custom";
+  readonly rationale: string;
+  readonly doneMeans?: string;
+  readonly fields: Readonly<Record<string, unknown>>;
+}
+
+export interface PeerCreateInquiryPayload {
+  readonly name: string;
+  readonly avatar?: string;
+  readonly role: string;
+  readonly templateId?: string;
+  readonly awarenessScope: LeaderAwarenessScope;
+  readonly dispatchProjectIds: readonly string[];
+  readonly capabilityTier: CapabilityTier;
+  readonly pluginToolPolicy?: NavigatorPluginToolPolicy;
+}
+
+export interface CrewDispatchInquiryPayload {
+  readonly crewId: string;
+  readonly projectId: string;
+  readonly projectTitle?: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly itemId?: string;
+}
+
+export interface MemoryGuardInquiryPayload {
+  readonly scope: "private" | `group:${string}`;
+  readonly note?: string;
+  readonly relativePath: string;
+  readonly previousSha256: string;
+  readonly nextSha256: string;
+  readonly proposedText: string;
+  readonly shrinkRatio: number;
+  readonly previousChars: number;
+  readonly nextChars: number;
+  readonly previousHeadings: number;
+  readonly nextHeadings: number;
+  readonly diffPreview: string;
+}
+
+export type InquiryPayload =
+  | AskInquiryPayload
+  | OfferInquiryPayload
+  | PeerCreateInquiryPayload
+  | CrewDispatchInquiryPayload
+  | MemoryGuardInquiryPayload;
+
+export interface NavigatorInquiryRecord {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly threadId: string;
+  readonly runId: string | null;
+  readonly kind: InquiryKind;
+  readonly status: InquiryStatus;
+  readonly title: string;
+  readonly summary: string;
+  readonly payload: InquiryPayload;
+  readonly payloadHash: string;
+  readonly result: Record<string, unknown> | null;
+  readonly idempotencyKey: string | null;
+  readonly itemId: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly decidedAt: number | null;
+}
+
+export type CrewRunState =
+  | "pending_approval"
+  | "queued"
+  | "launching"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface CrewSlotBudgetView {
+  readonly activeGlobal: number;
+  readonly maxGlobal: number;
+  readonly maxPerProject: number;
+  readonly activeByProject: Readonly<Record<string, number>>;
+  readonly activeCrewIds: readonly string[];
+  readonly queuedCount: number;
+}
+
+export interface CrewRunRecord {
+  readonly crewId: string;
+  readonly threadId: string;
+  readonly leaderId: string;
+  readonly itemId: string | null;
+  readonly projectId: string;
+  readonly parentThreadId: string;
+  readonly parentRunId: string | null;
+  readonly clientRequestId: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly state: CrewRunState;
+  readonly approvalGrant: "whitelist" | "explicit";
+  readonly leaseEpoch: number;
+  readonly leaseExpiresAt: number | null;
+  readonly autoCodingUsed: number;
+  readonly terminalOutcome: string | null;
+  readonly digestState: "none" | "pending" | "dispatched" | "skipped";
+  readonly digestDueAt: number | null;
+  readonly lastError: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export type PatrolKind =
+  | "items_due"
+  | "threads_attention"
+  | "git_repo_health"
+  | "pr_ci_watch"
+  | "custom_digest";
+
+export type PatrolOutcome = "silent_clean" | "flagged" | "woke_llm" | "skipped_paused" | "error";
+
+export interface NavigatorPatrolRecord {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly name: string;
+  readonly kind: PatrolKind;
+  readonly enabled: boolean;
+  readonly intervalMinutes: number;
+  readonly projectIds: readonly string[];
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly lastRunAt: number | null;
+  readonly nextRunAt: number | null;
+  readonly lastFingerprint: string | null;
+  readonly lastStatus: string;
+  readonly lastSummary: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface NavigatorPatrolRunRecord {
+  readonly runId: string;
+  readonly patrolId: string;
+  readonly leaderId: string;
+  readonly startedAt: number;
+  readonly finishedAt: number;
+  readonly outcome: PatrolOutcome;
+  readonly tokensAvoided: number;
+  readonly fingerprint: string | null;
+  readonly summary: string;
+  readonly itemId: string | null;
+}
+
+export interface NavigatorPatrolSummary {
+  readonly totalCount: number;
+  readonly enabledCount: number;
+  readonly lastOutcome: string | null;
+  readonly tokensAvoidedTotal: number;
+}
+
+export interface NavigatorHomeSnapshot {
+  readonly leaderId: string;
+  readonly rootDir: string;
+  readonly navigatorManifest: string;
+  readonly soul: string;
+  readonly soulSha256: string;
+  readonly crew: string;
+  readonly crewSha256: string;
+  readonly privateMemory: string;
+  readonly privateMemorySha256: string;
+  readonly privateNotes: readonly string[];
+  readonly groupScopes: readonly string[];
+  readonly skills: readonly string[];
+}
+
+export interface NavigatorTemplatePatrolPreset {
+  readonly name: string;
+  readonly nameEn: string;
+  readonly kind: PatrolKind;
+  readonly intervalMinutes: number;
+  readonly config?: Readonly<Record<string, unknown>>;
+}
+
+export interface NavigatorScenarioTemplate {
+  readonly id: string;
+  readonly name: string;
+  readonly nameEn: string;
+  readonly tagline: string;
+  readonly taglineEn: string;
+  readonly description: string;
+  readonly descriptionEn: string;
+  readonly avatar: string;
+  readonly defaultCapabilityTier: CapabilityTier;
+  readonly recommendedPluginTools: readonly string[];
+  readonly soulMarkdown: string;
+  readonly soulMarkdownEn: string;
+  readonly crewGuidelinesMarkdown: string;
+  readonly crewGuidelinesMarkdownEn: string;
+  readonly defaultPatrols: readonly NavigatorTemplatePatrolPreset[];
+}
+
+export interface NavigatorPluginToolDescriptor {
+  readonly pluginId: string;
+  readonly pluginName: string;
+  readonly name: string;
+  readonly title: string;
+  readonly description: string;
+  readonly readOnly: boolean;
+  readonly confirm: boolean;
+}
+
+export interface NavigatorCatalogResponse {
+  readonly templates: readonly NavigatorScenarioTemplate[];
+  readonly pluginTools: readonly NavigatorPluginToolDescriptor[];
+}
 
 export interface ImAudiencePolicy {
   readonly delegationMode: ImDelegationMode;
@@ -84,6 +392,9 @@ export interface LeaderProfile {
   readonly pinnedThreadId: string | null;
   readonly awarenessScope: LeaderAwarenessScope;
   readonly dispatchProjectIds?: readonly string[];
+  readonly capabilityTier?: CapabilityTier;
+  readonly pluginToolPolicy?: NavigatorPluginToolPolicy;
+  readonly templateId?: string | null;
   readonly ownerDmDesktopGrants: readonly string[];
   readonly imPolicy?: ImDelegationPolicy;
   readonly createdAt: number;
@@ -130,6 +441,10 @@ export interface LeaderListItem {
   readonly latestCompletedAtMs?: number | null;
   readonly pendingApprovalCount: number;
   readonly pausedPendingCount: number;
+  readonly pendingInquiryCount?: number;
+  readonly itemsSummary?: NavigatorItemsSummary;
+  readonly crewBudget?: CrewSlotBudgetView;
+  readonly patrolsSummary?: NavigatorPatrolSummary;
 }
 
 export interface LeaderScopedThread {
@@ -209,6 +524,10 @@ export interface LeaderOverview {
   };
   readonly approvals: readonly LeaderApprovalItem[];
   readonly pluginApprovals?: readonly LeaderPluginApprovalItem[];
+  readonly inquiries?: readonly NavigatorInquiryRecord[];
+  readonly itemsSummary?: NavigatorItemsSummary;
+  readonly crewBudget?: CrewSlotBudgetView;
+  readonly patrolsSummary?: NavigatorPatrolSummary;
 }
 
 export function navigatorChannelLabel(platform: RemoteImChannel, lang: NavigatorLang): string {
