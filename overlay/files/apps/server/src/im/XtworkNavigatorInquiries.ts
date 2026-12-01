@@ -384,9 +384,15 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
   )`;
   yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_inquiries_leader_status
     ON xtwork_navigator_inquiries(leader_id, status, created_at DESC)`;
+  const [existingIdemIdx] = yield* sql<{ readonly sql: string | null }>`
+    SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_xtwork_inquiries_idem' LIMIT 1
+  `;
+  if (existingIdemIdx?.sql && !existingIdemIdx.sql.includes("status = 'pending'")) {
+    yield* sql`DROP INDEX IF EXISTS idx_xtwork_inquiries_idem`;
+  }
   yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_inquiries_idem
     ON xtwork_navigator_inquiries(idempotency_key)
-    WHERE idempotency_key IS NOT NULL`;
+    WHERE idempotency_key IS NOT NULL AND (kind != 'memory_guard' OR status = 'pending')`;
   yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_inquiries_peer_create_run
     ON xtwork_navigator_inquiries(leader_id, run_id)
     WHERE kind = 'peer_create' AND run_id IS NOT NULL`;
@@ -479,7 +485,10 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
               kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
               result_json AS "resultJson", idempotency_key AS "idempotencyKey", item_id AS "itemId",
               created_at AS "createdAt", updated_at AS "updatedAt", decided_at AS "decidedAt"
-            FROM xtwork_navigator_inquiries WHERE idempotency_key = ${idempotencyKey} LIMIT 1
+            FROM xtwork_navigator_inquiries
+            WHERE idempotency_key = ${idempotencyKey}
+              AND (kind != 'memory_guard' OR status = 'pending')
+            LIMIT 1
           `;
           if (existing) {
             if (input.kind === "peer_create" && existing.payloadHash !== payloadHash) {

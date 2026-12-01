@@ -111,7 +111,7 @@ function buildCompactDiffPreview(previousText: string, nextText: string): string
     .filter((line) => line.trim().length > 0 && !prevSet.has(line))
     .slice(0, 10)
     .map((line) => `+ ${line}`);
-  const preview = [...removed, ...added].join("\n").slice(0, 1600);
+  const preview = truncateCodePoints([...removed, ...added].join("\n"), 1600);
   return preview || "(content shrunk or reformatted)";
 }
 
@@ -181,6 +181,17 @@ async function copyMissingNotesDir(srcDir: string, dstDir: string): Promise<void
     const content = await readOptionalUtf8(join(srcDir, entry.name));
     await atomicWriteUtf8(dstPath, content);
   }
+}
+
+function truncateCodePoints(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
 }
 
 function truncateUtf8Bytes(text: string, maxBytes: number): string {
@@ -395,12 +406,16 @@ export class XtworkNavigatorHome {
     }
     const memoryDir = await scopedPath(audienceDir, "memory");
     const target = await scopedPath(memoryDir, cleanNote);
-    await assertDirectoryNotSymlink(join(audienceDir, "notes"));
-    const notesDir = await scopedPath(audienceDir, "notes");
-    const fallbackTarget = await scopedPath(notesDir, cleanNote);
+    const notesDirPath = join(audienceDir, "notes");
+    await assertDirectoryNotSymlink(notesDirPath);
+    let fallbackTarget: string | undefined;
+    if (await fileExists(notesDirPath)) {
+      const notesDir = await scopedPath(audienceDir, "notes");
+      fallbackTarget = await scopedPath(notesDir, cleanNote);
+    }
     return {
       target,
-      fallbackTarget,
+      ...(fallbackTarget ? { fallbackTarget } : {}),
       shortRel: join(scopeRel, "memory", cleanNote),
     };
   }
@@ -432,6 +447,8 @@ export class XtworkNavigatorHome {
     const target = await scopedPath(leaderDir, "NAVIGATOR.md");
     const markdown = renderNavigatorManifestMarkdown(leader, options);
     await this.withPathLock(target, async () => {
+      const existing = await readOptionalUtf8(target);
+      if (existing === markdown) return;
       await atomicWriteUtf8(target, markdown);
     });
     return markdown;
@@ -587,9 +604,10 @@ export class XtworkNavigatorHome {
     ]);
     const listMarkdown = async (dirPath: string) => {
       try {
+        await assertDirectoryNotSymlink(dirPath);
         const entries = await readdir(dirPath, { withFileTypes: true });
         return entries
-          .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+          .filter((entry) => entry.isFile() && !entry.isSymbolicLink() && entry.name.endsWith(".md"))
           .map((entry) => entry.name)
           .sort();
       } catch {
@@ -604,9 +622,11 @@ export class XtworkNavigatorHome {
     const privateNotes = [...new Set([...memoryNotes, ...legacyNotes])].sort();
     let groupScopes: string[] = [];
     try {
-      const groupEntries = await readdir(join(leaderDir, "groups"), { withFileTypes: true });
+      const groupsDir = join(leaderDir, "groups");
+      await assertDirectoryNotSymlink(groupsDir);
+      const groupEntries = await readdir(groupsDir, { withFileTypes: true });
       groupScopes = groupEntries
-        .filter((entry) => entry.isDirectory())
+        .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
         .map((entry) => `group:${entry.name}`)
         .sort();
     } catch {
@@ -649,25 +669,25 @@ export class XtworkNavigatorHome {
       `<navigator_home leaderId="${escapePromptSectionXml(input.leader.id)}" triggerOrigin="${input.triggerOrigin}">`,
     ];
     if (manifest.content) {
-      parts.push(`<navigator_manifest>\n${escapePromptSectionXml(manifest.content.slice(0, 3000))}\n</navigator_manifest>`);
+      parts.push(`<navigator_manifest>\n${escapePromptSectionXml(truncateCodePoints(manifest.content, 3000))}\n</navigator_manifest>`);
     }
     if (soul.content) {
-      parts.push(`<navigator_soul>\n${escapePromptSectionXml(soul.content.slice(0, 3500))}\n</navigator_soul>`);
+      parts.push(`<navigator_soul>\n${escapePromptSectionXml(truncateCodePoints(soul.content, 3500))}\n</navigator_soul>`);
     }
     if (crew.content && input.triggerOrigin !== "im_inbound") {
-      parts.push(`<navigator_crew_manual>\n${escapePromptSectionXml(crew.content.slice(0, 3500))}\n</navigator_crew_manual>`);
+      parts.push(`<navigator_crew_manual>\n${escapePromptSectionXml(truncateCodePoints(crew.content, 3500))}\n</navigator_crew_manual>`);
     }
     if (privMem.content) {
-      parts.push(`<navigator_private_memory>\n${escapePromptSectionXml(privMem.content.slice(0, 3500))}\n</navigator_private_memory>`);
+      parts.push(`<navigator_private_memory>\n${escapePromptSectionXml(truncateCodePoints(privMem.content, 3500))}\n</navigator_private_memory>`);
     }
     if (input.itemsSummaryText) {
-      parts.push(`<navigator_items>\n${escapePromptSectionXml(input.itemsSummaryText.slice(0, 2000))}\n</navigator_items>`);
+      parts.push(`<navigator_items>\n${escapePromptSectionXml(truncateCodePoints(input.itemsSummaryText, 2000))}\n</navigator_items>`);
     }
     if (input.crewSummaryText) {
-      parts.push(`<navigator_crew_slots>\n${escapePromptSectionXml(input.crewSummaryText.slice(0, 1000))}\n</navigator_crew_slots>`);
+      parts.push(`<navigator_crew_slots>\n${escapePromptSectionXml(truncateCodePoints(input.crewSummaryText, 1000))}\n</navigator_crew_slots>`);
     }
     if (input.squadsSummaryText) {
-      parts.push(`<navigator_squads>\n${escapePromptSectionXml(input.squadsSummaryText.slice(0, 1500))}\n</navigator_squads>`);
+      parts.push(`<navigator_squads>\n${escapePromptSectionXml(truncateCodePoints(input.squadsSummaryText, 1500))}\n</navigator_squads>`);
     }
     if ((input.pendingInquiriesCount ?? 0) > 0) {
       parts.push(`<navigator_pending_inquiries count="${input.pendingInquiriesCount}" />`);

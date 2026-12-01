@@ -692,7 +692,7 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
   const addItemLink = Effect.fnUntraced(function* (input: {
     readonly itemId: string;
     readonly leaderId: string;
-    readonly expectedVersion?: number;
+    readonly expectedVersion: number;
     readonly linkKind: string;
     readonly targetId: string;
     readonly label?: string;
@@ -705,30 +705,29 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     if (!linkKind || !targetId) {
       return yield* imError("关联类型与目标标识不能为空。");
     }
+    if (
+      typeof input.expectedVersion !== "number" ||
+      !Number.isSafeInteger(input.expectedVersion) ||
+      input.expectedVersion < 1
+    ) {
+      return yield* imError("关联事项必须提供有效的整数 expectedVersion。");
+    }
     return yield* sql.withTransaction(
       Effect.gen(function* () {
         const existing = yield* fetchItemRow(input.itemId);
         if (!existing || existing.leaderId !== input.leaderId) {
           return yield* imError("找不到对应的事项。");
         }
-        if (input.expectedVersion !== undefined) {
-          const [casRow] = yield* sql<{ readonly id: string }>`
-            UPDATE xtwork_items
-            SET version = version + 1, updated_at = ${now}
-            WHERE id = ${input.itemId} AND leader_id = ${input.leaderId} AND version = ${input.expectedVersion}
-            RETURNING id
-          `;
-          if (!casRow) {
-            return yield* imError(
-              `事项版本冲突（期望 v${input.expectedVersion}，实际 v${existing.version}），请刷新后重试。`,
-            );
-          }
-        } else {
-          yield* sql`
-            UPDATE xtwork_items
-            SET version = version + 1, updated_at = ${now}
-            WHERE id = ${input.itemId} AND leader_id = ${input.leaderId}
-          `;
+        const [casRow] = yield* sql<{ readonly id: string }>`
+          UPDATE xtwork_items
+          SET version = version + 1, updated_at = ${now}
+          WHERE id = ${input.itemId} AND leader_id = ${input.leaderId} AND version = ${input.expectedVersion}
+          RETURNING id
+        `;
+        if (!casRow) {
+          return yield* imError(
+            `事项版本冲突（期望 v${input.expectedVersion}，实际 v${existing.version}），请刷新后重试。`,
+          );
         }
         yield* sql`
           INSERT INTO xtwork_item_links (
@@ -763,6 +762,7 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     readonly action?: string;
     readonly actorKind?: ItemActorKind;
     readonly actorRunId?: string | null;
+    readonly sourcePatrolId?: string;
     readonly mail?: ItemMailState;
     readonly preserveStatus?: boolean;
   }) {
@@ -797,7 +797,10 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
             action: input.action ?? "flagged",
             actorKind,
             actorRunId: input.actorRunId ?? null,
-            payload: { summary: input.summary },
+            payload: {
+              summary: input.summary,
+              ...(input.sourcePatrolId ? { sourcePatrolId: input.sourcePatrolId } : {}),
+            },
             mail,
             now,
           });
@@ -963,6 +966,25 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
       WHERE leader_id = ${leaderId}
     `.pipe(Effect.asVoid);
 
+  const acknowledgeExternalEventsForItems = Effect.fnUntraced(function* (
+    leaderId: string,
+    maxSeqByItemId: ReadonlyMap<string, number>,
+  ) {
+    if (maxSeqByItemId.size === 0) return;
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        for (const [itemId, upToSeq] of maxSeqByItemId.entries()) {
+          if (!Number.isFinite(upToSeq) || upToSeq <= 0) continue;
+          yield* sql`
+            UPDATE xtwork_items
+            SET others_last_event_id = CASE WHEN others_last_event_id < ${upToSeq} THEN ${upToSeq} ELSE others_last_event_id END
+            WHERE id = ${itemId} AND leader_id = ${leaderId}
+          `;
+        }
+      }),
+    );
+  });
+
   return {
     createItem,
     listItems,
@@ -978,6 +1000,7 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     summarizeAllLeaders,
     summarizeLeader,
     acknowledgeExternalEvents,
+    acknowledgeExternalEventsForItems,
   };
 });
 

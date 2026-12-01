@@ -249,10 +249,39 @@ function InquiryCardRow({
       {inquiry.kind === "offer"
         ? (() => {
             const payload = inquiry.payload as OfferInquiryPayload;
+            const fields = payload.fields ?? {};
+            const boundItems: string[] = [
+              `action=${payload.actionType}`,
+              typeof fields.projectId === "string" && fields.projectId ? `project=${fields.projectId}` : "",
+              typeof fields.itemId === "string" && fields.itemId
+                ? `item=${fields.itemId}`
+                : inquiry.itemId
+                  ? `item=${inquiry.itemId}`
+                  : "",
+              typeof fields.templateId === "string" && fields.templateId ? `template=${fields.templateId}` : "",
+              typeof fields.capabilityTier === "string" && fields.capabilityTier
+                ? `tier=${fields.capabilityTier}`
+                : "",
+              fields.awarenessScope !== undefined
+                ? `scope=${JSON.stringify(fields.awarenessScope)}`
+                : "",
+              Array.isArray(fields.dispatchProjectIds)
+                ? `whitelist=${fields.dispatchProjectIds.join(",") || "[]"}`
+                : "",
+              fields.pluginToolPolicy !== undefined
+                ? `plugins=${JSON.stringify(fields.pluginToolPolicy)}`
+                : "",
+            ].filter(Boolean);
             return (
               <div className="space-y-2">
                 <div className="rounded-lg bg-background/80 px-2.5 py-1.5 text-[11px] text-foreground">
                   {payload.rationale}
+                </div>
+                <div
+                  data-testid={`navigator-offer-details-${inquiry.id}`}
+                  className="rounded-md border border-border/60 bg-background/60 px-2.5 py-1 font-mono text-[10px] text-muted-foreground"
+                >
+                  {boundItems.join(" · ")}
                 </div>
                 {payload.doneMeans ? (
                   <div className="text-[11px] text-muted-foreground">

@@ -1390,3 +1390,278 @@ it("displays peer_create permissions, acknowledges owed mail events, preserves H
     expect(document.body.textContent).toContain("目标项目超出权限");
   });
 });
+
+it(
+  "renders bound offer details, preserves base expectedSha256 across SHA refreshes while dirty, and skips /home polling on live tabs",
+  async () => {
+    stubDesktopBridge();
+    const threadId = "xtwork-leader-leader-eng-r2-ui";
+    const calls: Array<{ path: string; body?: Record<string, unknown> }> = [];
+    let homeFetches = 0;
+    let itemsFetches = 0;
+    let crewsFetches = 0;
+    let currentMemorySha = "m1";
+    let currentMemoryText = "# Initial server memory";
+
+    const leaderRecord: LeaderOverview["leader"] = {
+      id: "leader-eng",
+      name: "研发领航员",
+      avatar: "研",
+      role: "技术搭档",
+      status: "active",
+      pinnedThreadId: threadId,
+      awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+      dispatchProjectIds: [],
+      capabilityTier: "propose",
+      pluginToolPolicy: { mode: "inherit" },
+      ownerDmDesktopGrants: [],
+      imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const inquiriesList: NavigatorInquiryRecord[] = [
+      {
+        id: "inq-offer-bound-1",
+        leaderId: "leader-eng",
+        threadId,
+        runId: "r-offer-1",
+        kind: "offer",
+        status: "pending",
+        title: "应用 PR Review 模板并开放 scoped_dispatch",
+        summary: "请核对绑定动作、项目、模板与能力档位",
+        payload: {
+          actionType: "apply_template",
+          rationale: "需要绑定到 Core App 项目",
+          doneMeans: "模板与白名单生效",
+          fields: {
+            templateId: "pr_reviewer",
+            projectId: "proj-1",
+            itemId: "item-42",
+            capabilityTier: "scoped_dispatch",
+            dispatchProjectIds: ["proj-1"],
+            pluginToolPolicy: { mode: "allow_list", allowedPluginIds: ["github"] },
+          },
+        },
+        payloadHash: "hash-offer-bound-1",
+        result: null,
+        idempotencyKey: null,
+        itemId: "item-42",
+        createdAt: 1000,
+        updatedAt: 1000,
+        decidedAt: null,
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const fullUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const urlObj = new URL(fullUrl, "http://localhost");
+        const path = urlObj.pathname.replace(/^\/api\/xtwork\/im\//, "");
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        if (init?.method === "POST") calls.push({ path, body });
+        const json = (data: unknown, status = 200) =>
+          new Response(JSON.stringify(data), {
+            status,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        if (path === "navigator/catalog") return json(sampleCatalog);
+        if (path === "leaders") {
+          return json({
+            leaders: [
+              {
+                leader: leaderRecord,
+                bindings: [],
+                connections: [],
+                needsYouCount: inquiriesList.length,
+                runningCount: 0,
+                pendingApprovalCount: 0,
+                pausedPendingCount: 0,
+                pendingInquiryCount: inquiriesList.length,
+              },
+            ],
+          });
+        }
+        if (path === "leaders/leader-eng/overview") {
+          return json({
+            leader: leaderRecord,
+            bindings: [],
+            connections: [],
+            pausedPending: [],
+            needsYou: {
+              snapshotSequence: 1,
+              needsYouCount: inquiriesList.length,
+              runningCount: 0,
+              completedCount: 0,
+              failedCount: 0,
+              pendingApprovalCount: 0,
+              threads: [],
+            },
+            approvals: [],
+            pluginApprovals: [],
+            inquiries: inquiriesList,
+            crewBudget: {
+              activeGlobal: 0,
+              maxGlobal: 2,
+              maxPerProject: 1,
+              activeByProject: {},
+              activeCrewIds: [],
+              queuedCount: 0,
+            },
+          });
+        }
+        if (path.startsWith("leaders/leader-eng/items")) {
+          itemsFetches += 1;
+          return json({
+            items: [],
+            summary: {
+              openCount: 0,
+              inProgressCount: 0,
+              waitingUserCount: 0,
+              snoozedCount: 0,
+              doneCount: 0,
+              cancelledCount: 0,
+              owedMailCount: 0,
+            },
+          });
+        }
+        if (path === "leaders/leader-eng/crews") {
+          crewsFetches += 1;
+          return json({
+            crews: [],
+            budget: {
+              activeGlobal: 0,
+              maxGlobal: 2,
+              maxPerProject: 1,
+              activeByProject: {},
+              activeCrewIds: [],
+              queuedCount: 0,
+            },
+          });
+        }
+        if (path === "leaders/leader-eng/patrols") {
+          return json({
+            patrols: [],
+            runsByPatrolId: {},
+            summary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 },
+          });
+        }
+        if (path === "squads") {
+          return json({
+            squads: [],
+            budget: {
+              activeGlobal: 0,
+              maxGlobal: 2,
+              maxPerProject: 1,
+              activeByProject: {},
+              activeCrewIds: [],
+              queuedCount: 0,
+            },
+          });
+        }
+        if (path === "leaders/leader-eng/home") {
+          homeFetches += 1;
+          return json({
+            home: {
+              leaderId: "leader-eng",
+              rootDir: "/tmp/leaders/leader-eng",
+              navigatorManifest: "# NAVIGATOR",
+              soul: "# SOUL",
+              soulSha256: "s1",
+              crew: "# CREW",
+              crewSha256: "c1",
+              privateMemory: currentMemoryText,
+              privateMemorySha256: currentMemorySha,
+              privateNotes: [],
+              groupScopes: [],
+              skills: [],
+            } satisfies NavigatorHomeSnapshot,
+          });
+        }
+        if (path === "leaders/leader-eng/home/write") {
+          if (body?.kind === "soul") {
+            currentMemorySha = "m2";
+            currentMemoryText = "# Remote updated memory";
+            return json({ status: "written", sha256: "s2" });
+          }
+          if (body?.kind === "memory") {
+            currentMemorySha = "m3";
+            currentMemoryText = String(body.content ?? "");
+            return json({ status: "written", sha256: "m3" });
+          }
+          return json({ status: "written", sha256: "c2" });
+        }
+        return json({});
+      }),
+    );
+
+    await page.viewport(760, 520);
+    await using _screen = await render(
+      <LeaderSupervisoryBar
+        threadId={threadId}
+        environmentId={EnvironmentId.make("local")}
+        availableProjects={[{ id: "proj-1", title: "Core App" }]}
+      />,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByRole("button", { name: "Needs You (1)" })).toBeVisible();
+    await page.getByRole("button", { name: "Needs You (1)" }).click();
+    const offerDetails = page.getByTestId("navigator-offer-details-inq-offer-bound-1");
+    await expect.element(offerDetails).toBeVisible();
+    await expect.element(offerDetails).toMatchTextContent(/action=apply_template/);
+    await expect.element(offerDetails).toMatchTextContent(/project=proj-1/);
+    await expect.element(offerDetails).toMatchTextContent(/item=item-42/);
+    await expect.element(offerDetails).toMatchTextContent(/template=pr_reviewer/);
+    await expect.element(offerDetails).toMatchTextContent(/tier=scoped_dispatch/);
+    await expect.element(offerDetails).toMatchTextContent(/whitelist=proj-1/);
+    await expect.element(offerDetails).toMatchTextContent(/github/);
+
+    await page.getByTestId("leader-workbench-button").click();
+    await page.getByTestId("workbench-tab-home").click();
+    await vi.waitFor(() => {
+      expect(homeFetches).toBe(1);
+    });
+
+    const memInput = page.getByTestId("workbench-home-memory-input");
+    await memInput.fill("# Unsaved dirty draft");
+    await page.getByTestId("workbench-home-soul-input").fill("# Updated soul");
+    await page.getByTestId("workbench-home-save-soul").click();
+
+    await vi.waitFor(() => {
+      expect(homeFetches).toBe(2);
+    });
+    await expect.element(page.getByText("private/MEMORY.md (m2)")).toBeVisible();
+    await expect.element(memInput).toHaveValue("# Unsaved dirty draft");
+
+    await page.getByTestId("workbench-home-save-memory").click();
+    await vi.waitFor(() => {
+      const memWrite = calls.find(
+        (c) => c.path === "leaders/leader-eng/home/write" && c.body?.kind === "memory",
+      );
+      expect(memWrite?.body?.expectedSha256).toBe("m1");
+      expect(homeFetches).toBe(3);
+    });
+
+    const homeAfterSave = homeFetches;
+    const itemsAfterSave = itemsFetches;
+    const crewsBeforePoll = crewsFetches;
+    await page.getByTestId("workbench-tab-crew-patrols").click();
+
+    await vi.waitFor(
+      () => {
+        expect(crewsFetches).toBeGreaterThanOrEqual(crewsBeforePoll + 1);
+      },
+      { timeout: 7_000 },
+    );
+    expect(homeFetches).toBe(homeAfterSave);
+    expect(itemsFetches).toBe(itemsAfterSave);
+  },
+  15_000,
+);

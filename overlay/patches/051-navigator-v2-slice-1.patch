@@ -312,7 +312,7 @@ index 86e3350b..dd139cfc 100644
          // Agents' MCP calls have their own long budget, and an aborted call interrupts git.
          return yield* repositories.cloneRepository(input, { timeoutMs: null }).pipe(
 diff --git a/apps/server/src/mcp/toolkits/thread/handlers.ts b/apps/server/src/mcp/toolkits/thread/handlers.ts
-index 97217463..6bc7dd4d 100644
+index 97217463..8c1103ed 100644
 --- a/apps/server/src/mcp/toolkits/thread/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/thread/handlers.ts
 @@ -20,6 +20,11 @@ import {
@@ -327,59 +327,29 @@ index 97217463..6bc7dd4d 100644
  import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
  import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
  import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
-@@ -142,15 +147,49 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
-   ),
-   t3_thread_search: McpToolAccess.reads((input) =>
-     Effect.gen(function* () {
--      const { caller } = yield* readCaller();
-+      const { caller, threads } = yield* readCaller();
+@@ -145,8 +150,21 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
+       const { caller } = yield* readCaller();
        const scope = yield* McpInvocationContext.McpInvocationContext;
        const threadSearch = yield* ThreadSearch.ThreadSearch;
 +      if (input.projectId !== undefined) {
 +        yield* assertNavigatorProjectAccess(caller?.id, input.projectId, caller?.lineage);
 +      }
 +      const scopedCaller = isScopedXtworkNavigatorCaller(caller?.id, caller?.lineage);
-+      const requestedLimit = input.limit ?? 20;
        const { matches } = yield* threadSearch
 -        .searchThreads({ ...input, projectId: input.projectId ?? caller?.projectId })
 +        .searchThreads({
 +          ...input,
 +          projectId: input.projectId ?? caller?.projectId,
-+          ...(scopedCaller ? { limit: Math.max(requestedLimit * 10, 200) } : {}),
++          ...(scopedCaller
++            ? {
++                allowThread: (candidate) =>
++                  evaluateNavigatorThreadAccess(caller?.id, candidate, caller?.lineage).allowed,
++              }
++            : {}),
 +        })
          .pipe(Effect.mapError(unavailable));
-+      const filteredMatches = scopedCaller
-+        ? (
-+            yield* Effect.forEach(matches, (match) =>
-+              threads.getThreadShell(match.threadId).pipe(
-+                Effect.orElseSucceed(() => null),
-+                Effect.map((shell) => ({
-+                  match,
-+                  allowed: evaluateNavigatorThreadAccess(
-+                    caller?.id,
-+                    {
-+                      threadId: match.threadId,
-+                      projectId: shell?.projectId ?? match.projectId,
-+                      parentThreadId: shell?.lineage?.parentThreadId,
-+                      rootThreadId: shell?.lineage?.rootThreadId,
-+                    },
-+                    caller?.lineage,
-+                  ).allowed,
-+                })),
-+              ),
-+            )
-+          )
-+            .filter((item) => item.allowed)
-+            .map((item) => item.match)
-+            .slice(0, requestedLimit)
-+        : matches;
        return {
          currentThreadId: scope.thread?.threadId ?? null,
--        matches: matches.map((match) => ({
-+        matches: filteredMatches.map((match) => ({
-           ...match,
-           link: McpInvocationContext.threadLinkFor(scope, match.threadId, match.title),
-         })),
 diff --git a/apps/server/src/orchestration-v2/EventSink.ts b/apps/server/src/orchestration-v2/EventSink.ts
 index 69f59598..da883092 100644
 --- a/apps/server/src/orchestration-v2/EventSink.ts
@@ -410,7 +380,7 @@ index 69f59598..da883092 100644
                  input.commandId,
                  stored.event.threadId,
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index c5369faf..5fd13b24 100644
+index c5369faf..9a385ee2 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
 @@ -1,5 +1,6 @@
@@ -467,7 +437,26 @@ index c5369faf..5fd13b24 100644
      let steerWhenReadyRunId: RunId | undefined;
      if (dispatchMode.type === "steer_active") {
        const targetRunId = dispatchMode.targetRunId;
-@@ -15864,6 +15896,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -11428,6 +11460,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         cause: "Automatic completion deliveries cannot be promoted to Steer.",
+       });
+     }
++    if (isProtectedXtworkThread(command.threadId) || isLeaderDesktopThread(command.threadId)) {
++      const queuedOrigin = resolveXtworkRunTriggerOrigin(command.threadId, queuedRun.id) ?? "auto";
++      const targetOrigin =
++        resolveXtworkRunTriggerOrigin(command.threadId, command.targetRunId) ?? "auto";
++      if (queuedOrigin !== targetOrigin) {
++        return yield* new OrchestratorDispatchError({
++          commandId: command.commandId,
++          commandType: command.type,
++          cause: "Cross-origin queued messages cannot be promoted to Steer an active turn.",
++        });
++      }
++    }
+ 
+     const now = yield* DateTime.now;
+     const emitEvent = emit(events, command);
+@@ -15864,6 +15908,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        });
      }
      if (!isProtectedXtworkThread(threadId) || (yield* ImDispatchAuthority)) {
@@ -499,7 +488,7 @@ index c5369faf..5fd13b24 100644
      }
      if (command.type === "message.dispatch" && command.guestMessageId === undefined &&
 diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
-index dc7db499..41349be2 100644
+index dc7db499..672c5d9b 100644
 --- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 +++ b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 @@ -1,8 +1,8 @@
@@ -560,7 +549,7 @@ index dc7db499..41349be2 100644
 +              const nextTriggerOrigin = resolveXtworkRunTriggerOrigin(input.threadId, input.runId);
 +              const openedTriggerOrigin = sessionEntry?.triggerOriginByThread.get(input.threadId);
 +              if (
-+                isLeaderDesktopThread(input.threadId) &&
++                (isLeaderDesktopThread(input.threadId) || currentPolicy.protected) &&
 +                openedTriggerOrigin !== undefined &&
 +                openedTriggerOrigin !== nextTriggerOrigin
 +              ) {
@@ -589,7 +578,7 @@ index dc7db499..41349be2 100644
                  (openedDigest !== undefined &&
                    !canReuseProviderSession(openedDigest, nextPolicy.policyDigest));
 +              const triggerOriginChanged =
-+                isLeaderDesktopThread(input.threadId) &&
++                (isLeaderDesktopThread(input.threadId) || nextPolicy.protected) &&
 +                openedTriggerOrigin !== undefined &&
 +                openedTriggerOrigin !== nextTriggerOrigin;
                if (live !== undefined) {
@@ -621,6 +610,170 @@ index dc7db499..41349be2 100644
                  supportsMultipleProviderThreads:
                    runtime.providerSession.capabilities.sessions
                      .supportsMultipleProviderThreadsPerSession,
+diff --git a/apps/server/src/orchestration-v2/ThreadSearch.ts b/apps/server/src/orchestration-v2/ThreadSearch.ts
+index 3ad48b26..c774b2b6 100644
+--- a/apps/server/src/orchestration-v2/ThreadSearch.ts
++++ b/apps/server/src/orchestration-v2/ThreadSearch.ts
+@@ -79,6 +79,7 @@ const SearchRequest = Schema.Struct({
+   projectId: Schema.NullOr(ProjectId),
+   /** Threads the caller already lists, left out before the hit limit. */
+   excludedThreadIds: TokenList,
++  allowedThreadIds: Schema.NullOr(TokenList),
+ });
+ const SearchRow = Schema.Struct({
+   messageRowid: Schema.Number,
+@@ -163,7 +164,7 @@ function accentInsensitiveGlob(token: string): string {
+ function buildMessageSearch(
+   query: string,
+   hasIndex: boolean,
+-): Omit<typeof SearchRequest.Type, "projectId" | "excludedThreadIds"> | null {
++): Omit<typeof SearchRequest.Type, "projectId" | "excludedThreadIds" | "allowedThreadIds"> | null {
+   const { long, short } = messageSearchTokens(query);
+   if (long.length === 0) return null;
+   // Two-character CJK words are too short for trigrams.
+@@ -219,7 +220,16 @@ export function buildSearchSnippet(text: string, matchStart: number): string {
+ // accented queries and non-Latin case can still miss: "fermée"/"fermee", "ОШИБКА"/"ошибка".
+ export const messageHitsQuery = (
+   sql: SqlClient.SqlClient,
+-  { match, substrings, shortSpellings, projectId, excludedThreadIds }: typeof SearchRequest.Encoded,
++  {
++    match,
++    substrings,
++    shortSpellings,
++    projectId,
++    excludedThreadIds,
++    allowedThreadIds = null,
++  }: Omit<typeof SearchRequest.Encoded, "allowedThreadIds"> & {
++    readonly allowedThreadIds?: typeof SearchRequest.Encoded["allowedThreadIds"];
++  },
+ ) => sql`
+     WITH eligible AS MATERIALIZED (
+       SELECT threads.thread_id, threads.project_id
+@@ -231,6 +241,7 @@ export const messageHitsQuery = (
+         AND projects.deleted_at IS NULL
+         AND (${projectId} IS NULL OR threads.project_id = ${projectId})
+         AND threads.thread_id NOT IN (SELECT value FROM json_each(${excludedThreadIds}))
++        AND (${allowedThreadIds} IS NULL OR threads.thread_id IN (SELECT value FROM json_each(${allowedThreadIds})))
+         AND json_extract(threads.payload_json, '$.lineage.relationshipToParent')
+           IS NOT 'subagent'
+         AND json_extract(threads.payload_json, '$.lineage.sideChat') IS NOT 1
+@@ -250,9 +261,12 @@ export const messageHitsQuery = (
+           INNER JOIN eligible ON eligible.thread_id = messages.thread_id
+           WHERE ${indexedMessageCondition(sql)}
+             -- A scan reads every message it passes, so it stops at the newest ones.
+-            AND messages.rowid > (
+-              SELECT coalesce(max(rowid), 0) FROM orchestration_v2_projection_messages
+-            ) - ${MESSAGE_SCAN_LIMIT}
++            AND (
++              ${allowedThreadIds} IS NOT NULL
++              OR messages.rowid > (
++                SELECT coalesce(max(rowid), 0) FROM orchestration_v2_projection_messages
++              ) - ${MESSAGE_SCAN_LIMIT}
++            )
+         `
+         : sql`
+           SELECT
+@@ -268,12 +282,15 @@ export const messageHitsQuery = (
+             ON messages.rowid = orchestration_v2_message_search.rowid
+           INNER JOIN eligible ON eligible.thread_id = messages.thread_id
+           WHERE orchestration_v2_message_search MATCH ${match}
+-            AND orchestration_v2_message_search.rowid >= coalesce((
+-              SELECT orchestration_v2_message_search.rowid FROM orchestration_v2_message_search
+-              WHERE orchestration_v2_message_search MATCH ${match}
+-              ORDER BY orchestration_v2_message_search.rowid DESC
+-              LIMIT 1 OFFSET ${MESSAGE_CANDIDATE_LIMIT - 1}
+-            ), 0)
++            AND (
++              ${allowedThreadIds} IS NOT NULL
++              OR orchestration_v2_message_search.rowid >= coalesce((
++                SELECT orchestration_v2_message_search.rowid FROM orchestration_v2_message_search
++                WHERE orchestration_v2_message_search MATCH ${match}
++                ORDER BY orchestration_v2_message_search.rowid DESC
++                LIMIT 1 OFFSET ${MESSAGE_CANDIDATE_LIMIT - 1}
++              ), 0)
++            )
+             AND ${nonPlaceholderMessageCondition(sql)}
+         `
+     }
+@@ -348,7 +365,17 @@ export class ThreadSearch extends Context.Service<
+      * palette ranks them, then message matches for the remaining threads.
+      */
+     readonly searchThreads: (
+-      input: OrchestrationSearchThreadsInput & { readonly projectId?: ProjectId | undefined },
++      input: OrchestrationSearchThreadsInput & {
++        readonly projectId?: ProjectId | undefined;
++        readonly allowThread?:
++          | ((thread: {
++              readonly threadId: ThreadId;
++              readonly projectId: ProjectId;
++              readonly parentThreadId?: ThreadId | null;
++              readonly rootThreadId?: ThreadId | null;
++            }) => boolean)
++          | undefined;
++      },
+     ) => Effect.Effect<{ readonly matches: ReadonlyArray<ThreadSearchHit> }, ThreadSearchError>;
+     /**
+      * The settled threads before `before` that clients omitting older settled threads should
+@@ -504,6 +531,7 @@ export const make = Effect.gen(function* () {
+       readonly projectId: ProjectId | null;
+       /** Threads the caller already lists, which must not use up the limit. */
+       readonly excludedThreadIds?: ReadonlySet<ThreadId>;
++      readonly allowedThreadIds?: ReadonlySet<ThreadId> | undefined;
+       /** Off for an agent's search, which has no use for the user's picks. */
+       readonly picks?: boolean;
+     },
+@@ -537,6 +565,7 @@ export const make = Effect.gen(function* () {
+               ...messageSearch,
+               projectId: input.projectId,
+               excludedThreadIds: [...(input.excludedThreadIds ?? [])],
++              allowedThreadIds: input.allowedThreadIds ? [...input.allowedThreadIds] : null,
+             });
+       }),
+     );
+@@ -612,8 +641,25 @@ export const make = Effect.gen(function* () {
+     // Agents call this rarely, and a project has hundreds of threads, not
+     // millions, so ranking every active thread in memory stays cheap.
+     const candidates = yield* read(titleCandidates({ projectId: input.projectId ?? null }));
++    const allowThread = input.allowThread;
++    const filteredCandidates = allowThread
++      ? candidates.filter((row) =>
++          allowThread({
++            threadId: row.thread.id,
++            projectId: row.thread.projectId,
++            parentThreadId: row.thread.lineage?.parentThreadId ?? null,
++            rootThreadId: row.thread.lineage?.rootThreadId ?? null,
++          }),
++        )
++      : candidates;
++    if (allowThread && filteredCandidates.length === 0) {
++      return { matches: [] };
++    }
++    const allowedThreadIds = allowThread
++      ? new Set(filteredCandidates.map((row) => row.thread.id))
++      : undefined;
+     const subjectById = new Map(
+-      candidates.map((row): [ThreadId, ThreadSearchSubject] => [
++      filteredCandidates.map((row): [ThreadId, ThreadSearchSubject] => [
+         row.thread.id,
+         {
+           id: row.thread.id,
+@@ -629,7 +675,7 @@ export const make = Effect.gen(function* () {
+         },
+       ]),
+     );
+-    const titleHits: ThreadSearchHit[] = rankSearchItems(candidates, (row, options) =>
++    const titleHits: ThreadSearchHit[] = rankSearchItems(filteredCandidates, (row, options) =>
+       // An agent's search has no use for the user's palette picks.
+       scoreThreadSearch(normalizedQuery, subjectById.get(row.thread.id)!, now, {
+         ...options,
+@@ -649,6 +695,7 @@ export const make = Effect.gen(function* () {
+       limit: 50,
+       projectId: input.projectId ?? null,
+       excludedThreadIds: shown,
++      ...(allowedThreadIds ? { allowedThreadIds } : {}),
+       picks: false,
+     });
+     const messageHits = matches
 diff --git a/packages/provider-core/src/server/mcpSession.ts b/packages/provider-core/src/server/mcpSession.ts
 index 963e641c..3ddf3148 100644
 --- a/packages/provider-core/src/server/mcpSession.ts

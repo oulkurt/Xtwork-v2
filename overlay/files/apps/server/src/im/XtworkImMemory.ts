@@ -30,6 +30,18 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
+async function assertDirectoryNotSymlink(path: string): Promise<void> {
+  try {
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error("Path is outside the allowed directory.");
+    }
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw error;
+  }
+}
+
 async function copyMissingEntries(src: string, dst: string): Promise<void> {
   let stat;
   try {
@@ -89,7 +101,12 @@ export class XtworkImMemory {
     this.migrated = true;
   }
 
-  private async path(scope: MemoryScope, note?: string, leaderId = DEFAULT_LEADER_ID) {
+  private async resolvePaths(
+    scope: MemoryScope,
+    note?: string,
+    leaderId = DEFAULT_LEADER_ID,
+    createDirs = false,
+  ): Promise<{ readonly primary: string; readonly fallback?: string }> {
     await this.ensureMigrated();
     const safeLeader = validateLeaderId(leaderId);
     if (note !== undefined && (scope === "role" || !/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(note))) {
@@ -103,25 +120,46 @@ export class XtworkImMemory {
           ? join(leaderRoot, "private")
           : join(leaderRoot, "groups", scope.slice(6));
     await mkdir(this.root, { recursive: true, mode: 0o700 });
-    return scopedPath(
-      this.root,
-      join(folder, note === undefined ? (scope === "role" ? "ROLE.md" : "MEMORY.md") : join("notes", note)),
-    );
+    await assertDirectoryNotSymlink(join(this.root, "leaders"));
+    await assertDirectoryNotSymlink(join(this.root, leaderRoot));
+    if (scope !== "role") {
+      await assertDirectoryNotSymlink(join(this.root, folder));
+    }
+    if (note === undefined) {
+      return {
+        primary: await scopedPath(this.root, join(folder, scope === "role" ? "ROLE.md" : "MEMORY.md")),
+      };
+    }
+    const memoryRel = join(folder, "memory");
+    await assertDirectoryNotSymlink(join(this.root, memoryRel));
+    if (createDirs) {
+      await mkdir(join(this.root, memoryRel), { recursive: true, mode: 0o700 });
+    }
+    const primary = await scopedPath(this.root, join(memoryRel, note));
+    const notesDirPath = join(this.root, folder, "notes");
+    await assertDirectoryNotSymlink(notesDirPath);
+    let fallback: string | undefined;
+    if (await exists(notesDirPath)) {
+      fallback = await scopedPath(this.root, join(folder, "notes", note));
+    }
+    return {
+      primary,
+      ...(fallback ? { fallback } : {}),
+    };
   }
 
-  async read(scope: MemoryScope, note?: string, leaderId = DEFAULT_LEADER_ID) {
-    const path = await this.path(scope, note, leaderId);
+  private async readOptional(path: string): Promise<string> {
     try {
-      return (await readFile(path, "utf8")).slice(0, 65_536);
+      const stat = await lstat(path);
+      if (stat.isSymbolicLink() || !stat.isFile()) return "";
+      return (await readFile(path, "utf8")).slice(0, MAX_COMPANION_FILE_BYTES);
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "ENOENT") return "";
       throw error;
     }
   }
 
-  async write(scope: MemoryScope, text: string, note?: string, leaderId = DEFAULT_LEADER_ID) {
-    if (Buffer.byteLength(text) > MAX_COMPANION_FILE_BYTES) throw new Error("Companion files must fit within 64 KiB.");
-    const path = await this.path(scope, note, leaderId);
+  private async atomicWrite(path: string, text: string): Promise<void> {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     const temp = join(dirname(path), `.${randomUUID()}.tmp`);
     try {
@@ -129,6 +167,34 @@ export class XtworkImMemory {
       await rename(temp, path);
     } finally {
       await rm(temp, { force: true });
+    }
+  }
+
+  async read(scope: MemoryScope, note?: string, leaderId = DEFAULT_LEADER_ID) {
+    const { primary, fallback } = await this.resolvePaths(scope, note, leaderId, false);
+    const content = await this.readOptional(primary);
+    if (content) return content;
+    if (fallback) {
+      return this.readOptional(fallback);
+    }
+    return "";
+  }
+
+  async write(scope: MemoryScope, text: string, note?: string, leaderId = DEFAULT_LEADER_ID) {
+    if (Buffer.byteLength(text) > MAX_COMPANION_FILE_BYTES) throw new Error("Companion files must fit within 64 KiB.");
+    const { primary, fallback } = await this.resolvePaths(scope, note, leaderId, true);
+    await this.atomicWrite(primary, text);
+    if (fallback) {
+      try {
+        const stat = await lstat(fallback);
+        if (!stat.isSymbolicLink() && stat.isFile()) {
+          await this.atomicWrite(fallback, text);
+        }
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+          throw error;
+        }
+      }
     }
   }
 

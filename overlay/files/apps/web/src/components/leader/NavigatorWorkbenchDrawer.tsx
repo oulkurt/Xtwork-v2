@@ -101,6 +101,11 @@ export function NavigatorWorkbenchDrawer({
     crew: false,
     memory: false,
   });
+  const draftBaseShaRef = useRef<{ soul: string; crew: string; memory: string }>({
+    soul: "",
+    crew: "",
+    memory: "",
+  });
 
   const [squads, setSquads] = useState<readonly SquadRecord[]>([]);
   const [squadBudget, setSquadBudget] = useState<CrewSlotBudgetView | null>(null);
@@ -127,6 +132,7 @@ export function NavigatorWorkbenchDrawer({
 
   useEffect(() => {
     dirtyHomeRef.current = { soul: false, crew: false, memory: false };
+    draftBaseShaRef.current = { soul: "", crew: "", memory: "" };
     setHomeSnapshot(null);
   }, [leaderId]);
 
@@ -168,12 +174,15 @@ export function NavigatorWorkbenchDrawer({
       if (homeRes.home) {
         setHomeSnapshot(homeRes.home);
         if (!dirtyHomeRef.current.soul) {
+          draftBaseShaRef.current.soul = homeRes.home.soulSha256;
           setDraftSoul(homeRes.home.soul);
         }
         if (!dirtyHomeRef.current.crew) {
+          draftBaseShaRef.current.crew = homeRes.home.crewSha256;
           setDraftCrewManual(homeRes.home.crew);
         }
         if (!dirtyHomeRef.current.memory) {
+          draftBaseShaRef.current.memory = homeRes.home.privateMemorySha256;
           setDraftMemory(homeRes.home.privateMemory);
         }
       }
@@ -187,6 +196,36 @@ export function NavigatorWorkbenchDrawer({
     }
   }, [open, leaderId, includeClosed, isEn]);
 
+  const loadQuietLiveTabs = useCallback(async () => {
+    if (!open) return;
+    try {
+      const [crewsRes, patrolsRes, squadsRes, leadersRes] = await Promise.all([
+        leaderRequest<{ crews?: CrewRunRecord[]; budget?: CrewSlotBudgetView }>(
+          `leaders/${leaderId}/crews`,
+        ),
+        leaderRequest<{
+          patrols?: NavigatorPatrolRecord[];
+          runsByPatrolId?: Record<string, NavigatorPatrolRunRecord[]>;
+          summary?: NavigatorPatrolSummary;
+        }>(`leaders/${leaderId}/patrols`),
+        leaderRequest<{ squads?: SquadRecord[]; budget?: CrewSlotBudgetView }>(
+          `squads?leaderId=${encodeURIComponent(leaderId)}`,
+        ).catch(() => ({ squads: undefined, budget: undefined })),
+        leaderRequest<{ leaders?: LeaderListItem[] }>("leaders").catch(() => ({ leaders: undefined })),
+      ]);
+      setCrews(Array.isArray(crewsRes.crews) ? crewsRes.crews : []);
+      setCrewBudget(crewsRes.budget ?? null);
+      setPatrols(Array.isArray(patrolsRes.patrols) ? patrolsRes.patrols : []);
+      setRunsByPatrolId(patrolsRes.runsByPatrolId ?? {});
+      setPatrolSummary(patrolsRes.summary ?? null);
+      setSquads(Array.isArray(squadsRes.squads) ? squadsRes.squads : []);
+      setSquadBudget(squadsRes.budget ?? crewsRes.budget ?? null);
+      setAllLeaders(Array.isArray(leadersRes.leaders) ? leadersRes.leaders : []);
+    } catch {
+      return;
+    }
+  }, [open, leaderId]);
+
   useEffect(() => {
     if (!open) return;
     void loadAll();
@@ -195,10 +234,10 @@ export function NavigatorWorkbenchDrawer({
   useEffect(() => {
     if (!open || (tab !== "crew_patrols" && tab !== "squads")) return;
     const timer = setInterval(() => {
-      void loadAll(true);
+      void loadQuietLiveTabs();
     }, 4_000);
     return () => clearInterval(timer);
-  }, [open, tab, loadAll]);
+  }, [open, tab, loadQuietLiveTabs]);
 
   useEffect(() => {
     if (!dispatchProjectId && projects[0]?.id) {
@@ -1436,7 +1475,11 @@ export function NavigatorWorkbenchDrawer({
                     data-testid="workbench-home-save-memory"
                     disabled={busy}
                     onClick={() =>
-                      void handleSaveHomeFile("memory", draftMemory, homeSnapshot.privateMemorySha256)
+                      void handleSaveHomeFile(
+                        "memory",
+                        draftMemory,
+                        draftBaseShaRef.current.memory || homeSnapshot.privateMemorySha256,
+                      )
                     }
                   >
                     <SaveIcon className="mr-1 size-3" aria-hidden="true" />
@@ -1448,7 +1491,11 @@ export function NavigatorWorkbenchDrawer({
                   rows={4}
                   value={draftMemory}
                   onChange={(e) => {
-                    dirtyHomeRef.current.memory = true;
+                    if (!dirtyHomeRef.current.memory) {
+                      draftBaseShaRef.current.memory =
+                        draftBaseShaRef.current.memory || homeSnapshot.privateMemorySha256;
+                      dirtyHomeRef.current.memory = true;
+                    }
                     setDraftMemory(e.target.value);
                   }}
                   className="w-full rounded-lg border border-input bg-background p-2 font-mono text-[11px]"

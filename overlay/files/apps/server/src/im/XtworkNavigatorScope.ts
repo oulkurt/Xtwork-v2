@@ -21,6 +21,7 @@ import {
 import {
   findXtworkLeaderByCrewThread,
   findXtworkLeaderByDesktopThread,
+  getXtworkCrewRunByThread,
   getXtworkProtectedContext,
   isProtectedXtworkThread,
 } from "./XtworkImService.ts";
@@ -147,7 +148,24 @@ function resolveDesktopNavigatorContext(
         };
       }
       return {
-        leaderId: extractLeaderIdFromDesktopThread(candidate) ?? "",
+        leaderId: "",
+        awarenessScope: EMPTY_AWARENESS_SCOPE,
+        resolvedThreadId: candidate,
+      };
+    }
+    const crewEntry = getXtworkCrewRunByThread(candidate);
+    if (crewEntry) {
+      const crewActive = crewEntry.crew.state === "launching" || crewEntry.crew.state === "running";
+      const leader = crewEntry.leader;
+      if (crewActive && leader && leader.status === "active") {
+        return {
+          leaderId: leader.id,
+          awarenessScope: leader.awarenessScope,
+          resolvedThreadId: leader.pinnedThreadId ?? candidate,
+        };
+      }
+      return {
+        leaderId: "",
         awarenessScope: EMPTY_AWARENESS_SCOPE,
         resolvedThreadId: candidate,
       };
@@ -155,9 +173,16 @@ function resolveDesktopNavigatorContext(
     const crewOwner = findXtworkLeaderByCrewThread(candidate);
     if (crewOwner) {
       return {
-        leaderId: crewOwner.id,
+        leaderId: crewOwner.status === "active" ? crewOwner.id : "",
         awarenessScope: crewOwner.status === "active" ? crewOwner.awarenessScope : EMPTY_AWARENESS_SCOPE,
-        resolvedThreadId: crewOwner.pinnedThreadId ?? candidate,
+        resolvedThreadId: crewOwner.status === "active" ? (crewOwner.pinnedThreadId ?? candidate) : candidate,
+      };
+    }
+    if (candidate.startsWith("xtwork-crew-")) {
+      return {
+        leaderId: "",
+        awarenessScope: EMPTY_AWARENESS_SCOPE,
+        resolvedThreadId: candidate,
       };
     }
   }
@@ -183,7 +208,7 @@ export function evaluateNavigatorThreadAccess(
   const replyAudience: ReplyAudience = protectedCtx?.replyAudience ?? (isProtected ? "group" : "local_only");
   const isLeaderDesktop = !isProtected && isLeaderDesktopThread(target.threadId);
   const targetOwnerLeaderId = isProtected
-    ? (protectedCtx?.leaderId ?? DEFAULT_LEADER_ID)
+    ? (protectedCtx?.leaderId ?? "__unassigned__")
     : isLeaderDesktop
       ? (findXtworkLeaderByDesktopThread(target.threadId)?.id ??
         extractLeaderIdFromDesktopThread(target.threadId))

@@ -36,7 +36,7 @@ index 1082b47e..ae94dd5e 100644
            : true;
        }),
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 5f47d0c0..60ab3988 100644
+index 5f47d0c0..10165064 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -90,6 +90,10 @@ import * as Ref from "effect/Ref";
@@ -50,14 +50,29 @@ index 5f47d0c0..60ab3988 100644
  import { isLeaderDesktopThread } from "../im/XtworkImSecurity.ts";
  import {
    assertNavigatorProjectAccess,
-@@ -2747,6 +2751,18 @@ const make = Effect.gen(function* () {
+@@ -2747,10 +2751,33 @@ const make = Effect.gen(function* () {
            message: imDelegationBlock.message,
          });
        }
++      const key = yield* requestKey(input.clientRequestId);
+       const environmentId =
+         input.target === undefined
+           ? undefined
+           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
++      const localCommandId = stableCommandId({
++        scope: callerScope,
++        requestKey: key,
++        operation: "delegate-task",
++      });
++      const dispatchKey =
++        environmentId !== undefined
++          ? `remote:${callerScope.thread?.providerSessionId ?? ""}:${environmentId}:${input.target?.projectId ?? ""}:${input.clientRequestId ?? ""}`
++          : `local:${localCommandId}`;
 +      const navigatorDelegationGate = yield* checkNavigatorDelegationAllowedHook(
 +        callerScope.thread?.threadId,
 +        callerScope.thread?.runId,
 +        input.clientRequestId,
++        dispatchKey,
 +      );
 +      if (!navigatorDelegationGate.allowed) {
 +        return yield* new OrchestratorMcpFailure({
@@ -66,10 +81,10 @@ index 5f47d0c0..60ab3988 100644
 +          message: navigatorDelegationGate.message,
 +        });
 +      }
-       const environmentId =
-         input.target === undefined
-           ? undefined
-@@ -2894,10 +2910,21 @@ const make = Effect.gen(function* () {
+       const isRemoteEnvironmentTarget =
+         input.target !== undefined && environmentId !== undefined;
+ 
+@@ -2894,10 +2921,22 @@ const make = Effect.gen(function* () {
          yield* requireCapability(callerScope);
          const scope = yield* requireThreadScope(callerScope, "delegate_task");
          // The task's child runs as an ordinary thread there; this thread keeps the task.
@@ -91,11 +106,20 @@ index 5f47d0c0..60ab3988 100644
 +              message,
 +            }),
 +          input.clientRequestId,
++          dispatchKey,
 +        );
          return yield* input.mode === "wait"
            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
            : readTask(scope, taskId, false, true);
-@@ -3128,7 +3155,7 @@ const make = Effect.gen(function* () {
+@@ -2926,7 +2965,6 @@ const make = Effect.gen(function* () {
+         );
+       }
+       const providers = yield* loadProviders;
+-      const key = yield* requestKey(input.clientRequestId);
+       const commandId = stableCommandId({
+         scope,
+         requestKey: key,
+@@ -3128,7 +3166,7 @@ const make = Effect.gen(function* () {
        // ThreadManagementService.dispatch is the chokepoint for this command
        // type's own enablement check, using the same command id and its
        // receipt-replay exemption, so no separate assert runs here.
@@ -104,7 +128,7 @@ index 5f47d0c0..60ab3988 100644
          .dispatch({
            type: "delegated_task.request",
            createdBy: "agent",
-@@ -3158,6 +3185,22 @@ const make = Effect.gen(function* () {
+@@ -3158,6 +3196,23 @@ const make = Effect.gen(function* () {
                  ),
            ),
          );
@@ -115,14 +139,15 @@ index 5f47d0c0..60ab3988 100644
 +              scope.thread.threadId,
 +              parentRun.id,
 +              dispatchLocalDelegation,
-+              (message) =>
-+                new OrchestratorMcpFailure({
-+                  code: "capability_denied",
-+                  blocked: true,
-+                  message,
-+                }),
-+              input.clientRequestId,
-+            )
++                (message) =>
++                  new OrchestratorMcpFailure({
++                    code: "capability_denied",
++                    blocked: true,
++                    message,
++                  }),
++                input.clientRequestId,
++                dispatchKey,
++              )
 +      );
        const taskEvent = result.storedEvents.find(
          (stored) =>

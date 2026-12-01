@@ -12,6 +12,8 @@ import {
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
+import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
@@ -20,7 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { McpProtocol, McpServer } from "effect/ai";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -920,7 +922,12 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
               const row = scheduler.getCrewByThreadIdSync(tid);
               return row ? leaders.findLeaderByIdSync(row.leaderId) : undefined;
             },
+            getCrewRunByThread: (tid) => {
+              const row = scheduler.getCrewByThreadIdSync(tid);
+              return row ? { crew: row, leader: leaders.findLeaderByIdSync(row.leaderId) } : undefined;
+            },
             findLeaderById: leaders.findLeaderByIdSync,
+            getRunPolicy: leaders.getRunPolicySync,
             resolveRunTriggerOrigin: leaders.resolveRunTriggerOriginSync,
           });
 
@@ -957,6 +964,7 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
                 requestNamespace: "ns",
                 thread: {
                   threadId: activeThread,
+                  runId: RunId.make("run-crew-plug-1"),
                   providerSessionId: `sess-${activeThread}`,
                   providerInstanceId: ProviderInstanceId.make("pi"),
                 },
@@ -1041,10 +1049,637 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
               error?: { message: string };
             };
             expect(callJson.error ?? callJson.result?.isError).toBeTruthy();
+
+            const crewWriteLeader = yield* leaders.createLeader({
+              id: "leader-crew-write",
+              name: "Crew Write Inherit",
+              capabilityTier: "scoped_dispatch",
+              awarenessScope: { kind: "projects", projectIds: ["proj-a"] },
+              dispatchProjectIds: ["proj-a"],
+              pluginToolPolicy: { mode: "inherit" },
+            });
+            yield* leaders.updateLeader(crewWriteLeader.id, {
+              pinnedThreadId: `xtwork-leader-${crewWriteLeader.id}-p1`,
+            });
+            const crewWrite = yield* scheduler.requestCrewDispatch({
+              leaderId: crewWriteLeader.id,
+              projectId: "proj-a",
+              title: "Crew Inherit Write With RunId",
+              prompt: "Allow write plugin consistently",
+              parentThreadId: `xtwork-leader-${crewWriteLeader.id}-p1`,
+              clientRequestId: "cr-crew-write-runid",
+              callerOrigin: "desktop_user",
+            });
+            const writeThread = ThreadId.make(crewWrite.crew.threadId);
+            const writeDynamicMw = McpServer.middleware<{
+              provides: McpInvocationContext.McpInvocationContext;
+            }>()(
+              (effect) =>
+                Effect.provideService(effect, McpInvocationContext.McpInvocationContext, {
+                  environmentId: EnvironmentId.make("env-1"),
+                  capabilities: new Set<never>(),
+                  issuedAt: 0,
+                  requestNamespace: "ns-write",
+                  thread: {
+                    threadId: writeThread,
+                    runId: RunId.make("run-crew-write-1"),
+                    providerSessionId: `sess-${writeThread}`,
+                    providerInstanceId: ProviderInstanceId.make("pi"),
+                  },
+                  client: undefined,
+                }),
+              { global: true },
+            );
+            const writeHttpLayer = McpServer.layerHttp({
+              name: "crew-write-plugin-test",
+              version: "1.0.0",
+              path: "/mcp",
+              protocols: [McpProtocol.v2025_06_18],
+              registrations: Layer.mergeAll(
+                XtworkPluginMcp.layer,
+                XtworkPluginMcp.visibilityLayer,
+                writeDynamicMw,
+              ),
+            }).pipe(
+              Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+              Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+            );
+            const writeSrv = HttpRouter.toWebHandler(writeHttpLayer, { disableLogger: true });
+            try {
+              const wInit = yield* Effect.promise(() =>
+                writeSrv.handler(
+                  new Request("http://t3.test/mcp", {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: 1,
+                      method: "initialize",
+                      params: {
+                        protocolVersion: "2025-06-18",
+                        capabilities: {},
+                        clientInfo: { name: "test", version: "1.0.0" },
+                      },
+                    }),
+                  }),
+                ),
+              );
+              const wSid = wInit.headers.get("mcp-session-id")!;
+              const wCall = yield* Effect.promise(() =>
+                writeSrv.handler(
+                  new Request("http://t3.test/mcp", {
+                    method: "POST",
+                    headers: { ...headers, "mcp-session-id": wSid },
+                    body: JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: 2,
+                      method: "tools/call",
+                      params: { name: "obsidian__write", arguments: {} },
+                    }),
+                  }),
+                ),
+              );
+              const wCallJson = (yield* Effect.promise(() => wCall.json())) as {
+                result?: { isError?: boolean };
+              };
+              expect(wCallJson.result?.isError).not.toBe(true);
+            } finally {
+              yield* Effect.promise(() => writeSrv.dispose());
+            }
+
+            const unknownCrewThread = ThreadId.make("xtwork-crew-unknown-missing");
+            const unknownMw = McpServer.middleware<{
+              provides: McpInvocationContext.McpInvocationContext;
+            }>()(
+              (effect) =>
+                Effect.provideService(effect, McpInvocationContext.McpInvocationContext, {
+                  environmentId: EnvironmentId.make("env-1"),
+                  capabilities: new Set<never>(),
+                  issuedAt: 0,
+                  requestNamespace: "ns-unk",
+                  thread: {
+                    threadId: unknownCrewThread,
+                    runId: RunId.make("run-unk-1"),
+                    providerSessionId: `sess-${unknownCrewThread}`,
+                    providerInstanceId: ProviderInstanceId.make("pi"),
+                  },
+                  client: undefined,
+                }),
+              { global: true },
+            );
+            const unkHttpLayer = McpServer.layerHttp({
+              name: "crew-unknown-plugin-test",
+              version: "1.0.0",
+              path: "/mcp",
+              protocols: [McpProtocol.v2025_06_18],
+              registrations: Layer.mergeAll(
+                XtworkPluginMcp.layer,
+                XtworkPluginMcp.visibilityLayer,
+                unknownMw,
+              ),
+            }).pipe(
+              Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+              Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+            );
+            const unkSrv = HttpRouter.toWebHandler(unkHttpLayer, { disableLogger: true });
+            try {
+              const uInit = yield* Effect.promise(() =>
+                unkSrv.handler(
+                  new Request("http://t3.test/mcp", {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: 1,
+                      method: "initialize",
+                      params: {
+                        protocolVersion: "2025-06-18",
+                        capabilities: {},
+                        clientInfo: { name: "test", version: "1.0.0" },
+                      },
+                    }),
+                  }),
+                ),
+              );
+              const uSid = uInit.headers.get("mcp-session-id")!;
+              const uList = yield* Effect.promise(() =>
+                unkSrv.handler(
+                  new Request("http://t3.test/mcp", {
+                    method: "POST",
+                    headers: { ...headers, "mcp-session-id": uSid },
+                    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+                  }),
+                ),
+              );
+              const uListJson = (yield* Effect.promise(() => uList.json())) as {
+                result: { tools: Array<{ name: string }> };
+              };
+              const uToolNames = uListJson.result.tools.map((t) => t.name);
+              expect(uToolNames).not.toContain("todo__list");
+              expect(uToolNames).not.toContain("obsidian__write");
+              const uCall = yield* Effect.promise(() =>
+                unkSrv.handler(
+                  new Request("http://t3.test/mcp", {
+                    method: "POST",
+                    headers: { ...headers, "mcp-session-id": uSid },
+                    body: JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: 3,
+                      method: "tools/call",
+                      params: { name: "todo__list", arguments: {} },
+                    }),
+                  }),
+                ),
+              );
+              const uCallJson = (yield* Effect.promise(() => uCall.json())) as {
+                result?: { isError?: boolean };
+                error?: { message: string };
+              };
+              expect(uCallJson.error ?? uCallJson.result?.isError).toBeTruthy();
+            } finally {
+              yield* Effect.promise(() => unkSrv.dispose());
+            }
           } finally {
             setActiveXtworkPolicyHook(undefined);
             yield* Effect.promise(() => dispose());
           }
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-2 Slice 3 gaps: legacy client_request_id migration, mid-launch revocation interrupt, waiting status & 90s vanished settle, read-only prepareArchive, delegation dispatchKey mismatch & fail-closed, deterministic digest without fake dispatch, subdirectory patrol scoping, empty gh stdout error, and patrol-wake anti-loop", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-slice3-r2-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`CREATE TABLE xtwork_crew_runs (
+            crew_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL UNIQUE,
+            leader_id TEXT NOT NULL,
+            item_id TEXT,
+            project_id TEXT NOT NULL,
+            parent_thread_id TEXT NOT NULL,
+            parent_run_id TEXT,
+            client_request_id TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            state TEXT NOT NULL,
+            approval_grant TEXT NOT NULL,
+            lease_epoch INTEGER NOT NULL DEFAULT 0,
+            lease_expires_at INTEGER,
+            auto_coding_used INTEGER NOT NULL DEFAULT 0,
+            terminal_outcome TEXT,
+            digest_state TEXT NOT NULL DEFAULT 'none',
+            digest_due_at INTEGER,
+            last_error TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          )`;
+          const leaders = yield* makeLeaderStore();
+          const l1 = yield* leaders.ensureDefaultLeader();
+          const l2 = yield* leaders.createLeader({
+            id: "leader-legacy-2",
+            name: "Legacy Peer",
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            dispatchProjectIds: ["proj-a"],
+            capabilityTier: "scoped_dispatch",
+          });
+          yield* leaders.updateLeader(l1.id, {
+            pinnedThreadId: "xtwork-leader-default-mig",
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            dispatchProjectIds: ["proj-a", "proj-b"],
+            capabilityTier: "scoped_dispatch",
+          });
+          yield* leaders.updateLeader(l2.id, {
+            pinnedThreadId: "xtwork-leader-legacy2-mig",
+          });
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+
+          const interrupted: Array<Record<string, unknown>> = [];
+          const dispatchedCmds: Array<Record<string, unknown>> = [];
+          const waitRuns = new Map<string, Array<{ id: RunId; status: string }>>();
+          const schedNoOrch = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+          });
+          const c1 = yield* schedNoOrch.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-a",
+            title: "Same Key L1",
+            prompt: "Run L1",
+            parentThreadId: "xtwork-leader-default-mig",
+            clientRequestId: "shared-req-key",
+            callerOrigin: "desktop_user",
+          });
+          const c2 = yield* schedNoOrch.requestCrewDispatch({
+            leaderId: l2.id,
+            projectId: "proj-a",
+            title: "Same Key L2",
+            prompt: "Run L2",
+            parentThreadId: "xtwork-leader-legacy2-mig",
+            clientRequestId: "shared-req-key",
+            callerOrigin: "desktop_user",
+          });
+          expect(c1.crew.crewId).not.toBe(c2.crew.crewId);
+          yield* schedNoOrch.cancelCrew({ crewId: c2.crew.crewId, leaderId: l2.id });
+
+          const digestNow1 = yield* Clock.currentTimeMillis;
+          yield* sql`
+            UPDATE xtwork_crew_runs
+            SET state = 'completed', digest_state = 'pending', digest_due_at = ${digestNow1 - 1000}
+            WHERE crew_id = ${c1.crew.crewId}
+          `;
+          const digestWithoutOrch = yield* schedNoOrch.flushPendingDigests(digestNow1);
+          expect(digestWithoutOrch).toBe(0);
+          expect((yield* schedNoOrch.getCrew(c1.crew.crewId))?.digestState).toBe("pending");
+
+          const sched = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            orchestrator: {
+              dispatch: (cmd: Record<string, unknown>) => {
+                if (cmd.type === "run.interrupt") {
+                  interrupted.push(cmd);
+                  return Effect.succeed({ sequence: interrupted.length, storedEvents: [] });
+                }
+                dispatchedCmds.push(cmd);
+                if (cmd.type === "thread.create" && String(cmd.title).includes("MidRevoke")) {
+                  waitRuns.set(String(cmd.threadId), [{ id: RunId.make("run-mid-revoke"), status: "waiting" }]);
+                  return leaders
+                    .updateLeader(l1.id, { dispatchProjectIds: [] })
+                    .pipe(Effect.as({ sequence: dispatchedCmds.length, storedEvents: [] }));
+                }
+                if (cmd.type === "thread.create" && String(cmd.title).includes("WaitCancel")) {
+                  waitRuns.set(String(cmd.threadId), [{ id: RunId.make("run-waiting-1"), status: "waiting" }]);
+                }
+                if (cmd.type === "message.dispatch" && String(cmd.commandId).startsWith("crew-digest:")) {
+                  return Effect.succeed({ sequence: dispatchedCmds.length, storedEvents: [] });
+                }
+                return Effect.succeed({ sequence: dispatchedCmds.length, storedEvents: [] });
+              },
+              getThreadRecords: (threadId: ThreadId) =>
+                Effect.succeed({ runs: waitRuns.get(threadId as string) ?? [] }),
+            } as never,
+          });
+
+          const midRevoke = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-a",
+            title: "MidRevoke",
+            prompt: "Will lose whitelist mid-launch",
+            parentThreadId: "xtwork-leader-default-mig",
+            clientRequestId: "cr-mid-revoke",
+            callerOrigin: "desktop_user",
+          });
+          expect(midRevoke.crew.state).toBe("cancelled");
+          expect(interrupted.some((cmd) => cmd.threadId === midRevoke.crew.threadId)).toBe(true);
+
+          yield* leaders.updateLeader(l1.id, { dispatchProjectIds: ["proj-b"] });
+          const waitCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-b",
+            title: "WaitCancel",
+            prompt: "Waiting turn test",
+            parentThreadId: "xtwork-leader-default-mig",
+            clientRequestId: "cr-wait-cancel",
+            callerOrigin: "desktop_user",
+          });
+          expect(waitCrew.crew.state).toBe("running");
+          const reconcileNow = yield* Clock.currentTimeMillis;
+          yield* sched.reconcileCrewRuns(reconcileNow);
+          expect((yield* sched.getCrew(waitCrew.crew.crewId))?.state).toBe("running");
+
+          yield* sched.cancelCrew({
+            crewId: waitCrew.crew.crewId,
+            leaderId: l1.id,
+            reason: "Cancel waiting run",
+          });
+          expect(interrupted.some((cmd) => cmd.threadId === waitCrew.crew.threadId)).toBe(true);
+
+          const orphanCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-b",
+            title: "VanishOrphan",
+            prompt: "Orphan vanishes",
+            parentThreadId: "xtwork-leader-default-mig",
+            clientRequestId: "cr-vanish-orphan",
+            callerOrigin: "desktop_user",
+          });
+          const orphanNow = yield* Clock.currentTimeMillis;
+          const staleTime = orphanNow - 95_000;
+          yield* sql`
+            UPDATE xtwork_crew_runs
+            SET updated_at = ${staleTime}
+            WHERE crew_id = ${orphanCrew.crew.crewId}
+          `;
+          yield* sched.reconcileCrewRuns(orphanNow);
+          expect((yield* sched.getCrew(orphanCrew.crew.crewId))?.state).toBe("failed");
+
+          yield* leaders.updateLeader(l1.id, { dispatchProjectIds: [] });
+          const queuedBeforeArchive = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-a",
+            title: "QueuedArchiveSafe",
+            prompt: "Keep state unchanged",
+            parentThreadId: "xtwork-leader-default-mig",
+            clientRequestId: "cr-archive-readonly",
+            callerOrigin: "desktop_user",
+          });
+          expect(queuedBeforeArchive.crew.state).toBe("pending_approval");
+          yield* sql`UPDATE xtwork_crew_runs SET state = 'queued' WHERE crew_id = ${queuedBeforeArchive.crew.crewId}`;
+          const archiveCheck = yield* sched.prepareArchiveForLeader(l1.id);
+          expect(archiveCheck.blocked).toBe(true);
+          expect((yield* sched.getCrew(queuedBeforeArchive.crew.crewId))?.state).toBe("queued");
+
+          yield* sched.cancelCrew({ crewId: queuedBeforeArchive.crew.crewId, leaderId: l1.id });
+          const activeCrewDel = yield* leaders.updateLeader(l2.id, { dispatchProjectIds: ["proj-a"] });
+          const delCrew = yield* sched.requestCrewDispatch({
+            leaderId: activeCrewDel!.id,
+            projectId: "proj-a",
+            title: "Delegation Key",
+            prompt: "Delegate once",
+            parentThreadId: "xtwork-leader-legacy2-mig",
+            clientRequestId: "cr-del-fp",
+            callerOrigin: "desktop_user",
+          });
+          class CrewDelegationTestError extends Schema.TaggedError<
+            CrewDelegationTestError,
+            { readonly brand: unique symbol }
+          >()("CrewDelegationTestError", {
+            message: Schema.String,
+          }) {}
+          yield* sched.withAutoDelegation(
+            delCrew.crew.threadId,
+            null,
+            Effect.void,
+            (message) => new CrewDelegationTestError({ message }),
+            "idem-key-fp",
+            "local:cmd-a",
+          );
+          const mismatchedRetry = yield* sched
+            .withAutoDelegation(
+              delCrew.crew.threadId,
+              null,
+              Effect.void,
+              (message) => new CrewDelegationTestError({ message }),
+              "idem-key-fp",
+              "remote:sess2:env1:proj-b:idem-key-fp",
+            )
+            .pipe(Effect.result);
+          expect(mismatchedRetry._tag).toBe("Failure");
+          setActiveCrewHookController(undefined);
+          const uninitGate = yield* checkNavigatorDelegationAllowedHook(delCrew.crew.threadId, null, "x");
+          expect(uninitGate.allowed).toBe(false);
+
+          yield* sched.cancelCrew({ crewId: delCrew.crew.crewId, leaderId: l2.id });
+          const digestNow2 = yield* Clock.currentTimeMillis;
+          yield* sql`
+            UPDATE xtwork_crew_runs SET state = 'completed', digest_state = 'pending', digest_due_at = ${digestNow2 - 1000}
+            WHERE crew_id = ${c1.crew.crewId}
+          `;
+          yield* sched.flushPendingDigests(digestNow2);
+          const firstDigestCmd = dispatchedCmds.find((c) => String(c.commandId).startsWith("crew-digest:"));
+          expect(firstDigestCmd).toBeDefined();
+          yield* sql`UPDATE xtwork_crew_runs SET digest_state = 'pending' WHERE crew_id = ${c1.crew.crewId}`;
+          yield* sched.flushPendingDigests(digestNow2);
+          const digestCmds = dispatchedCmds.filter((c) => String(c.commandId).startsWith("crew-digest:"));
+          expect(digestCmds.length).toBeGreaterThanOrEqual(2);
+          expect(digestCmds[digestCmds.length - 1]!.commandId).toBe(firstDigestCmd!.commandId);
+
+          const repoRoot = join(tempDir, "mono");
+          const subPkg = join(repoRoot, "packages", "sub-pkg");
+          yield* Effect.promise(() => mkdir(subPkg, { recursive: true }));
+          execFileSync("git", ["init"], { cwd: repoRoot });
+          let ghCalledInSubdir = false;
+          let revListCalled = false;
+          const patrolSvc = yield* makeNavigatorPatrolService({
+            leaders,
+            items,
+            projectStore: {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-sub"), title: "SubPkg", workspaceRoot: subPkg } as never,
+                ]),
+            } as never,
+            orchestrator: {
+              dispatch: (cmd: Record<string, unknown>) => {
+                dispatchedCmds.push(cmd);
+                return Effect.succeed({ sequence: dispatchedCmds.length, storedEvents: [] });
+              },
+            } as never,
+            commandRunner: async ({ command, args }) => {
+              if (command === "git" && args[0] === "rev-parse") {
+                return { stdout: `${repoRoot}\n`, stderr: "", ok: true };
+              }
+              if (command === "git" && args[0] === "status") {
+                return { stdout: "", stderr: "", ok: true };
+              }
+              if (command === "git" && args[0] === "rev-list") {
+                revListCalled = true;
+                return { stdout: "3\t2\n", stderr: "", ok: true };
+              }
+              if (command === "gh") {
+                ghCalledInSubdir = true;
+                return { stdout: JSON.stringify([{ number: 99, title: "Parent repo PR" }]), stderr: "", ok: true };
+              }
+              return { stdout: "", stderr: "", ok: true };
+            },
+          });
+          yield* leaders.updateLeader(l2.id, { awarenessScope: { kind: "projects", projectIds: ["proj-sub"] } });
+          const subGitPatrol = yield* patrolSvc.createPatrol({
+            leaderId: l2.id,
+            name: "Sub Git",
+            kind: "git_repo_health",
+            projectIds: ["proj-sub"],
+          });
+          const subGitRun = yield* patrolSvc.runPatrolNow(subGitPatrol.id, l2.id);
+          expect(subGitRun.outcome).toBe("silent_clean");
+          expect(revListCalled).toBe(false);
+
+          const subPrPatrol = yield* patrolSvc.createPatrol({
+            leaderId: l2.id,
+            name: "Sub PR",
+            kind: "pr_ci_watch",
+            projectIds: ["proj-sub"],
+          });
+          const subPrRun = yield* patrolSvc.runPatrolNow(subPrPatrol.id, l2.id);
+          expect(subPrRun.outcome).toBe("silent_clean");
+          expect(ghCalledInSubdir).toBe(false);
+
+          const emptyGhPatrolSvc = yield* makeNavigatorPatrolService({
+            leaders,
+            items,
+            projectStore: {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-root"), title: "RepoRoot", workspaceRoot: repoRoot } as never,
+                ]),
+            } as never,
+            commandRunner: async ({ command, args }) => {
+              if (command === "git" && args[0] === "rev-parse") {
+                return { stdout: `${repoRoot}\n`, stderr: "", ok: true };
+              }
+              if (command === "gh") {
+                return { stdout: "   \n", stderr: "", ok: true };
+              }
+              return { stdout: "", stderr: "", ok: true };
+            },
+          });
+          yield* leaders.updateLeader(l2.id, { awarenessScope: { kind: "projects", projectIds: ["proj-root"] } });
+          const emptyGhPatrol = yield* emptyGhPatrolSvc.createPatrol({
+            leaderId: l2.id,
+            name: "Empty GH",
+            kind: "pr_ci_watch",
+            projectIds: ["proj-root"],
+          });
+          const emptyGhRun = yield* emptyGhPatrolSvc.runPatrolNow(emptyGhPatrol.id, l2.id);
+          expect(emptyGhRun.outcome).toBe("error");
+          expect((yield* emptyGhPatrolSvc.getPatrol(emptyGhPatrol.id))?.lastStatus).toBe("error");
+
+          const wakeItemSvc = yield* makeNavigatorPatrolService({
+            leaders,
+            items,
+            orchestrator: {
+              dispatch: (cmd: Record<string, unknown>) => {
+                dispatchedCmds.push(cmd);
+                return Effect.succeed({
+                  sequence: dispatchedCmds.length,
+                  storedEvents: [
+                    {
+                      event: {
+                        type: "run.created",
+                        payload: { id: "run-patrol-wake-1" },
+                      },
+                    },
+                  ],
+                });
+              },
+            } as never,
+          });
+          const loopPatrol = yield* wakeItemSvc.createPatrol({
+            leaderId: l2.id,
+            name: "Anti-loop digest",
+            kind: "custom_digest",
+            config: { wakeLlmOnDelta: true },
+          });
+          yield* items.createItem({
+            leaderId: l2.id,
+            title: "User initial item",
+            doneMeans: "Ack",
+            actorKind: "owner",
+          });
+          const firstDigestWake = yield* wakeItemSvc.runPatrolNow(loopPatrol.id, l2.id);
+          expect(firstDigestWake.outcome).toBe("woke_llm");
+          yield* leaders.attachRunId(
+            `patrol-wake:${loopPatrol.id}:${firstDigestWake.startedAt}`,
+            "run-patrol-wake-1",
+          ).pipe(Effect.orElseSucceed(() => undefined));
+          const fakePatrolPolicyCmd = `patrol-wake:${loopPatrol.id}:123`;
+          yield* leaders.persistPolicyBeforeLaunch({
+            commandId: fakePatrolPolicyCmd,
+            runId: "run-patrol-flag-check",
+            threadId: "xtwork-leader-legacy2-mig",
+            context: {
+              source: "desktop",
+              triggerOrigin: "auto",
+              leaderId: l2.id,
+              bindingId: null,
+              bindingEpoch: null,
+              connectionId: null,
+              chatId: null,
+              chatKind: "dm",
+              senderRole: "owner",
+              replyAudience: "local_only",
+              isolatedWorkspaceRoot: null,
+              companionScope: "private",
+            },
+          });
+          const { setActiveXtworkPolicyHook: setPolicyHook, XtworkIm: _imUnused, ..._rest } = yield* Effect.promise(
+            () => import("./XtworkImService.ts"),
+          );
+          setPolicyHook({
+            isProtectedThread: leaders.isProtectedThreadSync,
+            resolveProviderPolicy: leaders.resolveProviderPolicySync,
+            hasPersistedRunPolicy: leaders.hasRunPolicySync,
+            bindRunPolicyInTxn: () => Effect.die("unused"),
+            publishBoundRunPolicySync: leaders.publishBoundRunPolicySync,
+            recordNativeThreadPolicy: () => Effect.die("unused"),
+            getProtectedContext: leaders.getProtectedContextSync,
+            findLeaderByDesktopThread: leaders.findLeaderByDesktopThreadSync,
+            findLeaderById: leaders.findLeaderByIdSync,
+            getRunPolicy: leaders.getRunPolicySync,
+            resolveRunTriggerOrigin: leaders.resolveRunTriggerOriginSync,
+          });
+          const { runNavigatorTool } = yield* Effect.promise(() => import("./XtworkNavigatorMcp.ts"));
+          const flaggedByPatrol = yield* runNavigatorTool(
+            {
+              leaders,
+              items,
+              inquiries,
+              home: new (yield* Effect.promise(() => import("./XtworkNavigatorHome.ts"))).XtworkNavigatorHome(tempDir),
+              crewScheduler: sched,
+              patrols: wakeItemSvc,
+            },
+            {
+              threadId: "xtwork-leader-legacy2-mig",
+              runId: "run-patrol-flag-check",
+              triggerOrigin: "auto",
+              leaderId: l2.id,
+            },
+            "navigator__item_flag",
+            { summary: "Flag from patrol wake" },
+          );
+          setPolicyHook(undefined);
+          expect(flaggedByPatrol.isError).not.toBe(true);
+          const secondDigest = yield* wakeItemSvc.runPatrolNow(loopPatrol.id, l2.id);
+          expect(secondDigest.outcome).toBe("silent_clean");
         }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
       );
     } finally {

@@ -14,6 +14,7 @@ import {
 } from "./XtworkImSecurity.ts";
 import {
   findXtworkLeaderByDesktopThread,
+  getXtworkRunPolicy,
   isProtectedXtworkThread,
   resolveXtworkRunTriggerOrigin,
 } from "./XtworkImService.ts";
@@ -143,7 +144,7 @@ const schemas = {
       targetId: { type: "string" },
       label: { type: "string" },
     },
-    required: ["itemId", "linkKind", "targetId"] as const,
+    required: ["itemId", "expectedVersion", "linkKind", "targetId"] as const,
   },
   navigator__item_flag: {
     description: "Escalate a finding or anomaly from an auto or desktop turn into Needs You via transactional outbox.",
@@ -426,7 +427,10 @@ function filterVisibleSquadHandoffs(squad: SquadRecord, callerLeaderId: string):
     handoffs: squad.handoffs.filter(
       (h) =>
         h.fromLeaderId === callerLeaderId ||
-        (h.toLeaderId === callerLeaderId && h.state !== "pending_approval" && h.state !== "rejected"),
+        (h.toLeaderId === callerLeaderId &&
+          h.state !== "pending_approval" &&
+          h.state !== "rejected" &&
+          (h.approvalGrant !== "none" || h.targetThreadId !== null)),
     ),
   };
 }
@@ -564,15 +568,19 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
       const itemId = typeof args.itemId === "string" ? args.itemId : "";
       const linkKind = typeof args.linkKind === "string" ? args.linkKind : "";
       const targetId = typeof args.targetId === "string" ? args.targetId : "";
-      const expectedVersion =
-        typeof args.expectedVersion === "number" && Number.isFinite(args.expectedVersion)
-          ? Math.round(args.expectedVersion)
-          : undefined;
+      if (
+        typeof args.expectedVersion !== "number" ||
+        !Number.isSafeInteger(args.expectedVersion) ||
+        args.expectedVersion < 1
+      ) {
+        return toolResult("expectedVersion must be a positive integer.", true);
+      }
+      const expectedVersion = args.expectedVersion;
       const updated = yield* runtime.items
         .addItemLink({
           itemId,
           leaderId: leader.id,
-          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          expectedVersion,
           linkKind,
           targetId,
           ...(typeof args.label === "string" ? { label: args.label } : {}),
@@ -587,26 +595,52 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
     case "navigator__item_flag": {
       const runKey = caller.runId ?? `${caller.threadId}:no-run`;
       const used = autoItemFlagsByRun.get(runKey) ?? 0;
-      if (caller.triggerOrigin === "auto" && used >= MAX_AUTO_ITEM_FLAGS_PER_RUN) {
+      const isAutoOrigin = caller.triggerOrigin === "auto";
+      if (isAutoOrigin && used >= MAX_AUTO_ITEM_FLAGS_PER_RUN) {
         return toolResult("Autonomous turn reached the maximum of 3 item flags per turn.", true);
       }
       const summary = typeof args.summary === "string" ? args.summary.trim() : "";
       if (!summary) return toolResult("Summary is required.", true);
-      const flagged = yield* runtime.items.appendFlagEvent({
-        leaderId: leader.id,
-        ...(typeof args.itemId === "string" && args.itemId ? { itemId: args.itemId } : {}),
-        ...(typeof args.title === "string" && args.title ? { title: args.title } : {}),
-        ...(typeof args.doneMeans === "string" && args.doneMeans ? { doneMeans: args.doneMeans } : {}),
-        summary,
-        actorKind: caller.triggerOrigin === "auto" ? "auto" : "navigator",
-        actorRunId: caller.runId ?? null,
-        mail: "owed",
-      });
-      if (!flagged) return toolResult("Target item was not found.", true);
-      if (caller.triggerOrigin === "auto") {
+      const runPolicy = caller.runId ? getXtworkRunPolicy(caller.runId) : undefined;
+      const patrolId =
+        runPolicy?.commandId.startsWith("patrol-wake:")
+          ? runPolicy.commandId.slice("patrol-wake:".length).split(":")[0] || undefined
+          : undefined;
+      const actorKind = patrolId
+        ? ("patrol" as const)
+        : isAutoOrigin
+          ? ("auto" as const)
+          : ("navigator" as const);
+      if (isAutoOrigin) {
         autoItemFlagsByRun.set(runKey, used + 1);
       }
-      return toolResult({ item: flagged.item, event: flagged.event });
+      const flaggedRes = yield* runtime.items
+        .appendFlagEvent({
+          leaderId: leader.id,
+          ...(typeof args.itemId === "string" && args.itemId ? { itemId: args.itemId } : {}),
+          ...(typeof args.title === "string" && args.title ? { title: args.title } : {}),
+          ...(typeof args.doneMeans === "string" && args.doneMeans ? { doneMeans: args.doneMeans } : {}),
+          summary,
+          actorKind,
+          actorRunId: caller.runId ?? null,
+          ...(patrolId ? { sourcePatrolId: patrolId } : {}),
+          mail: "owed",
+        })
+        .pipe(Effect.result);
+      if (flaggedRes._tag === "Failure" || !flaggedRes.success) {
+        if (isAutoOrigin) {
+          const current = autoItemFlagsByRun.get(runKey) ?? 1;
+          if (current <= 1) {
+            autoItemFlagsByRun.delete(runKey);
+          } else {
+            autoItemFlagsByRun.set(runKey, current - 1);
+          }
+        }
+        return flaggedRes._tag === "Failure"
+          ? toolResult(flaggedRes.failure.message, true)
+          : toolResult("Target item was not found.", true);
+      }
+      return toolResult({ item: flaggedRes.success.item, event: flaggedRes.success.event });
     }
     case "navigator__home_read": {
       const kind = args.kind;
@@ -924,7 +958,7 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
         })
         .pipe(Effect.result);
       return stopped._tag === "Success"
-        ? toolResult({ squad: stopped.success })
+        ? toolResult({ squad: filterVisibleSquadHandoffs(stopped.success, leader.id) })
         : toolResult(stopped.failure instanceof Error ? stopped.failure.message : "Failed to stop Squad member.", true);
     }
     case "navigator__squad_freeze_item": {
@@ -940,7 +974,7 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
         .setItemFrozen({ squadId, itemId, frozen })
         .pipe(Effect.result);
       return updated._tag === "Success"
-        ? toolResult({ squad: updated.success })
+        ? toolResult({ squad: filterVisibleSquadHandoffs(updated.success, leader.id) })
         : toolResult(updated.failure instanceof Error ? updated.failure.message : "Failed to update frozen item.", true);
     }
   }

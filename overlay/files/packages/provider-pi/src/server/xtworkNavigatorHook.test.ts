@@ -264,4 +264,29 @@ describe("ADR-014 Slice 1-3: Pi extension triggerOrigin and desktop Navigator ca
     const spoofed = await hook({ toolName: "mcp__t3-code__todo__read", input: {} }, ctx);
     expect(spoofed?.block).toBe(true);
   });
+
+  it("preserves XTWORK security env vars through bundled runtime/pi/launch.mjs allowlist", async () => {
+    let dir = NodePath.resolve(import.meta.dirname);
+    let launcherPath: string | undefined;
+    for (let i = 0; i < 8; i += 1) {
+      const candidate = NodePath.join(dir, "runtime", "pi", "launch.mjs");
+      const exists = await NodeFSP.access(candidate)
+        .then(() => true)
+        .catch(() => false);
+      if (exists) {
+        launcherPath = candidate;
+        break;
+      }
+      dir = NodePath.dirname(dir);
+    }
+    expect(launcherPath).toBeDefined();
+    const launchSource = await NodeFSP.readFile(launcherPath!, "utf8");
+    expect(launchSource).not.toContain("//");
+    const match = launchSource.match(/const inherited = new Set\(\[([\s\S]*?)\]\)/);
+    expect(match).not.toBeNull();
+    const allowlist = new Set(Array.from(match![1]!.matchAll(/"([^"]+)"/g), (m) => m[1]!));
+    expect(allowlist.has("XTWORK_TRIGGER_ORIGIN")).toBe(true);
+    expect(allowlist.has("XTWORK_PROTECTED_SESSION")).toBe(true);
+    expect(allowlist.has("XTWORK_POLICY_DIGEST")).toBe(true);
+  });
 });

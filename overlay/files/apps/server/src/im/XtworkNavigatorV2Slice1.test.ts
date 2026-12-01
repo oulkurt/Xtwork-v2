@@ -946,4 +946,364 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });
+
+  it("closes Round-2 Slice 1 gaps: attachRunId immutability, partial protected JSON fail-closed, unpinned cross-thread deny, im__workspace_status privacy, strict ensureBinding failure, and IM auto readOnly plugin enforcement", async () => {
+    const {
+      runImTool,
+    } = await import("./XtworkImMcp.ts");
+    const { McpProtocol } = await import("effect/ai");
+    const NodeHttpPlatform = await import("@effect/platform-node/NodeHttpPlatform");
+    const SqlClientMod = await import("effect/sql/SqlClient");
+    const { RunId } = await import("@t3tools/contracts");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClientMod.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        const defaultLeader = yield* leaders.ensureDefaultLeader();
+        const scopedLeader = yield* leaders.createLeader({
+          id: "leader-r2-s1",
+          name: "R2 Slice 1",
+          awarenessScope: { kind: "none", projectIds: [] },
+          capabilityTier: "scoped_dispatch",
+          pluginToolPolicy: { mode: "inherit" },
+        });
+        const updatedLeader = (yield* leaders.updateLeader(scopedLeader.id, {
+          pinnedThreadId: `xtwork-leader-${scopedLeader.id}-pinned`,
+        }))!;
+
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-attach-cas",
+          threadId: "xtwork-im-cas-1",
+          context: normalizeExecutionContext({
+            source: "im",
+            triggerOrigin: "im_inbound",
+            leaderId: defaultLeader.id,
+            bindingId: null,
+            bindingEpoch: null,
+            connectionId: "conn-1",
+            chatId: "chat-1",
+            chatKind: "dm",
+            senderRole: "owner",
+            replyAudience: "owner_dm",
+            isolatedWorkspaceRoot: "/tmp/ws-1",
+            companionScope: "private",
+          }),
+        });
+        const attachedFirst = yield* leaders.attachRunId("cmd-attach-cas", "run-cas-1");
+        expect(attachedFirst?.runId).toBe("run-cas-1");
+        const attachedIdempotent = yield* leaders.attachRunId("cmd-attach-cas", "run-cas-1");
+        expect(attachedIdempotent?.runId).toBe("run-cas-1");
+        const attachedConflict = yield* leaders.attachRunId("cmd-attach-cas", "run-cas-2").pipe(Effect.result);
+        expect(attachedConflict._tag).toBe("Failure");
+
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-partial-run",
+          runId: "run-partial-1",
+          threadId: "custom-partial-prot",
+          context: normalizeExecutionContext({
+            source: "im",
+            triggerOrigin: "im_inbound",
+            leaderId: updatedLeader.id,
+            bindingId: null,
+            bindingEpoch: null,
+            connectionId: "conn-1",
+            chatId: "chat-1",
+            chatKind: "dm",
+            senderRole: "owner",
+            replyAudience: "owner_dm",
+            isolatedWorkspaceRoot: "/tmp/ws-partial",
+            companionScope: "private",
+          }),
+        });
+        yield* sql`
+          UPDATE xtwork_protected_threads
+          SET policy_json = '{}'
+          WHERE thread_id = 'custom-partial-prot'
+        `;
+        const partialReloaded = yield* makeLeaderStore();
+        expect(partialReloaded.getProtectedContextSync("custom-partial-prot")).toBeUndefined();
+        const providerPolicyPartial = partialReloaded.resolveProviderPolicySync(
+          "custom-partial-prot",
+          "run-partial-1",
+        );
+        expect(providerPolicyPartial.failClosed).toBe(true);
+
+        const imAutoContext = normalizeExecutionContext({
+          source: "im",
+          triggerOrigin: "auto",
+          leaderId: updatedLeader.id,
+          bindingId: null,
+          bindingEpoch: null,
+          connectionId: "conn-im-auto",
+          chatId: "chat-im-auto",
+          chatKind: "dm",
+          senderRole: "owner",
+          replyAudience: "owner_dm",
+          isolatedWorkspaceRoot: "/tmp/ws-im-auto",
+          companionScope: "private",
+        });
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-im-auto-plug",
+          runId: "run-im-auto-plug",
+          threadId: "xtwork-im-auto-plug",
+          context: imAutoContext,
+        });
+
+        setActiveXtworkPolicyHook({
+          ...makeHookFromStore(partialReloaded),
+          getRunPolicy: leaders.getRunPolicySync,
+          resolveRunTriggerOrigin: leaders.resolveRunTriggerOriginSync,
+          findLeaderById: leaders.findLeaderByIdSync,
+        });
+        try {
+          const readUnknownPartial = evaluateNavigatorThreadAccess(
+            updatedLeader.pinnedThreadId!,
+            { threadId: "custom-partial-prot", projectId: "proj-any" },
+          );
+          expect(readUnknownPartial.allowed).toBe(false);
+
+          const unpinnedRead = evaluateNavigatorThreadAccess(
+            `xtwork-leader-${updatedLeader.id}-stale`,
+            { threadId: "xtwork-im-auto-plug", projectId: "proj-any" },
+          );
+          expect(unpinnedRead.allowed).toBe(false);
+
+          const tools: PluginTool[] = [
+            {
+              name: "todo__list",
+              title: "List todos",
+              description: "List todos",
+              readOnly: true,
+              inputSchema: { type: "object", properties: {} },
+            },
+            {
+              name: "obsidian__write",
+              title: "Write obsidian",
+              description: "Write obsidian",
+              readOnly: false,
+              inputSchema: { type: "object", properties: {} },
+            },
+          ];
+          const plugins = makeXtworkPlugins({
+            host: {
+              onEvent: () => () => undefined,
+              list: async () => tools,
+              invoke: async (name: string) => ({ ok: true, name }),
+            } as unknown as XtworkPluginHost,
+          });
+          const dynamicMiddleware = McpServer.middleware<{
+            provides: McpInvocationContext.McpInvocationContext;
+          }>()(
+            (effect) =>
+              Effect.provideService(effect, McpInvocationContext.McpInvocationContext, {
+                environmentId: EnvironmentId.make("env-1"),
+                capabilities: new Set<never>(),
+                issuedAt: 0,
+                requestNamespace: "ns",
+                thread: {
+                  threadId: ThreadId.make("xtwork-im-auto-plug"),
+                  runId: RunId.make("run-im-auto-plug"),
+                  providerSessionId: "sess-im-auto-plug",
+                  providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+                },
+                imExecution: {
+                  turnId: "turn-im-auto",
+                  threadId: "xtwork-im-auto-plug",
+                  context: { ...imAutoContext, triggerOrigin: "im_inbound" },
+                },
+                client: undefined,
+              }),
+            { global: true },
+          );
+          const httpLayer = McpServer.layerHttp({
+            name: "im-auto-plugin-test",
+            version: "1.0.0",
+            path: "/mcp",
+            protocols: [McpProtocol.v2025_06_18],
+            registrations: Layer.mergeAll(
+              XtworkPluginMcp.layer,
+              XtworkPluginMcp.visibilityLayer,
+              dynamicMiddleware,
+            ),
+          }).pipe(
+            Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+            Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+          );
+          const { handler, dispose } = HttpRouter.toWebHandler(httpLayer, { disableLogger: true });
+          try {
+            const headers = {
+              accept: "application/json, text/event-stream",
+              "content-type": "application/json",
+            };
+            const initRes = yield* Effect.promise(() =>
+              handler(
+                new Request("http://t3.test/mcp", {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "initialize",
+                    params: {
+                      protocolVersion: "2025-06-18",
+                      capabilities: {},
+                      clientInfo: { name: "test", version: "1.0.0" },
+                    },
+                  }),
+                }),
+              ),
+            );
+            const sid = initRes.headers.get("mcp-session-id")!;
+            const listRes = yield* Effect.promise(() =>
+              handler(
+                new Request("http://t3.test/mcp", {
+                  method: "POST",
+                  headers: { ...headers, "mcp-session-id": sid },
+                  body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+                }),
+              ),
+            );
+            const listJson = (yield* Effect.promise(() => listRes.json())) as {
+              result: { tools: Array<{ name: string }> };
+            };
+            const visibleNames = listJson.result.tools.map((t) => t.name);
+            expect(visibleNames).toContain("todo__list");
+            expect(visibleNames).not.toContain("obsidian__write");
+            const writeRes = yield* Effect.promise(() =>
+              handler(
+                new Request("http://t3.test/mcp", {
+                  method: "POST",
+                  headers: { ...headers, "mcp-session-id": sid },
+                  body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 3,
+                    method: "tools/call",
+                    params: { name: "obsidian__write", arguments: {} },
+                  }),
+                }),
+              ),
+            );
+            const writeJson = (yield* Effect.promise(() => writeRes.json())) as {
+              result?: { isError?: boolean };
+              error?: { message: string };
+            };
+            expect(writeJson.error ?? writeJson.result?.isError).toBeTruthy();
+          } finally {
+            yield* Effect.promise(() => dispose());
+          }
+        } finally {
+          setActiveXtworkPolicyHook(undefined);
+        }
+
+        yield* leaders.updateLeader(defaultLeader.id, {
+          imPolicy: {
+            ownerDm: {
+              delegationMode: "scoped_auto",
+              progressReportMode: "completion_and_blocked",
+              allowedProjectIds: ["proj-1"],
+            },
+            group: {
+              delegationMode: "always_ask",
+              progressReportMode: "completion_and_blocked",
+              allowedProjectIds: [],
+            },
+          },
+        });
+        const wsSnapshotProjection = {
+          getAgentAwarenessSnapshot: () =>
+            Effect.succeed({
+              snapshotSequence: 9,
+              threads: [
+                {
+                  ...makeAwarenessThread({
+                    id: "secret-thread-xyz",
+                    projectId: "proj-1",
+                    title: "Secret Title",
+                    status: "idle",
+                    activityRunStatus: null,
+                  }),
+                  latestRunId: RunId.make("run-secret-xyz"),
+                  latestRunCompletedAt: DateTime.nowUnsafe(),
+                },
+              ],
+            }),
+        } as never;
+        const wsExec = {
+          turnId: "turn-ws-status",
+          threadId: "xtwork-im-ws-status",
+          context: normalizeExecutionContext({
+            source: "im",
+            leaderId: defaultLeader.id,
+            connectionId: "c1",
+            chatId: "dm-1",
+            chatKind: "dm",
+            senderRole: "owner",
+            replyAudience: "owner_dm",
+            isolatedWorkspaceRoot: "/tmp/ws",
+            companionScope: "private",
+          }),
+        };
+        const wsScopedOut = yield* Effect.promise(() =>
+          runImTool(
+            {
+              leaders,
+              approvals: new ImApprovals(),
+              markReplySucceeded: () => undefined,
+              projection: wsSnapshotProjection,
+            },
+            wsExec,
+            "im__workspace_status",
+            { projectId: "proj-1" },
+            new AbortController().signal,
+          ),
+        );
+        const autoApprovals = new ImApprovals();
+        autoApprovals.require = async () => undefined;
+        const wsUnscopedOut = yield* Effect.promise(() =>
+          runImTool(
+            {
+              leaders,
+              approvals: autoApprovals,
+              markReplySucceeded: () => undefined,
+              projection: wsSnapshotProjection,
+            },
+            wsExec,
+            "im__workspace_status",
+            {},
+            new AbortController().signal,
+          ),
+        );
+        for (const out of [wsScopedOut, wsUnscopedOut]) {
+          const wsStatusText = JSON.stringify(out);
+          expect(wsStatusText).not.toContain("latestCompletedKey");
+          expect(wsStatusText).not.toContain("latestCompletedAtMs");
+          expect(wsStatusText).not.toContain("secret-thread-xyz");
+          expect(wsStatusText).not.toContain("run-secret-xyz");
+        }
+
+        let syncBindingsCalled = false;
+        const failingLeaders = {
+          ...leaders,
+          ensureBinding: () => Effect.fail(new Error("db write blocked") as never),
+        };
+        const ensureFail = yield* syncBridgeBindingsOnce(
+          failingLeaders as never,
+          async (method) => {
+            if (method === "connections.list") {
+              return { connections: [{ id: "conn-fail-ensure", platform: "wechat", claimed: true }] };
+            }
+            if (method === "connections.syncBindings") {
+              syncBindingsCalled = true;
+            }
+            return {};
+          },
+          true,
+          true,
+        ).pipe(Effect.result);
+        expect(ensureFail._tag).toBe("Failure");
+        expect(syncBindingsCalled).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
 });

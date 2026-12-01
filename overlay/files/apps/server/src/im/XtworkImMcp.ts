@@ -162,9 +162,14 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
         leaderStore: service.leaders,
         approvals: service.approvals,
       });
+      const {
+        latestCompletedKey: _latestCompletedKey,
+        latestCompletedAtMs: _latestCompletedAtMs,
+        ...safeScoped
+      } = scoped;
       return untrustedEnvelope(
         {
-          ...scoped,
+          ...safeScoped,
           projectId: requestedProjectId ?? null,
         },
         context,
@@ -181,9 +186,14 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       leaderStore: service.leaders,
       approvals: service.approvals,
     });
+    const {
+      latestCompletedKey: _latestCompletedKey,
+      latestCompletedAtMs: _latestCompletedAtMs,
+      ...safeScoped
+    } = scoped;
     return untrustedEnvelope(
       {
-        ...scoped,
+        ...safeScoped,
         projectId: requestedProjectId ?? null,
       },
       context,

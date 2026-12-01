@@ -27,6 +27,7 @@ import { makeSlotArbiter, DEFAULT_CREW_BUDGET, type CrewSlotBudgetView } from ".
 import {
   makeCrewScheduler,
   setActiveCrewHookController,
+  type CrewRunRecord,
   type CrewScheduler,
 } from "./XtworkCrewScheduler.ts";
 import { bridgeOptions, type BridgePayload, isRecord, XtworkImBridgeHost } from "./XtworkImBridgeHost.ts";
@@ -135,7 +136,11 @@ export interface XtworkPolicyHook {
   readonly getProtectedContext: (threadId: string | undefined) => TurnExecutionContext | undefined;
   readonly findLeaderByDesktopThread?: (threadId: string) => LeaderRecord | undefined;
   readonly findLeaderByCrewThread?: (threadId: string) => LeaderRecord | undefined;
+  readonly getCrewRunByThread?: (
+    threadId: string,
+  ) => { readonly crew: CrewRunRecord; readonly leader: LeaderRecord | undefined } | undefined;
   readonly findLeaderById?: (leaderId: string) => LeaderRecord | undefined;
+  readonly getRunPolicy?: (runId: string) => PersistedRunPolicy | undefined;
   readonly resolveRunTriggerOrigin?: (threadId: string, runId?: string | null) => TriggerOrigin | null;
   readonly persistDesktopRunPolicy?: (input: {
     readonly commandId: string;
@@ -171,8 +176,18 @@ export function findXtworkLeaderByCrewThread(threadId: string): LeaderRecord | u
   return activePolicyHook?.findLeaderByCrewThread?.(threadId);
 }
 
+export function getXtworkCrewRunByThread(
+  threadId: string,
+): { readonly crew: CrewRunRecord; readonly leader: LeaderRecord | undefined } | undefined {
+  return activePolicyHook?.getCrewRunByThread?.(threadId);
+}
+
 export function findXtworkLeaderById(leaderId: string): LeaderRecord | undefined {
   return activePolicyHook?.findLeaderById?.(leaderId);
+}
+
+export function getXtworkRunPolicy(runId: string): PersistedRunPolicy | undefined {
+  return activePolicyHook?.getRunPolicy?.(runId);
 }
 
 export function resolveXtworkRunTriggerOrigin(threadId: string, runId?: string | null): TriggerOrigin | null {
@@ -792,10 +807,16 @@ export const syncBridgeBindingsOnce = Effect.fnUntraced(function* (
     if (!isRecord(conn) || typeof conn.id !== "string") continue;
     const connPlatform = sanitizeBindingPlatform(conn.platform) ?? undefined;
     const claimed = isConnectionClaimed(conn);
-    const binding = yield* leaders
+    const bindingRes = yield* leaders
       .ensureBinding(conn.id, DEFAULT_LEADER_ID, connPlatform, claimed)
-      .pipe(Effect.orElseSucceed(() => undefined));
-    if (!binding) continue;
+      .pipe(Effect.result);
+    if (bindingRes._tag === "Failure") {
+      if (strictOnError) {
+        return yield* imError("IM bridge binding persistence failed during startup.");
+      }
+      continue;
+    }
+    const binding = bindingRes.success;
     const leaderRecord = leaderById.get(binding.leaderId);
     const leaderPaused = leaderRecord?.status === "paused";
     bindingsPayload.push({
@@ -877,9 +898,21 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
       findLeaderByDesktopThread: leaders.findLeaderByDesktopThreadSync,
       findLeaderByCrewThread: (threadId) => {
         const crewRun = crewSchedulerRef?.getCrewByThreadIdSync(threadId);
-        return crewRun ? leaders.findLeaderByIdSync(crewRun.leaderId) : undefined;
+        if (!crewRun || (crewRun.state !== "launching" && crewRun.state !== "running")) {
+          return undefined;
+        }
+        return leaders.findLeaderByIdSync(crewRun.leaderId);
+      },
+      getCrewRunByThread: (threadId) => {
+        const crewRun = crewSchedulerRef?.getCrewByThreadIdSync(threadId);
+        if (!crewRun) return undefined;
+        return {
+          crew: crewRun,
+          leader: leaders.findLeaderByIdSync(crewRun.leaderId),
+        };
       },
       findLeaderById: leaders.findLeaderByIdSync,
+      getRunPolicy: leaders.getRunPolicySync,
       resolveRunTriggerOrigin: leaders.resolveRunTriggerOriginSync,
       persistDesktopRunPolicy: ({ commandId, threadId, triggerOrigin }) => {
         const leader = leaders.findLeaderByDesktopThreadSync(threadId);
@@ -1041,8 +1074,9 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           if (isProtectedXtworkThread(input.threadId)) return "";
           const crewRun = yield* crewScheduler.getCrewByThreadId(input.threadId);
           if (crewRun) {
+            if (crewRun.state !== "launching" && crewRun.state !== "running") return "";
             const crewLeader = yield* leaders.getLeader(crewRun.leaderId);
-            if (!crewLeader) return "";
+            if (!crewLeader || crewLeader.status !== "active") return "";
             const crewManual = yield* tryWork(() =>
               home.readFile({ leaderId: crewLeader.id, kind: "crew", triggerOrigin: "desktop_user" }),
             ).pipe(Effect.orElseSucceed(() => ({ content: "" })));
@@ -1235,9 +1269,7 @@ const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
   if (!leader || leader.status === "archived") return yield* imError("Leader not found.");
   let previousActiveThreadId: ThreadId | undefined;
   if (leader.pinnedThreadId) {
-    const existing = yield* service.orchestrator.getThreadShell(ThreadId.make(leader.pinnedThreadId)).pipe(
-      Effect.orElseSucceed(() => null),
-    );
+    const existing = yield* service.orchestrator.getThreadShell(ThreadId.make(leader.pinnedThreadId));
     if (existing !== null && existing.deletedAt === null && existing.archivedAt === null) {
       if (!forceNew) {
         return { leader, threadId: leader.pinnedThreadId };
@@ -1314,19 +1346,37 @@ const syncConnectionsWithLeaders = Effect.fnUntraced(function* (
       { paused: l.status === "paused", pauseGeneration: l.pauseGeneration, pauseVersion: l.pauseVersion },
     ]),
   );
+  const existingBindingByConn = new Map(
+    (yield* leadersStore.listBindings().pipe(Effect.orElseSucceed(() => [] as LeaderBindingRecord[]))).map((b) => [
+      b.connectionId,
+      b,
+    ]),
+  );
   const toSync: Array<Record<string, unknown>> = [];
   const syncAttemptPauseVersionByConn = new Map<string, number>();
   for (const conn of rawConnections) {
     if (isRecord(conn) && typeof conn.id === "string") {
       const connPlatform = sanitizeBindingPlatform(conn.platform) ?? undefined;
       const claimed = isConnectionClaimed(conn);
-      const binding = yield* leadersStore.ensureBinding(conn.id, DEFAULT_LEADER_ID, connPlatform, claimed).pipe(
-        Effect.orElseSucceed(() => undefined),
-      );
+      let binding = existingBindingByConn.get(conn.id);
+      if (!binding) {
+        binding = yield* leadersStore.ensureBinding(conn.id, DEFAULT_LEADER_ID, connPlatform, claimed).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (binding) {
+          existingBindingByConn.set(conn.id, binding);
+        }
+      }
       if (binding && ((connPlatform && binding.platform !== connPlatform) || (claimed && !binding.claimed))) {
         yield* leadersStore
           .recordBindingPlatform(conn.id, connPlatform ?? binding.platform ?? "", claimed)
           .pipe(Effect.ignore);
+        binding = {
+          ...binding,
+          ...(connPlatform ? { platform: connPlatform } : {}),
+          ...(claimed ? { claimed: true } : {}),
+        };
+        existingBindingByConn.set(conn.id, binding);
       }
       if (binding) {
         const leaderRec = leaderById.get(binding.leaderId);
@@ -1413,7 +1463,10 @@ const resolveLeaderConnections = (
           })),
         );
       }
-      return markPendingBindingSyncIfCurrent(service, b, latestLeader.pauseVersion).pipe(
+      return markPendingBindingSyncIfCurrent(service, b, latestLeader.pauseVersion, {
+        activeBinding: b,
+        ownerLeader: latestLeader,
+      }).pipe(
         Effect.as({
           ...freshConn,
           desiredLeaderId: b.leaderId,
@@ -1643,6 +1696,7 @@ const createLeaderRecordsInTx = Effect.fnUntraced(function* (
     readonly imPolicy?: ImDelegationPolicy;
     readonly lang?: string;
   },
+  options?: { readonly skipCacheUpdate?: boolean },
 ) {
   const leadersStore = service.leaders!;
   const template = input.templateId ? getNavigatorTemplate(input.templateId) : undefined;
@@ -1657,22 +1711,25 @@ const createLeaderRecordsInTx = Effect.fnUntraced(function* (
         : undefined;
   const leaderId = input.id ?? `leader-${randomUUID().slice(0, 8)}`;
   const created = yield* leadersStore
-    .createLeader({
-      id: leaderId,
-      name: input.name,
-      ...(input.avatar !== undefined
-        ? { avatar: input.avatar }
-        : template
-          ? { avatar: template.avatar }
-          : {}),
-      ...(effectiveRoleText !== undefined ? { role: effectiveRoleText } : {}),
-      ...(input.awarenessScope ? { awarenessScope: input.awarenessScope } : {}),
-      ...(input.dispatchProjectIds ? { dispatchProjectIds: input.dispatchProjectIds } : {}),
-      capabilityTier: input.capabilityTier ?? template?.defaultCapabilityTier ?? "propose",
-      ...(input.pluginToolPolicy ? { pluginToolPolicy: input.pluginToolPolicy } : {}),
-      ...(template ? { templateId: template.id } : {}),
-      ...(input.imPolicy ? { imPolicy: input.imPolicy } : {}),
-    })
+    .createLeader(
+      {
+        id: leaderId,
+        name: input.name,
+        ...(input.avatar !== undefined
+          ? { avatar: input.avatar }
+          : template
+            ? { avatar: template.avatar }
+            : {}),
+        ...(effectiveRoleText !== undefined ? { role: effectiveRoleText } : {}),
+        ...(input.awarenessScope ? { awarenessScope: input.awarenessScope } : {}),
+        ...(input.dispatchProjectIds ? { dispatchProjectIds: input.dispatchProjectIds } : {}),
+        capabilityTier: input.capabilityTier ?? template?.defaultCapabilityTier ?? "propose",
+        ...(input.pluginToolPolicy ? { pluginToolPolicy: input.pluginToolPolicy } : {}),
+        ...(template ? { templateId: template.id } : {}),
+        ...(input.imPolicy ? { imPolicy: input.imPolicy } : {}),
+      },
+      options,
+    )
     .pipe(Effect.mapError((cause) => imError(cause)));
 
   const seededPatrols: PatrolRecord[] = [];
@@ -1877,6 +1934,7 @@ const markPendingBindingSyncIfCurrent = Effect.fnUntraced(function* (
   service: ImService,
   binding: { readonly connectionId: string; readonly bindingId: string; readonly leaderId?: string; readonly epoch: number },
   expectedPauseVersion = 0,
+  preloaded?: { readonly activeBinding?: LeaderBindingRecord; readonly ownerLeader?: LeaderRecord },
 ) {
   if (!service.pendingBindingSyncs) return;
   if (binding.epoch < getHighestBindingEpoch(service, binding.connectionId)) return;
@@ -1884,14 +1942,20 @@ const markPendingBindingSyncIfCurrent = Effect.fnUntraced(function* (
     service.pendingBindingSyncs.set(binding.connectionId, bindingSyncToken(binding.bindingId, expectedPauseVersion));
     return;
   }
-  const currentRes = yield* service.leaders.activeBindingForConnection(binding.connectionId).pipe(Effect.result);
+  const currentRes =
+    preloaded?.activeBinding && preloaded.activeBinding.connectionId === binding.connectionId
+      ? ({ _tag: "Success" as const, success: preloaded.activeBinding })
+      : yield* service.leaders.activeBindingForConnection(binding.connectionId).pipe(Effect.result);
   if (binding.epoch < getHighestBindingEpoch(service, binding.connectionId)) return;
   if (currentRes._tag === "Failure") {
     service.pendingBindingSyncs.set(binding.connectionId, bindingSyncToken(binding.bindingId, expectedPauseVersion));
     return;
   }
   if (currentRes.success?.bindingId === binding.bindingId) {
-    const ownerRes = yield* service.leaders.getLeader(currentRes.success.leaderId).pipe(Effect.result);
+    const ownerRes =
+      preloaded?.ownerLeader && preloaded.ownerLeader.id === currentRes.success.leaderId
+        ? ({ _tag: "Success" as const, success: preloaded.ownerLeader })
+        : yield* service.leaders.getLeader(currentRes.success.leaderId).pipe(Effect.result);
     const livePauseVersion = ownerRes._tag === "Success" ? (ownerRes.success?.pauseVersion ?? 0) : expectedPauseVersion;
     const tokenPauseVersion = Math.max(expectedPauseVersion, livePauseVersion);
     service.pendingBindingSyncs.set(binding.connectionId, bindingSyncToken(binding.bindingId, tokenPauseVersion));
@@ -2710,9 +2774,17 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           return failure("请提供有效的 eventIds 或设置 all: true。", 400);
         }
         const acknowledgedCount = yield* service.items.markMailSent(targetIds);
-        const maxSeq = targetIds.reduce((max, id) => Math.max(max, owedById.get(id)?.seq ?? 0), 0);
-        if (maxSeq > 0) {
-          yield* service.items.acknowledgeExternalEvents(leaderId, maxSeq).pipe(Effect.ignore);
+        const maxSeqByItemId = new Map<string, number>();
+        for (const id of targetIds) {
+          const evt = owedById.get(id);
+          if (!evt) continue;
+          const prev = maxSeqByItemId.get(evt.itemId) ?? 0;
+          if (evt.seq > prev) {
+            maxSeqByItemId.set(evt.itemId, evt.seq);
+          }
+        }
+        if (maxSeqByItemId.size > 0) {
+          yield* service.items.acknowledgeExternalEventsForItems(leaderId, maxSeqByItemId).pipe(Effect.ignore);
         }
         const [summary, remainingOwed] = yield* Effect.all([
           service.items.summarizeLeader(leaderId),
@@ -2858,15 +2930,19 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (writing && itemId && itemAction === "link") {
         const linkKind = typeof params.linkKind === "string" ? params.linkKind : "";
         const targetId = typeof params.targetId === "string" ? params.targetId : "";
-        const expectedVersion =
-          typeof params.expectedVersion === "number" && Number.isFinite(params.expectedVersion)
-            ? Math.round(params.expectedVersion)
-            : undefined;
+        if (
+          typeof params.expectedVersion !== "number" ||
+          !Number.isSafeInteger(params.expectedVersion) ||
+          params.expectedVersion < 1
+        ) {
+          return failure("关联事项必须提供有效的整数 expectedVersion。", 400);
+        }
+        const expectedVersion = params.expectedVersion;
         return yield* service.items
           .addItemLink({
             itemId,
             leaderId,
-            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+            expectedVersion,
             linkKind,
             targetId,
             ...(typeof params.label === "string" ? { label: params.label } : {}),
@@ -3023,21 +3099,25 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                   if (!decided.ok) {
                     return yield* Effect.fail(routeFail(decided.code === "not_found" ? 404 : 409, decided.message));
                   }
-                  const seeded = yield* createLeaderRecordsInTx(service, {
-                    name: nextName,
-                    ...(typeof edits.avatar === "string"
-                      ? { avatar: edits.avatar }
-                      : payload.avatar
-                        ? { avatar: payload.avatar }
-                        : {}),
-                    role: nextRole,
-                    awarenessScope: parsedScope.value,
-                    dispatchProjectIds: parsedDispatch.value,
-                    capabilityTier: parsedTier.value,
-                    ...(parsedPluginPolicy?.ok ? { pluginToolPolicy: parsedPluginPolicy.value } : {}),
-                    ...(nextTemplateId ? { templateId: nextTemplateId } : {}),
-                    ...(typeof params.lang === "string" ? { lang: params.lang } : {}),
-                  }).pipe(Effect.mapError((err) => routeFail(400, err.message)));
+                  const seeded = yield* createLeaderRecordsInTx(
+                    service,
+                    {
+                      name: nextName,
+                      ...(typeof edits.avatar === "string"
+                        ? { avatar: edits.avatar }
+                        : payload.avatar
+                          ? { avatar: payload.avatar }
+                          : {}),
+                      role: nextRole,
+                      awarenessScope: parsedScope.value,
+                      dispatchProjectIds: parsedDispatch.value,
+                      capabilityTier: parsedTier.value,
+                      ...(parsedPluginPolicy?.ok ? { pluginToolPolicy: parsedPluginPolicy.value } : {}),
+                      ...(nextTemplateId ? { templateId: nextTemplateId } : {}),
+                      ...(typeof params.lang === "string" ? { lang: params.lang } : {}),
+                    },
+                    { skipCacheUpdate: true },
+                  ).pipe(Effect.mapError((err) => routeFail(400, err.message)));
                   yield* appendInquiryItemEvent(decided.inquiry).pipe(
                     Effect.mapError((err) => routeFail(400, err instanceof Error ? err.message : String(err))),
                   );
@@ -3051,6 +3131,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 }
                 return failure(err instanceof Error ? err.message : "确认创建同级领航员失败。", 400);
               }
+              yield* service.leaders!.refreshLeaderCache(txRes.success.seeded.leader.id).pipe(Effect.ignore);
               yield* seedLeaderHomeFiles(service, txRes.success.seeded);
               return response({
                 inquiry: txRes.success.inquiry,
@@ -3076,22 +3157,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               if (currentFile.success.sha256 !== payload.previousSha256) {
                 return failure("记忆文件在等待确认期间已被修改，当前提案快照已失效。", 409);
               }
-              const writeRes = yield* tryWork(() =>
-                service.home!.writeMemoryChecked({
-                  leaderId,
-                  scope: payload.scope,
-                  ...(payload.note ? { note: payload.note } : {}),
-                  nextText: payload.proposedText,
-                  expectedSha256: payload.previousSha256,
-                  bypassDegradationCheck: true,
-                }),
-              ).pipe(Effect.result);
-              if (writeRes._tag === "Failure") {
-                return failure(writeRes.failure.message, 400);
-              }
-              if (writeRes.success.status !== "written") {
-                return failure("记忆文件在等待确认期间已被修改，当前提案快照已失效。", 409);
-              }
+              let wroteSha256: string | undefined;
               const txRes = yield* runInTx(
                 Effect.gen(function* () {
                   const decided = yield* inquiriesStore.decideInquiry({
@@ -3107,19 +3173,39 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                   yield* appendInquiryItemEvent(decided.inquiry).pipe(
                     Effect.mapError((err) => routeFail(400, err instanceof Error ? err.message : String(err))),
                   );
-                  return decided.inquiry;
+                  const writeRes = yield* tryWork(() =>
+                    service.home!.writeMemoryChecked({
+                      leaderId,
+                      scope: payload.scope,
+                      ...(payload.note ? { note: payload.note } : {}),
+                      nextText: payload.proposedText,
+                      expectedSha256: payload.previousSha256,
+                      bypassDegradationCheck: true,
+                    }),
+                  ).pipe(Effect.mapError((err) => routeFail(400, err.message)));
+                  if (writeRes.status !== "written") {
+                    return yield* Effect.fail(
+                      routeFail(409, "记忆文件在等待确认期间已被修改，当前提案快照已失效。"),
+                    );
+                  }
+                  wroteSha256 = writeRes.sha256;
+                  return { inquiry: decided.inquiry, writeResult: writeRes };
                 }),
               ).pipe(Effect.result);
               if (txRes._tag === "Failure") {
-                yield* tryWork(() =>
-                  service.home!.writeMemoryChecked({
-                    leaderId,
-                    scope: payload.scope,
-                    ...(payload.note ? { note: payload.note } : {}),
-                    nextText: currentFile.success.content,
-                    bypassDegradationCheck: true,
-                  }),
-                ).pipe(Effect.ignore);
+                if (wroteSha256 !== undefined) {
+                  const rollbackSha = wroteSha256;
+                  yield* tryWork(() =>
+                    service.home!.writeMemoryChecked({
+                      leaderId,
+                      scope: payload.scope,
+                      ...(payload.note ? { note: payload.note } : {}),
+                      nextText: currentFile.success.content,
+                      expectedSha256: rollbackSha,
+                      bypassDegradationCheck: true,
+                    }),
+                  ).pipe(Effect.ignore);
+                }
                 const err = txRes.failure;
                 if (err && typeof err === "object" && "_tag" in err && err._tag === "RouteFail") {
                   return failure((err as RouteFail).message, (err as RouteFail).status);
@@ -3127,9 +3213,13 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 return failure(err instanceof Error ? err.message : "确认记忆更新失败。", 400);
               }
               return response({
-                inquiry: txRes.success,
-                writeResult: writeRes.success,
+                inquiry: txRes.success.inquiry,
+                writeResult: txRes.success.writeResult,
               });
+            }
+
+            if (existing.kind === "crew_dispatch" && !service.crewScheduler) {
+              return failure("Crew 调度服务暂不可用。", 503);
             }
 
             if (existing.kind === "crew_dispatch" && service.crewScheduler) {
@@ -3160,6 +3250,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                             leaderId,
                             addProjectToWhitelist: resultObj.addProjectToWhitelist === true,
                             deferLaunch: true,
+                            skipCacheUpdate: true,
                           })
                           .pipe(Effect.mapError((err) => routeFail(400, err.message)))
                       : yield* service.crewScheduler!
@@ -3184,6 +3275,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               }
               let finalCrew = txRes.success.crew;
               if (decision === "accepted") {
+                yield* service.leaders!.refreshLeaderCache(leaderId).pipe(Effect.ignore);
                 yield* service.crewScheduler.reconcileCrewRuns().pipe(Effect.ignore);
                 finalCrew =
                   (yield* service.crewScheduler.getCrewById?.(payload.crewId).pipe(Effect.orElseSucceed(() => undefined))) ??
@@ -3193,6 +3285,10 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 inquiry: txRes.success.inquiry,
                 ...(finalCrew ? { crew: finalCrew } : {}),
               });
+            }
+
+            if (existing.kind === "squad_handoff" && !service.squads) {
+              return failure("Squad 协作服务暂不可用。", 503);
             }
 
             if (existing.kind === "squad_handoff" && service.squads) {
@@ -3412,12 +3508,16 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                       return yield* Effect.fail(routeFail(400, parsedTier.error));
                     }
                     const updatedLeader = yield* service.leaders!
-                      .updateLeader(leaderId, {
-                        templateId: tpl.id,
-                        capabilityTier: parsedTier.value,
-                        ...(parsedScope?.ok ? { awarenessScope: parsedScope.value } : {}),
-                        ...(parsedDispatch?.ok ? { dispatchProjectIds: parsedDispatch.value } : {}),
-                      })
+                      .updateLeader(
+                        leaderId,
+                        {
+                          templateId: tpl.id,
+                          capabilityTier: parsedTier.value,
+                          ...(parsedScope?.ok ? { awarenessScope: parsedScope.value } : {}),
+                          ...(parsedDispatch?.ok ? { dispatchProjectIds: parsedDispatch.value } : {}),
+                        },
+                        { skipCacheUpdate: true },
+                      )
                       .pipe(Effect.mapError((err) => routeFail(400, err instanceof Error ? err.message : String(err))));
                     if (!updatedLeader) {
                       return yield* Effect.fail(routeFail(404, "找不到对应的领航员。"));
@@ -3480,15 +3580,21 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 }
                 return failure(err instanceof Error ? err.message : "执行征询提案失败。", 400);
               }
-              if (txRes.success.updatedLeaderForManifest && service.home) {
-                const projectTitles = yield* loadProjectTitleById(service.projectStore);
-                yield* tryWork(() =>
-                  service.home!.syncNavigatorManifest(txRes.success.updatedLeaderForManifest!, {
-                    projectTitles,
-                  }),
-                ).pipe(Effect.ignore);
-              }
               let finalOfferResult = txRes.success.offerResult;
+              if (txRes.success.updatedLeaderForManifest) {
+                const refreshedLeader =
+                  (yield* service.leaders!.refreshLeaderCache(leaderId).pipe(Effect.orElseSucceed(() => undefined))) ??
+                  txRes.success.updatedLeaderForManifest;
+                finalOfferResult = { ...finalOfferResult, leader: refreshedLeader };
+                if (service.home) {
+                  const projectTitles = yield* loadProjectTitleById(service.projectStore);
+                  yield* tryWork(() =>
+                    service.home!.syncNavigatorManifest(refreshedLeader, {
+                      projectTitles,
+                    }),
+                  ).pipe(Effect.ignore);
+                }
+              }
               if (txRes.success.shouldReconcileCrew && service.crewScheduler) {
                 yield* service.crewScheduler.reconcileCrewRuns().pipe(Effect.ignore);
                 if (txRes.success.dispatchCrewId) {

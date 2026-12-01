@@ -20,6 +20,8 @@ import {
   findXtworkLeaderByCrewThread,
   findXtworkLeaderByDesktopThread,
   findXtworkLeaderById,
+  getXtworkCrewRunByThread,
+  getXtworkRunPolicy,
   isProtectedXtworkThread,
   resolveXtworkRunTriggerOrigin,
   XtworkIm,
@@ -139,7 +141,17 @@ export const visibilityLayer = McpServer.visibility(
         const protectedThread = isProtectedXtworkThread(threadId);
         if (protectedThread && !execution) return false;
         const leaderDesktop = !protectedThread && isLeaderDesktopThread(threadId);
-        const crewLeader = !protectedThread && !leaderDesktop ? findXtworkLeaderByCrewThread(threadId) : undefined;
+        const crewEntry =
+          !protectedThread && !leaderDesktop ? getXtworkCrewRunByThread(threadId) : undefined;
+        const legacyCrewLeader =
+          !protectedThread && !leaderDesktop && !crewEntry
+            ? findXtworkLeaderByCrewThread(threadId)
+            : undefined;
+        const isCrewThread =
+          !protectedThread &&
+          !leaderDesktop &&
+          (threadId.startsWith("xtwork-crew-") || crewEntry !== undefined || legacyCrewLeader !== undefined);
+        const crewLeader = crewEntry ? crewEntry.leader : legacyCrewLeader;
         const leader = execution?.context.leaderId
           ? findXtworkLeaderById(execution.context.leaderId)
           : leaderDesktop
@@ -150,17 +162,32 @@ export const visibilityLayer = McpServer.visibility(
             return false;
           }
         }
-        if (crewLeader && (!leader || leader.status === "archived")) {
-          return false;
+        if (isCrewThread) {
+          if (crewEntry !== undefined) {
+            if (
+              (crewEntry.crew.state !== "launching" && crewEntry.crew.state !== "running") ||
+              !crewEntry.leader ||
+              crewEntry.leader.status !== "active"
+            ) {
+              return false;
+            }
+          } else if (!legacyCrewLeader || legacyCrewLeader.status !== "active") {
+            return false;
+          }
         }
-        if (!leader) return !protectedThread;
+        if (!leader) return !protectedThread && !isCrewThread;
         if (leader.status === "archived") return false;
         const runId = invocation?.thread?.runId;
+        const exactRunPolicy = runId ? getXtworkRunPolicy(runId) : undefined;
+        const exactOrigin =
+          exactRunPolicy && exactRunPolicy.threadId === threadId ? exactRunPolicy.triggerOrigin : undefined;
         const triggerOrigin = execution
-          ? "im_inbound"
-          : runId !== undefined
-            ? (resolveXtworkRunTriggerOrigin(threadId, runId) ?? "auto")
-            : (resolveXtworkRunTriggerOrigin(threadId) ?? "desktop_user");
+          ? (exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound")
+          : isCrewThread
+            ? (exactOrigin ?? resolveXtworkRunTriggerOrigin(threadId) ?? "desktop_user")
+            : runId !== undefined
+              ? (resolveXtworkRunTriggerOrigin(threadId, runId) ?? "auto")
+              : (resolveXtworkRunTriggerOrigin(threadId) ?? "desktop_user");
         return isNavigatorPluginToolAllowed({
           policy: leader.pluginToolPolicy,
           capabilityTier: leader.capabilityTier,
@@ -270,8 +297,19 @@ export const layer = Layer.effectDiscard(
               }
               const protectedThread = isProtectedXtworkThread(thread.threadId);
               const leaderDesktop = !protectedThread && isLeaderDesktopThread(thread.threadId);
-              const crewLeader =
-                !protectedThread && !leaderDesktop ? findXtworkLeaderByCrewThread(thread.threadId) : undefined;
+              const crewEntry =
+                !protectedThread && !leaderDesktop ? getXtworkCrewRunByThread(thread.threadId) : undefined;
+              const legacyCrewLeader =
+                !protectedThread && !leaderDesktop && !crewEntry
+                  ? findXtworkLeaderByCrewThread(thread.threadId)
+                  : undefined;
+              const isCrewThread =
+                !protectedThread &&
+                !leaderDesktop &&
+                (thread.threadId.startsWith("xtwork-crew-") ||
+                  crewEntry !== undefined ||
+                  legacyCrewLeader !== undefined);
+              const crewLeader = crewEntry ? crewEntry.leader : legacyCrewLeader;
               const leader = execution?.context.leaderId
                 ? findXtworkLeaderById(execution.context.leaderId)
                 : leaderDesktop
@@ -280,18 +318,39 @@ export const layer = Layer.effectDiscard(
               if (leaderDesktop && (!leader || leader.status !== "active" || leader.pinnedThreadId !== thread.threadId)) {
                 return Effect.succeed(toolError("Plugin tools are disabled for unpinned or archived Navigator threads."));
               }
-              if (crewLeader && (!leader || leader.status === "archived")) {
-                return Effect.succeed(toolError("Plugin tools are disabled because the owning Navigator is unavailable."));
+              if (isCrewThread) {
+                if (crewEntry !== undefined) {
+                  if (
+                    (crewEntry.crew.state !== "launching" && crewEntry.crew.state !== "running") ||
+                    !crewEntry.leader ||
+                    crewEntry.leader.status !== "active"
+                  ) {
+                    return Effect.succeed(
+                      toolError("Plugin tools are disabled because the Crew run or Navigator is unavailable."),
+                    );
+                  }
+                } else if (!legacyCrewLeader || legacyCrewLeader.status !== "active") {
+                  return Effect.succeed(
+                    toolError("Plugin tools are disabled because the owning Navigator is unavailable."),
+                  );
+                }
               }
               if (leader?.status === "archived") {
                 return Effect.succeed(toolError("Plugin tools are disabled because the Navigator is archived."));
               }
               if (leader) {
+                const exactRunPolicy = thread.runId ? getXtworkRunPolicy(thread.runId) : undefined;
+                const exactOrigin =
+                  exactRunPolicy && exactRunPolicy.threadId === thread.threadId
+                    ? exactRunPolicy.triggerOrigin
+                    : undefined;
                 const triggerOrigin = execution
-                  ? "im_inbound"
-                  : thread.runId !== undefined
-                    ? (resolveXtworkRunTriggerOrigin(thread.threadId, thread.runId) ?? "auto")
-                    : (resolveXtworkRunTriggerOrigin(thread.threadId) ?? "desktop_user");
+                  ? (exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound")
+                  : isCrewThread
+                    ? (exactOrigin ?? resolveXtworkRunTriggerOrigin(thread.threadId) ?? "desktop_user")
+                    : thread.runId !== undefined
+                      ? (resolveXtworkRunTriggerOrigin(thread.threadId, thread.runId) ?? "auto")
+                      : (resolveXtworkRunTriggerOrigin(thread.threadId) ?? "desktop_user");
                 if (
                   !isNavigatorPluginToolAllowed({
                     policy: leader.pluginToolPolicy,

@@ -20,7 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpProtocol, McpServer } from "effect/ai";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -38,6 +38,7 @@ import {
   setActiveCrewHookController,
   withCrewAutoDelegationHook,
 } from "./XtworkCrewScheduler.ts";
+import { XtworkImMemory } from "./XtworkImMemory.ts";
 import { isLeaderDesktopThread } from "./XtworkImSecurity.ts";
 import {
   findXtworkLeaderByDesktopThread,
@@ -1046,6 +1047,7 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
     try {
       await Effect.runPromise(
         Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
           const fakeOrchestrator = {
             getThreadShell: (id: ThreadId) =>
               Effect.succeed(
@@ -1057,7 +1059,7 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
             dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
           };
           const depsLayer = Layer.mergeAll(
-            NodeSqliteClient.layer({ filename: ":memory:" }),
+            Layer.succeed(SqlClient.SqlClient, sql),
             Layer.succeed(ServerConfig, { stateDir: tempDir } as never),
             Layer.succeed(OrchestratorV2, fakeOrchestrator as never),
             Layer.succeed(ProjectStoreV2, {
@@ -1418,6 +1420,263 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
             const itemsAfterOffer = yield* runtime.items!.listItems({ leaderId: defaultLeader.id });
             expect(itemsAfterOffer.some((i) => i.title === "Offer Created Item")).toBe(true);
             expect(itemsAfterOffer.find((i) => i.id === itemObj.id)?.status).toBe("open");
+
+            const freshLeader = yield* runtime.leaders.createLeader({
+              id: "leader-fresh-notes",
+              name: "Fresh Notes Nav",
+              capabilityTier: "propose",
+            });
+            const updatedFresh = (yield* runtime.leaders.updateLeader(freshLeader.id, {
+              pinnedThreadId: `xtwork-leader-${freshLeader.id}-p1`,
+            }))!;
+            const writePrivNote = yield* Effect.promise(() =>
+              runtime.home!.writeMemoryChecked({
+                leaderId: updatedFresh.id,
+                scope: "private",
+                note: "first-note.md",
+                nextText: "# First Private Note\ncreated cleanly",
+              }),
+            );
+            expect(writePrivNote.status).toBe("written");
+            const writeGroupNote = yield* Effect.promise(() =>
+              runtime.home!.writeMemoryChecked({
+                leaderId: updatedFresh.id,
+                scope: "group:g1",
+                note: "team-note.md",
+                nextText: "# Group Note\ncreated cleanly",
+              }),
+            );
+            expect(writeGroupNote.status).toBe("written");
+            const memReader = new XtworkImMemory(join(tempDir, "companion"));
+            expect(yield* Effect.promise(() => memReader.read("private", "first-note.md", updatedFresh.id))).toContain(
+              "First Private Note",
+            );
+            expect(yield* Effect.promise(() => memReader.read("group:g1", "team-note.md", updatedFresh.id))).toContain(
+              "Group Note",
+            );
+
+            const rollbackItem = (yield* runtime.items!.createItem({
+              leaderId: updatedFresh.id,
+              title: "Rollback Offer Target",
+              doneMeans: "Done",
+            })).item;
+            const rollbackOffer = yield* runtime.inquiries!.createInquiry({
+              leaderId: updatedFresh.id,
+              threadId: updatedFresh.pinnedThreadId!,
+              kind: "offer",
+              title: "Apply Template Rollback",
+              summary: "Test cache rollback",
+              itemId: rollbackItem.id,
+              payload: {
+                actionType: "apply_template",
+                rationale: "Apply pr_reviewer template",
+                fields: { templateId: "pr_reviewer", capabilityTier: "scoped_dispatch" },
+              },
+            });
+            yield* sql.unsafe(
+              `CREATE TEMP TRIGGER trig_fail_offer_evt BEFORE INSERT ON xtwork_item_events WHEN NEW.item_id = '${rollbackItem.id}' AND NEW.action = 'inquiry_decided' BEGIN SELECT RAISE(ABORT, 'simulated-tx-failure'); END`,
+            );
+            const failedOfferRes = yield* Effect.promise(() =>
+              api("POST", `leaders/${updatedFresh.id}/inquiries/${rollbackOffer.id}/decide`, {
+                expectedPayloadHash: rollbackOffer.payloadHash,
+                decision: "accepted",
+              }),
+            );
+            yield* sql`DROP TRIGGER IF EXISTS trig_fail_offer_evt`;
+            expect(failedOfferRes.status).toBe(400);
+            expect((yield* runtime.leaders.getLeader(updatedFresh.id))?.templateId).toBeNull();
+            expect(runtime.leaders.getLeaderSync(updatedFresh.id)?.templateId).toBeNull();
+
+            const seedLong = [
+              "# Memory Head",
+              "## Sec A",
+              "alpha line 1234567890",
+              "## Sec B",
+              "beta line 1234567890",
+              "## Sec C",
+              "gamma line 1234567890",
+              "## Sec D",
+              "delta line 1234567890",
+            ].join("\n");
+            yield* Effect.promise(() =>
+              runtime.home!.writeMemoryChecked({
+                leaderId: updatedFresh.id,
+                scope: "private",
+                nextText: seedLong,
+              }),
+            );
+            const mgGuard1 = yield* Effect.promise(() =>
+              api("POST", `leaders/${updatedFresh.id}/home/write`, {
+                kind: "memory",
+                scope: "private",
+                content: "tiny",
+              }),
+            );
+            expect(mgGuard1.status).toBe(409);
+            const guardInq1Id = String((mgGuard1.json.inquiry as Record<string, unknown>).id);
+            yield* sql`UPDATE xtwork_navigator_inquiries SET item_id = ${rollbackItem.id} WHERE id = ${guardInq1Id}`;
+            const guardInq1 = (yield* runtime.inquiries!.getInquiry(guardInq1Id))!;
+            yield* sql.unsafe(
+              `CREATE TEMP TRIGGER trig_fail_mg_evt BEFORE INSERT ON xtwork_item_events WHEN NEW.action = 'inquiry_decided' AND NEW.leader_id = '${updatedFresh.id}' BEGIN SELECT RAISE(ABORT, 'simulated-mg-tx-fail'); END`,
+            );
+            const mgFailAccept = yield* Effect.promise(() =>
+              api("POST", `leaders/${updatedFresh.id}/inquiries/${guardInq1.id}/decide`, {
+                expectedPayloadHash: guardInq1.payloadHash,
+                decision: "accepted",
+              }),
+            );
+            yield* sql`DROP TRIGGER IF EXISTS trig_fail_mg_evt`;
+            expect(mgFailAccept.status).toBe(400);
+            const fileAfterFailedMg = yield* Effect.promise(() =>
+              runtime.home!.readFile({ leaderId: updatedFresh.id, kind: "memory", scope: "private" }),
+            );
+            expect(fileAfterFailedMg.content).toBe(seedLong);
+
+            const mgReject = yield* Effect.promise(() =>
+              api("POST", `leaders/${updatedFresh.id}/inquiries/${guardInq1.id}/decide`, {
+                expectedPayloadHash: guardInq1.payloadHash,
+                decision: "rejected",
+              }),
+            );
+            expect(mgReject.status).toBe(200);
+            const mgGuard2 = yield* Effect.promise(() =>
+              api("POST", `leaders/${updatedFresh.id}/home/write`, {
+                kind: "memory",
+                scope: "private",
+                content: "tiny",
+              }),
+            );
+            expect(mgGuard2.status).toBe(409);
+            const guardInq2 = mgGuard2.json.inquiry as Record<string, unknown>;
+            expect(guardInq2.id).not.toBe(guardInq1.id);
+            expect(guardInq2.status).toBe("pending");
+
+            const missingVerLink = yield* Effect.promise(() =>
+              api("POST", `leaders/${defaultLeader.id}/items/${itemObj.id}/link`, {
+                linkKind: "thread",
+                targetId: "thread-no-ver",
+              }),
+            );
+            expect(missingVerLink.status).toBe(400);
+            const strVerLink = yield* Effect.promise(() =>
+              api("POST", `leaders/${defaultLeader.id}/items/${itemObj.id}/link`, {
+                expectedVersion: "1",
+                linkKind: "thread",
+                targetId: "thread-str-ver",
+              }),
+            );
+            expect(strVerLink.status).toBe(400);
+
+            const ackItemA = (yield* runtime.items!.createItem({
+              leaderId: updatedFresh.id,
+              title: "Ack Item A",
+              doneMeans: "Done A",
+            })).item;
+            const ackItemB = (yield* runtime.items!.createItem({
+              leaderId: updatedFresh.id,
+              title: "Ack Item B",
+              doneMeans: "Done B",
+            })).item;
+            const evtA = (yield* runtime.items!.appendFlagEvent({
+              leaderId: updatedFresh.id,
+              itemId: ackItemA.id,
+              summary: "Event on A",
+              actorKind: "auto",
+              mail: "owed",
+            }))!;
+            const evtB = (yield* runtime.items!.appendFlagEvent({
+              leaderId: updatedFresh.id,
+              itemId: ackItemB.id,
+              summary: "Event on B",
+              actorKind: "auto",
+              mail: "owed",
+            }))!;
+            expect(evtB.event.seq).toBeGreaterThan(evtA.event.seq);
+            const ackOnlyB = yield* Effect.promise(() =>
+              api("POST", `leaders/${updatedFresh.id}/items/ack-mail`, {
+                eventIds: [evtB.event.eventId],
+              }),
+            );
+            expect(ackOnlyB.status).toBe(200);
+            const refreshedA = (yield* runtime.items!.getItem(ackItemA.id))!;
+            const refreshedB = (yield* runtime.items!.getItem(ackItemB.id))!;
+            expect(refreshedB.othersLastEventId).toBe(evtB.event.seq);
+            expect(refreshedA.othersLastEventId).toBeLessThan(evtB.event.seq);
+
+            const concurrentFlags = yield* Effect.all(
+              Array.from({ length: 5 }, (_, idx) =>
+                runNavigatorTool(
+                  runtime,
+                  {
+                    threadId: updatedFresh.pinnedThreadId!,
+                    runId: "run-conc-flag-cap",
+                    triggerOrigin: "auto",
+                    leaderId: updatedFresh.id,
+                  },
+                  "navigator__item_flag",
+                  { itemId: ackItemA.id, summary: `Concurrent flag ${idx}` },
+                ),
+              ),
+              { concurrency: "unbounded" },
+            );
+            expect(concurrentFlags.filter((r) => !r.isError)).toHaveLength(3);
+            expect(concurrentFlags.filter((r) => r.isError)).toHaveLength(2);
+
+            const emojiBorder = "a".repeat(3499) + "🚀TAIL";
+            const emojiPrompt = yield* Effect.promise(() =>
+              runtime.home!.buildDesktopPromptContext({
+                leader: updatedFresh,
+                triggerOrigin: "desktop_user",
+                itemsSummaryText: "b".repeat(1999) + "🧩END",
+                crewSummaryText: "",
+                squadsSummaryText: "",
+              }),
+            );
+            expect(emojiPrompt).not.toContain("\uFFFD");
+            yield* Effect.promise(() =>
+              runtime.home!.writeStaticFile({
+                leaderId: updatedFresh.id,
+                kind: "soul",
+                content: emojiBorder,
+              }),
+            );
+            const emojiSoulPrompt = yield* Effect.promise(() =>
+              runtime.home!.buildDesktopPromptContext({
+                leader: updatedFresh,
+                triggerOrigin: "desktop_user",
+              }),
+            );
+            expect(emojiSoulPrompt).not.toContain("\uFFFD");
+
+            const termCrew = yield* runtime.crewScheduler!.requestCrewDispatch({
+              leaderId: defaultLeader.id,
+              projectId: "proj-a",
+              title: "Terminal Crew Isolation",
+              prompt: "Do work",
+              parentThreadId: defaultLeader.pinnedThreadId!,
+              clientRequestId: "cr-term-ctx",
+              callerOrigin: "desktop_user",
+            });
+            yield* sql`
+              UPDATE xtwork_crew_runs SET state = 'completed' WHERE crew_id = ${termCrew.crew.crewId}
+            `;
+            yield* runtime.crewScheduler!.getCrew(termCrew.crew.crewId);
+            const termCrewCtx = yield* loadNavigatorHomeContextHook(termCrew.crew.threadId, null, null);
+            expect(termCrewCtx).toBe("");
+
+            const symOutsideDir = yield* Effect.promise(() => mkdtemp(join(tmpdir(), "xtwork-sym-outside-")));
+            try {
+              yield* Effect.promise(() => writeFile(join(symOutsideDir, "leak.md"), "# Secret"));
+              const notesSymPath = join(tempDir, "companion", "leaders", updatedFresh.id, "private", "notes");
+              const symStat = yield* Effect.promise(() => lstat(notesSymPath).catch(() => null));
+              if (!symStat) {
+                yield* Effect.promise(() => symlink(symOutsideDir, notesSymPath));
+              }
+              const homeWithSym = yield* Effect.promise(() => runtime.home!.getHomeSnapshot(updatedFresh));
+              expect(homeWithSym.privateNotes).not.toContain("leak.md");
+            } finally {
+              yield* Effect.promise(() => rm(symOutsideDir, { recursive: true, force: true }));
+            }
           } finally {
             setActiveXtworkPolicyHook(undefined);
             setActiveCrewHookController(undefined);

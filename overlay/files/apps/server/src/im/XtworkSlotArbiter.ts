@@ -50,6 +50,13 @@ export const ACTIVE_SNAPSHOT_PHASES = new Set([
   "waiting_for_input",
 ]);
 
+export const ACTIVE_ORCHESTRATOR_RUN_STATUSES = new Set([
+  "queued",
+  "preparing",
+  "running",
+  "waiting",
+]);
+
 export function deriveThreadLivePhase(thread: AgentAwarenessThread): string | null {
   const view = projectThreadAwarenessV2({
     environmentId: EnvironmentId.make("local"),
@@ -113,15 +120,11 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           queuedCrewCount += 1;
           continue;
         }
-        const snapThread = input.snapshotByThread.get(row.threadId);
-        const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
-        const activeFromSnapshot = livePhase !== null && ACTIVE_SNAPSHOT_PHASES.has(livePhase);
         const leaseExpiresAt =
           row.leaseExpiresAt === null || row.leaseExpiresAt === undefined ? null : Number(row.leaseExpiresAt);
-        const activeFromLease = row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
-        const activeWithoutProjection =
-          (!input.hasProjection || snapThread === undefined) && row.state === "running";
-        if (activeFromSnapshot || activeFromLease || activeWithoutProjection) {
+        const activeFromLease =
+          row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
+        if (row.state === "running" || activeFromLease) {
           activeCrewIds.push(row.crewId);
           activeByProject[row.projectId] = (activeByProject[row.projectId] ?? 0) + 1;
         }
@@ -132,12 +135,23 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
       Effect.orElseSucceed(() => false),
     );
     if (hasHandoffTable) {
-      const handoffRows = yield* sql<ArbiterHandoffRow>`
-        SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
-          project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
-        FROM xtwork_squad_handoffs
-        WHERE state IN ('launching', 'running', 'queued')
-      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>));
+      const handoffCols = yield* sql<{ readonly name: string }>`
+        PRAGMA table_info(xtwork_squad_handoffs)
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly name: string }>));
+      const hasEffectiveProject = handoffCols.some((c) => c.name === "effective_project_id");
+      const handoffRows = hasEffectiveProject
+        ? yield* sql<ArbiterHandoffRow>`
+            SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
+              COALESCE(effective_project_id, project_id) AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
+            FROM xtwork_squad_handoffs
+            WHERE state IN ('launching', 'running', 'queued')
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
+        : yield* sql<ArbiterHandoffRow>`
+            SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
+              project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
+            FROM xtwork_squad_handoffs
+            WHERE state IN ('launching', 'running', 'queued')
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>));
       for (const row of handoffRows) {
         if (row.state === "queued") {
           queuedHandoffCount += 1;
@@ -145,17 +159,9 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
         }
         const leaseExpiresAt =
           row.leaseExpiresAt === null || row.leaseExpiresAt === undefined ? null : Number(row.leaseExpiresAt);
-        const isActive =
-          row.state === "launching"
-            ? leaseExpiresAt !== null && leaseExpiresAt > input.nowMs
-            : (() => {
-                const snapThread = row.targetThreadId ? input.snapshotByThread.get(row.targetThreadId) : undefined;
-                const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
-                const activeFromSnapshot = livePhase !== null && ACTIVE_SNAPSHOT_PHASES.has(livePhase);
-                const activeWithoutProjection = !input.hasProjection || snapThread === undefined;
-                return activeFromSnapshot || activeWithoutProjection;
-              })();
-        if (isActive) {
+        const activeFromLease =
+          row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
+        if (row.state === "running" || activeFromLease) {
           activeHandoffIds.push(row.handoffId);
           if (row.projectId) {
             activeByProject[row.projectId] = (activeByProject[row.projectId] ?? 0) + 1;

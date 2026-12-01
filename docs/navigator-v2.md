@@ -7,8 +7,8 @@
 领航员权限由服务端硬控制面按两个正交维度做**单调衰减（monotonic attenuation）**：
 
 1. **领航员能力档位（`CapabilityTier`）**：
-   - `observe`：仅允许只读感知、只读 MCP/插件工具与标记关注事项（`navigator__item_flag`）。
-   - `propose`（新建默认）：可执行个人工作空间内读写与结构化征询（`navigator__ask` / `navigator__offer` / `navigator__propose_peer`）。
+   - `observe`：严格只读观察档位；仅允许只读感知与只读 MCP/插件工具，禁止任何写入与标记关注事项（`navigator__item_flag` 禁用）。
+   - `propose`（新建默认）：可执行个人工作空间内读写、标记关注事项（`navigator__item_flag`）与结构化征询（`navigator__ask` / `navigator__offer` / `navigator__propose_peer`）。
    - `scoped_dispatch`：可在 `dispatchProjectIds` 白名单项目上直接发起受控 Crew 派单。
    - `full_crew`：全权限档位（未授权新项目与危险写入仍受运行来源与审批闸门约束）。
 2. **运行触发来源（`TriggerOrigin`）**：
@@ -53,7 +53,7 @@
 - `peer_create`：对话中触发新建同级领航员预填确认卡；通过 `run_id` 唯一约束保证单回合至多提出 1 张新建领航员请求，防止连环建员。
 - `crew_dispatch`：向未列入 `dispatchProjectIds` 的项目发起 Crew 派单前的一键放行卡（可选勾顺便加入白名单）。
 - `memory_guard`：记忆大幅删减拦截审批卡，携带删减比例、标题变化与差异预览。
-- `squad_handoff`：正交 Squad 跨领航员交接越权升级审批卡，携带源/目标领航员、交接标题、`triggerOrigin` 与结构化升级原因（`cross_capability` / `target_project` / `cross_plugin_tool` / `max_hops`）。
+- `squad_handoff`：正交 Squad 跨领航员交接越权升级审批卡，携带源/目标领航员、交接标题、项目与事项标识及结构化升级原因（`capability_tier_upgrade` / `broader_awareness_scope` / `cross_project_awareness_gap` / `cross_project_dispatch_gap` / `project_outside_sender_awareness` / `project_outside_sender_dispatch` / `project_outside_target_awareness` / `project_outside_target_dispatch` / `cross_plugin_tool`；超过 `max_hops = 1` 直接硬拒绝返回 `MAX_HOPS_EXCEEDED`）。
 
 每张卡片记录不可变 `payload_hash` 与当前状态，批复或拒绝请求必须匹配 `expectedPayloadHash` 与版本预期，已裁决卡片禁止二次覆盖。
 

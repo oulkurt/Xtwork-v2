@@ -530,37 +530,66 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       };
     }
 
-    const validateGitRepoContainment = async (workspaceRoot: string): Promise<boolean> => {
+    const inspectGitRepoContainment = async (
+      workspaceRoot: string,
+    ): Promise<{
+      readonly repoDetected: boolean;
+      readonly contained: boolean;
+      readonly isRepoRoot: boolean;
+    }> => {
       const topRes = await runCommand({
         command: "git",
         args: ["rev-parse", "--show-toplevel"],
         cwd: workspaceRoot,
         timeoutMs: 5_000,
       }).catch(() => ({ stdout: "", stderr: "", ok: false }));
-      if (!topRes.ok) return false;
+      if (!topRes.ok) {
+        return { repoDetected: false, contained: false, isRepoRoot: false };
+      }
       const topLevel = topRes.stdout.trim();
-      if (!topLevel) return false;
+      if (!topLevel) {
+        return { repoDetected: false, contained: false, isRepoRoot: false };
+      }
       try {
         const wsStat = await lstat(workspaceRoot);
-        if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) return false;
+        if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) {
+          return { repoDetected: true, contained: false, isRepoRoot: false };
+        }
         const [realTop, realWs] = await Promise.all([realpath(topLevel), realpath(workspaceRoot)]);
-        return inside(realTop, realWs);
+        return {
+          repoDetected: true,
+          contained: inside(realTop, realWs),
+          isRepoRoot: realTop === realWs,
+        };
       } catch (error) {
         if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-          return inside(resolve(topLevel), resolve(workspaceRoot));
+          const resolvedTop = resolve(topLevel);
+          const resolvedWs = resolve(workspaceRoot);
+          return {
+            repoDetected: true,
+            contained: inside(resolvedTop, resolvedWs),
+            isRepoRoot: resolvedTop === resolvedWs,
+          };
         }
-        return false;
+        return { repoDetected: true, contained: false, isRepoRoot: false };
       }
+    };
+
+    const validateGitRepoContainment = async (workspaceRoot: string): Promise<boolean> => {
+      const info = await inspectGitRepoContainment(workspaceRoot);
+      return info.contained;
     };
 
     if (patrol.kind === "git_repo_health") {
       const findings: Array<Record<string, unknown>> = [];
       for (const proj of authorizedProjects) {
         if (!proj.workspaceRoot) continue;
-        const contained = yield* Effect.tryPromise(() =>
-          validateGitRepoContainment(proj.workspaceRoot),
-        ).pipe(Effect.orElseSucceed(() => false));
-        if (!contained) continue;
+        const repoInfo = yield* Effect.tryPromise(() =>
+          inspectGitRepoContainment(proj.workspaceRoot),
+        ).pipe(
+          Effect.orElseSucceed(() => ({ repoDetected: false, contained: false, isRepoRoot: false })),
+        );
+        if (!repoInfo.contained) continue;
         const statusRes = yield* Effect.tryPromise(() =>
           runCommand({
             command: "git",
@@ -574,17 +603,21 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           .split(/\r?\n/u)
           .map((line) => line.trim())
           .filter(Boolean);
-        const aheadRes = yield* Effect.tryPromise(() =>
-          runCommand({
-            command: "git",
-            args: ["rev-list", "--left-right", "--count", "HEAD...@{u}"],
-            cwd: proj.workspaceRoot,
-            timeoutMs: 5_000,
-          }),
-        ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "", ok: false })));
-        const aheadParts = aheadRes.ok ? aheadRes.stdout.trim().split(/\s+/u) : [];
-        const ahead = Number(aheadParts[0] ?? 0);
-        const behind = Number(aheadParts[1] ?? 0);
+        let ahead = 0;
+        let behind = 0;
+        if (repoInfo.isRepoRoot) {
+          const aheadRes = yield* Effect.tryPromise(() =>
+            runCommand({
+              command: "git",
+              args: ["rev-list", "--left-right", "--count", "HEAD...@{u}"],
+              cwd: proj.workspaceRoot,
+              timeoutMs: 5_000,
+            }),
+          ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "", ok: false })));
+          const aheadParts = aheadRes.ok ? aheadRes.stdout.trim().split(/\s+/u) : [];
+          ahead = Number(aheadParts[0] ?? 0);
+          behind = Number(aheadParts[1] ?? 0);
+        }
         if (dirtyLines.length > 0 || behind > 0 || ahead > 0) {
           findings.push({
             projectId: proj.id,
@@ -610,6 +643,14 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       const errors: string[] = [];
       for (const proj of authorizedProjects) {
         if (!proj.workspaceRoot) continue;
+        const repoInfo = yield* Effect.tryPromise(() =>
+          inspectGitRepoContainment(proj.workspaceRoot),
+        ).pipe(
+          Effect.orElseSucceed(() => ({ repoDetected: false, contained: false, isRepoRoot: false })),
+        );
+        if (repoInfo.repoDetected && (!repoInfo.contained || !repoInfo.isRepoRoot)) {
+          continue;
+        }
         const runsRes = yield* Effect.tryPromise(() =>
           runCommand({
             command: "gh",
@@ -620,7 +661,9 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "gh run list execution failed", ok: false })));
         if (!runsRes.ok) {
           errors.push(`${proj.title}: ${runsRes.stderr.trim() || "gh run list failed"}`);
-        } else if (runsRes.stdout.trim()) {
+        } else if (!runsRes.stdout.trim()) {
+          errors.push(`${proj.title}: empty gh run list output`);
+        } else {
           const runs = parseJsonArray(runsRes.stdout);
           if (runs === null) {
             errors.push(`${proj.title}: invalid gh run list JSON`);
@@ -644,7 +687,9 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "gh pr list execution failed", ok: false })));
         if (!prsRes.ok) {
           errors.push(`${proj.title}: ${prsRes.stderr.trim() || "gh pr list failed"}`);
-        } else if (prsRes.stdout.trim()) {
+        } else if (!prsRes.stdout.trim()) {
+          errors.push(`${proj.title}: empty gh pr list output`);
+        } else {
           const prs = parseJsonArray(prsRes.stdout);
           if (prs === null) {
             errors.push(`${proj.title}: invalid gh pr list JSON`);

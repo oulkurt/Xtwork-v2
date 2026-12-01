@@ -98,7 +98,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       companionScope: "group:a",
     });
 
-    // Guessed Group B thread ID
     expect(
       evaluateThreadAccess({
         caller: groupACaller,
@@ -116,7 +115,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       }).allowed,
     ).toBe(false);
 
-    // Guessed desktop private thread ID
     expect(
       evaluateThreadAccess({
         caller: groupACaller,
@@ -132,7 +130,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       }).allowed,
     ).toBe(false);
 
-    // Owner DM cannot see desktop local sessions by default unless explicitly granted
     const ownerDmCaller = normalizeExecutionContext({
       source: "im",
       leaderId: DEFAULT_LEADER_ID,
@@ -158,7 +155,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       }).allowed,
     ).toBe(false);
 
-    // Explicit grant allows Owner DM to inspect granted local thread
     expect(
       evaluateThreadAccess({
         caller: ownerDmCaller,
@@ -179,7 +175,7 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
     await Effect.runPromise(
       Effect.gen(function* () {
         const store = yield* makeLeaderStore();
-        const derivedThreadId = "derived-subagent-9821"; // intentionally NO `xtwork-im-` prefix!
+        const derivedThreadId = "derived-subagent-9821";
         const ctx1 = normalizeExecutionContext({
           source: "im",
           leaderId: DEFAULT_LEADER_ID,
@@ -194,7 +190,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           companionScope: "group:ops",
         });
 
-        // Persist execution policy BEFORE launch (unattached — run_id IS NULL)
         const pol1 = yield* store.persistPolicyBeforeLaunch({
           commandId: "im:conn-feishu:msg-1",
           threadId: derivedThreadId,
@@ -205,7 +200,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(imToolAllowed(derivedThreadId, "im__native_policy", true, store.isProtectedThreadSync(derivedThreadId))).toBe(false);
         expect(imToolAllowed(derivedThreadId, "im__native_policy", false, store.isProtectedThreadSync(derivedThreadId))).toBe(true);
 
-        // S1: Unattached policy (no bindRunPolicy yet, or missing runId) MUST fail closed!
         expect(store.resolveProviderPolicySync(derivedThreadId)).toEqual({
           protected: true,
           policyDigest: null,
@@ -219,11 +213,9 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           policyChanged: false,
         });
 
-        // S1: Binding wrong commandId/threadId fails closed
         const badBind = yield* store.bindRunPolicy("im:conn-feishu:unknown", derivedThreadId, "run-1").pipe(Effect.result);
         expect(badBind._tag).toBe("Failure");
 
-        // Bind exact (commandId, threadId) -> run-1 before provider launch
         yield* store.bindRunPolicy("im:conn-feishu:msg-1", derivedThreadId, "run-1");
         expect(store.hasRunPolicySync({ runId: "run-1" })).toBe(true);
         expect(store.resolveProviderPolicySync(derivedThreadId, "run-1")).toEqual({
@@ -233,7 +225,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           policyChanged: false,
         });
 
-        // A rogue/scheduled run on the SAME protected thread without its own bound policy MUST fail closed!
         expect(store.hasRunPolicySync({ commandId: "scheduled-unpersisted-cmd" })).toBe(false);
         expect(store.resolveProviderPolicySync(derivedThreadId, "run-rogue")).toEqual({
           protected: true,
@@ -242,7 +233,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           policyChanged: false,
         });
 
-        // An unpersisted xtwork-im-* thread also fails closed
         expect(store.resolveProviderPolicySync("xtwork-im-group-unpersisted", "run-x")).toEqual({
           protected: true,
           policyDigest: null,
@@ -250,14 +240,11 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           policyChanged: false,
         });
 
-        // S2: Run A opens Pi with policy X -> Run B queues with policy Y and is cancelled before opening Pi ->
-        // Run C also uses policy Y -> comparing against native session A ("native-pi-1") MUST STILL detect policyChanged=true!
         const narrower = narrowDelegatedPolicy(ctx1, { isolatedWorkspaceRoot: "/tmp/ws/ops/sub" });
         expect(canReuseProviderSession(ctx1.policyDigest, narrower.policyDigest)).toBe(false);
         expect(canReuseProviderSession(ctx1.policyDigest, ctx1.policyDigest)).toBe(true);
         yield* store.recordNativeThreadPolicy(derivedThreadId, "native-pi-1", pol1.policyDigest);
 
-        // Run B binds policy Y (never opens Pi / cancelled)
         yield* store.persistPolicyBeforeLaunch({
           commandId: "im:conn-feishu:msg-2",
           threadId: derivedThreadId,
@@ -265,7 +252,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         });
         yield* store.bindRunPolicy("im:conn-feishu:msg-2", derivedThreadId, "run-2");
 
-        // Run C also binds policy Y and tries to resume native-pi-1 (which belongs to policy X!)
         yield* store.persistPolicyBeforeLaunch({
           commandId: "im:conn-feishu:msg-3",
           threadId: derivedThreadId,
@@ -279,7 +265,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           failClosed: false,
           policyChanged: true,
         });
-        // Once Run C opens a clean conversation "native-pi-2" and records policy Y, subsequent turns with Y reuse it cleanly!
         yield* store.recordNativeThreadPolicy(derivedThreadId, "native-pi-2", narrower.policyDigest!);
         expect(store.resolveProviderPolicySync(derivedThreadId, "run-3", "native-pi-2")).toEqual({
           protected: true,
@@ -287,9 +272,7 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           failClosed: false,
           policyChanged: false,
         });
-        // Unknown / unrecorded native session also triggers policyChanged=true (fail-closed)
         expect(store.resolveProviderPolicySync(derivedThreadId, "run-3", "native-unknown").policyChanged).toBe(true);
-        // Run-1 retains its exact original policy digest even after run-2/run-3 are queued/bound!
         expect(store.resolveProviderPolicySync(derivedThreadId, "run-1", "native-pi-1")).toEqual({
           protected: true,
           policyDigest: pol1.policyDigest,
@@ -297,7 +280,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           policyChanged: false,
         });
 
-        // S12: bindRunPolicySql inside a rolled-back transaction leaves BOTH SQLite and in-memory cache untouched!
         yield* store.persistPolicyBeforeLaunch({
           commandId: "im:conn-feishu:msg-rollback",
           threadId: derivedThreadId,
@@ -312,7 +294,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         ).pipe(Effect.result);
         expect(rolledBack._tag).toBe("Failure");
         expect(store.resolveProviderPolicySync(derivedThreadId, "run-reusable-ordinal").failClosed).toBe(true);
-        // Another message after restart can bind the exact same ordinal run_id without hitting UNIQUE constraint!
         yield* store.persistPolicyBeforeLaunch({
           commandId: "im:conn-feishu:msg-after-crash",
           threadId: derivedThreadId,
@@ -346,7 +327,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         });
         const idEpoch1 = dispatchIdentity(route, "/tmp/im", undefined, binding1);
 
-        // Rebind connection to Leader B -> bumps epoch and assigns new bindingId
         const binding2 = yield* store.rebindConnection("conn-wecom", leaderB.id);
         expect(binding2).toBeDefined();
         expect(binding2!.epoch).toBe(2);
@@ -359,8 +339,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(idEpoch1.context.leaderId).toBe(leaderA.id);
         expect(idEpoch2.context.leaderId).toBe(leaderB.id);
 
-        // S7: Legacy pre-ADR-013 context (bindingId=null, bindingEpoch=null) matches initial default epoch-1 binding,
-        // preserving linked chat threads on upgrade while NEVER matching rebound epoch-2!
         const legacyCtx = dispatchIdentity(route, "/tmp/im").context;
         expect(legacyCtx.bindingId).toBeNull();
         expect(legacyCtx.bindingEpoch).toBeNull();
@@ -373,7 +351,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
   it("binds group private-memory sharing to an exact full content snapshot hash, enforces runId+audience, and never grants live read access (S8/S9)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "xtwork-snapshot-share-"));
     const memory = new XtworkImMemory(dir);
-    // S9: Ensure snapshot > 1200 chars is NOT truncated in approval payload!
     const fullNote = `Q4 roadmap: launch Leader Slice 1.\n${"detail-line ".repeat(150)}END_OF_COMPLETE_SNAPSHOT`;
     expect(fullNote.length).toBeGreaterThan(1500);
     await memory.write("private", fullNote, "roadmap.md", DEFAULT_LEADER_ID);
@@ -413,7 +390,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       controller.signal,
     );
 
-    // Wait a microtask for approval request to register
     await new Promise((r) => setTimeout(r, 10));
     const pending = approvals.list();
     expect(pending).toHaveLength(1);
@@ -426,12 +402,10 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
     expect(req.contentSnapshot).toBe(fullNote);
     expect(req.contentSnapshot).toContain("END_OF_COMPLETE_SNAPSHOT");
 
-    // 1. status_read summary MUST NEVER expose raw details or contentSnapshot
     const summary = approvals.listStatusSummary(new Set(["xtwork-im-group-team"]));
     expect(summary).toEqual({ totalCount: 1, countByThreadId: { "xtwork-im-group-team": 1 } });
     expect(JSON.stringify(summary)).not.toContain("Q4 roadmap");
 
-    // 2. S8: Missing expectedRunId or missing expectedAudience MUST be rejected!
     expect(
       approvals.decide(req.id, true, {
         desktopOwnerVerified: true,
@@ -449,7 +423,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       }),
     ).toBe(false);
 
-    // 2. Non-desktop caller MUST be rejected
     expect(
       approvals.decide(req.id, true, {
         desktopOwnerVerified: false,
@@ -459,7 +432,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       }),
     ).toBe(false);
 
-    // 3. Approving WITHOUT expectedSnapshotHash MUST be rejected
     expect(
       approvals.decide(req.id, true, {
         desktopOwnerVerified: true,
@@ -468,7 +440,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       }),
     ).toBe(false);
 
-    // 4. Wrong snapshotHash or wrong runId or wrong audience MUST be rejected
     expect(
       approvals.decide(req.id, true, {
         desktopOwnerVerified: true,
@@ -494,7 +465,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       }),
     ).toBe(false);
 
-    // 5. Verified desktop Owner with matching runId, audience, and snapshotHash succeeds
     expect(
       approvals.decide(req.id, true, {
         desktopOwnerVerified: true,
@@ -509,7 +479,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
     expect(result.snapshotHash).toBe(req.snapshotHash);
     expect(result.note).toMatch(/^shared-[a-f0-9]+\.md$/u);
 
-    // 6. Snapshot was copied into group scope; mutating private note afterwards does NOT alter group snapshot
     await memory.write("private", "TOP SECRET SALARY DATA", "roadmap.md", DEFAULT_LEADER_ID);
     const groupCopy = await memory.read("group:team", result.note, DEFAULT_LEADER_ID);
     expect(groupCopy).toContain("launch Leader Slice 1");
@@ -527,8 +496,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
     await writeFile(join(dir, "groups", "g1", "MEMORY.md"), "Legacy group g1 memory", "utf8");
     await writeFile(join(dir, "groups", "g2", "MEMORY.md"), "Legacy group g2 memory", "utf8");
 
-    // Simulate a crash mid-migration where `leaders/leader-default/private/` and `groups/g1/`
-    // were partially created with ONE file, leaving the remaining files uncopied!
     await mkdir(join(dir, "leaders", DEFAULT_LEADER_ID, "private"), { recursive: true });
     await writeFile(join(dir, "leaders", DEFAULT_LEADER_ID, "private", "MEMORY.md"), "Newer existing memory", "utf8");
 
@@ -536,14 +503,11 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
     await memory.ensureMigrated(DEFAULT_LEADER_ID);
 
     expect(await memory.read("role", undefined, DEFAULT_LEADER_ID)).toBe("Legacy role prompt");
-    // Existing Leader file MUST NOT be clobbered!
     expect(await memory.read("private", undefined, DEFAULT_LEADER_ID)).toBe("Newer existing memory");
-    // Missing sibling files inside already-existing directories MUST still be copied!
     expect(await memory.read("private", "plan.md", DEFAULT_LEADER_ID)).toBe("Legacy note");
     expect(await memory.read("group:g1", undefined, DEFAULT_LEADER_ID)).toBe("Legacy group g1 memory");
     expect(await memory.read("group:g2", undefined, DEFAULT_LEADER_ID)).toBe("Legacy group g2 memory");
 
-    // Original legacy file remains untouched as backup
     expect(await readFile(join(dir, "ROLE.md"), "utf8")).toBe("Legacy role prompt");
   });
 
@@ -560,7 +524,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       companionScope: "group:g1",
     });
 
-    // Attempt to widen group -> owner_dm / desktop / private scope MUST stay strictly narrowed
     const attempted = narrowDelegatedPolicy(groupCtx, {
       source: "desktop",
       senderRole: "owner",
@@ -653,7 +616,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           }),
         ];
 
-        // 1. Desktop Owner sees all authorized tasks + Group A approval in Needs You
         const ownerView = buildOwnerNeedsYou({
           caller: { ...desktopContext, leaderId: leader.id },
           leader,
@@ -667,9 +629,8 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(ownerView.awareness.threads.map((t) => t.threadId)).toEqual(
           expect.arrayContaining([groupAThreadId, groupBThreadId, localThreadId]),
         );
-        expect(ownerView.awareness.needsYouCount).toBe(2); // Group A (IM approval) + Local (waiting_for_input)
+        expect(ownerView.awareness.needsYouCount).toBe(2);
 
-        // 2. Group B caller MUST see ONLY Group B — zero leak of Group A title, approval, or Local task!
         const groupBView = buildScopedAwareness({
           caller: groupBCtx,
           leader,
@@ -686,7 +647,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(JSON.stringify(groupBView)).not.toContain("本机发版检查");
         expect(JSON.stringify(groupBView)).not.toContain("/etc/hosts");
 
-        // 3. Approve Group A's pending request -> clears from Owner Needs You
         const req = ownerView.approvals[0]!;
         expect(
           approvals.decide(req.id, true, {
@@ -708,7 +668,7 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         });
         expect(afterView.approvals).toHaveLength(0);
         expect(afterView.awareness.pendingApprovalCount).toBe(0);
-        expect(afterView.awareness.needsYouCount).toBe(1); // Only local waiting_for_input remains
+        expect(afterView.awareness.needsYouCount).toBe(1);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });
@@ -743,7 +703,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath }))),
     );
 
-    // Reopen fresh LeaderStore against the exact same SQLite file
     await Effect.runPromise(
       Effect.gen(function* () {
         const reopened = yield* makeLeaderStore();
@@ -754,12 +713,10 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         const sameNative = reopened.resolveProviderPolicySync("derived-restart-thread", "run-restart-1", "native-restart-1");
         expect(sameNative.failClosed).toBe(false);
         expect(sameNative.policyChanged).toBe(false);
-        // Unknown native session fails closed (`policyChanged: true`) even after restart
         const unknownNative = reopened.resolveProviderPolicySync("derived-restart-thread", "run-restart-1", "native-unseen");
         expect(unknownNative.failClosed).toBe(false);
         expect(unknownNative.policyChanged).toBe(true);
         expect(reopened.resolveProviderPolicySync("derived-restart-thread", "run-unknown").failClosed).toBe(true);
-        // S6: Historical binding tuple lookup survives restart
         const tuple = yield* reopened.findBindingByTuple("conn-wechat", DEFAULT_LEADER_ID, 1);
         expect(tuple?.leaderId).toBe(DEFAULT_LEADER_ID);
         expect(yield* reopened.findBindingByTuple("conn-wechat", "leader-other", 1)).toBeUndefined();
@@ -835,19 +792,16 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       payloadJson: JSON.stringify(inbound),
     };
 
-    // Tick 1: Lost ACK reconciled (`paused_pending` -> `delivered`), reply hits CONNECTION_OFFLINE -> MUST NOT settle!
     await Effect.runPromise(sync(row));
     expect(bridgeMsgState).toBe("delivered");
     expect(settledKeys).toEqual([]);
     expect(bridgeCalls.filter((c) => c.method === "inbound.settle")).toHaveLength(0);
 
-    // Tick 2: Connection comes back online -> reply succeeds -> settles locally cleanly!
     bridgeOnline = true;
     await Effect.runPromise(sync(row));
     expect(bridgeMsgState).toBe("replied");
     expect(settledKeys).toEqual([inbound.key]);
 
-    // Permanent failure classification settles as "fail", never "reply"
     expect(classifyDeliverySendOutcome(undefined, { code: "CONNECTION_OFFLINE" })).toBe("temporary_failure");
     expect(classifyDeliverySendOutcome({ result: { kind: "failed", code: "rate_limited", retryable: true } })).toBe(
       "temporary_failure",
@@ -881,7 +835,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           isolatedWorkspaceRoot: "/tmp/ws/handoff-v2",
         });
 
-        // Turn 1 starts on native-pi-1 under policy X
         const run1 = yield* store.persistPolicyBeforeLaunch({
           commandId: "cmd-s16-1",
           threadId: "thread-s16",
@@ -890,13 +843,11 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         });
         yield* store.recordNativeThreadPolicy("thread-s16", "native-pi-1", run1.policyDigest);
 
-        // Mid-turn Pi extension calls ctx.newSession() -> replacement native-pi-child recorded with active run's digest
         const activePolicy = store.resolveProviderPolicySync("thread-s16", "run-s16-1");
         expect(activePolicy.failClosed).toBe(false);
         expect(activePolicy.policyDigest).toBe(run1.policyDigest);
         yield* store.recordNativeThreadPolicy("thread-s16", "native-pi-child", activePolicy.policyDigest!);
 
-        // Turn 2 with SAME policy X resumes native-pi-child WITHOUT forcing a fresh conversation!
         yield* store.persistPolicyBeforeLaunch({
           commandId: "cmd-s16-2",
           threadId: "thread-s16",
@@ -907,7 +858,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(turn2Check.failClosed).toBe(false);
         expect(turn2Check.policyChanged).toBe(false);
 
-        // Turn 3 with DIFFERENT policy Y MUST still see policyChanged: true on native-pi-child!
         yield* store.persistPolicyBeforeLaunch({
           commandId: "cmd-s16-3",
           threadId: "thread-s16",
@@ -970,11 +920,9 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           isolatedWorkspaceRoot: dir,
           companionScope: "private",
         });
-        // Seed existing committed delivery row under `inbound.key`
         yield* sql`INSERT INTO xtwork_im_delivery (key, thread_id, message_id, context_json, payload_json, settled)
           VALUES (${inbound.key}, 'xtwork-im-dm-replay', 'msg-1', ${JSON.stringify(storedCtx)}, ${JSON.stringify(inbound)}, 0)`;
 
-        // Replaying the SAME key with bindingId but OMITTED leaderId/bindingEpoch MUST be rejected BEFORE dedupe!
         const missingFields = yield* dispatcher
           .accept({
             connectionId: "conn-feishu",
@@ -990,7 +938,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           expect(missingFields.failure.message).toContain("mismatched Leader binding tuple");
         }
 
-        // Replaying the SAME key with mismatched epoch MUST also be rejected!
         const wrongEpoch = yield* dispatcher
           .accept({
             connectionId: "conn-feishu",
@@ -1005,8 +952,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           .pipe(Effect.result);
         expect(wrongEpoch._tag).toBe("Failure");
 
-        // S21: When a prior failed dispatch left a delivery row WITHOUT committing a run,
-        // rebinding to Leader B and pausing Leader A MUST refuse starting a new run on replay!
         yield* leaders.createLeader({ id: "leader-b", name: "Leader B" });
         yield* leaders.rebindConnection("conn-feishu", "leader-b");
         yield* leaders.updateLeader(DEFAULT_LEADER_ID, { status: "paused" });
@@ -1027,7 +972,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           expect(pausedReplay.failure.message).toContain("LEADER_PAUSED");
         }
 
-        // S22: Transactional `bindRunPolicySql` check inside SQLite transaction MUST reject paused Leader and roll back!
         const txnPolicy = yield* leaders.persistPolicyBeforeLaunch({
           commandId: "cmd-s22-txn",
           threadId: "xtwork-im-dm-s22",
@@ -1040,11 +984,9 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(txnRes._tag).toBe("Failure");
         if (txnRes._tag === "Failure") {
           expect(containsLeaderPausedError(txnRes.failure)).toBe(true);
-          // Even when wrapped in EventSinkWriteError -> OrchestratorDispatchError style nested `.cause`:
           const wrapped = { message: "Dispatch failed", cause: { message: "EventSinkWriteError", cause: txnRes.failure } };
           expect(containsLeaderPausedError(wrapped)).toBe(true);
         }
-        // Rollback left run_id unbound!
         const [afterTxn] = yield* sql<{ readonly runId: string | null }>`
           SELECT run_id AS "runId" FROM xtwork_run_policies WHERE command_id = 'cmd-s22-txn'
         `;
@@ -1135,7 +1077,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         yield* sql`INSERT INTO xtwork_im_delivery (key, thread_id, message_id, context_json, payload_json, settled)
           VALUES (${inbound.key}, 'xtwork-im-dm-s22-race', 'msg-s22', ${JSON.stringify(storedCtx)}, ${JSON.stringify(inbound)}, 0)`;
 
-        // Launch uncommitted replay while Leader A is active; hold at role-memory read
         const fiber = yield* Effect.forkChild(
           dispatcher
             .accept({
@@ -1151,7 +1092,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
             .pipe(Effect.result),
         );
         yield* Effect.promise(() => roleReadEntered);
-        // Concurrently pause historical Leader A while replay is held in memory.read("role")!
         yield* leaders.updateLeader(DEFAULT_LEADER_ID, { status: "paused" });
         releaseRoleRead();
 
@@ -1246,11 +1186,9 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           bindingEpoch: binding.epoch,
         };
 
-        // 1. Start dispatch while Leader is active (gen=0); hold inside role-memory read
         const fiber = yield* Effect.forkChild(dispatcher.accept(payload, 0).pipe(Effect.result));
         yield* Effect.promise(() => roleReadEntered);
 
-        // 2. Pause Leader (gen 0 -> 1, ver 0 -> 1), then RESUME without selecting Replay (status=active, gen=1, ver 1 -> 2)
         const paused = yield* leaders.updateLeader(DEFAULT_LEADER_ID, { status: "paused" });
         expect(paused?.pauseGeneration).toBe(1);
         expect(paused?.pauseVersion).toBe(1);
@@ -1259,7 +1197,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(resumed?.pauseGeneration).toBe(1);
         expect(resumed?.pauseVersion).toBe(2);
 
-        // 3. Release role-memory read -> MUST reject stale gen=0 attempt with LEADER_PAUSED!
         releaseRoleRead();
         const staleOutcome = yield* Fiber.await(fiber);
         expect(staleOutcome._tag).toBe("Success");
@@ -1271,8 +1208,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         }
         expect(dispatchCalls).toBe(0);
 
-        // 4. Transactional check (`bindRunPolicySql`) ALSO rejects a stale pause_generation=0 policy
-        //    even while Leader is `active` at generation=1!
         const staleTxnRes = yield* sql
           .withTransaction(
             leaders.bindRunPolicySql(
@@ -1287,15 +1222,10 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           expect(containsLeaderPausedError(staleTxnRes.failure)).toBe(true);
         }
 
-        // 5. Explicit Replay issues a fresh attempt with the original idempotencyKey at gen=1 -> SUCCEEDS!
         const replayedOutcome = yield* dispatcher.accept(payload, 1).pipe(Effect.result);
         expect(replayedOutcome._tag).toBe("Success");
         expect(dispatchCalls).toBe(1);
 
-        // 6. S23 service-queue race: T3 pauses Leader (gen 1 -> 2), BEFORE bridge receives pause
-        //    bridge emits `inbound.dispatch` stamped with `pauseGeneration: 1` into the service queue,
-        //    bridge then applies pause (`paused_pending`), T3 resumes Leader (active, gen=2) WITHOUT Replay,
-        //    and THEN the service queue drains -> MUST NOT dispatch or ACK! Explicit Replay (gen=2) DOES run!
         const serviceQueue = yield* Queue.unbounded<{
           readonly sequence: number;
           readonly event: string;
@@ -1320,12 +1250,10 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         };
         const handleEvent = makeBridgeEventHandler(fakeServiceHost, dispatcher, leaders);
 
-        // T3 records Pause (gen 1 -> 2, ver 2 -> 3) FIRST
         const paused2 = yield* leaders.updateLeader(DEFAULT_LEADER_ID, { status: "paused" });
         expect(paused2?.pauseGeneration).toBe(2);
         expect(paused2?.pauseVersion).toBe(3);
 
-        // Bridge (still at gen 1 before pause sync reaches it) emits `inbound.dispatch` with `pauseGeneration: 1`!
         const queuedPayload = {
           connectionId: "conn-feishu",
           platformMsgId: "pm-s23-queue-race",
@@ -1339,19 +1267,15 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           pauseGeneration: 1,
         };
         Queue.offerUnsafe(serviceQueue, { sequence: 1, event: "inbound.dispatch", payload: queuedPayload });
-        // Bridge receives pause sync and moves message to `paused_pending`
         simulatedBridgeState = "paused_pending";
-        // T3 resumes Leader WITHOUT selecting Replay (status=active, gen=2, ver 3 -> 4)
         const resumed2 = yield* leaders.updateLeader(DEFAULT_LEADER_ID, { status: "active" });
         expect(resumed2?.status).toBe("active");
         expect(resumed2?.pauseGeneration).toBe(2);
         expect(resumed2?.pauseVersion).toBe(4);
 
-        // Now the held service queue drains -> MUST reject stale gen=1 dispatch, NOT ACK, keep `paused_pending`,
-        // AND sync authoritative pauseVersion=4 + leaderStates back to the bridge!
         const drained = yield* Queue.take(serviceQueue);
         yield* handleEvent(drained);
-        expect(dispatchCalls).toBe(1); // unchanged!
+        expect(dispatchCalls).toBe(1);
         expect(simulatedBridgeState).toBe("paused_pending");
         expect(bridgeRpcCalls.some((c) => c.method === "inbound.ack")).toBe(false);
         expect(
@@ -1365,7 +1289,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           [DEFAULT_LEADER_ID]: { paused: false, pauseGeneration: 2, pauseVersion: 4 },
         });
 
-        // Explicit Replay emits fresh `pauseGeneration: 2` with the ORIGINAL idempotencyKey -> commits & ACKs!
         Queue.offerUnsafe(serviceQueue, {
           sequence: 2,
           event: "inbound.dispatch",
@@ -1407,7 +1330,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         }
         if (method === "messages.liveFinish") {
           opKeysSeen.push({ method, operationKey: params?.operationKey });
-          // Simulate bridge committing liveFinish on platform, THEN dropping the RPC response!
           platformSendCount++;
           bridgeCommittedKey = String(params?.operationKey ?? "");
           throw new Error("The IM bridge disconnected.");
@@ -1456,9 +1378,7 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       payloadJson: JSON.stringify(inbound),
     };
 
-    // Tick 1 (running): starts live card
     await Effect.runPromise(sync(row));
-    // Tick 2 (completed): liveFinish commits then drops response -> fallback reply uses SAME operationKey -> deduplicated!
     runStatus = "completed";
     await Effect.runPromise(sync(row));
 
@@ -1479,7 +1399,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(leaderA.pauseVersion).toBe(0);
         expect(leaderA.pauseGeneration).toBe(0);
 
-        // S29a: Concurrent Pause & Resume MUST each return the exact status+version committed by its own write!
         const [pauseTuple, resumeTuple] = yield* Effect.all(
           [
             leaders.updateLeader(leaderA.id, { status: "paused" }),
@@ -1499,7 +1418,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(latestA?.pauseVersion).toBe(winner.pauseVersion);
         expect(latestA?.pauseGeneration).toBe(winner.pauseGeneration);
 
-        // S29b: Concurrent Pause & name-only edit MUST preserve BOTH the Pause status and the new name!
         const leaderB = yield* leaders.createLeader({ name: "Leader Concurrent B" });
         const [pausedB, renamedB] = yield* Effect.all(
           [
@@ -1517,8 +1435,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(latestB?.pauseGeneration).toBe(1);
         expect(latestB?.pauseVersion).toBe(1);
 
-        // S29b (avatar fallback): Passing blank/whitespace avatar `{ avatar: " " }` resets badge to the
-        // first character of the stored name while still preserving `status` / `pauseVersion`!
         const leaderC = yield* leaders.createLeader({ name: "Alice", avatar: "★" });
         expect(leaderC.avatar).toBe("★");
         const pausedC = yield* leaders.updateLeader(leaderC.id, { status: "paused" });
@@ -1539,7 +1455,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
     await Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        // Pre-seed duplicate active/epoch rows from a pre-fix race to verify upgrade migration succeeds cleanly!
         yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_bindings (
           binding_id TEXT PRIMARY KEY,
           leader_id TEXT NOT NULL,
@@ -1562,7 +1477,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(Number(legacyCounts?.total)).toBe(1);
         expect(Number(legacyCounts?.activeCount)).toBe(1);
 
-        // 1. Concurrent ensureBinding calls MUST converge to ONE single active binding row and identical bindingId.
         const racers = yield* Effect.all(
           Array.from({ length: 10 }, () => leaders.ensureBinding("conn-race-1", DEFAULT_LEADER_ID)),
           { concurrency: "unbounded" },
@@ -1578,7 +1492,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         expect(Number(counts?.total)).toBe(1);
         expect(Number(counts?.activeCount)).toBe(1);
 
-        // Partial unique index physically blocks a second active binding for the same connection!
         const dupInsert = yield* sql`
           INSERT INTO xtwork_leader_bindings (
             binding_id, leader_id, connection_id, epoch, active, created_at, unbound_at
@@ -1586,7 +1499,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         `.pipe(Effect.result);
         expect(dupInsert._tag).toBe("Failure");
 
-        // 2. HTTP create/update role validation (>64 KiB) & ROLE.md write-failure propagation keep DB and disk consistent!
         let failRoleWrite = false;
         const guardedMemory = {
           read: memory.read.bind(memory),
@@ -1640,7 +1552,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
               }),
             );
 
-          // Valid update writes BOTH SQLite and ROLE.md
           const okUpdate = yield* Effect.promise(() =>
             postJson(`/api/xtwork/im/leaders/${DEFAULT_LEADER_ID}/update`, { role: "Initial role" }),
           );
@@ -1648,7 +1559,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           expect((yield* leaders.getLeader(DEFAULT_LEADER_ID))?.role).toBe("Initial role");
           expect(yield* Effect.promise(() => memory.read("role", undefined, DEFAULT_LEADER_ID))).toBe("Initial role");
 
-          // Oversized role (65,537 bytes > 64 KiB, fits inside 80 KiB HTTP body limit) MUST fail 400 on BOTH update and create!
           const oversizedRole = "x".repeat(65_537);
           const badUpdate = yield* Effect.promise(() =>
             postJson(`/api/xtwork/im/leaders/${DEFAULT_LEADER_ID}/update`, { role: oversizedRole }),
@@ -1664,7 +1574,6 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           expect(badCreate.status).toBe(400);
           expect((yield* leaders.listLeaders()).length).toBe(leadersBefore.length);
 
-          // Disk write error on ROLE.md MUST propagate 400 and leave SQLite + ROLE.md unchanged!
           failRoleWrite = true;
           const ioErrUpdate = yield* Effect.promise(() =>
             postJson(`/api/xtwork/im/leaders/${DEFAULT_LEADER_ID}/update`, { role: "Should not commit" }),
