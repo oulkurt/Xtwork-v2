@@ -39,6 +39,7 @@ export function containsLeaderArchivedError(error: unknown): boolean {
 export type CompanionScope = "private" | `group:${string}`;
 export type MemoryScope = CompanionScope | "role";
 export type ReplyAudience = "local_only" | "owner_dm" | "group";
+export type TriggerOrigin = "desktop_user" | "im_inbound" | "auto";
 
 export interface AwarenessScope {
   readonly kind: "none" | "all_local" | "projects";
@@ -89,6 +90,35 @@ function sanitizeProjectIds(value: unknown): readonly string[] {
     }
   }
   return [...unique];
+}
+
+export function sanitizeDispatchProjectIds(value: unknown): readonly string[] {
+  return sanitizeProjectIds(value);
+}
+
+export function parseAwarenessScopeStrict(
+  raw: unknown,
+): { readonly ok: true; readonly value: AwarenessScope } | { readonly ok: false; readonly error: string } {
+  if (!isRecord(raw)) {
+    return { ok: false, error: "无效的状态感知范围配置。" };
+  }
+  if (raw.kind !== "none" && raw.kind !== "projects" && raw.kind !== "all_local") {
+    return { ok: false, error: "不支持的状态感知范围类型。" };
+  }
+  if (raw.projectIds !== undefined && (!Array.isArray(raw.projectIds) || raw.projectIds.some((item) => typeof item !== "string"))) {
+    return { ok: false, error: "状态感知文件夹列表格式无效。" };
+  }
+  const projectIds = raw.kind === "projects" ? sanitizeProjectIds(raw.projectIds) : [];
+  return { ok: true, value: { kind: raw.kind, projectIds } };
+}
+
+export function parseDispatchProjectIdsStrict(
+  raw: unknown,
+): { readonly ok: true; readonly value: readonly string[] } | { readonly ok: false; readonly error: string } {
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+    return { ok: false, error: "项目派单白名单必须为字符串数组。" };
+  }
+  return { ok: true, value: sanitizeProjectIds(raw) };
 }
 
 export function sanitizeImDelegationPolicy(raw: unknown): ImDelegationPolicy {
@@ -164,14 +194,18 @@ export interface ThreadAccessTarget {
   readonly threadId: string;
   readonly projectId?: string | null;
   readonly isProtected: boolean;
+  readonly isLeaderDesktop?: boolean;
   readonly replyAudience: ReplyAudience;
   readonly leaderId?: string | null;
   readonly connectionId?: string | null;
   readonly chatId?: string | null;
+  readonly parentThreadId?: string | null;
+  readonly rootThreadId?: string | null;
 }
 
 export interface TurnExecutionContext {
   readonly source: "desktop" | "im";
+  readonly triggerOrigin?: TriggerOrigin;
   readonly leaderId?: string;
   readonly bindingId?: string | null;
   readonly bindingEpoch?: number | null;
@@ -200,6 +234,16 @@ export const hashArgs = (value: unknown): string => {
   return createHash("sha256").update(JSON.stringify(sort(value)) ?? "null").digest("hex");
 };
 
+export function resolveTriggerOrigin(
+  raw: unknown,
+  source: "desktop" | "im",
+): TriggerOrigin {
+  if (raw === "desktop_user" || raw === "im_inbound" || raw === "auto") {
+    return raw;
+  }
+  return source === "im" ? "im_inbound" : "desktop_user";
+}
+
 export function computePolicyDigest(context: Omit<TurnExecutionContext, "policyDigest">): string {
   return hashArgs({
     source: context.source,
@@ -219,6 +263,7 @@ export function computePolicyDigest(context: Omit<TurnExecutionContext, "policyD
 export function normalizeExecutionContext(
   context: Omit<TurnExecutionContext, "policyDigest"> & { readonly policyDigest?: string },
 ): TurnExecutionContext {
+  const triggerOrigin = resolveTriggerOrigin(context.triggerOrigin, context.source);
   const base = {
     source: context.source,
     leaderId: context.leaderId ?? DEFAULT_LEADER_ID,
@@ -234,12 +279,14 @@ export function normalizeExecutionContext(
   };
   return Object.freeze({
     ...base,
+    triggerOrigin,
     policyDigest: computePolicyDigest(base),
   });
 }
 
 export const desktopContext: TurnExecutionContext = normalizeExecutionContext({
   source: "desktop",
+  triggerOrigin: "desktop_user",
   leaderId: DEFAULT_LEADER_ID,
   bindingId: null,
   bindingEpoch: null,
@@ -261,6 +308,12 @@ const AUDIENCE_RANK: Readonly<Record<ReplyAudience, number>> = {
   local_only: 2,
 };
 
+const TRIGGER_ORIGIN_RANK: Readonly<Record<TriggerOrigin, number>> = {
+  im_inbound: 0,
+  auto: 1,
+  desktop_user: 2,
+};
+
 /**
  * Delegated tasks and scheduled triggers may only inherit or narrow parent policy
  * (ADR-013 §2). They can never widen audience, source, workspace, or companion scope.
@@ -276,6 +329,14 @@ export function narrowDelegatedPolicy(
       ? reqAudience
       : normalizedParent.replyAudience;
   const source = normalizedParent.source === "im" ? "im" : (requested?.source ?? normalizedParent.source);
+  const parentOrigin = resolveTriggerOrigin(normalizedParent.triggerOrigin, normalizedParent.source);
+  const reqOrigin = requested?.triggerOrigin ?? parentOrigin;
+  const triggerOrigin: TriggerOrigin =
+    source === "im"
+      ? "im_inbound"
+      : TRIGGER_ORIGIN_RANK[reqOrigin] <= TRIGGER_ORIGIN_RANK[parentOrigin]
+        ? reqOrigin
+        : parentOrigin;
   const senderRole =
     normalizedParent.senderRole !== "owner"
       ? normalizedParent.senderRole
@@ -295,6 +356,7 @@ export function narrowDelegatedPolicy(
     : (requestedWorkspace ?? normalizedParent.isolatedWorkspaceRoot);
   return normalizeExecutionContext({
     source,
+    triggerOrigin,
     leaderId: normalizedParent.leaderId ?? DEFAULT_LEADER_ID,
     bindingId: normalizedParent.bindingId ?? null,
     bindingEpoch: normalizedParent.bindingEpoch ?? null,
@@ -330,13 +392,14 @@ export function canReuseProviderSession(
 export function evaluateThreadAccess(input: {
   readonly caller: TurnExecutionContext;
   readonly callerLeaderId?: string;
+  readonly callerThreadId?: string | null;
   readonly awarenessScope: AwarenessScope;
   readonly ownerDmDesktopGrants?: ReadonlySet<string>;
   readonly imPolicy?: ImDelegationPolicy;
   readonly target: ThreadAccessTarget;
   readonly action: ThreadAccessAction;
 }): { readonly allowed: boolean; readonly reason?: string } {
-  const { caller, awarenessScope, ownerDmDesktopGrants, imPolicy, target, action } = input;
+  const { caller, callerThreadId, awarenessScope, ownerDmDesktopGrants, imPolicy, target, action } = input;
   const callerLeaderId = input.callerLeaderId ?? caller.leaderId ?? DEFAULT_LEADER_ID;
   const targetLeaderId = target.leaderId ?? DEFAULT_LEADER_ID;
 
@@ -389,10 +452,26 @@ export function evaluateThreadAccess(input: {
 
   // 3. Desktop local_only Owner: own Leader remote threads + authorized local awareness scope.
   if (caller.source === "desktop" && caller.senderRole === "owner") {
+    if (callerThreadId && target.threadId === callerThreadId) {
+      return { allowed: true };
+    }
     if (target.isProtected) {
       if (targetLeaderId !== callerLeaderId) {
         return { allowed: false, reason: "Thread belongs to a different Leader." };
       }
+      return { allowed: true };
+    }
+    if (target.isLeaderDesktop === true || isLeaderDesktopThread(target.threadId)) {
+      const desktopOwnerId = target.leaderId ?? extractLeaderIdFromDesktopThread(target.threadId);
+      if (desktopOwnerId !== callerLeaderId) {
+        return { allowed: false, reason: "Thread belongs to a different Navigator." };
+      }
+      return { allowed: true };
+    }
+    if (
+      callerThreadId &&
+      (target.parentThreadId === callerThreadId || target.rootThreadId === callerThreadId)
+    ) {
       return { allowed: true };
     }
     if (awarenessScope.kind === "all_local") return { allowed: true };
@@ -429,6 +508,16 @@ export const imError = (cause: unknown) => {
 
 export const localForkThreadId = (commandId: string) => "xtwork-local-" + hashArgs(commandId).slice(0, 32);
 export const isImThread = (threadId: string) => threadId.startsWith("xtwork-im-");
+export const isLeaderDesktopThread = (threadId: string | undefined): boolean =>
+  typeof threadId === "string" && threadId.startsWith("xtwork-leader-");
+
+const LEADER_DESKTOP_THREAD_PATTERN = /^xtwork-leader-(.+)-[0-9a-f]{8}$/iu;
+
+export function extractLeaderIdFromDesktopThread(threadId: string | undefined): string | null {
+  if (!threadId) return null;
+  const match = LEADER_DESKTOP_THREAD_PATTERN.exec(threadId);
+  return match?.[1] ?? null;
+}
 
 export function untrustedEnvelope(value: unknown, context: TurnExecutionContext) {
   const data = JSON.stringify(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");

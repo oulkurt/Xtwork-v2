@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { DicesIcon, EllipsisIcon, Link2Icon, PauseCircleIcon, PlusIcon, RotateCwIcon, XIcon } from "lucide-react";
 import type { EnvironmentId } from "@t3tools/contracts";
-import { useQuietThreadShells } from "../../state/entities";
+import { useProjects, useQuietThreadShells } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import {
   LEADER_ROLE_TEMPLATES,
@@ -26,6 +26,7 @@ import { NavigatorBotAvatar, useNavigatorAvatarPresentation } from "./NavigatorB
 export interface LeaderSidebarSlotProps {
   readonly onOpenThread?: (environmentId: EnvironmentId, threadId: string) => void;
   readonly onPinnedThreadIdsChange?: (ids: ReadonlySet<string>) => void;
+  readonly availableProjects?: readonly { readonly id: string; readonly title: string }[];
 }
 
 interface LeaderSidebarRowProps {
@@ -172,14 +173,32 @@ function LeaderSidebarRow({
   );
 }
 
-export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: LeaderSidebarSlotProps) {
+export function LeaderSidebarSlot({
+  onOpenThread,
+  onPinnedThreadIdsChange,
+  availableProjects,
+}: LeaderSidebarSlotProps) {
   const desktop = typeof window !== "undefined" && Boolean(window.desktopBridge);
   const lang = useNavigatorLang();
   const isEn = lang === "en";
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const storeProjects = useProjects();
   const threadShells = useQuietThreadShells();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const selectableProjects = useMemo(
+    () =>
+      availableProjects ??
+      storeProjects
+        .filter(
+          (project) =>
+            project.environmentId === primaryEnvironmentId &&
+            project.archivedAt === null &&
+            !project.isScratch,
+        )
+        .map((project) => ({ id: project.id, title: project.title })),
+    [availableProjects, storeProjects, primaryEnvironmentId],
+  );
   const [leaders, setLeaders] = useState<readonly LeaderListItem[]>([]);
   const [loadError, setLoadError] = useState("");
   const [openError, setOpenError] = useState("");
@@ -189,6 +208,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
   const [newName, setNewName] = useState("");
   const [newAvatar, setNewAvatar] = useState(() => pickRandomNavigatorAvatar().encoded);
   const [newRole, setNewRole] = useState("");
+  const [newProjectIds, setNewProjectIds] = useState<readonly string[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [createError, setCreateError] = useState("");
@@ -350,6 +370,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
     const picked = pickRandomNavigatorAvatar({ usedShapeIds });
     setNewName("");
     setNewRole("");
+    setNewProjectIds([]);
     setSelectedTemplateId(null);
     setNewAvatar(picked.encoded);
     setCreateError("");
@@ -363,6 +384,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
     setSubmitting(false);
     setNewName("");
     setNewRole("");
+    setNewProjectIds([]);
     setSelectedTemplateId(null);
     setCreateError("");
   }
@@ -422,12 +444,17 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
     setSubmitting(true);
     setCreateError("");
     setOpenError("");
+    const normalizedProjectIds = [...new Set(newProjectIds)];
     let createdId: string | undefined;
     try {
       const created = await leaderRequest<{ leader: { id: string } }>("leaders", {
         name: trimmed,
         ...(newAvatar.trim() ? { avatar: newAvatar.trim() } : {}),
         ...(newRole.trim() ? { role: newRole.trim() } : {}),
+        awarenessScope:
+          normalizedProjectIds.length > 0
+            ? { kind: "projects", projectIds: normalizedProjectIds }
+            : { kind: "none", projectIds: [] },
       });
       createdId = created.leader?.id;
     } catch (cause) {
@@ -449,6 +476,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
       setNewName("");
       setNewAvatar(pickRandomNavigatorAvatar({ usedShapeIds }).encoded);
       setNewRole("");
+      setNewProjectIds([]);
       setSelectedTemplateId(null);
       setCreateError("");
       setCreating(false);
@@ -698,6 +726,46 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
               >
                 {isEn ? "Clear" : "清除"}
               </button>
+            </div>
+          ) : null}
+          {selectableProjects.length > 0 ? (
+            <div data-testid="leader-create-projects" className="space-y-1">
+              <div className="text-[10px] text-muted-foreground">
+                {isEn
+                  ? "Optional folders to watch (none selected = own chats only)"
+                  : "可选关注项目（不勾选则默认不跨项目感知）"}
+              </div>
+              <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                {selectableProjects.map((project) => {
+                  const checked = newProjectIds.includes(project.id);
+                  return (
+                    <label
+                      key={project.id}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
+                        checked
+                          ? "border-primary bg-primary/10 font-medium text-foreground"
+                          : "border-border/80 bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid={`leader-create-project-${project.id}`}
+                        checked={checked}
+                        onChange={(event) => {
+                          const isChecked = event.target.checked;
+                          setNewProjectIds((prev) =>
+                            isChecked
+                              ? [...prev, project.id]
+                              : prev.filter((id) => id !== project.id),
+                          );
+                        }}
+                        className="size-3 accent-primary"
+                      />
+                      <span className="max-w-28 truncate">{project.title}</span>
+                    </label>
+                  );
+                })}
+              </div>
             </div>
           ) : null}
           {createError ? (

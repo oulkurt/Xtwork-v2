@@ -11,11 +11,10 @@ import { McpSchema, McpServer, Tool } from "effect/ai";
 import { HttpServerRequest } from "effect/http";
 import {
   desktopContext,
-  isImThread,
   pluginNeedsApproval,
   type CompanionScope,
 } from "../im/XtworkImSecurity.ts";
-import { XtworkIm } from "../im/XtworkImService.ts";
+import { isProtectedXtworkThread, XtworkIm } from "../im/XtworkImService.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { isPluginToolName, isRecord, type PluginTool } from "./XtworkPluginHost.ts";
 import {
@@ -216,7 +215,7 @@ export const layer = Layer.effectDiscard(
                 return Effect.succeed(toolError("This plugin tool requires a local chat session."));
               }
               const execution = invocation?.imExecution;
-              if (isImThread(thread.threadId) && !execution) {
+              if (isProtectedXtworkThread(thread.threadId) && !execution) {
                 return Effect.succeed(toolError("No active IM turn was found."));
               }
               const context = execution?.context ?? desktopContext;
@@ -242,7 +241,7 @@ export const layer = Layer.effectDiscard(
                   Effect.tryPromise({
                     try: async (signal) => {
                       if (needsApproval) {
-                        if (isImThread(thread.threadId) || execution !== undefined) {
+                        if (isProtectedXtworkThread(thread.threadId) || execution !== undefined) {
                           if (!im) throw new Error("Local approval is unavailable.");
                           await im.approvals.require(
                             execution ?? { turnId: thread.threadId, context },
