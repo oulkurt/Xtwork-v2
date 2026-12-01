@@ -1,7 +1,7 @@
 # ADR-014 · 领航员控制面 v2（能力衰减监管面、事件溯源事项、受控 Crew 与正交 Squad）
 
 - **Date** 2026-11-26（v2.1 修订：2026-11-30）
-- **Status** Accepted（v2.1 · 经实证对比与架构裁决批准开工；Slice 1 随 `051-navigator-v2-slice-1.patch`、Slice 2/3 随 `052-navigator-v2-slice-2.patch` 在本分支实现，实建说明见 [领航员控制面 v2](../navigator-v2.md)；Slice 4 按顺序推进，遗留微调项见 [Q-14](../../DECISIONS.md#pending-decisions)）
+- **Status** Accepted（v2.1 · 经实证对比与架构裁决批准开工；Slice 1 随 `051-navigator-v2-slice-1.patch`、Slice 2/3 随 `052-navigator-v2-slice-2.patch`、Slice 4 正交 Squad 小队路由层随本分支 `overlay/files/` 实现，实建说明见 [领航员控制面 v2](../navigator-v2.md)；真实账号生产参数复核见 [Q-14](../../DECISIONS.md#pending-decisions)）
 - **Evidence** Confirmed（源码基线 `main@2c35238`，综合三方独立审查与 Orca `1.4.283` 一手运行机制对比实证；核实 [Capy Captains](https://docs.capy.ai/captains) 与 [Multica Squads](https://github.com/multica-ai/multica/blob/main/apps/docs/content/docs/squads.mdx) 文档）
 
 ## Context

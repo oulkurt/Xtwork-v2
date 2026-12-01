@@ -1,6 +1,6 @@
-# 领航员控制面 v2（ADR-014 v2.1 Slice 1–3）
+# 领航员控制面 v2（ADR-014 v2.1 Slice 1–4）
 
-本文记录 [ADR-014](decisions/014-navigator-control-plane-v2.md)（v2.1）已合入源码与测试的 Slice 1–3 实建实现（对应上游补丁 `051-navigator-v2-slice-1.patch` 与 `052-navigator-v2-slice-2.patch`）。未立项的 Slice 4（正交 Squad 小队路由层）仍在后续排期中，不写入本实建说明。
+本文记录 [ADR-014](decisions/014-navigator-control-plane-v2.md)（v2.1）已合入源码与测试的 Slice 1–4 实建实现（Slice 1–3 含上游补丁 `051-navigator-v2-slice-1.patch` 与 `052-navigator-v2-slice-2.patch`，Slice 4 正交 Squad 小队路由层全量实现在 `overlay/files/`，未新增上游补丁）。
 
 ## 能力单调衰减模型
 
@@ -46,13 +46,14 @@
 
 ## 结构化人工征询闸门（Inquiries）
 
-[XtworkNavigatorInquiries.ts](../overlay/files/apps/server/src/im/XtworkNavigatorInquiries.ts) 在 `xtwork_navigator_inquiries` 中管理 5 类结构化人工决策卡片，统一聚合到前端 `Needs You` 中心：
+[XtworkNavigatorInquiries.ts](../overlay/files/apps/server/src/im/XtworkNavigatorInquiries.ts) 在 `xtwork_navigator_inquiries` 中管理 6 类结构化人工决策卡片，统一聚合到前端 `Needs You` 中心：
 
 - `ask`：结构化多选或自定义答复问答。
 - `offer`：领航员提出的变更/执行提议，经 Owner 确认后落盘状态。
 - `peer_create`：对话中触发新建同级领航员预填确认卡；通过 `run_id` 唯一约束保证单回合至多提出 1 张新建领航员请求，防止连环建员。
 - `crew_dispatch`：向未列入 `dispatchProjectIds` 的项目发起 Crew 派单前的一键放行卡（可选勾顺便加入白名单）。
 - `memory_guard`：记忆大幅删减拦截审批卡，携带删减比例、标题变化与差异预览。
+- `squad_handoff`：正交 Squad 跨领航员交接越权升级审批卡，携带源/目标领航员、交接标题、`triggerOrigin` 与结构化升级原因（`cross_capability` / `target_project` / `cross_plugin_tool` / `max_hops`）。
 
 每张卡片记录不可变 `payload_hash` 与当前状态，批复或拒绝请求必须匹配 `expectedPayloadHash` 与版本预期，已裁决卡片禁止二次覆盖。
 
@@ -102,13 +103,14 @@
 
 ### `navigator__*` MCP 控制面工具
 
-[XtworkNavigatorMcp.ts](../overlay/files/apps/server/src/im/XtworkNavigatorMcp.ts) 与 `052-navigator-v2-slice-2.patch` 中的 `McpHttpServer.ts` 仅在**桌面当前活跃置顶领航员线程**（且非 IM 受保护线程）暴露 19 个 `navigator__*` 工具，并在领航员桌面线程隐藏裸 `t3_thread_launch` / `create_threads`：
+[XtworkNavigatorMcp.ts](../overlay/files/apps/server/src/im/XtworkNavigatorMcp.ts) 与 `052-navigator-v2-slice-2.patch` 中的 `McpHttpServer.ts` 仅在**桌面当前活跃置顶领航员线程**（且非 IM 受保护线程）暴露 24 个 `navigator__*` 工具，并在领航员桌面线程隐藏裸 `t3_thread_launch` / `create_threads`：
 
 - **事项与标记**：`navigator__items_list`、`navigator__items_get`、`navigator__item_create`、`navigator__item_update`、`navigator__item_snooze`、`navigator__item_link`、`navigator__item_flag`
 - **工作区与记忆**：`navigator__home_read`、`navigator__home_write`
 - **征询卡片**：`navigator__inquiries_list`、`navigator__ask`、`navigator__offer`、`navigator__propose_peer`
 - **Crew 调度**：`navigator__dispatch_crew`、`navigator__crew_status`、`navigator__crew_cancel`
 - **巡检与模板**：`navigator__patrols_list`、`navigator__patrol_trigger`、`navigator__templates_list`
+- **正交 Squad 小队**：`navigator__squads_list`、`navigator__squad_get`、`navigator__squad_handoff`、`navigator__squad_stop_member`、`navigator__squad_freeze_item`
 
 在 `packages/provider-pi/src/server/mcpExtensionSource.ts` 中，Pi 扩展钩子与工具命名守卫只放行桥接暴露的 `navigator__item_flag`（在 `auto` 回合）与 `navigator__*`（在桌面领航员交互回合），伪造或越权工具会被拦截。
 
@@ -122,13 +124,25 @@
 - `GET /api/xtwork/im/leaders/:id/crews`、`POST .../crews/:crewId/cancel`
 - `GET /api/xtwork/im/leaders/:id/home`、`POST .../home/write`
 - `GET/POST /api/xtwork/im/leaders/:id/patrols`、`POST .../patrols/:patrolId/{update,delete,run}`
+- `GET/POST /api/xtwork/im/squads`、`GET /api/xtwork/im/squads/:squadId`、`POST /api/xtwork/im/squads/:squadId/{update,archive,stop-member,resume-member,freeze-item,handoff,handoffs/:handoffId/cancel}`
 
 ### 桌面 UI（React + Chromium 验证）
 
 - [LeaderSidebarSlot.tsx](../overlay/files/apps/web/src/components/leader/LeaderSidebarSlot.tsx)：侧栏新建表单支持 7 套模板一键套用、模板巡检按需勾选与项目授权多选。
 - [LeaderSupervisoryBar.tsx](../overlay/files/apps/web/src/components/leader/LeaderSupervisoryBar.tsx)：顶栏汇聚显示未决 `Needs You` 数量（含 T3 运行时请求、IM 审批、插件审批与结构化征询卡片），「管理」面板提供 4 档能力切换、派单项目白名单与 `pluginToolPolicy`（`inherit` / `none` / `allowlist` 工具勾选框）配置。
-- [NavigatorNeedsYouCards.tsx](../overlay/files/apps/web/src/components/leader/NavigatorNeedsYouCards.tsx)：渲染 `ask`、`offer`、`peer_create`、`crew_dispatch` 与 `memory_guard` 五类交互审批卡。
-- [NavigatorWorkbenchDrawer.tsx](../overlay/files/apps/web/src/components/leader/NavigatorWorkbenchDrawer.tsx)：三页签工作台抽屉（`Items` 事项追踪与 Snooze、`Crew & Patrols` 2 槽队列与零烧币巡检触发、`Home` 查看 `NAVIGATOR.md` 并编辑 `SOUL.md` / `CREW.md` / `MEMORY.md`）。
+- [NavigatorNeedsYouCards.tsx](../overlay/files/apps/web/src/components/leader/NavigatorNeedsYouCards.tsx)：渲染 `ask`、`offer`、`peer_create`、`crew_dispatch`、`memory_guard` 与 `squad_handoff` 六类交互审批卡。
+- [NavigatorWorkbenchDrawer.tsx](../overlay/files/apps/web/src/components/leader/NavigatorWorkbenchDrawer.tsx)：四页签工作台抽屉（`Items` 事项追踪与 Snooze、`Crew & Patrols` 2 槽队列与零烧币巡检触发、`Squads` 正交小队创建/拓扑切换/成员止血/事项冻结/交接列表与状态总览、`Home` 查看 `NAVIGATOR.md` 并编辑 `SOUL.md` / `CREW.md` / `MEMORY.md`）。
+
+## 正交 Squad 小队路由层（Slice 4）
+
+[XtworkSquadStore.ts](../overlay/files/apps/server/src/im/XtworkSquadStore.ts) 在不修改上游 T3 核心代码（零新增 `.patch`）的前提下，将 Slice 4 正交小队路由层全量实现在 `overlay/files/` 并注入 `XtworkImService.ts`：
+
+- **SQLite 持久化**：`xtwork_squads`、`xtwork_squad_members` 与 `xtwork_squad_handoffs` 随 `statev2.sqlite` 落盘，支持拓扑策略 `hub_only`（默认，仅 Hub 可发起交接）与 `bounded_handoff`（硬上限 `SQUAD_HARD_MAX_HOPS = 1`）。
+- **权限正交、绝不合并**：`evaluateSquadHandoffEscalation` 强制保留源与目标领航员独立边界；凡触发越权或越界条件（`cross_capability`、`target_project`、`cross_plugin_tool`、`max_hops`），均拦截自动派发并生成 `squad_handoff` 人工征询卡；Owner 拒绝后原子推进为 `cancelled`（附拒绝原因与事件）。
+- **成员级独立止血与事项级冻结**：`stop-member` 通过递增成员独立水位标记 `stoppedThroughSequence` 仅挂起目标成员队列并保留兄弟成员连续性；`freeze-item` / 解除冻结经 `frozenItems` 挂起指定 `itemId` 的队列/租约并取消其 `pending_inquiry` / `waiting_slot` 交接，不影响同小队其他事项。
+- **全机共享 2 槽与 30s 启动租约**：`getActiveSlotUsage` 通过 `XtworkCrewScheduler.ts` 的 `getExternalActiveSlots` 注入全机预算检查（全局 2 槽 / 单项目 1 槽），交接分配 `SQUAD_LAUNCH_LEASE_TTL_MS = 30_000` 启动租约，并由 5 秒 `reconcileHandoffs` ticker 过期失效租约并按 FIFO 提升 `waiting_slot` 交接。
+- **受控自动接力唤醒与提示词注入**：交接获得槽位并唤醒目标领航员前持久化 `triggerOrigin: "auto"` 策略以强制遵循 `xtwork_run_policies`；[XtworkNavigatorHome.ts](../overlay/files/apps/server/src/im/XtworkNavigatorHome.ts) 通过 `<navigator_squads>` 注入当前领航员所在小队的角色、拓扑、成员 `stoppedThroughSequence` 与最近交接摘要。
+- **领航员归档安全门禁**：领航员存在活跃 Squad 或非终态交接时归档返回 HTTP `409`；归档无活跃阻塞的领航员时级联清理非活跃 Squad 关联记录。
 
 ## 相关文档
 
