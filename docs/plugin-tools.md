@@ -29,6 +29,8 @@
 
 - `app__current_time`（只读）：由 `XtworkPluginMcp.ts` 直接提供，返回本机当前 `iso`、`localDate`、`localTime`、`timeZone`（IANA）、`weekday` 与 `offsetMinutes`，供模型解析「明天」「下周三」等相对日期。
 
+工具目录预算计入 `app__current_time` 的名称、描述与输入模式，包含数组分隔符共 213 字节。
+
 ## 会话隔离、去重与审批边界
 
 - **会话绑定与 IM 隔离**：MCP 工具须绑定本地对话会话。桌面本机对话可调用全部已启用插件工具；IM 或受保护线程经 `XtworkImMcp.ts` 的 `imToolAllowed` 执行 fail-closed 过滤，仅开放 `app__current_time` 与 `todo__*`（支持 `scope: "current" | "private"` 隔离），禁止暴露与调用 `calendar__*` 及 `obsidian__*`。禁用插件后会通过 `visibilityLayer` 隐藏并发送 `notifications/tools/list_changed`。

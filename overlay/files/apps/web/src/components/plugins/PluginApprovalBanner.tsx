@@ -145,14 +145,14 @@ export const PluginApprovalBanner = memo(function PluginApprovalBanner({
     if (submittingId !== null) return;
     setSubmittingId(approval.id);
     setError(null);
-    try {
-      await decidePluginApproval(approval.id, approved, approval.threadId);
-      setApprovals((current) => current.filter((item) => item.id !== approval.id));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "提交插件确认失败");
-    } finally {
-      setSubmittingId(null);
-    }
+    await decidePluginApproval(approval.id, approved, approval.threadId)
+      .then(() => {
+        setApprovals((current) => current.filter((item) => item.id !== approval.id));
+      })
+      .catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : "提交插件确认失败");
+      })
+      .finally(() => setSubmittingId(null));
   };
 
   if (!active || approvals.length === 0) return null;

@@ -502,7 +502,7 @@ it("renders XtworkZeroChannelBanner inside ProviderStatusBanner for zero-channel
   );
 
   await expect.element(page.getByTestId("xtwork-zero-channel-banner")).toBeVisible();
-  await expect.element(page.getByText("欢迎使用小瞳 — 请先配置模型渠道")).toBeVisible();
+  await expect.element(page.getByText("欢迎使用小瞳，请先配置模型渠道")).toBeVisible();
   await page.getByRole("button", { name: "前往配置模型渠道" }).click();
   await vi.waitFor(() => {
     expect(screen.router?.state.location.pathname).toBe("/settings/channels");
