@@ -149,25 +149,27 @@ export function XtworkPluginsSettings() {
         return;
       }
       setLoadError(null);
-      try {
-        const [nextPlugins, nextAudit] = await Promise.all([
-          listPlugins(signal),
-          listPluginAudit({ limit: 30 }, signal).catch(() => [] as ReadonlyArray<PluginAuditRecord>),
-        ]);
-        if (!signal?.aborted) {
-          setPlugins(nextPlugins);
-          setAuditRecords(nextAudit);
-          syncAppearancePluginTheme(nextPlugins);
-        }
-      } catch (cause) {
-        if (!signal?.aborted) {
-          setLoadError(cause instanceof Error ? cause.message : "无法读取插件列表");
-        }
-      } finally {
-        if (!signal?.aborted) {
-          setLoading(false);
-        }
-      }
+      await Promise.all([
+        listPlugins(signal),
+        listPluginAudit({ limit: 30 }, signal).catch((): ReadonlyArray<PluginAuditRecord> => []),
+      ])
+        .then(([nextPlugins, nextAudit]) => {
+          if (!signal?.aborted) {
+            setPlugins(nextPlugins);
+            setAuditRecords(nextAudit);
+            syncAppearancePluginTheme(nextPlugins);
+          }
+        })
+        .catch((cause: unknown) => {
+          if (!signal?.aborted) {
+            setLoadError(cause instanceof Error ? cause.message : "无法读取插件列表");
+          }
+        })
+        .finally(() => {
+          if (!signal?.aborted) {
+            setLoading(false);
+          }
+        });
     },
     [desktopSupported],
   );
@@ -204,114 +206,114 @@ export function XtworkPluginsSettings() {
     });
   };
 
+  const runPluginAction = (
+    pluginId: string,
+    action: () => Promise<void>,
+    onError?: (error: unknown) => void | Promise<void>,
+  ) => {
+    setBusyPluginId(pluginId);
+    clearPluginError(pluginId);
+    return action()
+      .catch(onError ?? ((error: unknown) => setPluginError(pluginId, error)))
+      .finally(() => setBusyPluginId(null));
+  };
+
   const handleToggleFunctional = async (
     plugin: PluginSnapshot,
     enabled: boolean,
     approveCapabilities = false,
   ) => {
-    setBusyPluginId(plugin.pluginId);
-    clearPluginError(plugin.pluginId);
-    try {
-      await setPluginEnabled(plugin.pluginId, enabled, approveCapabilities);
-      await refreshAll();
-    } catch (error) {
-      const pendingCapabilities = extractPendingCapabilities(error);
-      if (pendingCapabilities.length > 0) {
-        setPendingConsent({
-          kind: "enable",
-          pluginId: plugin.pluginId,
-          pluginName: plugin.name,
-          capabilities: pendingCapabilities,
-        });
-      } else if (
-        enabled &&
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        (error as { code?: string }).code === "folder_not_selected"
-      ) {
-        await handlePickFolder(plugin, true);
-      } else {
-        setPluginError(plugin.pluginId, error);
-      }
-    } finally {
-      setBusyPluginId(null);
-    }
+    await runPluginAction(
+      plugin.pluginId,
+      async () => {
+        await setPluginEnabled(plugin.pluginId, enabled, approveCapabilities);
+        await refreshAll();
+      },
+      async (error) => {
+        const pendingCapabilities = extractPendingCapabilities(error);
+        if (pendingCapabilities.length > 0) {
+          setPendingConsent({
+            kind: "enable",
+            pluginId: plugin.pluginId,
+            pluginName: plugin.name,
+            capabilities: pendingCapabilities,
+          });
+        } else if (
+          enabled &&
+          typeof error === "object" &&
+          error !== null &&
+          "code" in error &&
+          error.code === "folder_not_selected"
+        ) {
+          await handlePickFolder(plugin, true);
+        } else {
+          setPluginError(plugin.pluginId, error);
+        }
+      },
+    );
   };
 
   const handlePickFolder = async (plugin: PluginSnapshot, enableAfterBind = false) => {
     const folderPath = await window.desktopBridge?.pickFolder?.();
     if (!folderPath) return;
-    setBusyPluginId(plugin.pluginId);
-    clearPluginError(plugin.pluginId);
-    try {
+    await runPluginAction(plugin.pluginId, async () => {
       const updated = await setPluginFolder(plugin.pluginId, folderPath);
       if (enableAfterBind && !updated.enabled) {
         await setPluginEnabled(plugin.pluginId, true, true);
       }
       await refreshAll();
-    } catch (error) {
-      setPluginError(plugin.pluginId, error);
-    } finally {
-      setBusyPluginId(null);
-    }
+    });
   };
 
   const handleDisconnectFolder = async (plugin: PluginSnapshot) => {
-    setBusyPluginId(plugin.pluginId);
-    clearPluginError(plugin.pluginId);
-    try {
+    await runPluginAction(plugin.pluginId, async () => {
       await setPluginFolder(plugin.pluginId, "");
       await refreshAll();
-    } catch (error) {
-      setPluginError(plugin.pluginId, error);
-    } finally {
-      setBusyPluginId(null);
-    }
+    });
   };
 
   const handleToggleAppearance = async (plugin: PluginSnapshot, enabled: boolean) => {
-    setBusyPluginId(plugin.pluginId);
-    clearPluginError(plugin.pluginId);
-    try {
-      if (enabled) {
-        const others = plugins.filter(
-          (candidate) =>
-            candidate.kind === "appearance" &&
-            candidate.enabled &&
-            candidate.pluginId !== plugin.pluginId,
-        );
-        for (const other of others) {
-          await setPluginEnabled(other.pluginId, false, false);
+    await runPluginAction(
+      plugin.pluginId,
+      async () => {
+        if (enabled) {
+          const others = plugins.filter(
+            (candidate) =>
+              candidate.kind === "appearance" &&
+              candidate.enabled &&
+              candidate.pluginId !== plugin.pluginId,
+          );
+          for (const other of others) {
+            await setPluginEnabled(other.pluginId, false, false);
+          }
         }
-      }
-      await setPluginEnabled(plugin.pluginId, enabled, false);
-      const nextPlugins = plugins.map((candidate) => {
-        if (candidate.pluginId === plugin.pluginId) {
-          return { ...candidate, enabled };
-        }
-        if (enabled && candidate.kind === "appearance") {
-          return { ...candidate, enabled: false };
-        }
-        return candidate;
-      });
-      syncAppearancePluginTheme(nextPlugins);
-      await refreshAll();
-    } catch (error) {
-      const pendingCapabilities = extractPendingCapabilities(error);
-      if (pendingCapabilities.length > 0) {
-        setPendingConsent({
-          kind: "enable",
-          pluginId: plugin.pluginId,
-          pluginName: plugin.name,
-          capabilities: pendingCapabilities,
+        await setPluginEnabled(plugin.pluginId, enabled, false);
+        const nextPlugins = plugins.map((candidate) => {
+          if (candidate.pluginId === plugin.pluginId) {
+            return { ...candidate, enabled };
+          }
+          if (enabled && candidate.kind === "appearance") {
+            return { ...candidate, enabled: false };
+          }
+          return candidate;
         });
-      } else {
-        setPluginError(plugin.pluginId, error);
-      }
-    } finally {
-      setBusyPluginId(null);
-    }
+        syncAppearancePluginTheme(nextPlugins);
+        await refreshAll();
+      },
+      (error) => {
+        const pendingCapabilities = extractPendingCapabilities(error);
+        if (pendingCapabilities.length > 0) {
+          setPendingConsent({
+            kind: "enable",
+            pluginId: plugin.pluginId,
+            pluginName: plugin.name,
+            capabilities: pendingCapabilities,
+          });
+        } else {
+          setPluginError(plugin.pluginId, error);
+        }
+      },
+    );
   };
 
   const handleInstallLocal = async (sourceDir?: string, approveCapabilities = false) => {
@@ -319,52 +321,38 @@ export function XtworkPluginsSettings() {
     if (!targetDir) return;
     setInstalling(true);
     setInstallError(null);
-    try {
-      await installPlugin(targetDir, approveCapabilities);
-      await refreshAll();
-    } catch (error) {
-      const pendingCapabilities = extractPendingCapabilities(error);
-      if (pendingCapabilities.length > 0) {
-        setPendingConsent({
-          kind: "install",
-          sourceDir: targetDir,
-          capabilities: pendingCapabilities,
-        });
-      } else {
-        setInstallError({
-          message: error instanceof Error ? error.message : "安装插件失败",
-          diagnostics: extractPluginDiagnostics(error),
-        });
-      }
-    } finally {
-      setInstalling(false);
-    }
+    await installPlugin(targetDir, approveCapabilities)
+      .then(() => refreshAll())
+      .catch((error: unknown) => {
+        const pendingCapabilities = extractPendingCapabilities(error);
+        if (pendingCapabilities.length > 0) {
+          setPendingConsent({
+            kind: "install",
+            sourceDir: targetDir,
+            capabilities: pendingCapabilities,
+          });
+        } else {
+          setInstallError({
+            message: error instanceof Error ? error.message : "安装插件失败",
+            diagnostics: extractPluginDiagnostics(error),
+          });
+        }
+      })
+      .finally(() => setInstalling(false));
   };
 
   const handleReloadLocal = async (plugin: PluginSnapshot) => {
-    setBusyPluginId(plugin.pluginId);
-    clearPluginError(plugin.pluginId);
-    try {
+    await runPluginAction(plugin.pluginId, async () => {
       await reloadPlugin(plugin.pluginId);
       await refreshAll();
-    } catch (error) {
-      setPluginError(plugin.pluginId, error);
-    } finally {
-      setBusyPluginId(null);
-    }
+    });
   };
 
   const handleUninstallLocal = async (plugin: PluginSnapshot) => {
-    setBusyPluginId(plugin.pluginId);
-    clearPluginError(plugin.pluginId);
-    try {
+    await runPluginAction(plugin.pluginId, async () => {
       await uninstallPlugin(plugin.pluginId, deleteDataByPlugin[plugin.pluginId] === true);
       await refreshAll();
-    } catch (error) {
-      setPluginError(plugin.pluginId, error);
-    } finally {
-      setBusyPluginId(null);
-    }
+    });
   };
 
   const handleConfirmConsent = async () => {

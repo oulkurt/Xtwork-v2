@@ -82,7 +82,6 @@ function toPanelEntries(plugins: ReadonlyArray<PluginSnapshot>): ReadonlyArray<P
 export function PluginSidebarSlots() {
   const [entries, setEntries] = useState<ReadonlyArray<PanelPluginEntry>>([]);
   const entriesRef = useRef(entries);
-  entriesRef.current = entries;
   const [activePanel, setActivePanel] = useState<PanelPluginEntry | null>(null);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
@@ -91,6 +90,7 @@ export function PluginSidebarSlots() {
       const plugins = await listPlugins(signal);
       if (!signal?.aborted) {
         const nextEntries = toPanelEntries(plugins);
+        entriesRef.current = nextEntries;
         setEntries(nextEntries);
         setActivePanel((current) => {
           if (!current) return null;
@@ -110,6 +110,7 @@ export function PluginSidebarSlots() {
         .detail;
       if (Array.isArray(detail?.plugins)) {
         const nextEntries = toPanelEntries(detail.plugins);
+        entriesRef.current = nextEntries;
         setEntries(nextEntries);
         setActivePanel((current) => {
           if (!current) return null;
