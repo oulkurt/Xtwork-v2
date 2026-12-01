@@ -93,6 +93,7 @@ export function NavigatorWorkbenchDrawer({
   const [newPatrolInterval, setNewPatrolInterval] = useState(30);
 
   const [homeSnapshot, setHomeSnapshot] = useState<NavigatorHomeSnapshot | null>(null);
+  const [homeConflict, setHomeConflict] = useState(false);
   const [draftSoul, setDraftSoul] = useState("");
   const [draftCrewManual, setDraftCrewManual] = useState("");
   const [draftMemory, setDraftMemory] = useState("");
@@ -133,6 +134,7 @@ export function NavigatorWorkbenchDrawer({
   useEffect(() => {
     dirtyHomeRef.current = { soul: false, crew: false, memory: false };
     draftBaseShaRef.current = { soul: "", crew: "", memory: "" };
+    setHomeConflict(false);
     setHomeSnapshot(null);
   }, [leaderId]);
 
@@ -375,6 +377,7 @@ export function NavigatorWorkbenchDrawer({
     setBusy(true);
     setError("");
     setNotice("");
+    setHomeConflict(false);
     try {
       await leaderRequest(`leaders/${leaderId}/home/write`, {
         kind,
@@ -387,6 +390,7 @@ export function NavigatorWorkbenchDrawer({
           : {}),
       });
       dirtyHomeRef.current = { ...dirtyHomeRef.current, [kind]: false };
+      setHomeConflict(false);
       setNotice(isEn ? `Saved ${kind} file.` : "档案已保存。");
       await loadAll();
       await onChanged?.();
@@ -400,6 +404,9 @@ export function NavigatorWorkbenchDrawer({
         );
         await onChanged?.();
       } else {
+        if (errRec?.status === 409) {
+          setHomeConflict(true);
+        }
         setError(cause instanceof Error ? cause.message : isEn ? "Operation failed." : "操作失败。");
       }
     }
@@ -1393,6 +1400,34 @@ export function NavigatorWorkbenchDrawer({
 
           {tab === "home" && homeSnapshot ? (
             <div data-testid="workbench-panel-home" className="space-y-3">
+              {homeConflict ? (
+                <div
+                  data-testid="workbench-home-conflict-banner"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+                >
+                  <span>
+                    {isEn
+                      ? "Memory changed remotely since your draft started. Reload the latest snapshot before reapplying your edits."
+                      : "远端记忆文件在你编辑期间已更新，请重新载入最新快照后再保存修改。"}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="workbench-home-reload-btn"
+                    disabled={busy}
+                    onClick={() => {
+                      dirtyHomeRef.current = { soul: false, crew: false, memory: false };
+                      draftBaseShaRef.current = { soul: "", crew: "", memory: "" };
+                      setHomeConflict(false);
+                      setError("");
+                      void loadAll();
+                    }}
+                  >
+                    {isEn ? "Reload Latest" : "重新载入最新"}
+                  </Button>
+                </div>
+              ) : null}
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-foreground">

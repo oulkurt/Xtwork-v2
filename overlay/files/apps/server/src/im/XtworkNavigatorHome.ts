@@ -2,10 +2,10 @@
 import * as Effect from "effect/Effect";
 import { createHash, randomUUID } from "node:crypto";
 import { access, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { MAX_COMPANION_FILE_BYTES, validateLeaderId } from "./XtworkImMemory.ts";
 import {
-  scopedPath,
+  scopedNoSymlinkPath,
   type CompanionScope,
   type TriggerOrigin,
 } from "./XtworkImSecurity.ts";
@@ -169,21 +169,23 @@ async function copyMissingNotesDir(srcDir: string, dstDir: string): Promise<void
   try {
     await assertDirectoryNotSymlink(srcDir);
     entries = await readdir(srcDir, { withFileTypes: true });
-  } catch {
-    return;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw error;
   }
-  await mkdir(dstDir, { recursive: true, mode: 0o700 });
   await assertDirectoryNotSymlink(dstDir);
+  await mkdir(dstDir, { recursive: true, mode: 0o700 });
+  const safeDstDir = await scopedNoSymlinkPath(dirname(dstDir), basename(dstDir));
   for (const entry of entries) {
     if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".md")) continue;
-    const dstPath = join(dstDir, entry.name);
+    const dstPath = await scopedNoSymlinkPath(safeDstDir, entry.name);
     if (await fileExists(dstPath)) continue;
     const content = await readOptionalUtf8(join(srcDir, entry.name));
     await atomicWriteUtf8(dstPath, content);
   }
 }
 
-function truncateCodePoints(text: string, maxChars: number): string {
+export function truncateCodePoints(text: string, maxChars: number): string {
   if (maxChars <= 0) return "";
   if (text.length <= maxChars) return text;
   let end = maxChars;
@@ -204,15 +206,22 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
   return buf.subarray(0, end).toString("utf8");
 }
 
-async function readOptionalUtf8(path: string): Promise<string> {
+async function readOptionalUtf8OrMissing(path: string): Promise<string | undefined> {
   try {
     const stat = await lstat(path);
-    if (stat.isSymbolicLink() || !stat.isFile()) return "";
+    if (stat.isSymbolicLink()) {
+      throw new Error("Path is outside the allowed directory.");
+    }
+    if (!stat.isFile()) return undefined;
     return (await readFile(path, "utf8")).slice(0, MAX_COMPANION_FILE_BYTES);
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return "";
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
     throw error;
   }
+}
+
+async function readOptionalUtf8(path: string): Promise<string> {
+  return (await readOptionalUtf8OrMissing(path)) ?? "";
 }
 
 async function atomicWriteUtf8(path: string, content: string): Promise<void> {
@@ -324,9 +333,9 @@ export class XtworkNavigatorHome {
     const leadersDir = join(this.root, "leaders");
     await assertDirectoryNotSymlink(leadersDir);
     await mkdir(leadersDir, { recursive: true, mode: 0o700 });
-    const checkedLeadersDir = await scopedPath(this.root, "leaders");
+    const checkedLeadersDir = await scopedNoSymlinkPath(this.root, "leaders");
     await assertDirectoryNotSymlink(join(checkedLeadersDir, safeLeader));
-    const leaderDir = await scopedPath(checkedLeadersDir, safeLeader);
+    const leaderDir = await scopedNoSymlinkPath(checkedLeadersDir, safeLeader);
     await mkdir(leaderDir, { recursive: true, mode: 0o700 });
     await assertDirectoryNotSymlink(join(leaderDir, "private"));
     await mkdir(join(leaderDir, "private"), { recursive: true, mode: 0o700 });
@@ -357,7 +366,10 @@ export class XtworkNavigatorHome {
             join(leaderDir, "groups", groupEntry.name, "memory"),
           );
         }
-      } catch {
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+          throw error;
+        }
       }
       this.migratedLeaders.add(safeLeader);
     }
@@ -380,22 +392,18 @@ export class XtworkNavigatorHome {
     const scopeRel = groupKey === null ? "private" : join("groups", groupKey);
     if (groupKey === null) {
       await assertDirectoryNotSymlink(join(leaderDir, "private"));
-      audienceDir = await scopedPath(leaderDir, "private");
+      audienceDir = await scopedNoSymlinkPath(leaderDir, "private");
     } else {
       await assertDirectoryNotSymlink(join(leaderDir, "groups"));
+      await assertDirectoryNotSymlink(join(leaderDir, "groups", groupKey));
       if (createDirs) {
-        await mkdir(join(leaderDir, "groups"), { recursive: true, mode: 0o700 });
+        await mkdir(join(leaderDir, "groups", groupKey), { recursive: true, mode: 0o700 });
       }
-      const groupsDir = await scopedPath(leaderDir, "groups");
-      await assertDirectoryNotSymlink(join(groupsDir, groupKey));
-      if (createDirs) {
-        await mkdir(join(groupsDir, groupKey), { recursive: true, mode: 0o700 });
-      }
-      audienceDir = await scopedPath(groupsDir, groupKey);
+      audienceDir = await scopedNoSymlinkPath(leaderDir, join("groups", groupKey));
     }
     if (note === undefined) {
       return {
-        target: await scopedPath(audienceDir, "MEMORY.md"),
+        target: await scopedNoSymlinkPath(audienceDir, "MEMORY.md"),
         shortRel: join(scopeRel, "MEMORY.md"),
       };
     }
@@ -404,14 +412,12 @@ export class XtworkNavigatorHome {
     if (createDirs) {
       await mkdir(join(audienceDir, "memory"), { recursive: true, mode: 0o700 });
     }
-    const memoryDir = await scopedPath(audienceDir, "memory");
-    const target = await scopedPath(memoryDir, cleanNote);
+    const target = await scopedNoSymlinkPath(audienceDir, join("memory", cleanNote));
     const notesDirPath = join(audienceDir, "notes");
     await assertDirectoryNotSymlink(notesDirPath);
     let fallbackTarget: string | undefined;
     if (await fileExists(notesDirPath)) {
-      const notesDir = await scopedPath(audienceDir, "notes");
-      fallbackTarget = await scopedPath(notesDir, cleanNote);
+      fallbackTarget = await scopedNoSymlinkPath(audienceDir, join("notes", cleanNote));
     }
     return {
       target,
@@ -431,8 +437,7 @@ export class XtworkNavigatorHome {
     if (createDirs) {
       await mkdir(join(leaderDir, "skills"), { recursive: true, mode: 0o700 });
     }
-    const skillsDir = await scopedPath(leaderDir, "skills");
-    const target = await scopedPath(skillsDir, skillName);
+    const target = await scopedNoSymlinkPath(leaderDir, join("skills", skillName));
     return { target, shortRel: join("skills", skillName) };
   }
 
@@ -444,7 +449,7 @@ export class XtworkNavigatorHome {
     },
   ): Promise<string> {
     const leaderDir = await this.ensureLeaderHome(leader.id);
-    const target = await scopedPath(leaderDir, "NAVIGATOR.md");
+    const target = await scopedNoSymlinkPath(leaderDir, "NAVIGATOR.md");
     const markdown = renderNavigatorManifestMarkdown(leader, options);
     await this.withPathLock(target, async () => {
       const existing = await readOptionalUtf8(target);
@@ -466,25 +471,26 @@ export class XtworkNavigatorHome {
     }
     const leaderDir = await this.ensureLeaderHome(input.leaderId);
     if (input.kind === "navigator_manifest") {
-      const target = await scopedPath(leaderDir, "NAVIGATOR.md");
+      const target = await scopedNoSymlinkPath(leaderDir, "NAVIGATOR.md");
       const content = await readOptionalUtf8(target);
       return { content, sha256: sha256Hex(content), relativePath: "NAVIGATOR.md" };
     }
     if (input.kind === "soul") {
-      const soulTarget = await scopedPath(leaderDir, "SOUL.md");
-      let content = await readOptionalUtf8(soulTarget);
-      if (!content) {
-        content = await readOptionalUtf8(await scopedPath(leaderDir, "ROLE.md"));
-      }
+      const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+      const primarySoul = await readOptionalUtf8OrMissing(soulTarget);
+      const content =
+        primarySoul !== undefined
+          ? primarySoul
+          : await readOptionalUtf8(await scopedNoSymlinkPath(leaderDir, "ROLE.md"));
       return { content, sha256: sha256Hex(content), relativePath: "SOUL.md" };
     }
     if (input.kind === "crew") {
-      const target = await scopedPath(leaderDir, "CREW.md");
+      const target = await scopedNoSymlinkPath(leaderDir, "CREW.md");
       const content = await readOptionalUtf8(target);
       return { content, sha256: sha256Hex(content), relativePath: "CREW.md" };
     }
     if (input.kind === "skill") {
-      const { target, shortRel } = await this.resolveSkillTarget(input.leaderId, input.name ?? "", true);
+      const { target, shortRel } = await this.resolveSkillTarget(input.leaderId, input.name ?? "", false);
       const content = await readOptionalUtf8(target);
       return { content, sha256: sha256Hex(content), relativePath: shortRel };
     }
@@ -494,10 +500,13 @@ export class XtworkNavigatorHome {
       scope,
       input.name,
     );
-    let content = await readOptionalUtf8(target);
-    if (!content && fallbackTarget) {
-      content = await readOptionalUtf8(fallbackTarget);
-    }
+    const primary = await readOptionalUtf8OrMissing(target);
+    const content =
+      primary !== undefined
+        ? primary
+        : fallbackTarget
+          ? await readOptionalUtf8(fallbackTarget)
+          : "";
     return { content, sha256: sha256Hex(content), relativePath: shortRel };
   }
 
@@ -512,16 +521,26 @@ export class XtworkNavigatorHome {
     }
     const leaderDir = await this.ensureLeaderHome(input.leaderId);
     if (input.kind === "soul") {
-      const soulTarget = await scopedPath(leaderDir, "SOUL.md");
-      const roleTarget = await scopedPath(leaderDir, "ROLE.md");
+      const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+      const roleTarget = await scopedNoSymlinkPath(leaderDir, "ROLE.md");
       await this.withPathLock(soulTarget, async () => {
+        const prevSoul = await readOptionalUtf8OrMissing(soulTarget);
         await atomicWriteUtf8(soulTarget, input.content);
-        await atomicWriteUtf8(roleTarget, input.content);
+        try {
+          await atomicWriteUtf8(roleTarget, input.content);
+        } catch (error) {
+          if (prevSoul !== undefined) {
+            await atomicWriteUtf8(soulTarget, prevSoul).catch(() => undefined);
+          } else {
+            await rm(soulTarget, { force: true }).catch(() => undefined);
+          }
+          throw error;
+        }
       });
       return { sha256: sha256Hex(input.content), relativePath: "SOUL.md" };
     }
     if (input.kind === "crew") {
-      const target = await scopedPath(leaderDir, "CREW.md");
+      const target = await scopedNoSymlinkPath(leaderDir, "CREW.md");
       await this.withPathLock(target, async () => {
         await atomicWriteUtf8(target, input.content);
       });
@@ -553,10 +572,13 @@ export class XtworkNavigatorHome {
     );
 
     return this.withPathLock(target, async () => {
-      let currentText = await readOptionalUtf8(target);
-      if (!currentText && fallbackTarget) {
-        currentText = await readOptionalUtf8(fallbackTarget);
-      }
+      const primary = await readOptionalUtf8OrMissing(target);
+      const currentText =
+        primary !== undefined
+          ? primary
+          : fallbackTarget
+            ? await readOptionalUtf8(fallbackTarget)
+            : "";
       const currentSha256 = sha256Hex(currentText);
       if (input.expectedSha256 !== undefined && input.expectedSha256 !== currentSha256) {
         return {
@@ -577,11 +599,19 @@ export class XtworkNavigatorHome {
       if (fallbackTarget) {
         try {
           const stat = await lstat(fallbackTarget);
-          if (!stat.isSymbolicLink() && stat.isFile()) {
+          if (stat.isSymbolicLink()) {
+            throw new Error("Path is outside the allowed directory.");
+          }
+          if (stat.isFile()) {
             await atomicWriteUtf8(fallbackTarget, input.nextText);
           }
         } catch (error) {
           if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+            if (primary !== undefined) {
+              await atomicWriteUtf8(target, primary).catch(() => undefined);
+            } else {
+              await rm(target, { force: true }).catch(() => undefined);
+            }
             throw error;
           }
         }

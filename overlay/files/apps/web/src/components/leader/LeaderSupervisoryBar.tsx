@@ -43,6 +43,7 @@ import {
   type NavigatorItemEventRecord,
   type NavigatorPluginToolDescriptor,
   type NavigatorPluginToolPolicy,
+  type NavigatorScenarioTemplate,
 } from "./leaderTypes";
 import {
   extractPinnedThreadSignal,
@@ -250,6 +251,7 @@ export function LeaderSupervisoryBar({
   const [configOpen, setConfigOpen] = useState(false);
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const [catalogPlugins, setCatalogPlugins] = useState<readonly NavigatorPluginToolDescriptor[]>([]);
+  const [catalogTemplates, setCatalogTemplates] = useState<readonly NavigatorScenarioTemplate[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -483,17 +485,18 @@ export function LeaderSupervisoryBar({
   }, [overview, configOpen]);
 
   useEffect(() => {
-    if (!configOpen || !desktop) return;
+    if ((!configOpen && !expanded) || !desktop) return;
     const controller = new AbortController();
     void leaderRequest<NavigatorCatalogResponse>("navigator/catalog", undefined, controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted && Array.isArray(res.pluginTools)) {
-          setCatalogPlugins(res.pluginTools);
+        if (!controller.signal.aborted) {
+          if (Array.isArray(res.pluginTools)) setCatalogPlugins(res.pluginTools);
+          if (Array.isArray(res.templates)) setCatalogTemplates(res.templates);
         }
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [configOpen, desktop]);
+  }, [configOpen, expanded, desktop]);
 
   useEffect(() => {
     if (!expanded || !desktop || !overview?.leader.id) {
@@ -1182,6 +1185,7 @@ export function LeaderSupervisoryBar({
       <NavigatorNeedsYouCards
         leaderId={leader.id}
         inquiries={overview.inquiries ?? []}
+        templates={catalogTemplates}
         busy={busy}
         isEn={isEn}
         onResolved={async (msg) => {

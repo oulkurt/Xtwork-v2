@@ -73,6 +73,7 @@ import { buildOwnerNeedsYou, redactDiagnosticText } from "./XtworkLeaderAwarenes
 import {
   XtworkNavigatorHome,
   setActiveNavigatorHomeContextHook,
+  truncateCodePoints,
 } from "./XtworkNavigatorHome.ts";
 import {
   makeNavigatorInquiriesStore,
@@ -994,6 +995,9 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         }).pipe(Effect.orElseSucceed(() => undefined))
       : undefined;
 
+  if (inquiries && home) {
+    yield* inquiries.reconcilePendingHomeWriteJournals(home).pipe(Effect.ignore);
+  }
   if (leaders && home) {
     const defaultLeader = yield* leaders.ensureDefaultLeader();
     if (memory) {
@@ -1087,7 +1091,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
               : undefined;
             return [
               `<navigator_crew_context crewId="${crewRun.crewId}" leaderId="${crewLeader.id}" maxAutoDelegations="${crewScheduler.budget.maxAutoDelegationsPerCrew}">`,
-              crewManual.content ? `<crew_manual>\n${crewManual.content.slice(0, 3000)}\n</crew_manual>` : "",
+              crewManual.content ? `<crew_manual>\n${truncateCodePoints(crewManual.content, 3000)}\n</crew_manual>` : "",
               linkedItem ? `<linked_item id="${linkedItem.id}" doneMeans="${linkedItem.doneMeans}">${linkedItem.title}</linked_item>` : "",
               `</navigator_crew_context>`,
             ]
@@ -2773,7 +2777,6 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         if (targetIds.length === 0 && !Array.isArray(params.eventIds) && params.all !== true) {
           return failure("请提供有效的 eventIds 或设置 all: true。", 400);
         }
-        const acknowledgedCount = yield* service.items.markMailSent(targetIds);
         const maxSeqByItemId = new Map<string, number>();
         for (const id of targetIds) {
           const evt = owedById.get(id);
@@ -2783,9 +2786,22 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             maxSeqByItemId.set(evt.itemId, evt.seq);
           }
         }
-        if (maxSeqByItemId.size > 0) {
-          yield* service.items.acknowledgeExternalEventsForItems(leaderId, maxSeqByItemId).pipe(Effect.ignore);
+        const itemsStore = service.items;
+        const ackEffect = Effect.gen(function* () {
+          const marked = yield* itemsStore.markMailSent(targetIds);
+          if (maxSeqByItemId.size > 0) {
+            yield* itemsStore.acknowledgeExternalEventsForItems(leaderId, maxSeqByItemId);
+          }
+          return marked;
+        });
+        const ackRes = yield* (service.sql ? service.sql.withTransaction(ackEffect) : ackEffect).pipe(Effect.result);
+        if (ackRes._tag === "Failure") {
+          return failure(
+            ackRes.failure instanceof Error ? ackRes.failure.message : "确认未读事项通知失败。",
+            500,
+          );
         }
+        const acknowledgedCount = ackRes.success;
         const [summary, remainingOwed] = yield* Effect.all([
           service.items.summarizeLeader(leaderId),
           service.items.listOwedMailEvents(leaderId),
@@ -3157,6 +3173,20 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               if (currentFile.success.sha256 !== payload.previousSha256) {
                 return failure("记忆文件在等待确认期间已被修改，当前提案快照已失效。", 409);
               }
+              const journalRes = yield* inquiriesStore
+                .recordHomeWriteJournal({
+                  inquiryId,
+                  leaderId,
+                  scope: payload.scope,
+                  ...(payload.note ? { note: payload.note } : {}),
+                  prevContent: currentFile.success.content,
+                  prevSha256: payload.previousSha256,
+                  nextSha256: payload.nextSha256,
+                })
+                .pipe(Effect.result);
+              if (journalRes._tag === "Failure") {
+                return failure("记录记忆写入保护日志失败，已拒绝覆盖写入。", 500);
+              }
               let wroteSha256: string | undefined;
               const txRes = yield* runInTx(
                 Effect.gen(function* () {
@@ -3189,13 +3219,17 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                     );
                   }
                   wroteSha256 = writeRes.sha256;
+                  yield* inquiriesStore
+                    .deleteHomeWriteJournal(inquiryId)
+                    .pipe(Effect.mapError(() => routeFail(500, "清理记忆写入日志失败。")));
                   return { inquiry: decided.inquiry, writeResult: writeRes };
                 }),
               ).pipe(Effect.result);
               if (txRes._tag === "Failure") {
+                let rollbackSucceeded = wroteSha256 === undefined;
                 if (wroteSha256 !== undefined) {
                   const rollbackSha = wroteSha256;
-                  yield* tryWork(() =>
+                  const compensated = yield* tryWork(() =>
                     service.home!.writeMemoryChecked({
                       leaderId,
                       scope: payload.scope,
@@ -3204,7 +3238,13 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                       expectedSha256: rollbackSha,
                       bypassDegradationCheck: true,
                     }),
-                  ).pipe(Effect.ignore);
+                  ).pipe(Effect.result);
+                  rollbackSucceeded =
+                    compensated._tag === "Success" &&
+                    (compensated.success.status === "written" || compensated.success.status === "conflict");
+                }
+                if (rollbackSucceeded) {
+                  yield* inquiriesStore.deleteHomeWriteJournal(inquiryId).pipe(Effect.ignore);
                 }
                 const err = txRes.failure;
                 if (err && typeof err === "object" && "_tag" in err && err._tag === "RouteFail") {
@@ -3258,6 +3298,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                             crewId: payload.crewId,
                             leaderId,
                             reason: "Owner 拒绝了派单请求",
+                            skipCacheUpdate: true,
                           })
                           .pipe(Effect.mapError((err) => routeFail(400, err.message)));
                   yield* appendInquiryItemEvent(decided.inquiry).pipe(
@@ -3274,13 +3315,14 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 return failure(err instanceof Error ? err.message : "处理 Crew 派单请求失败。", 400);
               }
               let finalCrew = txRes.success.crew;
+              yield* service.crewScheduler.refreshCrewCache?.(payload.crewId).pipe(Effect.ignore);
               if (decision === "accepted") {
                 yield* service.leaders!.refreshLeaderCache(leaderId).pipe(Effect.ignore);
                 yield* service.crewScheduler.reconcileCrewRuns().pipe(Effect.ignore);
-                finalCrew =
-                  (yield* service.crewScheduler.getCrewById?.(payload.crewId).pipe(Effect.orElseSucceed(() => undefined))) ??
-                  finalCrew;
               }
+              finalCrew =
+                (yield* service.crewScheduler.getCrewById?.(payload.crewId).pipe(Effect.orElseSucceed(() => undefined))) ??
+                finalCrew;
               return response({
                 inquiry: txRes.success.inquiry,
                 ...(finalCrew ? { crew: finalCrew } : {}),
@@ -3293,6 +3335,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
 
             if (existing.kind === "squad_handoff" && service.squads) {
               const payload = existing.payload as SquadHandoffInquiryPayload;
+              let squadConflictMessage: string | undefined;
               const txRes = yield* runInTx(
                 Effect.gen(function* () {
                   const decided = yield* inquiriesStore.decideInquiry({
@@ -3321,8 +3364,15 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                           })
                           .pipe(
                             Effect.mapError((err) => {
-                              const status =
-                                err && typeof err === "object" && "code" in err ? 409 : 400;
+                              const code =
+                                err && typeof err === "object" && "code" in err
+                                  ? String((err as { readonly code?: unknown }).code ?? "")
+                                  : "";
+                              const status = code ? 409 : 400;
+                              if (code === "ESCALATION_DRIFT" || code === "MEMBER_STOPPED") {
+                                squadConflictMessage =
+                                  err instanceof Error ? err.message : "批准 Squad 交接失败。";
+                              }
                               return routeFail(
                                 status,
                                 err instanceof Error ? err.message : "批准 Squad 交接失败。",
@@ -3347,6 +3397,14 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 }),
               ).pipe(Effect.result);
               if (txRes._tag === "Failure") {
+                if (squadConflictMessage !== undefined && decision === "accepted") {
+                  yield* runInTx(
+                    Effect.gen(function* () {
+                      yield* service.squads!.cancelHandoff(payload.handoffId, squadConflictMessage);
+                      yield* inquiriesStore.cancelInquiryById(inquiryId);
+                    }),
+                  ).pipe(Effect.ignore);
+                }
                 const err = txRes.failure;
                 if (err && typeof err === "object" && "_tag" in err && err._tag === "RouteFail") {
                   return failure((err as RouteFail).message, (err as RouteFail).status);
@@ -3507,6 +3565,13 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                     if (!parsedTier.ok) {
                       return yield* Effect.fail(routeFail(400, parsedTier.error));
                     }
+                    const parsedPlugin =
+                      fields.pluginToolPolicy !== undefined
+                        ? parsePluginToolPolicyStrict(fields.pluginToolPolicy)
+                        : undefined;
+                    if (parsedPlugin !== undefined && !parsedPlugin.ok) {
+                      return yield* Effect.fail(routeFail(400, parsedPlugin.error));
+                    }
                     const updatedLeader = yield* service.leaders!
                       .updateLeader(
                         leaderId,
@@ -3515,6 +3580,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                           capabilityTier: parsedTier.value,
                           ...(parsedScope?.ok ? { awarenessScope: parsedScope.value } : {}),
                           ...(parsedDispatch?.ok ? { dispatchProjectIds: parsedDispatch.value } : {}),
+                          ...(parsedPlugin?.ok ? { pluginToolPolicy: parsedPlugin.value } : {}),
                         },
                         { skipCacheUpdate: true },
                       )

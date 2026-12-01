@@ -116,7 +116,7 @@ function resolveAuthorizedThreadIds(input: ScopedAwarenessInput): {
         leaderId:
           protectedCtx?.leaderId ??
           (isProtected
-            ? DEFAULT_LEADER_ID
+            ? "__unassigned__"
             : isLeaderDesktop
               ? extractLeaderIdFromDesktopThread(thread.id)
               : null),

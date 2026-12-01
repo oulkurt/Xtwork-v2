@@ -27,7 +27,7 @@ import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import { ProjectionStoreV2, type AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import { makeCrewScheduler } from "./XtworkCrewScheduler.ts";
-import { layer as xtworkImLayer, route as xtworkImRoute } from "./XtworkImService.ts";
+import { layer as xtworkImLayer, route as xtworkImRoute, setActiveXtworkPolicyHook } from "./XtworkImService.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import { XtworkNavigatorHome, loadNavigatorHomeContextHook } from "./XtworkNavigatorHome.ts";
 import { makeNavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
@@ -35,6 +35,7 @@ import { makeNavigatorItemsStore } from "./XtworkNavigatorItems.ts";
 import {
   getActiveNavigatorControlPlaneRuntime,
   runNavigatorTool,
+  setActiveNavigatorControlPlaneRuntime,
 } from "./XtworkNavigatorMcp.ts";
 import { makeNavigatorPatrolService } from "./XtworkNavigatorPatrol.ts";
 import {
@@ -1284,8 +1285,17 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
             NULL, NULL, ${now - 100_000}, ${now - 100_000}
           )
         `;
+        yield* sql`
+          UPDATE xtwork_squad_members
+          SET status = 'stopped'
+          WHERE squad_id = ${squad.id} AND leader_id = ${peerB.id}
+        `;
         const prepBlocked = yield* squads.prepareArchiveForLeader(peerB.id);
         expect(prepBlocked.blocked).toBe(true);
+        if (prepBlocked.blocked) {
+          expect(prepBlocked.activeSquadIds).toEqual([]);
+          expect(prepBlocked.activeHandoffs.some((h) => h.handoffId === "sqh-beyond-50-launching")).toBe(true);
+        }
         const arcBlocked = yield* squads.archiveSquad(squad.id).pipe(Effect.result);
         expect(arcBlocked._tag).toBe("Failure");
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -1495,5 +1505,470 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
         expect(dispatchedCount).toBe(dispatchesBeforeZeroCas);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
+  });
+
+  it("closes Round-3 Slice 4 gaps: starting orchestrator status keeps handoff running, 90s transient getThreadRecords error skips fail settlement, legacy effective_project_id backfill blocks same-project task, NULL-hash legacy owner_once & sender hash drift fail closed, queued revocation clears grant across all 4 MCP tools, HTTP approval drift cancels both handoff and inquiry, and live pre-dispatch 0-row CAS aborts dispatch and returns cancelled", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE xtwork_squads (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL,
+          topology TEXT NOT NULL,
+          hub_leader_id TEXT NOT NULL,
+          max_hops INTEGER NOT NULL,
+          sequence INTEGER NOT NULL DEFAULT 0,
+          frozen_items_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'active',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`;
+        yield* sql`CREATE TABLE xtwork_squad_members (
+          squad_id TEXT NOT NULL,
+          leader_id TEXT NOT NULL,
+          role_label TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          stopped_through_sequence INTEGER NOT NULL DEFAULT 0,
+          frozen_items_json TEXT NOT NULL DEFAULT '[]',
+          joined_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (squad_id, leader_id)
+        )`;
+        yield* sql`CREATE TABLE xtwork_squad_handoffs (
+          handoff_id TEXT PRIMARY KEY,
+          squad_id TEXT NOT NULL,
+          squad_sequence INTEGER NOT NULL,
+          from_leader_id TEXT NOT NULL,
+          to_leader_id TEXT NOT NULL,
+          parent_handoff_id TEXT,
+          hop_count INTEGER NOT NULL DEFAULT 1,
+          item_id TEXT,
+          project_id TEXT,
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          requested_action TEXT NOT NULL DEFAULT 'consult',
+          escalation_reasons_json TEXT NOT NULL DEFAULT '[]',
+          inquiry_id TEXT,
+          approval_grant TEXT NOT NULL DEFAULT 'direct',
+          approved_scope_hash TEXT,
+          state TEXT NOT NULL,
+          target_thread_id TEXT,
+          target_run_id TEXT,
+          lease_epoch INTEGER NOT NULL DEFAULT 0,
+          lease_expires_at INTEGER,
+          outcome TEXT,
+          last_error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`;
+
+        const leaders = yield* makeLeaderStore();
+        const hub = yield* leaders.ensureDefaultLeader();
+        yield* leaders.updateLeader(hub.id, {
+          pinnedThreadId: "xtwork-leader-default-r3s4",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          dispatchProjectIds: ["proj-mig"],
+          capabilityTier: "full_crew",
+        });
+        const peer = (yield* leaders.createLeader({
+          id: "leader-r3s4-peer",
+          name: "R3S4 Peer",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          dispatchProjectIds: ["proj-mig"],
+          capabilityTier: "full_crew",
+        }))!;
+        const peerUpdated = (yield* leaders.updateLeader(peer.id, {
+          pinnedThreadId: "xtwork-leader-r3s4-peer-p1",
+        }))!;
+        const peer2 = (yield* leaders.createLeader({
+          id: "leader-r3s4-peer2",
+          name: "R3S4 Peer 2",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          dispatchProjectIds: ["proj-mig"],
+          capabilityTier: "full_crew",
+        }))!;
+        const peer2Updated = (yield* leaders.updateLeader(peer2.id, {
+          pinnedThreadId: "xtwork-leader-r3s4-peer2-p1",
+        }))!;
+
+        const migNow = Date.now();
+        yield* sql`
+          INSERT INTO xtwork_squads (
+            id, name, description, topology, hub_leader_id, max_hops, sequence, frozen_items_json, status, created_at, updated_at
+          ) VALUES ('sq-mig', 'Legacy Squad', '', 'bounded_handoff', ${hub.id}, 1, 1, '[]', 'active', ${migNow}, ${migNow})
+        `;
+        yield* sql`
+          INSERT INTO xtwork_squad_members (squad_id, leader_id, role_label, status, stopped_through_sequence, frozen_items_json, joined_at, updated_at)
+          VALUES
+            ('sq-mig', ${hub.id}, 'hub', 'active', 0, '[]', ${migNow}, ${migNow}),
+            ('sq-mig', ${peerUpdated.id}, 'member', 'active', 0, '[]', ${migNow}, ${migNow}),
+            ('sq-mig', ${peer2Updated.id}, 'member', 'active', 0, '[]', ${migNow}, ${migNow})
+        `;
+        yield* sql`
+          INSERT INTO xtwork_squad_handoffs (
+            handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+            parent_handoff_id, hop_count, item_id, project_id, title, message,
+            requested_action, escalation_reasons_json, inquiry_id, approval_grant, approved_scope_hash,
+            state, target_thread_id, target_run_id, lease_epoch, lease_expires_at,
+            outcome, last_error, created_at, updated_at
+          ) VALUES (
+            'sqh-legacy-omitted-running', 'sq-mig', 1, ${hub.id}, ${peerUpdated.id},
+            NULL, 1, NULL, NULL, 'Legacy active omitted proj', 'Keep occupying proj-mig',
+            'consult', '[]', NULL, 'direct', NULL,
+            'running', ${peerUpdated.pinnedThreadId!}, ${"run-legacy-starting"}, 1, NULL,
+            NULL, NULL, ${migNow}, ${migNow}
+          )
+        `;
+
+        const items = yield* makeNavigatorItemsStore();
+        const inquiries = yield* makeNavigatorInquiriesStore();
+        let throwThreadRecords = false;
+        let snapshotThreads: AgentAwarenessThread[] = [];
+        let dispatchCalls = 0;
+
+        const sharedOrch = {
+          getThreadShell: () =>
+            Effect.succeed({
+              id: ThreadId.make(peerUpdated.pinnedThreadId!),
+              projectId: ProjectId.make("proj-mig"),
+              deletedAt: null,
+              archivedAt: null,
+            }),
+          getThreadRecords: () => {
+            if (throwThreadRecords) {
+              return Effect.fail(new Error("transient orchestrator read error"));
+            }
+            return Effect.succeed({
+              runs: [{ id: RunId.make("run-legacy-starting"), status: "starting" }],
+            });
+          },
+          dispatch: () => {
+            dispatchCalls += 1;
+            return Effect.succeed({
+              sequence: dispatchCalls,
+              storedEvents: [{ event: { type: "run.created", payload: { id: RunId.make(`run-s4-r3-${dispatchCalls}`) } } }],
+            });
+          },
+        } as never;
+
+        let casRaceArmed = false;
+        const casWrappedLeaders = {
+          ...leaders,
+          getLeader: (leaderId: string) =>
+            Effect.gen(function* () {
+              if (casRaceArmed) {
+                const launchingRace = yield* sql<{ readonly handoffId: string }>`
+                  SELECT handoff_id AS "handoffId"
+                  FROM xtwork_squad_handoffs
+                  WHERE title = 'CAS Race Cancel' AND state = 'launching'
+                  LIMIT 1
+                `;
+                if (launchingRace.length > 0) {
+                  casRaceArmed = false;
+                  yield* sql`
+                    UPDATE xtwork_squad_handoffs
+                    SET state = 'cancelled',
+                      approval_grant = 'none',
+                      lease_epoch = lease_epoch + 1,
+                      lease_expires_at = NULL,
+                      outcome = 'cancelled in pre-dispatch CAS race',
+                      updated_at = ${Date.now()}
+                    WHERE handoff_id = ${launchingRace[0]!.handoffId}
+                  `;
+                }
+              }
+              return yield* leaders.getLeader(leaderId);
+            }),
+        } as typeof leaders;
+
+        const crewScheduler = yield* makeCrewScheduler({
+          leaders: casWrappedLeaders,
+          items,
+          inquiries,
+          orchestrator: sharedOrch,
+          projection: {
+            getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: snapshotThreads }),
+          } as never,
+        });
+        const squads = yield* makeSquadStore({
+          leaders: casWrappedLeaders,
+          items,
+          inquiries,
+          crewScheduler,
+          orchestrator: sharedOrch,
+          projection: {
+            getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: snapshotThreads }),
+          } as never,
+        });
+
+        const backfilled = yield* squads.getHandoff("sqh-legacy-omitted-running");
+        expect(backfilled?.effectiveProjectId).toBe("proj-mig");
+
+        const slotUsage = yield* squads.getActiveSlotUsage(Date.now());
+        expect(slotUsage.activeCount).toBe(1);
+        expect(slotUsage.activeByProject["proj-mig"]).toBe(1);
+
+        snapshotThreads = [
+          makeThreadSnapshot({
+            id: peerUpdated.pinnedThreadId!,
+            projectId: "proj-mig",
+            title: "Starting Phase Preserved",
+            status: "running",
+            activityRunStatus: "starting",
+          }),
+        ];
+        const secondProjMig = yield* squads.requestHandoff({
+          squadId: "sq-mig",
+          fromLeaderId: hub.id,
+          toLeaderId: peer2Updated.id,
+          projectId: "proj-mig",
+          title: "Queued Behind Backfilled Row",
+          message: "Must queue on proj-mig",
+          callerOrigin: "desktop_user",
+        });
+        expect(secondProjMig.status).toBe("queued");
+        expect((yield* squads.getHandoff("sqh-legacy-omitted-running"))?.state).toBe("running");
+
+        throwThreadRecords = true;
+        yield* squads.reconcileHandoffs(migNow + 95_000);
+        expect((yield* squads.getHandoff("sqh-legacy-omitted-running"))?.state).toBe("running");
+        throwThreadRecords = false;
+
+        yield* squads.cancelHandoff(secondProjMig.handoff.handoffId);
+
+        const dispatchesBeforeCasRace = dispatchCalls;
+        casRaceArmed = true;
+        const casOutcome = yield* squads.requestHandoff({
+          squadId: "sq-mig",
+          fromLeaderId: hub.id,
+          toLeaderId: peer2Updated.id,
+          projectId: "proj-cas-free",
+          title: "CAS Race Cancel",
+          message: "Cancelled between reservation and claim",
+          callerOrigin: "desktop_user",
+        });
+        casRaceArmed = false;
+        expect(casOutcome.status).toBe("cancelled");
+        expect(casOutcome.handoff.state).toBe("cancelled");
+        expect(dispatchCalls).toBe(dispatchesBeforeCasRace);
+
+        yield* sql`
+          UPDATE xtwork_squad_handoffs
+          SET state = 'completed', target_run_id = NULL, lease_expires_at = NULL
+          WHERE handoff_id = 'sqh-legacy-omitted-running'
+        `;
+        snapshotThreads = [];
+
+        yield* sql`
+          INSERT INTO xtwork_squad_handoffs (
+            handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+            parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+            title, message, requested_action, escalation_reasons_json, inquiry_id,
+            approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+            lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+          ) VALUES (
+            'sqh-legacy-null-hash', 'sq-mig', 10, ${hub.id}, ${peerUpdated.id},
+            NULL, 1, NULL, 'proj-mig', 'proj-mig',
+            'Legacy NULL Hash Owner Once', 'Must cancel fail-closed on dequeue',
+            'consult', '[]', NULL, 'owner_once', NULL,
+            'queued', NULL, NULL, 0, NULL, NULL, NULL, ${Date.now()}, ${Date.now()}
+          )
+        `;
+        yield* squads.reconcileHandoffs(Date.now());
+        const nullHashAfter = yield* squads.getHandoff("sqh-legacy-null-hash");
+        expect(nullHashAfter?.state).toBe("cancelled");
+        expect(nullHashAfter?.approvalGrant).toBe("none");
+
+        yield* leaders.updateLeader(hub.id, {
+          capabilityTier: "scoped_dispatch",
+          dispatchProjectIds: ["proj-mig"],
+          pluginToolPolicy: { mode: "none" },
+        });
+        const slotFiller = yield* squads.requestHandoff({
+          squadId: "sq-mig",
+          fromLeaderId: peer2Updated.id,
+          toLeaderId: peerUpdated.id,
+          projectId: "proj-busy-1",
+          title: "Fill Project Slot 1",
+          message: "Keep proj-busy-1 occupied",
+          callerOrigin: "desktop_user",
+        });
+        expect(slotFiller.status).toBe("launched");
+
+        yield* leaders.updateLeader(hub.id, { pluginToolPolicy: { mode: "none" } });
+        yield* leaders.updateLeader(peerUpdated.id, {
+          capabilityTier: "scoped_dispatch",
+          dispatchProjectIds: ["proj-busy-1"],
+          pluginToolPolicy: { mode: "none" },
+        });
+        const queuedRevokeEsc = yield* squads.requestHandoff({
+          squadId: "sq-mig",
+          fromLeaderId: hub.id,
+          toLeaderId: peerUpdated.id,
+          projectId: "proj-busy-1",
+          requestedAction: "dispatch",
+          title: "Confidential Queued Grant",
+          message: "Top secret queued body that must hide if cancelled",
+          callerOrigin: "desktop_user",
+        });
+        expect(queuedRevokeEsc.status).toBe("pending_approval");
+        yield* squads.approvePendingHandoff({
+          handoffId: queuedRevokeEsc.handoff.handoffId,
+          leaderId: hub.id,
+        });
+        const queuedWithGrant = yield* squads.getHandoff(queuedRevokeEsc.handoff.handoffId);
+        expect(queuedWithGrant?.state).toBe("queued");
+        expect(queuedWithGrant?.approvalGrant).toBe("owner_once");
+
+        yield* leaders.updateLeader(hub.id, { dispatchProjectIds: ["proj-mig", "proj-extra-from"] });
+        yield* squads.reconcileHandoffs(Date.now());
+        const cancelledQueuedRev = yield* squads.getHandoff(queuedRevokeEsc.handoff.handoffId);
+        expect(cancelledQueuedRev?.state).toBe("cancelled");
+        expect(cancelledQueuedRev?.approvalGrant).toBe("none");
+        expect(cancelledQueuedRev?.targetThreadId).toBeNull();
+
+        const patrols = yield* makeNavigatorPatrolService({ leaders, items });
+        const mcpRuntime = {
+          leaders,
+          items,
+          inquiries,
+          home: new XtworkNavigatorHome(tmpdir()),
+          crewScheduler,
+          patrols,
+          squads,
+        };
+        const freezeTargetItem = (yield* items.createItem({
+          leaderId: hub.id,
+          title: "Freeze Check Item",
+          doneMeans: "Checked",
+        })).item;
+        for (const [toolName, args] of [
+          ["navigator__squads_list", {}],
+          ["navigator__squad_get", { squadId: "sq-mig" }],
+          ["navigator__squad_freeze_item", { squadId: "sq-mig", itemId: freezeTargetItem.id, frozen: true }],
+          ["navigator__squad_stop_member", { squadId: "sq-mig", targetLeaderId: peerUpdated.id }],
+        ] as const) {
+          const mcpOut = yield* runNavigatorTool(
+            mcpRuntime,
+            { threadId: peerUpdated.pinnedThreadId!, triggerOrigin: "desktop_user", leaderId: peerUpdated.id },
+            toolName,
+            args,
+          );
+          expect(mcpOut.isError).not.toBe(true);
+          expect(JSON.stringify(mcpOut)).not.toContain("Confidential Queued Grant");
+          expect(JSON.stringify(mcpOut)).not.toContain("Top secret queued body that must hide if cancelled");
+        }
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+
+    const tempHttpDir = await mkdtemp(join(tmpdir(), "xtwork-slice4-r3-http-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const depsLayer = Layer.mergeAll(
+            Layer.succeed(SqlClient.SqlClient, sql),
+            Layer.succeed(ServerConfig, { stateDir: tempHttpDir } as never),
+            Layer.succeed(OrchestratorV2, {
+              getThreadShell: () => Effect.succeed(null),
+              getThreadRecords: () => Effect.succeed({ runs: [] }),
+              dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+            } as never),
+            Layer.succeed(ProjectStoreV2, {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-h1"), title: "H1" } as never,
+                  { id: ProjectId.make("proj-h2"), title: "H2" } as never,
+                ]),
+              getShell: (id: ProjectId) =>
+                Effect.succeed(Option.some({ id, title: id } as never)),
+            } as never),
+          );
+          const serviceLayer = xtworkImLayer.pipe(Layer.provide(depsLayer));
+          const desktopApp = Layer.mergeAll(
+            xtworkImRoute,
+            HttpPlatform.layer,
+            Etag.layerWeak,
+          ).pipe(
+            Layer.provideMerge(serviceLayer),
+            Layer.provideMerge(makeDynamicAuthLayer(() => "desktop-bootstrap")),
+            Layer.provideMerge(NodeServices.layer),
+          );
+          const { handler, dispose } = HttpRouter.toWebHandler(desktopApp as never, { disableLogger: true });
+          const callHttp = async (method: string, path: string, body?: Record<string, unknown>) => {
+            const res = await handler(
+              new Request(`http://localhost/api/xtwork/im/${path}`, {
+                method,
+                headers: {
+                  authorization: "Bearer test-token",
+                  ...(body ? { "content-type": "application/json" } : {}),
+                },
+                ...(body ? { body: JSON.stringify(body) } : {}),
+              }),
+            );
+            return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+          };
+          try {
+            yield* Effect.promise(() => callHttp("GET", "leaders"));
+            const runtime = getActiveNavigatorControlPlaneRuntime()!;
+            const hub = (yield* runtime.leaders.updateLeader("leader-default", {
+              pinnedThreadId: "xtwork-leader-default-http-r3s4",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+              capabilityTier: "scoped_dispatch",
+              dispatchProjectIds: ["proj-h1"],
+              pluginToolPolicy: { mode: "none" },
+            }))!;
+            const peer = yield* runtime.leaders.createLeader({
+              id: "leader-http-r3s4-peer",
+              name: "HTTP Peer",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+              capabilityTier: "scoped_dispatch",
+              dispatchProjectIds: ["proj-h1"],
+              pluginToolPolicy: { mode: "none" },
+            });
+            const updatedPeer = (yield* runtime.leaders.updateLeader(peer.id, {
+              pinnedThreadId: "xtwork-leader-http-r3s4-peer-p1",
+            }))!;
+            const sq = yield* runtime.squads!.createSquad({
+              id: "sq-http-drift",
+              name: "HTTP Drift Squad",
+              hubLeaderId: hub.id,
+              memberLeaderIds: [updatedPeer.id],
+            });
+            const esc = yield* runtime.squads!.requestHandoff({
+              squadId: sq.id,
+              fromLeaderId: hub.id,
+              toLeaderId: updatedPeer.id,
+              projectId: "proj-h2",
+              requestedAction: "dispatch",
+              title: "Sender Drift HTTP 409",
+              message: "Commit both cancellations on 409",
+              callerOrigin: "desktop_user",
+            });
+            expect(esc.status).toBe("pending_approval");
+            yield* runtime.leaders.updateLeader(hub.id, {
+              dispatchProjectIds: ["proj-h1", "proj-sender-drifted"],
+              pluginToolPolicy: { mode: "allowlist", tools: ["todo__list"] },
+            });
+            const driftRes = yield* Effect.promise(() =>
+              callHttp("POST", `leaders/${hub.id}/inquiries/${esc.inquiry!.id}/decide`, {
+                expectedPayloadHash: esc.inquiry!.payloadHash,
+                decision: "accepted",
+              }),
+            );
+            expect(driftRes.status).toBe(409);
+            expect((yield* runtime.squads!.getHandoff(esc.handoff.handoffId))?.state).toBe("cancelled");
+            expect((yield* runtime.inquiries!.getInquiry(esc.inquiry!.id))?.status).toBe("cancelled");
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+            setActiveNavigatorControlPlaneRuntime(undefined);
+            yield* Effect.promise(() => dispose());
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempHttpDir, { recursive: true, force: true });
+    }
   });
 });

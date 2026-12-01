@@ -611,7 +611,7 @@ index dc7db499..672c5d9b 100644
                    runtime.providerSession.capabilities.sessions
                      .supportsMultipleProviderThreadsPerSession,
 diff --git a/apps/server/src/orchestration-v2/ThreadSearch.ts b/apps/server/src/orchestration-v2/ThreadSearch.ts
-index 3ad48b26..c774b2b6 100644
+index 3ad48b26..c34e4e8e 100644
 --- a/apps/server/src/orchestration-v2/ThreadSearch.ts
 +++ b/apps/server/src/orchestration-v2/ThreadSearch.ts
 @@ -79,6 +79,7 @@ const SearchRequest = Schema.Struct({
@@ -653,27 +653,28 @@ index 3ad48b26..c774b2b6 100644
          AND projects.deleted_at IS NULL
          AND (${projectId} IS NULL OR threads.project_id = ${projectId})
          AND threads.thread_id NOT IN (SELECT value FROM json_each(${excludedThreadIds}))
-+        AND (${allowedThreadIds} IS NULL OR threads.thread_id IN (SELECT value FROM json_each(${allowedThreadIds})))
++        ${allowedThreadIds !== null ? sql`AND threads.thread_id IN (SELECT value FROM json_each(${allowedThreadIds}))` : sql``}
          AND json_extract(threads.payload_json, '$.lineage.relationshipToParent')
            IS NOT 'subagent'
          AND json_extract(threads.payload_json, '$.lineage.sideChat') IS NOT 1
-@@ -250,9 +261,12 @@ export const messageHitsQuery = (
+@@ -250,9 +261,13 @@ export const messageHitsQuery = (
            INNER JOIN eligible ON eligible.thread_id = messages.thread_id
            WHERE ${indexedMessageCondition(sql)}
              -- A scan reads every message it passes, so it stops at the newest ones.
 -            AND messages.rowid > (
 -              SELECT coalesce(max(rowid), 0) FROM orchestration_v2_projection_messages
 -            ) - ${MESSAGE_SCAN_LIMIT}
-+            AND (
-+              ${allowedThreadIds} IS NOT NULL
-+              OR messages.rowid > (
-+                SELECT coalesce(max(rowid), 0) FROM orchestration_v2_projection_messages
-+              ) - ${MESSAGE_SCAN_LIMIT}
-+            )
++            ${
++              allowedThreadIds === null
++                ? sql`AND messages.rowid > (
++                    SELECT coalesce(max(rowid), 0) FROM orchestration_v2_projection_messages
++                  ) - ${MESSAGE_SCAN_LIMIT}`
++                : sql``
++            }
          `
          : sql`
            SELECT
-@@ -268,12 +282,15 @@ export const messageHitsQuery = (
+@@ -268,12 +283,16 @@ export const messageHitsQuery = (
              ON messages.rowid = orchestration_v2_message_search.rowid
            INNER JOIN eligible ON eligible.thread_id = messages.thread_id
            WHERE orchestration_v2_message_search MATCH ${match}
@@ -683,19 +684,20 @@ index 3ad48b26..c774b2b6 100644
 -              ORDER BY orchestration_v2_message_search.rowid DESC
 -              LIMIT 1 OFFSET ${MESSAGE_CANDIDATE_LIMIT - 1}
 -            ), 0)
-+            AND (
-+              ${allowedThreadIds} IS NOT NULL
-+              OR orchestration_v2_message_search.rowid >= coalesce((
-+                SELECT orchestration_v2_message_search.rowid FROM orchestration_v2_message_search
-+                WHERE orchestration_v2_message_search MATCH ${match}
-+                ORDER BY orchestration_v2_message_search.rowid DESC
-+                LIMIT 1 OFFSET ${MESSAGE_CANDIDATE_LIMIT - 1}
-+              ), 0)
-+            )
++            ${
++              allowedThreadIds === null
++                ? sql`AND orchestration_v2_message_search.rowid >= coalesce((
++                    SELECT orchestration_v2_message_search.rowid FROM orchestration_v2_message_search
++                    WHERE orchestration_v2_message_search MATCH ${match}
++                    ORDER BY orchestration_v2_message_search.rowid DESC
++                    LIMIT 1 OFFSET ${MESSAGE_CANDIDATE_LIMIT - 1}
++                  ), 0)`
++                : sql``
++            }
              AND ${nonPlaceholderMessageCondition(sql)}
          `
      }
-@@ -348,7 +365,17 @@ export class ThreadSearch extends Context.Service<
+@@ -348,7 +367,17 @@ export class ThreadSearch extends Context.Service<
       * palette ranks them, then message matches for the remaining threads.
       */
      readonly searchThreads: (
@@ -714,7 +716,7 @@ index 3ad48b26..c774b2b6 100644
      ) => Effect.Effect<{ readonly matches: ReadonlyArray<ThreadSearchHit> }, ThreadSearchError>;
      /**
       * The settled threads before `before` that clients omitting older settled threads should
-@@ -504,6 +531,7 @@ export const make = Effect.gen(function* () {
+@@ -504,6 +533,7 @@ export const make = Effect.gen(function* () {
        readonly projectId: ProjectId | null;
        /** Threads the caller already lists, which must not use up the limit. */
        readonly excludedThreadIds?: ReadonlySet<ThreadId>;
@@ -722,7 +724,7 @@ index 3ad48b26..c774b2b6 100644
        /** Off for an agent's search, which has no use for the user's picks. */
        readonly picks?: boolean;
      },
-@@ -537,6 +565,7 @@ export const make = Effect.gen(function* () {
+@@ -537,6 +567,7 @@ export const make = Effect.gen(function* () {
                ...messageSearch,
                projectId: input.projectId,
                excludedThreadIds: [...(input.excludedThreadIds ?? [])],
@@ -730,7 +732,7 @@ index 3ad48b26..c774b2b6 100644
              });
        }),
      );
-@@ -612,8 +641,25 @@ export const make = Effect.gen(function* () {
+@@ -612,8 +643,25 @@ export const make = Effect.gen(function* () {
      // Agents call this rarely, and a project has hundreds of threads, not
      // millions, so ranking every active thread in memory stays cheap.
      const candidates = yield* read(titleCandidates({ projectId: input.projectId ?? null }));
@@ -757,7 +759,7 @@ index 3ad48b26..c774b2b6 100644
          row.thread.id,
          {
            id: row.thread.id,
-@@ -629,7 +675,7 @@ export const make = Effect.gen(function* () {
+@@ -629,7 +677,7 @@ export const make = Effect.gen(function* () {
          },
        ]),
      );
@@ -766,7 +768,7 @@ index 3ad48b26..c774b2b6 100644
        // An agent's search has no use for the user's palette picks.
        scoreThreadSearch(normalizedQuery, subjectById.get(row.thread.id)!, now, {
          ...options,
-@@ -649,6 +695,7 @@ export const make = Effect.gen(function* () {
+@@ -649,6 +697,7 @@ export const make = Effect.gen(function* () {
        limit: 50,
        projectId: input.projectId ?? null,
        excludedThreadIds: shown,

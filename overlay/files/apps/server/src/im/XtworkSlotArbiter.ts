@@ -53,6 +53,7 @@ export const ACTIVE_SNAPSHOT_PHASES = new Set([
 export const ACTIVE_ORCHESTRATOR_RUN_STATUSES = new Set([
   "queued",
   "preparing",
+  "starting",
   "running",
   "waiting",
 ]);
@@ -64,6 +65,15 @@ export function deriveThreadLivePhase(thread: AgentAwarenessThread): string | nu
     thread,
   });
   return view?.phase ?? null;
+}
+
+export function isSnapshotThreadActive(thread: AgentAwarenessThread): boolean {
+  const rawStatus = thread.activityRunStatus ?? thread.status;
+  if (ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(rawStatus)) {
+    return true;
+  }
+  const phase = deriveThreadLivePhase(thread);
+  return phase !== null && ACTIVE_SNAPSHOT_PHASES.has(phase);
 }
 
 type ArbiterCrewRow = {
@@ -163,9 +173,8 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
         if (row.state === "running" || activeFromLease) {
           activeHandoffIds.push(row.handoffId);
-          if (row.projectId) {
-            activeByProject[row.projectId] = (activeByProject[row.projectId] ?? 0) + 1;
-          }
+          const effectiveProjectId = row.projectId || "proj-scratch";
+          activeByProject[effectiveProjectId] = (activeByProject[effectiveProjectId] ?? 0) + 1;
         }
       }
     }

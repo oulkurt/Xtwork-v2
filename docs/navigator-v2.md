@@ -130,8 +130,8 @@
 
 - [LeaderSidebarSlot.tsx](../overlay/files/apps/web/src/components/leader/LeaderSidebarSlot.tsx)：侧栏新建表单支持 7 套模板一键套用、模板巡检按需勾选与项目授权多选。
 - [LeaderSupervisoryBar.tsx](../overlay/files/apps/web/src/components/leader/LeaderSupervisoryBar.tsx)：顶栏汇聚显示未决 `Needs You` 数量（含 T3 运行时请求、IM 审批、插件审批与结构化征询卡片），「管理」面板提供 4 档能力切换、派单项目白名单与 `pluginToolPolicy`（`inherit` / `none` / `allowlist` 工具勾选框）配置。
-- [NavigatorNeedsYouCards.tsx](../overlay/files/apps/web/src/components/leader/NavigatorNeedsYouCards.tsx)：渲染 `ask`、`offer`、`peer_create`、`crew_dispatch`、`memory_guard` 与 `squad_handoff` 六类交互审批卡。
-- [NavigatorWorkbenchDrawer.tsx](../overlay/files/apps/web/src/components/leader/NavigatorWorkbenchDrawer.tsx)：四页签工作台抽屉（`Items` 事项追踪与 Snooze、`Crew & Patrols` 2 槽队列与零烧币巡检触发、`Squads` 正交小队创建/拓扑切换/成员止血/事项冻结/交接列表与状态总览、`Home` 查看 `NAVIGATOR.md` 并编辑 `SOUL.md` / `CREW.md` / `MEMORY.md`）。
+- [NavigatorNeedsYouCards.tsx](../overlay/files/apps/web/src/components/leader/NavigatorNeedsYouCards.tsx)：渲染 `ask`、`offer`（含绑定目标、`apply_template` 有效档位与插件授权细节）、`peer_create`、`crew_dispatch`、`memory_guard` 与 `squad_handoff` 六类交互审批卡。
+- [NavigatorWorkbenchDrawer.tsx](../overlay/files/apps/web/src/components/leader/NavigatorWorkbenchDrawer.tsx)：四页签工作台抽屉（`Items` 事项追踪与 Snooze、`Crew & Patrols` 2 槽队列与零烧币巡检触发、`Squads` 正交小队创建/拓扑切换/成员止血/事项冻结/交接列表与状态总览、`Home` 查看 `NAVIGATOR.md` 并编辑 `SOUL.md` / `CREW.md` / `MEMORY.md`，并在 SHA 冲突 `409` 时提供一键重新载入最新快照）。
 
 ## 正交 Squad 小队路由层（Slice 4）
 

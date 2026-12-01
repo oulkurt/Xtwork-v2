@@ -1392,7 +1392,7 @@ it("displays peer_create permissions, acknowledges owed mail events, preserves H
 });
 
 it(
-  "renders bound offer details, preserves base expectedSha256 across SHA refreshes while dirty, and skips /home polling on live tabs",
+  "renders bound offer details (including implicit template tier), recovers from Home HTTP 409 SHA conflicts via Reload Latest, preserves base expectedSha256 across SHA refreshes while dirty, and skips /home polling on live tabs",
   async () => {
     stubDesktopBridge();
     const threadId = "xtwork-leader-leader-eng-r2-ui";
@@ -1400,6 +1400,7 @@ it(
     let homeFetches = 0;
     let itemsFetches = 0;
     let crewsFetches = 0;
+    let squadsFetches = 0;
     let currentMemorySha = "m1";
     let currentMemoryText = "# Initial server memory";
 
@@ -1449,6 +1450,31 @@ it(
         itemId: "item-42",
         createdAt: 1000,
         updatedAt: 1000,
+        decidedAt: null,
+      },
+      {
+        id: "inq-offer-tpl-default-1",
+        leaderId: "leader-eng",
+        threadId,
+        runId: "r-offer-2",
+        kind: "offer",
+        status: "pending",
+        title: "套用文档维护者模板",
+        summary: "未显式传 tier 时应展示模板默认档位",
+        payload: {
+          actionType: "apply_template",
+          rationale: "应用默认模板档位与工具策略",
+          fields: {
+            templateId: "doc_maintainer",
+            pluginToolPolicy: { mode: "allowlist", tools: ["todo__list"] },
+          },
+        },
+        payloadHash: "hash-offer-tpl-default-1",
+        result: null,
+        idempotencyKey: null,
+        itemId: null,
+        createdAt: 1001,
+        updatedAt: 1001,
         decidedAt: null,
       },
     ];
@@ -1553,6 +1579,7 @@ it(
           });
         }
         if (path === "squads") {
+          squadsFetches += 1;
           return json({
             squads: [],
             budget: {
@@ -1591,6 +1618,9 @@ it(
             return json({ status: "written", sha256: "s2" });
           }
           if (body?.kind === "memory") {
+            if (body.expectedSha256 !== currentMemorySha) {
+              return json({ error: "记忆文件在编辑期间已被更新，请重载后再保存。" }, 409);
+            }
             currentMemorySha = "m3";
             currentMemoryText = String(body.content ?? "");
             return json({ status: "written", sha256: "m3" });
@@ -1611,8 +1641,8 @@ it(
       { router: "/" },
     );
 
-    await expect.element(page.getByRole("button", { name: "Needs You (1)" })).toBeVisible();
-    await page.getByRole("button", { name: "Needs You (1)" }).click();
+    await expect.element(page.getByRole("button", { name: "Needs You (2)" })).toBeVisible();
+    await page.getByRole("button", { name: "Needs You (2)" }).click();
     const offerDetails = page.getByTestId("navigator-offer-details-inq-offer-bound-1");
     await expect.element(offerDetails).toBeVisible();
     await expect.element(offerDetails).toMatchTextContent(/action=apply_template/);
@@ -1622,6 +1652,12 @@ it(
     await expect.element(offerDetails).toMatchTextContent(/tier=scoped_dispatch/);
     await expect.element(offerDetails).toMatchTextContent(/whitelist=proj-1/);
     await expect.element(offerDetails).toMatchTextContent(/github/);
+
+    const tplDefaultDetails = page.getByTestId("navigator-offer-details-inq-offer-tpl-default-1");
+    await expect.element(tplDefaultDetails).toBeVisible();
+    await expect.element(tplDefaultDetails).toMatchTextContent(/template=doc_maintainer/);
+    await expect.element(tplDefaultDetails).toMatchTextContent(/tier=propose/);
+    await expect.element(tplDefaultDetails).toMatchTextContent(/plugins=.*todo__list/);
 
     await page.getByTestId("leader-workbench-button").click();
     await page.getByTestId("workbench-tab-home").click();
@@ -1642,11 +1678,28 @@ it(
 
     await page.getByTestId("workbench-home-save-memory").click();
     await vi.waitFor(() => {
-      const memWrite = calls.find(
+      const memWrites = calls.filter(
         (c) => c.path === "leaders/leader-eng/home/write" && c.body?.kind === "memory",
       );
-      expect(memWrite?.body?.expectedSha256).toBe("m1");
+      expect(memWrites[0]?.body?.expectedSha256).toBe("m1");
+    });
+    await expect.element(page.getByTestId("workbench-home-conflict-banner")).toBeVisible();
+    await expect.element(page.getByTestId("workbench-home-reload-btn")).toBeVisible();
+    await page.getByTestId("workbench-home-reload-btn").click();
+    await vi.waitFor(() => {
       expect(homeFetches).toBe(3);
+    });
+    await expect.element(memInput).toHaveValue("# Remote updated memory");
+
+    await memInput.fill("# Rebased clean draft");
+    await page.getByTestId("workbench-home-save-memory").click();
+    await vi.waitFor(() => {
+      const memWrites = calls.filter(
+        (c) => c.path === "leaders/leader-eng/home/write" && c.body?.kind === "memory",
+      );
+      expect(memWrites.length).toBe(2);
+      expect(memWrites[1]?.body?.expectedSha256).toBe("m2");
+      expect(homeFetches).toBe(4);
     });
 
     const homeAfterSave = homeFetches;
@@ -1662,6 +1715,17 @@ it(
     );
     expect(homeFetches).toBe(homeAfterSave);
     expect(itemsFetches).toBe(itemsAfterSave);
+
+    const squadsBeforePoll = squadsFetches;
+    await page.getByTestId("workbench-tab-squads").click();
+    await vi.waitFor(
+      () => {
+        expect(squadsFetches).toBeGreaterThanOrEqual(squadsBeforePoll + 1);
+      },
+      { timeout: 7_000 },
+    );
+    expect(homeFetches).toBe(homeAfterSave);
+    expect(itemsFetches).toBe(itemsAfterSave);
   },
-  15_000,
+  25_000,
 );

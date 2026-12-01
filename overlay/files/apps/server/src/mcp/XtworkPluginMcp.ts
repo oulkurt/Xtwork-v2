@@ -184,7 +184,7 @@ export const visibilityLayer = McpServer.visibility(
         const triggerOrigin = execution
           ? (exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound")
           : isCrewThread
-            ? (exactOrigin ?? resolveXtworkRunTriggerOrigin(threadId) ?? "desktop_user")
+            ? (exactOrigin ?? "auto")
             : runId !== undefined
               ? (resolveXtworkRunTriggerOrigin(threadId, runId) ?? "auto")
               : (resolveXtworkRunTriggerOrigin(threadId) ?? "desktop_user");
@@ -347,7 +347,7 @@ export const layer = Layer.effectDiscard(
                 const triggerOrigin = execution
                   ? (exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound")
                   : isCrewThread
-                    ? (exactOrigin ?? resolveXtworkRunTriggerOrigin(thread.threadId) ?? "desktop_user")
+                    ? (exactOrigin ?? "auto")
                     : thread.runId !== undefined
                       ? (resolveXtworkRunTriggerOrigin(thread.threadId, thread.runId) ?? "auto")
                       : (resolveXtworkRunTriggerOrigin(thread.threadId) ?? "desktop_user");

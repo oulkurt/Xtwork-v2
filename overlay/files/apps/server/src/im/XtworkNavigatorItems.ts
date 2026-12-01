@@ -419,6 +419,7 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     readonly actorKind?: ItemActorKind;
     readonly actorRunId?: string | null;
     readonly sourceOrigin?: string;
+    readonly sourcePatrolId?: string;
     readonly mail?: ItemMailState;
     readonly links?: readonly { readonly linkKind: string; readonly targetId: string; readonly label?: string }[];
   }) {
@@ -478,7 +479,13 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
           action: "created",
           actorKind,
           actorRunId: input.actorRunId ?? null,
-          payload: { title, doneMeans, status, priority },
+          payload: {
+            title,
+            doneMeans,
+            status,
+            priority,
+            ...(input.sourcePatrolId ? { sourcePatrolId: input.sourcePatrolId } : {}),
+          },
           mail,
           now,
         });
@@ -821,6 +828,7 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
       actorKind,
       actorRunId: input.actorRunId ?? null,
       sourceOrigin: actorKind,
+      ...(input.sourcePatrolId ? { sourcePatrolId: input.sourcePatrolId } : {}),
       mail,
     });
   });

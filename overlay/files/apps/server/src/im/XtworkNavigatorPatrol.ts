@@ -2,6 +2,7 @@
 import { CommandId, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import * as Effect from "effect/Effect";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -536,15 +537,29 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       readonly repoDetected: boolean;
       readonly contained: boolean;
       readonly isRepoRoot: boolean;
+      readonly probeError?: string;
     }> => {
       const topRes = await runCommand({
         command: "git",
         args: ["rev-parse", "--show-toplevel"],
         cwd: workspaceRoot,
         timeoutMs: 5_000,
-      }).catch(() => ({ stdout: "", stderr: "", ok: false }));
+      }).catch((error) => ({
+        stdout: "",
+        stderr: error instanceof Error ? error.message : "git rev-parse execution failed",
+        ok: false,
+      }));
       if (!topRes.ok) {
-        return { repoDetected: false, contained: false, isRepoRoot: false };
+        const errText = topRes.stderr.trim();
+        if (/not a git repository/iu.test(errText)) {
+          return { repoDetected: false, contained: false, isRepoRoot: false };
+        }
+        return {
+          repoDetected: false,
+          contained: false,
+          isRepoRoot: false,
+          probeError: errText || "git rev-parse failed",
+        };
       }
       const topLevel = topRes.stdout.trim();
       if (!topLevel) {
@@ -646,8 +661,17 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         const repoInfo = yield* Effect.tryPromise(() =>
           inspectGitRepoContainment(proj.workspaceRoot),
         ).pipe(
-          Effect.orElseSucceed(() => ({ repoDetected: false, contained: false, isRepoRoot: false })),
+          Effect.orElseSucceed(() => ({
+            repoDetected: false,
+            contained: false,
+            isRepoRoot: false,
+            probeError: "git rev-parse failed",
+          })),
         );
+        if (repoInfo.probeError) {
+          errors.push(`${proj.title}: ${repoInfo.probeError}`);
+          continue;
+        }
         if (repoInfo.repoDetected && (!repoInfo.contained || !repoInfo.isRepoRoot)) {
           continue;
         }
@@ -774,153 +798,167 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
     };
   });
 
-  const runPatrolNow = Effect.fnUntraced(function* (
+  const patrolRunLocks = new Map<string, Semaphore.Semaphore>();
+  const getPatrolRunLock = (patrolId: string) => {
+    let lock = patrolRunLocks.get(patrolId);
+    if (!lock) {
+      lock = Semaphore.makeUnsafe(1);
+      patrolRunLocks.set(patrolId, lock);
+    }
+    return lock;
+  };
+
+  const runPatrolNow = (
     patrolId: string,
     leaderId: string,
     options?: { readonly force?: boolean; readonly nowMs?: number },
-  ) {
-    const startedAt = options?.nowMs ?? Date.now();
-    const patrol = yield* getPatrol(patrolId);
-    if (!patrol || patrol.leaderId !== leaderId) {
-      return yield* imError("找不到对应的巡检任务。");
-    }
-    const leader = yield* deps.leaders.getLeader(leaderId);
-    if (!leader || leader.status !== "active") {
-      const finishedAt = Date.now();
-      const runId = `prun-${randomUUID().slice(0, 10)}`;
-      yield* sql`
-        INSERT INTO xtwork_navigator_patrol_runs (
-          run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
-        ) VALUES (
-          ${runId}, ${patrol.id}, ${leaderId}, ${startedAt}, ${finishedAt}, 'skipped_paused', 1, ${patrol.lastFingerprint}, '领航员未激活，跳过巡检。', ${null}
-        )
-      `;
-      return (yield* listPatrolRuns(patrol.id, 1))[0]!;
-    }
-
-    const precheck = yield* runDeterministicPrecheck(patrol, leader, startedAt);
-    const nextRunAt = patrol.enabled ? startedAt + patrol.intervalMinutes * 60_000 : null;
-    if ("error" in precheck && precheck.error) {
-      const finishedAt = Date.now();
-      const runId = `prun-${randomUUID().slice(0, 10)}`;
-      yield* sql`
-        UPDATE xtwork_navigator_patrols
-        SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt},
-          last_status = 'error', last_summary = ${precheck.headline}, updated_at = ${finishedAt}
-        WHERE id = ${patrol.id}
-      `;
-      yield* sql`
-        INSERT INTO xtwork_navigator_patrol_runs (
-          run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
-        ) VALUES (
-          ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, 'error', 1, ${patrol.lastFingerprint}, ${precheck.headline}, ${null}
-        )
-      `;
-      return (yield* listPatrolRuns(patrol.id, 1))[0]!;
-    }
-    const fingerprint = hashArgs({ kind: patrol.kind, findings: precheck.findings });
-
-    if (precheck.findings.length === 0 || (!options?.force && fingerprint === patrol.lastFingerprint)) {
-      const finishedAt = Date.now();
-      const runId = `prun-${randomUUID().slice(0, 10)}`;
-      const summary = precheck.findings.length === 0 ? precheck.headline : `${precheck.headline}（指纹未变化，零消耗跳过）`;
-      yield* sql`
-        UPDATE xtwork_navigator_patrols
-        SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
-          last_status = 'silent_clean', last_summary = ${summary}, updated_at = ${finishedAt}
-        WHERE id = ${patrol.id}
-      `;
-      yield* sql`
-        INSERT INTO xtwork_navigator_patrol_runs (
-          run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
-        ) VALUES (
-          ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, 'silent_clean', 1, ${fingerprint}, ${summary}, ${null}
-        )
-      `;
-      return (yield* listPatrolRuns(patrol.id, 1))[0]!;
-    }
-
-    const detailSummary = `${precheck.headline}\n${JSON.stringify(precheck.findings.slice(0, 5), null, 2)}`;
-    const flagged = yield* deps.items
-      .appendFlagEvent({
-        leaderId: leader.id,
-        title: `[巡检] ${patrol.name}`,
-        doneMeans: "核查巡检告警并完成处置",
-        summary: detailSummary,
-        action: "patrol_alert",
-        actorKind: "patrol",
-        mail: "owed",
-      })
-      .pipe(Effect.orElseSucceed(() => undefined));
-
-    let outcome: PatrolOutcome = "flagged";
-    let tokensAvoided = 1;
-    if (patrol.config.wakeLlmOnDelta === true && leader.pinnedThreadId && deps.orchestrator) {
-      let threadBusy = false;
-      if (deps.projection) {
-        const snap = yield* deps.projection
-          .getAgentAwarenessSnapshot(ThreadId.make(leader.pinnedThreadId))
-          .pipe(Effect.orElseSucceed(() => ({ snapshotSequence: 0, threads: [] })));
-        const pinned = snap.threads.find((t) => t.id === leader.pinnedThreadId);
-        if (pinned && (pinned.activeRunId !== null || pinned.activityRunStatus === "running")) {
-          threadBusy = true;
+  ) =>
+    getPatrolRunLock(patrolId).withPermit(
+      Effect.gen(function* () {
+        const startedAt = options?.nowMs ?? Date.now();
+        const patrol = yield* getPatrol(patrolId);
+        if (!patrol || patrol.leaderId !== leaderId) {
+          return yield* imError("找不到对应的巡检任务。");
         }
-      }
-      if (!threadBusy) {
-        const wakeCommandId = CommandId.make(`patrol-wake:${patrol.id}:${startedAt}`);
-        yield* deps.leaders
-          .persistPolicyBeforeLaunch({
-            commandId: wakeCommandId,
-            threadId: leader.pinnedThreadId,
-            context: { ...desktopContext, leaderId: leader.id, triggerOrigin: "auto" },
-          })
-          .pipe(Effect.ignore);
-        const modelSelection = yield* resolveDefaultXiaotongModelSelection(deps.settings);
-        const prompt = [
-          `<navigator_patrol_auto patrolId="${patrol.id}" kind="${patrol.kind}">`,
-          `巡检「${patrol.name}」检测到新变化（当前为严格只读 auto 回合，仅分析摘要并按需调用 navigator__item_flag）：`,
-          detailSummary.slice(0, 3000),
-          `</navigator_patrol_auto>`,
-        ].join("\n");
-        const sent = yield* deps.orchestrator
-          .dispatch({
-            type: "message.dispatch",
-            commandId: wakeCommandId,
-            threadId: ThreadId.make(leader.pinnedThreadId),
-            messageId: MessageId.make(`patrol-msg:${patrol.id}:${startedAt}`),
-            text: prompt,
-            attachments: [],
-            modelSelection,
-            createdBy: "user",
-            creationSource: "server",
-            dispatchMode: { type: "queue_after_active" },
-          })
-          .pipe(Effect.result);
-        if (sent._tag === "Success") {
-          outcome = "woke_llm";
-          tokensAvoided = 0;
+        const leader = yield* deps.leaders.getLeader(leaderId);
+        if (!leader || leader.status !== "active") {
+          const finishedAt = Date.now();
+          const runId = `prun-${randomUUID().slice(0, 10)}`;
+          yield* sql`
+            INSERT INTO xtwork_navigator_patrol_runs (
+              run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+            ) VALUES (
+              ${runId}, ${patrol.id}, ${leaderId}, ${startedAt}, ${finishedAt}, 'skipped_paused', 1, ${patrol.lastFingerprint}, '领航员未激活，跳过巡检。', ${null}
+            )
+          `;
+          return (yield* listPatrolRuns(patrol.id, 1))[0]!;
         }
-      }
-    }
 
-    const finishedAt = Date.now();
-    const runId = `prun-${randomUUID().slice(0, 10)}`;
-    const itemId = flagged?.item.id ?? null;
-    yield* sql`
-      UPDATE xtwork_navigator_patrols
-      SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
-        last_status = ${outcome}, last_summary = ${precheck.headline}, updated_at = ${finishedAt}
-      WHERE id = ${patrol.id}
-    `;
-    yield* sql`
-      INSERT INTO xtwork_navigator_patrol_runs (
-        run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
-      ) VALUES (
-        ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, ${outcome}, ${tokensAvoided}, ${fingerprint}, ${precheck.headline}, ${itemId}
-      )
-    `;
-    return (yield* listPatrolRuns(patrol.id, 1))[0]!;
-  });
+        const precheck = yield* runDeterministicPrecheck(patrol, leader, startedAt);
+        const nextRunAt = patrol.enabled ? startedAt + patrol.intervalMinutes * 60_000 : null;
+        if ("error" in precheck && precheck.error) {
+          const finishedAt = Date.now();
+          const runId = `prun-${randomUUID().slice(0, 10)}`;
+          yield* sql`
+            UPDATE xtwork_navigator_patrols
+            SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt},
+              last_status = 'error', last_summary = ${precheck.headline}, updated_at = ${finishedAt}
+            WHERE id = ${patrol.id}
+          `;
+          yield* sql`
+            INSERT INTO xtwork_navigator_patrol_runs (
+              run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+            ) VALUES (
+              ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, 'error', 1, ${patrol.lastFingerprint}, ${precheck.headline}, ${null}
+            )
+          `;
+          return (yield* listPatrolRuns(patrol.id, 1))[0]!;
+        }
+        const fingerprint = hashArgs({ kind: patrol.kind, findings: precheck.findings });
+
+        if (precheck.findings.length === 0 || (!options?.force && fingerprint === patrol.lastFingerprint)) {
+          const finishedAt = Date.now();
+          const runId = `prun-${randomUUID().slice(0, 10)}`;
+          const summary = precheck.findings.length === 0 ? precheck.headline : `${precheck.headline}（指纹未变化，零消耗跳过）`;
+          yield* sql`
+            UPDATE xtwork_navigator_patrols
+            SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
+              last_status = 'silent_clean', last_summary = ${summary}, updated_at = ${finishedAt}
+            WHERE id = ${patrol.id}
+          `;
+          yield* sql`
+            INSERT INTO xtwork_navigator_patrol_runs (
+              run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+            ) VALUES (
+              ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, 'silent_clean', 1, ${fingerprint}, ${summary}, ${null}
+            )
+          `;
+          return (yield* listPatrolRuns(patrol.id, 1))[0]!;
+        }
+
+        const detailSummary = `${precheck.headline}\n${JSON.stringify(precheck.findings.slice(0, 5), null, 2)}`;
+        const flagged = yield* deps.items
+          .appendFlagEvent({
+            leaderId: leader.id,
+            title: `[巡检] ${patrol.name}`,
+            doneMeans: "核查巡检告警并完成处置",
+            summary: detailSummary,
+            action: "patrol_alert",
+            actorKind: "patrol",
+            sourcePatrolId: patrol.id,
+            mail: "owed",
+          })
+          .pipe(Effect.orElseSucceed(() => undefined));
+
+        let outcome: PatrolOutcome = "flagged";
+        let tokensAvoided = 1;
+        if (patrol.config.wakeLlmOnDelta === true && leader.pinnedThreadId && deps.orchestrator) {
+          let threadBusy = false;
+          if (deps.projection) {
+            const snap = yield* deps.projection
+              .getAgentAwarenessSnapshot(ThreadId.make(leader.pinnedThreadId))
+              .pipe(Effect.orElseSucceed(() => ({ snapshotSequence: 0, threads: [] })));
+            const pinned = snap.threads.find((t) => t.id === leader.pinnedThreadId);
+            if (pinned && (pinned.activeRunId !== null || pinned.activityRunStatus === "running")) {
+              threadBusy = true;
+            }
+          }
+          if (!threadBusy) {
+            const wakeCommandId = CommandId.make(`patrol-wake:${patrol.id}:${startedAt}`);
+            yield* deps.leaders
+              .persistPolicyBeforeLaunch({
+                commandId: wakeCommandId,
+                threadId: leader.pinnedThreadId,
+                context: { ...desktopContext, leaderId: leader.id, triggerOrigin: "auto" },
+              })
+              .pipe(Effect.ignore);
+            const modelSelection = yield* resolveDefaultXiaotongModelSelection(deps.settings);
+            const prompt = [
+              `<navigator_patrol_auto patrolId="${patrol.id}" kind="${patrol.kind}">`,
+              `巡检「${patrol.name}」检测到新变化（当前为严格只读 auto 回合，仅分析摘要并按需调用 navigator__item_flag）：`,
+              detailSummary.slice(0, 3000),
+              `</navigator_patrol_auto>`,
+            ].join("\n");
+            const sent = yield* deps.orchestrator
+              .dispatch({
+                type: "message.dispatch",
+                commandId: wakeCommandId,
+                threadId: ThreadId.make(leader.pinnedThreadId),
+                messageId: MessageId.make(`patrol-msg:${patrol.id}:${startedAt}`),
+                text: prompt,
+                attachments: [],
+                modelSelection,
+                createdBy: "user",
+                creationSource: "server",
+                dispatchMode: { type: "queue_after_active" },
+              })
+              .pipe(Effect.result);
+            if (sent._tag === "Success") {
+              outcome = "woke_llm";
+              tokensAvoided = 0;
+            }
+          }
+        }
+
+        const finishedAt = Date.now();
+        const runId = `prun-${randomUUID().slice(0, 10)}`;
+        const itemId = flagged?.item.id ?? null;
+        yield* sql`
+          UPDATE xtwork_navigator_patrols
+          SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
+            last_status = ${outcome}, last_summary = ${precheck.headline}, updated_at = ${finishedAt}
+          WHERE id = ${patrol.id}
+        `;
+        yield* sql`
+          INSERT INTO xtwork_navigator_patrol_runs (
+            run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+          ) VALUES (
+            ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, ${outcome}, ${tokensAvoided}, ${fingerprint}, ${precheck.headline}, ${itemId}
+          )
+        `;
+        return (yield* listPatrolRuns(patrol.id, 1))[0]!;
+      }),
+    );
 
   const runDuePatrols = Effect.fnUntraced(function* (nowMs = Date.now()) {
     const dueRows = yield* sql<PatrolRow>`

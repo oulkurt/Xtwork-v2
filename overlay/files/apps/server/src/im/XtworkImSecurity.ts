@@ -673,6 +673,50 @@ export async function scopedPath(root: string, input: string): Promise<string> {
   return canonicalTarget;
 }
 
+export async function scopedNoSymlinkPath(root: string, input: string): Promise<string> {
+  const absRoot = resolve(root);
+  const absTarget = resolve(absRoot, input);
+  if (!inside(absRoot, absTarget)) throw new Error("Path is outside the allowed directory.");
+  let canonicalRoot = absRoot;
+  try {
+    const rootStat = await lstat(absRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error("Path is outside the allowed directory.");
+    }
+    canonicalRoot = await realpath(absRoot);
+  } catch (error) {
+    if (!isRecord(error) || error.code !== "ENOENT") throw error;
+    canonicalRoot = await realLocation(absRoot);
+  }
+  const rel = relative(absRoot, absTarget);
+  const segments = rel ? rel.split(sep).filter((seg) => seg.length > 0 && seg !== ".") : [];
+  let currentRaw = absRoot;
+  for (const seg of segments) {
+    if (seg === "..") throw new Error("Path is outside the allowed directory.");
+    currentRaw = resolve(currentRaw, seg);
+    try {
+      const stat = await lstat(currentRaw);
+      if (stat.isSymbolicLink()) {
+        throw new Error("Path is outside the allowed directory.");
+      }
+      const realCurrent = await realpath(currentRaw);
+      if (!inside(canonicalRoot, realCurrent)) {
+        throw new Error("Path is outside the allowed directory.");
+      }
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") {
+        break;
+      }
+      throw error;
+    }
+  }
+  const finalTarget = resolve(canonicalRoot, ...segments);
+  if (!inside(canonicalRoot, finalTarget)) {
+    throw new Error("Path is outside the allowed directory.");
+  }
+  return finalTarget;
+}
+
 export async function nativeNeedsApproval(context: TurnExecutionContext, name: string, args: unknown) {
   if (!protectedExecution(context)) return false;
   if (name === "bash") return true;

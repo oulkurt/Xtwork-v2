@@ -13,6 +13,7 @@ import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Etag from "effect/http/Etag";
@@ -34,7 +35,8 @@ import * as XtworkPluginMcp from "../mcp/XtworkPluginMcp.ts";
 import { makeXtworkPlugins, XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
-import { isNavigatorPluginToolAllowed } from "./XtworkImSecurity.ts";
+import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
+import { imError, isNavigatorPluginToolAllowed } from "./XtworkImSecurity.ts";
 import {
   layer as xtworkImLayer,
   route as xtworkImRoute,
@@ -1050,6 +1052,8 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
             };
             expect(callJson.error ?? callJson.result?.isError).toBeTruthy();
 
+            yield* scheduler.cancelCrew({ crewId: crew.crew.crewId, leaderId: navAllowlist.id });
+
             const crewWriteLeader = yield* leaders.createLeader({
               id: "leader-crew-write",
               name: "Crew Write Inherit",
@@ -1070,6 +1074,12 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
               clientRequestId: "cr-crew-write-runid",
               callerOrigin: "desktop_user",
             });
+            expect(crewWrite.status).toBe("launched");
+            expect(crewWrite.crew.state).toBe("running");
+            yield* leaders.attachRunId(
+              `crew-launch:${crewWrite.crew.crewId}:e${crewWrite.crew.leaseEpoch}`,
+              "run-crew-write-1",
+            );
             const writeThread = ThreadId.make(crewWrite.crew.threadId);
             const writeDynamicMw = McpServer.middleware<{
               provides: McpInvocationContext.McpInvocationContext;
@@ -1141,8 +1151,10 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
               );
               const wCallJson = (yield* Effect.promise(() => wCall.json())) as {
                 result?: { isError?: boolean };
+                error?: { message: string };
               };
-              expect(wCallJson.result?.isError).not.toBe(true);
+              expect(wCallJson.error).toBeUndefined();
+              expect(wCallJson.result?.isError).toBe(false);
             } finally {
               yield* Effect.promise(() => writeSrv.dispose());
             }
@@ -1680,6 +1692,389 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
           expect(flaggedByPatrol.isError).not.toBe(true);
           const secondDigest = yield* wakeItemSvc.runPatrolNow(loopPatrol.id, l2.id);
           expect(secondDigest.outcome).toBe("silent_clean");
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-3 Slice 3 gaps: queued snapshot keeps Crew running, 90s transient getThreadRecords error skips fail settlement, revoked launching recovers to cancelled+interrupt, mid-launch revocation interrupts via dispatchedRunId even on read error, cancelled/unknown Crew fail delegation gate, concurrent same-key retry preserves quota, git probe error skips gh, and concurrent runPatrolNow serializes alerts", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-slice3-r3-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const l1 = yield* leaders.ensureDefaultLeader();
+          yield* leaders.updateLeader(l1.id, {
+            pinnedThreadId: `xtwork-leader-${l1.id}-r3s3`,
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            dispatchProjectIds: ["proj-q", "proj-m"],
+            capabilityTier: "scoped_dispatch",
+          });
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+
+          let snapshotThreads: AgentAwarenessThread[] = [];
+          let throwRecordsFor = new Set<string>();
+          const interrupts: Array<Record<string, unknown>> = [];
+          let runSeq = 0;
+
+          const makeOrch = () => ({
+            getThreadRecords: (threadId: ThreadId) => {
+              if (throwRecordsFor.has(threadId as string)) {
+                return Effect.fail(imError("transient projection read error"));
+              }
+              return Effect.succeed({ runs: [] });
+            },
+            dispatch: (cmd: Record<string, unknown>) => {
+              if (cmd.type === "run.interrupt") {
+                interrupts.push(cmd);
+                return Effect.succeed({ sequence: interrupts.length, storedEvents: [] });
+              }
+              runSeq += 1;
+              const runId = RunId.make(`run-r3s3-${runSeq}`);
+              if (cmd.type === "thread.create" && String(cmd.title).includes("MidRevokeFailRead")) {
+                throwRecordsFor.add(String(cmd.threadId));
+                return leaders
+                  .updateLeader(l1.id, { dispatchProjectIds: ["proj-q"] })
+                  .pipe(
+                    Effect.as({
+                      sequence: runSeq,
+                      storedEvents: [{ event: { type: "run.created", payload: { id: runId } } }],
+                    }),
+                  );
+              }
+              return Effect.succeed({
+                sequence: runSeq,
+                storedEvents:
+                  cmd.type === "thread.create"
+                    ? [{ event: { type: "run.created", payload: { id: runId } } }]
+                    : [],
+              });
+            },
+          });
+
+          const projection = {
+            getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: snapshotThreads }),
+          };
+
+          const sched = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            orchestrator: makeOrch() as never,
+            projection: projection as never,
+          });
+
+          const queuedSnapCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-q",
+            title: "Queued Snapshot Stay Running",
+            prompt: "Keep running when snapshot status is queued",
+            parentThreadId: `xtwork-leader-${l1.id}-r3s3`,
+            clientRequestId: "cr-r3-queued-snap",
+            callerOrigin: "desktop_user",
+          });
+          expect(queuedSnapCrew.crew.state).toBe("running");
+
+          const nowSnap = DateTime.nowUnsafe();
+          snapshotThreads = [
+            {
+              id: ThreadId.make(queuedSnapCrew.crew.threadId),
+              projectId: ProjectId.make("proj-q"),
+              title: "Queued Snapshot Stay Running",
+              status: "running",
+              activityRunStatus: "queued",
+              lineage: {
+                parentThreadId: null,
+                rootThreadId: ThreadId.make(queuedSnapCrew.crew.threadId),
+                relationshipToParent: null,
+              },
+              latestRunBackgroundWake: false,
+              latestRunStopRequested: false,
+              modelSelection: { instanceId: "pi-bundled", model: "xtwork/standard" } as AgentAwarenessThread["modelSelection"],
+              pendingBackgroundTasks: [],
+              pendingRuntimeRequest: null,
+              settledOverride: null,
+              creationSource: "web",
+              archivedAt: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              pendingGuestMessageCount: 0,
+              hasActionableProposedPlan: false,
+              activeRunId: RunId.make("run-r3s3-1"),
+              latestRunId: null,
+              latestRunCompletedAt: null,
+              updatedAt: nowSnap,
+            } as unknown as AgentAwarenessThread,
+          ];
+          const secondSameProj = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-q",
+            title: "Second Same Project Should Queue",
+            prompt: "Must stay queued while first is queued/running",
+            parentThreadId: `xtwork-leader-${l1.id}-r3s3`,
+            clientRequestId: "cr-r3-second-proj",
+            callerOrigin: "desktop_user",
+          });
+          expect((yield* sched.getCrew(queuedSnapCrew.crew.crewId))?.state).toBe("running");
+          expect(secondSameProj.crew.state).toBe("queued");
+
+          snapshotThreads = [];
+          throwRecordsFor.add(queuedSnapCrew.crew.threadId);
+          const future90s = queuedSnapCrew.crew.updatedAt + 95_000;
+          yield* sched.reconcileCrewRuns(future90s);
+          expect((yield* sched.getCrew(queuedSnapCrew.crew.crewId))?.state).toBe("running");
+          throwRecordsFor.delete(queuedSnapCrew.crew.threadId);
+
+          const midRevFailRead = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-m",
+            title: "MidRevokeFailRead",
+            prompt: "Interrupt via dispatchedRunId even if getThreadRecords fails",
+            parentThreadId: `xtwork-leader-${l1.id}-r3s3`,
+            clientRequestId: "cr-r3-mid-failread",
+            callerOrigin: "desktop_user",
+          });
+          expect(midRevFailRead.crew.state).toBe("cancelled");
+          expect(interrupts.some((cmd) => cmd.threadId === midRevFailRead.crew.threadId)).toBe(true);
+          throwRecordsFor.delete(midRevFailRead.crew.threadId);
+
+          yield* sched.cancelCrew({ crewId: queuedSnapCrew.crew.crewId, leaderId: l1.id });
+          yield* sched.cancelCrew({ crewId: secondSameProj.crew.crewId, leaderId: l1.id });
+
+          yield* leaders.updateLeader(l1.id, { dispatchProjectIds: ["proj-q"] });
+          const recovCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-q",
+            title: "Launching Recovery Revoked",
+            prompt: "Cancel and interrupt when revoked before recovery",
+            parentThreadId: `xtwork-leader-${l1.id}-r3s3`,
+            clientRequestId: "cr-r3-launching-rev",
+            callerOrigin: "desktop_user",
+          });
+          const recovNow = yield* Clock.currentTimeMillis;
+          yield* sql`
+            UPDATE xtwork_crew_runs
+            SET state = 'launching', lease_expires_at = ${recovNow + 60_000}
+            WHERE crew_id = ${recovCrew.crew.crewId}
+          `;
+          yield* leaders.updateLeader(l1.id, { dispatchProjectIds: [] });
+          snapshotThreads = [
+            {
+              id: ThreadId.make(recovCrew.crew.threadId),
+              projectId: ProjectId.make("proj-q"),
+              title: "Launching Recovery Revoked",
+              status: "running",
+              activityRunStatus: "running",
+              lineage: {
+                parentThreadId: null,
+                rootThreadId: ThreadId.make(recovCrew.crew.threadId),
+                relationshipToParent: null,
+              },
+              latestRunBackgroundWake: false,
+              latestRunStopRequested: false,
+              modelSelection: { instanceId: "pi-bundled", model: "xtwork/standard" } as AgentAwarenessThread["modelSelection"],
+              pendingBackgroundTasks: [],
+              pendingRuntimeRequest: null,
+              settledOverride: null,
+              creationSource: "web",
+              archivedAt: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              pendingGuestMessageCount: 0,
+              hasActionableProposedPlan: false,
+              activeRunId: RunId.make("run-r3-launching"),
+              latestRunId: null,
+              latestRunCompletedAt: null,
+              updatedAt: DateTime.nowUnsafe(),
+            } as unknown as AgentAwarenessThread,
+          ];
+          const recovRuns = new Map<string, Array<{ id: RunId; status: string }>>([
+            [recovCrew.crew.threadId, [{ id: RunId.make("run-r3-launching"), status: "running" }]],
+          ]);
+          const schedRecover = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            orchestrator: {
+              getThreadRecords: (tid: ThreadId) => Effect.succeed({ runs: recovRuns.get(tid as string) ?? [] }),
+              dispatch: (cmd: Record<string, unknown>) => {
+                if (cmd.type === "run.interrupt") interrupts.push(cmd);
+                return Effect.succeed({ sequence: 1, storedEvents: [] });
+              },
+            } as never,
+            projection: projection as never,
+          });
+          yield* schedRecover.reconcileCrewRuns(yield* Clock.currentTimeMillis);
+          expect((yield* schedRecover.getCrew(recovCrew.crew.crewId))?.state).toBe("cancelled");
+          expect(interrupts.some((cmd) => cmd.threadId === recovCrew.crew.threadId && cmd.runId === "run-r3-launching")).toBe(true);
+          snapshotThreads = [];
+
+          yield* leaders.updateLeader(l1.id, { dispatchProjectIds: ["proj-q"] });
+          const delCrewR3 = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-q",
+            title: "Delegation R3 Guards",
+            prompt: "Concurrent key & cancelled gate",
+            parentThreadId: `xtwork-leader-${l1.id}-r3s3`,
+            clientRequestId: "cr-r3-del",
+            callerOrigin: "desktop_user",
+          });
+          class R3DelErr extends Schema.TaggedError<R3DelErr, { readonly brand: unique symbol }>()(
+            "R3DelErr",
+            { message: Schema.String },
+          ) {}
+          const unknownDelGate = yield* sched.checkDelegationAllowed("xtwork-crew-nonexistent", null, "k0", "fp0");
+          expect(unknownDelGate.allowed).toBe(false);
+
+          let concAttempt = 0;
+          const concBody = Effect.suspend(() => {
+            concAttempt += 1;
+            if (concAttempt === 1) {
+              return Effect.sleep("10 millis").pipe(Effect.as("ok"));
+            }
+            return Effect.fail(new R3DelErr({ message: "pre-dispatch abort" }));
+          });
+          const [concWin, concLose] = yield* Effect.all(
+            [
+              sched
+                .withAutoDelegation(
+                  delCrewR3.crew.threadId,
+                  null,
+                  concBody,
+                  (message) => new R3DelErr({ message }),
+                  "conc-same-key",
+                  "local:cmd-conc",
+                )
+                .pipe(Effect.result),
+              sched
+                .withAutoDelegation(
+                  delCrewR3.crew.threadId,
+                  null,
+                  concBody,
+                  (message) => new R3DelErr({ message }),
+                  "conc-same-key",
+                  "local:cmd-conc",
+                )
+                .pipe(Effect.result),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(concWin._tag).toBe("Success");
+          expect(concLose._tag).toBe("Failure");
+          expect((yield* sched.getCrew(delCrewR3.crew.crewId))?.autoCodingUsed).toBe(1);
+          const secondNewDelKey = yield* sched
+            .withAutoDelegation(
+              delCrewR3.crew.threadId,
+              null,
+              Effect.succeed("should-block"),
+              (message) => new R3DelErr({ message }),
+              "brand-new-key",
+              "local:cmd-2",
+            )
+            .pipe(Effect.result);
+          expect(secondNewDelKey._tag).toBe("Failure");
+
+          yield* sched.cancelCrew({ crewId: delCrewR3.crew.crewId, leaderId: l1.id });
+          expect((yield* sched.checkDelegationAllowed(delCrewR3.crew.threadId, null, "conc-same-key", "local:cmd-conc")).allowed).toBe(false);
+          const cancelledReuseRes = yield* sched
+            .withAutoDelegation(
+              delCrewR3.crew.threadId,
+              null,
+              Effect.succeed("never"),
+              (message) => new R3DelErr({ message }),
+              "conc-same-key",
+              "local:cmd-conc",
+            )
+            .pipe(Effect.result);
+          expect(cancelledReuseRes._tag).toBe("Failure");
+
+          let ghCalledOnGitError = false;
+          const gitErrPatrolSvc = yield* makeNavigatorPatrolService({
+            leaders,
+            items,
+            projectStore: {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-giterr"), title: "BrokenGit", workspaceRoot: tempDir } as never,
+                ]),
+            } as never,
+            commandRunner: async ({ command }) => {
+              if (command === "git") {
+                return { stdout: "", stderr: "fatal: git timeout / dubious ownership", ok: false };
+              }
+              if (command === "gh") {
+                ghCalledOnGitError = true;
+              }
+              return { stdout: "", stderr: "", ok: true };
+            },
+          });
+          yield* leaders.updateLeader(l1.id, { awarenessScope: { kind: "projects", projectIds: ["proj-giterr"] } });
+          const gitErrPatrol = yield* gitErrPatrolSvc.createPatrol({
+            leaderId: l1.id,
+            name: "Git Err Patrol",
+            kind: "pr_ci_watch",
+            projectIds: ["proj-giterr"],
+          });
+          const gitErrRun = yield* gitErrPatrolSvc.runPatrolNow(gitErrPatrol.id, l1.id);
+          expect(gitErrRun.outcome).toBe("error");
+          expect(ghCalledOnGitError).toBe(false);
+
+          let patrolWakeDispatches = 0;
+          const raceRepoRoot = join(tempDir, "race-repo");
+          yield* Effect.promise(() => mkdir(raceRepoRoot, { recursive: true }));
+          const concPatrolSvc = yield* makeNavigatorPatrolService({
+            leaders,
+            items,
+            projectStore: {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-race"), title: "RaceRepo", workspaceRoot: raceRepoRoot } as never,
+                ]),
+            } as never,
+            orchestrator: {
+              dispatch: () => {
+                patrolWakeDispatches += 1;
+                return Effect.succeed({ sequence: patrolWakeDispatches, storedEvents: [] });
+              },
+            } as never,
+            commandRunner: async ({ command, args }) => {
+              if (command === "git" && args[0] === "rev-parse") {
+                await new Promise((r) => setTimeout(r, 25));
+                return { stdout: `${raceRepoRoot}\n`, stderr: "", ok: true };
+              }
+              if (command === "git" && args[0] === "status") {
+                return { stdout: " M src/app.ts\n", stderr: "", ok: true };
+              }
+              if (command === "git" && args[0] === "rev-list") {
+                return { stdout: "1\t0\n", stderr: "", ok: true };
+              }
+              return { stdout: "", stderr: "", ok: true };
+            },
+          });
+          yield* leaders.updateLeader(l1.id, { awarenessScope: { kind: "projects", projectIds: ["proj-race"] } });
+          const concPatrol = yield* concPatrolSvc.createPatrol({
+            leaderId: l1.id,
+            name: "Serialized Patrol Lock",
+            kind: "git_repo_health",
+            projectIds: ["proj-race"],
+            config: { wakeLlmOnDelta: true },
+          });
+          const [runA, runB] = yield* Effect.all(
+            [concPatrolSvc.runPatrolNow(concPatrol.id, l1.id), concPatrolSvc.runPatrolNow(concPatrol.id, l1.id)],
+            { concurrency: "unbounded" },
+          );
+          const outcomes = [runA.outcome, runB.outcome].sort();
+          expect(outcomes).toEqual(["silent_clean", "woke_llm"]);
+          expect(patrolWakeDispatches).toBe(1);
+          const alertItems = yield* items.listItems({ leaderId: l1.id });
+          const raceAlertItems = alertItems.filter((i) => i.title === "[巡检] Serialized Patrol Lock");
+          expect(raceAlertItems).toHaveLength(1);
+          const raceAlertEvents = yield* items.getItemEvents(raceAlertItems[0]!.id);
+          expect(raceAlertEvents).toHaveLength(1);
         }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
       );
     } finally {

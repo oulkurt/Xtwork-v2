@@ -20,7 +20,7 @@ import {
   untrustedEnvelope,
 } from "./XtworkImSecurity.ts";
 import { buildCountsOnlyAwareness } from "./XtworkLeaderAwareness.ts";
-import { XtworkIm } from "./XtworkImService.ts";
+import { getXtworkRunPolicy, XtworkIm } from "./XtworkImService.ts";
 
 const field = { type: "string" } as const;
 const inThreadField = { type: "object", properties: { title: field }, required: ["title"], additionalProperties: false } as const;
@@ -77,6 +77,21 @@ export const imToolAllowed = (
 export async function runImTool(service: ToolService, execution: ImExecution, name: ToolName, args: BridgePayload, signal: AbortSignal) {
   const { context, turnId, inbound } = execution;
   const leaderId = context.leaderId ?? DEFAULT_LEADER_ID;
+  const exactPolicy = turnId ? getXtworkRunPolicy(turnId) : undefined;
+  const exactOrigin =
+    exactPolicy && execution.threadId && exactPolicy.threadId === execution.threadId
+      ? exactPolicy.triggerOrigin
+      : undefined;
+  const effectiveOrigin = exactOrigin ?? context.triggerOrigin ?? "im_inbound";
+  if (effectiveOrigin === "auto" && !readOnly.has(name) && name !== "im__native_policy") {
+    throw new Error(`IM tool "${name}" is disabled during automated turns.`);
+  }
+  const effectiveContext =
+    effectiveOrigin !== context.triggerOrigin
+      ? { ...context, triggerOrigin: effectiveOrigin }
+      : context;
+  const effectiveExecution =
+    effectiveContext !== context ? { ...execution, context: effectiveContext } : execution;
   const approve = (
     details: BridgePayload = args,
     meta?: {
@@ -87,12 +102,20 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       readonly contentSnapshot?: string;
       readonly contentPreview?: string;
     },
-  ) => service.approvals.require(execution, name, details, signal, meta);
+  ) => {
+    if (effectiveOrigin === "auto") {
+      throw new Error(`IM approval for "${name}" is disabled during automated turns.`);
+    }
+    return service.approvals.require(effectiveExecution, name, details, signal, meta);
+  };
 
   if (name === "im__native_policy") {
     const toolName = textField(args, "toolName");
-    if (await nativeNeedsApproval(context, toolName, args.args)) {
-      await service.approvals.require(execution, toolName, args.args, signal);
+    if (await nativeNeedsApproval(effectiveContext, toolName, args.args)) {
+      if (effectiveOrigin === "auto") {
+        throw new Error(`Native tool "${toolName}" is disabled during automated turns.`);
+      }
+      await service.approvals.require(effectiveExecution, toolName, args.args, signal);
     }
     return { allowed: true };
   }
@@ -414,8 +437,27 @@ export const layer = Layer.effectDiscard(Effect.gen(function* () {
         const scope = Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext));
         const execution = scope?.imExecution;
         if (!execution) return yield* imError("This tool requires an active IM turn.");
+        const runId = scope?.thread?.runId ?? execution.turnId;
+        const threadId = scope?.thread?.threadId ?? execution.threadId;
+        const exactPolicy = runId ? getXtworkRunPolicy(runId) : undefined;
+        const exactOrigin =
+          exactPolicy && threadId && exactPolicy.threadId === threadId ? exactPolicy.triggerOrigin : undefined;
+        const effectiveOrigin = exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound";
+        if (effectiveOrigin === "auto" && !readOnly.has(name) && name !== "im__native_policy") {
+          return yield* imError(`IM tool "${name}" is disabled during automated turns.`);
+        }
+        const effectiveExecution =
+          effectiveOrigin !== execution.context.triggerOrigin
+            ? {
+                ...execution,
+                context: {
+                  ...execution.context,
+                  triggerOrigin: effectiveOrigin,
+                },
+              }
+            : execution;
         return yield* Effect.tryPromise({
-          try: (signal) => runImTool(services, execution, name, isRecord(input) ? input : {}, signal),
+          try: (signal) => runImTool(services, effectiveExecution, name, isRecord(input) ? input : {}, signal),
           catch: imError,
         });
       }, Effect.match({

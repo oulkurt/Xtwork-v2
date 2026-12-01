@@ -21,11 +21,13 @@ import {
   type OfferInquiryPayload,
   type PeerCreateInquiryPayload,
   type SquadHandoffInquiryPayload,
+  type NavigatorScenarioTemplate,
 } from "./leaderTypes";
 
 export interface NavigatorNeedsYouCardsProps {
   readonly leaderId: string;
   readonly inquiries: readonly NavigatorInquiryRecord[];
+  readonly templates?: readonly NavigatorScenarioTemplate[];
   readonly busy: boolean;
   readonly isEn: boolean;
   readonly onResolved: (message: string) => Promise<void>;
@@ -34,12 +36,14 @@ export interface NavigatorNeedsYouCardsProps {
 function InquiryCardRow({
   leaderId,
   inquiry,
+  templates,
   parentBusy,
   isEn,
   onResolved,
 }: {
   readonly leaderId: string;
   readonly inquiry: NavigatorInquiryRecord;
+  readonly templates?: readonly NavigatorScenarioTemplate[];
   readonly parentBusy: boolean;
   readonly isEn: boolean;
   readonly onResolved: (message: string) => Promise<void>;
@@ -250,6 +254,12 @@ function InquiryCardRow({
         ? (() => {
             const payload = inquiry.payload as OfferInquiryPayload;
             const fields = payload.fields ?? {};
+            const effectiveTier =
+              typeof fields.capabilityTier === "string" && fields.capabilityTier
+                ? fields.capabilityTier
+                : payload.actionType === "apply_template" && typeof fields.templateId === "string"
+                  ? templates?.find((tpl) => tpl.id === fields.templateId)?.defaultCapabilityTier
+                  : undefined;
             const boundItems: string[] = [
               `action=${payload.actionType}`,
               typeof fields.projectId === "string" && fields.projectId ? `project=${fields.projectId}` : "",
@@ -259,9 +269,7 @@ function InquiryCardRow({
                   ? `item=${inquiry.itemId}`
                   : "",
               typeof fields.templateId === "string" && fields.templateId ? `template=${fields.templateId}` : "",
-              typeof fields.capabilityTier === "string" && fields.capabilityTier
-                ? `tier=${fields.capabilityTier}`
-                : "",
+              effectiveTier ? `tier=${effectiveTier}` : "",
               fields.awarenessScope !== undefined
                 ? `scope=${JSON.stringify(fields.awarenessScope)}`
                 : "",
@@ -585,6 +593,7 @@ function InquiryCardRow({
 export function NavigatorNeedsYouCards({
   leaderId,
   inquiries,
+  templates,
   busy,
   isEn,
   onResolved,
@@ -600,6 +609,7 @@ export function NavigatorNeedsYouCards({
           key={inquiry.id}
           leaderId={leaderId}
           inquiry={inquiry}
+          {...(templates !== undefined ? { templates } : {})}
           parentBusy={busy}
           isEn={isEn}
           onResolved={onResolved}

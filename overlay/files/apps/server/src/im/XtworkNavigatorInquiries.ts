@@ -13,6 +13,8 @@ import {
   type CompanionScope,
   type NavigatorPluginToolPolicy,
 } from "./XtworkImSecurity.ts";
+import type { XtworkNavigatorHome } from "./XtworkNavigatorHome.ts";
+import { getNavigatorTemplate } from "./XtworkNavigatorTemplates.ts";
 
 export type InquiryKind = "ask" | "offer" | "peer_create" | "crew_dispatch" | "memory_guard" | "squad_handoff";
 export type InquiryStatus = "pending" | "accepted" | "rejected" | "cancelled";
@@ -249,7 +251,21 @@ export function validateOfferPayload(raw: unknown): OfferInquiryPayload {
   if (!rationale) throw new Error("Offer inquiry requires a rationale.");
   const doneMeans =
     typeof raw.doneMeans === "string" && raw.doneMeans.trim() ? raw.doneMeans.trim() : undefined;
-  const fields = isRecord(raw.fields) ? { ...raw.fields } : {};
+  const fields: Record<string, unknown> = isRecord(raw.fields) ? { ...raw.fields } : {};
+  if (actionType === "apply_template") {
+    const tplId = typeof fields.templateId === "string" ? fields.templateId.trim() : "";
+    const tpl = getNavigatorTemplate(tplId);
+    if (fields.capabilityTier === undefined && tpl) {
+      fields.capabilityTier = tpl.defaultCapabilityTier;
+    }
+    if (fields.pluginToolPolicy !== undefined) {
+      const parsedPlugin = parsePluginToolPolicyStrict(fields.pluginToolPolicy);
+      if (!parsedPlugin.ok) {
+        throw new Error(parsedPlugin.error);
+      }
+      fields.pluginToolPolicy = parsedPlugin.value;
+    }
+  }
   return {
     actionType,
     rationale,
@@ -396,6 +412,16 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
   yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_inquiries_peer_create_run
     ON xtwork_navigator_inquiries(leader_id, run_id)
     WHERE kind = 'peer_create' AND run_id IS NOT NULL`;
+  yield* sql`CREATE TABLE IF NOT EXISTS xtwork_home_write_journal (
+    inquiry_id TEXT PRIMARY KEY,
+    leader_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    note TEXT,
+    prev_content TEXT NOT NULL,
+    prev_sha256 TEXT NOT NULL,
+    next_sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`;
 
   const getInquiry = (id: string) =>
     sql<InquiryRow>`
@@ -587,6 +613,13 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
     return rows.map((r) => r.id);
   });
 
+  const cancelInquiryById = (id: string) =>
+    sql`
+      UPDATE xtwork_navigator_inquiries
+      SET status = 'cancelled', updated_at = ${Date.now()}, decided_at = ${Date.now()}
+      WHERE id = ${id} AND status = 'pending'
+    `.pipe(Effect.asVoid);
+
   const countPendingAllLeaders = () =>
     sql<{ readonly leaderId: string; readonly pendingCount: number }>`
       SELECT leader_id AS "leaderId", COUNT(*) AS "pendingCount"
@@ -595,13 +628,98 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
       GROUP BY leader_id
     `.pipe(Effect.map((rows) => new Map(rows.map((r) => [r.leaderId, Number(r.pendingCount ?? 0)]))));
 
+  const recordHomeWriteJournal = (input: {
+    readonly inquiryId: string;
+    readonly leaderId: string;
+    readonly scope: CompanionScope;
+    readonly note?: string;
+    readonly prevContent: string;
+    readonly prevSha256: string;
+    readonly nextSha256: string;
+  }) =>
+    sql`
+      INSERT INTO xtwork_home_write_journal (
+        inquiry_id, leader_id, scope, note, prev_content, prev_sha256, next_sha256, created_at
+      ) VALUES (
+        ${input.inquiryId}, ${input.leaderId}, ${input.scope}, ${input.note ?? null},
+        ${input.prevContent}, ${input.prevSha256}, ${input.nextSha256}, ${Date.now()}
+      )
+      ON CONFLICT(inquiry_id) DO UPDATE SET
+        leader_id = excluded.leader_id,
+        scope = excluded.scope,
+        note = excluded.note,
+        prev_content = excluded.prev_content,
+        prev_sha256 = excluded.prev_sha256,
+        next_sha256 = excluded.next_sha256,
+        created_at = excluded.created_at
+    `.pipe(Effect.asVoid);
+
+  const deleteHomeWriteJournal = (inquiryId: string) =>
+    sql`DELETE FROM xtwork_home_write_journal WHERE inquiry_id = ${inquiryId}`.pipe(Effect.asVoid);
+
+  const reconcilePendingHomeWriteJournals = Effect.fnUntraced(function* (home: XtworkNavigatorHome) {
+    const entries = yield* sql<{
+      readonly inquiryId: string;
+      readonly leaderId: string;
+      readonly scope: CompanionScope;
+      readonly note: string | null;
+      readonly prevContent: string;
+      readonly prevSha256: string;
+      readonly nextSha256: string;
+    }>`
+      SELECT inquiry_id AS "inquiryId", leader_id AS "leaderId", scope, note,
+        prev_content AS "prevContent", prev_sha256 AS "prevSha256", next_sha256 AS "nextSha256"
+      FROM xtwork_home_write_journal
+    `;
+    let recovered = 0;
+    for (const entry of entries) {
+      const inquiry = yield* getInquiry(entry.inquiryId);
+      if (inquiry && inquiry.status === "accepted") {
+        yield* deleteHomeWriteJournal(entry.inquiryId);
+        continue;
+      }
+      const restoredRes = yield* Effect.tryPromise({
+        try: async () => {
+          const current = await home.readFile({
+            leaderId: entry.leaderId,
+            kind: "memory",
+            scope: entry.scope,
+            ...(entry.note ? { name: entry.note } : {}),
+          });
+          if (current.sha256 !== entry.nextSha256) {
+            return { restored: true };
+          }
+          const writeBack = await home.writeMemoryChecked({
+            leaderId: entry.leaderId,
+            scope: entry.scope,
+            ...(entry.note ? { note: entry.note } : {}),
+            nextText: entry.prevContent,
+            expectedSha256: entry.nextSha256,
+            bypassDegradationCheck: true,
+          });
+          return { restored: writeBack.status === "written" || writeBack.status === "conflict" };
+        },
+        catch: (error) => imError(error instanceof Error ? error.message : String(error)),
+      }).pipe(Effect.result);
+      if (restoredRes._tag === "Success" && restoredRes.success.restored) {
+        recovered += 1;
+        yield* deleteHomeWriteJournal(entry.inquiryId);
+      }
+    }
+    return recovered;
+  });
+
   return {
     getInquiry,
     listInquiries,
     createInquiry,
     decideInquiry,
     cancelPendingForLeader,
+    cancelInquiryById,
     countPendingAllLeaders,
+    recordHomeWriteJournal,
+    deleteHomeWriteJournal,
+    reconcilePendingHomeWriteJournals,
   };
 });
 

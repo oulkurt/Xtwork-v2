@@ -117,8 +117,14 @@ export function isScopedXtworkNavigatorCaller(
   ];
   for (const tid of candidates) {
     if (!tid) continue;
-    if (isLeaderDesktopThread(tid)) return true;
-    if (findXtworkLeaderByCrewThread(tid) !== undefined) return true;
+    if (
+      isLeaderDesktopThread(tid) ||
+      tid.startsWith("xtwork-crew-") ||
+      getXtworkCrewRunByThread(tid) !== undefined ||
+      findXtworkLeaderByCrewThread(tid) !== undefined
+    ) {
+      return true;
+    }
   }
   return false;
 }

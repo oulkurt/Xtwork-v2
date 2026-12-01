@@ -306,10 +306,7 @@ function parseProtectedContextSafe(json: string): TurnExecutionContext | undefin
     if (record.isolatedWorkspaceRoot !== null && typeof record.isolatedWorkspaceRoot !== "string") {
       return undefined;
     }
-    if (
-      record.source === "im" &&
-      (typeof record.leaderId !== "string" || record.leaderId.trim().length === 0)
-    ) {
+    if (typeof record.leaderId !== "string" || record.leaderId.trim().length === 0) {
       return undefined;
     }
     return normalizeExecutionContext(record as unknown as TurnExecutionContext);

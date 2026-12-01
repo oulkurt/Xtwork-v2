@@ -12,15 +12,17 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Etag from "effect/http/Etag";
+import * as Fiber from "effect/Fiber";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpProtocol, McpServer } from "effect/ai";
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -1677,6 +1679,487 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
             } finally {
               yield* Effect.promise(() => rm(symOutsideDir, { recursive: true, force: true }));
             }
+
+            const mirrorLeaderRaw = yield* runtime.leaders.createLeader({
+              id: "leader-r3-s2",
+              name: "R3 Slice 2",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+              capabilityTier: "propose",
+              dispatchProjectIds: ["proj-1"],
+            });
+            const mirrorLeader = (yield* runtime.leaders.updateLeader(mirrorLeaderRaw.id, {
+              pinnedThreadId: `xtwork-leader-${mirrorLeaderRaw.id}-p1`,
+            }))!;
+            const origMirrorNote = [
+              "# Mirror Head",
+              "## One",
+              "alpha 1234567890",
+              "## Two",
+              "beta 1234567890",
+              "## Three",
+              "gamma 1234567890",
+              "## Four",
+              "delta 1234567890",
+            ].join("\n");
+            yield* Effect.promise(() =>
+              runtime.home!.writeMemoryChecked({
+                leaderId: mirrorLeader.id,
+                scope: "private",
+                note: "mirror-safe.md",
+                nextText: origMirrorNote,
+                bypassDegradationCheck: true,
+              }),
+            );
+            const mirrorLeaderDir = (yield* Effect.promise(() => runtime.home!.getHomeSnapshot(mirrorLeader)))
+              .rootDir;
+            const mirrorNotesDir = join(mirrorLeaderDir, "private", "notes");
+            yield* Effect.promise(() => mkdir(mirrorNotesDir, { recursive: true }));
+            yield* Effect.promise(() =>
+              writeFile(join(mirrorNotesDir, "mirror-safe.md"), origMirrorNote, "utf8"),
+            );
+            const mirrorGuardRes = yield* Effect.promise(() =>
+              api("POST", `leaders/${mirrorLeader.id}/home/write`, {
+                kind: "memory",
+                scope: "private",
+                name: "mirror-safe.md",
+                content: "short",
+              }),
+            );
+            expect(mirrorGuardRes.status).toBe(409);
+            const mirrorInq = mirrorGuardRes.json.inquiry as { id: string; payloadHash: string };
+            try {
+              yield* Effect.promise(() => chmod(mirrorNotesDir, 0o500));
+              const failMirrorAccept = yield* Effect.promise(() =>
+                api("POST", `leaders/${mirrorLeader.id}/inquiries/${mirrorInq.id}/decide`, {
+                  expectedPayloadHash: mirrorInq.payloadHash,
+                  decision: "accepted",
+                }),
+              );
+              expect(failMirrorAccept.status).toBe(400);
+              expect((yield* runtime.inquiries!.getInquiry(mirrorInq.id))?.status).toBe("pending");
+              const canonicalAfterFail = yield* Effect.promise(() =>
+                runtime.home!.readFile({
+                  leaderId: mirrorLeader.id,
+                  kind: "memory",
+                  scope: "private",
+                  name: "mirror-safe.md",
+                }),
+              );
+              expect(canonicalAfterFail.content).toBe(origMirrorNote);
+            } finally {
+              yield* Effect.promise(() => chmod(mirrorNotesDir, 0o700).catch(() => undefined));
+            }
+            const retryMirrorAccept = yield* Effect.promise(() =>
+              api("POST", `leaders/${mirrorLeader.id}/inquiries/${mirrorInq.id}/decide`, {
+                expectedPayloadHash: mirrorInq.payloadHash,
+                decision: "accepted",
+              }),
+            );
+            expect(retryMirrorAccept.status).toBe(200);
+            expect(
+              (
+                yield* Effect.promise(() =>
+                  runtime.home!.readFile({
+                    leaderId: mirrorLeader.id,
+                    kind: "memory",
+                    scope: "private",
+                    name: "mirror-safe.md",
+                  }),
+                )
+              ).content,
+            ).toBe("short");
+
+            yield* Effect.promise(() =>
+              runtime.home!.writeMemoryChecked({
+                leaderId: mirrorLeader.id,
+                scope: "private",
+                note: "journal-crash.md",
+                nextText: "overwritten-on-disk",
+                bypassDegradationCheck: true,
+              }),
+            );
+            const crashPendingInq = yield* runtime.inquiries!.createInquiry({
+              leaderId: mirrorLeader.id,
+              threadId: `xtwork-leader-${mirrorLeader.id}-p1`,
+              kind: "memory_guard",
+              title: "Journal Pending Crash",
+              summary: "Crash before commit",
+              payload: {
+                relativePath: "private/memory/journal-crash.md",
+                scope: "private",
+                note: "journal-crash.md",
+                previousSha256: sha256Hex("original-before-crash"),
+                nextSha256: sha256Hex("overwritten-on-disk"),
+                proposedText: "overwritten-on-disk",
+                report: { degraded: true, reasons: ["shrink"], previousBytes: 21, nextBytes: 19, previousHeadings: 0, nextHeadings: 0 },
+              },
+            });
+            yield* runtime.inquiries!.recordHomeWriteJournal({
+              inquiryId: crashPendingInq.id,
+              leaderId: mirrorLeader.id,
+              scope: "private",
+              note: "journal-crash.md",
+              prevContent: "original-before-crash",
+              prevSha256: sha256Hex("original-before-crash"),
+              nextSha256: sha256Hex("overwritten-on-disk"),
+            });
+            const acceptedJournalInq = yield* runtime.inquiries!.createInquiry({
+              leaderId: mirrorLeader.id,
+              threadId: `xtwork-leader-${mirrorLeader.id}-p1`,
+              kind: "memory_guard",
+              title: "Journal Already Accepted",
+              summary: "Keep accepted write",
+              payload: {
+                relativePath: "private/memory/journal-keep.md",
+                scope: "private",
+                note: "journal-keep.md",
+                previousSha256: sha256Hex("old"),
+                nextSha256: sha256Hex("accepted-text"),
+                proposedText: "accepted-text",
+                report: { degraded: true, reasons: ["shrink"], previousBytes: 10, nextBytes: 13, previousHeadings: 0, nextHeadings: 0 },
+              },
+            });
+            yield* Effect.promise(() =>
+              runtime.home!.writeMemoryChecked({
+                leaderId: mirrorLeader.id,
+                scope: "private",
+                note: "journal-keep.md",
+                nextText: "accepted-text",
+                bypassDegradationCheck: true,
+              }),
+            );
+            yield* runtime.inquiries!.decideInquiry({
+              id: acceptedJournalInq.id,
+              leaderId: mirrorLeader.id,
+              expectedPayloadHash: acceptedJournalInq.payloadHash,
+              decision: "accepted",
+            });
+            yield* runtime.inquiries!.recordHomeWriteJournal({
+              inquiryId: acceptedJournalInq.id,
+              leaderId: mirrorLeader.id,
+              scope: "private",
+              note: "journal-keep.md",
+              prevContent: "old",
+              prevSha256: sha256Hex("old"),
+              nextSha256: sha256Hex("accepted-text"),
+            });
+            const recoveredCount = yield* runtime.inquiries!.reconcilePendingHomeWriteJournals(runtime.home!);
+            expect(recoveredCount).toBe(1);
+            expect(
+              (
+                yield* Effect.promise(() =>
+                  runtime.home!.readFile({
+                    leaderId: mirrorLeader.id,
+                    kind: "memory",
+                    scope: "private",
+                    name: "journal-crash.md",
+                  }),
+                )
+              ).content,
+            ).toBe("original-before-crash");
+            expect(
+              (
+                yield* Effect.promise(() =>
+                  runtime.home!.readFile({
+                    leaderId: mirrorLeader.id,
+                    kind: "memory",
+                    scope: "private",
+                    name: "journal-keep.md",
+                  }),
+                )
+              ).content,
+            ).toBe("accepted-text");
+            expect(
+              yield* sql<{ readonly cnt: number }>`SELECT COUNT(*) AS cnt FROM xtwork_home_write_journal`,
+            ).toEqual([{ cnt: 0 }]);
+
+            const symRoot = yield* Effect.promise(() => mkdtemp(join(tmpdir(), "xtwork-r3-sym-root-")));
+            try {
+              const symMem = new XtworkImMemory(symRoot);
+              const symHome = new XtworkNavigatorHome(join(symRoot, "nav"));
+              yield* Effect.promise(() => symMem.write("private", "secret-B", undefined, "leaderB"));
+              yield* Effect.promise(() => symMem.write("private", "seed-A", "keep.md", "leaderA"));
+              yield* Effect.promise(() => symHome.writeMemoryChecked({
+                leaderId: "leaderB",
+                scope: "private",
+                nextText: "nav-secret-B",
+                bypassDegradationCheck: true,
+              }));
+              yield* Effect.promise(() => symHome.ensureLeaderHome("leaderA"));
+              yield* Effect.promise(() =>
+                symlink(
+                  join(symRoot, "leaders", "leaderB", "private", "MEMORY.md"),
+                  join(symRoot, "leaders", "leaderA", "private", "memory", "evil-leaf.md"),
+                ),
+              );
+              yield* Effect.promise(() =>
+                symlink(
+                  join(symRoot, "nav", "leaders", "leaderB", "private", "MEMORY.md"),
+                  join(symRoot, "nav", "leaders", "leaderA", "private", "memory", "evil-leaf.md"),
+                ),
+              );
+              const memLeafRead = yield* Effect.tryPromise(() =>
+                symMem.read("private", "evil-leaf.md", "leaderA"),
+              ).pipe(Effect.result);
+              expect(memLeafRead._tag).toBe("Failure");
+              const homeLeafRead = yield* Effect.tryPromise(() =>
+                symHome.readFile({ leaderId: "leaderA", kind: "memory", scope: "private", name: "evil-leaf.md" }),
+              ).pipe(Effect.result);
+              expect(homeLeafRead._tag).toBe("Failure");
+
+              const badMigMemRoot = join(symRoot, "mig-mem");
+              yield* Effect.promise(() => mkdir(join(badMigMemRoot, "private", "memory"), { recursive: true }));
+              yield* Effect.promise(() => writeFile(join(badMigMemRoot, "private", "memory", "x.md"), "x", "utf8"));
+              yield* Effect.promise(() => mkdir(join(badMigMemRoot, "leaders", "default-sym"), { recursive: true }));
+              yield* Effect.promise(() =>
+                symlink(symRoot, join(badMigMemRoot, "leaders", "default-sym", "private")),
+              );
+              const migMemErr = yield* Effect.tryPromise(() =>
+                new XtworkImMemory(badMigMemRoot).ensureMigrated("default-sym"),
+              ).pipe(Effect.result);
+              expect(migMemErr._tag).toBe("Failure");
+
+              const badMigHomeRoot = join(symRoot, "mig-home");
+              const badLeaderDir = join(badMigHomeRoot, "leaders", "home-sym");
+              yield* Effect.promise(() => mkdir(join(badLeaderDir, "groups", "grp1", "notes"), { recursive: true }));
+              yield* Effect.promise(() => writeFile(join(badLeaderDir, "groups", "grp1", "notes", "old.md"), "old", "utf8"));
+              yield* Effect.promise(() =>
+                symlink(symRoot, join(badLeaderDir, "groups", "grp1", "memory")),
+              );
+              const migHomeErr = yield* Effect.tryPromise(() =>
+                new XtworkNavigatorHome(badMigHomeRoot).ensureLeaderHome("home-sym"),
+              ).pipe(Effect.result);
+              expect(migHomeErr._tag).toBe("Failure");
+            } finally {
+              yield* Effect.promise(() => rm(symRoot, { recursive: true, force: true }));
+            }
+
+            const freshGroupRead = yield* Effect.promise(() =>
+              runtime.home!.readFile({
+                leaderId: mirrorLeader.id,
+                kind: "memory",
+                scope: "group:never-created-yet",
+                name: "intro.md",
+              }),
+            );
+            expect(freshGroupRead.content).toBe("");
+            const emptyCanDir = join(mirrorLeaderDir, "private");
+            yield* Effect.promise(() => mkdir(join(emptyCanDir, "notes"), { recursive: true }));
+            yield* Effect.promise(() =>
+              writeFile(join(emptyCanDir, "notes", "cleared.md"), "stale-legacy-content", "utf8"),
+            );
+            yield* Effect.promise(() =>
+              runtime.home!.writeMemoryChecked({
+                leaderId: mirrorLeader.id,
+                scope: "private",
+                note: "cleared.md",
+                nextText: "",
+                bypassDegradationCheck: true,
+              }),
+            );
+            expect(
+              (
+                yield* Effect.promise(() =>
+                  runtime.home!.readFile({
+                    leaderId: mirrorLeader.id,
+                    kind: "memory",
+                    scope: "private",
+                    name: "cleared.md",
+                  }),
+                )
+              ).content,
+            ).toBe("");
+            const imMemCheck = new XtworkImMemory(join(tempDir, "companion"));
+            expect(yield* Effect.promise(() => imMemCheck.read("private", "cleared.md", mirrorLeader.id))).toBe("");
+
+            const ackRollbackItem = (yield* runtime.items!.createItem({
+              leaderId: mirrorLeader.id,
+              title: "Ack Tx Atomicity",
+              doneMeans: "Rollback together",
+            })).item;
+            const owedEvt = (yield* runtime.items!.appendFlagEvent({
+              leaderId: mirrorLeader.id,
+              itemId: ackRollbackItem.id,
+              summary: "Must remain owed on 500",
+              actorKind: "auto",
+              mail: "owed",
+            }))!;
+            yield* sql.unsafe(
+              `CREATE TEMP TRIGGER trig_fail_ack_cursor BEFORE UPDATE OF others_last_event_id ON xtwork_items WHEN NEW.id = '${ackRollbackItem.id}' BEGIN SELECT RAISE(ABORT, 'simulated-cursor-fail'); END`,
+            );
+            const failedAckRes = yield* Effect.promise(() =>
+              api("POST", `leaders/${mirrorLeader.id}/items/ack-mail`, {
+                eventIds: [owedEvt.event.eventId],
+              }),
+            );
+            yield* sql`DROP TRIGGER IF EXISTS trig_fail_ack_cursor`;
+            expect(failedAckRes.status).toBe(500);
+            expect((yield* runtime.items!.listOwedMailEvents(mirrorLeader.id)).map((e) => e.eventId)).toContain(
+              owedEvt.event.eventId,
+            );
+
+            const patrolNew = (yield* runtime.items!.appendFlagEvent({
+              leaderId: mirrorLeader.id,
+              title: "Patrol Auto Created Item",
+              doneMeans: "Inspect",
+              summary: "Detects change",
+              action: "patrol_alert",
+              actorKind: "patrol",
+              sourcePatrolId: "patrol-trace-9",
+              mail: "owed",
+            }))!;
+            const patrolEvents = yield* runtime.items!.getItemEvents(patrolNew.item.id);
+            const createdEvt = patrolEvents.find((ev) => ev.action === "created");
+            const createdPayload = createdEvt
+              ? (JSON.parse(createdEvt.payloadJson) as Record<string, unknown>)
+              : {};
+            expect(createdPayload.sourcePatrolId).toBe("patrol-trace-9");
+
+            const gateDeferred = yield* Deferred.make<void>();
+            const releaseDeferred = yield* Deferred.make<void>();
+            const origAppend = runtime.items!.appendFlagEvent;
+            let holdNext = true;
+            const fakeFlagRuntime = {
+              ...runtime,
+              items: {
+                ...runtime.items!,
+                appendFlagEvent: ((arg: Parameters<typeof origAppend>[0]) => {
+                  if (holdNext) {
+                    holdNext = false;
+                    return Deferred.succeed(gateDeferred, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseDeferred)),
+                      Effect.andThen(origAppend(arg)),
+                    );
+                  }
+                  return origAppend(arg);
+                }) as typeof origAppend,
+              },
+            };
+            const flagFiber = yield* Effect.forkChild(
+              runNavigatorTool(
+                fakeFlagRuntime,
+                {
+                  threadId: mirrorLeader.pinnedThreadId!,
+                  runId: "run-flag-interrupt-refund",
+                  triggerOrigin: "auto",
+                  leaderId: mirrorLeader.id,
+                },
+                "navigator__item_flag",
+                { itemId: ackRollbackItem.id, summary: "Interrupted 1" },
+              ),
+            );
+            yield* Deferred.await(gateDeferred);
+            yield* Fiber.interrupt(flagFiber);
+            const afterInterruptFlags = yield* Effect.all(
+              Array.from({ length: 3 }, (_, idx) =>
+                runNavigatorTool(
+                  fakeFlagRuntime,
+                  {
+                    threadId: mirrorLeader.pinnedThreadId!,
+                    runId: "run-flag-interrupt-refund",
+                    triggerOrigin: "auto",
+                    leaderId: mirrorLeader.id,
+                  },
+                  "navigator__item_flag",
+                  { itemId: ackRollbackItem.id, summary: `Refunded flag ${idx}` },
+                ),
+              ),
+            );
+            expect(afterInterruptFlags.every((r) => !r.isError)).toBe(true);
+
+            yield* runtime.leaders.updateLeader(mirrorLeader.id, {
+              capabilityTier: "scoped_dispatch",
+              dispatchProjectIds: ["proj-1"],
+            });
+            yield* Effect.promise(() =>
+              runtime.home!.writeStaticFile({
+                leaderId: mirrorLeader.id,
+                kind: "crew",
+                content: "c".repeat(2999) + "🚀CREW_END",
+              }),
+            );
+            const crewManualEmoji = yield* runtime.crewScheduler!.requestCrewDispatch({
+              leaderId: mirrorLeader.id,
+              projectId: "proj-1",
+              title: "Crew Surrogate Check",
+              prompt: "Check CREW.md truncation",
+              parentThreadId: mirrorLeader.pinnedThreadId!,
+              clientRequestId: "cr-crew-emoji-3000",
+              callerOrigin: "desktop_user",
+            });
+            const crewCtxText = yield* loadNavigatorHomeContextHook(crewManualEmoji.crew.threadId, null, null);
+            expect(crewCtxText).toContain("<crew_manual>");
+            expect(crewCtxText).not.toContain("\uFFFD");
+            const extractedCrewManual = crewCtxText.match(/<crew_manual>\n([\s\S]*?)\n<\/crew_manual>/)?.[1] ?? "";
+            const lastCodeUnit = extractedCrewManual.charCodeAt(extractedCrewManual.length - 1);
+            expect(lastCodeUnit < 0xd800 || lastCodeUnit > 0xdbff).toBe(true);
+            yield* runtime.crewScheduler!.cancelCrew({ crewId: crewManualEmoji.crew.crewId, leaderId: mirrorLeader.id });
+
+            yield* runtime.leaders.updateLeader(mirrorLeader.id, { capabilityTier: "propose" });
+            const tplOffer = yield* runtime.inquiries!.createInquiry({
+              leaderId: mirrorLeader.id,
+              threadId: mirrorLeader.pinnedThreadId!,
+              kind: "offer",
+              title: "Apply Template Implicit Tier And Plugins",
+              summary: "Applies defaultCapabilityTier and pluginToolPolicy",
+              payload: {
+                actionType: "apply_template",
+                rationale: "Need doc_maintainer defaults",
+                fields: {
+                  templateId: "doc_maintainer",
+                  pluginToolPolicy: { mode: "allowlist", tools: ["todo__list"] },
+                },
+              },
+            });
+            expect((tplOffer.payload as { fields?: Record<string, unknown> }).fields?.capabilityTier).toBe("scoped_dispatch");
+            const tplDecideRes = yield* Effect.promise(() =>
+              api("POST", `leaders/${mirrorLeader.id}/inquiries/${tplOffer.id}/decide`, {
+                expectedPayloadHash: tplOffer.payloadHash,
+                decision: "accepted",
+              }),
+            );
+            expect(tplDecideRes.status).toBe(200);
+            const afterTplLeader = (yield* runtime.leaders.getLeader(mirrorLeader.id))!;
+            expect(afterTplLeader.templateId).toBe("doc_maintainer");
+            expect(afterTplLeader.capabilityTier).toBe("scoped_dispatch");
+            expect(afterTplLeader.pluginToolPolicy).toEqual({ mode: "allowlist", tools: ["todo__list"] });
+
+            yield* runtime.leaders.updateLeader(mirrorLeader.id, {
+              capabilityTier: "propose",
+              dispatchProjectIds: [],
+            });
+            const crewRbItem = (yield* runtime.items!.createItem({
+              leaderId: mirrorLeader.id,
+              title: "Crew Approval Cache Rollback",
+              doneMeans: "Cache matches DB",
+            })).item;
+            const pendingCrewRb = yield* runtime.crewScheduler!.requestCrewDispatch({
+              leaderId: mirrorLeader.id,
+              projectId: "proj-unlisted",
+              itemId: crewRbItem.id,
+              title: "Crew Cache Rollback Test",
+              prompt: "Must stay pending_approval on tx abort",
+              parentThreadId: mirrorLeader.pinnedThreadId!,
+              clientRequestId: "cr-crew-tx-rb",
+              callerOrigin: "desktop_user",
+            });
+            expect(pendingCrewRb.inquiryId).toBeDefined();
+            const rbInquiry = (yield* runtime.inquiries!.getInquiry(pendingCrewRb.inquiryId!))!;
+            yield* sql.unsafe(
+              `CREATE TEMP TRIGGER trig_fail_crew_evt BEFORE INSERT ON xtwork_item_events WHEN NEW.item_id = '${crewRbItem.id}' AND NEW.action = 'inquiry_decided' BEGIN SELECT RAISE(ABORT, 'simulated-crew-tx-fail'); END`,
+            );
+            const failedCrewAccept = yield* Effect.promise(() =>
+              api("POST", `leaders/${mirrorLeader.id}/inquiries/${rbInquiry.id}/decide`, {
+                expectedPayloadHash: rbInquiry.payloadHash,
+                decision: "accepted",
+              }),
+            );
+            yield* sql`DROP TRIGGER IF EXISTS trig_fail_crew_evt`;
+            expect(failedCrewAccept.status).toBe(400);
+            expect((yield* runtime.crewScheduler!.getCrew(pendingCrewRb.crew.crewId))?.state).toBe("pending_approval");
+            expect(runtime.crewScheduler!.getCrewByThreadIdSync(pendingCrewRb.crew.threadId)?.state).toBe(
+              "pending_approval",
+            );
           } finally {
             setActiveXtworkPolicyHook(undefined);
             setActiveCrewHookController(undefined);

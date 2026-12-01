@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { McpSchema, McpServer, Tool } from "effect/ai";
@@ -430,7 +431,7 @@ function filterVisibleSquadHandoffs(squad: SquadRecord, callerLeaderId: string):
         (h.toLeaderId === callerLeaderId &&
           h.state !== "pending_approval" &&
           h.state !== "rejected" &&
-          (h.approvalGrant !== "none" || h.targetThreadId !== null)),
+          (h.targetThreadId !== null || (h.state !== "cancelled" && h.approvalGrant !== "none"))),
     ),
   };
 }
@@ -614,6 +615,15 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
       if (isAutoOrigin) {
         autoItemFlagsByRun.set(runKey, used + 1);
       }
+      const releaseAutoFlagSlot = () => {
+        if (!isAutoOrigin) return;
+        const current = autoItemFlagsByRun.get(runKey) ?? 1;
+        if (current <= 1) {
+          autoItemFlagsByRun.delete(runKey);
+        } else {
+          autoItemFlagsByRun.set(runKey, current - 1);
+        }
+      };
       const flaggedRes = yield* runtime.items
         .appendFlagEvent({
           leaderId: leader.id,
@@ -626,16 +636,13 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
           ...(patrolId ? { sourcePatrolId: patrolId } : {}),
           mail: "owed",
         })
-        .pipe(Effect.result);
+        .pipe(
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit) && exit.value ? Effect.void : Effect.sync(releaseAutoFlagSlot),
+          ),
+          Effect.result,
+        );
       if (flaggedRes._tag === "Failure" || !flaggedRes.success) {
-        if (isAutoOrigin) {
-          const current = autoItemFlagsByRun.get(runKey) ?? 1;
-          if (current <= 1) {
-            autoItemFlagsByRun.delete(runKey);
-          } else {
-            autoItemFlagsByRun.set(runKey, current - 1);
-          }
-        }
         return flaggedRes._tag === "Failure"
           ? toolResult(flaggedRes.failure.message, true)
           : toolResult("Target item was not found.", true);
