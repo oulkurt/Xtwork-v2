@@ -47,6 +47,16 @@ func newPluginScheduler(dataDir, pluginID string) *pluginScheduler {
 	}
 }
 
+func (s *pluginScheduler) invalidateCache() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.loaded = false
+	s.items = make(map[string]scheduleEntry)
+	s.mu.Unlock()
+}
+
 func (s *pluginScheduler) loadLocked() error {
 	if s.loaded {
 		return nil

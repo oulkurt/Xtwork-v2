@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -2112,7 +2113,7 @@ func TestRound15LifecycleTxRecoveryReinstallCleanupAsyncTicksAndStoppedSnapshot(
 		t.Fatal(err)
 	}
 	h.mu.Lock()
-	h.registry.PendingCleanups = append(h.registry.PendingCleanups, oldReinstTrash)
+	h.registry.CommittedCleanups = append(h.registry.CommittedCleanups, oldReinstTrash)
 	if err := h.saveRegistryLocked(); err != nil {
 		h.mu.Unlock()
 		t.Fatal(err)
@@ -2147,7 +2148,7 @@ func TestRound15LifecycleTxRecoveryReinstallCleanupAsyncTicksAndStoppedSnapshot(
 		t.Fatal(err)
 	}
 	h.mu.Lock()
-	h.registry.PendingCleanups = append(h.registry.PendingCleanups, legacyRem2.trashPath())
+	h.registry.CommittedCleanups = append(h.registry.CommittedCleanups, legacyRem2.trashPath())
 	if err := h.saveRegistryLocked(); err != nil {
 		h.mu.Unlock()
 		t.Fatal(err)
@@ -2815,6 +2816,27 @@ func TestRound18LegacyReloadIdentityQuarantineAndLiveDataRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	noIdEmptySrc := makeStorageSrc("r18noidempty", "1.0.0")
+	installNoIdEmpty, _ := json.Marshal(map[string]any{"sourceDir": noIdEmptySrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installNoIdEmpty}); resp.Error != nil {
+		t.Fatalf("install r18noidempty failed: %+v", resp.Error)
+	}
+	noIdEmptyTarget := filepath.Join(h.installedDir, "r18noidempty")
+	noIdEmptyFP, err := hashDir(noIdEmptyTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noIdEmptyOp := newOpID()
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:              noIdEmptyOp,
+		Kind:              "reload",
+		PluginID:          "r18noidempty",
+		TargetDir:         noIdEmptyTarget,
+		StagedFingerprint: noIdEmptyFP,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	reinstSrc := makeStorageSrc("r18reinstprewal", "1.0.0")
 	installReinst, _ := json.Marshal(map[string]any{"sourceDir": reinstSrc, "approveCapabilities": true})
 	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installReinst}); resp.Error != nil {
@@ -2957,7 +2979,40 @@ func TestRound18LegacyReloadIdentityQuarantineAndLiveDataRestore(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(blockedDataRem.backupDir, "storage.json")); statErr != nil {
 		t.Fatalf("expected DataTrash to stay preserved while data dir is blocked, err=%v", statErr)
 	}
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installBlocked}); resp.Error == nil {
+		t.Fatal("expected plugins.install to fail when retained data backup cannot be restored")
+	}
+	h.mu.Lock()
+	blockedExposedEarly := h.findFunctionalLocked("r18blockedkeep") != nil
+	h.mu.Unlock()
+	if blockedExposedEarly {
+		t.Fatal("expected blocked install NOT to expose plugin while retained data is still in trash")
+	}
 	if err := os.Remove(filepath.Join(dataDir, "r18blockedkeep")); err != nil {
+		t.Fatal(err)
+	}
+	r18RegPath := filepath.Join(dataDir, "registry.json")
+	r18SavedReg, err := os.ReadFile(r18RegPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(r18RegPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(r18RegPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installBlocked}); resp.Error == nil {
+		t.Fatal("expected install to fail during saveRegistryLocked when registry.json is blocked")
+	}
+	rawBlockedPreExpose, err := os.ReadFile(blockedDataFile)
+	if err != nil || string(rawBlockedPreExpose) != `{"blockedKeep":true}` {
+		t.Fatalf("expected installPlugin to restore retained data BEFORE saveRegistryLocked/exposure, raw=%q err=%v", string(rawBlockedPreExpose), err)
+	}
+	if err := os.RemoveAll(r18RegPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(r18RegPath, r18SavedReg, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installBlocked}); resp.Error != nil {
@@ -2965,7 +3020,7 @@ func TestRound18LegacyReloadIdentityQuarantineAndLiveDataRestore(t *testing.T) {
 	}
 	rawBlocked, err := os.ReadFile(blockedDataFile)
 	if err != nil || string(rawBlocked) != `{"blockedKeep":true}` {
-		t.Fatalf("expected installPlugin to restore deferred retained data before exposing plugin, raw=%q err=%v", string(rawBlocked), err)
+		t.Fatalf("expected installPlugin to preserve restored retained data, raw=%q err=%v", string(rawBlocked), err)
 	}
 	if _, statErr := os.Stat(lifecycleTxPath(dataDir, blockedOldOp)); !os.IsNotExist(statErr) {
 		t.Fatalf("expected superseded WAL to be removed after live reinstall restored data, err=%v", statErr)
@@ -3102,14 +3157,21 @@ func TestRound18LegacyReloadIdentityQuarantineAndLiveDataRestore(t *testing.T) {
 
 	reopened.mu.Lock()
 	noIdAlive := reopened.findFunctionalLocked("r18noidreload") != nil
+	noIdEmptyAlive := reopened.findFunctionalLocked("r18noidempty") != nil
 	crashAlive := reopened.findFunctionalLocked("r18prewalcrash") != nil
 	reopened.mu.Unlock()
 
 	if !noIdAlive {
-		t.Fatal("expected working plugin with legacy identity-less reload WAL and no backup to be preserved")
+		t.Fatal("expected working plugin with legacy identity-less reload WAL and nonexistent backup to be preserved")
 	}
 	if _, statErr := os.Stat(lifecycleTxPath(dataDir, noIdOp)); !os.IsNotExist(statErr) {
 		t.Fatalf("expected legacy identity-less reload WAL to be cleaned after preserving target, err=%v", statErr)
+	}
+	if !noIdEmptyAlive {
+		t.Fatal("expected working plugin with legacy identity-less reload WAL and empty BackupDir to be preserved")
+	}
+	if _, statErr := os.Stat(lifecycleTxPath(dataDir, noIdEmptyOp)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected empty-BackupDir identity-less reload WAL to be cleaned after preserving target, err=%v", statErr)
 	}
 	if _, statErr := os.Stat(filepath.Join(dataDir, "r18reinstprewal", "storage.json")); !os.IsNotExist(statErr) {
 		t.Fatalf("expected pre-WAL data trash NOT to restore into already-reinstalled plugin, err=%v", statErr)
@@ -3139,4 +3201,367 @@ func TestRound18LegacyReloadIdentityQuarantineAndLiveDataRestore(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(dataDir, "r18unreglegacy", "storage.json")); !os.IsNotExist(statErr) {
 		t.Fatalf("expected quarantined unregistered legacy data NOT to resurrect on future install, err=%v", statErr)
 	}
+}
+
+func TestRound19RecoveryEdgeCases(t *testing.T) {
+	pluginsDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	makeSrc := func(id, version string, caps []string) string {
+		dir := t.TempDir()
+		manifest, _ := json.Marshal(map[string]any{
+			"api":          2,
+			"id":           id,
+			"name":         "Plugin " + id,
+			"version":      version,
+			"kind":         "functional",
+			"description":  "Round 19 test plugin",
+			"icon":         "puzzle",
+			"worker":       "worker.js",
+			"capabilities": caps,
+			"contributes":  map[string]any{},
+		})
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), manifest, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "worker.js"), []byte(`export const tools = {};`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	h, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	schedFailSrc := makeSrc("r19schedfail", "1.0.0", []string{"storage", "schedule"})
+	installSchedFail, _ := json.Marshal(map[string]any{"sourceDir": schedFailSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installSchedFail}); resp.Error != nil {
+		t.Fatalf("install r19schedfail failed: %+v", resp.Error)
+	}
+	schedFailDataDir := filepath.Join(dataDir, "r19schedfail")
+	if err := os.MkdirAll(schedFailDataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(schedFailDataDir, "schedules.json"), []byte(`{"job1":{"id":"job1","at":"2099-01-01T00:00:00Z"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	schedDataRem, err := beginDirectoryRemove(schedFailDataDir, dataDir, "r19schedfail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:          newOpID(),
+		Kind:          "uninstall",
+		PluginID:      "r19schedfail",
+		DataDir:       schedDataRem.targetDir,
+		DataBackupDir: schedDataRem.backupDir,
+		DataTrash:     schedDataRem.trashParent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	schedEntry := h.findFunctionalLocked("r19schedfail")
+	h.mu.Unlock()
+	schedEntry.schedule.mu.Lock()
+	_ = schedEntry.schedule.loadLocked()
+	schedEntry.schedule.mu.Unlock()
+
+	regPath := filepath.Join(dataDir, "registry.json")
+	savedRegRaw, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(regPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(regPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reloadSchedParams, _ := json.Marshal(map[string]any{"pluginId": "r19schedfail"})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadSchedParams}); resp.Error == nil {
+		t.Fatal("expected reloadPlugin to fail when registry.json is blocked by a directory")
+	}
+	if err := os.RemoveAll(regPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(regPath, savedRegRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadSchedParams}); resp.Error != nil {
+		t.Fatalf("retry reload r19schedfail failed: %+v", resp.Error)
+	}
+	h.mu.Lock()
+	schedAfterRetry := h.findFunctionalLocked("r19schedfail")
+	h.mu.Unlock()
+	schedAfterRetry.schedule.mu.Lock()
+	_ = schedAfterRetry.schedule.loadLocked()
+	_, hasRecoveredJob := schedAfterRetry.schedule.items["job1"]
+	schedAfterRetry.schedule.mu.Unlock()
+	if !hasRecoveredJob {
+		t.Fatal("expected schedule cache invalidated across failed reload and retry to load recovered job1")
+	}
+
+	reloadBlkSrc := makeSrc("r19reloadblk", "1.0.0", []string{"storage"})
+	installReloadBlk, _ := json.Marshal(map[string]any{"sourceDir": reloadBlkSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installReloadBlk}); resp.Error != nil {
+		t.Fatalf("install r19reloadblk failed: %+v", resp.Error)
+	}
+	reloadBlkDataDir := filepath.Join(dataDir, "r19reloadblk")
+	if err := os.MkdirAll(reloadBlkDataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reloadBlkDataDir, "storage.json"), []byte(`{"retain":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloadBlkDataRem, err := beginDirectoryRemove(reloadBlkDataDir, dataDir, "r19reloadblk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:          newOpID(),
+		Kind:          "uninstall",
+		PluginID:      "r19reloadblk",
+		DataDir:       reloadBlkDataRem.targetDir,
+		DataBackupDir: reloadBlkDataRem.backupDir,
+		DataTrash:     reloadBlkDataRem.trashParent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(reloadBlkDataDir, []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloadBlkParams, _ := json.Marshal(map[string]any{"pluginId": "r19reloadblk"})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadBlkParams}); resp.Error == nil {
+		t.Fatal("expected reloadPlugin to fail when retained data backup cannot be restored")
+	}
+	if err := os.Remove(reloadBlkDataDir); err != nil {
+		t.Fatal(err)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadBlkParams}); resp.Error != nil {
+		t.Fatalf("expected reloadPlugin to succeed after data blocker removed, err=%+v", resp.Error)
+	}
+
+	multiDataSrc := makeSrc("r19multidata", "1.0.0", []string{"storage"})
+	installMultiData, _ := json.Marshal(map[string]any{"sourceDir": multiDataSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installMultiData}); resp.Error != nil {
+		t.Fatalf("install r19multidata failed: %+v", resp.Error)
+	}
+	if _, err := beginDirectoryRemove(filepath.Join(h.installedDir, "r19multidata"), h.installedDir, "r19multidata"); err != nil {
+		t.Fatal(err)
+	}
+	staleDataTrash := filepath.Join(dataDir, ".uninstall-r19multidata.111")
+	if err := os.MkdirAll(filepath.Join(staleDataTrash, "plugin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleDataTrash, "plugin", "storage.json"), []byte(`{"deletedOld":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	genuineDataTrash := filepath.Join(dataDir, ".uninstall-r19multidata.222")
+	if err := os.MkdirAll(filepath.Join(genuineDataTrash, "plugin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(genuineDataTrash, "plugin", "storage.json"), []byte(`{"current":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	multiPkgSrc := makeSrc("r19multipkg", "2.0.0", []string{"storage"})
+	installMultiPkg, _ := json.Marshal(map[string]any{"sourceDir": multiPkgSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installMultiPkg}); resp.Error != nil {
+		t.Fatalf("install r19multipkg failed: %+v", resp.Error)
+	}
+	if _, err := beginDirectoryRemove(filepath.Join(h.installedDir, "r19multipkg"), h.installedDir, "r19multipkg"); err != nil {
+		t.Fatal(err)
+	}
+	staleReloadBak := filepath.Join(h.installedDir, ".backup-r19multipkg.111")
+	staleReloadSrc := makeSrc("r19multipkg", "1.0.0", []string{"storage"})
+	if err := os.Rename(staleReloadSrc, staleReloadBak); err != nil {
+		t.Fatal(err)
+	}
+	multiPkgDataTrash := filepath.Join(dataDir, ".uninstall-r19multipkg.222")
+	if err := os.MkdirAll(filepath.Join(multiPkgDataTrash, "plugin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(multiPkgDataTrash, "plugin", "storage.json"), []byte(`{"v2":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	orphanPkg := filepath.Join(h.installedDir, ".uninstall-r19orphan9ae.1")
+	if err := os.MkdirAll(filepath.Join(orphanPkg, "plugin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanPkg, "plugin", "plugin.json"), []byte(`{"id":"r19orphan9ae"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orphanData := filepath.Join(dataDir, ".uninstall-r19orphan9ae.1")
+	if err := os.MkdirAll(filepath.Join(orphanData, "plugin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanData, "plugin", "storage.json"), []byte(`{"onlyCopy":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.registry.PendingCleanups = append(h.registry.PendingCleanups, orphanPkg, orphanData)
+	if err := h.saveRegistryLocked(); err != nil {
+		h.mu.Unlock()
+		t.Fatal(err)
+	}
+	h.mu.Unlock()
+
+	multiWalSrcV1 := makeSrc("r19multiwal", "1.0.0", []string{})
+	installMultiWal, _ := json.Marshal(map[string]any{"sourceDir": multiWalSrcV1, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installMultiWal}); resp.Error != nil {
+		t.Fatalf("install r19multiwal failed: %+v", resp.Error)
+	}
+	multiWalTarget := filepath.Join(h.installedDir, "r19multiwal")
+	multiWalOldRem, err := beginDirectoryRemove(multiWalTarget, h.installedDir, "r19multiwal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiWalSrcV2 := makeSrc("r19multiwal", "2.0.0", []string{})
+	if err := os.Rename(multiWalSrcV2, multiWalTarget); err != nil {
+		t.Fatal(err)
+	}
+	v2FP, err := hashDir(multiWalTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2ID, err := dirIdentity(multiWalTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:        "0001-r19-uninstall",
+		Kind:        "uninstall",
+		PluginID:    "r19multiwal",
+		TargetDir:   multiWalOldRem.targetDir,
+		BackupDir:   multiWalOldRem.backupDir,
+		BackupTrash: multiWalOldRem.trashParent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:              "9999-r19-reload",
+		Kind:              "reload",
+		PluginID:          "r19multiwal",
+		TargetDir:         multiWalTarget,
+		StagedFingerprint: v2FP,
+		StagedIdentity:    v2ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var synthPkgTrash string
+	canChmodTest := runtime.GOOS != "windows" && os.Geteuid() != 0
+	if canChmodTest {
+		synthSrc := makeSrc("r19synth", "1.0.0", []string{"storage"})
+		installSynth, _ := json.Marshal(map[string]any{"sourceDir": synthSrc, "approveCapabilities": true})
+		if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installSynth}); resp.Error != nil {
+			t.Fatalf("install r19synth failed: %+v", resp.Error)
+		}
+		synthDataDir := filepath.Join(dataDir, "r19synth")
+		if err := os.MkdirAll(synthDataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(synthDataDir, "storage.json"), []byte(`{"synth":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		synthPkgRem, err := beginDirectoryRemove(filepath.Join(h.installedDir, "r19synth"), h.installedDir, "r19synth")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := beginDirectoryRemove(synthDataDir, dataDir, "r19synth"); err != nil {
+			t.Fatal(err)
+		}
+		synthPkgTrash = synthPkgRem.trashParent
+		if err := os.Chmod(synthPkgTrash, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(synthPkgTrash, 0o700)
+		})
+	}
+
+	h.close()
+
+	reopened, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reopened.mu.Lock()
+	multiDataAlive := reopened.findFunctionalLocked("r19multidata") != nil
+	multiPkgAlive := reopened.findFunctionalLocked("r19multipkg") != nil
+	multiWalEntry := reopened.findFunctionalLocked("r19multiwal")
+	multiWalVer := ""
+	if multiWalEntry != nil {
+		multiWalVer = multiWalEntry.manifest.Version
+	}
+	reopened.mu.Unlock()
+
+	if !multiDataAlive {
+		t.Fatal("expected r19multidata unambiguous package backup to restore")
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "r19multidata", "storage.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected ambiguous multiple data backups NOT to auto-restore deleted data, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, ".quarantine", filepath.Base(staleDataTrash), "plugin", "storage.json")); statErr != nil {
+		t.Fatalf("expected stale multi-data backup to be quarantined, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, ".quarantine", filepath.Base(genuineDataTrash), "plugin", "storage.json")); statErr != nil {
+		t.Fatalf("expected genuine multi-data backup to be quarantined rather than deleted, err=%v", statErr)
+	}
+	if multiPkgAlive {
+		t.Fatal("expected stale reload backup NOT to preempt ambiguous uninstall package recovery")
+	}
+	if _, statErr := os.Stat(filepath.Join(reopened.installedDir, ".quarantine", filepath.Base(staleReloadBak), "plugin.json")); statErr != nil {
+		t.Fatalf("expected stale reload backup to be quarantined, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, ".quarantine", filepath.Base(multiPkgDataTrash), "plugin", "storage.json")); statErr != nil {
+		t.Fatalf("expected ambiguous multi-pkg data backup to be quarantined, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(reopened.installedDir, ".quarantine", filepath.Base(orphanPkg), "plugin", "plugin.json")); statErr != nil {
+		t.Fatalf("expected orphan 9ae869e PendingCleanups package backup to be quarantined rather than deleted, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, ".quarantine", filepath.Base(orphanData), "plugin", "storage.json")); statErr != nil {
+		t.Fatalf("expected orphan 9ae869e PendingCleanups data backup to be quarantined rather than deleted, err=%v", statErr)
+	}
+	if multiWalVer != "1.0.0" {
+		t.Fatalf("expected multi-WAL single startup pass to remove staged v2 reload and restore v1 uninstall backup, got version=%q", multiWalVer)
+	}
+
+	if canChmodTest {
+		rawSynthData, err := os.ReadFile(filepath.Join(dataDir, "r19synth", "storage.json"))
+		if err != nil || string(rawSynthData) != `{"synth":true}` {
+			t.Fatalf("expected synthesized WAL to restore r19synth data before deferred package move, raw=%q err=%v", string(rawSynthData), err)
+		}
+		unrelatedSrc := makeSrc("r19unrelated", "1.0.0", []string{})
+		installUnrelated, _ := json.Marshal(map[string]any{"sourceDir": unrelatedSrc, "approveCapabilities": true})
+		if resp := reopened.dispatch(t.Context(), request{Method: "plugins.install", Params: installUnrelated}); resp.Error != nil {
+			t.Fatalf("install r19unrelated failed: %+v", resp.Error)
+		}
+		reopened.close()
+
+		if err := os.Chmod(synthPkgTrash, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reopened2, err := newHost(pluginsDir, dataDir, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened2.close()
+		reopened2.mu.Lock()
+		synthAlive := reopened2.findFunctionalLocked("r19synth") != nil
+		reopened2.mu.Unlock()
+		if !synthAlive {
+			t.Fatal("expected deferred r19synth to retain registry record across unrelated install and complete recovery on next restart")
+		}
+		rawSynthAfter, err := os.ReadFile(filepath.Join(dataDir, "r19synth", "storage.json"))
+		if err != nil || string(rawSynthAfter) != `{"synth":true}` {
+			t.Fatalf("expected r19synth data to remain intact after deferred recovery, raw=%q err=%v", string(rawSynthAfter), err)
+		}
+		return
+	}
+	reopened.close()
 }

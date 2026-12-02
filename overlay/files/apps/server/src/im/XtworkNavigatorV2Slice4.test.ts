@@ -5096,17 +5096,17 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
             'crew-r16-int-scoped', ${peer.id}, 'thread-r16-int-missing-own', 'proj-r12',
             'xtwork-leader-r12-peer', 'req-r16-int-scoped',
             NULL, 'Scoped Interrupt Only Own Run', 'Prompt', 'scoped_whitelist', 'cancelled',
-            'run-r16-own-missing', 1, NULL, 1, 'skipped', ${now - 10_000}, ${now - 10_000}
+            'run-r16-own-missing', 1, NULL, 1, 'skipped', ${now - 60_000}, ${now - 10_000}
           ), (
             'crew-r17-int-unconfirmed', ${peer.id}, 'thread-r17-int-unconfirmed', 'proj-r12',
             'xtwork-leader-r12-peer', 'req-r17-int-unconfirmed',
             NULL, 'Active Run Accepted Without Terminal Event Then Omitted', 'Prompt', 'scoped_whitelist', 'cancelled',
-            'run-r17-active-then-vanish', 1, NULL, 1, 'skipped', ${now - 10_000}, ${now - 10_000}
+            'run-r17-active-then-vanish', 1, NULL, 1, 'skipped', ${now - 60_000}, ${now - 10_000}
           ), (
             'crew-r16-diff-snap', ${peer.id}, 'thread-r16-diff-snap-fail', 'proj-r12',
             'xtwork-leader-r12-peer', 'req-r16-diff-snap',
             NULL, 'Running Crew With Different Failed Snapshot', 'Prompt', 'scoped_whitelist', 'running',
-            'run-r16-own-running', 1, NULL, 0, 'none', ${now - 10_000}, ${now - 10_000}
+            'run-r16-own-running', 1, NULL, 0, 'none', ${now - 60_000}, ${now - 10_000}
           ), (
             'crew-r16-launch-diff', ${peer.id}, 'thread-r16-launch-diff-snap', 'proj-r12',
             'xtwork-leader-r12-peer', 'req-r16-launch-diff',
@@ -5121,7 +5121,7 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
             'crew-r17-conflict-ids', ${peer.id}, 'thread-r17-conflict-ids', 'proj-r12',
             'xtwork-leader-r12-peer', 'req-r17-conflict-ids',
             NULL, 'Conflicting activeRunId vs latestRunId Snapshot', 'Prompt', 'scoped_whitelist', 'running',
-            'run-r17-conflict-own', 1, NULL, 0, 'none', ${now - 10_000}, ${now - 10_000}
+            'run-r17-conflict-own', 1, NULL, 0, 'none', ${now - 60_000}, ${now - 10_000}
           )
         `;
         yield* r16CrewScheduler.reconcileCrewRuns(now);
