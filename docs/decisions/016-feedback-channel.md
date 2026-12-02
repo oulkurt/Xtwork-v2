@@ -34,9 +34,9 @@
 
 ### 1. 公开真值源与 Cloudflare Workers 中转层（`feedback-worker/`）
 
-- **公开数据真值源**：专用仓库 `oulkurt/Xtwork-v2-feedback`（由 `overlay/brand/brand.json` 的 `feedbackRepository` 与 `XTWORK_FEEDBACK_REPOSITORY` 配置）的 GitHub Issues 与 Releases 保存公开反馈、回复、维护者说明、带 HMAC-SHA256 签名校验的签收标记（`<!-- xtwork-signoff:... -->`）与版本更新日志。所有用户提交的标题、正文与回复在入站时递归剥离 `<!-- xtwork-... -->` 标记，回复评论绝不参与签收解析，公开匿名请求强制写入 `isCompanyMember: false`，重复签收请求保持幂等且不重复写入评论。
+- **公开数据真值源**：专用仓库 `oulkurt/Xtwork-v2-feedback`（由 `overlay/brand/brand.json` 的 `feedbackRepository` 与 `XTWORK_FEEDBACK_REPOSITORY` 配置）的 GitHub Issues 与 Releases 保存公开反馈、回复、维护者说明、带规范 JSON HMAC-SHA256 签名校验的签收标记（`<!-- xtwork-signoff:... -->`）与版本更新日志。所有用户提交的标题、正文与回复在入站时递归剥离 `<!-- xtwork-... -->` 标记，回复评论绝不参与签收解析，公开匿名请求强制写入 `isCompanyMember: false`；签收功能强制要求配置 `INSTALL_ID_SALT`（缺失时 `POST /signoff` 返回 `503` 且解析层 fail-closed 忽略一切无签名/无效签名标记），并在单议题锁保护下先写 GitHub 评论成功后再写 KV 与清缓存，重复或并发签收均保持幂等。
 - **Workers 代理与缓存**：`feedback-worker/` 提供 `/v1/health`、`/v1/feedback`（支持 `?refresh=1` 强制刷新）、`/v1/feedback/:number`、`/v1/feedback/:number/replies`、`/v1/feedback/:number/signoff`、`/v1/diagnostics`、`/media/:key` 与 `/v1/webhooks/github`；默认端点 `https://feedback.skykale.cn`（可经 `XTWORK_FEEDBACK_API_URL` 覆盖）。
-- **KV 职责**：`FEEDBACK_KV` 缓存看板快照、GitHub App 安装令牌、按独立 IP 桶（`rl:ip:...`）与加盐哈希设备桶（`rl:install:...`）双重校验的限流计数（提交 8 次/小时、回复 20 次/小时、签收 20 次/小时、诊断包 10 次/小时，任一桶超限即返回 `429` 且不递增计数）以及签收即时态。
+- **Durable Object 与 KV 职责**：`FEEDBACK_COORDINATOR` Durable Object 提供单线程原子多桶限流（同时校验独立 IP 桶与加盐哈希设备桶，提交 8 次/小时、回复 20 次/小时、签收 20 次/小时、诊断包 10 次/小时，彻底规避 KV 每键每秒 1 次写入限制）及按议题粒度的分布式签收互斥锁；未绑定 DO 时限流自动回退到 isolate 串行锁与 KV 容错路径。`FEEDBACK_KV` 缓存看板快照、GitHub App 安装令牌以及签收即时态。
 - **R2 物理前缀隔离与 30 天 TTL**：
   - 公开截图存储在 `media/<key>`，经 `GET /media/:key` 严格正则校验并附带 `nosniff` 与不可变缓存头返回；
   - 私有会话诊断包（`<= 8 MiB` gzip）存储在 `private-diagnostics/<diagnosticId>.json.gz`，**不暴露任何 HTTP 读取端点**，仅通过 R2 生命周期规则在 30 天后自动销毁；
@@ -68,9 +68,9 @@
 
 ### 5. 部署步骤
 
-1. 在 Cloudflare 创建 `FEEDBACK_KV` 命名空间与 `xtwork-feedback` R2 存储桶并更新 `feedback-worker/wrangler.toml`；
+1. 在 Cloudflare 创建 `FEEDBACK_KV` 命名空间与 `xtwork-feedback` R2 存储桶并更新 `feedback-worker/wrangler.toml`（已内置 `FEEDBACK_COORDINATOR` Durable Object 绑定与 `v1` SQLite migration）；
 2. 为 `private-diagnostics/` 前缀配置 30 天 R2 生命周期自动过期规则；
-3. 通过 `wrangler secret put` 注入 GitHub App 凭据（`GITHUB_APP_ID`、`GITHUB_APP_INSTALLATION_ID`、`GITHUB_APP_PRIVATE_KEY` 或回退 `GITHUB_TOKEN`）、`GITHUB_WEBHOOK_SECRET` 与 `INSTALL_ID_SALT`；
+3. 通过 `wrangler secret put` 注入 GitHub App 凭据（`GITHUB_APP_ID`、`GITHUB_APP_INSTALLATION_ID`、`GITHUB_APP_PRIVATE_KEY` 或回退 `GITHUB_TOKEN`）、`GITHUB_WEBHOOK_SECRET` 与必填的 `INSTALL_ID_SALT`（用于设备哈希与签收 HMAC 签名验证）；
 4. 在 `oulkurt/Xtwork-v2-feedback` 配置指向 `https://feedback.skykale.cn/v1/webhooks/github` 的 Webhook（订阅 `issues`、`issue_comment`、`release`）；
 5. 在 `feedback-worker/` 运行类型检查、单测与 `npm run deploy`。详见 [feedback-worker 说明](../../feedback-worker/README.md)。
 

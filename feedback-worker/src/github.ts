@@ -495,7 +495,13 @@ export async function computeSignoffSignature(
   signoff: FeedbackSignoff,
   secret: string,
 ): Promise<string> {
-  const payload = `signoff:${signoff.ticketNumber}:${signoff.version}:${signoff.signedBy}:${signoff.signedAt}`;
+  const payload = JSON.stringify([
+    "xtwork-signoff-v1",
+    signoff.ticketNumber,
+    signoff.version,
+    signoff.signedBy,
+    signoff.signedAt,
+  ]);
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
@@ -507,8 +513,8 @@ export async function computeSignoffSignature(
   return bytesToHex(new Uint8Array(digest)).slice(0, 24);
 }
 
-export function formatSignoffComment(signoff: FeedbackSignoff, sig?: string): string {
-  const payload = sig ? { ...signoff, sig } : signoff;
+export function formatSignoffComment(signoff: FeedbackSignoff, sig: string): string {
+  const payload = { ...signoff, sig };
   return `反馈人 **${signoff.signedBy}** 已验收确认 #${signoff.ticketNumber}（版本 ${signoff.version}）\n\n<!-- xtwork-signoff:${serializeCommentJson(payload)} -->`;
 }
 
@@ -534,13 +540,12 @@ export async function parseSignoffComment(
       return null;
     }
     const secret = options.signoffSecret?.trim();
-    if (secret) {
-      if (!isRecord(parsed) || typeof parsed.sig !== "string") return null;
-      const providedSig = parsed.sig.trim().toLowerCase();
-      if (!SIGNOFF_SIG_PATTERN.test(providedSig)) return null;
-      const expectedSig = await computeSignoffSignature(signoff, secret);
-      if (!constantTimeEqualAscii(providedSig, expectedSig)) return null;
-    }
+    if (!secret) return null;
+    if (!isRecord(parsed) || typeof parsed.sig !== "string") return null;
+    const providedSig = parsed.sig.trim().toLowerCase();
+    if (!SIGNOFF_SIG_PATTERN.test(providedSig)) return null;
+    const expectedSig = await computeSignoffSignature(signoff, secret);
+    if (!constantTimeEqualAscii(providedSig, expectedSig)) return null;
     return signoff;
   } catch {
     return null;

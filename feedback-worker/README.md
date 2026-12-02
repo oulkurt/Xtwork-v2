@@ -1,11 +1,12 @@
 # Xtwork Feedback Worker
 
-Cloudflare Worker proxy for the Xtwork in-app feedback board. GitHub Issues stores public feedback tickets, KV caches board snapshots, rate-limit windows, and signoff state, and R2 stores public screenshots and private diagnostic bundles in separate prefixes.
+Cloudflare Worker proxy for the Xtwork in-app feedback board. GitHub Issues stores public feedback tickets, `FEEDBACK_COORDINATOR` Durable Object coordinates atomic rate limiting and per-issue signoff locks, KV caches board snapshots and immediate signoff state, and R2 stores public screenshots and private diagnostic bundles in separate prefixes.
 
 ## Architecture and storage boundaries
 
-- GitHub Issues (`GITHUB_OWNER/GITHUB_REPO`) stores feedback tickets, replies, maintainer notes, signoff markers, and release changelogs.
-- KV (`FEEDBACK_KV`) caches board snapshots (`board:v1:<owner>/<repo>`), GitHub App installation tokens, sliding-window rate limits (`rl:v1:*`), and immediate signoff records (`signoff:<number>`).
+- GitHub Issues (`GITHUB_OWNER/GITHUB_REPO`) stores feedback tickets, replies, maintainer notes, canonical JSON HMAC-SHA256 signed signoff markers, and release changelogs.
+- Durable Object (`FEEDBACK_COORDINATOR` / `FeedbackCoordinator`) atomically checks and increments both IP and install-ID rate-limit buckets without hitting KV per-key write limits, and serializes concurrent signoff writes per issue. When `FEEDBACK_COORDINATOR` is omitted in lightweight deployments or unit tests, rate limiting falls back to an isolate-serialized KV path that tolerates KV write contention, and signoff serializes within the isolate.
+- KV (`FEEDBACK_KV`) caches board snapshots (`board:v1:<owner>/<repo>`), GitHub App installation tokens, and immediate signoff records (`signoff:<number>` written only after GitHub comment creation succeeds).
 - R2 (`FEEDBACK_R2`) stores public screenshots under `media/<key>` and private session diagnostic bundles under `private-diagnostics/<diagnosticId>.json.gz`.
 - `GET /media/:key` accepts only keys matching `/^[a-zA-Z0-9_-]{8,64}\.(png|jpg|jpeg|webp|gif)$/` and reads only from `media/`. No HTTP endpoint reads `private-diagnostics/`.
 
@@ -49,7 +50,7 @@ wrangler r2 bucket lifecycle add xtwork-feedback \
 - GitHub App auth (recommended): `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY` (PKCS#8 PEM)
 - Or PAT fallback: `GITHUB_TOKEN`
 - Webhook signature secret: `GITHUB_WEBHOOK_SECRET`
-- Install ID hash salt: `INSTALL_ID_SALT`
+- Install ID hash & signoff HMAC secret (required for signoff verification and `POST /v1/feedback/:number/signoff`, which fails closed with `503` when unset): `INSTALL_ID_SALT`
 
 4. Configure a GitHub repository webhook pointing to `https://feedback.skykale.cn/v1/webhooks/github` with content type `application/json`, secret matching `GITHUB_WEBHOOK_SECRET`, and events `issues`, `issue_comment`, and `release`.
 

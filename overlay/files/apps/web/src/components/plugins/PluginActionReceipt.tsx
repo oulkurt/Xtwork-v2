@@ -236,7 +236,7 @@ function FeedbackDraftReceipt({
         {item.attachSession ? (
           <div className="flex items-center gap-1 text-xs text-muted-foreground">
             <ShieldCheckIcon aria-hidden className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-            <span>将脱敏附带当前对话（仅开发者可见）</span>
+            <span>已关联当前对话（提交时可手动勾选脱敏附带，仅开发者可见）</span>
           </div>
         ) : null}
       </div>

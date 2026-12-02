@@ -1,3 +1,4 @@
+import { FeedbackCoordinator } from "./coordinator.ts";
 import {
   GithubApiError,
   computeSignoffSignature,
@@ -12,6 +13,8 @@ import {
   writeKvSignoff,
 } from "./github.ts";
 import { enforceRateLimit, extractClientIp, rateLimitHeaders } from "./rateLimit.ts";
+
+export { FeedbackCoordinator };
 import {
   ALLOWED_IMAGE_MIME_TYPES,
   DEFAULT_BOARD_CACHE_TTL_SECONDS,
@@ -287,7 +290,7 @@ async function handleGetBoard(
   let rateHeaders: Record<string, string> = {};
   if (wantsRefresh) {
     const ip = extractClientIp(request);
-    const decision = await enforceRateLimit(env.FEEDBACK_KV, "refresh", ip, callerInstallIdHash);
+    const decision = await enforceRateLimit(env, "refresh", ip, callerInstallIdHash);
     rateHeaders = rateLimitHeaders(decision);
     if (!decision.allowed) {
       return jsonResponse(
@@ -419,7 +422,7 @@ async function handleCreateFeedback(
 ): Promise<Response> {
   const callerInstallIdHash = await resolveCallerInstallIdHash(request, env);
   const ip = extractClientIp(request);
-  const decision = await enforceRateLimit(env.FEEDBACK_KV, "feedback", ip, callerInstallIdHash);
+  const decision = await enforceRateLimit(env, "feedback", ip, callerInstallIdHash);
   const rateHeaders = rateLimitHeaders(decision);
   if (!decision.allowed) {
     return jsonResponse(
@@ -533,7 +536,7 @@ async function handleCreateReply(
 ): Promise<Response> {
   const callerInstallIdHash = await resolveCallerInstallIdHash(request, env);
   const ip = extractClientIp(request);
-  const decision = await enforceRateLimit(env.FEEDBACK_KV, "replies", ip, callerInstallIdHash);
+  const decision = await enforceRateLimit(env, "replies", ip, callerInstallIdHash);
   const rateHeaders = rateLimitHeaders(decision);
   if (!decision.allowed) {
     return jsonResponse(
@@ -601,15 +604,97 @@ async function handleCreateReply(
   return jsonResponse({ reply, item: updatedItem }, 201, corsHeaders, rateHeaders);
 }
 
+const signoffIsolateLocks = new Map<string, Promise<unknown>>();
+
+async function runWithIsolateSignoffLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const previous = signoffIsolateLocks.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  signoffIsolateLocks.set(lockKey, tail);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (signoffIsolateLocks.get(lockKey) === tail) {
+      signoffIsolateLocks.delete(lockKey);
+    }
+  }
+}
+
+async function withSignoffLock(
+  env: Env,
+  repository: string,
+  issueNumber: number,
+  onLockUnavailable: () => Response,
+  fn: () => Promise<Response>,
+): Promise<Response> {
+  const lockKey = `${repository}:${issueNumber}`;
+  return runWithIsolateSignoffLock(lockKey, async () => {
+    if (!env.FEEDBACK_COORDINATOR) {
+      return fn();
+    }
+    const stubId = env.FEEDBACK_COORDINATOR.idFromName(`signoff:${lockKey}`);
+    const stub = env.FEEDBACK_COORDINATOR.get(stubId);
+    let token: string | null = null;
+    try {
+      const acquireResponse = await stub.fetch("https://coordinator.internal/signoff-lock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: lockKey, ttlMs: 30_000, waitMs: 15_000 }),
+      });
+      if (!acquireResponse.ok) {
+        return onLockUnavailable();
+      }
+      const acquireBody = (await acquireResponse.json()) as {
+        acquired?: boolean;
+        token?: string;
+      };
+      if (!acquireBody.acquired || typeof acquireBody.token !== "string" || !acquireBody.token) {
+        return onLockUnavailable();
+      }
+      token = acquireBody.token;
+    } catch {
+      return onLockUnavailable();
+    }
+
+    try {
+      return await fn();
+    } finally {
+      try {
+        await stub.fetch("https://coordinator.internal/signoff-lock", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: lockKey, token }),
+        });
+      } catch {
+      }
+    }
+  });
+}
+
 async function handleSignoff(
   request: Request,
   env: Env,
   issueNumber: number,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
+  const signoffSecret = env.INSTALL_ID_SALT?.trim();
+  if (!signoffSecret) {
+    return jsonResponse(
+      { error: "Signoff requires INSTALL_ID_SALT to be configured" },
+      503,
+      corsHeaders,
+    );
+  }
+
   const callerInstallIdHash = await resolveCallerInstallIdHash(request, env);
   const ip = extractClientIp(request);
-  const decision = await enforceRateLimit(env.FEEDBACK_KV, "signoff", ip, callerInstallIdHash);
+  const decision = await enforceRateLimit(env, "signoff", ip, callerInstallIdHash);
   const rateHeaders = rateLimitHeaders(decision);
   if (!decision.allowed) {
     return jsonResponse(
@@ -620,93 +705,106 @@ async function handleSignoff(
     );
   }
 
-  const existing = await fetchIssueDetailFromGithub(env, issueNumber);
-  if (!existing) {
-    return jsonResponse({ error: "Feedback item not found" }, 404, corsHeaders, rateHeaders);
-  }
-
-  if (
-    !callerInstallIdHash ||
-    !existing.ownerInstallIdHash ||
-    existing.ownerInstallIdHash !== callerInstallIdHash
-  ) {
-    return jsonResponse(
-      { error: "Only the feedback creator can sign off" },
-      403,
-      corsHeaders,
-      rateHeaders,
-    );
-  }
-
-  if (existing.item.status !== "resolved") {
-    return jsonResponse(
-      { error: "Feedback item must be resolved before signoff" },
-      409,
-      corsHeaders,
-      rateHeaders,
-    );
-  }
-
-  if (existing.item.signoff) {
-    const personalized = personalizeRecord(existing, callerInstallIdHash);
-    return jsonResponse(
-      {
-        signoff: existing.item.signoff,
-        item: personalized,
-      },
-      200,
-      corsHeaders,
-      rateHeaders,
-    );
-  }
-
-  let bodyData: Record<string, unknown> = {};
   const rawBodyText = await request.text();
-  if (rawBodyText.trim().length > 0) {
-    try {
-      const parsed: unknown = JSON.parse(rawBodyText);
-      if (!isRecord(parsed)) {
-        return jsonResponse({ error: "Invalid JSON body" }, 400, corsHeaders, rateHeaders);
-      }
-      bodyData = parsed;
-    } catch {
-      return jsonResponse({ error: "Invalid JSON body" }, 400, corsHeaders, rateHeaders);
-    }
-  }
-
-  const signoff: FeedbackSignoff = {
-    signedBy:
-      readOptionalShortString(bodyData.signedBy, MAX_AUTHOR_NAME_LENGTH) ??
-      readOptionalShortString(bodyData.nickname, MAX_AUTHOR_NAME_LENGTH) ??
-      existing.item.author.displayName,
-    signedAt: new Date().toISOString(),
-    version:
-      readOptionalShortString(bodyData.version, MAX_META_FIELD_LENGTH) ??
-      existing.item.resolvedVersion ??
-      "latest",
-    ticketNumber: issueNumber,
-  };
-
-  const signoffSecret = env.INSTALL_ID_SALT?.trim();
-  const sig = signoffSecret ? await computeSignoffSignature(signoff, signoffSecret) : undefined;
-  await writeKvSignoff(env.FEEDBACK_KV, signoff);
-  await createIssueCommentOnGithub(env, issueNumber, formatSignoffComment(signoff, sig));
-
   const { repository } = resolveRepositoryConfig(env);
-  await env.FEEDBACK_KV.delete(boardCacheKey(repository));
 
-  const personalized = personalizeRecord(existing, callerInstallIdHash);
-  return jsonResponse(
-    {
-      signoff,
-      item: {
-        ...personalized,
-        signoff,
-      },
+  return withSignoffLock(
+    env,
+    repository,
+    issueNumber,
+    () =>
+      jsonResponse(
+        { error: "Signoff is temporarily busy, please retry" },
+        503,
+        corsHeaders,
+        { ...rateHeaders, "Retry-After": "1" },
+      ),
+    async () => {
+      const existing = await fetchIssueDetailFromGithub(env, issueNumber);
+      if (!existing) {
+        return jsonResponse({ error: "Feedback item not found" }, 404, corsHeaders, rateHeaders);
+      }
+
+      if (
+        !callerInstallIdHash ||
+        !existing.ownerInstallIdHash ||
+        existing.ownerInstallIdHash !== callerInstallIdHash
+      ) {
+        return jsonResponse(
+          { error: "Only the feedback creator can sign off" },
+          403,
+          corsHeaders,
+          rateHeaders,
+        );
+      }
+
+      if (existing.item.status !== "resolved") {
+        return jsonResponse(
+          { error: "Feedback item must be resolved before signoff" },
+          409,
+          corsHeaders,
+          rateHeaders,
+        );
+      }
+
+      if (existing.item.signoff) {
+        const personalized = personalizeRecord(existing, callerInstallIdHash);
+        return jsonResponse(
+          {
+            signoff: existing.item.signoff,
+            item: personalized,
+          },
+          200,
+          corsHeaders,
+          rateHeaders,
+        );
+      }
+
+      let bodyData: Record<string, unknown> = {};
+      if (rawBodyText.trim().length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(rawBodyText);
+          if (!isRecord(parsed)) {
+            return jsonResponse({ error: "Invalid JSON body" }, 400, corsHeaders, rateHeaders);
+          }
+          bodyData = parsed;
+        } catch {
+          return jsonResponse({ error: "Invalid JSON body" }, 400, corsHeaders, rateHeaders);
+        }
+      }
+
+      const signoff: FeedbackSignoff = {
+        signedBy:
+          readOptionalShortString(bodyData.signedBy, MAX_AUTHOR_NAME_LENGTH) ??
+          readOptionalShortString(bodyData.nickname, MAX_AUTHOR_NAME_LENGTH) ??
+          existing.item.author.displayName,
+        signedAt: new Date().toISOString(),
+        version:
+          readOptionalShortString(bodyData.version, MAX_META_FIELD_LENGTH) ??
+          existing.item.resolvedVersion ??
+          "latest",
+        ticketNumber: issueNumber,
+      };
+
+      const sig = await computeSignoffSignature(signoff, signoffSecret);
+      await createIssueCommentOnGithub(env, issueNumber, formatSignoffComment(signoff, sig));
+      await writeKvSignoff(env.FEEDBACK_KV, signoff);
+      await env.FEEDBACK_KV.delete(boardCacheKey(repository));
+
+      const personalized = personalizeRecord(existing, callerInstallIdHash);
+      return jsonResponse(
+        {
+          signoff,
+          item: {
+            ...personalized,
+            signoff,
+          },
+        },
+        200,
+        corsHeaders,
+        rateHeaders,
+      );
     },
-    200,
-    corsHeaders,
-    rateHeaders,
   );
 }
 
@@ -717,7 +815,7 @@ async function handleUploadDiagnostics(
 ): Promise<Response> {
   const callerInstallIdHash = await resolveCallerInstallIdHash(request, env);
   const ip = extractClientIp(request);
-  const decision = await enforceRateLimit(env.FEEDBACK_KV, "diagnostics", ip, callerInstallIdHash);
+  const decision = await enforceRateLimit(env, "diagnostics", ip, callerInstallIdHash);
   const rateHeaders = rateLimitHeaders(decision);
   if (!decision.allowed) {
     return jsonResponse(

@@ -25,11 +25,11 @@ const QUERY_SECRET_PATTERN =
 const XTWORK_ENV_SECRET_PATTERN =
   /(\bXTWORK_[A-Z0-9_]*(?:TOKEN|KEY|SECRET)\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"']+))/g;
 
-const LINE_HEADER_SECRET_PATTERN =
-  /^([ \t]*(?:set-cookie|authorization|cookie|x-api-key|x-auth-token))(\s*[:=]\s*)([^\r\n]+)/gim;
+const HEADER_KEYWORD_PREFIX_PATTERN =
+  /(?<![A-Za-z0-9_-])(?:set-cookie|authorization|cookie|x-api-key|x-auth-token)\s*[:=]/i;
 
 const HEADER_SECRET_PATTERN =
-  /(?<![A-Za-z0-9_-])(set-cookie|authorization|cookie|x-api-key|x-auth-token)(\s*[:=]\s*)([^\r\n"]+)/gi;
+  /(?<![A-Za-z0-9_-])(set-cookie|authorization|cookie|x-api-key|x-auth-token)(\s*[:=]\s*)([^\r\n]+)/gi;
 
 const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{12,})/gi;
 
@@ -77,13 +77,73 @@ const MESSAGE_CONTAINER_KEYS = new Set<string>([
 ]);
 
 const REDACTED_MARKER = "[REDACTED]";
+const MAX_JSON_REDACT_DEPTH = 6;
+const MAX_EMBEDDED_JSON_SCAN_LENGTH = 262_144;
+const MAX_EMBEDDED_JSON_CANDIDATES = 64;
 
 const isAlreadyRedacted = (value: string): boolean => {
   const trimmed = value.trim();
   return trimmed === REDACTED_MARKER || trimmed.toLowerCase() === "bearer [redacted]";
 };
 
-export function redactSensitiveText(input: string): RedactTextResult {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function tryParseJsonContainer(raw: string): Record<string, unknown> | unknown[] | null {
+  if (raw.length < 2 || !raw.includes('"')) return null;
+  const first = raw[0];
+  const last = raw[raw.length - 1];
+  if (!((first === "{" && last === "}") || (first === "[" && last === "]"))) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed) || isPlainRecord(parsed)) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function findBalancedJsonEnd(text: string, startIndex: number): number {
+  const opener = text[startIndex];
+  if (opener !== "{" && opener !== "[") return -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = startIndex; index < text.length; index += 1) {
+    const ch = text[index];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      depth += 1;
+    } else if (ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        return index;
+      }
+      if (depth < 0) {
+        return -1;
+      }
+    }
+  }
+  return -1;
+}
+
+function redactPlainTextSegment(input: string): RedactTextResult {
   if (input.length === 0) {
     return { text: input, redactedCount: 0 };
   }
@@ -126,15 +186,6 @@ export function redactSensitiveText(input: string): RedactTextResult {
       if (doubleQuoted !== undefined) return `${prefix}"${REDACTED_MARKER}"`;
       if (singleQuoted !== undefined) return `${prefix}'${REDACTED_MARKER}'`;
       return `${prefix}${REDACTED_MARKER}`;
-    },
-  );
-
-  text = text.replace(
-    LINE_HEADER_SECRET_PATTERN,
-    (match, header: string, sep: string, value: string) => {
-      if (isAlreadyRedacted(value)) return match;
-      redactedCount += 1;
-      return `${header}${sep}${REDACTED_MARKER}`;
     },
   );
 
@@ -185,8 +236,126 @@ export function redactSensitiveText(input: string): RedactTextResult {
   return { text, redactedCount };
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function tryRedactWholeJsonString(input: string, depth: number): RedactTextResult | null {
+  if (depth >= MAX_JSON_REDACT_DEPTH) return null;
+  const trimmed = input.trim();
+  const parsed = tryParseJsonContainer(trimmed);
+  if (!parsed) return null;
+  const redacted = redactJsonValueInternal(parsed, undefined, depth + 1);
+  if (redacted.redactedCount === 0) {
+    return { text: input, redactedCount: 0 };
+  }
+  const leadingEnd = input.indexOf(trimmed);
+  const leading = leadingEnd > 0 ? input.slice(0, leadingEnd) : "";
+  const trailing = input.slice(leadingEnd + trimmed.length);
+  return {
+    text: `${leading}${JSON.stringify(redacted.value)}${trailing}`,
+    redactedCount: redacted.redactedCount,
+  };
+}
+
+function redactLineWithEmbeddedJson(line: string, depth: number): RedactTextResult {
+  if (line.length === 0) {
+    return { text: line, redactedCount: 0 };
+  }
+
+  const wholeJsonResult = tryRedactWholeJsonString(line, depth);
+  if (wholeJsonResult) {
+    return wholeJsonResult;
+  }
+
+  if (
+    depth < MAX_JSON_REDACT_DEPTH &&
+    line.length <= MAX_EMBEDDED_JSON_SCAN_LENGTH &&
+    (line.includes("{") || line.includes("["))
+  ) {
+    let output = "";
+    let redactedCount = 0;
+    let segmentStart = 0;
+    let candidatesChecked = 0;
+    let matchedAny = false;
+
+    for (let index = 0; index < line.length; ) {
+      const ch = line[index];
+      if (ch !== "{" && ch !== "[") {
+        index += 1;
+        continue;
+      }
+
+      if (HEADER_KEYWORD_PREFIX_PATTERN.test(line.slice(segmentStart, index))) {
+        break;
+      }
+
+      candidatesChecked += 1;
+      if (candidatesChecked > MAX_EMBEDDED_JSON_CANDIDATES) {
+        break;
+      }
+
+      const endIndex = findBalancedJsonEnd(line, index);
+      if (endIndex !== -1) {
+        const candidate = line.slice(index, endIndex + 1);
+        const parsed = tryParseJsonContainer(candidate);
+        if (parsed !== null) {
+          const prefixResult = redactPlainTextSegment(line.slice(segmentStart, index));
+          const jsonResult = redactJsonValueInternal(parsed, undefined, depth + 1);
+          output += prefixResult.text;
+          output += jsonResult.redactedCount > 0 ? JSON.stringify(jsonResult.value) : candidate;
+          redactedCount += prefixResult.redactedCount + jsonResult.redactedCount;
+          segmentStart = endIndex + 1;
+          index = endIndex + 1;
+          matchedAny = true;
+          continue;
+        }
+      }
+
+      index += 1;
+    }
+
+    if (matchedAny) {
+      const tailResult = redactPlainTextSegment(line.slice(segmentStart));
+      output += tailResult.text;
+      redactedCount += tailResult.redactedCount;
+      return { text: output, redactedCount };
+    }
+  }
+
+  return redactPlainTextSegment(line);
+}
+
+function redactSensitiveTextInternal(input: string, depth: number): RedactTextResult {
+  if (input.length === 0) {
+    return { text: input, redactedCount: 0 };
+  }
+
+  const wholeJsonResult = tryRedactWholeJsonString(input, depth);
+  if (wholeJsonResult) {
+    return wholeJsonResult;
+  }
+
+  let redactedCount = 0;
+  const afterPem = input.replace(PEM_PRIVATE_KEY_PATTERN, () => {
+    redactedCount += 1;
+    return REDACTED_MARKER;
+  });
+
+  const parts = afterPem.split(/(\r?\n)/);
+  let output = "";
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index] ?? "";
+    if (index % 2 === 1) {
+      output += part;
+      continue;
+    }
+    const lineResult = redactLineWithEmbeddedJson(part, depth);
+    output += lineResult.text;
+    redactedCount += lineResult.redactedCount;
+  }
+
+  return { text: output, redactedCount };
+}
+
+export function redactSensitiveText(input: string): RedactTextResult {
+  return redactSensitiveTextInternal(input, 0);
 }
 
 function isMessageEntryObject(record: Record<string, unknown>): boolean {
@@ -258,7 +427,11 @@ function buildSecretKeySet(extra?: ReadonlySet<string>): ReadonlySet<string> {
   return merged;
 }
 
-export function redactJsonValue(value: unknown, options?: RedactJsonOptions): RedactJsonResult {
+function redactJsonValueInternal(
+  value: unknown,
+  options: RedactJsonOptions | undefined,
+  depth: number,
+): RedactJsonResult {
   const includeConversationText = options?.includeConversationText !== false;
   const secretKeys = buildSecretKeySet(options?.redactKeys);
   let redactedCount = 0;
@@ -266,7 +439,7 @@ export function redactJsonValue(value: unknown, options?: RedactJsonOptions): Re
 
   const walk = (current: unknown, inMessageContext: boolean): unknown => {
     if (typeof current === "string") {
-      const redacted = redactSensitiveText(current);
+      const redacted = redactSensitiveTextInternal(current, depth);
       redactedCount += redacted.redactedCount;
       return redacted.text;
     }
@@ -326,4 +499,8 @@ export function redactJsonValue(value: unknown, options?: RedactJsonOptions): Re
     value: walk(value, false),
     redactedCount,
   };
+}
+
+export function redactJsonValue(value: unknown, options?: RedactJsonOptions): RedactJsonResult {
+  return redactJsonValueInternal(value, options, 0);
 }

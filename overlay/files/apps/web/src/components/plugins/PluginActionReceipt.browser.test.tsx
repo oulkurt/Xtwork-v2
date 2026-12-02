@@ -116,7 +116,7 @@ it("renders app__prepare_feedback draft receipt with shield notice and navigates
     .element(screen.getByText("在模型渠道页保存后返回对话页，下拉列表仍显示旧模型。"))
     .toBeVisible();
   await expect
-    .element(screen.getByText("将脱敏附带当前对话（仅开发者可见）"))
+    .element(screen.getByText("已关联当前对话（提交时可手动勾选脱敏附带，仅开发者可见）"))
     .toBeVisible();
 
   await screen.getByRole("button", { name: "查看并提交反馈" }).click();
@@ -148,7 +148,7 @@ it("renders feature feedback draft receipt without session shield when attachSes
   await expect.element(screen.getByText("新功能请求")).toBeVisible();
   await expect.element(screen.getByText("已整理反馈草稿：支持批量导出已解决反馈")).toBeVisible();
   await expect
-    .element(screen.getByText("将脱敏附带当前对话（仅开发者可见）"))
+    .element(screen.getByText("已关联当前对话（提交时可手动勾选脱敏附带，仅开发者可见）"))
     .not.toBeInTheDocument();
 });
 

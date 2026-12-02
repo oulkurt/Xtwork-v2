@@ -71,6 +71,30 @@ describe("feedbackRedactor", () => {
     expect(parsedEmbedded).toEqual({ msg: "Cookie: [REDACTED]", ok: true });
   });
 
+  it("redacts inline quoted Cookie tails completely and preserves valid JSON for escaped-quote Cookies and mixed embedded JSON logs", () => {
+    const inlineQuotedCookie = 'req Cookie: a="1"; b=secret123; c=tail999';
+    const inlineResult = redactSensitiveText(inlineQuotedCookie);
+    expect(inlineResult.text).toBe("req Cookie: [REDACTED]");
+    expect(inlineResult.text).not.toContain("secret123");
+    expect(inlineResult.text).not.toContain("tail999");
+
+    const jsonQuotedCookie = '{"msg":"Cookie: a=\\"1\\"; b=secret123","ok":true}';
+    const jsonResult = redactSensitiveText(jsonQuotedCookie);
+    const parsedJson = JSON.parse(jsonResult.text) as { msg: string; ok: boolean };
+    expect(parsedJson).toEqual({ msg: "Cookie: [REDACTED]", ok: true });
+    expect(jsonResult.text).not.toContain("secret123");
+
+    const mixedLog = 'LOG payload={"msg":"Set-Cookie: sid=\\"abc\\"; secret=xyz999","ok":true}';
+    const mixedResult = redactSensitiveText(mixedLog);
+    expect(mixedResult.text.startsWith("LOG payload=")).toBe(true);
+    expect(mixedResult.text).not.toContain("xyz999");
+    const parsedMixed = JSON.parse(mixedResult.text.slice("LOG payload=".length)) as {
+      msg: string;
+      ok: boolean;
+    };
+    expect(parsedMixed).toEqual({ msg: "Set-Cookie: [REDACTED]", ok: true });
+  });
+
   it("redacts macOS, Linux, and Windows home directory user paths to ~", () => {
     const sample = [
       "mac=/Users/alice/.xtwork/config.json",

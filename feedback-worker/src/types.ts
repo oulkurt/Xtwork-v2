@@ -149,6 +149,7 @@ export type CachedBoardPayload = {
 export interface Env {
   FEEDBACK_KV: KVNamespace;
   FEEDBACK_R2: R2Bucket;
+  FEEDBACK_COORDINATOR?: DurableObjectNamespace;
   GITHUB_OWNER: string;
   GITHUB_REPO: string;
   PUBLIC_BASE_URL?: string;
@@ -165,6 +166,12 @@ export interface Env {
 }
 
 export type RateLimitAction = "feedback" | "replies" | "signoff" | "diagnostics" | "refresh";
+
+export type RateLimitBucketRequest = {
+  readonly key: string;
+  readonly limit: number;
+  readonly windowSeconds: number;
+};
 
 export type RateLimitDecision = {
   readonly allowed: boolean;
