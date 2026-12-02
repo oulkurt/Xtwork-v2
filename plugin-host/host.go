@@ -763,6 +763,7 @@ func (h *host) saveRegistryLocked() error {
 		SupersededPackageOps: slices.Clone(h.registry.SupersededPackageOps),
 		CommittedCleanups:    slices.Clone(h.registry.CommittedCleanups),
 		PendingCleanups:      slices.Clone(h.registry.PendingCleanups),
+		PendingQuarantines:   slices.Clone(h.registry.PendingQuarantines),
 	}
 	for _, p := range h.plugins {
 		next.Plugins[p.manifest.ID] = registryRecord{
@@ -2029,10 +2030,12 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	h.mu.Lock()
 	committedDataOps := h.committedDataOpsLocked(superseded)
 	schedHandle := p.schedule
+	storageHandle := p.storage
 	h.mu.Unlock()
 	restoredRetainedData, restoreErr := h.restoreRetainedDataBeforeExpose(superseded, committedDataOps)
 	if restoredRetainedData {
 		schedHandle.invalidateCache()
+		storageHandle.invalidateCache()
 	}
 	if restoreErr != nil {
 		return nil, failure(protocol.CodeInternalError, "reload_data_restore_failed")

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"sync"
 
 	"github.com/oulkurt/Xtwork-v2/plugin-host/internal/protocol"
 )
@@ -18,8 +19,18 @@ const storageQuota = 16 << 20
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 
 type pluginStorage struct {
+	mu       sync.Mutex
 	filename string
 	values   map[string]json.RawMessage
+}
+
+func (s *pluginStorage) invalidateCache() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.values = nil
+	s.mu.Unlock()
 }
 
 func (s *pluginStorage) load() error {
@@ -79,6 +90,8 @@ func stringArg(data json.RawMessage) (string, bool) {
 
 func validKey(s string) bool { return len(s) > 0 && len(s) <= 200 && keyPattern.MatchString(s) }
 func (s *pluginStorage) call(method string, params jsontext.Value) (jsontext.Value, *protocol.Error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	min, max := 1, 1
 	if method == "set" {
 		min, max = 2, 2
@@ -126,8 +139,6 @@ func (s *pluginStorage) call(method string, params jsontext.Value) (jsontext.Val
 		}
 		return resultJSON(nil)
 	case "getMany":
-		// 只回答 keys 的一个前缀：编码后的整个数组（含方括号与逗号）不超过 PluginPayloadLimit。
-		// 单个值最多 256 KiB，所以 keys 非空时至少回答一项；插件进程用剩余的键继续请求。
 		var page bytes.Buffer
 		page.WriteByte('[')
 		for i, k := range keys {
