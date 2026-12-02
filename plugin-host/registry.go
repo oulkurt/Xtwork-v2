@@ -264,10 +264,7 @@ func hashDir(root string) (string, error) {
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
-		if relSlash == stageIdentityFile {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
+		if relSlash == stageIdentityFile && !d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
@@ -447,13 +444,19 @@ func saveRegistry(dataDir string, reg registryFile) error {
 	return err
 }
 
+var (
+	platformKernelDirIdentity func(path string, info os.FileInfo) (string, bool)
+	platformMatchKernelDirID  func(path string, info os.FileInfo, expected string) bool
+	platformVolumeFSName      func(path string) string
+)
+
 func writeStageIdentity(dir string) (string, error) {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", err
 	}
 	token := hex.EncodeToString(buf[:])
-	dst, err := os.OpenFile(filepath.Join(dir, stageIdentityFile), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	dst, err := os.OpenFile(filepath.Join(dir, stageIdentityFile), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", err
 	}
@@ -473,6 +476,16 @@ func writeStageIdentity(dir string) (string, error) {
 		return "", closeErr
 	}
 	return "tok:" + token, nil
+}
+
+func clearStageIdentity(dir, expectedIdentity string) {
+	if dir == "" || !strings.HasPrefix(expectedIdentity, "tok:") {
+		return
+	}
+	tokPart, _, _ := strings.Cut(expectedIdentity, "@")
+	if tok, ok := readStageIdentity(dir); ok && tok == tokPart {
+		_ = os.Remove(filepath.Join(dir, stageIdentityFile))
+	}
 }
 
 func readStageIdentity(dir string) (string, bool) {
@@ -557,6 +570,27 @@ func unixDirIdentity(info os.FileInfo) (string, bool) {
 	return fmt.Sprintf("unix:%v:%v:%o", dev.Interface(), ino.Interface(), info.Mode().Perm()), true
 }
 
+func kernelDirIdentity(path string, info os.FileInfo) (string, bool) {
+	if id, ok := unixDirIdentity(info); ok {
+		return id, true
+	}
+	if platformKernelDirIdentity != nil {
+		return platformKernelDirIdentity(path, info)
+	}
+	return "", false
+}
+
+func sameKernelIdentity(path string, info os.FileInfo, expected string) bool {
+	if strings.HasPrefix(expected, "unix:") {
+		id, ok := unixDirIdentity(info)
+		return ok && id == expected
+	}
+	if strings.HasPrefix(expected, "winid128:") || strings.HasPrefix(expected, "winid:") {
+		return platformMatchKernelDirID != nil && platformMatchKernelDirID(path, info, expected)
+	}
+	return false
+}
+
 func dirIdentity(path string) (string, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -566,10 +600,13 @@ func dirIdentity(path string) (string, error) {
 		return "", errors.New("not a directory")
 	}
 	if tok, ok := readStageIdentity(path); ok {
+		if kid, kok := kernelDirIdentity(path, info); kok {
+			return tok + "@" + kid, nil
+		}
 		return tok, nil
 	}
-	if id, ok := unixDirIdentity(info); ok {
-		return id, nil
+	if kid, kok := kernelDirIdentity(path, info); kok {
+		return kid, nil
 	}
 	return "", nil
 }
@@ -583,12 +620,18 @@ func sameStagedIdentity(path, expectedIdentity string) bool {
 		return false
 	}
 	if strings.HasPrefix(expectedIdentity, "tok:") {
+		tokPart, kernelPart, hasKernel := strings.Cut(expectedIdentity, "@")
 		tok, ok := readStageIdentity(path)
-		return ok && tok == expectedIdentity
+		if !ok || tok != tokPart {
+			return false
+		}
+		if hasKernel {
+			return sameKernelIdentity(path, info, kernelPart)
+		}
+		return true
 	}
-	if strings.HasPrefix(expectedIdentity, "unix:") {
-		id, ok := unixDirIdentity(info)
-		return ok && id == expectedIdentity
+	if strings.HasPrefix(expectedIdentity, "unix:") || strings.HasPrefix(expectedIdentity, "winid128:") || strings.HasPrefix(expectedIdentity, "winid:") {
+		return sameKernelIdentity(path, info, expectedIdentity)
 	}
 	if strings.HasPrefix(expectedIdentity, "stat:") {
 		return statDirIdentity(info) == expectedIdentity
@@ -1125,6 +1168,9 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 					continue
 				}
 				if removeLifecycleTx(dataDir, tx.OpID) == nil {
+					if tx.Kind == "install" || tx.Kind == "reload" {
+						clearStageIdentity(tx.TargetDir, tx.StagedIdentity)
+					}
 					if reg.LastCommittedOp == tx.OpID {
 						reg.LastCommittedOp = ""
 						regDirty = true
@@ -1501,7 +1547,7 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 		_ = saveRegistry(dataDir, *reg)
 	}
 
-	if syncDir(installedDir) == nil {
+	if !walScanFailed && syncDir(installedDir) == nil {
 		if entries, err := os.ReadDir(installedDir); err == nil {
 			for _, entry := range entries {
 				fullPath := filepath.Clean(filepath.Join(installedDir, entry.Name()))
@@ -1511,7 +1557,7 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 			}
 		}
 	}
-	if syncDir(dataDir) == nil {
+	if !walScanFailed && syncDir(dataDir) == nil {
 		if entries, err := os.ReadDir(dataDir); err == nil {
 			for _, entry := range entries {
 				name := entry.Name()
@@ -1634,11 +1680,15 @@ func stageAndValidatePlugin(sourceDir, installedDir string) (string, plugins.Man
 			}
 			return fs.SkipAll
 		}
-		if filepath.ToSlash(rel) == stageIdentityFile {
-			if d.IsDir() {
-				return fs.SkipDir
+		relSlash := filepath.ToSlash(rel)
+		if strings.EqualFold(relSlash, stageIdentityFile) {
+			if relSlash == stageIdentityFile && !d.IsDir() {
+				return nil
 			}
-			return nil
+			stageProblem = &plugins.DiagnosticError{
+				Diagnostics: []plugins.Diagnostic{{File: relSlash, Message: "Reserved host metadata filename is not allowed."}},
+			}
+			return fs.SkipAll
 		}
 		dstPath := filepath.Join(stagingDir, rel)
 		if d.IsDir() {

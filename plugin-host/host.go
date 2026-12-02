@@ -1815,6 +1815,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		if durable && syncDir(h.installedDir) == nil {
 			removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false, committedDataOps)
 			if removeLifecycleTx(h.dataDir, opID) == nil {
+				clearStageIdentity(targetDir, stagedID)
 				removedOps = append(removedOps, opID)
 			}
 			h.finishCommittedLifecycle(removedOps, doneTrash)
@@ -1880,6 +1881,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	if durable && syncDir(h.installedDir) == nil {
 		removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false, committedDataOps)
 		if removeLifecycleTx(h.dataDir, opID) == nil {
+			clearStageIdentity(targetDir, stagedID)
 			removedOps = append(removedOps, opID)
 		}
 		h.finishCommittedLifecycle(removedOps, doneTrash)
@@ -2056,6 +2058,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		if durable && syncDir(h.installedDir) == nil {
 			removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false, committedDataOps)
 			if removeLifecycleTx(h.dataDir, opID) == nil {
+				clearStageIdentity(installDir, stagedID)
 				removedOps = append(removedOps, opID)
 			}
 			if swap.hadTarget && swap.commit() == nil {
@@ -2296,6 +2299,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	if durable && syncDir(h.installedDir) == nil {
 		removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false, committedDataOps)
 		if removeLifecycleTx(h.dataDir, opID) == nil {
+			clearStageIdentity(installDir, stagedID)
 			removedOps = append(removedOps, opID)
 		}
 		commitErr := swap.commit()

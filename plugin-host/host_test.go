@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oulkurt/Xtwork-v2/plugin-host/internal/plugins"
 	"github.com/oulkurt/Xtwork-v2/plugin-host/internal/protocol"
 )
 
@@ -5040,28 +5041,160 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 
 	if runtime.GOOS == "windows" {
 		jBase := t.TempDir()
-		jTarget := filepath.Join(jBase, "real-data")
-		if err := os.MkdirAll(jTarget, 0o700); err != nil {
+		jFS := ""
+		if platformVolumeFSName != nil {
+			jFS = platformVolumeFSName(jBase)
+		}
+		if strings.EqualFold(jFS, "NTFS") || strings.EqualFold(jFS, "ReFS") {
+			jTarget := filepath.Join(jBase, "real-data")
+			if err := os.MkdirAll(jTarget, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			jLink := filepath.Join(jBase, "data-junction")
+			if out, jErr := exec.Command("cmd", "/c", "mklink", "/J", jLink, jTarget).CombinedOutput(); jErr != nil {
+				t.Fatalf("expected mklink /J to create Windows junction on %s: %v (%s)", jFS, jErr, string(out))
+			}
+			if err := ensureDirDurable(filepath.Join(jLink, "installed")); err != nil {
+				t.Fatalf("expected ensureDirDurable under valid Windows junction to succeed, err=%v", err)
+			}
+			if err := os.RemoveAll(jTarget); err != nil {
+				t.Fatal(err)
+			}
+			if err := ensureDirDurable(jLink); err == nil {
+				t.Fatal("expected ensureDirDurable on dangling Windows junction to fail")
+			}
+			if err := ensureDirDurable(filepath.Join(jLink, "installed")); err == nil {
+				t.Fatal("expected ensureDirDurable under dangling Windows junction to fail")
+			}
+			if _, lerr := os.Lstat(jLink); lerr != nil {
+				t.Fatalf("expected dangling Windows junction preserved after ensureDirDurable failure, err=%v", lerr)
+			}
+		}
+	}
+
+	cmPlugins := t.TempDir()
+	cmData := t.TempDir()
+	cmInstalled := filepath.Join(cmData, "installed")
+	if err := os.MkdirAll(cmInstalled, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmOrig := makeSrc("r30copymarker", "1.0.0", []string{})
+	if _, err := writeStageIdentity(cmOrig); err != nil {
+		t.Fatal(err)
+	}
+	cmOrigID, err := dirIdentity(cmOrig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cmOrigID, "@") {
+		cmFP, err := hashDir(cmOrig)
+		if err != nil {
 			t.Fatal(err)
 		}
-		jLink := filepath.Join(jBase, "data-junction")
-		if out, jErr := exec.Command("cmd", "/c", "mklink", "/J", jLink, jTarget).CombinedOutput(); jErr != nil {
-			t.Fatalf("expected mklink /J to create Windows junction: %v (%s)", jErr, string(out))
-		}
-		if err := ensureDirDurable(filepath.Join(jLink, "installed")); err != nil {
-			t.Fatalf("expected ensureDirDurable under valid Windows junction to succeed, err=%v", err)
-		}
-		if err := os.RemoveAll(jTarget); err != nil {
+		cmTokRaw, err := os.ReadFile(filepath.Join(cmOrig, stageIdentityFile))
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := ensureDirDurable(jLink); err == nil {
-			t.Fatal("expected ensureDirDurable on dangling Windows junction to fail")
+		cmCopy := makeSrc("r30copymarker", "1.0.0", []string{})
+		if err := os.WriteFile(filepath.Join(cmCopy, stageIdentityFile), cmTokRaw, 0o600); err != nil {
+			t.Fatal(err)
 		}
-		if err := ensureDirDurable(filepath.Join(jLink, "installed")); err == nil {
-			t.Fatal("expected ensureDirDurable under dangling Windows junction to fail")
+		cmTarget := filepath.Join(cmInstalled, "r30copymarker")
+		if err := os.Rename(cmCopy, cmTarget); err != nil {
+			t.Fatal(err)
 		}
-		if _, lerr := os.Lstat(jLink); lerr != nil {
-			t.Fatalf("expected dangling Windows junction preserved after ensureDirDurable failure, err=%v", lerr)
+		if err := saveRegistry(cmData, registryFile{
+			Plugins: map[string]registryRecord{
+				"r30copymarker": {
+					PluginID:            "r30copymarker",
+					Source:              "local",
+					Enabled:             true,
+					Revision:            1,
+					GrantedCapabilities: []string{},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeLifecycleTx(cmData, lifecycleTx{
+			OpID:              newOpID(),
+			Kind:              "reload",
+			PluginID:          "r30copymarker",
+			TargetDir:         cmTarget,
+			StagedFingerprint: cmFP,
+			StagedIdentity:    cmOrigID,
+			NoBackup:          true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cmh, err := newHost(cmPlugins, cmData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cmh.close()
+		cmh.mu.Lock()
+		cmLoaded := cmh.findFunctionalLocked("r30copymarker") != nil
+		cmh.mu.Unlock()
+		if !cmLoaded {
+			t.Fatal("expected user-restored full copy carrying .xtwork-stage-id preserved on composite kernel-ID volume")
+		}
+	}
+
+	ciSrc := makeSrc("r30caseid", "1.0.0", []string{})
+	if err := os.WriteFile(filepath.Join(ciSrc, ".XTWORK-STAGE-ID"), []byte("user"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ciErr := stageAndValidatePlugin(ciSrc, t.TempDir()); ciErr == nil || ciErr.Code != protocol.CodePluginManifestInvalid {
+		t.Fatalf("expected case-variant .XTWORK-STAGE-ID rejected during staging, got=%+v", ciErr)
+	}
+
+	qDir := makeSrc("r30quota", "1.0.0", []string{})
+	for i := 0; i < 510; i++ {
+		if err := os.WriteFile(filepath.Join(qDir, fmt.Sprintf("f%03d.txt", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := writeStageIdentity(qDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Validate(os.DirFS(qDir)); err != nil {
+		t.Fatalf("expected 512-file plugin plus .xtwork-stage-id to pass plugins.Validate, err=%v", err)
+	}
+
+	if canChmod {
+		wsPlugins := t.TempDir()
+		wsData := t.TempDir()
+		wsInstalled := filepath.Join(wsData, "installed")
+		if err := os.MkdirAll(wsInstalled, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wsStaging := filepath.Join(wsInstalled, ".staging-keep-on-wal-err")
+		if err := os.MkdirAll(wsStaging, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wsOp := newOpID()
+		if err := writeLifecycleTx(wsData, lifecycleTx{
+			OpID:       wsOp,
+			Kind:       "install",
+			PluginID:   "r30walsweep",
+			StagingDir: wsStaging,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wsWal := lifecycleTxPath(wsData, wsOp)
+		if err := os.Chmod(wsWal, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(wsWal, 0o600)
+		})
+		wsh, err := newHost(wsPlugins, wsData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wsh.close()
+		if _, statErr := os.Lstat(wsStaging); statErr != nil {
+			t.Fatalf("expected .staging-* preserved when walScanFailed is true, err=%v", statErr)
 		}
 	}
 }

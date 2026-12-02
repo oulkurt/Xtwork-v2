@@ -186,6 +186,9 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 			problems.add(name, "", "Only regular files are allowed.")
 			return nil
 		}
+		if name == ".xtwork-stage-id" {
+			return nil
+		}
 		count++
 		total += info.Size()
 		return nil
