@@ -73,6 +73,20 @@ XTWORK_MODEL_UPSTREAM_MODEL=auto/deepseek-v4.1-flash \
   "$resources/plugin-host/xtwork-plugin-host"
 ```
 
+## 意见箱与反馈通道
+
+「设置 → 意见箱」（`/settings/feedback`）在普通模式与开发者模式下均开放（架构与隐私边界见 [ADR-016](decisions/016-feedback-channel.md)）：
+
+- **桌面入口与交互**：提供四列看板/列表视图、周/月/全量贡献榜、详情回复、创作者验收签收条码章、版本更新日志与提交弹窗；对话页同时接入三处快捷入口——Agent 调用 `app__prepare_feedback` 生成的 `PluginActionReceipt` 草稿回执卡片、对话错误横幅的「反馈此问题」按钮，以及会话操作菜单/侧栏右键菜单的「反馈此对话」。
+- **本机服务与环境变量**：T3 服务端经 `XtworkFeedbackService` 与 `/api/xtwork/feedback/*` 维护本机 `<数据目录>/feedback-profile.json`（32 位 `installId`、昵称与本地提交缓存），并优先复用已登录的企业微信成员实名；中转地址默认读取 `overlay/brand/brand.json` 的 `https://feedback.skykale.cn`，开发或自托管环境可通过 `XTWORK_FEEDBACK_API_URL` 与 `XTWORK_FEEDBACK_REPOSITORY` 覆盖。中转服务离线时自动退回本地视图并提供预填 GitHub Issue 直链。
+- **中转服务部署（`feedback-worker/`）**：基于 Cloudflare Workers + `FEEDBACK_KV` + `FEEDBACK_R2`，以 `oulkurt/Xtwork-v2-feedback` GitHub Issues 为公开真值源；公开截图放在 R2 `media/` 前缀，脱敏会话诊断包（`<= 8 MiB` gzip）独立写入 `private-diagnostics/<diagnosticId>.json.gz`（无 HTTP 读取端点，通过 R2 30 天生命周期规则自动过期）。部署步骤见 [feedback-worker 说明](../feedback-worker/README.md)。
+- **维护者离线拉取诊断包**：配置 R2 凭据（`R2_ACCOUNT_ID`、`R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`）后，在仓库根目录运行：
+
+```sh
+node scripts/fetch-diag.mjs <diagnosticId> --summary
+node scripts/fetch-diag.mjs <diagnosticId> --out /tmp/diag-case
+```
+
 ## 更新与遥测
 
 桌面构建使用旧 R2 域名的独立前缀 `https://xiaotongwork.skykale.cn/xtwork-v2/updates`。启用签名更新时，mygo 从 `update-darwin-arm64.json` 检查版本并校验更新包签名。开发包省略签名对时，更新在设置中显示为不可用。
