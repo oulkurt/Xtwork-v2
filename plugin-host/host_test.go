@@ -5187,8 +5187,9 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		ltOp := newOpID()
 		if err := writeLifecycleTx(ltData, lifecycleTx{
-			OpID:              newOpID(),
+			OpID:              ltOp,
 			Kind:              "reload",
 			PluginID:          "r31legacytok",
 			TargetDir:         ltTarget,
@@ -5202,15 +5203,33 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer lth.close()
 		lth.mu.Lock()
 		ltLoaded := lth.findFunctionalLocked("r31legacytok") != nil
 		lth.mu.Unlock()
+		lth.close()
 		if ltLoaded {
 			t.Fatal("expected legacy plain tok: WAL on kernel-ID volume to block loading via skipLocalIDs")
 		}
 		if _, statErr := os.Lstat(ltTarget); statErr != nil {
 			t.Fatalf("expected legacy plain tok: WAL on kernel-ID volume NOT to delete target directory, err=%v", statErr)
+		}
+		if _, statErr := os.Lstat(lifecycleTxPath(ltData, ltOp)); statErr != nil {
+			t.Fatalf("expected legacy plain tok: WAL on kernel-ID volume retained on disk, err=%v", statErr)
+		}
+		lth2, err := newHost(ltPlugins, ltData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lth2.close()
+		lth2.mu.Lock()
+		ltLoaded2 := lth2.findFunctionalLocked("r31legacytok") != nil
+		lth2.mu.Unlock()
+		if ltLoaded2 {
+			t.Fatal("expected legacy plain tok: WAL to keep blocking load on second startup")
+		}
+		clearStageIdentity(ltTarget, ltTok)
+		if _, statErr := os.Lstat(filepath.Join(ltTarget, stageIdentityFile)); statErr != nil {
+			t.Fatalf("expected clearStageIdentity NOT to remove marker for legacy plain tok: on kernel-ID volume, err=%v", statErr)
 		}
 	}
 
@@ -5241,7 +5260,33 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		t.Fatal("expected invalid/oversized .xtwork-stage-id NOT to be exempted from plugins.Validate quota")
 	}
 
-	if canChmod {
+	qbDir := makeSrc("r32bytequota", "1.0.0", []string{})
+	qbBaseSize := int64(0)
+	if entries, err := os.ReadDir(qbDir); err == nil {
+		for _, entry := range entries {
+			if info, infoErr := entry.Info(); infoErr == nil {
+				qbBaseSize += info.Size()
+			}
+		}
+	}
+	padSize := (16 << 20) - qbBaseSize
+	if err := os.WriteFile(filepath.Join(qbDir, "pad.bin"), make([]byte, padSize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeStageIdentity(qbDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Validate(os.DirFS(qbDir)); err != nil {
+		t.Fatalf("expected exact 16 MiB plugin plus valid 32-byte hex .xtwork-stage-id to pass plugins.Validate, err=%v", err)
+	}
+	if err := os.WriteFile(filepath.Join(qbDir, stageIdentityFile), []byte("invalid-stage-marker-exceeding-16mib"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Validate(os.DirFS(qbDir)); err == nil {
+		t.Fatal("expected invalid .xtwork-stage-id exceeding 16 MiB byte quota to fail plugins.Validate")
+	}
+
+	if runtime.GOOS != "windows" {
 		chPlugins := t.TempDir()
 		chData := t.TempDir()
 		chInstalled := filepath.Join(chData, "installed")
@@ -5252,6 +5297,12 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		chTarget := filepath.Join(chInstalled, "r31chmodreload")
 		if err := os.Rename(chSrc, chTarget); err != nil {
 			t.Fatal(err)
+		}
+		if err := os.Chmod(chTarget, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Lstat(chTarget); err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("expected initial chTarget perm 0o700, info=%v err=%v", info, err)
 		}
 		if _, err := writeStageIdentity(chTarget); err != nil {
 			t.Fatal(err)
@@ -5291,6 +5342,9 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if err := os.Chmod(chTarget, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if info, err := os.Lstat(chTarget); err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("expected changed chTarget perm 0o755, info=%v err=%v", info, err)
+		}
 		chh, err := newHost(chPlugins, chData, "", "UTC")
 		if err != nil {
 			t.Fatal(err)
@@ -5300,10 +5354,81 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		chLoaded := chh.findFunctionalLocked("r31chmodreload") != nil
 		chh.mu.Unlock()
 		if chLoaded {
-			t.Fatal("expected uncommitted noBackup reload after chmod 0o755 to be rolled back and NOT loaded")
+			t.Fatal("expected uncommitted noBackup reload after chmod 0o700->0o755 to be rolled back and NOT loaded")
 		}
 		if _, statErr := os.Lstat(chTarget); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("expected uncommitted noBackup reload target removed after chmod 0o755, statErr=%v", statErr)
+			t.Fatalf("expected uncommitted noBackup reload target removed after chmod 0o700->0o755, statErr=%v", statErr)
+		}
+	}
+
+	if canChmod {
+		umPlugins := t.TempDir()
+		umData := t.TempDir()
+		umInstalled := filepath.Join(umData, "installed")
+		if err := os.MkdirAll(umInstalled, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		umSrc := makeSrc("r32unreadablemarker", "2.0.0", []string{})
+		umTarget := filepath.Join(umInstalled, "r32unreadablemarker")
+		if err := os.Rename(umSrc, umTarget); err != nil {
+			t.Fatal(err)
+		}
+		umTok, err := writeStageIdentity(umTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		umFP, err := hashDir(umTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := saveRegistry(umData, registryFile{
+			Plugins: map[string]registryRecord{
+				"r32unreadablemarker": {
+					PluginID:            "r32unreadablemarker",
+					Source:              "local",
+					Enabled:             true,
+					Revision:            1,
+					GrantedCapabilities: []string{},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		umOp := newOpID()
+		if err := writeLifecycleTx(umData, lifecycleTx{
+			OpID:              umOp,
+			Kind:              "reload",
+			PluginID:          "r32unreadablemarker",
+			TargetDir:         umTarget,
+			StagedFingerprint: umFP,
+			StagedIdentity:    umTok,
+			NoBackup:          true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		umMarkerPath := filepath.Join(umTarget, stageIdentityFile)
+		if err := os.Chmod(umMarkerPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(umMarkerPath, 0o600)
+		})
+		umh, err := newHost(umPlugins, umData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		umh.mu.Lock()
+		umLoaded := umh.findFunctionalLocked("r32unreadablemarker") != nil
+		umh.mu.Unlock()
+		umh.close()
+		if umLoaded {
+			t.Fatal("expected uncommitted reload with unreadable .xtwork-stage-id NOT to load")
+		}
+		if _, statErr := os.Lstat(lifecycleTxPath(umData, umOp)); statErr != nil {
+			t.Fatalf("expected WAL retained when .xtwork-stage-id is unreadable, err=%v", statErr)
+		}
+		if err := os.Chmod(umMarkerPath, 0o600); err != nil {
+			t.Fatal(err)
 		}
 
 		wsPlugins := t.TempDir()

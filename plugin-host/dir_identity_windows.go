@@ -29,26 +29,32 @@ func init() {
 }
 
 func windowsExtendedPath(path string) string {
-	clean := filepath.Clean(path)
-	if strings.HasPrefix(clean, `\\?\`) || strings.HasPrefix(clean, `\\.\`) {
-		return clean
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+		return path
 	}
-	if !filepath.IsAbs(clean) {
-		if abs, err := filepath.Abs(clean); err == nil {
-			clean = abs
+	full, err := syscall.FullPath(path)
+	if err != nil {
+		full = filepath.Clean(path)
+		if !filepath.IsAbs(full) {
+			if abs, absErr := filepath.Abs(full); absErr == nil {
+				full = abs
+			}
 		}
 	}
-	if strings.HasPrefix(clean, `\\`) {
-		return `\\?\UNC\` + clean[2:]
+	if strings.HasPrefix(full, `\\?\`) || strings.HasPrefix(full, `\\.\`) {
+		return full
 	}
-	if len(clean) >= 3 && clean[1] == ':' && clean[2] == '\\' {
-		return `\\?\` + clean
+	if strings.HasPrefix(full, `\\`) {
+		return `\\?\UNC\` + full[2:]
 	}
-	return clean
+	if len(full) >= 3 && full[1] == ':' && full[2] == '\\' {
+		return `\\?\` + full
+	}
+	return full
 }
 
-func openWindowsDirHandle(path string) (syscall.Handle, error) {
-	p, err := syscall.UTF16PtrFromString(windowsExtendedPath(path))
+func openWindowsDirHandleRaw(path string) (syscall.Handle, error) {
+	p, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return 0, err
 	}
@@ -61,6 +67,15 @@ func openWindowsDirHandle(path string) (syscall.Handle, error) {
 		syscall.FILE_FLAG_BACKUP_SEMANTICS|syscall.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,
 	)
+}
+
+func openWindowsDirHandle(path string) (syscall.Handle, error) {
+	if len(path) < 248 {
+		if h, err := openWindowsDirHandleRaw(path); err == nil {
+			return h, nil
+		}
+	}
+	return openWindowsDirHandleRaw(windowsExtendedPath(path))
 }
 
 func windowsVolumeFSName(h syscall.Handle) string {

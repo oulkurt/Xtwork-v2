@@ -482,26 +482,54 @@ func clearStageIdentity(dir, expectedIdentity string) {
 	if dir == "" || !strings.HasPrefix(expectedIdentity, "tok:") {
 		return
 	}
+	if plainTokenOnKernelIDVolume(dir, expectedIdentity) {
+		return
+	}
 	if sameStagedIdentity(dir, expectedIdentity) {
 		_ = os.Remove(filepath.Join(dir, stageIdentityFile))
 	}
 }
 
-func readStageIdentity(dir string) (string, bool) {
+func readStageIdentityErr(dir string) (string, bool, error) {
 	p := filepath.Join(dir, stageIdentityFile)
 	info, err := os.Lstat(p)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 128 {
-		return "", false
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 128 {
+		return "", false, nil
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
-		return "", false
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
 	}
 	tok := strings.TrimSpace(string(raw))
 	if tok == "" {
+		return "", false, nil
+	}
+	return "tok:" + tok, true, nil
+}
+
+func readStageIdentity(dir string) (string, bool) {
+	tok, ok, err := readStageIdentityErr(dir)
+	if err != nil {
 		return "", false
 	}
-	return "tok:" + tok, true
+	return tok, ok
+}
+
+func stageIdentityBlocked(path, expectedIdentity string) bool {
+	if path == "" || !strings.HasPrefix(expectedIdentity, "tok:") {
+		return false
+	}
+	_, _, err := readStageIdentityErr(path)
+	return err != nil
 }
 
 func stagingStillPresent(tx lifecycleTx) (bool, error) {
@@ -682,6 +710,9 @@ func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 			return true, false
 		}
 		if tx.TargetDir != "" && (tx.StagedIdentity != "" || tx.NoBackup) {
+			if stageIdentityBlocked(tx.TargetDir, tx.StagedIdentity) {
+				return false, true
+			}
 			if plainTokenOnKernelIDVolume(tx.TargetDir, tx.StagedIdentity) {
 				if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
 					return false, true
@@ -1280,8 +1311,10 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 						if !plainTokenOnKernelIDVolume(tx.TargetDir, tx.StagedIdentity) && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 							done = removePluginDirAtomic(installedDir, tx.TargetDir, tx.OpID) == nil
 						}
-					} else if _, existsInReg := reg.Plugins[tx.PluginID]; !existsInReg {
-						done = removePluginDirAtomic(installedDir, tx.TargetDir, tx.OpID) == nil
+					} else if tx.StagedIdentity == "" {
+						if _, existsInReg := reg.Plugins[tx.PluginID]; !existsInReg {
+							done = removePluginDirAtomic(installedDir, tx.TargetDir, tx.OpID) == nil
+						}
 					}
 				}
 				if done {
@@ -1378,13 +1411,19 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 		case "install":
 			if tx.TargetDir != "" {
 				if _, statErr := os.Lstat(tx.TargetDir); statErr == nil {
-					if tx.StagedFingerprint != "" {
+					if stageIdentityBlocked(tx.TargetDir, tx.StagedIdentity) {
+						skipLocalIDs[tx.PluginID] = true
+					} else if tx.StagedFingerprint != "" {
 						if matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 							skipLocalIDs[tx.PluginID] = true
 						} else if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
 							skipLocalIDs[tx.PluginID] = true
 						}
-					} else if _, existsInReg := reg.Plugins[tx.PluginID]; !existsInReg {
+					} else if tx.StagedIdentity == "" {
+						if _, existsInReg := reg.Plugins[tx.PluginID]; !existsInReg {
+							skipLocalIDs[tx.PluginID] = true
+						}
+					} else if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
 						skipLocalIDs[tx.PluginID] = true
 					}
 				}
@@ -1399,7 +1438,9 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 							hasBackup = true
 						}
 					}
-					if (hasBackup || tx.StagedIdentity != "" || tx.NoBackup) && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+					if stageIdentityBlocked(tx.TargetDir, tx.StagedIdentity) {
+						skipLocalIDs[tx.PluginID] = true
+					} else if (hasBackup || tx.StagedIdentity != "" || tx.NoBackup) && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 						skipLocalIDs[tx.PluginID] = true
 					} else if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
 						skipLocalIDs[tx.PluginID] = true
