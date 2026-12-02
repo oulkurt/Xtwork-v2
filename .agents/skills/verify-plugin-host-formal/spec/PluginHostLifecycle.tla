@@ -258,6 +258,20 @@ SetEnabledApprove ==
        workerLeaked, invokedWhileUninstalled, invokedUnconfirmed, dirResurrected
      >>
 
+SetEnabledApproveWithoutFolder ==
+  /\ inHost
+  /\ opLock = "none"
+  /\ pendingCaps
+  /\ declaresFolder
+  /\ (~folderBound \/ ~grantedFolder)
+  /\ pendingCaps' = FALSE
+  /\ UNCHANGED <<
+       inHost, dirPresent, enabled, snapState, hasWorker, crashes,
+       declaresFolder, folderBound, grantedFolder, toolConfirm,
+       opLock, invPc, invCount, invCallApproved, relPc, relMode, uniPc,
+       workerLeaked, invokedWhileUninstalled, invokedUnconfirmed, dirResurrected
+     >>
+
 SetFolderClear ==
   /\ inHost
   /\ opLock = "none"
@@ -324,6 +338,7 @@ Next ==
   \/ SetEnabledFalse
   \/ SetEnabledTrue
   \/ SetEnabledApprove
+  \/ SetEnabledApproveWithoutFolder
   \/ SetFolderClear
   \/ SetFolderBind
   \/ EvictIdleWorker

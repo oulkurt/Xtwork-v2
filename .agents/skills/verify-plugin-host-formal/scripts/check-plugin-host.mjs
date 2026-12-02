@@ -8,11 +8,19 @@ const TLC_TOOL =
   "http:tla2tools[url=https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar,checksum=sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88]@1.7.4";
 const JAVA_TOOL = "java@temurin-25";
 
+const TLC_NON_INVARIANT_DIRECTIVE_RE =
+  /^(SPECIFICATION|INIT|NEXT|CONSTANTS?|PROPERTIES|PROPERTY|CONSTRAINTS?|ACTION_CONSTRAINTS?|VIEW|SYMMETRY|CHECK_DEADLOCK|ALIAS|POSTCONDITION|TYPE|TYPE_CONSTRAINT|TERMINAL)\b/;
+
 function parseArgs(argv) {
   const flags = {};
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token.startsWith("--")) {
+      const eqIdx = token.indexOf("=");
+      if (eqIdx !== -1) {
+        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+        continue;
+      }
       const key = token.slice(2);
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
@@ -62,28 +70,41 @@ function resolveTlcToolchain(cwd) {
   return { jar, java, source: "mise(tla2tools@1.7.4,java@temurin-25)" };
 }
 
-function readConfigInvariants(cfgPath) {
+function stripCfgComment(raw) {
+  return raw.replace(/\\\*.*$/, "").trim();
+}
+
+function readConfigChecks(cfgPath) {
   const lines = readFileSync(cfgPath, "utf8").split(/\r?\n/);
   const invariants = [];
-  let inInv = false;
+  const properties = [];
+  let section = null;
   for (const raw of lines) {
-    const line = raw.trim();
+    const line = stripCfgComment(raw);
     if (!line) continue;
-    if (/^(SPECIFICATION|INIT|NEXT|CONSTANTS|CONSTANT|PROPERTIES|PROPERTY|CONSTRAINT|ACTION_CONSTRAINT|VIEW|SYMMETRY)\b/.test(line)) {
-      inInv = false;
-      continue;
-    }
     if (/^INVARIANTS?\b/.test(line)) {
-      inInv = true;
+      section = "invariant";
       const rest = line.replace(/^INVARIANTS?\b/, "").trim();
       if (rest) invariants.push(...rest.split(/\s+/));
       continue;
     }
-    if (inInv) {
-      invariants.push(line);
+    if (/^(PROPERTIES|PROPERTY)\b/.test(line)) {
+      section = "property";
+      const rest = line.replace(/^(PROPERTIES|PROPERTY)\b/, "").trim();
+      if (rest) properties.push(...rest.split(/\s+/));
+      continue;
+    }
+    if (TLC_NON_INVARIANT_DIRECTIVE_RE.test(line)) {
+      section = null;
+      continue;
+    }
+    if (section === "invariant") {
+      invariants.push(...line.split(/\s+/));
+    } else if (section === "property") {
+      properties.push(...line.split(/\s+/));
     }
   }
-  return invariants;
+  return { invariants, properties };
 }
 
 function runTlcCheck(toolchain, specPath, cfgText, runDir) {
@@ -126,8 +147,18 @@ function runTlcCheck(toolchain, specPath, cfgText, runDir) {
   const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
   const statesMatch = output.match(/(\d+)\s+states generated,\s+(\d+)\s+distinct states found/);
   const violatedMatch = output.match(/Error:\s+Invariant\s+(\S+)\s+is violated\./);
+  const propertyMatch = output.match(/Error:\s+Property\s+(\S+)\s+is violated\./);
+  const temporalViolated = /Error:\s+Temporal properties were violated\./.test(output);
   const deadlock = /Error:\s+Deadlock reached\./.test(output);
-  const violated = violatedMatch ? violatedMatch[1] : deadlock ? "NoDeadlock" : null;
+  const violated = violatedMatch
+    ? violatedMatch[1]
+    : propertyMatch
+      ? propertyMatch[1]
+      : temporalViolated
+        ? "TemporalProperties"
+        : deadlock
+          ? "NoDeadlock"
+          : null;
   const status = result.status === 0 ? "HOLD" : violated ? "VIOLATED" : "ERROR";
   return {
     exitCode: result.status ?? 2,
@@ -144,13 +175,13 @@ function buildFilteredConfig(baseCfgText, selectedInvariants) {
   const kept = [];
   let skippingInv = false;
   for (const raw of lines) {
-    const trimmed = raw.trim();
+    const trimmed = stripCfgComment(raw);
     if (/^INVARIANTS?\b/.test(trimmed)) {
       skippingInv = true;
       continue;
     }
     if (skippingInv) {
-      if (/^(SPECIFICATION|INIT|NEXT|CONSTANTS|CONSTANT|PROPERTIES|PROPERTY|CONSTRAINT|ACTION_CONSTRAINT|VIEW|SYMMETRY)\b/.test(trimmed)) {
+      if (TLC_NON_INVARIANT_DIRECTIVE_RE.test(trimmed)) {
         skippingInv = false;
       } else {
         continue;
@@ -158,11 +189,35 @@ function buildFilteredConfig(baseCfgText, selectedInvariants) {
     }
     kept.push(raw);
   }
-  kept.push("INVARIANTS");
-  for (const inv of selectedInvariants) {
-    kept.push(`  ${inv}`);
+  if (selectedInvariants.length > 0) {
+    kept.push("INVARIANTS");
+    for (const inv of selectedInvariants) {
+      kept.push(`  ${inv}`);
+    }
   }
   return `${kept.join("\n").trim()}\n`;
+}
+
+function failSelection(gitHead, specPath, cfgPath, message) {
+  console.log(
+    JSON.stringify(
+      {
+        ok: false,
+        error: message,
+        gitHead,
+        spec: specPath,
+        config: cfgPath,
+        checkedCount: 0,
+        holding: [],
+        violated: [],
+        errored: [],
+        results: [],
+      },
+      null,
+      2,
+    ),
+  );
+  process.exitCode = 2;
 }
 
 const flags = parseArgs(process.argv.slice(2));
@@ -173,58 +228,103 @@ const repoRoot = resolve(skillDir, "..", "..", "..");
 const workDir = mkdtempSync(join(tmpdir(), "xtwork-formal-"));
 
 try {
-  const toolchain = resolveTlcToolchain(workDir);
-  const baseCfgText = readFileSync(cfgPath, "utf8");
-  const allInvariants = readConfigInvariants(cfgPath);
-  const targetInvariants =
-    typeof flags.invariant === "string"
-      ? flags.invariant.split(",").map((s) => s.trim()).filter(Boolean)
-      : allInvariants;
-
   const gitHead = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  const results = [];
-  let anyFailed = false;
-  let anyError = false;
+  const baseCfgText = readFileSync(cfgPath, "utf8");
+  const { invariants: allInvariants, properties: allProperties } = readConfigChecks(cfgPath);
 
-  for (const inv of targetInvariants) {
-    const invDir = join(workDir, `run-${inv}`);
-    mkdirSync(invDir, { recursive: true });
-    const run = runTlcCheck(toolchain, specPath, buildFilteredConfig(baseCfgText, [inv]), invDir);
-    if (run.status === "VIOLATED") anyFailed = true;
-    if (run.status === "ERROR") anyError = true;
-    results.push({
-      invariant: inv,
-      status: run.status,
-      violated: run.violated,
-      distinctStates: run.distinctStates,
-      statesGenerated: run.statesGenerated,
-      ...(flags.verbose || run.status === "ERROR" ? { output: run.output.trim() } : {}),
-    });
+  let mode = "invariants";
+  let targetInvariants = allInvariants;
+  let selectionError = null;
+  if ("invariant" in flags) {
+    if (typeof flags.invariant !== "string") {
+      selectionError = "--invariant requires a non-empty comma-separated list of invariant names";
+    } else {
+      const parts = flags.invariant.split(",").map((s) => s.trim());
+      if (parts.length === 0 || parts.some((s) => !s)) {
+        selectionError = "Empty or malformed --invariant selection";
+      } else {
+        targetInvariants = [...new Set(parts)];
+      }
+    }
+  } else if (allInvariants.length === 0) {
+    if (allProperties.length > 0) {
+      mode = "properties";
+    } else {
+      selectionError = "Configuration defines no invariants or properties to check";
+    }
   }
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: !anyFailed && !anyError,
-        gitHead,
-        toolchain: toolchain.source,
-        spec: specPath,
-        config: cfgPath,
-        checkedCount: results.length,
-        holding: results.filter((r) => r.status === "HOLD").map((r) => r.invariant),
-        violated: results.filter((r) => r.status === "VIOLATED").map((r) => r.invariant),
-        errored: results.filter((r) => r.status === "ERROR").map((r) => r.invariant),
-        results,
-      },
-      null,
-      2,
-    ),
-  );
+  if (selectionError) {
+    failSelection(gitHead, specPath, cfgPath, selectionError);
+  } else {
+    const toolchain = resolveTlcToolchain(workDir);
+    const results = [];
+    let anyFailed = false;
+    let anyError = false;
 
-  if (anyError) {
-    process.exitCode = 2;
-  } else if (anyFailed) {
-    process.exitCode = 1;
+    if (mode === "properties") {
+      const propDir = join(workDir, "run-properties");
+      mkdirSync(propDir, { recursive: true });
+      const run = runTlcCheck(toolchain, specPath, baseCfgText, propDir);
+      if (run.status === "VIOLATED") anyFailed = true;
+      if (run.status === "ERROR") anyError = true;
+      for (const prop of allProperties) {
+        const propViolated =
+          run.status === "VIOLATED" &&
+          (run.violated === prop || run.violated === "TemporalProperties" || run.violated === "NoDeadlock");
+        const status = run.status === "ERROR" ? "ERROR" : propViolated ? "VIOLATED" : "HOLD";
+        results.push({
+          property: prop,
+          status,
+          violated: status === "VIOLATED" ? run.violated : null,
+          distinctStates: run.distinctStates,
+          statesGenerated: run.statesGenerated,
+          ...(flags.verbose || run.status === "ERROR" ? { output: run.output.trim() } : {}),
+        });
+      }
+    } else {
+      for (const inv of targetInvariants) {
+        const invDir = join(workDir, `run-${inv}`);
+        mkdirSync(invDir, { recursive: true });
+        const run = runTlcCheck(toolchain, specPath, buildFilteredConfig(baseCfgText, [inv]), invDir);
+        if (run.status === "VIOLATED") anyFailed = true;
+        if (run.status === "ERROR") anyError = true;
+        results.push({
+          invariant: inv,
+          status: run.status,
+          violated: run.violated,
+          distinctStates: run.distinctStates,
+          statesGenerated: run.statesGenerated,
+          ...(flags.verbose || run.status === "ERROR" ? { output: run.output.trim() } : {}),
+        });
+      }
+    }
+
+    const labelOf = (r) => r.invariant ?? r.property;
+    console.log(
+      JSON.stringify(
+        {
+          ok: !anyFailed && !anyError && results.length > 0,
+          gitHead,
+          toolchain: toolchain.source,
+          spec: specPath,
+          config: cfgPath,
+          checkedCount: results.length,
+          holding: results.filter((r) => r.status === "HOLD").map(labelOf),
+          violated: results.filter((r) => r.status === "VIOLATED").map(labelOf),
+          errored: results.filter((r) => r.status === "ERROR").map(labelOf),
+          results,
+        },
+        null,
+        2,
+      ),
+    );
+
+    if (anyError) {
+      process.exitCode = 2;
+    } else if (anyFailed) {
+      process.exitCode = 1;
+    }
   }
 } finally {
   rmSync(workDir, { recursive: true, force: true });

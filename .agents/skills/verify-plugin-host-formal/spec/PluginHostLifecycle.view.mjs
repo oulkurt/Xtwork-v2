@@ -63,6 +63,8 @@ export const step = (action, from, to) => {
       return "user enables plugin";
     case "SetEnabledApprove":
       return "user approves capabilities and enables";
+    case "SetEnabledApproveWithoutFolder":
+      return "user approves capabilities while folder unbound";
     case "SetFolderClear":
       return "user clears bound folder";
     case "SetFolderBind":

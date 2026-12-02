@@ -30,9 +30,9 @@ Use `--zero-channel` (no `XTWORK_MODEL_UPSTREAM_*` mock model) when verifying th
 .agents/skills/verify-xtwork/scripts/control-xtwork.mjs launch --run-id <run-id> --zero-channel
 ```
 
-Optional flags: `--repo-root <path>`, `--mode <auto|app|server>`, `--language <zh-CN|en>`, `--evidence-dir <path>`.
+Optional flags: `--repo-root <path>`, `--language <zh-CN|en>`, `--evidence-dir <path>`.
 
-`launch` exits `0` only after `GET /.well-known/t3/environment`, `POST /oauth/token`, `GET /api/xtwork/plugins` (with `todo`, `calendar`, and `obsidian` registered), and `GET /api/xtwork/channels/state` all return `200`, and the server stays alive past a 2.5-second post-startup watchdog check. It writes session metadata to `/tmp/xtwork-verify-<run-id>/session.json` and creates `<evidenceDir>` at `<repo-root>/.build/verify-evidence/<run-id>`. Tear down every launched instance with `cleanup` (see Cleanup below).
+`launch` reserves `/tmp/xtwork-verify-<run-id>` exclusively (`0700`, with `0600` secret files) and rejects reusing an existing `--run-id`. It exits `0` only after `GET /.well-known/t3/environment`, `POST /oauth/token`, `GET /api/xtwork/plugins` (with `todo`, `calendar`, and `obsidian` registered), and `GET /api/xtwork/channels/state` all return `200`, and the server stays alive past a 2.5-second post-startup watchdog check. It writes session metadata to `/tmp/xtwork-verify-<run-id>/session.json` and creates `<evidenceDir>` at `<repo-root>/.build/verify-evidence/<run-id>`. Tear down every launched instance with `cleanup` (see Cleanup below).
 
 ## Doctor
 
@@ -42,7 +42,7 @@ Run this read-only health check before driving any flow and whenever any step lo
 .agents/skills/verify-xtwork/scripts/control-xtwork.mjs doctor --session /tmp/xtwork-verify-<run-id>/session.json
 ```
 
-Require `"healthy": true`, `"processAlive": true`, `"headMatches": true`, `"envOk": true`, `"pluginsOk": true`, `"channelsOk": true`, and `"failedPlugins": []`. Check `"buildFresh": true` when verifying code edits; if `false`, rebuild `.app` and relaunch before trusting UI results.
+Require `"healthy": true`, `"processAlive": true`, `"headMatches": true`, `"sourceMatches": true`, `"envOk": true`, `"pluginsOk": true`, `"channelsOk": true`, and `"failedPlugins": []`. Check `"buildFresh": true` and `"dirtySources": []` when verifying code edits; if `false`, commit or rebuild `.app` and relaunch before trusting UI results.
 
 ## Drive
 
@@ -97,10 +97,10 @@ Run `cleanup` after failed runs as well so orphaned servers, browser daemons, or
 ## Helpers
 
 - [`.agents/skills/verify-xtwork/scripts/control-xtwork.mjs`](scripts/control-xtwork.mjs) is an executable Node script exposing:
-  - `launch [--run-id <id>] [--repo-root <dir>] [--mode auto|app|server] [--zero-channel] [--language zh-CN|en] [--evidence-dir <dir>]`
+  - `launch [--run-id <id>] [--repo-root <dir>] [--zero-channel] [--language zh-CN|en] [--evidence-dir <dir>]`
   - `doctor --session <path>`
   - `browser --session <path> <goto|reload|click|fill|press|wait|set-picker|text|count|attr|snapshot|screenshot|errors|state|close> [options]`
-  - `api --session <path> <METHOD> <path> [--body <json>] [--out <path>]`
+  - `api --session <path> <METHOD> <path> [--body <json>] [--timeout <ms>] [--out <path>]`
   - `cleanup --session <path>`
 
 ## Isolation

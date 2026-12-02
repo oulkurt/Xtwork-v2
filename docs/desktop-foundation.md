@@ -109,7 +109,7 @@ node scripts/test-desktop-ui.mjs
 
 仓库内另提供两套项目级验证技能（位于 `.agents/skills/`，并通过 `.claude/skills` 软链同步暴露）：
 
-- 应用驱动验证技能 [`.agents/skills/verify-xtwork/SKILL.md`](../.agents/skills/verify-xtwork/SKILL.md)、控制脚本 [`.agents/skills/verify-xtwork/scripts/control-xtwork.mjs`](../.agents/skills/verify-xtwork/scripts/control-xtwork.mjs) 与功能地图 [`.agents/skills/verify-xtwork/features/README.md`](../.agents/skills/verify-xtwork/features/README.md)：支持通过 `launch`、`doctor`、`browser`、`api`、`cleanup` 在隔离的临时数据目录与回环端口上驱动桌面产包并留存截图、无障碍快照、控制台错误与接口回读证据。
+- 应用驱动验证技能 [`.agents/skills/verify-xtwork/SKILL.md`](../.agents/skills/verify-xtwork/SKILL.md)、控制脚本 [`.agents/skills/verify-xtwork/scripts/control-xtwork.mjs`](../.agents/skills/verify-xtwork/scripts/control-xtwork.mjs) 与功能地图 [`.agents/skills/verify-xtwork/features/README.md`](../.agents/skills/verify-xtwork/features/README.md)：支持通过 `launch`、`doctor`、`browser`、`api`、`cleanup` 在独占的 `0700`/`0600` 临时目录、隔离环境变量与回环端口上驱动桌面 `.app` 产包，校验工作区源码指纹新鲜度，并留存截图、无障碍快照、控制台错误与接口回读证据。
 - 形式化验证技能 [`.agents/skills/verify-plugin-host-formal/SKILL.md`](../.agents/skills/verify-plugin-host-formal/SKILL.md) 与检查脚本 [`.agents/skills/verify-plugin-host-formal/scripts/check-plugin-host.mjs`](../.agents/skills/verify-plugin-host-formal/scripts/check-plugin-host.mjs)：使用固定版本 TLA+/TLC（v1.7.4）对 `plugin-host/host.go` 双锁生命周期与能力隔离协议做有界全状态模型检验，并配合 `/statechart` 输出最短反例路径与状态图。
 
 - 2026-11-20 构建并验证 Apple Silicon `.app` 签名。在 `PATH=/usr/bin:/bin` 下使用包内 Node、Pi 和 Go 宿主运行冒烟。Pi 经 Magpie 的 DeepSeek 线路调用待办工具，重启后在同一对话读回，去重键有效。

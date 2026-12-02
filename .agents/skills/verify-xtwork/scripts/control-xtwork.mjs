@@ -1,12 +1,23 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
-import { createHmac, randomBytes } from "node:crypto";
-import { closeSync, existsSync, openSync, statSync } from "node:fs";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { chmod, cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+
+const BUILD_INPUT_PATHS = [
+  "im-bridge",
+  "overlay",
+  "plugin-host",
+  "plugins",
+  "runtime",
+  "scripts",
+  "shell",
+  "upstream.lock",
+];
 
 function parseArgs(argv) {
   const positionals = [];
@@ -14,6 +25,11 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token.startsWith("--")) {
+      const eqIdx = token.indexOf("=");
+      if (eqIdx !== -1) {
+        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+        continue;
+      }
       const key = token.slice(2);
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
@@ -27,6 +43,18 @@ function parseArgs(argv) {
     }
   }
   return { command: positionals[0] ?? "", positionals: positionals.slice(1), flags };
+}
+
+function parsePositiveIntFlag(value, defaultValue, flagName) {
+  if (value === undefined) return defaultValue;
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    throw new Error(`Invalid --${flagName} value '${String(value)}'. Expected a positive integer in milliseconds.`);
+  }
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid --${flagName} value '${value}'. Expected a positive integer in milliseconds.`);
+  }
+  return parsed;
 }
 
 function defaultRepoRoot() {
@@ -67,8 +95,55 @@ async function stopPid(pid) {
 
 async function writeJsonAtomic(filePath, data) {
   const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  await writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await chmod(tmpPath, 0o600);
   await rename(tmpPath, filePath);
+}
+
+async function writePrivateText(filePath, text) {
+  await writeFile(filePath, text, { encoding: "utf8", mode: 0o600 });
+  await chmod(filePath, 0o600);
+}
+
+async function acquireLockDir(lockDir, timeoutMs = 35_000) {
+  const ownerPath = join(lockDir, "owner.json");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await mkdir(lockDir, { recursive: false, mode: 0o700 });
+      await chmod(lockDir, 0o700);
+      await writeJsonAtomic(ownerPath, { pid: process.pid, createdAt: Date.now() });
+      return async () => {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+      };
+    } catch (error) {
+      if (error?.code !== "EEXIST") {
+        throw error;
+      }
+      let stale = false;
+      try {
+        const owner = JSON.parse(await readFile(ownerPath, "utf8"));
+        if (!isPidAlive(owner?.pid)) {
+          stale = true;
+        }
+      } catch {
+        try {
+          const info = await stat(lockDir);
+          if (Date.now() - info.mtimeMs > 2000) {
+            stale = true;
+          }
+        } catch {
+          continue;
+        }
+      }
+      if (stale) {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+      await delay(100);
+    }
+  }
+  throw new Error(`Timed out waiting for lock at ${lockDir}`);
 }
 
 async function startMockModelServer() {
@@ -113,7 +188,7 @@ async function reserveLoopbackPort() {
   return port;
 }
 
-async function resolveArtifacts(repoRoot, modeFlag) {
+async function resolveArtifacts(repoRoot) {
   const brand = JSON.parse(await readFile(join(repoRoot, "overlay", "brand", "brand.json"), "utf8"));
   const appResources = join(
     repoRoot,
@@ -124,59 +199,156 @@ async function resolveArtifacts(repoRoot, modeFlag) {
     "Contents",
     "Resources",
   );
-  const appServer = join(appResources, "server", "dist", "bin.mjs");
-  const devServer = join(repoRoot, ".build", "t3code", "apps", "server", "dist", "bin.mjs");
-  const devPluginHost = join(repoRoot, ".build", "verify-bin", "xtwork-plugin-host");
+  const nodeBin = join(appResources, "node", "bin", "node");
+  const serverBin = join(appResources, "server", "dist", "bin.mjs");
+  const pluginHostBin = join(appResources, "plugin-host", "xtwork-plugin-host");
+  const pluginsDir = join(appResources, "plugins");
+  const brandConfig = join(appResources, "brand.json");
+  const piBin = join(appResources, "runtime", "pi", "pi");
 
-  if (modeFlag === "app" || (modeFlag === "auto" && existsSync(appServer))) {
-    if (!existsSync(appServer)) {
-      throw new Error(`Packaged app missing at ${appServer}. Run node scripts/build-server.mjs && node scripts/build-desktop.mjs --skip-dmg`);
-    }
-    return {
-      mode: "app",
-      brand,
-      nodeBin: join(appResources, "node", "bin", "node"),
-      bundledNodeDir: join(appResources, "node", "bin"),
-      serverBin: appServer,
-      artifactMtimeMs: Math.floor(statSync(appServer).mtimeMs),
-      pluginHostBin: join(appResources, "plugin-host", "xtwork-plugin-host"),
-      pluginsDir: join(appResources, "plugins"),
-      brandConfig: join(appResources, "brand.json"),
-      piBin: join(appResources, "runtime", "pi", "pi"),
-    };
+  const requiredFiles = [nodeBin, serverBin, pluginHostBin, pluginsDir, brandConfig, piBin];
+  const missing = requiredFiles.filter((p) => !existsSync(p));
+  if (missing.length > 0) {
+    throw new Error(
+      `Packaged desktop app incomplete (missing ${missing.join(", ")}). Run node scripts/build-server.mjs && node scripts/build-desktop.mjs --skip-dmg`,
+    );
   }
 
-  if (modeFlag === "server" || (modeFlag === "auto" && existsSync(devServer) && existsSync(devPluginHost))) {
-    if (!existsSync(devServer) || !existsSync(devPluginHost)) {
-      throw new Error("Server build or .build/verify-bin/xtwork-plugin-host missing. Run node scripts/build-server.mjs && node scripts/build-desktop.mjs --skip-dmg");
-    }
-    return {
-      mode: "server",
-      brand,
-      nodeBin: process.execPath,
-      bundledNodeDir: dirname(process.execPath),
-      serverBin: devServer,
-      artifactMtimeMs: Math.floor(statSync(devServer).mtimeMs),
-      pluginHostBin: devPluginHost,
-      pluginsDir: join(repoRoot, "plugins"),
-      brandConfig: join(repoRoot, "overlay", "brand", "brand.json"),
-      piBin: join(repoRoot, "runtime", "pi", "pi"),
-    };
-  }
-
-  throw new Error("No built desktop app or server artifact found. Run node scripts/build-server.mjs && node scripts/build-desktop.mjs --skip-dmg");
+  const mtimes = [serverBin, pluginHostBin, brandConfig].map((p) => Math.floor(statSync(p).mtimeMs));
+  return {
+    mode: "app",
+    brand,
+    nodeBin,
+    bundledNodeDir: join(appResources, "node", "bin"),
+    serverBin,
+    artifactMtimeMs: Math.min(...mtimes),
+    pluginHostBin,
+    pluginsDir,
+    brandConfig,
+    piBin,
+  };
 }
 
-function readGitMetadata(repoRoot) {
+function parsePorcelainStatusZ(buffer) {
+  const tokens = buffer.toString("utf8").split("\0");
+  const dirty = new Set();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    const pathPart = entry.slice(3);
+    if (pathPart) dirty.add(pathPart);
+    if (status[0] === "R" || status[0] === "C" || status[1] === "R" || status[1] === "C") {
+      const origPart = tokens[i + 1];
+      if (origPart) dirty.add(origPart);
+      i += 1;
+    }
+  }
+  return [...dirty].sort();
+}
+
+function inspectBuildInputs(repoRoot) {
   const head = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   const commitEpochSec = Number.parseInt(
     execFileSync("git", ["-C", repoRoot, "show", "-s", "--format=%ct", "HEAD"], { encoding: "utf8" }).trim(),
     10,
   );
+  const commitEpochMs = Number.isFinite(commitEpochSec) ? commitEpochSec * 1000 : 0;
+
+  const statusBuf = execFileSync(
+    "git",
+    ["-C", repoRoot, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ...BUILD_INPUT_PATHS],
+    { maxBuffer: 32 << 20 },
+  );
+  const dirtySources = parsePorcelainStatusZ(statusBuf);
+
+  const filesBuf = execFileSync(
+    "git",
+    ["-C", repoRoot, "ls-files", "-co", "--exclude-standard", "-z", "--", ...BUILD_INPUT_PATHS],
+    { maxBuffer: 32 << 20 },
+  );
+  const lsFiles = filesBuf.toString("utf8").split("\0").filter(Boolean);
+  const allPaths = [...new Set([...lsFiles, ...dirtySources])].sort();
+
+  const hasher = createHash("sha256");
+  hasher.update(`head\0${head}\0`);
+  let maxSourceMtimeMs = commitEpochMs;
+  for (const relPath of allPaths) {
+    const absPath = join(repoRoot, relPath);
+    let info = null;
+    try {
+      info = lstatSync(absPath);
+    } catch {
+      hasher.update(`D\0${relPath}\0`);
+      continue;
+    }
+    if (info.isSymbolicLink()) {
+      const target = readlinkSync(absPath);
+      hasher.update(`L\0${relPath}\0${target}\0`);
+      maxSourceMtimeMs = Math.max(maxSourceMtimeMs, Math.floor(info.mtimeMs));
+    } else if (info.isFile()) {
+      const content = readFileSync(absPath);
+      hasher.update(`F\0${relPath}\0${content.length}\0`);
+      hasher.update(content);
+      hasher.update("\0");
+      maxSourceMtimeMs = Math.max(maxSourceMtimeMs, Math.floor(info.mtimeMs));
+    }
+  }
+
   return {
     head,
-    commitEpochMs: Number.isFinite(commitEpochSec) ? commitEpochSec * 1000 : 0,
+    commitEpochMs,
+    dirtySources,
+    maxSourceMtimeMs,
+    sourceFingerprint: hasher.digest("hex"),
   };
+}
+
+function buildIsolatedServerEnv(spec, modelHandle) {
+  const childEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (
+      key.startsWith("XTWORK_") ||
+      key.startsWith("T3CODE_") ||
+      key.startsWith("XDG_") ||
+      key === "HOME" ||
+      key === "TMPDIR" ||
+      key === "TEMP" ||
+      key === "TMP"
+    ) {
+      continue;
+    }
+    childEnv[key] = value;
+  }
+
+  Object.assign(childEnv, {
+    HOME: spec.stateDir,
+    TMPDIR: spec.tmpDir,
+    XDG_DATA_HOME: join(spec.stateDir, "xdg", "data"),
+    XDG_CONFIG_HOME: join(spec.stateDir, "xdg", "config"),
+    XDG_CACHE_HOME: join(spec.stateDir, "xdg", "cache"),
+    XDG_STATE_HOME: join(spec.stateDir, "xdg", "state"),
+    PATH: "/usr/bin:/bin",
+    SHELL: "/bin/sh",
+    T3CODE_TELEMETRY_ENABLED: "false",
+    XTWORK_BUNDLED_NODE_BIN: spec.artifacts.bundledNodeDir,
+    XTWORK_DATA_DIR: spec.dataDir,
+    XTWORK_PLUGIN_DATA_DIR: join(spec.dataDir, "plugins"),
+    XTWORK_IM_DATA_DIR: join(spec.dataDir, "im"),
+    XTWORK_COMPANION_DIR: join(spec.dataDir, "companion"),
+    XTWORK_BRAND_CONFIG: spec.artifacts.brandConfig,
+    XTWORK_PI_BINARY: spec.artifacts.piBin,
+    XTWORK_PLUGIN_HOST_BIN: spec.artifacts.pluginHostBin,
+    XTWORK_PLUGINS_DIR: spec.artifacts.pluginsDir,
+    XTWORK_PLUGINS_DISABLED: "",
+  });
+
+  if (!spec.zeroChannel && modelHandle) {
+    childEnv.XTWORK_MODEL_UPSTREAM_URL = `http://127.0.0.1:${modelHandle.port}/v1`;
+    childEnv.XTWORK_MODEL_UPSTREAM_MODEL = "test-model";
+    childEnv.XTWORK_MODEL_UPSTREAM_KEY_FILE = "";
+  }
+  return childEnv;
 }
 
 async function runInternalSupervisor(specPath) {
@@ -206,31 +378,9 @@ async function runInternalSupervisor(specPath) {
       modelHandle = await startMockModelServer();
     }
 
-    const childEnv = { ...process.env };
-    delete childEnv.XTWORK_MODEL_UPSTREAM_URL;
-    delete childEnv.XTWORK_MODEL_UPSTREAM_MODEL;
-    delete childEnv.XTWORK_MODEL_UPSTREAM_KEY_FILE;
-    delete childEnv.XTWORK_DEV_FALLBACK;
-    Object.assign(childEnv, {
-      HOME: spec.stateDir,
-      PATH: "/usr/bin:/bin",
-      SHELL: "/bin/sh",
-      T3CODE_TELEMETRY_ENABLED: "false",
-      XTWORK_BUNDLED_NODE_BIN: spec.artifacts.bundledNodeDir,
-      XTWORK_DATA_DIR: spec.dataDir,
-      XTWORK_BRAND_CONFIG: spec.artifacts.brandConfig,
-      XTWORK_PI_BINARY: spec.artifacts.piBin,
-      XTWORK_PLUGIN_HOST_BIN: spec.artifacts.pluginHostBin,
-      XTWORK_PLUGINS_DIR: spec.artifacts.pluginsDir,
-      XTWORK_PLUGINS_DISABLED: "",
-    });
-    if (!spec.zeroChannel && modelHandle) {
-      childEnv.XTWORK_MODEL_UPSTREAM_URL = `http://127.0.0.1:${modelHandle.port}/v1`;
-      childEnv.XTWORK_MODEL_UPSTREAM_MODEL = "test-model";
-      childEnv.XTWORK_MODEL_UPSTREAM_KEY_FILE = "";
-    }
-
-    const logFd = openSync(spec.serverLog, "a");
+    const childEnv = buildIsolatedServerEnv(spec, modelHandle);
+    const logFd = openSync(spec.serverLog, "a", 0o600);
+    await chmod(spec.serverLog, 0o600).catch(() => {});
     const server = spawn(spec.artifacts.nodeBin, [spec.artifacts.serverBin, "--bootstrap-fd", "0"], {
       cwd: spec.workspaceDir,
       env: childEnv,
@@ -320,10 +470,9 @@ async function runInternalSupervisor(specPath) {
     }
 
     if (!bearer || pluginIds.length === 0 || !channelsOk) {
-      await writeFile(
+      await writePrivateText(
         launchErrorPath,
         `Server did not reach usable state. Check log at ${spec.serverLog}\n`,
-        "utf8",
       );
       await shutdown();
       return;
@@ -331,9 +480,11 @@ async function runInternalSupervisor(specPath) {
 
     const session = {
       runId: spec.runId,
+      launchNonce: spec.launchNonce,
       repoRoot: spec.repoRoot,
       gitHead: spec.gitHead,
       headCommitEpochMs: spec.headCommitEpochMs,
+      sourceFingerprint: spec.sourceFingerprint,
       artifactMtimeMs: spec.artifacts.artifactMtimeMs,
       mode: spec.mode,
       zeroChannel: spec.zeroChannel,
@@ -360,7 +511,7 @@ async function runInternalSupervisor(specPath) {
     await writeJsonAtomic(spec.sessionPath, session);
     setInterval(() => {}, 60_000);
   } catch (error) {
-    await writeFile(launchErrorPath, `${String(error)}\n`, "utf8").catch(() => {});
+    await writePrivateText(launchErrorPath, `${String(error)}\n`).catch(() => {});
     await shutdown();
   }
 }
@@ -415,6 +566,32 @@ async function readRequestJson(request) {
   }
   const raw = Buffer.concat(chunks).toString("utf8");
   return raw ? JSON.parse(raw) : {};
+}
+
+function assertActionActive(signal, deadlineAt) {
+  if (signal.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Action canceled by client disconnect");
+  }
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) {
+    throw new Error("Action deadline exceeded before execution");
+  }
+  return remaining;
+}
+
+async function waitForCancelable(locator, state, signal, deadlineAt) {
+  while (true) {
+    const remaining = assertActionActive(signal, deadlineAt);
+    const slice = Math.min(remaining, 500);
+    try {
+      await locator.waitFor({ state, timeout: slice });
+      return;
+    } catch (error) {
+      if (error?.name !== "TimeoutError" || remaining <= slice) {
+        throw error;
+      }
+    }
+  }
 }
 
 async function runInternalBrowser(sessionPathArg) {
@@ -472,7 +649,16 @@ async function runInternalBrowser(sessionPathArg) {
         runtimeErrors.push({ kind: "console.error", message: msg.text() });
       }
     });
-    await page.exposeFunction("__xtworkPickFolder", () => pickedFolder);
+    await page.exposeBinding("__xtworkPickFolder", (source) => {
+      let frameOrigin = "";
+      try {
+        frameOrigin = new URL(source.frame.url()).origin;
+      } catch {}
+      if (source.frame !== page.mainFrame() || frameOrigin !== session.origin) {
+        throw new Error("forbidden");
+      }
+      return pickedFolder;
+    });
 
     const init = {
       origin: session.origin,
@@ -487,32 +673,36 @@ async function runInternalBrowser(sessionPathArg) {
       },
     };
     await page.addInitScript({
-      content: `window.mygo = {
-        on: () => () => {},
-        call: async (method, ...args) => {
-          switch (method) {
-            case "Desktop.GetLocalEnvironmentBearerToken": return ${JSON.stringify(session.bearer)};
-            case "Desktop.ReadClientState": return localStorage.getItem("verify-xtwork:" + args[0]);
-            case "Desktop.WriteClientState": localStorage.setItem("verify-xtwork:" + args[0], args[1]); return;
-            case "Desktop.PickFolder": return await window.__xtworkPickFolder();
-            case "Desktop.GetWindowCornerRadius": return 8;
-            case "Desktop.GetUpdateState": return null;
-            default: return null;
-          }
-        },
-      }; (${preload})(${JSON.stringify(init)});`,
+      content: `if (window.top === window && window.location.origin === ${JSON.stringify(session.origin)}) {
+        window.mygo = {
+          on: () => () => {},
+          call: async (method, ...args) => {
+            switch (method) {
+              case "Desktop.GetLocalEnvironmentBearerToken": return ${JSON.stringify(session.bearer)};
+              case "Desktop.ReadClientState": return localStorage.getItem("verify-xtwork:" + args[0]);
+              case "Desktop.WriteClientState": localStorage.setItem("verify-xtwork:" + args[0], args[1]); return;
+              case "Desktop.PickFolder": return await window.__xtworkPickFolder();
+              case "Desktop.GetWindowCornerRadius": return 8;
+              case "Desktop.GetUpdateState": return null;
+              default: return null;
+            }
+          },
+        };
+        (${preload})(${JSON.stringify(init)});
+      } else {
+        try {
+          delete window.__xtworkPickFolder;
+        } catch {}
+      }`,
     });
 
-    const handleAction = async (body) => {
+    const handleAction = async (body, signal, deadlineAt) => {
       const action = body.action ?? "";
       const positionals = Array.isArray(body.positionals) ? body.positionals : [];
       const flags = body.flags ?? {};
-      const timeout =
-        typeof flags.timeout === "string" && /^\d+$/.test(flags.timeout)
-          ? Number.parseInt(flags.timeout, 10)
-          : 45_000;
 
       if (action === "goto") {
+        const timeout = assertActionActive(signal, deadlineAt);
         const route = positionals[0] ?? flags.route ?? "/";
         const normalized = route.startsWith("/") ? route : `/${route}`;
         await page.goto(`${session.origin}/#${normalized}`, { timeout });
@@ -520,11 +710,13 @@ async function runInternalBrowser(sessionPathArg) {
       }
 
       if (action === "reload") {
+        const timeout = assertActionActive(signal, deadlineAt);
         await page.reload({ timeout });
         return { ok: true, url: page.url() };
       }
 
       if (action === "set-picker") {
+        assertActionActive(signal, deadlineAt);
         if (flags.target === "vault") {
           pickedFolder = session.vaultDir;
         } else if (flags.target === "folder") {
@@ -539,12 +731,16 @@ async function runInternalBrowser(sessionPathArg) {
 
       if (action === "click") {
         const { locator } = buildLocator(page, flags);
+        await waitForCancelable(locator, "visible", signal, deadlineAt);
+        const timeout = assertActionActive(signal, deadlineAt);
         await locator.click({ timeout });
         return { ok: true, url: page.url() };
       }
 
       if (action === "fill") {
         const { locator } = buildLocator(page, flags);
+        await waitForCancelable(locator, "visible", signal, deadlineAt);
+        const timeout = assertActionActive(signal, deadlineAt);
         await locator.fill(String(flags.value ?? ""), { timeout });
         return { ok: true, url: page.url() };
       }
@@ -554,8 +750,11 @@ async function runInternalBrowser(sessionPathArg) {
         if (!key) throw new Error("press requires --key <key>");
         if (flags.role || flags.text || flags.selector) {
           const { locator } = buildLocator(page, flags);
+          await waitForCancelable(locator, "visible", signal, deadlineAt);
+          const timeout = assertActionActive(signal, deadlineAt);
           await locator.press(key, { timeout });
         } else {
+          assertActionActive(signal, deadlineAt);
           await page.keyboard.press(key);
         }
         return { ok: true, url: page.url() };
@@ -563,39 +762,40 @@ async function runInternalBrowser(sessionPathArg) {
 
       if (action === "wait") {
         if (typeof flags.url === "string" && flags.url) {
+          const timeout = assertActionActive(signal, deadlineAt);
           await page.waitForURL(new RegExp(flags.url), { timeout });
           return { ok: true, url: page.url() };
         }
         const { locator } = buildLocator(page, flags);
         const state = typeof flags.state === "string" ? flags.state : "visible";
-        await locator.waitFor({ state, timeout });
+        await waitForCancelable(locator, state, signal, deadlineAt);
         if (typeof flags.attr === "string" && flags.attr) {
           const expected = String(flags["attr-value"] ?? "");
-          const deadline = Date.now() + timeout;
-          while (Date.now() < deadline) {
-            const actual = await locator.getAttribute(flags.attr);
+          while (true) {
+            const remaining = assertActionActive(signal, deadlineAt);
+            const actual = await locator.getAttribute(flags.attr, { timeout: remaining });
             if (actual === expected) break;
-            await delay(100);
-          }
-          const finalVal = await locator.getAttribute(flags.attr);
-          if (finalVal !== expected) {
-            throw new Error(`Timed out waiting for ${flags.attr}=${expected} (got ${finalVal})`);
+            if (Date.now() + 100 >= deadlineAt) {
+              throw new Error(`Timed out waiting for ${flags.attr}=${expected} (got ${actual})`);
+            }
+            await delay(100, undefined, { signal }).catch(() => {});
           }
         }
         if (flags.enabled === true || flags.enabled === "true") {
-          const deadline = Date.now() + timeout;
-          while (Date.now() < deadline) {
-            if (!(await locator.isDisabled())) break;
-            await delay(100);
-          }
-          if (await locator.isDisabled()) {
-            throw new Error("Timed out waiting for control to become enabled");
+          while (true) {
+            const remaining = assertActionActive(signal, deadlineAt);
+            if (!(await locator.isDisabled({ timeout: remaining }))) break;
+            if (Date.now() + 100 >= deadlineAt) {
+              throw new Error("Timed out waiting for control to become enabled");
+            }
+            await delay(100, undefined, { signal }).catch(() => {});
           }
         }
         return { ok: true, url: page.url() };
       }
 
       if (action === "text") {
+        const timeout = assertActionActive(signal, deadlineAt);
         const target =
           flags.role || flags.text || flags.selector
             ? buildLocator(page, flags).locator
@@ -607,11 +807,13 @@ async function runInternalBrowser(sessionPathArg) {
       }
 
       if (action === "count") {
+        assertActionActive(signal, deadlineAt);
         const { locator } = buildLocator(page, flags);
         return { ok: true, count: await locator.count() };
       }
 
       if (action === "attr") {
+        const timeout = assertActionActive(signal, deadlineAt);
         const { locator } = buildLocator(page, flags);
         const attrName = typeof flags.attr === "string" ? flags.attr : "";
         if (!attrName) throw new Error("attr requires --attr <name>");
@@ -619,6 +821,7 @@ async function runInternalBrowser(sessionPathArg) {
       }
 
       if (action === "snapshot") {
+        const timeout = assertActionActive(signal, deadlineAt);
         const scope =
           typeof flags.frame === "string" && flags.frame
             ? page.frameLocator(`iframe[title=${JSON.stringify(flags.frame)}]`)
@@ -635,17 +838,20 @@ async function runInternalBrowser(sessionPathArg) {
       }
 
       if (action === "screenshot") {
+        const timeout = assertActionActive(signal, deadlineAt);
         const targetPath = resolveEvidencePath(session, flags.out);
         await mkdir(dirname(targetPath), { recursive: true });
         await page.screenshot({
           path: targetPath,
           fullPage: flags["full-page"] === true || flags["full-page"] === "true",
+          timeout,
         });
         const info = await stat(targetPath);
         return { ok: true, path: targetPath, bytes: info.size, url: page.url() };
       }
 
       if (action === "errors") {
+        assertActionActive(signal, deadlineAt);
         const snapshotErrors = [...runtimeErrors];
         if (flags.clear === true || flags.clear === "true") {
           runtimeErrors.length = 0;
@@ -660,6 +866,7 @@ async function runInternalBrowser(sessionPathArg) {
       }
 
       if (action === "state") {
+        assertActionActive(signal, deadlineAt);
         return {
           ok: true,
           url: page.url(),
@@ -696,15 +903,35 @@ async function runInternalBrowser(sessionPathArg) {
         return;
       }
       if (request.method === "POST" && request.url === "/action") {
+        const controller = new AbortController();
+        response.on("close", () => {
+          if (!response.writableEnded) {
+            controller.abort(new Error("Client disconnected before action completed"));
+          }
+        });
         readRequestJson(request)
-          .then((body) => runExclusive(() => handleAction(body)))
+          .then((body) => {
+            const requestedTimeout =
+              Number.isInteger(body?.timeoutMs) && body.timeoutMs > 0
+                ? body.timeoutMs
+                : parsePositiveIntFlag(body?.flags?.timeout, 45_000, "timeout");
+            const deadlineAt = Date.now() + requestedTimeout;
+            return runExclusive(() => {
+              assertActionActive(controller.signal, deadlineAt);
+              return handleAction(body, controller.signal, deadlineAt);
+            });
+          })
           .then((result) => {
-            response.writeHead(200, { "content-type": "application/json" });
-            response.end(JSON.stringify(result));
+            if (!response.writableEnded && !response.destroyed) {
+              response.writeHead(200, { "content-type": "application/json" });
+              response.end(JSON.stringify(result));
+            }
           })
           .catch((error) => {
-            response.writeHead(400, { "content-type": "application/json" });
-            response.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+            if (!response.writableEnded && !response.destroyed) {
+              response.writeHead(400, { "content-type": "application/json" });
+              response.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+            }
           });
         return;
       }
@@ -724,80 +951,99 @@ async function runInternalBrowser(sessionPathArg) {
     latest.browserToken = browserToken;
     await writeJsonAtomic(sessionPath, latest);
   } catch (error) {
-    await writeFile(browserErrorPath, `${String(error)}\n`, "utf8").catch(() => {});
+    await writePrivateText(browserErrorPath, `${String(error)}\n`).catch(() => {});
     await shutdown();
   }
 }
 
+async function isBrowserHealthy(session) {
+  if (!session.browserPid || !isPidAlive(session.browserPid) || !session.browserPort || !session.browserToken) {
+    return false;
+  }
+  const res = await fetch(`http://127.0.0.1:${session.browserPort}/health`, {
+    headers: { Authorization: `Bearer ${session.browserToken}` },
+    signal: AbortSignal.timeout(1500),
+  }).catch(() => null);
+  return Boolean(res?.ok);
+}
+
 async function ensureBrowserDaemon(sessionPath, session) {
-  if (
-    session.browserPid &&
-    isPidAlive(session.browserPid) &&
-    session.browserPort &&
-    session.browserToken
-  ) {
-    const res = await fetch(`http://127.0.0.1:${session.browserPort}/health`, {
-      headers: { Authorization: `Bearer ${session.browserToken}` },
-      signal: AbortSignal.timeout(1500),
-    }).catch(() => null);
-    if (res?.ok) {
-      return session;
-    }
+  if (await isBrowserHealthy(session)) {
+    return session;
   }
 
-  const browserErrorPath = join(session.stateDir, "browser-error.txt");
-  await rm(browserErrorPath, { force: true }).catch(() => {});
-  const proc = spawn(
-    process.execPath,
-    [import.meta.filename, "--internal-browser", "--session", sessionPath],
-    { detached: true, stdio: "ignore" },
-  );
-  const pid = proc.pid ?? null;
-  proc.unref();
-
-  for (let i = 0; i < 150; i += 1) {
-    if (existsSync(browserErrorPath)) {
-      throw new Error((await readFile(browserErrorPath, "utf8")).trim());
+  const releaseLock = await acquireLockDir(join(session.stateDir, ".browser.lock"));
+  try {
+    const freshSession = JSON.parse(await readFile(sessionPath, "utf8"));
+    if (await isBrowserHealthy(freshSession)) {
+      return freshSession;
     }
-    const updated = JSON.parse(await readFile(sessionPath, "utf8"));
-    if (
-      updated.browserPid === pid &&
-      updated.browserPort &&
-      updated.browserToken &&
-      isPidAlive(pid)
-    ) {
-      const res = await fetch(`http://127.0.0.1:${updated.browserPort}/health`, {
-        headers: { Authorization: `Bearer ${updated.browserToken}` },
-        signal: AbortSignal.timeout(1000),
-      }).catch(() => null);
-      if (res?.ok) {
-        return updated;
+    if (freshSession.browserPid && isPidAlive(freshSession.browserPid)) {
+      await stopPid(freshSession.browserPid);
+    }
+
+    const browserErrorPath = join(freshSession.stateDir, "browser-error.txt");
+    await rm(browserErrorPath, { force: true }).catch(() => {});
+    const proc = spawn(
+      process.execPath,
+      [import.meta.filename, "--internal-browser", "--session", sessionPath],
+      { detached: true, stdio: "ignore" },
+    );
+    const pid = proc.pid ?? null;
+    proc.unref();
+
+    for (let i = 0; i < 150; i += 1) {
+      if (existsSync(browserErrorPath)) {
+        throw new Error((await readFile(browserErrorPath, "utf8")).trim());
       }
+      const updated = JSON.parse(await readFile(sessionPath, "utf8"));
+      if (
+        updated.browserPid === pid &&
+        updated.browserPort &&
+        updated.browserToken &&
+        isPidAlive(pid)
+      ) {
+        if (await isBrowserHealthy(updated)) {
+          return updated;
+        }
+      }
+      if (!isPidAlive(pid)) {
+        throw new Error("Browser daemon exited before becoming ready");
+      }
+      await delay(200);
     }
-    if (!isPidAlive(pid)) {
-      throw new Error("Browser daemon exited before becoming ready");
-    }
-    await delay(200);
+    await stopPid(pid);
+    throw new Error("Timed out waiting for browser daemon readiness");
+  } finally {
+    await releaseLock();
   }
-  await stopPid(pid);
-  throw new Error("Timed out waiting for browser daemon readiness");
 }
 
 async function launchCommand(flags) {
+  if (flags.mode !== undefined && flags.mode !== "app") {
+    throw new Error(
+      `Unsupported --mode '${String(flags.mode)}'. Verification runs only against the packaged .app bundle. Run node scripts/build-server.mjs && node scripts/build-desktop.mjs --skip-dmg`,
+    );
+  }
+
   const repoRoot = resolve(typeof flags["repo-root"] === "string" ? flags["repo-root"] : defaultRepoRoot());
-  const modeFlag = typeof flags.mode === "string" ? flags.mode : "auto";
   const zeroChannel = Boolean(flags["zero-channel"]);
   const language = typeof flags.language === "string" ? flags.language : "zh-CN";
   const runId =
     typeof flags["run-id"] === "string"
       ? flags["run-id"]
       : `${Date.now()}-${randomBytes(3).toString("hex")}`;
+  if (!/^[A-Za-z0-9._-]+$/.test(runId)) {
+    throw new Error(`Invalid --run-id '${runId}'. Use only letters, numbers, '.', '_', and '-'.`);
+  }
+
   const evidenceDir = resolve(
     typeof flags["evidence-dir"] === "string"
       ? flags["evidence-dir"]
       : join(repoRoot, ".build", "verify-evidence", runId),
   );
   const stateDir = `/tmp/xtwork-verify-${runId}`;
+  const tmpDir = join(stateDir, "tmp");
   const dataDir = join(stateDir, "data");
   const workspaceDir = join(dataDir, "workspace");
   const folderDir = join(stateDir, "test-folder");
@@ -807,12 +1053,30 @@ async function launchCommand(flags) {
   const specPath = join(stateDir, "spec.json");
   const launchErrorPath = join(stateDir, "launch-error.txt");
 
-  const artifacts = await resolveArtifacts(repoRoot, modeFlag);
-  const gitMeta = readGitMetadata(repoRoot);
+  const artifacts = await resolveArtifacts(repoRoot);
+  const buildInputs = inspectBuildInputs(repoRoot);
 
-  await mkdir(workspaceDir, { recursive: true });
-  await mkdir(folderDir, { recursive: true });
-  await mkdir(vaultDir, { recursive: true });
+  try {
+    await mkdir(stateDir, { recursive: false, mode: 0o700 });
+  } catch (error) {
+    if (error?.code === "EEXIST") {
+      throw new Error(
+        `Run directory ${stateDir} already exists. Clean it up with 'cleanup --session ${sessionPath}' or pass a new --run-id.`,
+      );
+    }
+    throw error;
+  }
+  await chmod(stateDir, 0o700);
+  await mkdir(tmpDir, { recursive: true, mode: 0o700 });
+  await chmod(tmpDir, 0o700);
+  await mkdir(workspaceDir, { recursive: true, mode: 0o700 });
+  await chmod(dataDir, 0o700);
+  await mkdir(join(stateDir, "xdg", "data"), { recursive: true, mode: 0o700 });
+  await mkdir(join(stateDir, "xdg", "config"), { recursive: true, mode: 0o700 });
+  await mkdir(join(stateDir, "xdg", "cache"), { recursive: true, mode: 0o700 });
+  await mkdir(join(stateDir, "xdg", "state"), { recursive: true, mode: 0o700 });
+  await mkdir(folderDir, { recursive: true, mode: 0o700 });
+  await mkdir(vaultDir, { recursive: true, mode: 0o700 });
   await mkdir(evidenceDir, { recursive: true });
 
   execFileSync("git", ["init", "-q", folderDir]);
@@ -824,7 +1088,7 @@ async function launchCommand(flags) {
     join(homedir(), ".t3", "tools", "chrome-headless-shell"),
   ]) {
     if (existsSync(candidate)) {
-      await mkdir(join(dataDir, "tools"), { recursive: true });
+      await mkdir(join(dataDir, "tools"), { recursive: true, mode: 0o700 });
       await cp(candidate, join(dataDir, "tools", "chrome-headless-shell"), { recursive: true });
       break;
     }
@@ -832,6 +1096,7 @@ async function launchCommand(flags) {
 
   const port = await reserveLoopbackPort();
   const origin = `http://127.0.0.1:${port}`;
+  const launchNonce = randomBytes(16).toString("hex");
   const secret = randomBytes(32).toString("hex");
   const bootstrapToken = createHmac("sha256", secret)
     .update(`t3-desktop-bootstrap:${Math.floor(Date.now() / (12 * 60 * 60 * 1000))}`)
@@ -839,9 +1104,11 @@ async function launchCommand(flags) {
 
   const spec = {
     runId,
+    launchNonce,
     repoRoot,
-    gitHead: gitMeta.head,
-    headCommitEpochMs: gitMeta.commitEpochMs,
+    gitHead: buildInputs.head,
+    headCommitEpochMs: buildInputs.commitEpochMs,
+    sourceFingerprint: buildInputs.sourceFingerprint,
     mode: artifacts.mode,
     zeroChannel,
     language,
@@ -851,6 +1118,7 @@ async function launchCommand(flags) {
     bootstrapToken,
     secret,
     stateDir,
+    tmpDir,
     dataDir,
     workspaceDir,
     folderDir,
@@ -874,10 +1142,14 @@ async function launchCommand(flags) {
   let session = null;
   for (let i = 0; i < 620; i += 1) {
     if (existsSync(sessionPath)) {
-      session = JSON.parse(await readFile(sessionPath, "utf8"));
-      break;
+      const candidate = JSON.parse(await readFile(sessionPath, "utf8"));
+      if (candidate.launchNonce === launchNonce && candidate.supervisorPid === supervisorPid) {
+        session = candidate;
+        break;
+      }
     }
     if (existsSync(launchErrorPath)) {
+      await stopPid(supervisorPid);
       throw new Error((await readFile(launchErrorPath, "utf8")).trim());
     }
     if (!isPidAlive(supervisorPid)) {
@@ -912,7 +1184,9 @@ async function launchCommand(flags) {
     throw new Error(`Server exited shortly after startup. Check log at ${serverLog}`);
   }
 
-  const buildFresh = session.artifactMtimeMs >= session.headCommitEpochMs;
+  const buildFresh =
+    buildInputs.dirtySources.length === 0 &&
+    session.artifactMtimeMs >= Math.max(buildInputs.commitEpochMs, buildInputs.maxSourceMtimeMs);
   console.log(
     JSON.stringify(
       {
@@ -924,6 +1198,8 @@ async function launchCommand(flags) {
         serverPid: session.serverPid,
         modelPort: session.modelPort,
         gitHead: session.gitHead,
+        sourceFingerprint: session.sourceFingerprint,
+        dirtySources: buildInputs.dirtySources,
         buildFresh,
         mode: session.mode,
         zeroChannel: session.zeroChannel,
@@ -953,9 +1229,14 @@ async function doctorCommand(flags) {
     isPidAlive(session.serverPid) &&
     (session.supervisorPid ? isPidAlive(session.supervisorPid) : true);
   const browserAlive = session.browserPid ? isPidAlive(session.browserPid) : false;
-  const gitMeta = readGitMetadata(session.repoRoot);
-  const headMatches = gitMeta.head === session.gitHead;
-  const buildFresh = (session.artifactMtimeMs ?? 0) >= gitMeta.commitEpochMs;
+  const buildInputs = inspectBuildInputs(session.repoRoot);
+  const headMatches = buildInputs.head === session.gitHead;
+  const sourceMatches =
+    typeof session.sourceFingerprint === "string" && buildInputs.sourceFingerprint === session.sourceFingerprint;
+  const buildFresh =
+    sourceMatches &&
+    buildInputs.dirtySources.length === 0 &&
+    (session.artifactMtimeMs ?? 0) >= Math.max(buildInputs.commitEpochMs, buildInputs.maxSourceMtimeMs);
 
   const [envRes, pluginsRes, channelsRes] = await Promise.all([
     fetch(`${session.origin}/.well-known/t3/environment`, {
@@ -984,6 +1265,7 @@ async function doctorCommand(flags) {
   const healthy =
     processAlive &&
     headMatches &&
+    sourceMatches &&
     Boolean(envRes?.ok) &&
     Boolean(pluginsRes?.ok) &&
     Boolean(channelsRes?.ok) &&
@@ -998,8 +1280,12 @@ async function doctorCommand(flags) {
         dataDir: session.dataDir,
         evidenceDir: session.evidenceDir,
         gitHead: session.gitHead,
-        currentHead: gitMeta.head,
+        currentHead: buildInputs.head,
         headMatches,
+        sourceFingerprint: session.sourceFingerprint ?? null,
+        currentSourceFingerprint: buildInputs.sourceFingerprint,
+        sourceMatches,
+        dirtySources: buildInputs.dirtySources,
         buildFresh,
         processAlive,
         browserAlive,
@@ -1021,10 +1307,11 @@ async function apiCommand(positionals, flags) {
   const method = (positionals[0] ?? "GET").toUpperCase();
   const path = positionals[1];
   if (!path) {
-    throw new Error("Usage: api --session <path> <METHOD> <path> [--body <json>] [--out <path>]");
+    throw new Error("Usage: api --session <path> <METHOD> <path> [--body <json>] [--timeout <ms>] [--out <path>]");
   }
+  const timeoutMs = parsePositiveIntFlag(flags.timeout, 45_000, "timeout");
   const headers = { Authorization: `Bearer ${session.bearer}` };
-  const init = { method, headers, signal: AbortSignal.timeout(10_000) };
+  const init = { method, headers, signal: AbortSignal.timeout(timeoutMs) };
   if (typeof flags.body === "string") {
     headers["Content-Type"] = "application/json";
     init.body = flags.body;
@@ -1072,22 +1359,30 @@ async function browserCommand(positionals, flags) {
   }
 
   if (action === "close") {
-    if (session.browserPort && session.browserToken && isPidAlive(session.browserPid)) {
-      await fetch(`http://127.0.0.1:${session.browserPort}/close`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${session.browserToken}` },
-        signal: AbortSignal.timeout(2000),
-      }).catch(() => {});
+    const releaseLock = await acquireLockDir(join(session.stateDir, ".browser.lock"));
+    try {
+      const freshSession = JSON.parse(await readFile(sessionPath, "utf8"));
+      if (freshSession.browserPort && freshSession.browserToken && isPidAlive(freshSession.browserPid)) {
+        await fetch(`http://127.0.0.1:${freshSession.browserPort}/close`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${freshSession.browserToken}` },
+          signal: AbortSignal.timeout(2000),
+        }).catch(() => {});
+      }
+      const stopped = await stopPid(freshSession.browserPid);
+      freshSession.browserPid = null;
+      freshSession.browserPort = null;
+      freshSession.browserToken = null;
+      await writeJsonAtomic(sessionPath, freshSession);
+      console.log(JSON.stringify({ ok: true, closed: true, stopped }, null, 2));
+    } finally {
+      await releaseLock();
     }
-    const stopped = await stopPid(session.browserPid);
-    session.browserPid = null;
-    session.browserPort = null;
-    session.browserToken = null;
-    await writeJsonAtomic(sessionPath, session);
-    console.log(JSON.stringify({ ok: true, closed: true, stopped }, null, 2));
     return;
   }
 
+  const actionTimeoutMs = parsePositiveIntFlag(flags.timeout, 45_000, "timeout");
+  const transportTimeoutMs = Math.max(60_000, actionTimeoutMs + 15_000);
   const readySession = await ensureBrowserDaemon(sessionPath, session);
   const response = await fetch(`http://127.0.0.1:${readySession.browserPort}/action`, {
     method: "POST",
@@ -1099,8 +1394,9 @@ async function browserCommand(positionals, flags) {
       action,
       positionals: positionals.slice(1),
       flags,
+      timeoutMs: actionTimeoutMs,
     }),
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(transportTimeoutMs),
   });
   const payload = await response.json();
   console.log(JSON.stringify(payload, null, 2));
