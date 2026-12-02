@@ -1,4 +1,5 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import { isFeedbackCategory, type FeedbackCategory } from "./xtworkFeedback.ts";
 
 export interface TodoCreateActionReceipt {
   readonly kind: "todo__create";
@@ -34,10 +35,22 @@ export interface ObsidianWriteActionReceipt {
   readonly currentSha256?: string;
 }
 
+export interface FeedbackDraftActionReceipt {
+  readonly kind: "app__prepare_feedback";
+  readonly draftId: string;
+  readonly category: FeedbackCategory;
+  readonly title: string;
+  readonly bodyPreview: string;
+  readonly threadId?: string;
+  readonly attachSession: boolean;
+  readonly createdAt: string;
+}
+
 export type PluginActionReceipt =
   | TodoCreateActionReceipt
   | CalendarCreateActionReceipt
-  | ObsidianWriteActionReceipt;
+  | ObsidianWriteActionReceipt
+  | FeedbackDraftActionReceipt;
 
 export const isTodoId = (value: unknown): value is string =>
   typeof value === "string" && /^[a-z0-9-]{1,100}$/u.test(value);
@@ -144,6 +157,39 @@ export function readPluginActionReceipt(
       ...(typeof result.currentSha256 === "string"
         ? { currentSha256: result.currentSha256 }
         : {}),
+    };
+  }
+
+  if (item.toolName === "mcp__t3-code__app__prepare_feedback") {
+    if (
+      !isPluginRecordId(result.draftId) ||
+      !isFeedbackCategory(result.category) ||
+      typeof result.title !== "string" ||
+      result.title.trim().length === 0 ||
+      typeof result.bodyPreview !== "string" ||
+      typeof result.attachSession !== "boolean" ||
+      typeof result.createdAt !== "string" ||
+      result.createdAt.trim().length === 0
+    ) {
+      return null;
+    }
+    if (
+      result.threadId !== undefined &&
+      result.threadId !== null &&
+      typeof result.threadId !== "string"
+    ) {
+      return null;
+    }
+    const threadId = typeof result.threadId === "string" ? result.threadId.trim() : "";
+    return {
+      kind: "app__prepare_feedback",
+      draftId: result.draftId,
+      category: result.category,
+      title: result.title,
+      bodyPreview: result.bodyPreview,
+      ...(threadId.length > 0 ? { threadId } : {}),
+      attachSession: result.attachSession,
+      createdAt: result.createdAt,
     };
   }
 

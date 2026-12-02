@@ -1,0 +1,112 @@
+.xtwork-feedback-root {
+  --xtwork-feedback-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.xtwork-feedback-press {
+  transition: transform 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.xtwork-feedback-press:active:not(:disabled):not([aria-disabled="true"]) {
+  transform: scale(0.97);
+}
+
+.xtwork-feedback-card {
+  transition:
+    transform 180ms cubic-bezier(0.23, 1, 0.32, 1),
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .xtwork-feedback-card:hover {
+    transform: translateY(-1px);
+  }
+}
+
+.xtwork-feedback-card:active {
+  transform: scale(0.992);
+}
+
+@keyframes xtwork-feedback-stamp-reveal {
+  from {
+    clip-path: inset(0 100% 0 0);
+    opacity: 0.72;
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+    opacity: 1;
+  }
+}
+
+@keyframes xtwork-feedback-stamp-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes xtwork-feedback-tray-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.xtwork-signoff-stamp[data-just-signed="true"] {
+  animation: xtwork-feedback-stamp-reveal 380ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+.xtwork-feedback-tray-enter {
+  animation: xtwork-feedback-tray-in 180ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+.xtwork-feedback-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--app-scrollbar-thumb) transparent;
+}
+
+.xtwork-feedback-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.xtwork-feedback-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.xtwork-feedback-scroll::-webkit-scrollbar-thumb {
+  background: var(--app-scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xtwork-feedback-press,
+  .xtwork-feedback-card {
+    transition: border-color 150ms ease, background-color 150ms ease;
+  }
+
+  .xtwork-feedback-press:active:not(:disabled):not([aria-disabled="true"]),
+  .xtwork-feedback-card:active {
+    transform: none;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .xtwork-feedback-card:hover {
+      transform: none;
+    }
+  }
+
+  .xtwork-signoff-stamp[data-just-signed="true"] {
+    animation: xtwork-feedback-stamp-fade 200ms ease both;
+  }
+
+  .xtwork-feedback-tray-enter {
+    animation: xtwork-feedback-stamp-fade 150ms ease both;
+  }
+}
