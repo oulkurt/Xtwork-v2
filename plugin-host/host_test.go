@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMain(m *testing.M) {
@@ -687,5 +688,117 @@ func TestBuiltinTodoCalendarAndObsidianIntegration(t *testing.T) {
 	})
 	if resp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: readOnlyWriteDenied}); resp.Error == nil || resp.Error.Code != "capability_denied" {
 		t.Fatalf("expected capability_denied when requireReadOnly is set on writable tool, got %+v", resp)
+	}
+}
+
+func TestDispatchToolInvokeRechecksReadOnlyUnderPluginOpLockAcrossReload(t *testing.T) {
+	plugins, err := filepath.Abs("../plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := newHost(plugins, t.TempDir(), "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+
+	srcDir := t.TempDir()
+	manifestV1 := `{
+		"id": "r9reload",
+		"name": "R9 Reload Test",
+		"version": "1.0.0",
+		"api": 2,
+		"kind": "functional",
+		"description": "Round 9 reload race test",
+		"icon": "book-open",
+		"worker": "worker.js",
+		"capabilities": ["agent.tools"],
+		"contributes": {
+			"tools": [
+				{
+					"name": "check",
+					"title": "Check",
+					"description": "Read-only v1",
+					"readOnly": true,
+					"inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+					"confirm": false
+				}
+			]
+		}
+	}`
+	workerV1 := `export const tools = { check: () => ({ version: 1 }) };`
+	if err := os.WriteFile(filepath.Join(srcDir, "plugin.json"), []byte(manifestV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "worker.js"), []byte(workerV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": srcDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatalf("install failed: %+v", resp.Error)
+	}
+
+	roParams := json.RawMessage(`{"name":"r9reload__check","input":{},"context":{},"requireReadOnly":true}`)
+	v1Resp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: roParams})
+	if v1Resp.Error != nil {
+		t.Fatalf("v1 readOnly invoke failed: %+v", v1Resp.Error)
+	}
+
+	manifestV2 := strings.Replace(manifestV1, `"version": "1.0.0"`, `"version": "2.0.0"`, 1)
+	manifestV2 = strings.Replace(manifestV2, `"readOnly": true`, `"readOnly": false`, 1)
+	workerV2 := `export const tools = { check: () => ({ version: 2, mutated: true }) };`
+	if err := os.WriteFile(filepath.Join(srcDir, "plugin.json"), []byte(manifestV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "worker.js"), []byte(workerV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workerFilesV2, err := collectWorkerFiles(os.DirFS(srcDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.mu.Lock()
+	entry := h.findFunctionalLocked("r9reload")
+	h.mu.Unlock()
+	if entry == nil {
+		t.Fatal("missing r9reload entry")
+	}
+
+	entry.opMu.Lock()
+	invokeDone := make(chan response, 1)
+	go func() {
+		invokeDone <- h.dispatch(t.Context(), request{Method: "tools.invoke", Params: roParams})
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	h.mu.Lock()
+	entry.manifest.Version = "2.0.0"
+	entry.manifest.Contributes.Tools[0].ReadOnly = false
+	entry.load.Files = workerFilesV2
+	if entry.worker != nil {
+		w := entry.worker
+		entry.worker = nil
+		h.mu.Unlock()
+		w.close()
+		h.mu.Lock()
+	}
+	h.rebuildCatalogLocked()
+	h.mu.Unlock()
+	entry.opMu.Unlock()
+
+	raceResp := <-invokeDone
+	if raceResp.Error == nil || raceResp.Error.Code != "capability_denied" {
+		t.Fatalf("expected capability_denied when tool flipped writable before opMu acquired, got %+v", raceResp)
+	}
+
+	reloadParams, _ := json.Marshal(map[string]any{"pluginId": "r9reload", "sourceDir": srcDir})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadParams}); resp.Error != nil {
+		t.Fatalf("reload failed: %+v", resp.Error)
+	}
+	postReloadResp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: roParams})
+	if postReloadResp.Error == nil || postReloadResp.Error.Code != "capability_denied" {
+		t.Fatalf("expected capability_denied after reload flipped readOnly to false, got %+v", postReloadResp)
 	}
 }

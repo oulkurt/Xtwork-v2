@@ -4202,4 +4202,268 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("closes Round-9 Slice 3 gaps: wake commit guard checks projectErrors projectIds, items_due/custom_digest record listItems errors, concurrent updatePatrol preserves partial edits, snapshot failure preserves old fingerprint for recovery wake, custom_digest sees event #101+ and owner items past 50 patrol items, upgrade backfills last_outcome_at, and Crew fails cleanly without orchestrator", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-r9-s3-"));
+    const repoA = join(tempDir, "repo-a");
+    const repoB = join(tempDir, "repo-b");
+    await mkdir(repoA, { recursive: true });
+    await mkdir(repoB, { recursive: true });
+    for (const dir of [repoA, repoB]) {
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+      execFileSync("git", ["config", "user.email", "test@xtwork.local"], { cwd: dir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+      await writeFile(join(dir, "README.md"), "# Init\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: dir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+      await writeFile(join(dir, "dirty.txt"), "changed\n", "utf8");
+    }
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const sql = yield* SqlClient.SqlClient;
+          const l1 = yield* leaders.createLeader({
+            id: "leader-r9-p1",
+            name: "R9 Patrol Leader",
+            awarenessScope: { kind: "projects", projectIds: ["proj-r9-a", "proj-r9-b"] },
+            dispatchProjectIds: ["proj-r9-a", "proj-r9-b"],
+            capabilityTier: "scoped_dispatch",
+          });
+          yield* leaders.updateLeader(l1.id, { pinnedThreadId: "xtwork-leader-r9-p1" });
+
+          const runChild = Effect.runPromiseWith(yield* Effect.context<never>());
+          let failListItems = false;
+          let failSnap = false;
+          let onBeforeWakeCommit: (() => Promise<void>) | null = null;
+          const wakeTexts: string[] = [];
+
+          const wrappedItems: typeof items = {
+            ...items,
+            listItems: (input) =>
+              failListItems
+                ? (Effect.fail(imError("listItems transient error")) as unknown as ReturnType<
+                    typeof items.listItems
+                  >)
+                : items.listItems(input),
+          };
+
+          setActiveXtworkPolicyHook({
+            isProtectedThread: () => false,
+            getProtectedContext: () => undefined,
+            resolveProviderPolicy: () => ({
+              protected: false,
+              policyDigest: null,
+              failClosed: false,
+              policyChanged: false,
+            }),
+            hasPersistedRunPolicy: () => false,
+            bindRunPolicyInTxn: (cmdId, tid, rid) =>
+              leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+            publishBoundRunPolicySync: () => {},
+            recordNativeThreadPolicy: () => Effect.void,
+            findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+            findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+            getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+            resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+          });
+
+          try {
+            const patrolSvc = yield* makeNavigatorPatrolService({
+              leaders,
+              items: wrappedItems,
+              projectStore: {
+                listShells: () =>
+                  Effect.succeed([
+                    { id: ProjectId.make("proj-r9-a"), title: "RepoA", workspaceRoot: repoA },
+                    { id: ProjectId.make("proj-r9-b"), title: "RepoB", workspaceRoot: repoB },
+                  ]),
+              } as never,
+              projection: {
+                getAgentAwarenessSnapshot: () =>
+                  failSnap
+                    ? Effect.fail(imError("snapshot unavailable"))
+                    : Effect.succeed({ snapshotSequence: 1, threads: [] }),
+              } as never,
+              orchestrator: {
+                dispatch: (cmd: { readonly commandId: string; readonly threadId: string; readonly text?: string }) =>
+                  Effect.gen(function* () {
+                    if (onBeforeWakeCommit) {
+                      const cb = onBeforeWakeCommit;
+                      onBeforeWakeCommit = null;
+                      yield* Effect.promise(cb);
+                    }
+                    if (hasActiveLaunchCommitGuard(cmd.commandId)) {
+                      yield* bindXtworkRunPolicyInTxn(cmd.commandId, cmd.threadId, `run-${cmd.commandId}`);
+                    }
+                    if (cmd.text) wakeTexts.push(cmd.text);
+                    return { storedEvents: [] };
+                  }),
+              } as never,
+              commandRunner: async (input) => {
+                if (input.cwd === repoA && input.args[0] === "status") {
+                  return { stdout: "", stderr: "REPO-A-DIAG-ERR", ok: false };
+                }
+                const stdout = execFileSync(input.command, [...input.args], {
+                  cwd: input.cwd,
+                  encoding: "utf8",
+                });
+                return { stdout, stderr: "", ok: true };
+              },
+            });
+
+            const pErrGuard = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Error Project Guard",
+              kind: "git_repo_health",
+              projectIds: ["proj-r9-a", "proj-r9-b"],
+              config: { wakeLlmOnDelta: true },
+            });
+            const wakesBeforeErrGuard = wakeTexts.length;
+            onBeforeWakeCommit = async () => {
+              await runChild(
+                leaders.updateLeader(l1.id, {
+                  awarenessScope: { kind: "projects", projectIds: ["proj-r9-b"] },
+                }),
+              );
+            };
+            const errGuardRun = yield* patrolSvc.runPatrolNow(pErrGuard.id, l1.id, { force: true });
+            expect(errGuardRun.outcome).toBe("error");
+            expect(wakeTexts.length).toBe(wakesBeforeErrGuard);
+
+            const pMerge = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Original Name",
+              kind: "items_due",
+              intervalMinutes: 30,
+            });
+            yield* Effect.all(
+              [
+                patrolSvc.updatePatrol(pMerge.id, l1.id, { name: "Renamed Concurrent" }),
+                patrolSvc.updatePatrol(pMerge.id, l1.id, { intervalMinutes: 90 }),
+              ],
+              { concurrency: "unbounded" },
+            );
+            const mergedPatrol = yield* patrolSvc.getPatrol(pMerge.id);
+            expect(mergedPatrol?.name).toBe("Renamed Concurrent");
+            expect(mergedPatrol?.intervalMinutes).toBe(90);
+
+            failListItems = true;
+            const listErrRun = yield* patrolSvc.runPatrolNow(pMerge.id, l1.id);
+            expect(listErrRun.outcome).toBe("error");
+            expect((yield* patrolSvc.listPatrolRuns(pMerge.id)).length).toBeGreaterThanOrEqual(1);
+            failListItems = false;
+
+            const pSnapRec = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Snap Recovery Wake",
+              kind: "git_repo_health",
+              projectIds: ["proj-r9-b"],
+              config: { wakeLlmOnDelta: true },
+            });
+            const wakesBeforeSnap = wakeTexts.length;
+            failSnap = true;
+            const snapFailRun = yield* patrolSvc.runPatrolNow(pSnapRec.id, l1.id);
+            expect(snapFailRun.outcome).toBe("error");
+            expect(wakeTexts.length).toBe(wakesBeforeSnap);
+            failSnap = false;
+            const snapOkRun = yield* patrolSvc.runPatrolNow(pSnapRec.id, l1.id);
+            expect(snapOkRun.outcome).toBe("woke_llm");
+            expect(wakeTexts.length).toBe(wakesBeforeSnap + 1);
+
+            const manyEvtItem = yield* items.createItem({
+              leaderId: l1.id,
+              title: "Over 100 Events Item",
+              doneMeans: "Catch #101",
+            });
+            const baseTs = manyEvtItem.item.createdAt;
+            for (let idx = 1; idx <= 105; idx++) {
+              yield* sql`
+                INSERT INTO xtwork_item_events (
+                  event_id, item_id, leader_id, action, actor_kind, actor_run_id, payload_json, mail, created_at
+                ) VALUES (
+                  ${`evt-r9-${idx}`}, ${manyEvtItem.item.id}, ${l1.id}, 'updated',
+                  ${idx === 105 ? "owner" : "patrol"}, NULL, '{}', 'none',
+                  ${idx === 105 ? baseTs + 10_000 : baseTs - 1_000}
+                )
+              `;
+            }
+            yield* sql`UPDATE xtwork_items SET updated_at = ${baseTs + 10_000} WHERE id = ${manyEvtItem.item.id}`;
+            for (let pIdx = 0; pIdx < 55; pIdx++) {
+              yield* items.createItem({
+                leaderId: l1.id,
+                title: `Patrol Noise ${pIdx}`,
+                doneMeans: "Noise",
+                sourceOrigin: "patrol",
+                actorKind: "patrol",
+              });
+            }
+            const pDigest101 = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Digest 101",
+              kind: "custom_digest",
+              projectIds: ["proj-r9-b"],
+            });
+            yield* sql`UPDATE xtwork_navigator_patrols SET last_run_at = ${baseTs + 5_000} WHERE id = ${pDigest101.id}`;
+            const digest101Run = yield* patrolSvc.runPatrolNow(pDigest101.id, l1.id, {
+              nowMs: baseTs + 20_000,
+            });
+            expect(digest101Run.outcome).toBe("flagged");
+            expect(digest101Run.summary).toContain("1 项事项变动");
+
+            const pUpClean = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Upgrade Clean",
+              kind: "items_due",
+            });
+            const pUpErr = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Upgrade Err",
+              kind: "items_due",
+            });
+            const upBase = yield* Clock.currentTimeMillis;
+            yield* sql`
+              UPDATE xtwork_navigator_patrols
+              SET last_status = 'silent_clean', last_run_at = ${upBase + 100_000}, last_outcome_at = NULL
+              WHERE id = ${pUpClean.id}
+            `;
+            yield* sql`
+              UPDATE xtwork_navigator_patrols
+              SET last_status = 'error', last_run_at = NULL, last_outcome_at = NULL, updated_at = ${upBase + 200_000}
+              WHERE id = ${pUpErr.id}
+            `;
+            yield* sql`
+              INSERT INTO xtwork_navigator_patrol_runs (
+                run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+              ) VALUES (
+                'prun-r9-up-err', ${pUpErr.id}, ${l1.id}, ${upBase + 200_000}, ${upBase + 200_000}, 'error', 1, NULL, 'upgraded err', NULL
+              )
+            `;
+            const upgradedSvc = yield* makeNavigatorPatrolService({ leaders, items });
+            expect((yield* upgradedSvc.summarizeLeader(l1.id)).lastOutcome).toBe("error");
+
+            const schedNoOrch = yield* makeCrewScheduler({ leaders, items, inquiries });
+            const noOrchRes = yield* schedNoOrch.requestCrewDispatch({
+              leaderId: l1.id,
+              projectId: "proj-r9-b",
+              title: "No Orchestrator Crew",
+              prompt: "Should fail",
+              parentThreadId: "xtwork-leader-r9-p1",
+              clientRequestId: "r9-no-orch-1",
+              callerOrigin: "desktop_user",
+            });
+            expect(noOrchRes.status).toBe("failed");
+            expect((yield* schedNoOrch.getSlotBudget()).activeGlobal).toBe(0);
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+          }
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

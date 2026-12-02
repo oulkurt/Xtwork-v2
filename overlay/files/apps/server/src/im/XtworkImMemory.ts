@@ -270,28 +270,40 @@ export class XtworkImMemory {
     const prevPrimary = await this.readOptional(primary);
     await this.atomicWrite(primary, content);
     if (fallback) {
+      const rollbackPrimary = async (cause: unknown, phase: string) => {
+        try {
+          if (prevPrimary !== undefined) {
+            await this.atomicWrite(primary, prevPrimary);
+          } else {
+            await rm(primary, { force: true });
+          }
+        } catch (rollbackError) {
+          const writeMsg = cause instanceof Error ? cause.message : String(cause);
+          const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          throw new Error(
+            `Failed to ${phase} shared snapshot mirror (${writeMsg}) and failed to rollback primary (${rollbackMsg}).`,
+          );
+        }
+      };
+      let shouldWriteFallback = false;
       try {
         const stat = await lstat(fallback);
         if (stat.isSymbolicLink()) {
           throw new Error("Path is outside the allowed directory.");
         }
-        if (stat.isFile()) {
-          await this.atomicWrite(fallback, content);
+        shouldWriteFallback = stat.isFile();
+      } catch (statError) {
+        if (!(statError instanceof Error && "code" in statError && statError.code === "ENOENT")) {
+          await rollbackPrimary(statError, "inspect");
+          throw statError;
         }
-      } catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-          try {
-            if (prevPrimary !== undefined) {
-              await this.atomicWrite(primary, prevPrimary);
-            } else {
-              await rm(primary, { force: true });
-            }
-          } catch (rollbackError) {
-            const writeMsg = error instanceof Error ? error.message : String(error);
-            const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-            throw new Error(`Failed to update shared snapshot mirror (${writeMsg}) and failed to rollback primary (${rollbackMsg}).`);
-          }
-          throw error;
+      }
+      if (shouldWriteFallback) {
+        try {
+          await this.atomicWrite(fallback, content);
+        } catch (writeError) {
+          await rollbackPrimary(writeError, "update");
+          throw writeError;
         }
       }
     }

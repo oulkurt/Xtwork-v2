@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
-index 1082b47e..217e18ae 100644
+index 1082b47e..aa6dff2e 100644
 --- a/apps/server/src/mcp/McpHttpServer.ts
 +++ b/apps/server/src/mcp/McpHttpServer.ts
 @@ -32,6 +32,7 @@ import * as ServerSettings from "../serverSettings.ts";
@@ -10,7 +10,7 @@ index 1082b47e..217e18ae 100644
  import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
  import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
  import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-@@ -94,7 +95,14 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
+@@ -94,8 +95,16 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
  import { MCP_HTTP_PATH } from "../httpCors.ts";
  import { requestUrl } from "../requestUrl.ts";
  import * as XtworkImMcp from "../im/XtworkImMcp.ts";
@@ -23,9 +23,11 @@ index 1082b47e..217e18ae 100644
 +  type NavigatorCallerLineage,
 +} from "../im/XtworkNavigatorScope.ts";
  import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
++import { XtworkPlugins } from "./XtworkPluginService.ts";
  import { isPluginToolName } from "./XtworkPluginHost.ts";
  
-@@ -680,10 +688,38 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
+ const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
+@@ -680,10 +689,38 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
            fiber.context,
            McpInvocationContext.McpInvocationContext,
          );
@@ -68,7 +70,7 @@ index 1082b47e..217e18ae 100644
            Effect.provideService(PreviewAutomationBroker.PreviewAutomationBroker, broker),
            Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
-@@ -1405,27 +1441,95 @@ export const layerTools = Layer.mergeAll(
+@@ -1405,27 +1442,102 @@ export const layerTools = Layer.mergeAll(
    XtworkPluginMcp.layer,
    XtworkPluginMcp.visibilityLayer,
    XtworkImMcp.layer,
@@ -129,6 +131,7 @@ index 1082b47e..217e18ae 100644
    McpToolExposure.McpToolExposure,
    Effect.gen(function* () {
      const server = yield* McpServer.McpServer;
++    const xtworkPlugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
 +    const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
 +    const threadManagement = Option.getOrUndefined(
 +      yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
@@ -164,12 +167,18 @@ index 1082b47e..217e18ae 100644
 +                  })),
 +                )
 +              : undefined;
-+          return XtworkNavigatorMcp.isNavigatorToolVisible({
++          const navigatorVisible = XtworkNavigatorMcp.isNavigatorToolVisible({
 +            threadId,
 +            runId: invocation?.thread?.runId,
 +            tool: target,
 +            isProtected,
 +            callerLineage,
++          });
++          if (!navigatorVisible) return false;
++          return yield* XtworkPluginMcp.isPluginToolVisibleForCaller({
++            target,
++            plugins: xtworkPlugins,
++            projection: getThreadShell ? { getThreadShell } : undefined,
 +          });
 +        }),
      );
@@ -202,10 +211,10 @@ index cb1ff850..9926c342 100644
          .filter((match) => match.score > 0)
          .sort((a, b) => b.score - a.score)
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index decf57b5..c8cd834f 100644
+index dde830ac..9a88ff1b 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
-@@ -90,6 +90,10 @@ import * as Ref from "effect/Ref";
+@@ -91,6 +91,10 @@ import * as Ref from "effect/Ref";
  import * as Schema from "effect/Schema";
  import * as Stream from "effect/Stream";
  
@@ -216,7 +225,7 @@ index decf57b5..c8cd834f 100644
  import { isLeaderDesktopThread } from "../im/XtworkImSecurity.ts";
  import {
    assertNavigatorProjectAccess,
-@@ -2868,10 +2872,33 @@ const make = Effect.gen(function* () {
+@@ -2944,10 +2948,33 @@ const make = Effect.gen(function* () {
            message: imDelegationBlock.message,
          });
        }
@@ -250,7 +259,7 @@ index decf57b5..c8cd834f 100644
        const isRemoteEnvironmentTarget =
          input.target !== undefined && environmentId !== undefined;
  
-@@ -3015,10 +3042,22 @@ const make = Effect.gen(function* () {
+@@ -3091,10 +3118,22 @@ const make = Effect.gen(function* () {
          yield* requireCapability(callerScope);
          const scope = yield* requireThreadScope(callerScope, "delegate_task");
          // The task's child runs as an ordinary thread there; this thread keeps the task.
@@ -277,7 +286,7 @@ index decf57b5..c8cd834f 100644
          return yield* input.mode === "wait"
            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
            : readTask(scope, taskId, false, true);
-@@ -3047,7 +3086,6 @@ const make = Effect.gen(function* () {
+@@ -3123,7 +3162,6 @@ const make = Effect.gen(function* () {
          );
        }
        const providers = yield* loadProviders;
@@ -285,7 +294,7 @@ index decf57b5..c8cd834f 100644
        const commandId = stableCommandId({
          scope,
          requestKey: key,
-@@ -3249,7 +3287,7 @@ const make = Effect.gen(function* () {
+@@ -3325,7 +3363,7 @@ const make = Effect.gen(function* () {
        // ThreadManagementService.dispatch is the chokepoint for this command
        // type's own enablement check, using the same command id and its
        // receipt-replay exemption, so no separate assert runs here.
@@ -294,7 +303,7 @@ index decf57b5..c8cd834f 100644
          .dispatch({
            type: "delegated_task.request",
            createdBy: "agent",
-@@ -3279,6 +3317,23 @@ const make = Effect.gen(function* () {
+@@ -3355,6 +3393,23 @@ const make = Effect.gen(function* () {
                  ),
            ),
          );

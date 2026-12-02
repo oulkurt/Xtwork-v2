@@ -1044,46 +1044,104 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     yield* inquiries.reconcilePendingHomeWriteJournals(home).pipe(Effect.ignore);
   }
   if (leaders && home) {
-    const existingLeaders = yield* leaders.listLeaders().pipe(Effect.orElseSucceed(() => [] as LeaderRecord[]));
+    const ensuredDefaultLeader = yield* leaders.ensureDefaultLeader();
+    const existingLeaders = yield* leaders.listLeaders().pipe(Effect.orElseSucceed(() => [ensuredDefaultLeader]));
+    let defaultLeaderRoleSyncOk = true;
     for (const existingLeader of existingLeaders) {
       yield* tryWork(() => home.reconcilePendingMirrorSyncs(existingLeader.id)).pipe(Effect.ignore);
-      yield* tryWork(() =>
+      const roleRecRes = yield* tryWork(() =>
         reconcilePendingRoleSync({ home, leaders, leaderId: existingLeader.id }),
-      ).pipe(Effect.ignore);
-    }
-    const defaultLeader = yield* leaders.ensureDefaultLeader();
-    if (memory) {
-      const migratedRole = yield* tryWork(() => memory.read("role", undefined, DEFAULT_LEADER_ID)).pipe(
-        Effect.orElseSucceed(() => ""),
-      );
-      if (migratedRole && !defaultLeader.role) {
-        yield* leaders.updateLeader(DEFAULT_LEADER_ID, { role: migratedRole });
+      ).pipe(Effect.result);
+      if (roleRecRes._tag === "Failure" && existingLeader.id === ensuredDefaultLeader.id) {
+        defaultLeaderRoleSyncOk = false;
       }
     }
-    yield* tryWork(() => home.syncNavigatorManifest(defaultLeader)).pipe(Effect.ignore);
+    const defaultLeader = (yield* leaders.getLeader(ensuredDefaultLeader.id)) ?? ensuredDefaultLeader;
+    const hasPendingDefaultJournal = yield* tryWork(() =>
+      home.hasPendingRoleSyncJournal(defaultLeader.id),
+    ).pipe(Effect.orElseSucceed(() => true));
     const defaultTpl = getNavigatorTemplate("chief_of_staff");
-    if (defaultTpl) {
-      const existingSoul = yield* tryWork(() =>
-        home.readFile({ leaderId: defaultLeader.id, kind: "soul" }),
-      ).pipe(Effect.orElseSucceed(() => ({ content: "", exists: true })));
-      if (!existingSoul.exists) {
-        const seedSoul = defaultLeader.role || defaultTpl.soulMarkdown;
-        yield* tryWork(() =>
-          syncLeaderSoulFilesAndDb({
-            home,
-            leaders,
-            leaderId: defaultLeader.id,
-            content: seedSoul,
-          }),
-        ).pipe(Effect.ignore);
+    if (defaultLeaderRoleSyncOk && !hasPendingDefaultJournal) {
+      const inspected = yield* tryWork(() => home.inspectSoulFiles(defaultLeader.id)).pipe(Effect.result);
+      if (inspected._tag === "Success") {
+        const { soulExists, soulContent, roleExists, roleContent } = inspected.success;
+        if (!defaultLeader.role) {
+          if (soulExists || roleExists) {
+            const canonical = soulExists ? (soulContent ?? "") : (roleContent ?? "");
+            if (canonical.length > 0 && Buffer.byteLength(canonical, "utf8") <= MAX_COMPANION_FILE_BYTES) {
+              yield* tryWork(() =>
+                syncLeaderSoulFilesAndDb({
+                  home,
+                  leaders,
+                  leaderId: defaultLeader.id,
+                  content: canonical,
+                }),
+              ).pipe(Effect.ignore);
+            } else if (canonical.length > 0) {
+              const mirrored = yield* tryWork(() =>
+                home.restoreSoulFiles(defaultLeader.id, {
+                  soulExists: true,
+                  soulContent: canonical,
+                  roleExists: true,
+                  roleContent: canonical,
+                }),
+              ).pipe(Effect.result);
+              if (mirrored._tag === "Success") {
+                yield* leaders.updateLeader(defaultLeader.id, { role: canonical }).pipe(Effect.ignore);
+              }
+            } else if (!soulExists || !roleExists || soulContent !== "" || roleContent !== "") {
+              yield* tryWork(() =>
+                home.restoreSoulFiles(defaultLeader.id, {
+                  soulExists: true,
+                  soulContent: "",
+                  roleExists: true,
+                  roleContent: "",
+                }),
+              ).pipe(Effect.ignore);
+            }
+          } else if (defaultTpl) {
+            yield* tryWork(() =>
+              syncLeaderSoulFilesAndDb({
+                home,
+                leaders,
+                leaderId: defaultLeader.id,
+                content: defaultTpl.soulMarkdown,
+              }),
+            ).pipe(Effect.ignore);
+          }
+        } else if (!soulExists || !roleExists) {
+          if (Buffer.byteLength(defaultLeader.role, "utf8") <= MAX_COMPANION_FILE_BYTES) {
+            yield* tryWork(() =>
+              syncLeaderSoulFilesAndDb({
+                home,
+                leaders,
+                leaderId: defaultLeader.id,
+                content: defaultLeader.role,
+              }),
+            ).pipe(Effect.ignore);
+          } else {
+            yield* tryWork(() =>
+              home.restoreSoulFiles(defaultLeader.id, {
+                soulExists: true,
+                soulContent: defaultLeader.role,
+                roleExists: true,
+                roleContent: defaultLeader.role,
+              }),
+            ).pipe(Effect.ignore);
+          }
+        }
       }
+    }
+    const syncedDefaultLeader = (yield* leaders.getLeader(defaultLeader.id)) ?? defaultLeader;
+    yield* tryWork(() => home.syncNavigatorManifest(syncedDefaultLeader)).pipe(Effect.ignore);
+    if (defaultTpl) {
       const existingCrew = yield* tryWork(() =>
-        home.readFile({ leaderId: defaultLeader.id, kind: "crew" }),
+        home.readFile({ leaderId: syncedDefaultLeader.id, kind: "crew" }),
       ).pipe(Effect.orElseSucceed(() => ({ content: "", exists: true })));
       if (!existingCrew.exists) {
         yield* tryWork(() =>
           home.writeStaticFile({
-            leaderId: defaultLeader.id,
+            leaderId: syncedDefaultLeader.id,
             kind: "crew",
             content: defaultTpl.crewGuidelinesMarkdown,
           }),
@@ -3687,7 +3745,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                       fields.expectedVersion < 1
                     ) {
                       return yield* Effect.fail(
-                        routeFail(409, "更新事项提案缺少有效整数版本号 expectedVersion，拒绝覆盖当前事项。"),
+                        routeFail(400, "更新事项提案缺少有效整数版本号 expectedVersion，拒绝覆盖当前事项。"),
                       );
                     }
                     const expectedVersion = fields.expectedVersion;

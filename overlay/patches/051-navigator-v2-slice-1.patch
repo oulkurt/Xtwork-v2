@@ -1,3 +1,95 @@
+diff --git a/apps/server/src/issue/IssueService.ts b/apps/server/src/issue/IssueService.ts
+index fbf869e5..b6ee9cba 100644
+--- a/apps/server/src/issue/IssueService.ts
++++ b/apps/server/src/issue/IssueService.ts
+@@ -164,6 +164,9 @@ export class IssueService extends Context.Service<
+     readonly projectScope: (
+       projectId: ProjectId,
+     ) => Effect.Effect<IssueScopeRef & { readonly host: string }, IssueError>;
++    readonly projectScopes?: (
++      projectId: ProjectId,
++    ) => Effect.Effect<ReadonlyArray<IssueScopeRef & { readonly host: string }>, IssueError>;
+     /**
+      * Resolve through a matching project, preferring `preferredProjectId`; other scopes are read-only.
+      * Standalone links must match the workspace in the issue's canonical URL from the connected
+@@ -172,6 +175,10 @@ export class IssueService extends Context.Service<
+     readonly resolveUrl: (
+       url: string,
+       preferredProjectId?: ProjectId,
++      options?: {
++        readonly isProjectAllowed?: (projectId: ProjectId) => boolean;
++        readonly requireOwnProject?: boolean;
++      },
+     ) => Effect.Effect<
+       IssueRef & {
+         readonly host: string;
+@@ -660,6 +667,21 @@ const make = Effect.gen(function* () {
+     return { projectId, tracker: own.tracker, host: own.host, scope: own.scope };
+   });
+ 
++  const projectScopes: NonNullable<IssueService["Service"]["projectScopes"]> = Effect.fn(
++    "IssueService.projectScopes",
++  )(function* (projectId) {
++    const { supported } = yield* listProjects({ projectId });
++    if (supported.length === 0) {
++      return yield* new IssueUnavailableError({ reason: "tracker-unsupported" });
++    }
++    return supported.map((own) => ({
++      projectId,
++      tracker: own.tracker,
++      host: own.host,
++      scope: own.scope,
++    }));
++  });
++
+   /** A host whose hostname does not name it, such as GitHub Enterprise Server, is vouched for by a project on it. */
+   const parseOnProjectHost = (value: string) => {
+     const url = parseUrl(value);
+@@ -679,7 +701,7 @@ const make = Effect.gen(function* () {
+   };
+ 
+   const resolveUrl: IssueService["Service"]["resolveUrl"] = Effect.fn("IssueService.resolveUrl")(
+-    function* (url, preferredProjectId) {
++    function* (url, preferredProjectId, options) {
+       const recognized = sourceControlDefinitions.parseIssueUrl(url);
+       const standalone =
+         recognized === null ? findStandaloneIssueUrl(registry.standalone, url) : null;
+@@ -701,7 +723,11 @@ const make = Effect.gen(function* () {
+       const { supported } = yield* listProjects({ host: link.host, authority });
+       const onHost = supported.filter((project) => project.tracker === tracker);
+       const onAuthority = onHost.filter((project) => project.host === authority);
+-      const onTracker = onAuthority.length > 0 ? onAuthority : onHost;
++      const rawOnTracker = onAuthority.length > 0 ? onAuthority : onHost;
++      const onTracker =
++        options?.isProjectAllowed !== undefined
++          ? rawOnTracker.filter((project) => options.isProjectAllowed!(project.project.id))
++          : rawOnTracker;
+       const preferFirst = (projects: ReadonlyArray<SupportedProject>) =>
+         projects.find((project) => project.project.id === preferredProjectId) ?? projects[0];
+       const scope = link.scope.toLowerCase();
+@@ -710,6 +736,14 @@ const make = Effect.gen(function* () {
+         preferFirst(
+           onTracker.filter((project) => project.scope.toLowerCase() === gitHost?.link.scopeAlias),
+         );
++      if (options?.requireOwnProject === true && own === undefined) {
++        return yield* new IssueOperationError({
++          operation: "resolveUrl",
++          reason: "read-only",
++          detail:
++            "Issue URL belongs to a repository or team outside this Navigator's authorized local projects.",
++        });
++      }
+       const lender = own ?? preferFirst(onTracker);
+       if (lender === undefined) {
+         return yield* new IssueUnavailableError({ reason: "tracker-unsupported" });
+@@ -762,6 +796,7 @@ const make = Effect.gen(function* () {
+     setState: interactive(traced("setState", setState)),
+     react: interactive(traced("react", react)),
+     projectScope,
++    projectScopes,
+     resolveUrl,
+   });
+ });
 diff --git a/apps/server/src/mcp/McpToolAccess.ts b/apps/server/src/mcp/McpToolAccess.ts
 index 20a92747..e30d3c0e 100644
 --- a/apps/server/src/mcp/McpToolAccess.ts
@@ -102,10 +194,18 @@ index 20a92747..e30d3c0e 100644
          if (Option.isNone(forwarding)) return yield* linksUnavailable;
          const result = yield* forwarding.value.call(scope, tool, target, {
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index bc0e6002..decf57b5 100644
+index bc0e6002..72c3c43e 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
-@@ -90,6 +90,18 @@ import * as Ref from "effect/Ref";
+@@ -7,6 +7,7 @@ import {
+   NodeId,
+   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+   TurnItemId,
++  type OrchestrationProjectShell,
+   type OrchestrationV2Run,
+   type OrchestrationV2Subagent,
+   type OrchestrationV2ThreadProjection,
+@@ -90,6 +91,18 @@ import * as Ref from "effect/Ref";
  import * as Schema from "effect/Schema";
  import * as Stream from "effect/Stream";
  
@@ -124,7 +224,96 @@ index bc0e6002..decf57b5 100644
  import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
  import {
    subagentResultForRun,
-@@ -1435,6 +1447,16 @@ const make = Effect.gen(function* () {
+@@ -120,6 +133,8 @@ import * as ProjectService from "../project/ProjectService.ts";
+ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+ import { isProtectedXtworkThread } from "../im/XtworkImService.ts";
++import { pullRequestSyncKey } from "../pullRequest/pullRequestSyncKey.ts";
++import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+ import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+ import {
+   checkExternalDelegationAncestry,
+@@ -956,6 +971,79 @@ function listedThreadStatus(shell: OrchestrationV2ThreadShell) {
+   return threadStatus(shell.activityRunStatus, shell.status, shell.pendingBackgroundTasks);
+ }
+ 
++function isPullRequestAllowedForProjects(
++  allowedProjects: ReadonlyArray<OrchestrationProjectShell>,
++  target: { readonly host: string; readonly repository: string },
++): boolean {
++  return allowedProjects.some((project) => {
++    if (project.repositoryIdentity == null) return false;
++    const own = pullRequestSyncKey(
++      { projectId: project.id, host: target.host, repository: target.repository, number: 1 },
++      project.repositoryIdentity,
++    );
++    const projectKey = pullRequestSyncKey(
++      {
++        projectId: project.id,
++        repository: sourceControlDefinitions.repositorySelector(project.repositoryIdentity) ?? "",
++        number: 1,
++      },
++      project.repositoryIdentity,
++    );
++    return (
++      own !== null &&
++      projectKey !== null &&
++      own.host === projectKey.host &&
++      own.repository === projectKey.repository
++    );
++  });
++}
++
++function filterThreadPullRequestsForProjects<
++  T extends Pick<OrchestrationV2ThreadShell, "pullRequests" | "linkedPullRequest">,
++>(
++  thread: T,
++  allowedProjects: ReadonlyArray<OrchestrationProjectShell>,
++  callerThreadId: ThreadId | undefined,
++  callerLineage: Parameters<typeof isNavigatorProjectAllowed>[2],
++): T {
++  const pullRequests =
++    thread.pullRequests === undefined
++      ? undefined
++      : thread.pullRequests.filter((link) => isPullRequestAllowedForProjects(allowedProjects, link));
++  let linkedPullRequest = thread.linkedPullRequest ?? null;
++  if (linkedPullRequest !== null) {
++    let host = "";
++    try {
++      host = new URL(linkedPullRequest.url).host.toLowerCase();
++    } catch {
++      host = "";
++    }
++    const allowed =
++      isNavigatorProjectAllowed(callerThreadId, linkedPullRequest.projectId, callerLineage) &&
++      (host !== ""
++        ? isPullRequestAllowedForProjects(allowedProjects, {
++            host,
++            repository: linkedPullRequest.repository,
++          })
++        : allowedProjects.some((project) => {
++            if (project.repositoryIdentity == null) return false;
++            const selector = sourceControlDefinitions.repositorySelector(project.repositoryIdentity);
++            return (
++              selector !== null &&
++              selector.toLowerCase() === linkedPullRequest!.repository.toLowerCase()
++            );
++          }));
++    if (!allowed) {
++      linkedPullRequest = null;
++    }
++  }
++  return {
++    ...thread,
++    ...(pullRequests === undefined ? {} : { pullRequests }),
++    linkedPullRequest,
++  };
++}
++
+ function listItemFromShell(
+   scope: McpInvocationScope,
+   shell: OrchestrationV2ThreadShell,
+@@ -1435,6 +1523,16 @@ const make = Effect.gen(function* () {
        caller.parent !== undefined && threadId === caller.parent.thread.id
          ? caller.parent
          : yield* loadTargetThread(scope, threadId);
@@ -141,7 +330,7 @@ index bc0e6002..decf57b5 100644
      return { ...caller, target } as const;
    });
  
-@@ -1501,6 +1523,16 @@ const make = Effect.gen(function* () {
+@@ -1501,6 +1599,16 @@ const make = Effect.gen(function* () {
          `Thread ${threadId} is no longer available.`,
        );
      }
@@ -158,7 +347,25 @@ index bc0e6002..decf57b5 100644
      const input = { projectId: shell.projectId, threadId };
      // Acknowledging a caller's child-task result matches it against every run and transfer.
      if (
-@@ -2278,11 +2310,31 @@ const make = Effect.gen(function* () {
+@@ -1516,7 +1624,7 @@ const make = Effect.gen(function* () {
+           "contextTransfers",
+         ])
+         .pipe(Effect.mapError(threadManagementFailure));
+-      return { parent, target, shell, runCount: target.runs.length } as const;
++      return { parent, callerLineage, target, shell, runCount: target.runs.length } as const;
+     }
+     // Long threads hold thousands of runs; the read shows only the recent and active ones.
+     const [records, runCount] = yield* Effect.all([
+@@ -1533,7 +1641,7 @@ const make = Effect.gen(function* () {
+       })
+       .pipe(Effect.mapError(threadManagementFailure));
+     const target = { ...records, providerTurns, contextTransfers: [] };
+-    return { parent, target, shell, runCount } as const;
++    return { parent, callerLineage, target, shell, runCount } as const;
+   });
+ 
+   const loadProviders = providerRegistry.getProviders;
+@@ -2278,11 +2386,31 @@ const make = Effect.gen(function* () {
      scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
        const { parent, limits } = yield* loadCaller(scope, ["runs"]);
        const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -190,7 +397,7 @@ index bc0e6002..decf57b5 100644
        if (bindToCurrentThread && (parent === undefined || parent.thread.projectId !== projectId)) {
          return yield* failure(
            "invalid_request",
-@@ -2340,6 +2392,14 @@ const make = Effect.gen(function* () {
+@@ -2340,6 +2468,14 @@ const make = Effect.gen(function* () {
      listScheduledTasks: Effect.fn("OrchestratorMcpService.listScheduledTasks")(
        function* (scope, input) {
          const { parent } = yield* loadCaller(scope, []);
@@ -205,7 +412,7 @@ index bc0e6002..decf57b5 100644
          const projectId = input.projectId ?? parent?.thread.projectId;
          const { tasks } = yield* scheduledTasks
            .list()
-@@ -2348,21 +2408,67 @@ const make = Effect.gen(function* () {
+@@ -2348,21 +2484,67 @@ const make = Effect.gen(function* () {
                failure("orchestration_error", `Could not list scheduled tasks: ${error.message}`),
              ),
            );
@@ -281,7 +488,7 @@ index bc0e6002..decf57b5 100644
          yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
          if (
            input.bindToCurrentThread === true &&
-@@ -2393,6 +2499,15 @@ const make = Effect.gen(function* () {
+@@ -2393,6 +2575,15 @@ const make = Effect.gen(function* () {
              : input.bindToCurrentThread && parent !== undefined
                ? parent.thread.id
                : null;
@@ -297,7 +504,7 @@ index bc0e6002..decf57b5 100644
          // Reset the workspace only when the binding flips, so unbinding cannot leave runs in the shared checkout.
          const workspaceStrategy =
            (threadId === null) === (existing.threadId === null)
-@@ -2439,6 +2554,31 @@ const make = Effect.gen(function* () {
+@@ -2439,6 +2630,31 @@ const make = Effect.gen(function* () {
        function* (scope, input) {
          const { parent, limits } = yield* loadCaller(scope, ["runs"]);
          const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
@@ -329,7 +536,7 @@ index bc0e6002..decf57b5 100644
          yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
          yield* scheduledTasks
            .delete({ id: existing.id })
-@@ -3393,6 +3533,17 @@ const make = Effect.gen(function* () {
+@@ -3393,6 +3609,17 @@ const make = Effect.gen(function* () {
      createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
        function* (callerScope, input) {
          const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
@@ -347,7 +554,7 @@ index bc0e6002..decf57b5 100644
          const parentRun = ThreadManagementService.latestActiveRun(parent);
          if (
            parentRun === undefined ||
-@@ -3600,6 +3751,11 @@ const make = Effect.gen(function* () {
+@@ -3600,6 +3827,11 @@ const make = Effect.gen(function* () {
      ),
      listThreads: Effect.fn("OrchestratorMcpService.listThreads")(function* (scope, input) {
        const { parent } = yield* loadCaller(scope, []);
@@ -359,7 +566,7 @@ index bc0e6002..decf57b5 100644
        const projectId = input.allProjects
          ? null
          : yield* resolveProjectTarget(
-@@ -3608,11 +3764,12 @@ const make = Effect.gen(function* () {
+@@ -3608,11 +3840,12 @@ const make = Effect.gen(function* () {
              "Pass projectId, or allProjects: true for every project. This MCP client is not running inside a T3 thread.",
            );
        if (!input.allProjects && input.projectId !== undefined) {
@@ -373,7 +580,7 @@ index bc0e6002..decf57b5 100644
          .listProjectThreads({
            projectId: projectId ?? undefined,
            includeSubagents: input.includeSubagents !== false,
-@@ -3638,7 +3795,7 @@ const make = Effect.gen(function* () {
+@@ -3638,7 +3871,7 @@ const make = Effect.gen(function* () {
                ),
              )
            : null;
@@ -382,7 +589,7 @@ index bc0e6002..decf57b5 100644
          .filter((thread) => mayBeLiveIds === null || mayBeLiveIds.has(thread.id))
          .filter(
            (thread) =>
-@@ -3654,6 +3811,50 @@ const make = Effect.gen(function* () {
+@@ -3654,6 +3887,50 @@ const make = Effect.gen(function* () {
              input.snoozed !== true ||
              (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs),
          );
@@ -433,7 +640,81 @@ index bc0e6002..decf57b5 100644
        // Shells are the costly part, so build them only for the threads the page needs.
        const shellsOf = (threads: ReadonlyArray<{ readonly id: ThreadId }>) =>
          threads.length === 0
-@@ -3780,7 +3981,23 @@ const make = Effect.gen(function* () {
+@@ -3684,18 +3961,40 @@ const make = Effect.gen(function* () {
+         total = filtered.length;
+         page = filtered.slice(cursor, cursor + limit);
+       }
++      const allowedProjectsForPrs = scopedCaller
++        ? (
++            yield* (
++              typeof projects.listShells === "function"
++                ? projects.listShells().pipe(Effect.orElseSucceed(() => []))
++                : Effect.succeed([])
++            )
++          ).filter((proj) => isNavigatorProjectAllowed(parent?.thread.id, proj.id, callerLineage))
++        : null;
+       const nextCursor = cursor + limit < total ? cursor + limit : null;
+       return {
+         projectId,
+         currentThreadId: parent?.thread.id ?? null,
+-        threads: page.map((shell) => listItemFromShell(scope, shell, nowMs)),
++        threads: page.map((shell) =>
++          listItemFromShell(
++            scope,
++            allowedProjectsForPrs === null
++              ? shell
++              : filterThreadPullRequestsForProjects(
++                  shell,
++                  allowedProjectsForPrs,
++                  parent?.thread.id,
++                  callerLineage,
++                ),
++            nowMs,
++          ),
++        ),
+         nextCursor,
+         total,
+       } satisfies OrchestratorMcpThreadListResult;
+     }),
+     readThread: Effect.fn("OrchestratorMcpService.readThread")(function* (scope, input) {
+       const runLimit = input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT;
+-      const { parent, target, shell, runCount } = yield* loadReadableThread(
++      const { parent, callerLineage, target, shell, runCount } = yield* loadReadableThread(
+         scope,
+         input.threadId,
+         runLimit,
+@@ -3735,9 +4034,29 @@ const make = Effect.gen(function* () {
+         { concurrency: 1 },
+       );
+       const messagesByThreadId = new Map(sourceMessages);
++      const scopedReadCaller = isScopedXtworkNavigatorCaller(parent?.thread.id, callerLineage);
++      const filteredTarget = scopedReadCaller
++        ? {
++            ...target,
++            thread: filterThreadPullRequestsForProjects(
++              target.thread,
++              (
++                yield* (
++                  typeof projects.listShells === "function"
++                    ? projects.listShells().pipe(Effect.orElseSucceed(() => []))
++                    : Effect.succeed([])
++                )
++              ).filter((proj) =>
++                isNavigatorProjectAllowed(parent?.thread.id, proj.id, callerLineage),
++              ),
++              parent?.thread.id,
++              callerLineage,
++            ),
++          }
++        : target;
+       const thread = threadDetail(
+         scope,
+-        target,
++        filteredTarget,
+         runCount,
+         timeline.totalItems,
+         shell,
+@@ -3780,7 +4099,23 @@ const make = Effect.gen(function* () {
              );
        // A read past the end of an item's text shows the agent nothing to acknowledge.
        const readPastEnd = (input.textOffset ?? 0) > 0 && items.every((item) => !item.text);
@@ -559,7 +840,7 @@ index f387f481..66f9ad1b 100644
      .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
        turnItemTypes: ["user_input_request"],
 diff --git a/apps/server/src/mcp/toolkits/issues/handlers.ts b/apps/server/src/mcp/toolkits/issues/handlers.ts
-index 1b4235ec..a7c6b96e 100644
+index 1b4235ec..6c33a4ba 100644
 --- a/apps/server/src/mcp/toolkits/issues/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/issues/handlers.ts
 @@ -1,4 +1,5 @@
@@ -649,7 +930,7 @@ index 1b4235ec..a7c6b96e 100644
      return yield* issues
        .projectScope(projectId)
        .pipe(Effect.mapError(() => new IssueProjectNotFoundError({ projectId })));
-@@ -108,16 +131,42 @@ const make = Effect.gen(function* () {
+@@ -108,16 +131,61 @@ const make = Effect.gen(function* () {
    const resolveTarget = Effect.fn("IssuesToolkit.resolveTarget")(function* (
      input: IssueTargetInput,
    ) {
@@ -660,13 +941,33 @@ index 1b4235ec..a7c6b96e 100644
 +    }
      if (input.url !== undefined) {
 -      const preferred = input.projectId ?? (yield* callerThread())?.projectId;
+-      const resolved = yield* issues.resolveUrl(input.url, preferred);
 +      const preferred = input.projectId ?? caller?.projectId;
-       const resolved = yield* issues.resolveUrl(input.url, preferred);
++      const scoped = isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage);
++      const resolved = yield* issues
++        .resolveUrl(
++          input.url,
++          preferred,
++          scoped
++            ? {
++                requireOwnProject: true,
++                isProjectAllowed: (pid) =>
++                  isNavigatorProjectAllowed(scope.thread?.threadId, pid, callerLineage),
++              }
++            : undefined,
++        )
++        .pipe(
++          Effect.mapError((err) =>
++            scoped && err._tag === "IssueOperationError" && err.reason === "read-only"
++              ? new OrchestratorMcpFailure({
++                  code: "capability_denied",
++                  message: err.detail,
++                })
++              : err,
++          ),
++        );
 +      yield* assertNavigatorProjectAccess(scope.thread?.threadId, resolved.projectId, callerLineage);
-+      if (
-+        isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage) &&
-+        !resolved.writable
-+      ) {
++      if (scoped && !resolved.writable) {
 +        return yield* new OrchestratorMcpFailure({
 +          code: "capability_denied",
 +          message:
@@ -696,7 +997,8 @@ index 1b4235ec..a7c6b96e 100644
        key: input.key,
        url: null,
        writable: true,
-@@ -143,7 +192,27 @@ const make = Effect.gen(function* () {
+@@ -142,8 +210,28 @@ const make = Effect.gen(function* () {
+     key: target.key,
    });
  
 -  const readIssue = (target: ResolvedTarget) =>
@@ -726,7 +1028,7 @@ index 1b4235ec..a7c6b96e 100644
  
    /** A link needs the issue's URL, which a key-only reference does not carry; one read fills it. */
    const linkFailure = <E>(cause: Cause.Cause<E>) =>
-@@ -302,7 +371,47 @@ const make = Effect.gen(function* () {
+@@ -302,7 +390,60 @@ const make = Effect.gen(function* () {
        }),
      ),
      list_thread_issues: McpToolAccess.reads((input) =>
@@ -737,9 +1039,9 @@ index 1b4235ec..a7c6b96e 100644
 +        if (!isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage)) {
 +          return listThreadIssues(thread);
 +        }
-+        const scopeByProject = new Map<
++        const scopesByProject = new Map<
 +          string,
-+          { readonly tracker: string; readonly host: string; readonly scope: string } | null
++          ReadonlyArray<{ readonly tracker: string; readonly host: string; readonly scope: string }>
 +        >();
 +        const allowedLinks: Array<NonNullable<OrchestrationV2ThreadShell["issues"]>[number]> = [];
 +        for (const link of thread.issues ?? []) {
@@ -747,28 +1049,41 @@ index 1b4235ec..a7c6b96e 100644
 +            continue;
 +          }
 +          const cacheKey = link.projectId as string;
-+          let bound = scopeByProject.get(cacheKey);
-+          if (bound === undefined) {
-+            const resolvedScope = yield* issues
-+              .projectScope(link.projectId)
-+              .pipe(Effect.orElseSucceed(() => null));
-+            bound = resolvedScope
-+              ? {
-+                  tracker: resolvedScope.tracker,
-+                  host: resolvedScope.host.toLowerCase(),
-+                  scope: resolvedScope.scope.toLowerCase(),
-+                }
-+              : null;
-+            scopeByProject.set(cacheKey, bound);
++          let boundScopes = scopesByProject.get(cacheKey);
++          if (boundScopes === undefined) {
++            const resolvedScopes = yield* (
++              issues.projectScopes !== undefined
++                ? issues.projectScopes(link.projectId)
++                : issues.projectScope(link.projectId).pipe(Effect.map((s) => [s]))
++            ).pipe(Effect.orElseSucceed(() => []));
++            boundScopes = resolvedScopes.map((resolvedScope) => ({
++              tracker: resolvedScope.tracker,
++              host: resolvedScope.host.toLowerCase(),
++              scope: resolvedScope.scope.toLowerCase(),
++            }));
++            scopesByProject.set(cacheKey, boundScopes);
 +          }
-+          if (
-+            bound !== null &&
-+            bound.tracker === link.tracker &&
-+            bound.host === link.host.toLowerCase() &&
-+            bound.scope === link.scope.toLowerCase()
-+          ) {
-+            allowedLinks.push(link);
++          const matchedScope = boundScopes.find(
++            (bound) =>
++              bound.tracker === link.tracker &&
++              bound.host === link.host.toLowerCase() &&
++              bound.scope === link.scope.toLowerCase(),
++          );
++          if (matchedScope === undefined) continue;
++          if (link.tracker === "linear") {
++            const keyMatch = /^([A-Za-z][A-Za-z0-9_]*)-[1-9]\d*$/.exec(link.key.trim());
++            if (!keyMatch || keyMatch[1]!.toLowerCase() !== matchedScope.scope) {
++              continue;
++            }
++            const displayTrimmed = link.displayKey.trim();
++            if (displayTrimmed.length > 0) {
++              const displayMatch = /^([A-Za-z][A-Za-z0-9_]*)-[1-9]\d*$/.exec(displayTrimmed);
++              if (!displayMatch || displayMatch[1]!.toLowerCase() !== matchedScope.scope) {
++                continue;
++              }
++            }
 +          }
++          allowedLinks.push(link);
 +        }
 +        return listThreadIssues({ issues: allowedLinks });
 +      }),
@@ -946,7 +1261,7 @@ index 86e3350b..6156ef72 100644
          // Agents' MCP calls have their own long budget, and an aborted call interrupts git.
          return yield* repositories.cloneRepository(input, { timeoutMs: null }).pipe(
 diff --git a/apps/server/src/mcp/toolkits/pullRequests/handlers.ts b/apps/server/src/mcp/toolkits/pullRequests/handlers.ts
-index 884dd09a..56f83040 100644
+index 884dd09a..3ccd579a 100644
 --- a/apps/server/src/mcp/toolkits/pullRequests/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/pullRequests/handlers.ts
 @@ -1,5 +1,6 @@
@@ -1179,69 +1494,76 @@ index 884dd09a..56f83040 100644
        ),
      );
    });
-@@ -287,6 +395,18 @@ const make = Effect.gen(function* () {
+@@ -273,6 +381,48 @@ const make = Effect.gen(function* () {
+   const guideFailureDetail = (error: { readonly message: string }) =>
+     "detail" in error && typeof error.detail === "string" ? error.detail : error.message;
+ 
++  const assertResolvedTargetsAllowed = Effect.fnUntraced(function* (
++    resolvedTargets: ReadonlyArray<{ readonly host: string; readonly repository: string }>,
++    fallbackProjectId?: OrchestrationProjectShell["id"],
++  ) {
++    const { scope, caller: callerThread, callerLineage } = yield* callerContext();
++    const scoped =
++      isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage) &&
++      (hasActiveXtworkPolicyHook() ||
++        isExplicitlyScopedXtworkCaller(scope.thread?.threadId, callerLineage));
++    if (!scoped || resolvedTargets.length === 0) return;
++    const known = yield* projects
++      .listShells()
++      .pipe(Effect.mapError((cause) => new PullRequestListFailedError({ cause })));
++    const allowedKnown = known.filter((project) =>
++      isNavigatorProjectAllowed(scope.thread?.threadId, project.id, callerLineage),
++    );
++    const fallbackProject = allowedKnown.find(
++      (project) => project.id === (fallbackProjectId ?? callerThread?.projectId),
++    );
++    for (const target of resolvedTargets) {
++      const allowedProject = projectForPullRequest(allowedKnown, target, fallbackProject);
++      if (allowedProject === undefined) {
++        const rawMatchedProject = projectForPullRequest(known, target, fallbackProject);
++        if (
++          rawMatchedProject !== undefined &&
++          !isNavigatorProjectAllowed(scope.thread?.threadId, rawMatchedProject.id, callerLineage)
++        ) {
++          yield* assertNavigatorProjectAccess(
++            scope.thread?.threadId,
++            rawMatchedProject.id,
++            callerLineage,
++          );
++        }
++        return yield* new OrchestratorMcpFailure({
++          code: "capability_denied",
++          message:
++            "Pull request repository is outside this Navigator's authorized local projects.",
++        });
++      }
++    }
++  });
++
+   const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A, E, R>(
+     handle: (params: P) => Effect.Effect<A, E, R>,
+   ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
+@@ -287,6 +437,7 @@ const make = Effect.gen(function* () {
              : {};
          const project = yield* projectOf(thread, PullRequestLinkFailedError);
          const target = yield* resolveTarget(input, project);
-+        const { scope: linkScope, callerLineage: linkCallerLineage } = yield* callerContext();
-+        if (isScopedXtworkNavigatorCaller(linkScope.thread?.threadId, linkCallerLineage) && (hasActiveXtworkPolicyHook() || isExplicitlyScopedXtworkCaller(linkScope.thread?.threadId, linkCallerLineage))) {
-+          const [located] = yield* locateAll([{ url: target.url }], thread.projectId);
-+          if (located === undefined || located.target === null || located.project === undefined) {
-+            return yield* new OrchestratorMcpFailure({
-+              code: "capability_denied",
-+              message:
-+                located?.failure ??
-+                "Pull request repository is outside this Navigator's authorized local projects.",
-+            });
-+          }
-+        }
++        yield* assertResolvedTargetsAllowed([target], thread.projectId);
          const existing = threadPullRequestsOf(thread).find((link) =>
            threadPullRequestKeysEqual(link, target),
          );
-@@ -322,6 +442,23 @@ const make = Effect.gen(function* () {
+@@ -322,6 +473,7 @@ const make = Effect.gen(function* () {
            else if (!targets.some((seen) => threadPullRequestKeysEqual(seen, target.value)))
              targets.push(target.value);
          }
-+        const { scope: linkScope, callerLineage: linkCallerLineage } = yield* callerContext();
-+        if (
-+          targets.length > 0 &&
-+          isScopedXtworkNavigatorCaller(linkScope.thread?.threadId, linkCallerLineage) && (hasActiveXtworkPolicyHook() || isExplicitlyScopedXtworkCaller(linkScope.thread?.threadId, linkCallerLineage))
-+        ) {
-+          const located = yield* locateAll(
-+            targets.map((target) => ({ url: target.url })),
-+            thread.projectId,
-+          );
-+          if (located.some((entry) => entry.target === null || entry.project === undefined)) {
-+            return yield* new OrchestratorMcpFailure({
-+              code: "capability_denied",
-+              message:
-+                "One or more pull request repositories are outside this Navigator's authorized local projects.",
-+            });
-+          }
-+        }
++        yield* assertResolvedTargetsAllowed(targets, thread.projectId);
          const links = threadPullRequestsOf(thread);
          const isLinked = (target: ResolvedTarget) =>
            links.some(
-@@ -365,6 +502,22 @@ const make = Effect.gen(function* () {
+@@ -365,6 +517,7 @@ const make = Effect.gen(function* () {
          const thread = yield* requireThread(PullRequestUnlinkFailedError, input.threadId);
          const project = yield* projectOf(thread, PullRequestUnlinkFailedError);
          const target = yield* resolveTarget(input, project);
-+        const { scope: unlinkScope, callerLineage: unlinkCallerLineage } = yield* callerContext();
-+        if (
-+          isScopedXtworkNavigatorCaller(unlinkScope.thread?.threadId, unlinkCallerLineage) &&
-+          (hasActiveXtworkPolicyHook() ||
-+            isExplicitlyScopedXtworkCaller(unlinkScope.thread?.threadId, unlinkCallerLineage))
-+        ) {
-+          const [located] = yield* locateAll([{ url: target.url }], thread.projectId);
-+          if (located === undefined || located.target === null || located.project === undefined) {
-+            return yield* new OrchestratorMcpFailure({
-+              code: "capability_denied",
-+              message:
-+                located?.failure ??
-+                "Pull request repository is outside this Navigator's authorized local projects.",
-+            });
-+          }
-+        }
++        yield* assertResolvedTargetsAllowed([target], thread.projectId);
          if (
            !threadPullRequestsOf(thread).some(
              (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, target),
@@ -1439,7 +1761,7 @@ index 69f59598..50e9710c 100644
                  input.commandId,
                  stored.event.threadId,
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index c5369faf..7a3a0994 100644
+index c5369faf..35007770 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
 @@ -1,5 +1,6 @@
@@ -1499,7 +1821,50 @@ index c5369faf..7a3a0994 100644
        yield* dispatchMessage(
          {
            type: "message.dispatch",
-@@ -7478,6 +7513,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -6859,6 +6894,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           }
+         : undefined,
+     );
++    if (
++      !isProtectedXtworkThread(command.threadId) &&
++      !hasPersistedXtworkRunPolicy({ commandId: command.commandId })
++    ) {
++      const isScopedNav =
++        isNavigatorScopedThread(command.threadId) ||
++        (hasActiveXtworkPolicyHook() &&
++          isScopedXtworkNavigatorCaller(
++            command.threadId,
++            yield* buildNavigatorCallerLineage(
++              (id) => projectionStore.getThreadShell(id),
++              command.threadId,
++              projection.thread,
++            ).pipe(
++              Effect.orElseSucceed(() => ({
++                ancestorThreadIds: ["__unresolved_ancestor__"],
++              })),
++            ),
++          ));
++      if (isScopedNav) {
++        yield* persistXtworkDesktopRunPolicy({
++          commandId: command.commandId,
++          threadId: command.threadId,
++          triggerOrigin: deriveDesktopNavigatorTriggerOrigin(command) ?? "auto",
++        }).pipe(
++          Effect.mapError(
++            (cause) =>
++              new OrchestratorDispatchError({
++                commandId: command.commandId,
++                commandType: command.type,
++                cause,
++              }),
++          ),
++        );
++      }
++    }
+     if (command.steerFollowUpOfRunId !== undefined) {
+       const source = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
+       if (
+@@ -7478,6 +7549,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              payload: { ...sourcePlan, status: "completed" },
            });
  
@@ -1518,7 +1883,7 @@ index c5369faf..7a3a0994 100644
      let steerWhenReadyRunId: RunId | undefined;
      if (dispatchMode.type === "steer_active") {
        const targetRunId = dispatchMode.targetRunId;
-@@ -11428,6 +11475,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -11428,6 +11511,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          cause: "Automatic completion deliveries cannot be promoted to Steer.",
        });
      }
@@ -1540,7 +1905,7 @@ index c5369faf..7a3a0994 100644
  
      const now = yield* DateTime.now;
      const emitEvent = emit(events, command);
-@@ -15864,6 +15926,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15864,6 +15962,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        });
      }
      if (!isProtectedXtworkThread(threadId) || (yield* ImDispatchAuthority)) {
@@ -1805,21 +2170,29 @@ index be816dbd..59bff256 100644
          );
          return { snapshotSequence: sequenceRows[0]?.snapshot_sequence ?? 0, threads };
 diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
-index dc7db499..43440ef4 100644
+index dc7db499..462fd934 100644
 --- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 +++ b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
-@@ -1,8 +1,8 @@
+@@ -1,8 +1,16 @@
  import { AgentScope } from "@t3tools/shared/AgentScope";
  import * as KeyedLock from "@t3tools/shared/KeyedLock";
  import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 -import { canReuseProviderSession } from "../im/XtworkImSecurity.ts";
 -import { resolveXtworkProviderPolicy } from "../im/XtworkImService.ts";
 +import { canReuseProviderSession, isNavigatorScopedThread } from "../im/XtworkImSecurity.ts";
-+import { resolveXtworkProviderPolicy, resolveXtworkRunTriggerOrigin } from "../im/XtworkImService.ts";
++import {
++  hasActiveXtworkPolicyHook,
++  resolveXtworkProviderPolicy,
++  resolveXtworkRunTriggerOrigin,
++} from "../im/XtworkImService.ts";
++import {
++  buildNavigatorCallerLineage,
++  isScopedXtworkNavigatorCaller,
++} from "../im/XtworkNavigatorScope.ts";
  import {
    isOrchestrationV2WorkActive,
    ModelSelection,
-@@ -303,6 +303,7 @@ interface LiveSessionEntry {
+@@ -303,6 +311,7 @@ interface LiveSessionEntry {
    /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
    readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
    readonly policyDigestByThread: ReadonlyMap<ThreadId, string | null>;
@@ -1827,16 +2200,42 @@ index dc7db499..43440ef4 100644
    readonly supportsMultipleProviderThreads: boolean;
    readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
    readonly exposedRuntime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
-@@ -581,6 +582,8 @@ export const layerWithOptions = (
+@@ -444,6 +453,20 @@ export const layerWithOptions = (
+       const idAllocator = yield* IdAllocator.IdAllocatorV2;
+       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
++      const isScopedNavigatorThreadForSession = Effect.fnUntraced(function* (threadId: ThreadId) {
++        if (isNavigatorScopedThread(threadId)) return true;
++        if (!hasActiveXtworkPolicyHook()) return false;
++        const lineage = yield* buildNavigatorCallerLineage(
++          (id) => projectionStore.getThreadShell(id),
++          threadId,
++          undefined,
++        ).pipe(
++          Effect.orElseSucceed(() => ({
++            ancestorThreadIds: ["__unresolved_ancestor__"],
++          })),
++        );
++        return isScopedXtworkNavigatorCaller(threadId, lineage);
++      });
+       const agentScope = yield* AgentScope;
+       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
+       // Labs flag, read live: Codex per turn (its shared session outlives a toggle), Claude per query.
+@@ -581,6 +604,13 @@ export const layerWithOptions = (
                    Effect.orElseSucceed(() => false),
                  );
                  const xtworkProtectedPolicy = resolveXtworkProviderPolicy(threadId, runId);
-+                const xtworkTriggerOrigin = resolveXtworkRunTriggerOrigin(threadId, runId);
-+                const requiresRunBinding = xtworkProtectedPolicy.protected || isNavigatorScopedThread(threadId);
++                const scopedNavigatorThread = yield* isScopedNavigatorThreadForSession(threadId);
++                const rawXtworkTriggerOrigin = resolveXtworkRunTriggerOrigin(threadId, runId);
++                const xtworkTriggerOrigin =
++                  scopedNavigatorThread && !xtworkProtectedPolicy.protected
++                    ? (rawXtworkTriggerOrigin ?? "auto")
++                    : rawXtworkTriggerOrigin;
++                const requiresRunBinding = xtworkProtectedPolicy.protected || scopedNavigatorThread;
                  const existing = yield* mcpSessions.read(threadId);
                  if (existing !== undefined) {
                    // Reserve before async validation so release cannot revoke between validation and reservation.
-@@ -604,10 +607,11 @@ export const layerWithOptions = (
+@@ -604,10 +634,11 @@ export const layerWithOptions = (
                      resolved.capabilities.has("device") === deviceToolsAvailable &&
                      // A credential issued while the lineage read failed is replaced once it works.
                      (resolved.thread.subagent === true) === subagent &&
@@ -1850,7 +2249,7 @@ index dc7db499..43440ef4 100644
                    ) {
                      return { mcpCredentialId: existing.providerSessionId, issued: false };
                    }
-@@ -625,6 +629,7 @@ export const layerWithOptions = (
+@@ -625,6 +656,7 @@ export const layerWithOptions = (
                  yield* mcpSessions.set({
                    ...credential.config,
                    xtworkProtectedPolicy,
@@ -1858,15 +2257,20 @@ index dc7db499..43440ef4 100644
                    hasPendingWake: projectionStore
                      .getThreadRecords(threadId, ["runs", "subagents"])
                      .pipe(
-@@ -2499,7 +2504,22 @@ export const layerWithOptions = (
+@@ -2499,7 +2531,27 @@ export const layerWithOptions = (
                    cause: "Execution policy changed; a fresh provider session is required.",
                  });
                }
 -              if (currentPolicy.protected && mcpSessionRegistry !== undefined) {
-+              const nextTriggerOrigin = resolveXtworkRunTriggerOrigin(input.threadId, input.runId);
++              const scopedNavigatorThread = yield* isScopedNavigatorThreadForSession(input.threadId);
++              const rawTriggerOrigin = resolveXtworkRunTriggerOrigin(input.threadId, input.runId);
++              const nextTriggerOrigin =
++                scopedNavigatorThread && !currentPolicy.protected
++                  ? (rawTriggerOrigin ?? "auto")
++                  : rawTriggerOrigin;
 +              const openedTriggerOrigin = sessionEntry?.triggerOriginByThread.get(input.threadId);
 +              if (
-+                (isNavigatorScopedThread(input.threadId) || currentPolicy.protected) &&
++                (scopedNavigatorThread || currentPolicy.protected) &&
 +                openedTriggerOrigin !== undefined &&
 +                openedTriggerOrigin !== nextTriggerOrigin
 +              ) {
@@ -1878,15 +2282,20 @@ index dc7db499..43440ef4 100644
 +                  cause: "Trigger origin changed; a fresh provider session is required.",
 +                });
 +              }
-+              if ((currentPolicy.protected || isNavigatorScopedThread(input.threadId)) && mcpSessionRegistry !== undefined) {
++              if ((currentPolicy.protected || scopedNavigatorThread) && mcpSessionRegistry !== undefined) {
                  if (mcpSessionRegistry.bindRun) yield* mcpSessionRegistry.bindRun(input.threadId, input.runId);
                }
              }).pipe(
-@@ -3049,14 +3069,20 @@ export const layerWithOptions = (
+@@ -3049,14 +3101,25 @@ export const layerWithOptions = (
                    cause: "Protected session refused: missing verified execution policy for this run.",
                  });
                }
-+              const nextTriggerOrigin = resolveXtworkRunTriggerOrigin(input.threadId, input.runId);
++              const scopedNavigatorThread = yield* isScopedNavigatorThreadForSession(input.threadId);
++              const rawTriggerOrigin = resolveXtworkRunTriggerOrigin(input.threadId, input.runId);
++              const nextTriggerOrigin =
++                scopedNavigatorThread && !nextPolicy.protected
++                  ? (rawTriggerOrigin ?? "auto")
++                  : rawTriggerOrigin;
                const live = (yield* Ref.get(sessions)).get(key);
                const openedDigest = live?.policyDigestByThread.get(input.threadId);
 +              const openedTriggerOrigin = live?.triggerOriginByThread.get(input.threadId);
@@ -1895,7 +2304,7 @@ index dc7db499..43440ef4 100644
                  (openedDigest !== undefined &&
                    !canReuseProviderSession(openedDigest, nextPolicy.policyDigest));
 +              const triggerOriginChanged =
-+                (isNavigatorScopedThread(input.threadId) || nextPolicy.protected) &&
++                (scopedNavigatorThread || nextPolicy.protected) &&
 +                openedTriggerOrigin !== undefined &&
 +                openedTriggerOrigin !== nextTriggerOrigin;
                if (live !== undefined) {
@@ -1904,20 +2313,20 @@ index dc7db499..43440ef4 100644
                    yield* releaseEntry({
                      providerSessionId: live.runtime.providerSessionId,
                      reason: "idle_timeout",
-@@ -3077,7 +3103,11 @@ export const layerWithOptions = (
+@@ -3077,7 +3140,11 @@ export const layerWithOptions = (
                    });
                  }
                  if (!attached) yield* agentScope.clear(input.threadId);
 -                if (nextPolicy.protected && input.runId !== undefined && mcpSessionRegistry !== undefined) {
 +                if (
-+                  (nextPolicy.protected || isNavigatorScopedThread(input.threadId)) &&
++                  (nextPolicy.protected || scopedNavigatorThread) &&
 +                  input.runId !== undefined &&
 +                  mcpSessionRegistry !== undefined
 +                ) {
                    if (mcpSessionRegistry.bindRun) yield* mcpSessionRegistry.bindRun(input.threadId, input.runId);
                  }
                  yield* ensureThreadAttached({
-@@ -3186,6 +3216,9 @@ export const layerWithOptions = (
+@@ -3186,6 +3253,9 @@ export const layerWithOptions = (
                  policyDigestByThread: new Map([
                    [input.threadId, nextPolicy.policyDigest],
                  ]),

@@ -766,11 +766,15 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     inFlightLaunches.add(inFlightKey);
     return yield* Effect.gen(function* () {
       if (!deps.orchestrator) {
-        yield* sql`
-          UPDATE xtwork_crew_runs
-          SET state = 'running', lease_expires_at = NULL, updated_at = ${nowMs}
-          WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
-        `;
+        const msg = "编排器不可用，无法启动 Crew 执行。";
+        yield* recordCrewTerminal({
+          crew,
+          nextState: "failed",
+          outcome: msg,
+          lastError: "Orchestrator unavailable.",
+          expectedLeaseEpoch: leaseEpoch,
+          nowMs,
+        });
         return (yield* getCrew(crew.crewId))!;
       }
       const modelSelection: ModelSelection = yield* resolveDefaultXiaotongModelSelection(deps.settings);
@@ -1332,6 +1336,19 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
               }
             }
 
+            const getThreadShellForArbiter =
+              deps.projection && typeof deps.projection.getThreadShell === "function"
+                ? (tid: ThreadId) =>
+                    deps.projection!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
+                : deps.orchestrator && typeof deps.orchestrator.getThreadShell === "function"
+                  ? (tid: ThreadId) =>
+                      deps.orchestrator!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
+                  : undefined;
+            const handoffProjectByHandoffId = yield* slotArbiter.resolveLegacyHandoffProjects({
+              snapshotByThread,
+              ...(getThreadShellForArbiter ? { getThreadShell: getThreadShellForArbiter } : {}),
+            });
+
             yield* sql.withTransaction(
               Effect.gen(function* () {
                 const usage = yield* slotArbiter.computeUsageInTxn({
@@ -1339,6 +1356,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                   snapshotByThread,
                   hasProjection: deps.projection !== undefined,
                   snapshotFailed,
+                  handoffProjectByHandoffId,
                 });
                 if (usage.hasUnresolvedLegacyProject) {
                   return;

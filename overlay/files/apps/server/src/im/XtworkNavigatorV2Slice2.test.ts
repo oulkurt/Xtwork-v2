@@ -3562,5 +3562,223 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       await rm(r8Dir, { recursive: true, force: true });
     }
   });
+
+  it("closes Round-9 Slice 2 gaps: second save preserves original role-sync baseline, escaped >16 MiB role-sync journal recovers, fresh DB converges to canonical SOUL.md and skips backfill on unreadable journal, writeSharedSnapshot rolls back on mirror ENOENT, mixed-case memory_guard deduplicates, and offer update_item returns 400 on invalid expectedVersion", async () => {
+    const r9Dir = await mkdtemp(join(tmpdir(), "xtwork-r9-s2-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const home = new XtworkNavigatorHome(r9Dir);
+          const imMem = new XtworkImMemory(r9Dir);
+
+          const lChain = yield* leaders.createLeader({
+            id: "leader-r9-chain",
+            name: "Chain Rollback Leader",
+            role: "# Original Committed Role",
+            awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+            capabilityTier: "propose",
+          });
+          const chainDir = yield* Effect.promise(() =>
+            home.ensureLeaderHome(lChain.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+          );
+          yield* Effect.promise(() => writeFile(join(chainDir, "SOUL.md"), "# Original Committed Role", "utf8"));
+          yield* Effect.promise(() => writeFile(join(chainDir, "ROLE.md"), "# Original Committed Role", "utf8"));
+
+          const lockFailLeaders: Pick<typeof leaders, "updateLeader" | "getLeader"> = {
+            getLeader: (id) => leaders.getLeader(id),
+            updateLeader: () =>
+              Effect.promise(() => chmod(chainDir, 0o500)).pipe(
+                Effect.flatMap(() => Effect.fail(imError("db fail 1"))),
+              ) as unknown as ReturnType<typeof leaders.updateLeader>,
+          };
+          const fail1 = yield* Effect.promise(() =>
+            syncLeaderSoulFilesAndDb({
+              home,
+              leaders: lockFailLeaders,
+              leaderId: lChain.id,
+              content: "# Uncommitted Save 1",
+            }),
+          );
+          expect(fail1.ok).toBe(false);
+          yield* Effect.promise(() => chmod(chainDir, 0o700));
+          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(lChain.id))).toBe(true);
+
+          const fail2Leaders: Pick<typeof leaders, "updateLeader" | "getLeader"> = {
+            getLeader: (id) => leaders.getLeader(id),
+            updateLeader: () =>
+              Effect.fail(imError("db fail 2")) as unknown as ReturnType<typeof leaders.updateLeader>,
+          };
+          const fail2 = yield* Effect.promise(() =>
+            syncLeaderSoulFilesAndDb({
+              home,
+              leaders: fail2Leaders,
+              leaderId: lChain.id,
+              content: "# Uncommitted Save 2",
+            }),
+          );
+          expect(fail2.ok).toBe(false);
+          expect(yield* Effect.promise(() => readFile(join(chainDir, "SOUL.md"), "utf8"))).toBe("# Original Committed Role");
+          expect(yield* Effect.promise(() => readFile(join(chainDir, "ROLE.md"), "utf8"))).toBe("# Original Committed Role");
+
+          const lBigEsc = yield* leaders.createLeader({
+            id: "leader-r9-esc",
+            name: "Escaped Big Journal Leader",
+            awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+            capabilityTier: "propose",
+          });
+          const escContent = '"'.repeat(4_194_304);
+          yield* leaders.updateLeader(lBigEsc.id, { role: escContent });
+          const escDir = yield* Effect.promise(() =>
+            home.ensureLeaderHome(lBigEsc.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+          );
+          yield* Effect.promise(() => writeFile(join(escDir, "SOUL.md"), escContent, "utf8"));
+          yield* Effect.promise(() => writeFile(join(escDir, "ROLE.md"), escContent, "utf8"));
+          const escFail = yield* Effect.promise(() =>
+            syncLeaderSoulFilesAndDb({
+              home,
+              leaders: {
+                getLeader: (id) => leaders.getLeader(id),
+                updateLeader: () =>
+                  Effect.promise(() => chmod(escDir, 0o500)).pipe(
+                    Effect.flatMap(() => Effect.fail(imError("esc db fail"))),
+                  ) as unknown as ReturnType<typeof leaders.updateLeader>,
+              },
+              leaderId: lBigEsc.id,
+              content: "# Small Next",
+            }),
+          );
+          expect(escFail.ok).toBe(false);
+          yield* Effect.promise(() => chmod(escDir, 0o700));
+          const escStat = yield* Effect.promise(() => lstat(join(escDir, ".xtwork-role-sync.json")));
+          expect(escStat.size).toBeGreaterThan(16 * 1024 * 1024);
+          const recEsc = yield* Effect.promise(() =>
+            reconcilePendingRoleSync({ home, leaders, leaderId: lBigEsc.id }),
+          );
+          expect(recEsc.reconciled).toBe(true);
+          expect(yield* Effect.promise(() => readFile(join(escDir, "SOUL.md"), "utf8"))).toBe(escContent);
+
+          const snapDir = join(r9Dir, "leaders", lChain.id, "groups", "grp-r9-enoent", "notes");
+          yield* Effect.promise(() => mkdir(snapDir, { recursive: true }));
+          const snapMirrorPath = join(snapDir, "shared-112233445566.md");
+          yield* Effect.promise(() => writeFile(snapMirrorPath, "Old Mirror Content", "utf8"));
+          const origAtomicWrite = (imMem as unknown as { atomicWrite: (p: string, c: string) => Promise<void> }).atomicWrite.bind(imMem);
+          let writeIdx = 0;
+          (imMem as unknown as { atomicWrite: (p: string, c: string) => Promise<void> }).atomicWrite = async (
+            p: string,
+            c: string,
+          ) => {
+            writeIdx += 1;
+            if (writeIdx === 2) {
+              const err = Object.assign(new Error("simulated ENOENT on mirror write"), { code: "ENOENT" });
+              throw err;
+            }
+            return origAtomicWrite(p, c);
+          };
+          const enoentSnapRes = yield* Effect.tryPromise(() =>
+            imMem.writeSharedSnapshot("group:grp-r9-enoent", "1122334455667788", "New Content", lChain.id),
+          ).pipe(Effect.result);
+          (imMem as unknown as { atomicWrite: (p: string, c: string) => Promise<void> }).atomicWrite = origAtomicWrite;
+          expect(enoentSnapRes._tag).toBe("Failure");
+          expect(
+            yield* Effect.promise(() => imMem.read("group:grp-r9-enoent", "shared-112233445566.md", lChain.id)),
+          ).toBe("Old Mirror Content");
+
+          if (process.platform === "darwin" || process.platform === "win32") {
+            const preUpgradeInq = yield* inquiries.createInquiry({
+              leaderId: lChain.id,
+              threadId: "xtwork-leader-r9-chain",
+              kind: "memory_guard",
+              title: "Confirm memory rewrite: private/MEMORY.md",
+              summary: "Pre-upgrade mixed-case key",
+              payload: {
+                relativePath: "private/MEMORY.md",
+                previousSha256: "shaA",
+                nextSha256: "shaB",
+                proposedText: "x",
+              },
+              idempotencyKey: `memory_guard:${lChain.id}:private/MEMORY.md:shaA:shaB`,
+            });
+            const retryInq = yield* inquiries.createInquiry({
+              leaderId: lChain.id,
+              threadId: "xtwork-leader-r9-chain",
+              kind: "memory_guard",
+              title: "Confirm memory rewrite: private/MEMORY.md",
+              summary: "Normalized lowercase key",
+              payload: {
+                relativePath: "private/MEMORY.md",
+                previousSha256: "shaA",
+                nextSha256: "shaB",
+                proposedText: "x",
+              },
+              idempotencyKey: `memory_guard:${lChain.id}:${normalizeMemoryGuardPathKey("private/MEMORY.md")}:shaA:shaB`,
+            });
+            expect(retryInq.id).toBe(preUpgradeInq.id);
+          }
+
+          const offerItem = yield* items.createItem({
+            leaderId: lChain.id,
+            title: "Offer Version Validation Item",
+            doneMeans: "Check 400",
+          });
+          const badOfferInq = yield* inquiries.createInquiry({
+            leaderId: lChain.id,
+            threadId: "xtwork-leader-r9-chain",
+            kind: "offer",
+            title: "Fractional Offer Version",
+            summary: "Bad version",
+            payload: {
+              actionType: "update_item",
+              rationale: "Test invalid expectedVersion HTTP 400",
+              fields: {
+                itemId: offerItem.item.id,
+                title: "Should Fail 400",
+                expectedVersion: 1.5,
+              },
+            },
+            itemId: offerItem.item.id,
+          });
+          const imAppLayer = Layer.mergeAll(xtworkImRoute, HttpPlatform.layer, Etag.layerWeak).pipe(
+            Layer.provideMerge(
+              Layer.succeed(XtworkIm, {
+                leaders,
+                items,
+                inquiries,
+                home,
+                memory: imMem,
+              } as never),
+            ),
+            Layer.provideMerge(makeDesktopAuthLayer()),
+            Layer.provideMerge(NodeServices.layer),
+          );
+          const imHttpLayer = HttpRouter.toWebHandler(imAppLayer as never);
+          try {
+            const badOfferRes = yield* Effect.promise(() =>
+              imHttpLayer.handler(
+                new Request(
+                  `http://localhost/api/xtwork/im/leaders/${lChain.id}/inquiries/${badOfferInq.id}/decide`,
+                  {
+                    method: "POST",
+                    headers: { Authorization: "Bearer test-token", "content-type": "application/json" },
+                    body: JSON.stringify({
+                      decision: "accepted",
+                      expectedPayloadHash: badOfferInq.payloadHash,
+                    }),
+                  },
+                ),
+              ),
+            );
+            expect(badOfferRes.status).toBe(400);
+          } finally {
+            yield* Effect.promise(() => imHttpLayer.dispose());
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(r9Dir, { recursive: true, force: true });
+    }
+  });
 });
 

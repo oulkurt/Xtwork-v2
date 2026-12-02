@@ -277,11 +277,100 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
       SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${tableName} LIMIT 1
     `.pipe(Effect.map((rows) => rows.length > 0));
 
+  const resolveLegacyHandoffProjects = Effect.fnUntraced(function* (input: {
+    readonly snapshotByThread: ReadonlyMap<string, AgentAwarenessThread>;
+    readonly getThreadShell?: (
+      threadId: ThreadId,
+    ) => Effect.Effect<{ readonly projectId?: string | null } | null>;
+  }): Effect.fn.Return<ReadonlyMap<string, string>, never> {
+    const resolved = new Map<string, string>();
+    const hasHandoffTable = yield* tableExists("xtwork_squad_handoffs").pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    if (!hasHandoffTable) return resolved;
+    const handoffCols = yield* sql<{ readonly name: string }>`
+      PRAGMA table_info(xtwork_squad_handoffs)
+    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly name: string }>));
+    const hasEffectiveProject = handoffCols.some((c) => c.name === "effective_project_id");
+    const hasProjectId = handoffCols.some((c) => c.name === "project_id");
+    const hasInterruptPending = handoffCols.some((c) => c.name === "interrupt_pending");
+    const hasInterruptThreadId = handoffCols.some((c) => c.name === "interrupt_thread_id");
+    const hasTargetRunId = handoffCols.some((c) => c.name === "target_run_id");
+    type LegacyRow = {
+      readonly handoffId: string;
+      readonly targetThreadId: string | null;
+      readonly targetRunId: string | null;
+      readonly projectId: string | null;
+    };
+    const projectExpr =
+      hasEffectiveProject && hasProjectId
+        ? sql`COALESCE(effective_project_id, project_id)`
+        : hasEffectiveProject
+          ? sql`effective_project_id`
+          : hasProjectId
+            ? sql`project_id`
+            : sql`NULL`;
+    const threadExpr = hasInterruptThreadId
+      ? sql`COALESCE(target_thread_id, interrupt_thread_id)`
+      : sql`target_thread_id`;
+    const runExpr = hasTargetRunId ? sql`target_run_id` : sql`NULL`;
+    const whereExpr = hasInterruptPending
+      ? sql`state IN ('launching', 'running') OR interrupt_pending = 1`
+      : sql`state IN ('launching', 'running')`;
+    const rows = yield* sql<LegacyRow>`
+      SELECT handoff_id AS "handoffId", ${threadExpr} AS "targetThreadId",
+        ${runExpr} AS "targetRunId", ${projectExpr} AS "projectId"
+      FROM xtwork_squad_handoffs
+      WHERE ${whereExpr}
+    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<LegacyRow>));
+    const missingRows = rows.filter((r) => !r.projectId);
+    if (missingRows.length === 0) return resolved;
+    const hasRunPolicies = yield* tableExists("xtwork_run_policies").pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    for (const row of missingRows) {
+      let threadId = row.targetThreadId;
+      if (!threadId && hasRunPolicies) {
+        if (row.targetRunId) {
+          const [byRun] = yield* sql<{ readonly threadId: string }>`
+            SELECT thread_id AS "threadId" FROM xtwork_run_policies
+            WHERE run_id = ${row.targetRunId} LIMIT 1
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly threadId: string }>));
+          threadId = byRun?.threadId ?? null;
+        }
+        if (!threadId) {
+          const prefix = `squad-handoff:${row.handoffId}:%`;
+          const [byCmd] = yield* sql<{ readonly threadId: string }>`
+            SELECT thread_id AS "threadId" FROM xtwork_run_policies
+            WHERE command_id LIKE ${prefix}
+            ORDER BY created_at DESC
+            LIMIT 1
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly threadId: string }>));
+          threadId = byCmd?.threadId ?? null;
+        }
+      }
+      if (!threadId) continue;
+      const fromSnap = input.snapshotByThread.get(threadId)?.projectId;
+      if (fromSnap) {
+        resolved.set(row.handoffId, String(fromSnap));
+        continue;
+      }
+      if (input.getThreadShell) {
+        const shell = yield* input.getThreadShell(ThreadId.make(threadId));
+        if (shell?.projectId) {
+          resolved.set(row.handoffId, String(shell.projectId));
+        }
+      }
+    }
+    return resolved;
+  });
+
   const computeUsageInTxn = Effect.fnUntraced(function* (input: {
     readonly nowMs: number;
     readonly snapshotByThread: ReadonlyMap<string, AgentAwarenessThread>;
     readonly hasProjection: boolean;
     readonly snapshotFailed?: boolean;
+    readonly handoffProjectByHandoffId?: ReadonlyMap<string, string>;
   }): Effect.fn.Return<CombinedSlotUsage, never> {
     const activeByProject: Record<string, number> = {};
     const activeCrewIds: string[] = [];
@@ -423,11 +512,14 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           activeFromSnapshot
         ) {
           activeHandoffIds.push(row.handoffId);
-          if (!row.projectId && !snap?.projectId && input.snapshotFailed) {
+          const resolvedProjectId =
+            row.projectId ||
+            input.handoffProjectByHandoffId?.get(row.handoffId) ||
+            (snap?.projectId ? String(snap.projectId) : undefined);
+          if (!resolvedProjectId) {
             hasUnresolvedLegacyProject = true;
           }
-          const effectiveProjectId =
-            row.projectId || (snap?.projectId ? String(snap.projectId) : "proj-scratch");
+          const effectiveProjectId = resolvedProjectId ?? "proj-scratch";
           activeByProject[effectiveProjectId] = (activeByProject[effectiveProjectId] ?? 0) + 1;
         }
       }
@@ -487,6 +579,7 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
     budget,
     withReservationLock,
     withReservationTxn,
+    resolveLegacyHandoffProjects,
     computeUsageInTxn,
     getBudgetView,
   };

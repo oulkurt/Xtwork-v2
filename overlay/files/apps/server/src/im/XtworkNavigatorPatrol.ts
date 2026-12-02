@@ -310,6 +310,15 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
   )`;
   yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_patrol_runs_patrol
     ON xtwork_navigator_patrol_runs(patrol_id, started_at DESC)`;
+  yield* sql`
+    UPDATE xtwork_navigator_patrols
+    SET last_outcome_at = COALESCE(
+      (SELECT MAX(r.finished_at) FROM xtwork_navigator_patrol_runs r WHERE r.patrol_id = xtwork_navigator_patrols.id),
+      last_run_at,
+      updated_at
+    )
+    WHERE last_outcome_at IS NULL AND last_status != 'idle'
+  `;
 
   const getPatrol = (patrolId: string) =>
     sql<PatrolRow>`
@@ -397,34 +406,40 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       readonly config: Record<string, unknown>;
     }>,
   ) {
-    const current = yield* getPatrol(patrolId);
-    if (!current || current.leaderId !== leaderId) return undefined;
-    const now = Date.now();
-    const nextName = patch.name !== undefined && patch.name.trim() ? patch.name.trim() : current.name;
-    const nextEnabled = patch.enabled !== undefined ? patch.enabled : current.enabled;
-    const nextInterval =
-      patch.intervalMinutes !== undefined
-        ? Math.max(1, Math.min(Math.round(patch.intervalMinutes), 10_080))
-        : current.intervalMinutes;
-    const nextProjectIds =
-      patch.projectIds !== undefined ? sanitizeProjectIds(patch.projectIds) : current.projectIds;
-    const nextConfig = patch.config !== undefined && isRecord(patch.config) ? patch.config : current.config;
-    const nextRunAt = nextEnabled
-      ? current.nextRunAt ?? now + nextInterval * 60_000
-      : null;
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const current = yield* getPatrol(patrolId);
+        if (!current || current.leaderId !== leaderId) return undefined;
+        const now = Date.now();
+        const nextName =
+          patch.name !== undefined && patch.name.trim() ? patch.name.trim() : current.name;
+        const nextEnabled = patch.enabled !== undefined ? patch.enabled : current.enabled;
+        const nextInterval =
+          patch.intervalMinutes !== undefined
+            ? Math.max(1, Math.min(Math.round(patch.intervalMinutes), 10_080))
+            : current.intervalMinutes;
+        const nextProjectIds =
+          patch.projectIds !== undefined ? sanitizeProjectIds(patch.projectIds) : current.projectIds;
+        const nextConfig =
+          patch.config !== undefined && isRecord(patch.config) ? patch.config : current.config;
+        const nextRunAt = nextEnabled
+          ? current.nextRunAt ?? now + nextInterval * 60_000
+          : null;
 
-    yield* sql`
-      UPDATE xtwork_navigator_patrols
-      SET name = ${nextName},
-        enabled = ${nextEnabled ? 1 : 0},
-        interval_minutes = ${nextInterval},
-        project_ids_json = ${JSON.stringify(nextProjectIds)},
-        config_json = ${JSON.stringify(nextConfig)},
-        next_run_at = ${nextRunAt},
-        updated_at = ${now}
-      WHERE id = ${patrolId} AND leader_id = ${leaderId}
-    `;
-    return yield* getPatrol(patrolId);
+        yield* sql`
+          UPDATE xtwork_navigator_patrols
+          SET name = ${nextName},
+            enabled = ${nextEnabled ? 1 : 0},
+            interval_minutes = ${nextInterval},
+            project_ids_json = ${JSON.stringify(nextProjectIds)},
+            config_json = ${JSON.stringify(nextConfig)},
+            next_run_at = ${nextRunAt},
+            updated_at = ${now}
+          WHERE id = ${patrolId} AND leader_id = ${leaderId}
+        `;
+        return yield* getPatrol(patrolId);
+      }),
+    );
   });
 
   const deletePatrol = (patrolId: string, leaderId: string) =>
@@ -499,22 +514,61 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           ? patrol.config.staleHours
           : 24;
       const staleBefore = nowMs - staleHours * 3_600_000;
-      const liveLeader = yield* deps.leaders.getLeader(leader.id);
-      const livePatrol = yield* getPatrol(patrol.id);
-      if (
-        liveLeader &&
-        liveLeader.status === "active" &&
-        livePatrol &&
-        (!mustStayEnabled || livePatrol.enabled)
-      ) {
-        yield* deps.items.wakeDueSnoozedItems(nowMs, leader.id).pipe(Effect.ignore);
+      const wakeRes = yield* deps.items
+        .wakeDueSnoozedItems(nowMs, leader.id, () =>
+          Effect.gen(function* () {
+            const [leaderRow] = yield* sql<{ readonly status: string }>`
+              SELECT status FROM xtwork_leaders WHERE id = ${leader.id} LIMIT 1
+            `;
+            const [patrolRow] = yield* sql<{ readonly enabled: number }>`
+              SELECT enabled FROM xtwork_navigator_patrols WHERE id = ${patrol.id} LIMIT 1
+            `;
+            return (
+              leaderRow !== undefined &&
+              leaderRow.status === "active" &&
+              patrolRow !== undefined &&
+              (!mustStayEnabled || Number(patrolRow.enabled) === 1)
+            );
+          }),
+        )
+        .pipe(Effect.result);
+      if (wakeRes._tag === "Failure") {
+        const msg = wakeRes.failure instanceof Error ? wakeRes.failure.message : String(wakeRes.failure);
+        return {
+          findings: [] as Array<Record<string, unknown>>,
+          error: `唤醒到期延后事项失败：${msg}`,
+          headline: `唤醒到期延后事项失败：${msg}`,
+        };
       }
-      const items = (yield* deps.items.listItems({ leaderId: leader.id, includeClosed: false })).filter(
-        (item) => item.sourceOrigin !== "patrol",
-      );
-      const owedEvents = (yield* deps.items.listOwedMailEvents(leader.id)).filter(
-        (evt) => evt.actorKind !== "patrol",
-      );
+      const itemsRes = yield* deps.items
+        .listItems({
+          leaderId: leader.id,
+          includeClosed: false,
+          excludeSourceOrigin: "patrol",
+          limit: 200,
+        })
+        .pipe(Effect.result);
+      if (itemsRes._tag === "Failure") {
+        const msg =
+          itemsRes.failure instanceof Error ? itemsRes.failure.message : String(itemsRes.failure);
+        return {
+          findings: [] as Array<Record<string, unknown>>,
+          error: `读取事项列表失败：${msg}`,
+          headline: `读取事项列表失败：${msg}`,
+        };
+      }
+      const owedRes = yield* deps.items.listOwedMailEvents(leader.id).pipe(Effect.result);
+      if (owedRes._tag === "Failure") {
+        const msg =
+          owedRes.failure instanceof Error ? owedRes.failure.message : String(owedRes.failure);
+        return {
+          findings: [] as Array<Record<string, unknown>>,
+          error: `读取未提醒事项事件失败：${msg}`,
+          headline: `读取未提醒事项事件失败：${msg}`,
+        };
+      }
+      const items = itemsRes.success.filter((item) => item.sourceOrigin !== "patrol");
+      const owedEvents = owedRes.success.filter((evt) => evt.actorKind !== "patrol");
       const waitingItems = items.filter((item) => item.status === "waiting_user");
       const staleItems = items.filter(
         (item) => item.status === "in_progress" && item.updatedAt <= staleBefore,
@@ -891,13 +945,30 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       };
     }
 
-    const trackedItems = (yield* deps.items.listItems({
-      leaderId: leader.id,
-      statuses: ["done", "open", "in_progress", "waiting_user"],
-      includeClosed: true,
-      limit: 50,
-    })).filter((item) => item.sourceOrigin !== "patrol");
     const since = patrol.lastRunAt ?? 0;
+    const trackedRes = yield* deps.items
+      .listItems({
+        leaderId: leader.id,
+        statuses: ["done", "open", "in_progress", "waiting_user"],
+        includeClosed: true,
+        excludeSourceOrigin: "patrol",
+        updatedAfter: since,
+        limit: 200,
+      })
+      .pipe(Effect.result);
+    if (trackedRes._tag === "Failure") {
+      const msg =
+        trackedRes.failure instanceof Error
+          ? trackedRes.failure.message
+          : String(trackedRes.failure);
+      return {
+        findings: [] as Array<Record<string, unknown>>,
+        projectErrors: [{ message: `读取事项列表失败：${msg}` }],
+        error: `读取事项列表失败：${msg}`,
+        headline: `定时汇总巡检失败：读取事项列表失败：${msg}`,
+      };
+    }
+    const trackedItems = trackedRes.success.filter((item) => item.sourceOrigin !== "patrol");
     const changedItems: typeof trackedItems = [];
     const digestErrors: Array<{ readonly projectId?: string; readonly message: string }> = [];
     for (const item of trackedItems) {
@@ -906,13 +977,33 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         changedItems.push(item);
         continue;
       }
-      const eventsRes = yield* deps.items.getItemEvents(item.id).pipe(Effect.result);
-      if (eventsRes._tag === "Failure") {
-        const msg = eventsRes.failure instanceof Error ? eventsRes.failure.message : String(eventsRes.failure);
-        digestErrors.push({ message: `读取事项 ${item.id} 变更历史失败：${msg}` });
-        continue;
+      let afterSeq = 0;
+      let matchedEvent = false;
+      while (true) {
+        const eventsRes = yield* deps.items
+          .getItemEvents(item.id, { afterSeq, limit: 500 })
+          .pipe(Effect.result);
+        if (eventsRes._tag === "Failure") {
+          const msg =
+            eventsRes.failure instanceof Error ? eventsRes.failure.message : String(eventsRes.failure);
+          digestErrors.push({ message: `读取事项 ${item.id} 变更历史失败：${msg}` });
+          break;
+        }
+        const batch = eventsRes.success;
+        if (batch.some((evt) => evt.createdAt > since && evt.actorKind !== "patrol")) {
+          matchedEvent = true;
+          break;
+        }
+        if (batch.length < 500) {
+          break;
+        }
+        const nextAfterSeq = batch.at(-1)?.seq ?? afterSeq;
+        if (nextAfterSeq <= afterSeq) {
+          break;
+        }
+        afterSeq = nextAfterSeq;
       }
-      if (eventsRes.success.some((evt) => evt.createdAt > since && evt.actorKind !== "patrol")) {
+      if (matchedEvent) {
         changedItems.push(item);
       }
     }
@@ -1043,7 +1134,29 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         }
 
         const mustStayEnabled = options?.requireEnabled === true || patrol.enabled;
-        const precheck = yield* runDeterministicPrecheck(patrol, leader, startedAt, mustStayEnabled);
+        const precheckRes = yield* runDeterministicPrecheck(
+          patrol,
+          leader,
+          startedAt,
+          mustStayEnabled,
+        ).pipe(Effect.result);
+        const precheckFailure: unknown =
+          precheckRes._tag === "Failure" ? precheckRes.failure : undefined;
+        const precheck =
+          precheckRes._tag === "Success"
+            ? precheckRes.success
+            : {
+                findings: [] as Array<Record<string, unknown>>,
+                error:
+                  precheckFailure instanceof Error
+                    ? precheckFailure.message
+                    : String(precheckFailure),
+                headline: `巡检预检失败：${
+                  precheckFailure instanceof Error
+                    ? precheckFailure.message
+                    : String(precheckFailure)
+                }`,
+              };
         const postTx = yield* sql.withTransaction(
           Effect.gen(function* () {
             const freshPatrol = yield* getPatrol(patrol.id);
@@ -1240,12 +1353,15 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
 
             const detailSummary = `${effectiveHeadline}\n${JSON.stringify(authorizedFindings.slice(0, 5), null, 2)}`;
             const referencedProjectIds = Array.from(
-              new Set(
-                authorizedFindings.flatMap((finding) => {
+              new Set([
+                ...authorizedFindings.flatMap((finding) => {
                   const rec = finding as Record<string, unknown>;
                   return typeof rec.projectId === "string" ? [rec.projectId] : [];
                 }),
-              ),
+                ...(authorizedProjectErrors ?? []).flatMap((errItem) =>
+                  typeof errItem.projectId === "string" ? [errItem.projectId] : [],
+                ),
+              ]),
             );
             const flagRes = yield* deps.items
               .appendFlagEvent({
@@ -1280,8 +1396,35 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
               `;
               return { done: true as const, run: yield* getPatrolRun(runId) };
             }
+            const initialFinishedAt = nextOutcomeTimestamp(Date.now());
+            const runId = `prun-${randomUUID().slice(0, 10)}`;
+            const initialOutcome: PatrolOutcome = precheckError ? "error" : "flagged";
+            const itemId = flagRes.success?.item.id ?? null;
+            if (precheckError) {
+              yield* sql`
+                UPDATE xtwork_navigator_patrols
+                SET next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
+                  last_status = ${initialOutcome}, last_outcome_at = ${initialFinishedAt}, last_summary = ${effectiveHeadline}, updated_at = ${initialFinishedAt}
+                WHERE id = ${freshPatrol.id}
+              `;
+            } else {
+              yield* sql`
+                UPDATE xtwork_navigator_patrols
+                SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
+                  last_status = ${initialOutcome}, last_outcome_at = ${initialFinishedAt}, last_summary = ${effectiveHeadline}, updated_at = ${initialFinishedAt}
+                WHERE id = ${freshPatrol.id}
+              `;
+            }
+            yield* sql`
+              INSERT INTO xtwork_navigator_patrol_runs (
+                run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+              ) VALUES (
+                ${runId}, ${freshPatrol.id}, ${freshLeaderRow.id}, ${startedAt}, ${initialFinishedAt}, ${initialOutcome}, 1, ${fingerprint}, ${effectiveHeadline}, ${itemId}
+              )
+            `;
             return {
               done: false as const,
+              runId,
               freshPatrol,
               freshLeaderId: freshLeaderRow.id,
               freshPinnedThreadId: freshLeaderRow.pinnedThreadId,
@@ -1291,7 +1434,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
               detailSummary,
               referencedProjectIds,
               fingerprint,
-              itemId: flagRes.success?.item.id ?? null,
+              itemId,
             };
           }),
         );
@@ -1300,6 +1443,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         }
 
         const {
+          runId,
           freshPatrol,
           freshLeaderId,
           freshPinnedThreadId,
@@ -1309,7 +1453,6 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           detailSummary,
           referencedProjectIds,
           fingerprint,
-          itemId,
         } = postTx;
 
         let outcome: PatrolOutcome = "flagged";
@@ -1433,17 +1576,16 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         }
 
         const finishedAt = nextOutcomeTimestamp(Date.now());
-        const runId = `prun-${randomUUID().slice(0, 10)}`;
         const hasError = Boolean(precheckError || snapshotReadError);
         const recordedOutcome: PatrolOutcome = hasError ? "error" : outcome;
         const finalSummary = snapshotReadError
           ? `${effectiveHeadline}（唤醒前读取置顶对话快照失败，已跳过自动唤醒：${snapshotReadError}）`
           : effectiveHeadline;
-        const nextFingerprint = fingerprint;
+        const nextFingerprint = snapshotReadError ? freshPatrol.lastFingerprint : fingerprint;
         if (hasError) {
           yield* sql`
             UPDATE xtwork_navigator_patrols
-            SET next_run_at = ${nextRunAt}, last_fingerprint = ${nextFingerprint},
+            SET last_run_at = ${freshPatrol.lastRunAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${nextFingerprint},
               last_status = ${recordedOutcome}, last_outcome_at = ${finishedAt}, last_summary = ${finalSummary}, updated_at = ${finishedAt}
             WHERE id = ${freshPatrol.id}
           `;
@@ -1456,11 +1598,10 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           `;
         }
         yield* sql`
-          INSERT INTO xtwork_navigator_patrol_runs (
-            run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
-          ) VALUES (
-            ${runId}, ${freshPatrol.id}, ${freshLeaderId}, ${startedAt}, ${finishedAt}, ${recordedOutcome}, ${tokensAvoided}, ${nextFingerprint}, ${finalSummary}, ${itemId}
-          )
+          UPDATE xtwork_navigator_patrol_runs
+          SET finished_at = ${finishedAt}, outcome = ${recordedOutcome}, tokens_avoided = ${tokensAvoided},
+            fingerprint = ${nextFingerprint}, summary = ${finalSummary}
+          WHERE run_id = ${runId}
         `;
         return yield* getPatrolRun(runId);
       }),

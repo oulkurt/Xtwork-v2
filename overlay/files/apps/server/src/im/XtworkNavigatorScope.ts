@@ -97,6 +97,9 @@ export function deriveDesktopNavigatorTriggerOrigin(
       command.initialMessage.senderThreadId === undefined;
     return isDirectUserPrompt ? "desktop_user" : "auto";
   }
+  if (command.type === "thread.metadata.update" && command.continuation !== undefined) {
+    return "auto";
+  }
   return null;
 }
 

@@ -229,7 +229,7 @@ function normalizeLockKey(key: string): string {
   return process.platform === "darwin" || process.platform === "win32" ? key.toLowerCase() : key;
 }
 
-const MAX_ROLE_SYNC_JOURNAL_BYTES = 16 * 1024 * 1024;
+const MAX_ROLE_SYNC_JOURNAL_BYTES = 64 * 1024 * 1024;
 
 function mirrorSyncJournalPath(target: string): string {
   return join(dirname(target), `.xtwork-sync-${sha256Hex(normalizeLockKey(target)).slice(0, 16)}.json`);
@@ -998,6 +998,23 @@ export class XtworkNavigatorHome {
     return input.skipLock ? runInspect() : this.withPathLock(target, runInspect);
   }
 
+  async hasPendingRoleSyncJournal(leaderId: string): Promise<boolean> {
+    const leaderDir = await this.ensureLeaderHome(leaderId, {
+      skipLegacyMigration: true,
+      skipMirrorReconcile: true,
+    });
+    const journalPath = roleSyncJournalPath(leaderDir);
+    try {
+      await lstat(journalPath);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        return false;
+      }
+      return true;
+    }
+  }
+
   async inspectSoulFiles(
     leaderId: string,
     options?: { readonly skipLock?: boolean },
@@ -1254,7 +1271,7 @@ export class XtworkNavigatorHome {
 
 export async function syncLeaderSoulFilesAndDb(input: {
   readonly home: XtworkNavigatorHome;
-  readonly leaders?: Pick<LeaderStore, "updateLeader"> | undefined;
+  readonly leaders?: (Pick<LeaderStore, "updateLeader"> & Partial<Pick<LeaderStore, "getLeader">>) | undefined;
   readonly leaderId: string;
   readonly content: string;
   readonly extraPatch?: Omit<Parameters<LeaderStore["updateLeader"]>[1], "role"> | undefined;
@@ -1284,20 +1301,86 @@ export async function syncLeaderSoulFilesAndDb(input: {
       skipLegacyMigration: true,
       skipMirrorReconcile: true,
     });
-    const prev = await input.home.inspectSoulFiles(input.leaderId, { skipLock: true });
+    let prev = await input.home.inspectSoulFiles(input.leaderId, { skipLock: true });
     const journalPath = input.leaders ? roleSyncJournalPath(leaderDir) : undefined;
     if (journalPath) {
-      await atomicWriteRawUtf8(
-        journalPath,
-        JSON.stringify({
-          leaderId: input.leaderId,
-          nextRole: input.content,
-          prevSoulExists: prev.soulExists,
-          prevSoulContent: prev.soulContent,
-          prevRoleExists: prev.roleExists,
-          prevRoleContent: prev.roleContent,
-        }),
-      );
+      let existingRaw: string | undefined;
+      try {
+        existingRaw = await readOptionalUtf8OrMissing(journalPath, MAX_ROLE_SYNC_JOURNAL_BYTES);
+      } catch (readErr) {
+        return {
+          ok: false,
+          reason: "error",
+          message: readErr instanceof Error ? readErr.message : String(readErr),
+        };
+      }
+      if (existingRaw !== undefined) {
+        let existingParsed:
+          | {
+              readonly leaderId?: unknown;
+              readonly nextRole?: unknown;
+              readonly prevSoulExists?: unknown;
+              readonly prevSoulContent?: unknown;
+              readonly prevRoleExists?: unknown;
+              readonly prevRoleContent?: unknown;
+            }
+          | undefined;
+        try {
+          existingParsed = JSON.parse(existingRaw) as typeof existingParsed;
+        } catch {
+          return {
+            ok: false,
+            reason: "error",
+            message: "Pending role sync journal is corrupted and must be recovered before saving.",
+          };
+        }
+        if (!existingParsed || existingParsed.leaderId !== input.leaderId) {
+          return {
+            ok: false,
+            reason: "error",
+            message: "Pending role sync journal is invalid for this leader.",
+          };
+        }
+        const existingDbLeader =
+          input.leaders && typeof input.leaders.getLeader === "function"
+            ? await Effect.runPromise(input.leaders.getLeader(input.leaderId))
+            : undefined;
+        if (
+          existingDbLeader &&
+          typeof existingParsed.nextRole === "string" &&
+          existingDbLeader.role === existingParsed.nextRole
+        ) {
+          prev = {
+            soulExists: true,
+            soulContent: existingDbLeader.role,
+            roleExists: true,
+            roleContent: existingDbLeader.role,
+          };
+        } else {
+          prev = {
+            soulExists: existingParsed.prevSoulExists === true,
+            soulContent: typeof existingParsed.prevSoulContent === "string" ? existingParsed.prevSoulContent : null,
+            roleExists: existingParsed.prevRoleExists === true,
+            roleContent: typeof existingParsed.prevRoleContent === "string" ? existingParsed.prevRoleContent : null,
+          };
+        }
+      }
+      const serializedJournal = JSON.stringify({
+        leaderId: input.leaderId,
+        nextRole: input.content,
+        prevSoulExists: prev.soulExists,
+        prevSoulContent: prev.soulContent,
+        prevRoleExists: prev.roleExists,
+        prevRoleContent: prev.roleContent,
+      });
+      if (Buffer.byteLength(serializedJournal, "utf8") > MAX_ROLE_SYNC_JOURNAL_BYTES) {
+        return {
+          ok: false,
+          reason: "error",
+          message: "Role sync journal exceeds safety size limit.",
+        };
+      }
+      await atomicWriteRawUtf8(journalPath, serializedJournal);
     }
     let written;
     try {

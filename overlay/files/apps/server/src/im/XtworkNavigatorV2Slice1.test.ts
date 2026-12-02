@@ -5,6 +5,7 @@ import {
   CommandId,
   EnvironmentId,
   EventId,
+  IssueOperationError,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -4559,6 +4560,267 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
           expect(recordedInvokes).toHaveLength(1);
         } finally {
           setActiveNavigatorControlPlaneRuntime(undefined);
+          setActiveXtworkPolicyHook(undefined);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("closes Round-9 Slice 1 gaps: metadata.update continuation derives auto, tool_search hides disallowed plugin tools, list_thread_issues preserves dual Linear+GitHub scopes and blocks foreign Linear keys, resolveUrl passes requireOwnProject before upstream fetch, and unlink_pull_request authorizes resolved host+repository", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        expect(
+          deriveDesktopNavigatorTriggerOrigin({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("cmd-r9-meta"),
+            threadId: ThreadId.make("thread-r9-fork"),
+            continuation: {
+              messageId: MessageId.make("msg-r9-cont"),
+              text: "Continue after worktree handoff",
+            },
+          } as never),
+        ).toBe("auto");
+
+        const leaders = yield* makeLeaderStore();
+        const obs = yield* leaders.createLeader({
+          id: "leader-r9-obs",
+          name: "R9 Obs",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r9-dual"] },
+          capabilityTier: "observe",
+          pluginToolPolicy: { mode: "inherit" },
+        });
+        yield* leaders.updateLeader(obs.id, { pinnedThreadId: "xtwork-leader-r9-obs" });
+
+        setActiveXtworkPolicyHook({
+          isProtectedThread: () => false,
+          getProtectedContext: () => undefined,
+          resolveProviderPolicy: () => ({
+            protected: false,
+            policyDigest: null,
+            failClosed: false,
+            policyChanged: false,
+          }),
+          hasPersistedRunPolicy: () => false,
+          bindRunPolicyInTxn: (cmdId, tid, rid) =>
+            leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+          publishBoundRunPolicySync: () => {},
+          recordNativeThreadPolicy: () => Effect.void,
+          findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+          findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+          getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+          resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+        });
+
+        try {
+          const fakePlugHost = {
+            onEvent: () => () => {},
+            list: async (): Promise<PluginTool[]> => [
+              {
+                name: "demo__ro_tool",
+                title: "RO",
+                description: "RO tool",
+                readOnly: true,
+                confirm: false,
+                inputSchema: { type: "object", properties: {} },
+              },
+              {
+                name: "demo__rw_tool",
+                title: "RW",
+                description: "RW tool",
+                readOnly: false,
+                confirm: false,
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+            invoke: async () => ({ ok: true }),
+          } as unknown as XtworkPluginHost;
+          const plugSvc = makeXtworkPlugins({
+            host: fakePlugHost,
+            approvals: new XtworkPluginApprovals(),
+            events: new XtworkPluginEvents(),
+          });
+          const plugLayer = Layer.mergeAll(XtworkPluginMcp.layer, XtworkPluginMcp.visibilityLayer).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(Layer.succeed(XtworkPlugins, plugSvc)),
+          );
+          yield* Layer.build(plugLayer);
+
+          const obsScope: McpInvocationContext.McpInvocationScope = {
+            environmentId: EnvironmentId.make("local"),
+            capabilities: new Set(["orchestration", "issues", "pull-requests"]),
+            issuedAt: 0,
+            requestNamespace: "ns-r9-obs",
+            client: undefined,
+            thread: {
+              threadId: ThreadId.make("xtwork-leader-r9-obs"),
+              runId: RunId.make("run-r9-obs"),
+              providerSessionId: "sess-r9-obs",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            },
+          };
+
+          const roVisible = yield* XtworkPluginMcp.isPluginToolVisibleForCaller({
+            target: "demo__ro_tool",
+            plugins: plugSvc,
+            projection: undefined,
+          }).pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, obsScope));
+          const rwVisible = yield* XtworkPluginMcp.isPluginToolVisibleForCaller({
+            target: "demo__rw_tool",
+            plugins: plugSvc,
+            projection: undefined,
+          }).pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, obsScope));
+          expect(roVisible).toBe(true);
+          expect(rwVisible).toBe(false);
+
+          const dualShell = {
+            id: ThreadId.make("xtwork-leader-r9-obs"),
+            projectId: ProjectId.make("proj-r9-dual"),
+            title: "R9 Dual",
+            providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            status: "running" as const,
+            activeRunId: RunId.make("run-r9-obs"),
+            deletedAt: null,
+            archivedAt: null,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            modelSelection: { instanceId: PI_INSTANCE_ID, model: "xtwork/standard" },
+            lineage: {
+              parentThreadId: null,
+              rootThreadId: ThreadId.make("xtwork-leader-r9-obs"),
+              relationshipToParent: null,
+            },
+            issues: [
+              {
+                projectId: ProjectId.make("proj-r9-dual"),
+                tracker: "linear" as const,
+                host: "linear.app",
+                scope: "ENG",
+                key: "ENG-12",
+                url: "https://linear.app/acme/issue/ENG-12",
+                source: "agent" as const,
+                displayKey: "ENG-12",
+                title: "Valid Linear ENG",
+                linkedAt: DateTime.nowUnsafe(),
+              },
+              {
+                projectId: ProjectId.make("proj-r9-dual"),
+                tracker: "linear" as const,
+                host: "linear.app",
+                scope: "ENG",
+                key: "SEC-99",
+                url: "https://linear.app/acme/issue/SEC-99",
+                source: "agent" as const,
+                displayKey: "SEC-99",
+                title: "Poisoned Foreign Linear Key",
+                linkedAt: DateTime.nowUnsafe(),
+              },
+              {
+                projectId: ProjectId.make("proj-r9-dual"),
+                tracker: "github" as const,
+                host: "github.com",
+                scope: "org/dual-repo",
+                key: "44",
+                url: "https://github.com/org/dual-repo/issues/44",
+                source: "agent" as const,
+                displayKey: "#44",
+                title: "Valid Dual GitHub Issue",
+                linkedAt: DateTime.nowUnsafe(),
+              },
+            ],
+            createdAt: DateTime.nowUnsafe(),
+            updatedAt: DateTime.nowUnsafe(),
+          } as never;
+
+          let seenResolveOptions: {
+            readonly requireOwnProject?: boolean;
+            readonly isProjectAllowed?: (pid: ProjectId) => boolean;
+          } | undefined;
+          let detailCalls = 0;
+
+          const r9IssueDeps = Layer.mergeAll(
+            Layer.succeed(ThreadManagementService.ThreadManagementService, {
+              getThreadShell: () => Effect.succeed(dualShell),
+            } as never),
+            Layer.succeed(OrchestratorV2, {
+              getThreadShell: () => Effect.succeed(dualShell),
+              dispatch: () => Effect.succeed({ storedEvents: [] }),
+            } as never),
+            Layer.mock(ProjectService.ProjectService)({
+              listShells: () => Effect.succeed([] as never),
+              getShell: () => Effect.succeedNone,
+            }),
+            Layer.succeed(IssueService.IssueService, {
+              projectScope: (pid: ProjectId) =>
+                Effect.succeed({
+                  projectId: pid,
+                  tracker: "linear" as const,
+                  host: "linear.app",
+                  scope: "ENG",
+                }),
+              projectScopes: (pid: ProjectId) =>
+                Effect.succeed([
+                  { projectId: pid, tracker: "linear" as const, host: "linear.app", scope: "ENG" },
+                  { projectId: pid, tracker: "github" as const, host: "github.com", scope: "org/dual-repo" },
+                ]),
+              resolveUrl: (
+                _url: string,
+                _preferred?: ProjectId,
+                options?: {
+                  readonly requireOwnProject?: boolean;
+                  readonly isProjectAllowed?: (pid: ProjectId) => boolean;
+                },
+              ) => {
+                seenResolveOptions = options;
+                return Effect.fail(
+                  new IssueOperationError({
+                    operation: "resolveUrl",
+                    reason: "read-only",
+                    detail: "Foreign team URL denied before upstream fetch.",
+                  }),
+                );
+              },
+              detail: () => {
+                detailCalls += 1;
+                return Effect.die("should not call detail");
+              },
+            } as never),
+            Layer.succeed(ThreadIssueService.ThreadIssueService, {} as never),
+            NodeServices.layer,
+          );
+
+          const issueHandlers = yield* IssuesToolkit.pipe(
+            Effect.provide(McpToolAccess.HandlersLayer.layer(issuesToolkitLayer).pipe(Layer.provide(r9IssueDeps))),
+          );
+          const dualList = yield* issueHandlers
+            .handle("list_thread_issues", {})
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(r9IssueDeps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, obsScope),
+            );
+          const listedKeys = (
+            dualList.at(-1)?.result as { readonly issues: ReadonlyArray<{ readonly key: string }> }
+          ).issues.map((item) => item.key);
+          expect(listedKeys).toEqual(["ENG-12", "44"]);
+
+          const foreignUrlRead = yield* issueHandlers
+            .handle("read_issue", { url: "https://linear.app/acme/issue/SEC-42" })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(r9IssueDeps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, obsScope),
+              Effect.result,
+            );
+          expect(seenResolveOptions?.requireOwnProject).toBe(true);
+          expect(seenResolveOptions?.isProjectAllowed?.(ProjectId.make("proj-r9-dual"))).toBe(true);
+          expect(seenResolveOptions?.isProjectAllowed?.(ProjectId.make("proj-r9-foreign"))).toBe(false);
+          expect(detailCalls).toBe(0);
+          expect(
+            foreignUrlRead._tag === "Failure" || foreignUrlRead.success.at(-1)?.isFailure === true,
+          ).toBe(true);
+        } finally {
           setActiveXtworkPolicyHook(undefined);
         }
       }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

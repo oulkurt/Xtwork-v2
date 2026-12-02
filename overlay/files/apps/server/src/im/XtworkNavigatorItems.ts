@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import { randomUUID } from "node:crypto";
 import { imError } from "./XtworkImSecurity.ts";
 
@@ -317,6 +318,8 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     readonly leaderId: string;
     readonly statuses?: readonly ItemStatus[];
     readonly includeClosed?: boolean;
+    readonly excludeSourceOrigin?: string;
+    readonly updatedAfter?: number;
     readonly limit?: number;
   }) {
     const limit = Math.max(1, Math.min(input.limit ?? 100, 200));
@@ -338,6 +341,10 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
       WHERE ${sql.and([
         sql`i.leader_id = ${input.leaderId}`,
         ...(statuses !== undefined && statuses.length > 0 ? [sql.in("i.status", statuses)] : []),
+        ...(input.excludeSourceOrigin !== undefined
+          ? [sql`i.source_origin != ${input.excludeSourceOrigin}`]
+          : []),
+        ...(input.updatedAfter !== undefined ? [sql`i.updated_at > ${input.updatedAfter}`] : []),
       ])}
       ORDER BY
         CASE i.status
@@ -837,39 +844,51 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     });
   });
 
-  const wakeDueSnoozedItems = Effect.fnUntraced(function* (nowMs = Date.now(), leaderId?: string) {
-    const dueRows = yield* (leaderId
-      ? sql<{ readonly id: string; readonly leaderId: string; readonly version: number }>`
-          SELECT id, leader_id AS "leaderId", version
-          FROM xtwork_items
-          WHERE leader_id = ${leaderId} AND status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ${nowMs}
-          ORDER BY snoozed_until ASC
-          LIMIT 50
-        `
-      : sql<{ readonly id: string; readonly leaderId: string; readonly version: number }>`
-          SELECT id, leader_id AS "leaderId", version
-          FROM xtwork_items
-          WHERE status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ${nowMs}
-          ORDER BY snoozed_until ASC
-          LIMIT 50
-        `);
-    const woken: NavigatorItemRecord[] = [];
-    for (const row of dueRows) {
-      const outcome = yield* updateItem({
-        itemId: row.id,
-        leaderId: row.leaderId,
-        expectedVersion: Number(row.version),
-        patch: { status: "open", snoozedUntil: null },
-        note: "到达延后时间，已自动重新激活。",
-        action: "unsnoozed",
-        actorKind: "system",
-        mail: "owed",
-      });
-      if (outcome.ok) {
-        woken.push(outcome.item);
-      }
-    }
-    return woken;
+  const wakeDueSnoozedItems = Effect.fnUntraced(function* (
+    nowMs = Date.now(),
+    leaderId?: string,
+    guardInTxn?: () => Effect.Effect<boolean, SqlError.SqlError>,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        if (guardInTxn) {
+          const allowed = yield* guardInTxn();
+          if (!allowed) return [] as NavigatorItemRecord[];
+        }
+        const dueRows = yield* (leaderId
+          ? sql<{ readonly id: string; readonly leaderId: string; readonly version: number }>`
+              SELECT id, leader_id AS "leaderId", version
+              FROM xtwork_items
+              WHERE leader_id = ${leaderId} AND status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ${nowMs}
+              ORDER BY snoozed_until ASC
+              LIMIT 50
+            `
+          : sql<{ readonly id: string; readonly leaderId: string; readonly version: number }>`
+              SELECT id, leader_id AS "leaderId", version
+              FROM xtwork_items
+              WHERE status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ${nowMs}
+              ORDER BY snoozed_until ASC
+              LIMIT 50
+            `);
+        const woken: NavigatorItemRecord[] = [];
+        for (const row of dueRows) {
+          const outcome = yield* updateItem({
+            itemId: row.id,
+            leaderId: row.leaderId,
+            expectedVersion: Number(row.version),
+            patch: { status: "open", snoozedUntil: null },
+            note: "到达延后时间，已自动重新激活。",
+            action: "unsnoozed",
+            actorKind: "system",
+            mail: "owed",
+          });
+          if (outcome.ok) {
+            woken.push(outcome.item);
+          }
+        }
+        return woken;
+      }),
+    );
   });
 
   const listOwedMailEvents = (leaderId?: string) =>

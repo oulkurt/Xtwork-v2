@@ -113,6 +113,8 @@ export function NavigatorWorkbenchDrawer({
     memory: "",
   });
   const homeLoadSeqRef = useRef(0);
+  const workbenchLoadSeqRef = useRef(0);
+  const leaderSessionRef = useRef(0);
   const activeLeaderIdRef = useRef(leaderId);
   activeLeaderIdRef.current = leaderId;
 
@@ -140,18 +142,26 @@ export function NavigatorWorkbenchDrawer({
   >({});
 
   useEffect(() => {
+    leaderSessionRef.current += 1;
+    workbenchLoadSeqRef.current += 1;
     homeLoadSeqRef.current += 1;
     dirtyHomeRef.current = { soul: false, crew: false, memory: false };
     draftValuesRef.current = { soul: "", crew: "", memory: "" };
     draftBaseShaRef.current = { soul: "", crew: "", memory: "" };
     setHomeConflict(false);
     setHomeSnapshot(null);
+    setBusy(false);
+    setLoading(false);
+    setError("");
+    setNotice("");
   }, [leaderId]);
 
   const loadAll = useCallback(
     async (silent = false, options?: { readonly syncMemoryBaseSha?: boolean }) => {
       if (!open) return;
       const targetLeaderId = leaderId;
+      const session = leaderSessionRef.current;
+      const loadSeq = ++workbenchLoadSeqRef.current;
       const homeSeq = ++homeLoadSeqRef.current;
       if (!silent) {
         setLoading(true);
@@ -176,7 +186,11 @@ export function NavigatorWorkbenchDrawer({
           ).catch(() => ({ squads: undefined, budget: undefined })),
           leaderRequest<{ leaders?: LeaderListItem[] }>("leaders").catch(() => ({ leaders: undefined })),
         ]);
-        if (activeLeaderIdRef.current !== targetLeaderId) {
+        if (
+          leaderSessionRef.current !== session ||
+          activeLeaderIdRef.current !== targetLeaderId ||
+          workbenchLoadSeqRef.current !== loadSeq
+        ) {
           return;
         }
         setItems(Array.isArray(itemsRes.items) ? itemsRes.items : []);
@@ -210,11 +224,21 @@ export function NavigatorWorkbenchDrawer({
           }
         }
       } catch (cause) {
-        if (!silent && activeLeaderIdRef.current === targetLeaderId) {
+        if (
+          !silent &&
+          leaderSessionRef.current === session &&
+          activeLeaderIdRef.current === targetLeaderId &&
+          workbenchLoadSeqRef.current === loadSeq
+        ) {
           setError(cause instanceof Error ? cause.message : isEn ? "Failed to load workbench." : "加载工作台失败。");
         }
       }
-      if (!silent && activeLeaderIdRef.current === targetLeaderId) {
+      if (
+        !silent &&
+        leaderSessionRef.current === session &&
+        activeLeaderIdRef.current === targetLeaderId &&
+        workbenchLoadSeqRef.current === loadSeq
+      ) {
         setLoading(false);
       }
     },
@@ -223,21 +247,31 @@ export function NavigatorWorkbenchDrawer({
 
   const loadQuietLiveTabs = useCallback(async () => {
     if (!open) return;
+    const targetLeaderId = leaderId;
+    const session = leaderSessionRef.current;
+    const loadSeq = ++workbenchLoadSeqRef.current;
     try {
       const [crewsRes, patrolsRes, squadsRes, leadersRes] = await Promise.all([
         leaderRequest<{ crews?: CrewRunRecord[]; budget?: CrewSlotBudgetView }>(
-          `leaders/${leaderId}/crews`,
+          `leaders/${targetLeaderId}/crews`,
         ),
         leaderRequest<{
           patrols?: NavigatorPatrolRecord[];
           runsByPatrolId?: Record<string, NavigatorPatrolRunRecord[]>;
           summary?: NavigatorPatrolSummary;
-        }>(`leaders/${leaderId}/patrols`),
+        }>(`leaders/${targetLeaderId}/patrols`),
         leaderRequest<{ squads?: SquadRecord[]; budget?: CrewSlotBudgetView }>(
-          `squads?leaderId=${encodeURIComponent(leaderId)}`,
+          `squads?leaderId=${encodeURIComponent(targetLeaderId)}`,
         ).catch(() => ({ squads: undefined, budget: undefined })),
         leaderRequest<{ leaders?: LeaderListItem[] }>("leaders").catch(() => ({ leaders: undefined })),
       ]);
+      if (
+        leaderSessionRef.current !== session ||
+        activeLeaderIdRef.current !== targetLeaderId ||
+        workbenchLoadSeqRef.current !== loadSeq
+      ) {
+        return;
+      }
       setCrews(Array.isArray(crewsRes.crews) ? crewsRes.crews : []);
       setCrewBudget(crewsRes.budget ?? null);
       setPatrols(Array.isArray(patrolsRes.patrols) ? patrolsRes.patrols : []);
@@ -285,18 +319,30 @@ export function NavigatorWorkbenchDrawer({
   if (!open) return null;
 
   async function runWork(fn: () => Promise<string | void>) {
+    const targetLeaderId = leaderId;
+    const session = leaderSessionRef.current;
     setBusy(true);
     setError("");
     setNotice("");
     try {
       const msg = await fn();
+      if (leaderSessionRef.current !== session || activeLeaderIdRef.current !== targetLeaderId) {
+        return;
+      }
       if (msg) setNotice(msg);
       await loadAll();
-      await onChanged?.();
+      if (leaderSessionRef.current === session && activeLeaderIdRef.current === targetLeaderId) {
+        await onChanged?.();
+      }
     } catch (cause) {
+      if (leaderSessionRef.current !== session || activeLeaderIdRef.current !== targetLeaderId) {
+        return;
+      }
       setError(cause instanceof Error ? cause.message : isEn ? "Operation failed." : "操作失败。");
     }
-    setBusy(false);
+    if (leaderSessionRef.current === session && activeLeaderIdRef.current === targetLeaderId) {
+      setBusy(false);
+    }
   }
 
   async function handleCreateItem(e: FormEvent) {
@@ -358,6 +404,7 @@ export function NavigatorWorkbenchDrawer({
 
   async function handleReloadMemoryConflict() {
     const targetLeaderId = leaderId;
+    const session = leaderSessionRef.current;
     const reloadSeq = ++homeLoadSeqRef.current;
     const draftBeforeReload = draftValuesRef.current.memory;
     setBusy(true);
@@ -366,7 +413,7 @@ export function NavigatorWorkbenchDrawer({
       const homeRes = await leaderRequest<{ home?: NavigatorHomeSnapshot }>(
         `leaders/${targetLeaderId}/home`,
       );
-      if (activeLeaderIdRef.current !== targetLeaderId) {
+      if (leaderSessionRef.current !== session || activeLeaderIdRef.current !== targetLeaderId) {
         return;
       }
       if (!homeRes.home) {
@@ -385,6 +432,9 @@ export function NavigatorWorkbenchDrawer({
         setHomeConflict(false);
       }
     } catch (cause) {
+      if (leaderSessionRef.current !== session || activeLeaderIdRef.current !== targetLeaderId) {
+        return;
+      }
       setError(
         cause instanceof Error
           ? cause.message
@@ -393,7 +443,9 @@ export function NavigatorWorkbenchDrawer({
             : "重新加载 MEMORY.md 失败。",
       );
     }
-    setBusy(false);
+    if (leaderSessionRef.current === session && activeLeaderIdRef.current === targetLeaderId) {
+      setBusy(false);
+    }
   }
 
   async function handleDispatchCrew(e: FormEvent) {
@@ -438,6 +490,7 @@ export function NavigatorWorkbenchDrawer({
     expectedSha256?: string,
   ) {
     const targetLeaderId = leaderId;
+    const session = leaderSessionRef.current;
     homeLoadSeqRef.current += 1;
     setBusy(true);
     setError("");
@@ -459,7 +512,7 @@ export function NavigatorWorkbenchDrawer({
             : {}),
         },
       );
-      if (activeLeaderIdRef.current !== targetLeaderId) {
+      if (leaderSessionRef.current !== session || activeLeaderIdRef.current !== targetLeaderId) {
         return;
       }
       homeLoadSeqRef.current += 1;
@@ -477,11 +530,11 @@ export function NavigatorWorkbenchDrawer({
         syncMemoryBaseSha:
           kind === "memory" && !(typeof savedRes?.sha256 === "string" && savedRes.sha256.length > 0),
       });
-      if (activeLeaderIdRef.current === targetLeaderId) {
+      if (leaderSessionRef.current === session && activeLeaderIdRef.current === targetLeaderId) {
         await onChanged?.();
       }
     } catch (cause) {
-      if (activeLeaderIdRef.current !== targetLeaderId) {
+      if (leaderSessionRef.current !== session || activeLeaderIdRef.current !== targetLeaderId) {
         return;
       }
       const errRec = cause as { status?: number; data?: { code?: string } } | null;
@@ -499,7 +552,7 @@ export function NavigatorWorkbenchDrawer({
         setError(cause instanceof Error ? cause.message : isEn ? "Operation failed." : "操作失败。");
       }
     }
-    if (activeLeaderIdRef.current === targetLeaderId) {
+    if (leaderSessionRef.current === session && activeLeaderIdRef.current === targetLeaderId) {
       setBusy(false);
     }
   }

@@ -445,41 +445,48 @@ const requestOperationKey = (
   );
 };
 
+export const isPluginToolVisibleForCaller = Effect.fnUntraced(function* (input: {
+  readonly target: string;
+  readonly plugins: XtworkPlugins["Service"] | undefined;
+  readonly projection: ThreadShellLookup | undefined;
+}) {
+  const { target, plugins, projection } = input;
+  if (
+    !isPluginToolName(target) ||
+    target === "app__current_time" ||
+    target.startsWith("im__") ||
+    target.startsWith("navigator__")
+  ) {
+    return true;
+  }
+  const activeTools = getActivePluginTools(plugins);
+  const tool = activeTools.get(target);
+  if (!tool) return false;
+  const invocation = Option.getOrUndefined(
+    yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+  );
+  const threadId = invocation?.thread?.threadId ?? invocation?.imExecution?.threadId;
+  if (!threadId) return true;
+  const policy = yield* resolvePluginCallerPolicy({
+    threadId,
+    runId: invocation?.thread?.runId,
+    subagent: invocation?.thread?.subagent,
+    execution: invocation?.imExecution,
+    projection,
+    toolName: target,
+    readOnly: isReadOnlyPluginTool(tool),
+  });
+  return policy.allowed;
+});
+
 export const visibilityLayer = McpServer.visibility(
   Effect.gen(function* () {
     const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
     const projection =
       wrapShellLookup(Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2))) ??
       wrapShellLookup(Option.getOrUndefined(yield* Effect.serviceOption(ThreadManagementService)));
-    const activeTools = getActivePluginTools(plugins);
     return ({ target }: McpServer.MiddlewareOptions) =>
-      Effect.gen(function* () {
-        if (
-          !isPluginToolName(target) ||
-          target === "app__current_time" ||
-          target.startsWith("im__") ||
-          target.startsWith("navigator__")
-        ) {
-          return true;
-        }
-        const tool = activeTools.get(target);
-        if (!tool) return false;
-        const invocation = Option.getOrUndefined(
-          yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
-        );
-        const threadId = invocation?.thread?.threadId;
-        if (!threadId) return true;
-        const policy = yield* resolvePluginCallerPolicy({
-          threadId,
-          runId: invocation?.thread?.runId,
-          subagent: invocation?.thread?.subagent,
-          execution: invocation?.imExecution,
-          projection,
-          toolName: target,
-          readOnly: isReadOnlyPluginTool(tool),
-        });
-        return policy.allowed;
-      });
+      isPluginToolVisibleForCaller({ target, plugins, projection });
   }),
   { global: true },
 );

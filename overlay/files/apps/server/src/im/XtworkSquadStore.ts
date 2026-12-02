@@ -1646,7 +1646,10 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     );
   });
 
-  const reconcileHandoffs = Effect.fnUntraced(function* (nowMs = Date.now()) {
+  const reconcileHandoffs = Effect.fnUntraced(function* (
+    nowMs = Date.now(),
+    options?: { readonly settleOnly?: boolean },
+  ) {
     yield* flushPendingInterrupts();
     const reservedToLaunch: Array<{ readonly handoff: SquadHandoffRecord; readonly leaseEpoch: number }> = [];
     return yield* Effect.gen(function* () {
@@ -1792,12 +1795,61 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
             continue;
           }
 
-          if (handoff.targetRunId && handoff.targetThreadId && deps.orchestrator) {
+          let runningThreadId = handoff.targetThreadId;
+          let runningRunId = handoff.targetRunId;
+          if (!runningThreadId || !runningRunId) {
+            let recoveredPolicy: { readonly threadId: string | null; readonly runId: string | null } | undefined;
+            if (runningRunId) {
+              const [byRun] = yield* sql<{
+                readonly threadId: string | null;
+                readonly runId: string | null;
+              }>`
+                SELECT thread_id AS "threadId", run_id AS "runId"
+                FROM xtwork_run_policies
+                WHERE run_id = ${runningRunId}
+                LIMIT 1
+              `;
+              recoveredPolicy = byRun;
+            }
+            if (!recoveredPolicy) {
+              const cmdPrefix = `squad-handoff:${handoff.handoffId}:%`;
+              const [byCmd] = yield* sql<{
+                readonly threadId: string | null;
+                readonly runId: string | null;
+              }>`
+                SELECT thread_id AS "threadId", run_id AS "runId"
+                FROM xtwork_run_policies
+                WHERE command_id LIKE ${cmdPrefix}
+                ORDER BY created_at DESC
+                LIMIT 1
+              `;
+              recoveredPolicy = byCmd;
+            }
+            if (recoveredPolicy?.threadId && !runningThreadId) {
+              runningThreadId = recoveredPolicy.threadId;
+            }
+            if (recoveredPolicy?.runId && !runningRunId) {
+              runningRunId = recoveredPolicy.runId;
+            }
+            if (
+              (runningThreadId && !handoff.targetThreadId) ||
+              (runningRunId && !handoff.targetRunId)
+            ) {
+              yield* sql`
+                UPDATE xtwork_squad_handoffs
+                SET target_thread_id = COALESCE(target_thread_id, ${runningThreadId}),
+                  target_run_id = COALESCE(target_run_id, ${runningRunId})
+                WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
+              `.pipe(Effect.ignore);
+            }
+          }
+
+          if (runningRunId && runningThreadId && deps.orchestrator) {
             const recordsRes = yield* deps.orchestrator
-              .getThreadRecords(ThreadId.make(handoff.targetThreadId), ["runs"])
+              .getThreadRecords(ThreadId.make(runningThreadId), ["runs"])
               .pipe(Effect.result);
             if (recordsRes._tag === "Success") {
-              const run = recordsRes.success.runs.find((r) => r.id === handoff.targetRunId);
+              const run = recordsRes.success.runs.find((r) => r.id === runningRunId);
               if (run && !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(run.status)) {
                 const mapped = mapTerminalOrchestratorRunStatus(run.status);
                 yield* sql`
@@ -1838,14 +1890,14 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           if (handoff.updatedAt > snapshotFetchedAt) {
             continue;
           }
-          const snapThread = handoff.targetThreadId ? snapshotByThread.get(handoff.targetThreadId) : undefined;
+          const snapThread = runningThreadId ? snapshotByThread.get(runningThreadId) : undefined;
           const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
           if (snapThread && !isSnapshotThreadActive(snapThread)) {
             const rawStatus = snapThread.activityRunStatus ?? snapThread.status;
             let terminalStatus: string = livePhase === "failed" ? "failed" : rawStatus;
-            if (terminalStatus !== "completed" && terminalStatus !== "failed" && deps.orchestrator && handoff.targetThreadId) {
+            if (terminalStatus !== "completed" && terminalStatus !== "failed" && deps.orchestrator && runningThreadId) {
               const runsRes = yield* deps.orchestrator
-                .getThreadRecords(ThreadId.make(handoff.targetThreadId), ["runs"])
+                .getThreadRecords(ThreadId.make(runningThreadId), ["runs"])
                 .pipe(Effect.result);
               if (runsRes._tag === "Success") {
                 const hasLive = runsRes.success.runs.some((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
@@ -1875,9 +1927,9 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
                 updated_at = ${nowMs}
               WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
             `;
-          } else if (!snapThread && handoff.targetThreadId && deps.orchestrator && nowMs - handoff.updatedAt >= 90_000) {
+          } else if (!snapThread && runningThreadId && deps.orchestrator && nowMs - handoff.updatedAt >= 90_000) {
             const recordsRes = yield* deps.orchestrator
-              .getThreadRecords(ThreadId.make(handoff.targetThreadId), ["runs"])
+              .getThreadRecords(ThreadId.make(runningThreadId), ["runs"])
               .pipe(Effect.result);
             if (recordsRes._tag === "Success") {
               const runs = recordsRes.success.runs;
@@ -1916,6 +1968,10 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           }
         }
 
+        if (options?.settleOnly === true) {
+          return;
+        }
+
         const preQueuedRows = yield* sql<SquadHandoffRow>`
           SELECT handoff_id AS "handoffId", squad_id AS "squadId", squad_sequence AS "squadSequence",
             from_leader_id AS "fromLeaderId", to_leader_id AS "toLeaderId",
@@ -1938,15 +1994,32 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           } else if (raw.projectId) {
             effectiveProjectByHandoffId.set(raw.handoffId, raw.projectId);
           } else {
-            const targetLeader = yield* deps.leaders.getLeader(raw.toLeaderId);
-            const effProjRes = yield* resolveEffectiveHandoffProjectId(targetLeader, null).pipe(
-              Effect.result,
-            );
+            const targetLeaderRes = yield* deps.leaders.getLeader(raw.toLeaderId).pipe(Effect.result);
+            if (targetLeaderRes._tag === "Failure") {
+              continue;
+            }
+            const effProjRes = yield* resolveEffectiveHandoffProjectId(
+              targetLeaderRes.success,
+              null,
+            ).pipe(Effect.result);
             if (effProjRes._tag === "Success") {
               effectiveProjectByHandoffId.set(raw.handoffId, effProjRes.success);
             }
           }
         }
+
+        const getThreadShellForArbiter =
+          deps.projection && typeof deps.projection.getThreadShell === "function"
+            ? (tid: ThreadId) =>
+                deps.projection!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
+            : deps.orchestrator && typeof deps.orchestrator.getThreadShell === "function"
+              ? (tid: ThreadId) =>
+                  deps.orchestrator!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
+              : undefined;
+        const handoffProjectByHandoffId = yield* slotArbiter.resolveLegacyHandoffProjects({
+          snapshotByThread,
+          ...(getThreadShellForArbiter ? { getThreadShell: getThreadShellForArbiter } : {}),
+        });
 
         yield* sql.withTransaction(
           Effect.gen(function* () {
@@ -1955,6 +2028,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
               snapshotByThread,
               hasProjection: deps.projection !== undefined,
               snapshotFailed,
+              handoffProjectByHandoffId,
             });
             if (usage.hasUnresolvedLegacyProject) {
               return;
@@ -2501,7 +2575,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
   });
 
   const archiveSquad = Effect.fnUntraced(function* (squadId: string) {
-    yield* reconcileHandoffs(Date.now());
+    yield* reconcileHandoffs(Date.now(), { settleOnly: true });
     const now = Date.now();
     yield* sql.withTransaction(
       Effect.gen(function* () {
@@ -2644,9 +2718,10 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     readonly toLeaderId: string;
     readonly projectId: string | null;
     readonly targetThreadId: string | null;
+    readonly targetRunId: string | null;
   }>`
     SELECT handoff_id AS "handoffId", to_leader_id AS "toLeaderId",
-      project_id AS "projectId", target_thread_id AS "targetThreadId"
+      project_id AS "projectId", target_thread_id AS "targetThreadId", target_run_id AS "targetRunId"
     FROM xtwork_squad_handoffs
     WHERE effective_project_id IS NULL
       AND state IN ('pending_approval', 'queued', 'launching', 'running')
@@ -2654,27 +2729,58 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
   for (const missingRow of missingEffectiveProjectRows) {
     let threadProjectId: string | null = null;
     let transientLookupFailed = false;
-    if (
-      !missingRow.projectId &&
-      missingRow.targetThreadId &&
-      typeof deps.projection?.getThreadShell === "function"
-    ) {
-      const shellRes = yield* deps.projection
-        .getThreadShell(ThreadId.make(missingRow.targetThreadId))
-        .pipe(Effect.result);
-      if (shellRes._tag === "Failure") {
-        if (!isThreadNotFoundError(shellRes.failure)) {
-          transientLookupFailed = true;
+    let lookupThreadId = missingRow.targetThreadId;
+    if (!missingRow.projectId && !lookupThreadId) {
+      if (missingRow.targetRunId) {
+        const [byRun] = yield* sql<{ readonly threadId: string }>`
+          SELECT thread_id AS "threadId" FROM xtwork_run_policies
+          WHERE run_id = ${missingRow.targetRunId} LIMIT 1
+        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly threadId: string }>));
+        lookupThreadId = byRun?.threadId ?? null;
+      }
+      if (!lookupThreadId) {
+        const prefix = `squad-handoff:${missingRow.handoffId}:%`;
+        const [byCmd] = yield* sql<{ readonly threadId: string }>`
+          SELECT thread_id AS "threadId" FROM xtwork_run_policies
+          WHERE command_id LIKE ${prefix}
+          ORDER BY created_at DESC
+          LIMIT 1
+        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly threadId: string }>));
+        lookupThreadId = byCmd?.threadId ?? null;
+      }
+    }
+    if (!missingRow.projectId && lookupThreadId) {
+      const tid = ThreadId.make(lookupThreadId);
+      if (typeof deps.projection?.getThreadShell === "function") {
+        const shellRes = yield* deps.projection.getThreadShell(tid).pipe(Effect.result);
+        if (shellRes._tag === "Failure") {
+          if (!isThreadNotFoundError(shellRes.failure)) {
+            transientLookupFailed = true;
+          }
+        } else {
+          threadProjectId = shellRes.success?.projectId ? String(shellRes.success.projectId) : null;
         }
-      } else {
-        threadProjectId = shellRes.success?.projectId ? String(shellRes.success.projectId) : null;
+      } else if (typeof deps.orchestrator?.getThreadShell === "function") {
+        const shellRes = yield* deps.orchestrator.getThreadShell(tid).pipe(Effect.result);
+        if (shellRes._tag === "Failure") {
+          if (!isThreadNotFoundError(shellRes.failure)) {
+            transientLookupFailed = true;
+          }
+        } else {
+          threadProjectId = shellRes.success?.projectId ? String(shellRes.success.projectId) : null;
+        }
       }
     }
     if (transientLookupFailed) continue;
-    const toLdr = yield* deps.leaders.getLeader(missingRow.toLeaderId).pipe(Effect.orElseSucceed(() => undefined));
     let backfilledProjectId: string | null = missingRow.projectId ?? threadProjectId;
     if (!backfilledProjectId) {
-      const resolvedRes = yield* resolveEffectiveHandoffProjectId(toLdr, null).pipe(Effect.result);
+      const toLdrRes = yield* deps.leaders.getLeader(missingRow.toLeaderId).pipe(Effect.result);
+      if (toLdrRes._tag === "Failure") {
+        continue;
+      }
+      const resolvedRes = yield* resolveEffectiveHandoffProjectId(toLdrRes.success, null).pipe(
+        Effect.result,
+      );
       if (resolvedRes._tag === "Failure") {
         continue;
       }

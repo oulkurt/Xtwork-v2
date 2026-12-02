@@ -1520,17 +1520,37 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 	if len(raw) > protocol.PluginPayloadLimit || json.Unmarshal(raw, &call) != nil {
 		return nil, wireError(protocol.CodeSchemaInvalid)
 	}
+	input, err := jsonschema.UnmarshalJSON(bytes.NewReader(call.Input))
+	if err != nil {
+		return nil, wireError(protocol.CodeSchemaInvalid)
+	}
+
 	h.mu.Lock()
-	tool, ok := h.tools[call.Name]
+	initialTool, ok := h.tools[call.Name]
 	if !ok {
 		h.mu.Unlock()
 		return nil, wireError(protocol.CodePluginNotEnabled)
 	}
-	enabled := tool.plugin.enabled
-	state := tool.plugin.snapshot.State
-	hasAgentTools := slices.Contains(tool.plugin.grantedCapabilities, "agent.tools")
+	plugin := initialTool.plugin
+	h.mu.Unlock()
+
+	plugin.opMu.Lock()
+	defer plugin.opMu.Unlock()
+
+	h.mu.Lock()
+	tool, ok := h.tools[call.Name]
+	if !ok || tool.plugin != plugin {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodePluginNotEnabled)
+	}
+	enabled := plugin.enabled
+	state := plugin.snapshot.State
+	hasAgentTools := slices.Contains(plugin.grantedCapabilities, "agent.tools")
 	confirm := tool.confirm
 	readOnly := tool.readOnly
+	schema := tool.schema
+	workerName := tool.workerName
+	pluginID := plugin.manifest.ID
 	h.mu.Unlock()
 
 	if !enabled {
@@ -1548,14 +1568,13 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 	if call.RequireReadOnly && !readOnly {
 		return nil, wireError(protocol.CodeCapabilityDenied)
 	}
-	input, err := jsonschema.UnmarshalJSON(bytes.NewReader(call.Input))
-	if err != nil || tool.schema.Validate(input) != nil {
+	if schema.Validate(input) != nil {
 		return nil, wireError(protocol.CodeSchemaInvalid)
 	}
 
-	res, perr := h.invokePlugin(ctx, tool.plugin, protocol.PluginInvokeRequest{
+	res, perr := h.invokePluginLocked(ctx, plugin, protocol.PluginInvokeRequest{
 		Kind:    "tool",
-		Name:    tool.workerName,
+		Name:    workerName,
 		Input:   call.Input,
 		Context: call.Context,
 	}, call.Approved)
@@ -1563,7 +1582,7 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 	threadID := extractThreadID(call.Context)
 	rec := auditRecord{
 		TS:       h.now().UTC().Format(time.RFC3339Nano),
-		PluginID: tool.plugin.manifest.ID,
+		PluginID: pluginID,
 		Kind:     "tool",
 		Name:     call.Name,
 		ThreadID: threadID,
@@ -2033,7 +2052,10 @@ func errorCodeOf(err *protocol.Error) string {
 func (h *host) invokePlugin(ctx context.Context, plugin *pluginEntry, req protocol.PluginInvokeRequest, approved bool) (json.RawMessage, *protocol.Error) {
 	plugin.opMu.Lock()
 	defer plugin.opMu.Unlock()
+	return h.invokePluginLocked(ctx, plugin, req, approved)
+}
 
+func (h *host) invokePluginLocked(ctx context.Context, plugin *pluginEntry, req protocol.PluginInvokeRequest, approved bool) (json.RawMessage, *protocol.Error) {
 	h.mu.Lock()
 	if !plugin.enabled {
 		h.mu.Unlock()

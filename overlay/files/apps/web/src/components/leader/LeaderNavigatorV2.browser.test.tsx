@@ -5,6 +5,7 @@ import { EnvironmentId } from "@t3tools/contracts";
 import { render } from "../../../test/render";
 import { LeaderSidebarSlot } from "./LeaderSidebarSlot";
 import { LeaderSupervisoryBar } from "./LeaderSupervisoryBar";
+import { NavigatorWorkbenchDrawer } from "./NavigatorWorkbenchDrawer";
 import {
   DEFAULT_IM_DELEGATION_POLICY,
   type CrewRunRecord,
@@ -2589,3 +2590,244 @@ it("closes Round-7 UI gaps: ignores stale delayed /home read after SOUL save, pr
   expect(memoryWrites[1]?.content).toBe("# Typed While Reloading");
   expect(homeCallCount).toBeGreaterThanOrEqual(3);
 }, 20_000);
+
+it("closes Round-9 UI drawer reuse races: switching A->B mid-save keeps B Save enabled, A Reload 503 does not bleed into B, and stale A->B->A loadAll does not overwrite latest Squads", async () => {
+  stubDesktopBridge();
+  let releaseSaveA: (() => void) | null = null;
+  let saveAEnteredResolve: (() => void) | null = null;
+  const saveAEntered = new Promise<void>((resolve) => {
+    saveAEnteredResolve = resolve;
+  });
+  let armedReloadConflictA = false;
+  let rejectReloadA: (() => void) | null = null;
+  let reloadAEnteredResolve: (() => void) | null = null;
+  const reloadAEntered = new Promise<void>((resolve) => {
+    reloadAEnteredResolve = resolve;
+  });
+  let staleSquadsAEnteredResolve: (() => void) | null = null;
+  const staleSquadsAEntered = new Promise<void>((resolve) => {
+    staleSquadsAEnteredResolve = resolve;
+  });
+  let releaseStaleSquadsA: (() => void) | null = null;
+  let squadsACalls = 0;
+
+  const makeSquad = (id: string, name: string, hubLeaderId: string): SquadRecord => ({
+    id,
+    name,
+    description: "",
+    topology: "hub_only",
+    maxHops: 1,
+    sequence: 0,
+    hubLeaderId,
+    status: "active",
+    frozenItems: [],
+    members: [],
+    handoffs: [],
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const fullUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const urlObj = new URL(fullUrl, "http://localhost");
+      const path = urlObj.pathname.replace(/^\/api\/xtwork\/im\//, "");
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+      if (path === "leaders") return json({ leaders: [] });
+      if (path.endsWith("/items")) {
+        return json({
+          items: [],
+          summary: {
+            openCount: 0,
+            inProgressCount: 0,
+            waitingUserCount: 0,
+            snoozedCount: 0,
+            doneCount: 0,
+            cancelledCount: 0,
+            owedMailCount: 0,
+          },
+        });
+      }
+      if (path.endsWith("/crews")) return json({ crews: [] });
+      if (path.endsWith("/patrols")) return json({ patrols: [], runsByPatrolId: {} });
+      if (path === "squads") {
+        const lid = urlObj.searchParams.get("leaderId") ?? "";
+        if (lid === "leader-a") {
+          squadsACalls += 1;
+          if (squadsACalls === 1) {
+            return json({ squads: [makeSquad("sq-a-v1", "Visit 1 Squad A", "leader-a")] });
+          }
+          if (squadsACalls === 2) {
+            staleSquadsAEnteredResolve?.();
+            await new Promise<void>((resolve) => {
+              releaseStaleSquadsA = resolve;
+            });
+            return json({ squads: [makeSquad("sq-a-stale", "Stale Visit 2 Squad A", "leader-a")] });
+          }
+          return json({ squads: [makeSquad("sq-a-fresh", "Fresh Visit 3 Squad A", "leader-a")] });
+        }
+        return json({ squads: [makeSquad("sq-b", "Squad B", "leader-b")] });
+      }
+      if (path === "leaders/leader-a/home") {
+        if (armedReloadConflictA && rejectReloadA === null) {
+          armedReloadConflictA = false;
+          reloadAEnteredResolve?.();
+          await new Promise<void>((resolve) => {
+            rejectReloadA = resolve;
+          });
+          return json({ error: "A Reload 503 Error" }, 503);
+        }
+        return json({
+          home: {
+            leaderId: "leader-a",
+            rootDir: "/tmp/a",
+            navigatorManifest: "# A",
+            soul: "# SOUL A",
+            soulSha256: "sa-1",
+            crew: "# CREW A",
+            crewSha256: "ca-1",
+            privateMemory: "# MEM A",
+            privateMemorySha256: "ma-1",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      if (path === "leaders/leader-b/home") {
+        return json({
+          home: {
+            leaderId: "leader-b",
+            rootDir: "/tmp/b",
+            navigatorManifest: "# B",
+            soul: "# SOUL B",
+            soulSha256: "sb-1",
+            crew: "# CREW B",
+            crewSha256: "cb-1",
+            privateMemory: "# MEM B",
+            privateMemorySha256: "mb-1",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      if (path === "leaders/leader-a/home/write") {
+        if (body?.kind === "memory") {
+          armedReloadConflictA = true;
+          return json({ error: "SHA mismatch", code: "sha256_mismatch" }, 409);
+        }
+        saveAEnteredResolve?.();
+        saveAEnteredResolve = null;
+        await new Promise<void>((resolve) => {
+          releaseSaveA = resolve;
+        });
+        return json({ status: "written", sha256: "sa-2" });
+      }
+      return json({});
+    }),
+  );
+
+  await page.viewport(900, 640);
+  const screen = await render(
+    <NavigatorWorkbenchDrawer
+      open={true}
+      leaderId="leader-a"
+      leaderName="Leader A"
+      projects={[{ id: "proj-1", title: "Core App" }]}
+      isEn={true}
+      onClose={() => {}}
+    />,
+    { router: "/" },
+  );
+  try {
+    await page.getByTestId("workbench-tab-home").click();
+    await page.getByTestId("workbench-home-soul-input").fill("# SOUL A Saved");
+    await page.getByTestId("workbench-home-save-soul").click();
+    await saveAEntered;
+
+    await screen.rerender(
+      <NavigatorWorkbenchDrawer
+        open={true}
+        leaderId="leader-b"
+        leaderName="Leader B"
+        projects={[{ id: "proj-1", title: "Core App" }]}
+        isEn={true}
+        onClose={() => {}}
+      />,
+    );
+    await expect.element(page.getByTestId("workbench-home-soul-input")).toHaveValue("# SOUL B");
+    releaseSaveA?.();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await expect.element(page.getByTestId("workbench-home-save-soul")).toBeEnabled();
+
+    await screen.rerender(
+      <NavigatorWorkbenchDrawer
+        open={true}
+        leaderId="leader-a"
+        leaderName="Leader A"
+        projects={[{ id: "proj-1", title: "Core App" }]}
+        isEn={true}
+        onClose={() => {}}
+      />,
+    );
+    await staleSquadsAEntered;
+
+    await screen.rerender(
+      <NavigatorWorkbenchDrawer
+        open={true}
+        leaderId="leader-b"
+        leaderName="Leader B"
+        projects={[{ id: "proj-1", title: "Core App" }]}
+        isEn={true}
+        onClose={() => {}}
+      />,
+    );
+    await expect.element(page.getByTestId("workbench-home-soul-input")).toHaveValue("# SOUL B");
+
+    await screen.rerender(
+      <NavigatorWorkbenchDrawer
+        open={true}
+        leaderId="leader-a"
+        leaderName="Leader A"
+        projects={[{ id: "proj-1", title: "Core App" }]}
+        isEn={true}
+        onClose={() => {}}
+      />,
+    );
+    await page.getByTestId("workbench-tab-squads").click();
+    await expect.element(page.getByText("Fresh Visit 3 Squad A")).toBeVisible();
+    releaseStaleSquadsA?.();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await expect.element(page.getByText("Fresh Visit 3 Squad A")).toBeVisible();
+    await expect.element(page.getByText("Stale Visit 2 Squad A")).not.toBeInTheDocument();
+
+    await page.getByTestId("workbench-tab-home").click();
+    await page.getByTestId("workbench-home-memory-input").fill("# Trigger Conflict A");
+    await page.getByTestId("workbench-home-save-memory").click();
+    await expect.element(page.getByTestId("workbench-home-reload-btn")).toBeVisible();
+    await page.getByTestId("workbench-home-reload-btn").click();
+    await reloadAEntered;
+
+    await screen.rerender(
+      <NavigatorWorkbenchDrawer
+        open={true}
+        leaderId="leader-b"
+        leaderName="Leader B"
+        projects={[{ id: "proj-1", title: "Core App" }]}
+        isEn={true}
+        onClose={() => {}}
+      />,
+    );
+    await expect.element(page.getByTestId("workbench-home-soul-input")).toHaveValue("# SOUL B");
+    rejectReloadA?.();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await expect.element(page.getByText("A Reload 503 Error")).not.toBeInTheDocument();
+  } finally {
+    await screen.unmount();
+  }
+}, 25_000);
