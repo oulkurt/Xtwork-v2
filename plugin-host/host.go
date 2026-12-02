@@ -354,7 +354,8 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 		}
 	}
 
-	if localDirs, err := os.ReadDir(installedDir); err == nil {
+	localDirs, localReadErr := os.ReadDir(installedDir)
+	if localReadErr == nil {
 		for _, dir := range localDirs {
 			name := dir.Name()
 			if !dir.IsDir() || strings.HasPrefix(name, ".") || skipLocalIDs[name] {
@@ -369,6 +370,10 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 			if err := h.loadPluginDir(pluginDir, name, "local", sourceDir); err != nil {
 				continue
 			}
+		}
+	} else if !errors.Is(localReadErr, os.ErrNotExist) {
+		for id := range h.registry.Plugins {
+			pendingRecoveryIDs[id] = true
 		}
 	}
 
