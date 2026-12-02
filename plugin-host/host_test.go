@@ -3544,7 +3544,10 @@ func TestRound19RecoveryEdgeCases(t *testing.T) {
 		if err != nil || string(rawSynthData) != `{"synth":true}` {
 			t.Fatalf("expected synthesized WAL to restore r19synth data before deferred package move, raw=%q err=%v", string(rawSynthData), err)
 		}
-		synthPendingTxs := findPendingPluginTxs(dataDir, "r19synth", "")
+		synthPendingTxs, synthTxErr := findPendingPluginTxs(dataDir, "r19synth", "")
+		if synthTxErr != nil {
+			t.Fatalf("findPendingPluginTxs failed: %v", synthTxErr)
+		}
 		if len(synthPendingTxs) != 1 || synthPendingTxs[0].Kind != "uninstall" {
 			t.Fatalf("expected synthesized uninstall WAL on disk while r19synth package move is blocked, got=%+v", synthPendingTxs)
 		}
@@ -4187,6 +4190,260 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		owh3.mu.Unlock()
 		if owVer != "1.0.0" {
 			t.Fatalf("expected r23onewal to roll back to v1.0.0 once WAL file is readable, got=%q", owVer)
+		}
+
+		stRoot := t.TempDir()
+		stSub := filepath.Join(stRoot, "nested")
+		if err := os.MkdirAll(stSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(stSub, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(stSub, 0o700)
+		})
+		if err := syncDirTree(stRoot); err == nil {
+			t.Fatal("expected syncDirTree to fail when nested subdirectory is unreadable")
+		}
+		if err := os.Chmod(stSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncDirTree(stRoot); err != nil {
+			t.Fatalf("expected syncDirTree to succeed when subdirectories are readable, err=%v", err)
+		}
+
+		reinstPlugins := t.TempDir()
+		reinstData := t.TempDir()
+		rih, err := newHost(reinstPlugins, reinstData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		riSrcV1 := makeSrc("r24reinstwal", "1.0.0", []string{"storage"})
+		riInstall, _ := json.Marshal(map[string]any{"sourceDir": riSrcV1, "approveCapabilities": true})
+		if resp := rih.dispatch(t.Context(), request{Method: "plugins.install", Params: riInstall}); resp.Error != nil {
+			t.Fatalf("install r24reinstwal failed: %+v", resp.Error)
+		}
+		riDataDir := filepath.Join(reinstData, "r24reinstwal")
+		if err := os.MkdirAll(riDataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(riDataDir, "storage.json"), []byte(`{"orig":1}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		riTarget := filepath.Join(rih.installedDir, "r24reinstwal")
+		riPkgTrash := filepath.Join(rih.installedDir, ".uninstall-r24reinstwal.t1")
+		riPkgBak := filepath.Join(riPkgTrash, "plugin")
+		if err := os.MkdirAll(riPkgTrash, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(riTarget, riPkgBak); err != nil {
+			t.Fatal(err)
+		}
+		riDataTrash := filepath.Join(reinstData, ".uninstall-r24reinstwal.d1")
+		riDataBak := filepath.Join(riDataTrash, "plugin")
+		if err := os.MkdirAll(riDataTrash, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(riDataDir, riDataBak); err != nil {
+			t.Fatal(err)
+		}
+		riOp := newOpID()
+		if err := writeLifecycleTx(reinstData, lifecycleTx{
+			OpID:          riOp,
+			Kind:          "uninstall",
+			PluginID:      "r24reinstwal",
+			TargetDir:     riTarget,
+			BackupDir:     riPkgBak,
+			BackupTrash:   riPkgTrash,
+			DataDir:       riDataDir,
+			DataBackupDir: riDataBak,
+			DataTrash:     riDataTrash,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rih.close()
+
+		riWalPath := lifecycleTxPath(reinstData, riOp)
+		if err := os.Chmod(riWalPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(riWalPath, 0o600)
+		})
+		rih2, err := newHost(reinstPlugins, reinstData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		riSrcV2 := makeSrc("r24reinstwal", "2.0.0", []string{"storage"})
+		riReinstall, _ := json.Marshal(map[string]any{"sourceDir": riSrcV2, "approveCapabilities": true})
+		riResp := rih2.dispatch(t.Context(), request{Method: "plugins.install", Params: riReinstall})
+		if riResp.Error == nil || riResp.Error.Details["reason"] != "install_tx_failed" {
+			rih2.close()
+			t.Fatalf("expected plugins.install to fail with install_tx_failed while uninstall WAL is unreadable, got=%+v", riResp.Error)
+		}
+		rih2.close()
+
+		if err := os.Chmod(riWalPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rih3, err := newHost(reinstPlugins, reinstData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rih3.close()
+		rih3.mu.Lock()
+		riRecovered := rih3.findFunctionalLocked("r24reinstwal")
+		riVer := ""
+		if riRecovered != nil {
+			riVer = riRecovered.manifest.Version
+		}
+		rih3.mu.Unlock()
+		if riVer != "1.0.0" {
+			t.Fatalf("expected r24reinstwal to recover v1.0.0 once WAL is readable, got=%q", riVer)
+		}
+		riStorageRaw, err := os.ReadFile(filepath.Join(riDataDir, "storage.json"))
+		if err != nil || string(riStorageRaw) != `{"orig":1}` {
+			t.Fatalf("expected r24reinstwal original storage restored intact, raw=%q err=%v", string(riStorageRaw), err)
+		}
+
+		mpPlugins := t.TempDir()
+		mpData := t.TempDir()
+		mph, err := newHost(mpPlugins, mpData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mph.close()
+		mpSrc := makeSrc("r24missingpkg", "1.0.0", []string{"storage"})
+		mpInstall, _ := json.Marshal(map[string]any{"sourceDir": mpSrc, "approveCapabilities": true})
+		if resp := mph.dispatch(t.Context(), request{Method: "plugins.install", Params: mpInstall}); resp.Error != nil {
+			t.Fatalf("install r24missingpkg failed: %+v", resp.Error)
+		}
+		mpDataDir := filepath.Join(mpData, "r24missingpkg")
+		if err := os.MkdirAll(mpDataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mpDataDir, "storage.json"), []byte(`{"keep":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(mph.installedDir, "r24missingpkg")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(mph.installedDir, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(mph.installedDir, 0o700)
+		})
+		mpUninstall, _ := json.Marshal(map[string]any{"pluginId": "r24missingpkg", "deleteData": true})
+		mpResp := mph.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: mpUninstall})
+		if mpResp.Error == nil || mpResp.Error.Details["reason"] != "uninstall_remove_failed" {
+			t.Fatalf("expected uninstall with missing package dir and 0o300 installedDir to fail pre-commit with uninstall_remove_failed, got=%+v", mpResp.Error)
+		}
+		if err := os.Chmod(mph.installedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mpReg, err := loadRegistry(mpData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := mpReg.Plugins["r24missingpkg"]; !ok {
+			t.Fatal("expected r24missingpkg to remain in registry.json when pre-commit installedDir sync fails")
+		}
+		mpRaw, err := os.ReadFile(filepath.Join(mpDataDir, "storage.json"))
+		if err != nil || string(mpRaw) != `{"keep":true}` {
+			t.Fatalf("expected r24missingpkg data rolled back intact when pre-commit installedDir sync fails, raw=%q err=%v", string(mpRaw), err)
+		}
+
+		fbPlugins := t.TempDir()
+		fbData := t.TempDir()
+		var fbMu sync.Mutex
+		var fbEvents [][]pluginSnapshot
+		fbh, err := newHostWithOptions(fbPlugins, fbData, "", "UTC", hostOptions{
+			onEvent: func(event string, payload any) {
+				if event != "server.snapshotChanged" {
+					return
+				}
+				m, ok := payload.(map[string]any)
+				if !ok {
+					return
+				}
+				list, ok := m["plugins"].([]pluginSnapshot)
+				if !ok {
+					return
+				}
+				fbMu.Lock()
+				fbEvents = append(fbEvents, slices.Clone(list))
+				fbMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fbh.close()
+		fbSrc := makeSrc("r24foldersync", "1.0.0", []string{"storage", "fs.folder"})
+		fbInstall, _ := json.Marshal(map[string]any{"sourceDir": fbSrc, "approveCapabilities": false})
+		if resp := fbh.dispatch(t.Context(), request{Method: "plugins.install", Params: fbInstall}); resp.Error != nil {
+			t.Fatalf("install r24foldersync failed: %+v", resp.Error)
+		}
+		fbMu.Lock()
+		fbEvents = nil
+		fbMu.Unlock()
+		if err := os.Chmod(fbData, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(fbData, 0o700)
+		})
+		fbEnable, _ := json.Marshal(map[string]any{"pluginId": "r24foldersync", "enabled": true, "approveCapabilities": true})
+		fbResp := fbh.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: fbEnable})
+		if fbResp.Error == nil || fbResp.Error.Details["reason"] != "registry_sync_failed" {
+			t.Fatalf("expected setEnabled unbound fs.folder branch with 0o300 dataDir to return registry_sync_failed, got=%+v", fbResp.Error)
+		}
+		if err := os.Chmod(fbData, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fbMu.Lock()
+		fbEventCount := len(fbEvents)
+		var fbGranted []string
+		if fbEventCount > 0 {
+			for _, item := range fbEvents[fbEventCount-1] {
+				if item.PluginID == "r24foldersync" {
+					fbGranted = slices.Clone(item.GrantedCapabilities)
+				}
+			}
+		}
+		fbMu.Unlock()
+		if fbEventCount == 0 || !slices.Contains(fbGranted, "storage") {
+			t.Fatalf("expected setEnabled unbound fs.folder branch to emit server.snapshotChanged with committed storage grant, events=%d granted=%v", fbEventCount, fbGranted)
+		}
+
+		fbSrc2 := makeSrc("r24folderok", "1.0.0", []string{"storage", "fs.folder"})
+		fbInstall2, _ := json.Marshal(map[string]any{"sourceDir": fbSrc2, "approveCapabilities": false})
+		if resp := fbh.dispatch(t.Context(), request{Method: "plugins.install", Params: fbInstall2}); resp.Error != nil {
+			t.Fatalf("install r24folderok failed: %+v", resp.Error)
+		}
+		fbMu.Lock()
+		fbEvents = nil
+		fbMu.Unlock()
+		fbEnable2, _ := json.Marshal(map[string]any{"pluginId": "r24folderok", "enabled": true, "approveCapabilities": true})
+		fbResp2 := fbh.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: fbEnable2})
+		if fbResp2.Error == nil || fbResp2.Error.Code != protocol.CodeFolderNotSelected {
+			t.Fatalf("expected setEnabled unbound fs.folder branch to return CodeFolderNotSelected, got=%+v", fbResp2.Error)
+		}
+		fbMu.Lock()
+		fbEventCount2 := len(fbEvents)
+		var fbGranted2 []string
+		if fbEventCount2 > 0 {
+			for _, item := range fbEvents[fbEventCount2-1] {
+				if item.PluginID == "r24folderok" {
+					fbGranted2 = slices.Clone(item.GrantedCapabilities)
+				}
+			}
+		}
+		fbMu.Unlock()
+		if fbEventCount2 == 0 || !slices.Contains(fbGranted2, "storage") {
+			t.Fatalf("expected setEnabled unbound fs.folder durable branch to emit server.snapshotChanged with committed storage grant, events=%d granted=%v", fbEventCount2, fbGranted2)
 		}
 	}
 }

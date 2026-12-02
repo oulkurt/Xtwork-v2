@@ -1535,6 +1535,7 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		h.mu.Unlock()
+		h.emitCurrentSnapshot()
 		if !durable {
 			return nil, failure(protocol.CodeInternalError, "registry_sync_failed")
 		}
@@ -1714,7 +1715,10 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, failure(protocol.CodeInternalError, "install_move_failed")
 	}
-	superseded := findPendingPluginTxs(h.dataDir, manifest.ID, "")
+	superseded, supErr := findPendingPluginTxs(h.dataDir, manifest.ID, "")
+	if supErr != nil {
+		return nil, failure(protocol.CodeInternalError, "install_tx_failed")
+	}
 	h.mu.Lock()
 	committedDataOps := h.committedDataOpsLocked(superseded)
 	h.mu.Unlock()
@@ -1920,7 +1924,10 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 			return nil, diagnosticWireError(errors.New("reloaded manifest kind cannot change"))
 		}
 
-		superseded := findPendingPluginTxs(h.dataDir, params.PluginID, "")
+		superseded, supErr := findPendingPluginTxs(h.dataDir, params.PluginID, "")
+		if supErr != nil {
+			return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
+		}
 		h.mu.Lock()
 		committedDataOps := h.committedDataOpsLocked(superseded)
 		h.mu.Unlock()
@@ -2083,7 +2090,10 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		return nil, diagnosticWireError(err)
 	}
 
-	superseded := findPendingPluginTxs(h.dataDir, params.PluginID, "")
+	superseded, supErr := findPendingPluginTxs(h.dataDir, params.PluginID, "")
+	if supErr != nil {
+		return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
+	}
 	h.mu.Lock()
 	committedDataOps := h.committedDataOpsLocked(superseded)
 	schedHandle := p.schedule
@@ -2364,7 +2374,7 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 			}
 			return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
 		}
-		if (installRem.hasWork() || legacyRem.hasWork()) && syncDir(h.installedDir) != nil || (dataRem.hasWork() && syncDir(h.dataDir) != nil) {
+		if syncDir(h.installedDir) != nil || ((params.DeleteData || dataRem.hasWork()) && syncDir(h.dataDir) != nil) {
 			rbLegacy := legacyRem.rollback()
 			rbData := dataRem.rollback()
 			rbInstall := installRem.rollback()
@@ -2417,6 +2427,11 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		p.opMu.Lock()
 		defer p.opMu.Unlock()
 
+		superseded, supErr := findPendingPluginTxs(h.dataDir, params.PluginID, "")
+		if supErr != nil {
+			return nil, failure(protocol.CodeInternalError, "uninstall_tx_failed")
+		}
+
 		h.mu.Lock()
 		if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
 			h.mu.Unlock()
@@ -2442,7 +2457,6 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 			return nil, perr
 		}
 
-		superseded := findPendingPluginTxs(h.dataDir, params.PluginID, opID)
 		h.mu.Lock()
 		if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
 			rbLegacy := legacyRem.rollback()
@@ -2502,12 +2516,16 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		app.opMu.Lock()
 		defer app.opMu.Unlock()
 
+		superseded, supErr := findPendingPluginTxs(h.dataDir, params.PluginID, "")
+		if supErr != nil {
+			return nil, failure(protocol.CodeInternalError, "uninstall_tx_failed")
+		}
+
 		opID, installRem, dataRem, legacyRem, tx, perr := prepareAll()
 		if perr != nil {
 			return nil, perr
 		}
 
-		superseded := findPendingPluginTxs(h.dataDir, params.PluginID, opID)
 		h.mu.Lock()
 		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
 			rbLegacy := legacyRem.rollback()

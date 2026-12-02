@@ -119,6 +119,30 @@ func syncDir(dir string) error {
 	return closeErr
 }
 
+func syncDirTree(root string) error {
+	if root == "" || runtime.GOOS == "windows" {
+		return nil
+	}
+	var dirs []string
+	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := syncDir(dirs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func writeLifecycleTx(dataDir string, tx lifecycleTx) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
@@ -221,10 +245,13 @@ func hashDir(root string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func findPendingPluginTxs(dataDir, pluginID, excludeOpID string) []lifecycleTx {
+func findPendingPluginTxs(dataDir, pluginID, excludeOpID string) ([]lifecycleTx, error) {
 	entries, err := os.ReadDir(dataDir)
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	var result []lifecycleTx
 	for _, entry := range entries {
@@ -234,7 +261,10 @@ func findPendingPluginTxs(dataDir, pluginID, excludeOpID string) []lifecycleTx {
 		}
 		raw, err := os.ReadFile(filepath.Join(dataDir, name))
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
 		}
 		var tx lifecycleTx
 		if json.Unmarshal(raw, &tx) != nil || tx.OpID == "" {
@@ -244,7 +274,7 @@ func findPendingPluginTxs(dataDir, pluginID, excludeOpID string) []lifecycleTx {
 			result = append(result, tx)
 		}
 	}
-	return result
+	return result, nil
 }
 
 func extractTaggedPluginID(entryName, prefix string) string {
@@ -1360,6 +1390,9 @@ func stageAndValidatePlugin(sourceDir, installedDir string) (string, plugins.Man
 	if err != nil {
 		return "", plugins.Manifest{}, diagnosticWireError(err)
 	}
+	if err := syncDirTree(stagingDir); err != nil {
+		return "", plugins.Manifest{}, failure(protocol.CodeInternalError, "staging_sync_failed")
+	}
 	keepStaging = true
 	return stagingDir, manifest, nil
 }
@@ -1378,15 +1411,22 @@ func copyRegularFile(srcPath, dstPath string, maxSize int64) error {
 		return err
 	}
 	n, copyErr := io.Copy(dst, io.LimitReader(src, maxSize+1))
+	var syncErr error
+	if copyErr == nil && n <= maxSize {
+		syncErr = dst.Sync()
+	}
 	closeErr := dst.Close()
 	if copyErr != nil {
 		return copyErr
 	}
-	if closeErr != nil {
-		return closeErr
-	}
 	if n > maxSize {
 		return errors.New("file exceeds size limit")
+	}
+	if syncErr != nil {
+		return syncErr
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	return nil
 }
