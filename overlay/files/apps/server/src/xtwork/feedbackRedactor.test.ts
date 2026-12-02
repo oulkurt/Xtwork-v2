@@ -1,0 +1,165 @@
+import { describe, expect, it } from "vite-plus/test";
+import { redactJsonValue, redactSensitiveText } from "./feedbackRedactor.ts";
+
+describe("feedbackRedactor", () => {
+  it("redacts API keys, GitHub tokens, Bearer tokens, headers, query params, env vars, and PEM keys", () => {
+    const sample = [
+      "openai=sk-proj-AbCdEfGhIjKlMnOpQrSt1234",
+      "anthropic=sk-ant-1234567890abcdefXYZ",
+      "deepseek=sk-deepseek1234567890",
+      "gh1=ghp_1234567890abcdefghij123456",
+      "gh2=gho_abcdefghijklmnopqrst123456",
+      "gh3=github_pat_11AABBCCDD001122334455_abcdef",
+      "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig",
+      "Authorization: Basic dXNlcjpwYXNz",
+      "Set-Cookie: sid=supersecretcookie123; HttpOnly",
+      "x-api-key: raw-key-header-9999",
+      "x-auth-token=raw-auth-token-8888",
+      "https://example.com/api?access_token=tok_secret_999&api_key=abc12345&ok=1",
+      '{"apiKey": "my-secret-json-key", "password": "hunter2-password"}',
+      "XTWORK_FEEDBACK_TOKEN=xt_secret_value_123",
+      "XTWORK_SIGNING_SECRET=\"quoted-secret-456\"",
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----",
+    ].join("\n");
+
+    const result = redactSensitiveText(sample);
+
+    expect(result.redactedCount).toBeGreaterThanOrEqual(16);
+    expect(result.text).not.toContain("sk-proj-AbCdEfGhIjKlMnOpQrSt1234");
+    expect(result.text).not.toContain("sk-ant-1234567890abcdefXYZ");
+    expect(result.text).not.toContain("sk-deepseek1234567890");
+    expect(result.text).not.toContain("ghp_1234567890abcdefghij123456");
+    expect(result.text).not.toContain("gho_abcdefghijklmnopqrst123456");
+    expect(result.text).not.toContain("github_pat_11AABBCCDD001122334455_abcdef");
+    expect(result.text).not.toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+    expect(result.text).not.toContain("dXNlcjpwYXNz");
+    expect(result.text).not.toContain("supersecretcookie123");
+    expect(result.text).not.toContain("raw-key-header-9999");
+    expect(result.text).not.toContain("raw-auth-token-8888");
+    expect(result.text).not.toContain("tok_secret_999");
+    expect(result.text).not.toContain("abc12345");
+    expect(result.text).not.toContain("my-secret-json-key");
+    expect(result.text).not.toContain("hunter2-password");
+    expect(result.text).not.toContain("xt_secret_value_123");
+    expect(result.text).not.toContain("quoted-secret-456");
+    expect(result.text).not.toContain("MIIEowIBAAKCAQEAtest");
+    expect(result.text).toContain("&ok=1");
+    expect(result.text).toContain("HttpOnly");
+  });
+
+  it("redacts macOS, Linux, and Windows home directory user paths to ~", () => {
+    const sample = [
+      "mac=/Users/alice/.xtwork/config.json",
+      "linux=/home/bob/workspace/app.ts",
+      "win=C:\\Users\\charlie\\Documents\\project",
+      'jsonWin={"cwd":"C:\\\\Users\\\\diana\\\\repo"}',
+    ].join("\n");
+
+    const result = redactSensitiveText(sample);
+
+    expect(result.redactedCount).toBe(4);
+    expect(result.text).toContain("mac=~/.xtwork/config.json");
+    expect(result.text).toContain("linux=~/workspace/app.ts");
+    expect(result.text).toContain("win=~\\Documents\\project");
+    expect(result.text).toContain('jsonWin={"cwd":"~\\\\repo"}');
+    expect(result.text).not.toContain("alice");
+    expect(result.text).not.toContain("bob");
+    expect(result.text).not.toContain("charlie");
+    expect(result.text).not.toContain("diana");
+  });
+
+  it("recursively redacts JSON secret keys, custom redactKeys, and nested string secrets", () => {
+    const input = {
+      title: "Error in /Users/mizu/project",
+      config: {
+        apiKey: "plain-key",
+        refreshToken: "rt-value",
+        customSecretHeader: "should-be-redacted",
+        nestedList: ["Bearer abcdefghijklmnop", { password: "pw", safe: "ok" }],
+      },
+    };
+
+    const result = redactJsonValue(input, {
+      redactKeys: new Set(["customSecretHeader"]),
+    });
+
+    expect(result.value).toEqual({
+      title: "Error in ~/project",
+      config: {
+        apiKey: "[REDACTED]",
+        refreshToken: "[REDACTED]",
+        customSecretHeader: "[REDACTED]",
+        nestedList: ["Bearer [REDACTED]", { password: "[REDACTED]", safe: "ok" }],
+      },
+    });
+    expect(result.redactedCount).toBe(6);
+  });
+
+  it("omits message text/content/prompt/markdown when includeConversationText is false while preserving metadata", () => {
+    const input = {
+      thread: {
+        threadId: "thread-1",
+        title: "Keep title for /Users/mizu/app",
+      },
+      messages: [
+        {
+          messageId: "msg-1",
+          role: "user",
+          text: "hello world",
+          markdown: "# hi",
+        },
+        {
+          messageId: "msg-2",
+          role: "assistant",
+          content: [
+            { type: "text", text: "first " },
+            { type: "text", text: "second" },
+          ],
+        },
+      ],
+      runs: [
+        {
+          runId: "run-1",
+          status: "failed",
+          payload: {
+            prompt: "fix my bug",
+            error: "Failed with sk-1234567890abcdef",
+          },
+        },
+      ],
+    };
+
+    const result = redactJsonValue(input, { includeConversationText: false });
+
+    expect(result.value).toEqual({
+      thread: {
+        threadId: "thread-1",
+        title: "Keep title for ~/app",
+      },
+      messages: [
+        {
+          messageId: "msg-1",
+          role: "user",
+          text: "[conversation-text-omitted: 11 chars]",
+          markdown: "[conversation-text-omitted: 4 chars]",
+        },
+        {
+          messageId: "msg-2",
+          role: "assistant",
+          content: "[conversation-text-omitted: 12 chars]",
+        },
+      ],
+      runs: [
+        {
+          runId: "run-1",
+          status: "failed",
+          payload: {
+            prompt: "[conversation-text-omitted: 10 chars]",
+            error: "Failed with [REDACTED]",
+          },
+        },
+      ],
+    });
+    expect(result.redactedCount).toBe(2);
+  });
+});
