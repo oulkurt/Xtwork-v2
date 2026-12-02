@@ -1,0 +1,15 @@
+diff --git a/packages/shared/package.json b/packages/shared/package.json
+index 34ca6182..a7736af9 100644
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -151,6 +151,10 @@
+       "types": "./src/xtworkPluginReceipt.ts",
+       "import": "./src/xtworkPluginReceipt.ts"
+     },
++    "./xtworkFeedback": {
++      "types": "./src/xtworkFeedback.ts",
++      "import": "./src/xtworkFeedback.ts"
++    },
+     "./xtworkTodoReceipt": {
+       "types": "./src/xtworkTodoReceipt.ts",
+       "import": "./src/xtworkTodoReceipt.ts"
