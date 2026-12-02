@@ -151,12 +151,25 @@ func ensureDirDurable(dir string) error {
 	var missing []string
 	cur := clean
 	for {
-		_, err := os.Stat(cur)
-		if err == nil {
+		linfo, lerr := os.Lstat(cur)
+		if lerr == nil {
+			if linfo.Mode()&fs.ModeSymlink != 0 {
+				sinfo, serr := os.Stat(cur)
+				if serr != nil {
+					return serr
+				}
+				if !sinfo.IsDir() {
+					return errors.New("not a directory")
+				}
+				break
+			}
+			if !linfo.IsDir() {
+				return errors.New("not a directory")
+			}
 			break
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return lerr
 		}
 		missing = append(missing, cur)
 		parent := filepath.Dir(cur)
@@ -428,12 +441,18 @@ func saveRegistry(dataDir string, reg registryFile) error {
 	return err
 }
 
+var platformDirIdentity func(path string, info os.FileInfo) (string, bool)
+
+func statDirIdentity(info os.FileInfo) string {
+	return fmt.Sprintf("stat:%o:%d", info.Mode().Perm(), info.ModTime().UnixNano())
+}
+
 func dirIdentity(path string) (string, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return "", err
 	}
-	if !info.IsDir() {
+	if !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
 		return "", errors.New("not a directory")
 	}
 	sys := info.Sys()
@@ -448,25 +467,29 @@ func dirIdentity(path string) (string, error) {
 			if dev.IsValid() && ino.IsValid() {
 				return fmt.Sprintf("unix:%v:%v:%o", dev.Interface(), ino.Interface(), info.Mode().Perm()), nil
 			}
-			ct := v.FieldByName("CreationTime")
-			if ct.IsValid() && ct.Kind() == reflect.Struct {
-				hi := ct.FieldByName("HighDateTime")
-				lo := ct.FieldByName("LowDateTime")
-				if hi.IsValid() && lo.IsValid() {
-					return fmt.Sprintf("win:%v:%v:%o", hi.Interface(), lo.Interface(), info.Mode().Perm()), nil
-				}
-			}
 		}
 	}
-	return fmt.Sprintf("stat:%o:%d", info.Mode().Perm(), info.ModTime().UnixNano()), nil
+	if platformDirIdentity != nil {
+		if id, ok := platformDirIdentity(path, info); ok {
+			return id, nil
+		}
+	}
+	return "", nil
 }
 
 func sameStagedIdentity(path, expectedIdentity string) bool {
 	if path == "" || expectedIdentity == "" {
 		return false
 	}
+	if strings.HasPrefix(expectedIdentity, "stat:") {
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+			return false
+		}
+		return statDirIdentity(info) == expectedIdentity
+	}
 	id, err := dirIdentity(path)
-	return err == nil && id == expectedIdentity
+	return err == nil && id != "" && id == expectedIdentity
 }
 
 func matchesStagedDir(path, expectedFingerprint, expectedIdentity string) bool {
@@ -1162,10 +1185,8 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 					if tx.StagedFingerprint != "" {
 						if matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 							skipLocalIDs[tx.PluginID] = true
-						} else if tx.StagedIdentity != "" {
-							if id, err := dirIdentity(tx.TargetDir); err == nil && id == tx.StagedIdentity {
-								skipLocalIDs[tx.PluginID] = true
-							}
+						} else if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
+							skipLocalIDs[tx.PluginID] = true
 						}
 					} else if _, existsInReg := reg.Plugins[tx.PluginID]; !existsInReg {
 						skipLocalIDs[tx.PluginID] = true
@@ -1184,10 +1205,8 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 					}
 					if (hasBackup || tx.StagedIdentity != "") && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 						skipLocalIDs[tx.PluginID] = true
-					} else if tx.StagedIdentity != "" {
-						if id, err := dirIdentity(tx.TargetDir); err == nil && id == tx.StagedIdentity {
-							skipLocalIDs[tx.PluginID] = true
-						}
+					} else if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
+						skipLocalIDs[tx.PluginID] = true
 					}
 				}
 			}

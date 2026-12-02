@@ -4767,4 +4767,106 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	if _, statErr := os.Lstat(lifecycleTxPath(piData, prOp)); statErr != nil {
 		t.Fatalf("expected uncommitted missing-backup reload WAL with matching StagedIdentity to remain on disk, err=%v", statErr)
 	}
+
+	suPlugins := t.TempDir()
+	suData := t.TempDir()
+	suInstalled := filepath.Join(suData, "installed")
+	if err := os.MkdirAll(suInstalled, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	suInstSrc := makeSrc("r27statinst", "1.0.0", []string{})
+	suInstTarget := filepath.Join(suInstalled, "r27statinst")
+	if err := os.Rename(suInstSrc, suInstTarget); err != nil {
+		t.Fatal(err)
+	}
+	suInstInfo, err := os.Lstat(suInstTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suInstFP, err := hashDir(suInstTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(suData, lifecycleTx{
+		OpID:              newOpID(),
+		Kind:              "install",
+		PluginID:          "r27statinst",
+		TargetDir:         suInstTarget,
+		StagedFingerprint: suInstFP,
+		StagedIdentity:    statDirIdentity(suInstInfo),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	suRelSrc := makeSrc("r27statrel", "2.0.0", []string{})
+	suRelTarget := filepath.Join(suInstalled, "r27statrel")
+	if err := os.Rename(suRelSrc, suRelTarget); err != nil {
+		t.Fatal(err)
+	}
+	suRelInfo, err := os.Lstat(suRelTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suRelFP, err := hashDir(suRelTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRegistry(suData, registryFile{
+		Plugins: map[string]registryRecord{
+			"r27statrel": {
+				PluginID:            "r27statrel",
+				Source:              "local",
+				Enabled:             true,
+				Revision:            1,
+				GrantedCapabilities: []string{},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(suData, lifecycleTx{
+		OpID:              newOpID(),
+		Kind:              "reload",
+		PluginID:          "r27statrel",
+		TargetDir:         suRelTarget,
+		StagedFingerprint: suRelFP,
+		StagedIdentity:    statDirIdentity(suRelInfo),
+		BackupDir:         filepath.Join(suInstalled, ".backup-r27statrel.missing"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	suh, err := newHost(suPlugins, suData, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer suh.close()
+	suh.mu.Lock()
+	suInstLoaded := suh.findFunctionalLocked("r27statinst") != nil
+	suRelLoaded := suh.findFunctionalLocked("r27statrel") != nil
+	suh.mu.Unlock()
+	if suInstLoaded {
+		t.Fatal("expected legacy stat: install WAL target to be removed and NOT loaded")
+	}
+	if suRelLoaded {
+		t.Fatal("expected legacy stat: missing-backup reload WAL target to be removed and NOT loaded")
+	}
+	if _, statErr := os.Lstat(suInstTarget); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected legacy stat: install target removed, statErr=%v", statErr)
+	}
+	if _, statErr := os.Lstat(suRelTarget); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected legacy stat: reload target removed, statErr=%v", statErr)
+	}
+
+	dlBase := t.TempDir()
+	dlLink := filepath.Join(dlBase, "data-link")
+	if symErr := os.Symlink(filepath.Join(dlBase, "missing-mount"), dlLink); symErr == nil {
+		if err := ensureDirDurable(dlLink); err == nil {
+			t.Fatal("expected ensureDirDurable on dangling symlink to fail")
+		}
+		if err := ensureDirDurable(filepath.Join(dlLink, "installed")); err == nil {
+			t.Fatal("expected ensureDirDurable under dangling symlink to fail")
+		}
+		if linfo, lerr := os.Lstat(dlLink); lerr != nil || linfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected dangling symlink preserved after ensureDirDurable failure, linfo=%v lerr=%v", linfo, lerr)
+		}
+	}
 }
