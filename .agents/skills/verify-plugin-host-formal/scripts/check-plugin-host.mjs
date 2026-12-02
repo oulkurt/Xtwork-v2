@@ -8,8 +8,8 @@ const TLC_TOOL =
   "http:tla2tools[url=https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar,checksum=sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88]@1.7.4";
 const JAVA_TOOL = "java@temurin-25";
 
-const TLC_NON_INVARIANT_DIRECTIVE_RE =
-  /^(SPECIFICATION|INIT|NEXT|CONSTANTS?|PROPERTIES|PROPERTY|CONSTRAINTS?|ACTION_CONSTRAINTS?|VIEW|SYMMETRY|CHECK_DEADLOCK|ALIAS|POSTCONDITION|TYPE|TYPE_CONSTRAINT|TERMINAL)\b/;
+const TLC_OTHER_DIRECTIVE_RE =
+  /^(SPECIFICATION|INIT|NEXT|CONSTANTS?|CONSTRAINTS?|ACTION_CONSTRAINTS?|VIEW|SYMMETRY|CHECK_DEADLOCK|ALIAS|POSTCONDITION|TYPE|TYPE_CONSTRAINT|TERMINAL)\b/;
 
 function parseArgs(argv) {
   const flags = {};
@@ -94,7 +94,7 @@ function readConfigChecks(cfgPath) {
       if (rest) properties.push(...rest.split(/\s+/));
       continue;
     }
-    if (TLC_NON_INVARIANT_DIRECTIVE_RE.test(line)) {
+    if (TLC_OTHER_DIRECTIVE_RE.test(line)) {
       section = null;
       continue;
     }
@@ -170,19 +170,19 @@ function runTlcCheck(toolchain, specPath, cfgText, runDir) {
   };
 }
 
-function buildFilteredConfig(baseCfgText, selectedInvariants) {
+function buildFilteredConfig(baseCfgText, selectedInvariants, selectedProperties) {
   const lines = baseCfgText.split(/\r?\n/);
   const kept = [];
-  let skippingInv = false;
+  let skippingSection = false;
   for (const raw of lines) {
     const trimmed = stripCfgComment(raw);
-    if (/^INVARIANTS?\b/.test(trimmed)) {
-      skippingInv = true;
+    if (/^INVARIANTS?\b/.test(trimmed) || /^(PROPERTIES|PROPERTY)\b/.test(trimmed)) {
+      skippingSection = true;
       continue;
     }
-    if (skippingInv) {
-      if (TLC_NON_INVARIANT_DIRECTIVE_RE.test(trimmed)) {
-        skippingInv = false;
+    if (skippingSection) {
+      if (TLC_OTHER_DIRECTIVE_RE.test(trimmed)) {
+        skippingSection = false;
       } else {
         continue;
       }
@@ -193,6 +193,12 @@ function buildFilteredConfig(baseCfgText, selectedInvariants) {
     kept.push("INVARIANTS");
     for (const inv of selectedInvariants) {
       kept.push(`  ${inv}`);
+    }
+  }
+  if (selectedProperties.length > 0) {
+    kept.push("PROPERTIES");
+    for (const prop of selectedProperties) {
+      kept.push(`  ${prop}`);
     }
   }
   return `${kept.join("\n").trim()}\n`;
@@ -232,8 +238,8 @@ try {
   const baseCfgText = readFileSync(cfgPath, "utf8");
   const { invariants: allInvariants, properties: allProperties } = readConfigChecks(cfgPath);
 
-  let mode = "invariants";
   let targetInvariants = allInvariants;
+  let targetProperties = allProperties;
   let selectionError = null;
   if ("invariant" in flags) {
     if (typeof flags.invariant !== "string") {
@@ -244,14 +250,11 @@ try {
         selectionError = "Empty or malformed --invariant selection";
       } else {
         targetInvariants = [...new Set(parts)];
+        targetProperties = [];
       }
     }
-  } else if (allInvariants.length === 0) {
-    if (allProperties.length > 0) {
-      mode = "properties";
-    } else {
-      selectionError = "Configuration defines no invariants or properties to check";
-    }
+  } else if (allInvariants.length === 0 && allProperties.length === 0) {
+    selectionError = "Configuration defines no invariants or properties to check";
   }
 
   if (selectionError) {
@@ -262,42 +265,38 @@ try {
     let anyFailed = false;
     let anyError = false;
 
-    if (mode === "properties") {
-      const propDir = join(workDir, "run-properties");
-      mkdirSync(propDir, { recursive: true });
-      const run = runTlcCheck(toolchain, specPath, baseCfgText, propDir);
+    for (let idx = 0; idx < targetInvariants.length; idx += 1) {
+      const inv = targetInvariants[idx];
+      const invDir = join(workDir, `run-inv-${idx}`);
+      mkdirSync(invDir, { recursive: true });
+      const run = runTlcCheck(toolchain, specPath, buildFilteredConfig(baseCfgText, [inv], []), invDir);
       if (run.status === "VIOLATED") anyFailed = true;
       if (run.status === "ERROR") anyError = true;
-      for (const prop of allProperties) {
-        const propViolated =
-          run.status === "VIOLATED" &&
-          (run.violated === prop || run.violated === "TemporalProperties" || run.violated === "NoDeadlock");
-        const status = run.status === "ERROR" ? "ERROR" : propViolated ? "VIOLATED" : "HOLD";
-        results.push({
-          property: prop,
-          status,
-          violated: status === "VIOLATED" ? run.violated : null,
-          distinctStates: run.distinctStates,
-          statesGenerated: run.statesGenerated,
-          ...(flags.verbose || run.status === "ERROR" ? { output: run.output.trim() } : {}),
-        });
-      }
-    } else {
-      for (const inv of targetInvariants) {
-        const invDir = join(workDir, `run-${inv}`);
-        mkdirSync(invDir, { recursive: true });
-        const run = runTlcCheck(toolchain, specPath, buildFilteredConfig(baseCfgText, [inv]), invDir);
-        if (run.status === "VIOLATED") anyFailed = true;
-        if (run.status === "ERROR") anyError = true;
-        results.push({
-          invariant: inv,
-          status: run.status,
-          violated: run.violated,
-          distinctStates: run.distinctStates,
-          statesGenerated: run.statesGenerated,
-          ...(flags.verbose || run.status === "ERROR" ? { output: run.output.trim() } : {}),
-        });
-      }
+      results.push({
+        invariant: inv,
+        status: run.status,
+        violated: run.violated,
+        distinctStates: run.distinctStates,
+        statesGenerated: run.statesGenerated,
+        ...(flags.verbose || run.status === "ERROR" ? { output: run.output.trim() } : {}),
+      });
+    }
+
+    for (let idx = 0; idx < targetProperties.length; idx += 1) {
+      const prop = targetProperties[idx];
+      const propDir = join(workDir, `run-prop-${idx}`);
+      mkdirSync(propDir, { recursive: true });
+      const run = runTlcCheck(toolchain, specPath, buildFilteredConfig(baseCfgText, [], [prop]), propDir);
+      if (run.status === "VIOLATED") anyFailed = true;
+      if (run.status === "ERROR") anyError = true;
+      results.push({
+        property: prop,
+        status: run.status,
+        violated: run.status === "VIOLATED" ? (run.violated === "TemporalProperties" ? prop : run.violated) : null,
+        distinctStates: run.distinctStates,
+        statesGenerated: run.statesGenerated,
+        ...(flags.verbose || run.status === "ERROR" ? { output: run.output.trim() } : {}),
+      });
     }
 
     const labelOf = (r) => r.invariant ?? r.property;

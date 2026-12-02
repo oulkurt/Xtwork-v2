@@ -105,47 +105,6 @@ async function writePrivateText(filePath, text) {
   await chmod(filePath, 0o600);
 }
 
-async function acquireLockDir(lockDir, timeoutMs = 35_000) {
-  const ownerPath = join(lockDir, "owner.json");
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      await mkdir(lockDir, { recursive: false, mode: 0o700 });
-      await chmod(lockDir, 0o700);
-      await writeJsonAtomic(ownerPath, { pid: process.pid, createdAt: Date.now() });
-      return async () => {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-      };
-    } catch (error) {
-      if (error?.code !== "EEXIST") {
-        throw error;
-      }
-      let stale = false;
-      try {
-        const owner = JSON.parse(await readFile(ownerPath, "utf8"));
-        if (!isPidAlive(owner?.pid)) {
-          stale = true;
-        }
-      } catch {
-        try {
-          const info = await stat(lockDir);
-          if (Date.now() - info.mtimeMs > 2000) {
-            stale = true;
-          }
-        } catch {
-          continue;
-        }
-      }
-      if (stale) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-        continue;
-      }
-      await delay(100);
-    }
-  }
-  throw new Error(`Timed out waiting for lock at ${lockDir}`);
-}
-
 async function startMockModelServer() {
   const replyText = "Assistant reply from verification model.";
   const server = createServer((request, response) => {
@@ -351,16 +310,38 @@ function buildIsolatedServerEnv(spec, modelHandle) {
   return childEnv;
 }
 
+async function isBrowserEndpointHealthy(browserPid, browserPort, browserToken) {
+  if (!browserPid || !isPidAlive(browserPid) || !browserPort || !browserToken) {
+    return false;
+  }
+  const res = await fetch(`http://127.0.0.1:${browserPort}/health`, {
+    headers: { Authorization: `Bearer ${browserToken}` },
+    signal: AbortSignal.timeout(1500),
+  }).catch(() => null);
+  return Boolean(res?.ok);
+}
+
 async function runInternalSupervisor(specPath) {
   const spec = JSON.parse(await readFile(resolve(specPath), "utf8"));
   const launchErrorPath = join(spec.stateDir, "launch-error.txt");
+  const supervisorToken = randomBytes(24).toString("hex");
   let modelHandle = null;
   let serverPid = null;
+  let supervisorServer = null;
+  let browserState = { browserPid: null, browserPort: null, browserToken: null };
+  let currentSession = null;
   let shuttingDown = false;
 
-  const shutdown = async () => {
+  const shutdown = async (exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (supervisorServer) {
+      await new Promise((resolveClose) => {
+        supervisorServer.close(resolveClose);
+        setTimeout(resolveClose, 1000).unref();
+      });
+    }
+    await stopPid(browserState.browserPid);
     await stopPid(serverPid);
     if (modelHandle?.server) {
       await new Promise((resolveClose) => {
@@ -368,10 +349,10 @@ async function runInternalSupervisor(specPath) {
         setTimeout(resolveClose, 1000).unref();
       });
     }
-    process.exit(0);
+    process.exit(exitCode);
   };
-  process.on("SIGTERM", () => void shutdown());
-  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown(0));
+  process.on("SIGINT", () => void shutdown(0));
 
   try {
     if (!spec.zeroChannel) {
@@ -406,12 +387,7 @@ async function runInternalSupervisor(specPath) {
     server.on("exit", (code, signal) => {
       serverExited = true;
       if (!shuttingDown && existsSync(spec.sessionPath)) {
-        if (modelHandle?.server) {
-          modelHandle.server.close(() => process.exit(code ?? 0));
-          setTimeout(() => process.exit(code ?? 0), 1000).unref();
-        } else {
-          process.exit(code ?? (signal ? 1 : 0));
-        }
+        void shutdown(code ?? (signal ? 1 : 0));
       }
     });
 
@@ -474,11 +450,158 @@ async function runInternalSupervisor(specPath) {
         launchErrorPath,
         `Server did not reach usable state. Check log at ${spec.serverLog}\n`,
       );
-      await shutdown();
+      await shutdown(0);
       return;
     }
 
-    const session = {
+    let browserQueue = Promise.resolve();
+    const runBrowserExclusive = (fn) => {
+      const next = browserQueue.then(fn, fn);
+      browserQueue = next.catch(() => {});
+      return next;
+    };
+
+    const persistBrowserState = async () => {
+      if (!currentSession) return;
+      currentSession.browserPid = browserState.browserPid;
+      currentSession.browserPort = browserState.browserPort;
+      currentSession.browserToken = browserState.browserToken;
+      await writeJsonAtomic(spec.sessionPath, currentSession);
+    };
+
+    const ensureBrowserLocked = async () => {
+      if (
+        await isBrowserEndpointHealthy(
+          browserState.browserPid,
+          browserState.browserPort,
+          browserState.browserToken,
+        )
+      ) {
+        return { ok: true, ...browserState };
+      }
+      if (browserState.browserPid && isPidAlive(browserState.browserPid)) {
+        await stopPid(browserState.browserPid);
+      }
+      browserState = { browserPid: null, browserPort: null, browserToken: null };
+      await persistBrowserState();
+
+      const nonce = randomBytes(8).toString("hex");
+      const readyPath = join(spec.stateDir, `browser-ready-${nonce}.json`);
+      const errorPath = join(spec.stateDir, `browser-error-${nonce}.txt`);
+      const proc = spawn(
+        process.execPath,
+        [
+          import.meta.filename,
+          "--internal-browser",
+          "--session",
+          spec.sessionPath,
+          "--ready-file",
+          readyPath,
+          "--error-file",
+          errorPath,
+        ],
+        { detached: true, stdio: "ignore" },
+      );
+      const pid = proc.pid ?? null;
+      proc.unref();
+
+      try {
+        for (let i = 0; i < 150; i += 1) {
+          if (existsSync(errorPath)) {
+            throw new Error((await readFile(errorPath, "utf8")).trim());
+          }
+          if (existsSync(readyPath)) {
+            const info = JSON.parse(await readFile(readyPath, "utf8"));
+            if (
+              info.browserPid === pid &&
+              info.browserPort &&
+              info.browserToken &&
+              (await isBrowserEndpointHealthy(pid, info.browserPort, info.browserToken))
+            ) {
+              browserState = {
+                browserPid: pid,
+                browserPort: info.browserPort,
+                browserToken: info.browserToken,
+              };
+              await persistBrowserState();
+              return { ok: true, ...browserState };
+            }
+          }
+          if (!isPidAlive(pid)) {
+            throw new Error("Browser daemon exited before becoming ready");
+          }
+          await delay(200);
+        }
+        await stopPid(pid);
+        throw new Error("Timed out waiting for browser daemon readiness");
+      } finally {
+        await rm(readyPath, { force: true }).catch(() => {});
+        await rm(errorPath, { force: true }).catch(() => {});
+      }
+    };
+
+    const closeBrowserLocked = async () => {
+      if (browserState.browserPort && browserState.browserToken && isPidAlive(browserState.browserPid)) {
+        await fetch(`http://127.0.0.1:${browserState.browserPort}/close`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${browserState.browserToken}` },
+          signal: AbortSignal.timeout(2000),
+        }).catch(() => {});
+      }
+      const stopped = await stopPid(browserState.browserPid);
+      browserState = { browserPid: null, browserPort: null, browserToken: null };
+      await persistBrowserState();
+      return { ok: true, closed: true, stopped };
+    };
+
+    supervisorServer = createServer((request, response) => {
+      if (request.headers.authorization !== `Bearer ${supervisorToken}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+        return;
+      }
+      if (request.method === "POST" && request.url === "/browser/ensure") {
+        runBrowserExclusive(ensureBrowserLocked)
+          .then((result) => {
+            if (!response.writableEnded && !response.destroyed) {
+              response.writeHead(200, { "content-type": "application/json" });
+              response.end(JSON.stringify(result));
+            }
+          })
+          .catch((error) => {
+            if (!response.writableEnded && !response.destroyed) {
+              response.writeHead(500, { "content-type": "application/json" });
+              response.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+            }
+          });
+        return;
+      }
+      if (request.method === "POST" && request.url === "/browser/close") {
+        runBrowserExclusive(closeBrowserLocked)
+          .then((result) => {
+            if (!response.writableEnded && !response.destroyed) {
+              response.writeHead(200, { "content-type": "application/json" });
+              response.end(JSON.stringify(result));
+            }
+          })
+          .catch((error) => {
+            if (!response.writableEnded && !response.destroyed) {
+              response.writeHead(500, { "content-type": "application/json" });
+              response.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+            }
+          });
+        return;
+      }
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({ ok: false, error: "not_found" }));
+    });
+    await new Promise((resolveListen, rejectListen) => {
+      supervisorServer.once("error", rejectListen);
+      supervisorServer.listen(0, "127.0.0.1", resolveListen);
+    });
+    const supervisorPort = supervisorServer.address().port;
+
+    currentSession = {
       runId: spec.runId,
       launchNonce: spec.launchNonce,
       repoRoot: spec.repoRoot,
@@ -494,6 +617,8 @@ async function runInternalSupervisor(specPath) {
       bootstrapToken: spec.bootstrapToken,
       bearer,
       supervisorPid: process.pid,
+      supervisorPort,
+      supervisorToken,
       serverPid,
       browserPid: null,
       browserPort: null,
@@ -508,11 +633,11 @@ async function runInternalSupervisor(specPath) {
       brand: spec.brand,
       pluginIds,
     };
-    await writeJsonAtomic(spec.sessionPath, session);
+    await writeJsonAtomic(spec.sessionPath, currentSession);
     setInterval(() => {}, 60_000);
   } catch (error) {
     await writePrivateText(launchErrorPath, `${String(error)}\n`).catch(() => {});
-    await shutdown();
+    await shutdown(0);
   }
 }
 
@@ -582,11 +707,14 @@ function assertActionActive(signal, deadlineAt) {
 async function waitForCancelable(locator, state, signal, deadlineAt) {
   while (true) {
     const remaining = assertActionActive(signal, deadlineAt);
-    const slice = Math.min(remaining, 500);
+    const slice = Math.min(remaining, 250);
     try {
       await locator.waitFor({ state, timeout: slice });
       return;
     } catch (error) {
+      if (signal.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("Action canceled by client disconnect");
+      }
       if (error?.name !== "TimeoutError" || remaining <= slice) {
         throw error;
       }
@@ -594,10 +722,87 @@ async function waitForCancelable(locator, state, signal, deadlineAt) {
   }
 }
 
-async function runInternalBrowser(sessionPathArg) {
+async function runCancelableClick(locator, signal, deadlineAt) {
+  while (true) {
+    const remaining = assertActionActive(signal, deadlineAt);
+    const slice = Math.min(remaining, 250);
+    try {
+      await locator.click({ trial: true, timeout: slice });
+      const finalRemaining = assertActionActive(signal, deadlineAt);
+      await locator.click({ timeout: Math.min(finalRemaining, 250) });
+      return;
+    } catch (error) {
+      if (signal.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("Action canceled by client disconnect");
+      }
+      if (error?.name !== "TimeoutError" || remaining <= slice) {
+        throw error;
+      }
+    }
+  }
+}
+
+async function runCancelableFill(locator, value, signal, deadlineAt) {
+  while (true) {
+    const remaining = assertActionActive(signal, deadlineAt);
+    const slice = Math.min(remaining, 250);
+    try {
+      await locator.waitFor({ state: "visible", timeout: slice });
+      const editable = await locator.isEditable({ timeout: Math.min(assertActionActive(signal, deadlineAt), 250) });
+      if (!editable) {
+        if (remaining <= slice) {
+          throw new Error("Timed out waiting for target element to become editable");
+        }
+        await delay(100, undefined, { signal }).catch(() => {});
+        continue;
+      }
+      const finalRemaining = assertActionActive(signal, deadlineAt);
+      await locator.fill(value, { timeout: Math.min(finalRemaining, 250) });
+      return;
+    } catch (error) {
+      if (signal.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("Action canceled by client disconnect");
+      }
+      if (error?.name !== "TimeoutError" || remaining <= slice) {
+        throw error;
+      }
+    }
+  }
+}
+
+async function runCancelablePress(locator, key, signal, deadlineAt) {
+  while (true) {
+    const remaining = assertActionActive(signal, deadlineAt);
+    const slice = Math.min(remaining, 250);
+    try {
+      await locator.waitFor({ state: "visible", timeout: slice });
+      const enabled = await locator.isEnabled({ timeout: Math.min(assertActionActive(signal, deadlineAt), 250) });
+      if (!enabled) {
+        if (remaining <= slice) {
+          throw new Error("Timed out waiting for target element to become enabled");
+        }
+        await delay(100, undefined, { signal }).catch(() => {});
+        continue;
+      }
+      const finalRemaining = assertActionActive(signal, deadlineAt);
+      await locator.press(key, { timeout: Math.min(finalRemaining, 250) });
+      return;
+    } catch (error) {
+      if (signal.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("Action canceled by client disconnect");
+      }
+      if (error?.name !== "TimeoutError" || remaining <= slice) {
+        throw error;
+      }
+    }
+  }
+}
+
+async function runInternalBrowser(sessionPathArg, readyFileArg, errorFileArg) {
   const sessionPath = resolve(sessionPathArg);
   const session = JSON.parse(await readFile(sessionPath, "utf8"));
-  const browserErrorPath = join(session.stateDir, "browser-error.txt");
+  const readyPath = resolve(readyFileArg);
+  const browserErrorPath = resolve(errorFileArg);
   const browserToken = randomBytes(24).toString("hex");
   let browser = null;
   let controlServer = null;
@@ -731,17 +936,13 @@ async function runInternalBrowser(sessionPathArg) {
 
       if (action === "click") {
         const { locator } = buildLocator(page, flags);
-        await waitForCancelable(locator, "visible", signal, deadlineAt);
-        const timeout = assertActionActive(signal, deadlineAt);
-        await locator.click({ timeout });
+        await runCancelableClick(locator, signal, deadlineAt);
         return { ok: true, url: page.url() };
       }
 
       if (action === "fill") {
         const { locator } = buildLocator(page, flags);
-        await waitForCancelable(locator, "visible", signal, deadlineAt);
-        const timeout = assertActionActive(signal, deadlineAt);
-        await locator.fill(String(flags.value ?? ""), { timeout });
+        await runCancelableFill(locator, String(flags.value ?? ""), signal, deadlineAt);
         return { ok: true, url: page.url() };
       }
 
@@ -750,9 +951,7 @@ async function runInternalBrowser(sessionPathArg) {
         if (!key) throw new Error("press requires --key <key>");
         if (flags.role || flags.text || flags.selector) {
           const { locator } = buildLocator(page, flags);
-          await waitForCancelable(locator, "visible", signal, deadlineAt);
-          const timeout = assertActionActive(signal, deadlineAt);
-          await locator.press(key, { timeout });
+          await runCancelablePress(locator, key, signal, deadlineAt);
         } else {
           assertActionActive(signal, deadlineAt);
           await page.keyboard.press(key);
@@ -773,7 +972,7 @@ async function runInternalBrowser(sessionPathArg) {
           const expected = String(flags["attr-value"] ?? "");
           while (true) {
             const remaining = assertActionActive(signal, deadlineAt);
-            const actual = await locator.getAttribute(flags.attr, { timeout: remaining });
+            const actual = await locator.getAttribute(flags.attr, { timeout: Math.min(remaining, 250) });
             if (actual === expected) break;
             if (Date.now() + 100 >= deadlineAt) {
               throw new Error(`Timed out waiting for ${flags.attr}=${expected} (got ${actual})`);
@@ -784,7 +983,7 @@ async function runInternalBrowser(sessionPathArg) {
         if (flags.enabled === true || flags.enabled === "true") {
           while (true) {
             const remaining = assertActionActive(signal, deadlineAt);
-            if (!(await locator.isDisabled({ timeout: remaining }))) break;
+            if (!(await locator.isDisabled({ timeout: Math.min(remaining, 250) }))) break;
             if (Date.now() + 100 >= deadlineAt) {
               throw new Error("Timed out waiting for control to become enabled");
             }
@@ -945,78 +1144,31 @@ async function runInternalBrowser(sessionPathArg) {
     });
     const browserPort = controlServer.address().port;
 
-    const latest = JSON.parse(await readFile(sessionPath, "utf8"));
-    latest.browserPid = process.pid;
-    latest.browserPort = browserPort;
-    latest.browserToken = browserToken;
-    await writeJsonAtomic(sessionPath, latest);
+    await writeJsonAtomic(readyPath, {
+      browserPid: process.pid,
+      browserPort,
+      browserToken,
+    });
   } catch (error) {
     await writePrivateText(browserErrorPath, `${String(error)}\n`).catch(() => {});
     await shutdown();
   }
 }
 
-async function isBrowserHealthy(session) {
-  if (!session.browserPid || !isPidAlive(session.browserPid) || !session.browserPort || !session.browserToken) {
-    return false;
+async function callSupervisorBrowser(session, endpoint) {
+  if (!session.supervisorPort || !session.supervisorToken || !isPidAlive(session.supervisorPid)) {
+    throw new Error("Session supervisor is not running. Relaunch with a new --run-id.");
   }
-  const res = await fetch(`http://127.0.0.1:${session.browserPort}/health`, {
-    headers: { Authorization: `Bearer ${session.browserToken}` },
-    signal: AbortSignal.timeout(1500),
-  }).catch(() => null);
-  return Boolean(res?.ok);
-}
-
-async function ensureBrowserDaemon(sessionPath, session) {
-  if (await isBrowserHealthy(session)) {
-    return session;
+  const response = await fetch(`http://127.0.0.1:${session.supervisorPort}${endpoint}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${session.supervisorToken}` },
+    signal: AbortSignal.timeout(45_000),
+  });
+  const payload = await response.json();
+  if (!response.ok || !payload.ok) {
+    throw new Error(payload?.error || `Supervisor ${endpoint} failed with status ${response.status}`);
   }
-
-  const releaseLock = await acquireLockDir(join(session.stateDir, ".browser.lock"));
-  try {
-    const freshSession = JSON.parse(await readFile(sessionPath, "utf8"));
-    if (await isBrowserHealthy(freshSession)) {
-      return freshSession;
-    }
-    if (freshSession.browserPid && isPidAlive(freshSession.browserPid)) {
-      await stopPid(freshSession.browserPid);
-    }
-
-    const browserErrorPath = join(freshSession.stateDir, "browser-error.txt");
-    await rm(browserErrorPath, { force: true }).catch(() => {});
-    const proc = spawn(
-      process.execPath,
-      [import.meta.filename, "--internal-browser", "--session", sessionPath],
-      { detached: true, stdio: "ignore" },
-    );
-    const pid = proc.pid ?? null;
-    proc.unref();
-
-    for (let i = 0; i < 150; i += 1) {
-      if (existsSync(browserErrorPath)) {
-        throw new Error((await readFile(browserErrorPath, "utf8")).trim());
-      }
-      const updated = JSON.parse(await readFile(sessionPath, "utf8"));
-      if (
-        updated.browserPid === pid &&
-        updated.browserPort &&
-        updated.browserToken &&
-        isPidAlive(pid)
-      ) {
-        if (await isBrowserHealthy(updated)) {
-          return updated;
-        }
-      }
-      if (!isPidAlive(pid)) {
-        throw new Error("Browser daemon exited before becoming ready");
-      }
-      await delay(200);
-    }
-    await stopPid(pid);
-    throw new Error("Timed out waiting for browser daemon readiness");
-  } finally {
-    await releaseLock();
-  }
+  return payload;
 }
 
 async function launchCommand(flags) {
@@ -1350,7 +1502,7 @@ async function apiCommand(positionals, flags) {
 }
 
 async function browserCommand(positionals, flags) {
-  const { sessionPath, session } = await readSession(flags);
+  const { session } = await readSession(flags);
   const action = positionals[0] ?? "";
   if (!action) {
     throw new Error(
@@ -1359,35 +1511,18 @@ async function browserCommand(positionals, flags) {
   }
 
   if (action === "close") {
-    const releaseLock = await acquireLockDir(join(session.stateDir, ".browser.lock"));
-    try {
-      const freshSession = JSON.parse(await readFile(sessionPath, "utf8"));
-      if (freshSession.browserPort && freshSession.browserToken && isPidAlive(freshSession.browserPid)) {
-        await fetch(`http://127.0.0.1:${freshSession.browserPort}/close`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${freshSession.browserToken}` },
-          signal: AbortSignal.timeout(2000),
-        }).catch(() => {});
-      }
-      const stopped = await stopPid(freshSession.browserPid);
-      freshSession.browserPid = null;
-      freshSession.browserPort = null;
-      freshSession.browserToken = null;
-      await writeJsonAtomic(sessionPath, freshSession);
-      console.log(JSON.stringify({ ok: true, closed: true, stopped }, null, 2));
-    } finally {
-      await releaseLock();
-    }
+    const payload = await callSupervisorBrowser(session, "/browser/close");
+    console.log(JSON.stringify(payload, null, 2));
     return;
   }
 
   const actionTimeoutMs = parsePositiveIntFlag(flags.timeout, 45_000, "timeout");
   const transportTimeoutMs = Math.max(60_000, actionTimeoutMs + 15_000);
-  const readySession = await ensureBrowserDaemon(sessionPath, session);
-  const response = await fetch(`http://127.0.0.1:${readySession.browserPort}/action`, {
+  const browserEndpoint = await callSupervisorBrowser(session, "/browser/ensure");
+  const response = await fetch(`http://127.0.0.1:${browserEndpoint.browserPort}/action`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${readySession.browserToken}`,
+      Authorization: `Bearer ${browserEndpoint.browserToken}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -1421,11 +1556,16 @@ async function listFilesRecursive(dir) {
 }
 
 async function cleanupCommand(flags) {
-  const { session } = await readSession(flags);
+  const { sessionPath, session } = await readSession(flags);
   const stoppedPids = [];
-  if (await stopPid(session.browserPid)) stoppedPids.push(session.browserPid);
-  if (await stopPid(session.serverPid)) stoppedPids.push(session.serverPid);
   if (await stopPid(session.supervisorPid)) stoppedPids.push(session.supervisorPid);
+  let latestSession = session;
+  try {
+    latestSession = JSON.parse(await readFile(sessionPath, "utf8"));
+  } catch {}
+  for (const pid of new Set([session.browserPid, latestSession.browserPid, session.serverPid, latestSession.serverPid])) {
+    if (await stopPid(pid)) stoppedPids.push(pid);
+  }
   await rm(session.stateDir, { recursive: true, force: true });
   const evidenceFiles = existsSync(session.evidenceDir)
     ? await listFilesRecursive(session.evidenceDir)
@@ -1450,7 +1590,7 @@ const parsed = parseArgs(process.argv.slice(2));
 if (parsed.flags["internal-supervisor"]) {
   await runInternalSupervisor(parsed.flags["spec-file"]);
 } else if (parsed.flags["internal-browser"]) {
-  await runInternalBrowser(parsed.flags.session);
+  await runInternalBrowser(parsed.flags.session, parsed.flags["ready-file"], parsed.flags["error-file"]);
 } else if (parsed.command === "launch") {
   await launchCommand(parsed.flags);
 } else if (parsed.command === "doctor") {
