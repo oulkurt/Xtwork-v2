@@ -56,6 +56,8 @@ const rpcMethods = {
   im__contact_link: "people.link",
 } as const;
 
+const READ_ONLY_NATIVE_TOOLS = new Set(["read", "grep", "find", "ls"]);
+
 const textField = (input: BridgePayload, key: string) => {
   const value = input[key];
   if (typeof value !== "string") throw new Error(`Expected ${key}.`);
@@ -102,15 +104,19 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       readonly contentSnapshot?: string;
       readonly contentPreview?: string;
     },
+    toolNameOverride: string = name,
   ) => {
     if (effectiveOrigin === "auto") {
-      throw new Error(`IM approval for "${name}" is disabled during automated turns.`);
+      throw new Error(`IM approval for "${toolNameOverride}" is disabled during automated turns.`);
     }
-    return service.approvals.require(effectiveExecution, name, details, signal, meta);
+    return service.approvals.require(effectiveExecution, toolNameOverride, details, signal, meta);
   };
 
   if (name === "im__native_policy") {
     const toolName = textField(args, "toolName");
+    if (effectiveOrigin === "auto" && !READ_ONLY_NATIVE_TOOLS.has(toolName)) {
+      throw new Error(`Native tool "${toolName}" is disabled during automated turns.`);
+    }
     if (await nativeNeedsApproval(effectiveContext, toolName, args.args)) {
       if (effectiveOrigin === "auto") {
         throw new Error(`Native tool "${toolName}" is disabled during automated turns.`);
@@ -227,6 +233,9 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
     name === "im__memory_share" ||
     (name === "im__memory_read" && context.replyAudience === "group" && memoryScope(args.scope ?? context.companionScope) === "private")
   ) {
+    if (effectiveOrigin === "auto") {
+      throw new Error(`IM tool "${name}" is disabled for private memory sharing during automated turns.`);
+    }
     if (!service.memory) throw new Error("Companion memory is unavailable.");
     if (!context.companionScope.startsWith("group:")) {
       throw new Error("Snapshot sharing is only applicable for group scopes.");
@@ -243,9 +252,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       targetScope: context.companionScope,
       content,
     });
-    await service.approvals.require(
-      execution,
-      "im__memory_share",
+    await approve(
       {
         sourceScope: "private",
         note: note ?? "MEMORY.md",
@@ -254,7 +261,6 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
         ...(inbound?.chatName ? { targetChatName: inbound.chatName } : {}),
         snapshotHash,
       },
-      signal,
       {
         snapshotHash,
         targetScope: context.companionScope,
@@ -263,6 +269,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
         contentSnapshot: content,
         contentPreview: content,
       },
+      "im__memory_share",
     );
     const sharedNote = await service.memory.writeSharedSnapshot(context.companionScope, snapshotHash, content, leaderId);
     return {

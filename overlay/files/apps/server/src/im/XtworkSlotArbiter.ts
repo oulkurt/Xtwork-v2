@@ -1,9 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
-import { EnvironmentId } from "@t3tools/contracts";
+import {
+  CommandId,
+  EnvironmentId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 
 export interface ExecutionBudget {
@@ -76,6 +82,93 @@ export function isSnapshotThreadActive(thread: AgentAwarenessThread): boolean {
   return phase !== null && ACTIVE_SNAPSHOT_PHASES.has(phase);
 }
 
+export function isThreadNotFoundError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current != null; depth++) {
+    if (typeof current === "string") {
+      return /thread\b[^\n]*not found/iu.test(current);
+    }
+    if (typeof current === "object") {
+      const rec = current as {
+        readonly _tag?: unknown;
+        readonly name?: unknown;
+        readonly code?: unknown;
+        readonly message?: unknown;
+        readonly cause?: unknown;
+      };
+      if (
+        rec._tag === "ProjectionStoreThreadNotFoundError" ||
+        rec.name === "ProjectionStoreThreadNotFoundError" ||
+        rec.code === "THREAD_NOT_FOUND"
+      ) {
+        return true;
+      }
+      if (typeof rec.message === "string" && /thread\b[^\n]*not found/iu.test(rec.message)) {
+        return true;
+      }
+      current = rec.cause;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+export function mapTerminalOrchestratorRunStatus(
+  status: string,
+): "completed" | "failed" | "cancelled" {
+  if (status === "completed") return "completed";
+  if (status === "cancelled" || status === "interrupted" || status === "aborted") {
+    return "cancelled";
+  }
+  return "failed";
+}
+
+export const cancelOrInterruptOrchestratorRun = Effect.fnUntraced(function* (input: {
+  readonly orchestrator: Pick<OrchestratorV2["Service"], "dispatch">;
+  readonly threadId: string;
+  readonly runId: string;
+  readonly runStatus?: string | null | undefined;
+  readonly commandIdPrefix: string;
+  readonly reason?: string;
+}) {
+  const tid = ThreadId.make(input.threadId);
+  const rid = RunId.make(input.runId);
+  if (input.runStatus === "queued") {
+    const cancelled = yield* input.orchestrator
+      .dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make(`${input.commandIdPrefix}:cancel:${input.runId}`),
+        threadId: tid,
+        runId: rid,
+      })
+      .pipe(Effect.result);
+    return cancelled._tag === "Success";
+  }
+  const interrupted = yield* input.orchestrator
+    .dispatch({
+      type: "run.interrupt",
+      commandId: CommandId.make(`${input.commandIdPrefix}:int:${input.runId}`),
+      threadId: tid,
+      runId: rid,
+      ...(input.reason ? { reason: input.reason } : {}),
+    })
+    .pipe(Effect.result);
+  if (interrupted._tag === "Success") return true;
+  if (input.runStatus === undefined || input.runStatus === null) {
+    const fallbackCancel = yield* input.orchestrator
+      .dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make(`${input.commandIdPrefix}:cancel:${input.runId}`),
+        threadId: tid,
+        runId: rid,
+      })
+      .pipe(Effect.result);
+    if (fallbackCancel._tag === "Success") return true;
+  }
+  return false;
+});
+
 type ArbiterCrewRow = {
   readonly crewId: string;
   readonly threadId: string;
@@ -134,7 +227,9 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           row.leaseExpiresAt === null || row.leaseExpiresAt === undefined ? null : Number(row.leaseExpiresAt);
         const activeFromLease =
           row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
-        if (row.state === "running" || activeFromLease) {
+        const snap = input.snapshotByThread.get(row.threadId);
+        const activeFromSnapshot = snap !== undefined && isSnapshotThreadActive(snap);
+        if (row.state === "running" || activeFromLease || activeFromSnapshot) {
           activeCrewIds.push(row.crewId);
           activeByProject[row.projectId] = (activeByProject[row.projectId] ?? 0) + 1;
         }
@@ -149,19 +244,34 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
         PRAGMA table_info(xtwork_squad_handoffs)
       `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly name: string }>));
       const hasEffectiveProject = handoffCols.some((c) => c.name === "effective_project_id");
-      const handoffRows = hasEffectiveProject
+      const hasProjectId = handoffCols.some((c) => c.name === "project_id");
+      const handoffRows = hasEffectiveProject && hasProjectId
         ? yield* sql<ArbiterHandoffRow>`
             SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
               COALESCE(effective_project_id, project_id) AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
             FROM xtwork_squad_handoffs
             WHERE state IN ('launching', 'running', 'queued')
           `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
-        : yield* sql<ArbiterHandoffRow>`
-            SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
-              project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
-            FROM xtwork_squad_handoffs
-            WHERE state IN ('launching', 'running', 'queued')
-          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>));
+        : hasEffectiveProject
+          ? yield* sql<ArbiterHandoffRow>`
+              SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
+                effective_project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
+              FROM xtwork_squad_handoffs
+              WHERE state IN ('launching', 'running', 'queued')
+            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
+          : hasProjectId
+            ? yield* sql<ArbiterHandoffRow>`
+                SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
+                  project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
+                FROM xtwork_squad_handoffs
+                WHERE state IN ('launching', 'running', 'queued')
+              `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
+            : yield* sql<ArbiterHandoffRow>`
+                SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
+                  NULL AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
+                FROM xtwork_squad_handoffs
+                WHERE state IN ('launching', 'running', 'queued')
+              `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>));
       for (const row of handoffRows) {
         if (row.state === "queued") {
           queuedHandoffCount += 1;
@@ -171,7 +281,9 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           row.leaseExpiresAt === null || row.leaseExpiresAt === undefined ? null : Number(row.leaseExpiresAt);
         const activeFromLease =
           row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
-        if (row.state === "running" || activeFromLease) {
+        const snap = row.targetThreadId ? input.snapshotByThread.get(row.targetThreadId) : undefined;
+        const activeFromSnapshot = snap !== undefined && isSnapshotThreadActive(snap);
+        if (row.state === "running" || activeFromLease || activeFromSnapshot) {
           activeHandoffIds.push(row.handoffId);
           const effectiveProjectId = row.projectId || "proj-scratch";
           activeByProject[effectiveProjectId] = (activeByProject[effectiveProjectId] ?? 0) + 1;

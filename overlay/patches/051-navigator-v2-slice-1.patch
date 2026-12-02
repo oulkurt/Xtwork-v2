@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/mcp/McpToolAccess.ts b/apps/server/src/mcp/McpToolAccess.ts
-index 20a92747..1fa91d5b 100644
+index 20a9274..1fa91d5 100644
 --- a/apps/server/src/mcp/McpToolAccess.ts
 +++ b/apps/server/src/mcp/McpToolAccess.ts
 @@ -23,6 +23,7 @@ import {
@@ -27,7 +27,7 @@ index 20a92747..1fa91d5b 100644
          if (Option.isNone(forwarding)) return yield* linksUnavailable;
          const result = yield* forwarding.value.call(scope, tool, target, {
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index bc0e6002..5f47d0c0 100644
+index bc0e600..5f47d0c 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -90,6 +90,13 @@ import * as Ref from "effect/Ref";
@@ -120,7 +120,7 @@ index bc0e6002..5f47d0c0 100644
            const transfer = taskResultTransfer(parent.thread.id, target, task);
            const resultRunId = transfer?.sourcePoint.runId ?? delegatedTaskRun(target, task)?.id;
 diff --git a/apps/server/src/mcp/ThreadMetadataMcpService.ts b/apps/server/src/mcp/ThreadMetadataMcpService.ts
-index 355fba95..4045b4e9 100644
+index 355fba9..4045b4e 100644
 --- a/apps/server/src/mcp/ThreadMetadataMcpService.ts
 +++ b/apps/server/src/mcp/ThreadMetadataMcpService.ts
 @@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
@@ -148,7 +148,7 @@ index 355fba95..4045b4e9 100644
        input.clientRequestId === undefined ? yield* random.uuidV4() : input.clientRequestId;
      const updateCommandId = commandId({
 diff --git a/apps/server/src/mcp/threadAccess.ts b/apps/server/src/mcp/threadAccess.ts
-index f387f481..d02b6b3d 100644
+index f387f48..d02b6b3 100644
 --- a/apps/server/src/mcp/threadAccess.ts
 +++ b/apps/server/src/mcp/threadAccess.ts
 @@ -22,6 +22,7 @@ import {
@@ -173,7 +173,7 @@ index f387f481..d02b6b3d 100644
      .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
        turnItemTypes: ["user_input_request"],
 diff --git a/apps/server/src/mcp/toolkits/project/handlers.ts b/apps/server/src/mcp/toolkits/project/handlers.ts
-index 86e3350b..dd139cfc 100644
+index 86e3350..dd139cf 100644
 --- a/apps/server/src/mcp/toolkits/project/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/project/handlers.ts
 @@ -36,6 +36,11 @@ import { resolveRuntimeMode } from "../../delegatedTaskModes.ts";
@@ -312,7 +312,7 @@ index 86e3350b..dd139cfc 100644
          // Agents' MCP calls have their own long budget, and an aborted call interrupts git.
          return yield* repositories.cloneRepository(input, { timeoutMs: null }).pipe(
 diff --git a/apps/server/src/mcp/toolkits/thread/handlers.ts b/apps/server/src/mcp/toolkits/thread/handlers.ts
-index 97217463..8c1103ed 100644
+index 9721746..8c1103e 100644
 --- a/apps/server/src/mcp/toolkits/thread/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/thread/handlers.ts
 @@ -20,6 +20,11 @@ import {
@@ -351,14 +351,14 @@ index 97217463..8c1103ed 100644
        return {
          currentThreadId: scope.thread?.threadId ?? null,
 diff --git a/apps/server/src/orchestration-v2/EventSink.ts b/apps/server/src/orchestration-v2/EventSink.ts
-index 69f59598..da883092 100644
+index 69f5959..39ffa2f 100644
 --- a/apps/server/src/orchestration-v2/EventSink.ts
 +++ b/apps/server/src/orchestration-v2/EventSink.ts
 @@ -38,8 +38,10 @@ import * as EventStore from "./EventStore.ts";
  import * as ProjectionStore from "./ProjectionStore.ts";
  import * as ProjectStore from "./ProjectStore.ts";
  import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
-+import { isLeaderDesktopThread } from "../im/XtworkImSecurity.ts";
++import { isNavigatorScopedThread } from "../im/XtworkImSecurity.ts";
  import {
    bindXtworkRunPolicyInTxn,
 +  hasPersistedXtworkRunPolicy,
@@ -373,20 +373,20 @@ index 69f59598..da883092 100644
 +            if (
 +              stored.event.type === "run.created" &&
 +              (isProtectedXtworkThread(stored.event.threadId) ||
-+                isLeaderDesktopThread(stored.event.threadId) ||
++                isNavigatorScopedThread(stored.event.threadId) ||
 +                hasPersistedXtworkRunPolicy({ commandId: input.commandId }))
 +            ) {
                const bound = yield* bindXtworkRunPolicyInTxn(
                  input.commandId,
                  stored.event.threadId,
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index c5369faf..9a385ee2 100644
+index c5369fa..dce11da 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
 @@ -1,5 +1,6 @@
 -import { ImDispatchAuthority, localForkThreadId } from "../im/XtworkImSecurity.ts";
 -import { hasPersistedXtworkRunPolicy, isProtectedXtworkThread } from "../im/XtworkImService.ts";
-+import { ImDispatchAuthority, isLeaderDesktopThread, localForkThreadId } from "../im/XtworkImSecurity.ts";
++import { ImDispatchAuthority, isNavigatorScopedThread, localForkThreadId } from "../im/XtworkImSecurity.ts";
 +import { hasPersistedXtworkRunPolicy, isProtectedXtworkThread, persistXtworkDesktopRunPolicy, resolveXtworkRunTriggerOrigin } from "../im/XtworkImService.ts";
 +import { deriveDesktopNavigatorTriggerOrigin } from "../im/XtworkNavigatorScope.ts";
  import type {
@@ -398,7 +398,7 @@ index c5369faf..9a385ee2 100644
        }));
 +      if (
 +        !isProtectedXtworkThread(command.threadId) &&
-+        isLeaderDesktopThread(command.threadId)
++        isNavigatorScopedThread(command.threadId)
 +      ) {
 +        yield* persistXtworkDesktopRunPolicy({
 +          commandId: command.commandId,
@@ -424,7 +424,7 @@ index c5369faf..9a385ee2 100644
  
 +    if (
 +      !isProtectedXtworkThread(command.threadId) &&
-+      isLeaderDesktopThread(command.threadId) &&
++      isNavigatorScopedThread(command.threadId) &&
 +      (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
 +    ) {
 +      const incomingOrigin = deriveDesktopNavigatorTriggerOrigin(command) ?? "auto";
@@ -441,7 +441,7 @@ index c5369faf..9a385ee2 100644
          cause: "Automatic completion deliveries cannot be promoted to Steer.",
        });
      }
-+    if (isProtectedXtworkThread(command.threadId) || isLeaderDesktopThread(command.threadId)) {
++    if (isProtectedXtworkThread(command.threadId) || isNavigatorScopedThread(command.threadId)) {
 +      const queuedOrigin = resolveXtworkRunTriggerOrigin(command.threadId, queuedRun.id) ?? "auto";
 +      const targetOrigin =
 +        resolveXtworkRunTriggerOrigin(command.threadId, command.targetRunId) ?? "auto";
@@ -456,11 +456,16 @@ index c5369faf..9a385ee2 100644
  
      const now = yield* DateTime.now;
      const emitEvent = emit(events, command);
-@@ -15864,6 +15908,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15864,6 +15908,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        });
      }
      if (!isProtectedXtworkThread(threadId) || (yield* ImDispatchAuthority)) {
-+      if (!isProtectedXtworkThread(threadId) && threadId !== undefined && isLeaderDesktopThread(threadId)) {
++      if (
++        !isProtectedXtworkThread(threadId) &&
++        threadId !== undefined &&
++        isNavigatorScopedThread(threadId) &&
++        !hasPersistedXtworkRunPolicy({ commandId: command.commandId })
++      ) {
 +        const existingReceipt = yield* commandReceipts
 +          .getByCommandId(command.commandId)
 +          .pipe(Effect.orElseSucceed(() => Option.none()));
@@ -488,7 +493,7 @@ index c5369faf..9a385ee2 100644
      }
      if (command.type === "message.dispatch" && command.guestMessageId === undefined &&
 diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
-index dc7db499..672c5d9b 100644
+index dc7db49..43440ef 100644
 --- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 +++ b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 @@ -1,8 +1,8 @@
@@ -497,7 +502,7 @@ index dc7db499..672c5d9b 100644
  import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 -import { canReuseProviderSession } from "../im/XtworkImSecurity.ts";
 -import { resolveXtworkProviderPolicy } from "../im/XtworkImService.ts";
-+import { canReuseProviderSession, isLeaderDesktopThread } from "../im/XtworkImSecurity.ts";
++import { canReuseProviderSession, isNavigatorScopedThread } from "../im/XtworkImSecurity.ts";
 +import { resolveXtworkProviderPolicy, resolveXtworkRunTriggerOrigin } from "../im/XtworkImService.ts";
  import {
    isOrchestrationV2WorkActive,
@@ -515,7 +520,7 @@ index dc7db499..672c5d9b 100644
                  );
                  const xtworkProtectedPolicy = resolveXtworkProviderPolicy(threadId, runId);
 +                const xtworkTriggerOrigin = resolveXtworkRunTriggerOrigin(threadId, runId);
-+                const requiresRunBinding = xtworkProtectedPolicy.protected || isLeaderDesktopThread(threadId);
++                const requiresRunBinding = xtworkProtectedPolicy.protected || isNavigatorScopedThread(threadId);
                  const existing = yield* mcpSessions.read(threadId);
                  if (existing !== undefined) {
                    // Reserve before async validation so release cannot revoke between validation and reservation.
@@ -549,7 +554,7 @@ index dc7db499..672c5d9b 100644
 +              const nextTriggerOrigin = resolveXtworkRunTriggerOrigin(input.threadId, input.runId);
 +              const openedTriggerOrigin = sessionEntry?.triggerOriginByThread.get(input.threadId);
 +              if (
-+                (isLeaderDesktopThread(input.threadId) || currentPolicy.protected) &&
++                (isNavigatorScopedThread(input.threadId) || currentPolicy.protected) &&
 +                openedTriggerOrigin !== undefined &&
 +                openedTriggerOrigin !== nextTriggerOrigin
 +              ) {
@@ -561,7 +566,7 @@ index dc7db499..672c5d9b 100644
 +                  cause: "Trigger origin changed; a fresh provider session is required.",
 +                });
 +              }
-+              if ((currentPolicy.protected || isLeaderDesktopThread(input.threadId)) && mcpSessionRegistry !== undefined) {
++              if ((currentPolicy.protected || isNavigatorScopedThread(input.threadId)) && mcpSessionRegistry !== undefined) {
                  if (mcpSessionRegistry.bindRun) yield* mcpSessionRegistry.bindRun(input.threadId, input.runId);
                }
              }).pipe(
@@ -578,7 +583,7 @@ index dc7db499..672c5d9b 100644
                  (openedDigest !== undefined &&
                    !canReuseProviderSession(openedDigest, nextPolicy.policyDigest));
 +              const triggerOriginChanged =
-+                (isLeaderDesktopThread(input.threadId) || nextPolicy.protected) &&
++                (isNavigatorScopedThread(input.threadId) || nextPolicy.protected) &&
 +                openedTriggerOrigin !== undefined &&
 +                openedTriggerOrigin !== nextTriggerOrigin;
                if (live !== undefined) {
@@ -593,7 +598,7 @@ index dc7db499..672c5d9b 100644
                  if (!attached) yield* agentScope.clear(input.threadId);
 -                if (nextPolicy.protected && input.runId !== undefined && mcpSessionRegistry !== undefined) {
 +                if (
-+                  (nextPolicy.protected || isLeaderDesktopThread(input.threadId)) &&
++                  (nextPolicy.protected || isNavigatorScopedThread(input.threadId)) &&
 +                  input.runId !== undefined &&
 +                  mcpSessionRegistry !== undefined
 +                ) {
@@ -611,7 +616,7 @@ index dc7db499..672c5d9b 100644
                    runtime.providerSession.capabilities.sessions
                      .supportsMultipleProviderThreadsPerSession,
 diff --git a/apps/server/src/orchestration-v2/ThreadSearch.ts b/apps/server/src/orchestration-v2/ThreadSearch.ts
-index 3ad48b26..c34e4e8e 100644
+index 3ad48b2..c34e4e8 100644
 --- a/apps/server/src/orchestration-v2/ThreadSearch.ts
 +++ b/apps/server/src/orchestration-v2/ThreadSearch.ts
 @@ -79,6 +79,7 @@ const SearchRequest = Schema.Struct({
@@ -777,7 +782,7 @@ index 3ad48b26..c34e4e8e 100644
      });
      const messageHits = matches
 diff --git a/packages/provider-core/src/server/mcpSession.ts b/packages/provider-core/src/server/mcpSession.ts
-index 963e641c..3ddf3148 100644
+index 963e641..3ddf314 100644
 --- a/packages/provider-core/src/server/mcpSession.ts
 +++ b/packages/provider-core/src/server/mcpSession.ts
 @@ -26,6 +26,7 @@ export interface McpProviderSessionConfig {
@@ -789,7 +794,7 @@ index 963e641c..3ddf3148 100644
  
  export function withAgentDeviceEnvironment(
 diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
-index 9e7e5dd0..10c2f9fa 100644
+index 9e7e5dd..e06bfbd 100644
 --- a/packages/provider-pi/src/server/adapter.ts
 +++ b/packages/provider-pi/src/server/adapter.ts
 @@ -508,7 +508,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
@@ -799,7 +804,7 @@ index 9e7e5dd0..10c2f9fa 100644
 +      const triggerOrigin = mcpSession?.xtworkTriggerOrigin ?? null;
 +      const isAutoTurn = triggerOrigin === "auto";
        const imSession = protectedPolicy?.protected === true || input.threadId.startsWith("xtwork-im-");
-+      const isNavigatorDesktop = !imSession && input.threadId.startsWith("xtwork-leader-");
++      const isNavigatorDesktop = !imSession && (input.threadId.startsWith("xtwork-leader-") || input.threadId.startsWith("xtwork-crew-"));
        if (imSession && (protectedPolicy?.failClosed === true || !protectedPolicy?.policyDigest)) {
          return yield* protocolError("Protected session is missing a verified execution policy.");
        }
@@ -830,7 +835,7 @@ index 9e7e5dd0..10c2f9fa 100644
              }
              const resolvedAt = yield* DateTime.now;
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
-index 04f1fb68..b2b64549 100644
+index 04f1fb6..b2b6454 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
 @@ -393,9 +393,18 @@ export default async function t3McpExtension(pi: ExtensionAPI) {

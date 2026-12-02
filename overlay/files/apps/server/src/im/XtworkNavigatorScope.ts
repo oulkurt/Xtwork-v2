@@ -9,10 +9,10 @@ import type { ServerSettingsService } from "../serverSettings.ts";
 import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
 import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
 import {
-  DEFAULT_LEADER_ID,
   desktopContext,
   evaluateThreadAccess,
   extractLeaderIdFromDesktopThread,
+  isCrewThreadId,
   isLeaderDesktopThread,
   type AwarenessScope,
   type ReplyAudience,
@@ -119,7 +119,7 @@ export function isScopedXtworkNavigatorCaller(
     if (!tid) continue;
     if (
       isLeaderDesktopThread(tid) ||
-      tid.startsWith("xtwork-crew-") ||
+      isCrewThreadId(tid) ||
       getXtworkCrewRunByThread(tid) !== undefined ||
       findXtworkLeaderByCrewThread(tid) !== undefined
     ) {
@@ -184,7 +184,7 @@ function resolveDesktopNavigatorContext(
         resolvedThreadId: crewOwner.status === "active" ? (crewOwner.pinnedThreadId ?? candidate) : candidate,
       };
     }
-    if (candidate.startsWith("xtwork-crew-")) {
+    if (isCrewThreadId(candidate)) {
       return {
         leaderId: "",
         awarenessScope: EMPTY_AWARENESS_SCOPE,
@@ -209,6 +209,9 @@ export function evaluateNavigatorThreadAccess(
   }
   const desktopThreadId = callerThreadId ?? callerLineage?.parentThreadId ?? callerLineage?.rootThreadId ?? "";
   const { leaderId, awarenessScope } = resolveDesktopNavigatorContext(desktopThreadId, callerLineage);
+  if (!leaderId) {
+    return { allowed: false, reason: "Navigator identity is inactive, unpinned, or unavailable." };
+  }
   const isProtected = isProtectedXtworkThread(target.threadId);
   const protectedCtx = isProtected ? getXtworkProtectedContext(target.threadId) : undefined;
   const replyAudience: ReplyAudience = protectedCtx?.replyAudience ?? (isProtected ? "group" : "local_only");
@@ -265,7 +268,8 @@ export function isNavigatorProjectAllowed(
     return true;
   }
   const desktopThreadId = callerThreadId ?? callerLineage?.parentThreadId ?? callerLineage?.rootThreadId ?? "";
-  const { awarenessScope } = resolveDesktopNavigatorContext(desktopThreadId, callerLineage);
+  const { leaderId, awarenessScope } = resolveDesktopNavigatorContext(desktopThreadId, callerLineage);
+  if (!leaderId) return false;
   if (awarenessScope.kind === "all_local") return true;
   if (awarenessScope.kind === "projects") {
     return awarenessScope.projectIds.includes(projectId);

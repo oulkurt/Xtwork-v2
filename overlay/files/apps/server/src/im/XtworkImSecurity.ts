@@ -629,6 +629,10 @@ export const localForkThreadId = (commandId: string) => "xtwork-local-" + hashAr
 export const isImThread = (threadId: string) => threadId.startsWith("xtwork-im-");
 export const isLeaderDesktopThread = (threadId: string | undefined): boolean =>
   typeof threadId === "string" && threadId.startsWith("xtwork-leader-");
+export const isCrewThreadId = (threadId: string | undefined): boolean =>
+  typeof threadId === "string" && threadId.startsWith("xtwork-crew-");
+export const isNavigatorScopedThread = (threadId: string | undefined): boolean =>
+  isLeaderDesktopThread(threadId) || isCrewThreadId(threadId);
 
 const LEADER_DESKTOP_THREAD_PATTERN = /^xtwork-leader-(.+)-[0-9a-f]{8}$/iu;
 

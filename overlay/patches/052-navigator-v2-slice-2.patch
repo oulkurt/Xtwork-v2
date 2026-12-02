@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
-index 1082b47e..ae94dd5e 100644
+index 1082b47..ae94dd5 100644
 --- a/apps/server/src/mcp/McpHttpServer.ts
 +++ b/apps/server/src/mcp/McpHttpServer.ts
 @@ -95,6 +95,7 @@ import { MCP_HTTP_PATH } from "../httpCors.ts";
@@ -36,7 +36,7 @@ index 1082b47e..ae94dd5e 100644
            : true;
        }),
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 5f47d0c0..10165064 100644
+index 5f47d0c..1016506 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -90,6 +90,10 @@ import * as Ref from "effect/Ref";
@@ -153,7 +153,7 @@ index 5f47d0c0..10165064 100644
          (stored) =>
            stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
 diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
-index c7c45464..cde6691e 100644
+index c7c4546..cde6691 100644
 --- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 +++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 @@ -4,6 +4,7 @@ import {
@@ -198,7 +198,7 @@ index c7c45464..cde6691e 100644
            ? session
            : makeDeliverySession(session, startWithHandoffs);
 diff --git a/apps/server/src/peer/PeerMcpClient.ts b/apps/server/src/peer/PeerMcpClient.ts
-index 8c438ad7..a060fcc0 100644
+index 8c438ad..a060fcc 100644
 --- a/apps/server/src/peer/PeerMcpClient.ts
 +++ b/apps/server/src/peer/PeerMcpClient.ts
 @@ -9,6 +9,7 @@ import {
@@ -231,13 +231,16 @@ index 8c438ad7..a060fcc0 100644
        if (response.status === 404) {
          const renewed = yield* openSession(resolved.url, resolved.token, limitHeader);
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
-index b2b64549..874f480a 100644
+index b2b6454..525c3f6 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
-@@ -397,6 +397,24 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -396,6 +396,26 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+   const isAutoTurn = process.env.XTWORK_TRIGGER_ORIGIN === "auto";
    const isNavigatorDesktop =
      !imSession && process.env.T3CODE_THREAD_ID?.startsWith("xtwork-leader-") === true;
- 
++  const isCrewSession =
++    !imSession && process.env.T3CODE_THREAD_ID?.startsWith("xtwork-crew-") === true;
++
 +  const isBridgeRegisteredTool = (name: string) => {
 +    const extensionPath = env(EXTENSION_PATH_ENV);
 +    return (
@@ -255,11 +258,10 @@ index b2b64549..874f480a 100644
 +    isBridgeRegisteredTool(name) && /^mcp__t3[-_]code__navigator__[a-z0-9_]+$/u.test(name);
 +  const isNavigatorItemFlagTool = (name: string) =>
 +    isBridgeRegisteredTool(name) && /^mcp__t3[-_]code__navigator__item_flag$/u.test(name);
-+
+ 
    pi.on("tool_call", async (event, ctx) => {
      const isReadOnlyTool =
-       (event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) ||
-@@ -406,11 +424,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -406,11 +426,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
          return { block: true, reason: "Autonomous runs are read-only; mutations require desktop user confirmation." };
        }
        if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
@@ -272,7 +274,7 @@ index b2b64549..874f480a 100644
        const toolName = isBridgeTool
          ? catalog.find((tool) => ["mcp__t3-code__", "mcp__t3_code__"].some(
            (prefix) => event.toolName === prefix + tool.name))?.name
-@@ -428,11 +442,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -428,10 +444,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
        return { block: true, reason: "This tool call did not receive IM authorization." };
      }
      if (isAutoTurn) {
@@ -281,8 +283,8 @@ index b2b64549..874f480a 100644
        return { block: true, reason: "Autonomous runs are read-only; mutations require desktop user confirmation." };
      }
      if (isNavigatorDesktop) {
--      if (isReadOnlyTool) return;
 +      if (isReadOnlyTool || isNavigatorMcpTool(event.toolName)) return;
++    } else if (isCrewSession) {
+       if (isReadOnlyTool) return;
      } else {
        const mode = runtimeMode();
-       if (mode === "full-access") return;

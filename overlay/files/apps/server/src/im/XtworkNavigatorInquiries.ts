@@ -6,6 +6,7 @@ import { isRecord } from "./XtworkImBridgeHost.ts";
 import {
   hashArgs,
   imError,
+  parseAwarenessScopeStrict,
   parseCapabilityTierStrict,
   parseDispatchProjectIdsStrict,
   parsePluginToolPolicyStrict,
@@ -255,8 +256,38 @@ export function validateOfferPayload(raw: unknown): OfferInquiryPayload {
   if (actionType === "apply_template") {
     const tplId = typeof fields.templateId === "string" ? fields.templateId.trim() : "";
     const tpl = getNavigatorTemplate(tplId);
-    if (fields.capabilityTier === undefined && tpl) {
+    if (!tpl) {
+      throw new Error(`Unknown navigator template: ${tplId || "(empty)"}`);
+    }
+    fields.templateId = tpl.id;
+    if (fields.awarenessScope !== undefined) {
+      const parsedScope = parseAwarenessScopeStrict(fields.awarenessScope);
+      if (!parsedScope.ok) {
+        throw new Error(parsedScope.error);
+      }
+      fields.awarenessScope = parsedScope.value;
+    }
+    if (fields.capabilityTier !== undefined) {
+      const parsedTier = parseCapabilityTierStrict(fields.capabilityTier);
+      if (!parsedTier.ok) {
+        throw new Error(parsedTier.error);
+      }
+      fields.capabilityTier = parsedTier.value;
+    } else {
       fields.capabilityTier = tpl.defaultCapabilityTier;
+    }
+    if (fields.dispatchProjectIds !== undefined) {
+      if (
+        !Array.isArray(fields.dispatchProjectIds) ||
+        fields.dispatchProjectIds.some((item) => typeof item !== "string" || item.trim().length === 0)
+      ) {
+        throw new Error("项目派单白名单必须为非空字符串数组。");
+      }
+      const parsedDispatch = parseDispatchProjectIdsStrict(fields.dispatchProjectIds);
+      if (!parsedDispatch.ok) {
+        throw new Error(parsedDispatch.error);
+      }
+      fields.dispatchProjectIds = parsedDispatch.value;
     }
     if (fields.pluginToolPolicy !== undefined) {
       const parsedPlugin = parsePluginToolPolicyStrict(fields.pluginToolPolicy);
@@ -420,8 +451,25 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
     prev_content TEXT NOT NULL,
     prev_sha256 TEXT NOT NULL,
     next_sha256 TEXT NOT NULL,
+    prev_primary_exists INTEGER NOT NULL DEFAULT 1,
+    prev_primary_content TEXT,
+    prev_fallback_exists INTEGER NOT NULL DEFAULT 0,
+    prev_fallback_content TEXT,
     created_at INTEGER NOT NULL
   )`;
+  const journalCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_home_write_journal)`;
+  if (!journalCols.some((c) => c.name === "prev_primary_exists")) {
+    yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_primary_exists INTEGER NOT NULL DEFAULT 1`;
+  }
+  if (!journalCols.some((c) => c.name === "prev_primary_content")) {
+    yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_primary_content TEXT`;
+  }
+  if (!journalCols.some((c) => c.name === "prev_fallback_exists")) {
+    yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_fallback_exists INTEGER NOT NULL DEFAULT 0`;
+  }
+  if (!journalCols.some((c) => c.name === "prev_fallback_content")) {
+    yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_fallback_content TEXT`;
+  }
 
   const getInquiry = (id: string) =>
     sql<InquiryRow>`
@@ -636,13 +684,32 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
     readonly prevContent: string;
     readonly prevSha256: string;
     readonly nextSha256: string;
-  }) =>
-    sql`
+    readonly prevPrimaryExists?: boolean;
+    readonly prevPrimaryContent?: string | null;
+    readonly prevFallbackExists?: boolean;
+    readonly prevFallbackContent?: string | null;
+  }) => {
+    const prevPrimaryExistsInt = input.prevPrimaryExists === false ? 0 : 1;
+    const prevPrimaryContent =
+      input.prevPrimaryContent !== undefined
+        ? input.prevPrimaryContent
+        : prevPrimaryExistsInt === 1
+          ? input.prevContent
+          : null;
+    const prevFallbackExistsInt = input.prevFallbackExists === true ? 1 : 0;
+    const prevFallbackContent =
+      input.prevFallbackContent !== undefined
+        ? input.prevFallbackContent
+        : null;
+    return sql`
       INSERT INTO xtwork_home_write_journal (
-        inquiry_id, leader_id, scope, note, prev_content, prev_sha256, next_sha256, created_at
+        inquiry_id, leader_id, scope, note, prev_content, prev_sha256, next_sha256,
+        prev_primary_exists, prev_primary_content, prev_fallback_exists, prev_fallback_content, created_at
       ) VALUES (
         ${input.inquiryId}, ${input.leaderId}, ${input.scope}, ${input.note ?? null},
-        ${input.prevContent}, ${input.prevSha256}, ${input.nextSha256}, ${Date.now()}
+        ${input.prevContent}, ${input.prevSha256}, ${input.nextSha256},
+        ${prevPrimaryExistsInt}, ${prevPrimaryContent}, ${prevFallbackExistsInt}, ${prevFallbackContent},
+        ${Date.now()}
       )
       ON CONFLICT(inquiry_id) DO UPDATE SET
         leader_id = excluded.leader_id,
@@ -651,8 +718,13 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
         prev_content = excluded.prev_content,
         prev_sha256 = excluded.prev_sha256,
         next_sha256 = excluded.next_sha256,
+        prev_primary_exists = excluded.prev_primary_exists,
+        prev_primary_content = excluded.prev_primary_content,
+        prev_fallback_exists = excluded.prev_fallback_exists,
+        prev_fallback_content = excluded.prev_fallback_content,
         created_at = excluded.created_at
     `.pipe(Effect.asVoid);
+  };
 
   const deleteHomeWriteJournal = (inquiryId: string) =>
     sql`DELETE FROM xtwork_home_write_journal WHERE inquiry_id = ${inquiryId}`.pipe(Effect.asVoid);
@@ -666,9 +738,17 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
       readonly prevContent: string;
       readonly prevSha256: string;
       readonly nextSha256: string;
+      readonly prevPrimaryExists: number | null;
+      readonly prevPrimaryContent: string | null;
+      readonly prevFallbackExists: number | null;
+      readonly prevFallbackContent: string | null;
     }>`
       SELECT inquiry_id AS "inquiryId", leader_id AS "leaderId", scope, note,
-        prev_content AS "prevContent", prev_sha256 AS "prevSha256", next_sha256 AS "nextSha256"
+        prev_content AS "prevContent", prev_sha256 AS "prevSha256", next_sha256 AS "nextSha256",
+        prev_primary_exists AS "prevPrimaryExists",
+        prev_primary_content AS "prevPrimaryContent",
+        prev_fallback_exists AS "prevFallbackExists",
+        prev_fallback_content AS "prevFallbackContent"
       FROM xtwork_home_write_journal
     `;
     let recovered = 0;
@@ -678,27 +758,27 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
         yield* deleteHomeWriteJournal(entry.inquiryId);
         continue;
       }
+      const primaryExists = Number(entry.prevPrimaryExists ?? 1) === 1;
+      const primaryContent =
+        entry.prevPrimaryContent !== null && entry.prevPrimaryContent !== undefined
+          ? entry.prevPrimaryContent
+          : primaryExists
+            ? entry.prevContent
+            : null;
+      const fallbackExists = Number(entry.prevFallbackExists ?? 0) === 1;
+      const fallbackContent = entry.prevFallbackContent ?? null;
       const restoredRes = yield* Effect.tryPromise({
-        try: async () => {
-          const current = await home.readFile({
-            leaderId: entry.leaderId,
-            kind: "memory",
-            scope: entry.scope,
-            ...(entry.note ? { name: entry.note } : {}),
-          });
-          if (current.sha256 !== entry.nextSha256) {
-            return { restored: true };
-          }
-          const writeBack = await home.writeMemoryChecked({
+        try: () =>
+          home.restoreMemoryFiles({
             leaderId: entry.leaderId,
             scope: entry.scope,
             ...(entry.note ? { note: entry.note } : {}),
-            nextText: entry.prevContent,
-            expectedSha256: entry.nextSha256,
-            bypassDegradationCheck: true,
-          });
-          return { restored: writeBack.status === "written" || writeBack.status === "conflict" };
-        },
+            expectedNextSha256: entry.nextSha256,
+            primaryExists,
+            primaryContent,
+            fallbackExists,
+            fallbackContent,
+          }),
         catch: (error) => imError(error instanceof Error ? error.message : String(error)),
       }).pipe(Effect.result);
       if (restoredRes._tag === "Success" && restoredRes.success.restored) {

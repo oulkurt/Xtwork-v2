@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - hashes an MCP request identity for plugin storage.
 import * as NodeCrypto from "node:crypto";
+import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -11,10 +12,12 @@ import { McpSchema, McpServer, Tool } from "effect/ai";
 import { HttpServerRequest } from "effect/http";
 import {
   desktopContext,
+  isCrewThreadId,
   isLeaderDesktopThread,
   isNavigatorPluginToolAllowed,
   pluginNeedsApproval,
   type CompanionScope,
+  type TriggerOrigin,
 } from "../im/XtworkImSecurity.ts";
 import {
   findXtworkLeaderByCrewThread,
@@ -26,6 +29,7 @@ import {
   resolveXtworkRunTriggerOrigin,
   XtworkIm,
 } from "../im/XtworkImService.ts";
+import { ProjectionStoreV2, type ProjectionStoreV2Shape } from "../orchestration-v2/ProjectionStore.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { isPluginToolName, isRecord, type PluginTool } from "./XtworkPluginHost.ts";
 import {
@@ -54,6 +58,230 @@ const toolError = (message: string) =>
   new McpSchema.CallToolResult({ isError: true, content: [{ type: "text", text: message }] });
 
 const isReadOnlyPluginTool = (tool: PluginTool): boolean => tool.readOnly === true;
+
+type AncestorClassification =
+  | { readonly kind: "none" }
+  | { readonly kind: "unverified_subagent"; readonly reason: string }
+  | { readonly kind: "protected"; readonly ancestorId: string }
+  | { readonly kind: "desktop"; readonly ancestorId: string }
+  | { readonly kind: "crew"; readonly ancestorId: string };
+
+const classifyScopedThreadId = (
+  id: string,
+): Exclude<AncestorClassification, { readonly kind: "none" | "unverified_subagent" }> | undefined => {
+  if (isProtectedXtworkThread(id)) return { kind: "protected", ancestorId: id };
+  if (isLeaderDesktopThread(id)) return { kind: "desktop", ancestorId: id };
+  if (
+    isCrewThreadId(id) ||
+    getXtworkCrewRunByThread(id) !== undefined ||
+    findXtworkLeaderByCrewThread(id) !== undefined
+  ) {
+    return { kind: "crew", ancestorId: id };
+  }
+  return undefined;
+};
+
+const inspectAncestorChain = Effect.fnUntraced(function* (
+  projection: ProjectionStoreV2Shape | undefined,
+  threadId: string,
+  subagentClaim: boolean,
+): Effect.fn.Return<AncestorClassification> {
+  if (projection === undefined) {
+    return subagentClaim
+      ? {
+          kind: "unverified_subagent",
+          reason: "Plugin tools require lineage verification for delegated child threads.",
+        }
+      : { kind: "none" };
+  }
+  const visited = new Set<string>([threadId]);
+  const queue: Array<string> = [threadId];
+  let isSubagentLineage = subagentClaim;
+  let hops = 0;
+  while (queue.length > 0 && hops < 16) {
+    const currentId = queue.shift()!;
+    hops += 1;
+    const shellRes = yield* projection.getThreadShell(ThreadId.make(currentId)).pipe(Effect.result);
+    if (shellRes._tag === "Failure") {
+      return {
+        kind: "unverified_subagent",
+        reason: "Plugin tools are disabled because subagent lineage could not be verified.",
+      };
+    }
+    const shell = shellRes.success;
+    if (shell === null) {
+      if (isSubagentLineage) {
+        return {
+          kind: "unverified_subagent",
+          reason: "Plugin tools are disabled because delegated parent lineage is unavailable.",
+        };
+      }
+      continue;
+    }
+    if (shell.lineage?.relationshipToParent === "subagent") {
+      isSubagentLineage = true;
+    }
+    const parents = [shell.lineage?.parentThreadId, shell.lineage?.rootThreadId];
+    for (const parentId of parents) {
+      if (!parentId) continue;
+      const directClass = classifyScopedThreadId(parentId);
+      if (directClass !== undefined) {
+        return directClass;
+      }
+      if (!visited.has(parentId)) {
+        visited.add(parentId);
+        queue.push(parentId);
+      }
+    }
+  }
+  return queue.length > 0 && isSubagentLineage
+    ? {
+        kind: "unverified_subagent",
+        reason: "Plugin tools are disabled because subagent lineage depth exceeded limit.",
+      }
+    : { kind: "none" };
+});
+
+const resolvePluginCallerPolicy = Effect.fnUntraced(function* (input: {
+  readonly threadId: string;
+  readonly runId?: string | undefined;
+  readonly subagent?: boolean | undefined;
+  readonly execution: McpInvocationContext.McpInvocationScope["imExecution"];
+  readonly projection: ProjectionStoreV2Shape | undefined;
+  readonly toolName: string;
+  readonly readOnly: boolean;
+}): Effect.fn.Return<
+  | { readonly allowed: false; readonly reason: string }
+  | { readonly allowed: true; readonly triggerOrigin: TriggerOrigin }
+> {
+  const { threadId, runId, execution, projection, toolName, readOnly } = input;
+  const protectedDirect = isProtectedXtworkThread(threadId);
+  if (protectedDirect && !execution) {
+    return { allowed: false, reason: "No active IM turn was found." };
+  }
+  const leaderDesktopDirect = !protectedDirect && isLeaderDesktopThread(threadId);
+  const directCrewEntry =
+    !protectedDirect && !leaderDesktopDirect ? getXtworkCrewRunByThread(threadId) : undefined;
+  const directLegacyCrewLeader =
+    !protectedDirect && !leaderDesktopDirect && !directCrewEntry
+      ? findXtworkLeaderByCrewThread(threadId)
+      : undefined;
+  const isDirectCrew =
+    !protectedDirect &&
+    !leaderDesktopDirect &&
+    (isCrewThreadId(threadId) ||
+      directCrewEntry !== undefined ||
+      directLegacyCrewLeader !== undefined);
+
+  const ancestor =
+    !protectedDirect && !leaderDesktopDirect && !isDirectCrew
+      ? yield* inspectAncestorChain(projection, threadId, input.subagent === true)
+      : ({ kind: "none" } as const);
+
+  if (ancestor.kind === "protected" && !execution) {
+    return {
+      allowed: false,
+      reason: "Protected Navigator child threads require an active IM turn.",
+    };
+  }
+  if (ancestor.kind === "unverified_subagent" && !execution) {
+    return { allowed: false, reason: ancestor.reason };
+  }
+
+  const leaderDesktopThreadId = leaderDesktopDirect
+    ? threadId
+    : ancestor.kind === "desktop"
+      ? ancestor.ancestorId
+      : undefined;
+  const crewThreadId = isDirectCrew
+    ? threadId
+    : ancestor.kind === "crew"
+      ? ancestor.ancestorId
+      : undefined;
+  const crewEntry = crewThreadId
+    ? crewThreadId === threadId
+      ? directCrewEntry
+      : getXtworkCrewRunByThread(crewThreadId)
+    : undefined;
+  const legacyCrewLeader =
+    crewThreadId && !crewEntry
+      ? crewThreadId === threadId
+        ? directLegacyCrewLeader
+        : findXtworkLeaderByCrewThread(crewThreadId)
+      : undefined;
+  const crewLeader = crewEntry ? crewEntry.leader : legacyCrewLeader;
+
+  const leader = execution?.context.leaderId
+    ? findXtworkLeaderById(execution.context.leaderId)
+    : leaderDesktopThreadId
+      ? findXtworkLeaderByDesktopThread(leaderDesktopThreadId)
+      : crewLeader;
+
+  if (leaderDesktopThreadId) {
+    if (!leader || leader.status !== "active" || leader.pinnedThreadId !== leaderDesktopThreadId) {
+      return {
+        allowed: false,
+        reason: "Plugin tools are disabled for unpinned or archived Navigator threads.",
+      };
+    }
+  }
+  if (crewThreadId) {
+    if (crewEntry !== undefined) {
+      if (
+        (crewEntry.crew.state !== "launching" && crewEntry.crew.state !== "running") ||
+        !crewEntry.leader ||
+        crewEntry.leader.status !== "active"
+      ) {
+        return {
+          allowed: false,
+          reason: "Plugin tools are disabled because the Crew run or Navigator is unavailable.",
+        };
+      }
+    } else if (!legacyCrewLeader || legacyCrewLeader.status !== "active") {
+      return {
+        allowed: false,
+        reason: "Plugin tools are disabled because the owning Navigator is unavailable.",
+      };
+    }
+  }
+  if (leader?.status === "archived") {
+    return {
+      allowed: false,
+      reason: "Plugin tools are disabled because the Navigator is archived.",
+    };
+  }
+  const exactRunPolicy = runId ? getXtworkRunPolicy(runId) : undefined;
+  const exactOrigin =
+    exactRunPolicy && exactRunPolicy.threadId === threadId
+      ? exactRunPolicy.triggerOrigin
+      : undefined;
+  const triggerOrigin: TriggerOrigin = execution
+    ? (exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound")
+    : crewThreadId || ancestor.kind !== "none"
+      ? (exactOrigin ?? "auto")
+      : leaderDesktopThreadId
+        ? runId !== undefined
+          ? (resolveXtworkRunTriggerOrigin(threadId, runId) ?? "auto")
+          : (resolveXtworkRunTriggerOrigin(threadId) ?? "desktop_user")
+        : (resolveXtworkRunTriggerOrigin(threadId, runId) ?? "desktop_user");
+  if (leader) {
+    if (
+      !isNavigatorPluginToolAllowed({
+        policy: leader.pluginToolPolicy,
+        capabilityTier: leader.capabilityTier,
+        triggerOrigin,
+        toolName,
+        readOnly,
+      })
+    ) {
+      return {
+        allowed: false,
+        reason: `Plugin tool "${toolName}" is not authorized for this Navigator.`,
+      };
+    }
+  }
+  return { allowed: true, triggerOrigin };
+});
 
 const buildCurrentTimeResult = (nowMs: number) => {
   const dt = DateTime.makeUnsafe(nowMs);
@@ -119,6 +347,7 @@ const requestOperationKey = (
 export const visibilityLayer = McpServer.visibility(
   Effect.gen(function* () {
     const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
+    const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
     const activeTools = getActivePluginTools(plugins);
     return ({ target }: McpServer.MiddlewareOptions) =>
       Effect.gen(function* () {
@@ -137,64 +366,16 @@ export const visibilityLayer = McpServer.visibility(
         );
         const threadId = invocation?.thread?.threadId;
         if (!threadId) return true;
-        const execution = invocation?.imExecution;
-        const protectedThread = isProtectedXtworkThread(threadId);
-        if (protectedThread && !execution) return false;
-        const leaderDesktop = !protectedThread && isLeaderDesktopThread(threadId);
-        const crewEntry =
-          !protectedThread && !leaderDesktop ? getXtworkCrewRunByThread(threadId) : undefined;
-        const legacyCrewLeader =
-          !protectedThread && !leaderDesktop && !crewEntry
-            ? findXtworkLeaderByCrewThread(threadId)
-            : undefined;
-        const isCrewThread =
-          !protectedThread &&
-          !leaderDesktop &&
-          (threadId.startsWith("xtwork-crew-") || crewEntry !== undefined || legacyCrewLeader !== undefined);
-        const crewLeader = crewEntry ? crewEntry.leader : legacyCrewLeader;
-        const leader = execution?.context.leaderId
-          ? findXtworkLeaderById(execution.context.leaderId)
-          : leaderDesktop
-            ? findXtworkLeaderByDesktopThread(threadId)
-            : crewLeader;
-        if (leaderDesktop) {
-          if (!leader || leader.status !== "active" || leader.pinnedThreadId !== threadId) {
-            return false;
-          }
-        }
-        if (isCrewThread) {
-          if (crewEntry !== undefined) {
-            if (
-              (crewEntry.crew.state !== "launching" && crewEntry.crew.state !== "running") ||
-              !crewEntry.leader ||
-              crewEntry.leader.status !== "active"
-            ) {
-              return false;
-            }
-          } else if (!legacyCrewLeader || legacyCrewLeader.status !== "active") {
-            return false;
-          }
-        }
-        if (!leader) return !protectedThread && !isCrewThread;
-        if (leader.status === "archived") return false;
-        const runId = invocation?.thread?.runId;
-        const exactRunPolicy = runId ? getXtworkRunPolicy(runId) : undefined;
-        const exactOrigin =
-          exactRunPolicy && exactRunPolicy.threadId === threadId ? exactRunPolicy.triggerOrigin : undefined;
-        const triggerOrigin = execution
-          ? (exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound")
-          : isCrewThread
-            ? (exactOrigin ?? "auto")
-            : runId !== undefined
-              ? (resolveXtworkRunTriggerOrigin(threadId, runId) ?? "auto")
-              : (resolveXtworkRunTriggerOrigin(threadId) ?? "desktop_user");
-        return isNavigatorPluginToolAllowed({
-          policy: leader.pluginToolPolicy,
-          capabilityTier: leader.capabilityTier,
-          triggerOrigin,
+        const policy = yield* resolvePluginCallerPolicy({
+          threadId,
+          runId: invocation?.thread?.runId,
+          subagent: invocation?.thread?.subagent,
+          execution: invocation?.imExecution,
+          projection,
           toolName: target,
           readOnly: isReadOnlyPluginTool(tool),
         });
+        return policy.allowed;
       });
   }),
   { global: true },
@@ -218,6 +399,7 @@ export const layer = Layer.effectDiscard(
 
     const im = Option.getOrUndefined(yield* Effect.serviceOption(XtworkIm));
     const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
+    const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
     const host = plugins?.host;
     if (plugins === undefined || host === undefined) return;
 
@@ -292,89 +474,6 @@ export const layer = Layer.effectDiscard(
                 return Effect.succeed(toolError("This plugin tool requires a local chat session."));
               }
               const execution = invocation?.imExecution;
-              if (isProtectedXtworkThread(thread.threadId) && !execution) {
-                return Effect.succeed(toolError("No active IM turn was found."));
-              }
-              const protectedThread = isProtectedXtworkThread(thread.threadId);
-              const leaderDesktop = !protectedThread && isLeaderDesktopThread(thread.threadId);
-              const crewEntry =
-                !protectedThread && !leaderDesktop ? getXtworkCrewRunByThread(thread.threadId) : undefined;
-              const legacyCrewLeader =
-                !protectedThread && !leaderDesktop && !crewEntry
-                  ? findXtworkLeaderByCrewThread(thread.threadId)
-                  : undefined;
-              const isCrewThread =
-                !protectedThread &&
-                !leaderDesktop &&
-                (thread.threadId.startsWith("xtwork-crew-") ||
-                  crewEntry !== undefined ||
-                  legacyCrewLeader !== undefined);
-              const crewLeader = crewEntry ? crewEntry.leader : legacyCrewLeader;
-              const leader = execution?.context.leaderId
-                ? findXtworkLeaderById(execution.context.leaderId)
-                : leaderDesktop
-                  ? findXtworkLeaderByDesktopThread(thread.threadId)
-                  : crewLeader;
-              if (leaderDesktop && (!leader || leader.status !== "active" || leader.pinnedThreadId !== thread.threadId)) {
-                return Effect.succeed(toolError("Plugin tools are disabled for unpinned or archived Navigator threads."));
-              }
-              if (isCrewThread) {
-                if (crewEntry !== undefined) {
-                  if (
-                    (crewEntry.crew.state !== "launching" && crewEntry.crew.state !== "running") ||
-                    !crewEntry.leader ||
-                    crewEntry.leader.status !== "active"
-                  ) {
-                    return Effect.succeed(
-                      toolError("Plugin tools are disabled because the Crew run or Navigator is unavailable."),
-                    );
-                  }
-                } else if (!legacyCrewLeader || legacyCrewLeader.status !== "active") {
-                  return Effect.succeed(
-                    toolError("Plugin tools are disabled because the owning Navigator is unavailable."),
-                  );
-                }
-              }
-              if (leader?.status === "archived") {
-                return Effect.succeed(toolError("Plugin tools are disabled because the Navigator is archived."));
-              }
-              if (leader) {
-                const exactRunPolicy = thread.runId ? getXtworkRunPolicy(thread.runId) : undefined;
-                const exactOrigin =
-                  exactRunPolicy && exactRunPolicy.threadId === thread.threadId
-                    ? exactRunPolicy.triggerOrigin
-                    : undefined;
-                const triggerOrigin = execution
-                  ? (exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound")
-                  : isCrewThread
-                    ? (exactOrigin ?? "auto")
-                    : thread.runId !== undefined
-                      ? (resolveXtworkRunTriggerOrigin(thread.threadId, thread.runId) ?? "auto")
-                      : (resolveXtworkRunTriggerOrigin(thread.threadId) ?? "desktop_user");
-                if (
-                  !isNavigatorPluginToolAllowed({
-                    policy: leader.pluginToolPolicy,
-                    capabilityTier: leader.capabilityTier,
-                    triggerOrigin,
-                    toolName: currentTool.name,
-                    readOnly,
-                  })
-                ) {
-                  return Effect.succeed(
-                    toolError(`Plugin tool "${currentTool.name}" is not authorized for this Navigator.`),
-                  );
-                }
-              }
-              const context = execution?.context ?? desktopContext;
-              const inputObject = isRecord(input) ? input : {};
-              const { scope: requestedScope, ...toolArgs } = inputObject;
-              const scope: CompanionScope =
-                scoped && requestedScope !== "private" ? context.companionScope : "private";
-              const needsApproval = pluginNeedsApproval(
-                context,
-                scope,
-                currentTool.confirm === true,
-              );
               const request = Context.getOrUndefined(
                 fiber.context,
                 HttpServerRequest.HttpServerRequest,
@@ -383,60 +482,100 @@ export const layer = Layer.effectDiscard(
                 pluginIdByTool.get(currentTool.name) ??
                 currentTool.name.split("__")[0] ??
                 currentTool.name;
-              return requestOperationKey(request, thread, currentTool.name).pipe(
-                Effect.flatMap((operationKey) =>
-                  Effect.tryPromise({
-                    try: async (signal) => {
-                      if (needsApproval) {
-                        if (isProtectedXtworkThread(thread.threadId) || execution !== undefined) {
-                          if (!im) throw new Error("Local approval is unavailable.");
-                          await im.approvals.require(
-                            execution ?? { turnId: thread.threadId, context },
+              return resolvePluginCallerPolicy({
+                threadId: thread.threadId,
+                runId: thread.runId,
+                subagent: thread.subagent,
+                execution,
+                projection,
+                toolName: currentTool.name,
+                readOnly,
+              }).pipe(
+                Effect.flatMap((policy) => {
+                  if (!policy.allowed) {
+                    return Effect.succeed(toolError(policy.reason));
+                  }
+                  const context = execution?.context ?? desktopContext;
+                  const effectiveContext =
+                    context.triggerOrigin === policy.triggerOrigin
+                      ? context
+                      : { ...context, triggerOrigin: policy.triggerOrigin };
+                  const effectiveExecution =
+                    execution === undefined
+                      ? undefined
+                      : effectiveContext === context
+                        ? execution
+                        : { ...execution, context: effectiveContext };
+                  const inputObject = isRecord(input) ? input : {};
+                  const { scope: requestedScope, ...toolArgs } = inputObject;
+                  const scope: CompanionScope =
+                    scoped && requestedScope !== "private" ? effectiveContext.companionScope : "private";
+                  const needsApproval = pluginNeedsApproval(
+                    effectiveContext,
+                    scope,
+                    currentTool.confirm === true,
+                  );
+                  return requestOperationKey(request, thread, currentTool.name).pipe(
+                    Effect.flatMap((operationKey) =>
+                      Effect.tryPromise({
+                        try: async (signal) => {
+                          if (needsApproval) {
+                            if (policy.triggerOrigin === "auto") {
+                              throw new Error(
+                                `Plugin tool "${currentTool.name}" requires interactive approval and is disabled during automated turns.`,
+                              );
+                            }
+                            if (isProtectedXtworkThread(thread.threadId) || effectiveExecution !== undefined) {
+                              if (!im) throw new Error("Local approval is unavailable.");
+                              await im.approvals.require(
+                                effectiveExecution ?? { turnId: thread.threadId, context: effectiveContext },
+                                currentTool.name,
+                                { input, scope },
+                                signal,
+                              );
+                            } else {
+                              await plugins.approvals.require(
+                                {
+                                  threadId: thread.threadId,
+                                  ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
+                                  pluginId,
+                                  toolName: currentTool.name,
+                                  input,
+                                },
+                                signal,
+                              );
+                            }
+                          }
+                          return host.invoke(
                             currentTool.name,
-                            { input, scope },
-                            signal,
-                          );
-                        } else {
-                          await plugins.approvals.require(
+                            (scoped ? toolArgs : input ?? {}) as typeof input & {},
                             {
                               threadId: thread.threadId,
-                              ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
-                              pluginId,
-                              toolName: currentTool.name,
-                              input,
+                              operationKey,
+                              ...(scoped ? { scope } : {}),
                             },
                             signal,
+                            needsApproval,
                           );
-                        }
-                      }
-                      return host.invoke(
-                        currentTool.name,
-                        (scoped ? toolArgs : input ?? {}) as typeof input & {},
-                        {
-                          threadId: thread.threadId,
-                          operationKey,
-                          ...(scoped ? { scope } : {}),
                         },
-                        signal,
-                        needsApproval,
-                      );
-                    },
-                    catch: pluginHostError,
-                  }),
-                ),
-                Effect.match({
-                  onFailure: (error) => toolError(error.message),
-                  onSuccess: (value) =>
-                    new McpSchema.CallToolResult({
-                      isError: false,
-                      content: [
-                        {
-                          type: "text",
-                          text: typeof value === "string" ? value : JSON.stringify(value),
-                        },
-                      ],
-                      ...(isRecord(value) ? { structuredContent: value } : {}),
+                        catch: pluginHostError,
+                      }),
+                    ),
+                    Effect.match({
+                      onFailure: (error) => toolError(error.message),
+                      onSuccess: (value) =>
+                        new McpSchema.CallToolResult({
+                          isError: false,
+                          content: [
+                            {
+                              type: "text",
+                              text: typeof value === "string" ? value : JSON.stringify(value),
+                            },
+                          ],
+                          ...(isRecord(value) ? { structuredContent: value } : {}),
+                        }),
                     }),
+                  );
                 }),
               );
             }),

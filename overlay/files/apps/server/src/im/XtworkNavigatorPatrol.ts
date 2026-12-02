@@ -331,6 +331,16 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       LIMIT ${Math.max(1, Math.min(limit, 100))}
     `.pipe(Effect.map((rows) => rows.map(rowToPatrolRun)));
 
+  const getPatrolRun = (runId: string) =>
+    sql<PatrolRunRow>`
+      SELECT run_id AS "runId", patrol_id AS "patrolId", leader_id AS "leaderId",
+        started_at AS "startedAt", finished_at AS "finishedAt", outcome,
+        tokens_avoided AS "tokensAvoided", fingerprint, summary, item_id AS "itemId"
+      FROM xtwork_navigator_patrol_runs
+      WHERE run_id = ${runId}
+      LIMIT 1
+    `.pipe(Effect.map(([row]) => rowToPatrolRun(row!)));
+
   const createPatrol = Effect.fnUntraced(function* (input: {
     readonly leaderId: string;
     readonly name: string;
@@ -731,7 +741,10 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         return {
           findings,
           error: errors.join("; "),
-          headline: `PR/CI 巡检执行失败：${errors.join("; ")}`,
+          headline:
+            findings.length > 0
+              ? `检测到 ${findings.length} 项 PR 或 CI 告警（部分仓库巡检失败：${errors.join("; ")}）`
+              : `PR/CI 巡检执行失败：${errors.join("; ")}`,
         };
       }
       return {
@@ -763,12 +776,19 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       }
     }
     const repoCommits: Array<Record<string, unknown>> = [];
+    const digestErrors: string[] = [];
     for (const proj of authorizedProjects) {
       if (!proj.workspaceRoot) continue;
-      const contained = yield* Effect.tryPromise(() =>
-        validateGitRepoContainment(proj.workspaceRoot),
-      ).pipe(Effect.orElseSucceed(() => false));
-      if (!contained) continue;
+      const repoInfo = yield* Effect.tryPromise(() =>
+        inspectGitRepoContainment(proj.workspaceRoot),
+      ).pipe(
+        Effect.orElseSucceed(() => ({ repoDetected: false, contained: false, isRepoRoot: false })),
+      );
+      if ("probeError" in repoInfo && repoInfo.probeError) {
+        digestErrors.push(`${proj.title}: ${repoInfo.probeError}`);
+        continue;
+      }
+      if (!repoInfo.contained) continue;
       const logRes = yield* Effect.tryPromise(() =>
         runCommand({
           command: "git",
@@ -776,8 +796,12 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           cwd: proj.workspaceRoot,
           timeoutMs: 5_000,
         }),
-      ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "", ok: false })));
-      if (logRes.ok && logRes.stdout.trim()) {
+      ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "git log execution failed", ok: false })));
+      if (!logRes.ok) {
+        digestErrors.push(`${proj.title}: ${logRes.stderr.trim() || "git log failed"}`);
+        continue;
+      }
+      if (logRes.stdout.trim()) {
         repoCommits.push({
           projectId: proj.id,
           projectTitle: proj.title,
@@ -789,6 +813,16 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       ...changedItems.map((i) => ({ kind: "item", id: i.id, title: i.title, status: i.status, updatedAt: i.updatedAt })),
       ...repoCommits,
     ];
+    if (digestErrors.length > 0) {
+      return {
+        findings,
+        error: digestErrors.join("; "),
+        headline:
+          findings.length > 0
+            ? `汇总 ${changedItems.length} 项事项变动与 ${repoCommits.length} 个仓库新提交（部分仓库失败：${digestErrors.join("; ")}）`
+            : `定时汇总巡检失败：${digestErrors.join("; ")}`,
+      };
+    }
     return {
       findings,
       headline:
@@ -831,12 +865,13 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
               ${runId}, ${patrol.id}, ${leaderId}, ${startedAt}, ${finishedAt}, 'skipped_paused', 1, ${patrol.lastFingerprint}, '领航员未激活，跳过巡检。', ${null}
             )
           `;
-          return (yield* listPatrolRuns(patrol.id, 1))[0]!;
+          return yield* getPatrolRun(runId);
         }
 
         const precheck = yield* runDeterministicPrecheck(patrol, leader, startedAt);
         const nextRunAt = patrol.enabled ? startedAt + patrol.intervalMinutes * 60_000 : null;
-        if ("error" in precheck && precheck.error) {
+        const precheckError = "error" in precheck && precheck.error ? precheck.error : undefined;
+        if (precheckError && precheck.findings.length === 0) {
           const finishedAt = Date.now();
           const runId = `prun-${randomUUID().slice(0, 10)}`;
           yield* sql`
@@ -852,11 +887,11 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
               ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, 'error', 1, ${patrol.lastFingerprint}, ${precheck.headline}, ${null}
             )
           `;
-          return (yield* listPatrolRuns(patrol.id, 1))[0]!;
+          return yield* getPatrolRun(runId);
         }
         const fingerprint = hashArgs({ kind: patrol.kind, findings: precheck.findings });
 
-        if (precheck.findings.length === 0 || (!options?.force && fingerprint === patrol.lastFingerprint)) {
+        if (precheck.findings.length === 0 || (!precheckError && !options?.force && fingerprint === patrol.lastFingerprint)) {
           const finishedAt = Date.now();
           const runId = `prun-${randomUUID().slice(0, 10)}`;
           const summary = precheck.findings.length === 0 ? precheck.headline : `${precheck.headline}（指纹未变化，零消耗跳过）`;
@@ -873,11 +908,11 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
               ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, 'silent_clean', 1, ${fingerprint}, ${summary}, ${null}
             )
           `;
-          return (yield* listPatrolRuns(patrol.id, 1))[0]!;
+          return yield* getPatrolRun(runId);
         }
 
         const detailSummary = `${precheck.headline}\n${JSON.stringify(precheck.findings.slice(0, 5), null, 2)}`;
-        const flagged = yield* deps.items
+        const flagRes = yield* deps.items
           .appendFlagEvent({
             leaderId: leader.id,
             title: `[巡检] ${patrol.name}`,
@@ -888,7 +923,27 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
             sourcePatrolId: patrol.id,
             mail: "owed",
           })
-          .pipe(Effect.orElseSucceed(() => undefined));
+          .pipe(Effect.result);
+        if (flagRes._tag === "Failure") {
+          const finishedAt = Date.now();
+          const runId = `prun-${randomUUID().slice(0, 10)}`;
+          const flagErr = flagRes.failure instanceof Error ? flagRes.failure.message : String(flagRes.failure);
+          const errSummary = `写入巡检事项失败，已保留旧指纹等待重试：${flagErr}`;
+          yield* sql`
+            UPDATE xtwork_navigator_patrols
+            SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt},
+              last_status = 'error', last_summary = ${errSummary}, updated_at = ${finishedAt}
+            WHERE id = ${patrol.id}
+          `;
+          yield* sql`
+            INSERT INTO xtwork_navigator_patrol_runs (
+              run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+            ) VALUES (
+              ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, 'error', 1, ${patrol.lastFingerprint}, ${errSummary}, ${null}
+            )
+          `;
+          return yield* getPatrolRun(runId);
+        }
 
         let outcome: PatrolOutcome = "flagged";
         let tokensAvoided = 1;
@@ -942,21 +997,23 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
 
         const finishedAt = Date.now();
         const runId = `prun-${randomUUID().slice(0, 10)}`;
-        const itemId = flagged?.item.id ?? null;
+        const itemId = flagRes.success?.item.id ?? null;
+        const recordedOutcome: PatrolOutcome = precheckError ? "error" : outcome;
+        const nextFingerprint = precheckError ? patrol.lastFingerprint : fingerprint;
         yield* sql`
           UPDATE xtwork_navigator_patrols
-          SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
-            last_status = ${outcome}, last_summary = ${precheck.headline}, updated_at = ${finishedAt}
+          SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${nextFingerprint},
+            last_status = ${recordedOutcome}, last_summary = ${precheck.headline}, updated_at = ${finishedAt}
           WHERE id = ${patrol.id}
         `;
         yield* sql`
           INSERT INTO xtwork_navigator_patrol_runs (
             run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
           ) VALUES (
-            ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, ${outcome}, ${tokensAvoided}, ${fingerprint}, ${precheck.headline}, ${itemId}
+            ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, ${recordedOutcome}, ${tokensAvoided}, ${nextFingerprint}, ${precheck.headline}, ${itemId}
           )
         `;
-        return (yield* listPatrolRuns(patrol.id, 1))[0]!;
+        return yield* getPatrolRun(runId);
       }),
     );
 

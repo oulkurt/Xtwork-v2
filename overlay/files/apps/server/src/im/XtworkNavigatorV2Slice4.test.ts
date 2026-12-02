@@ -1353,7 +1353,7 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
           getThreadRecords: (threadId: ThreadId) =>
             Effect.succeed({ runs: runsByThread.get(threadId as string) ?? [] }),
           dispatch: (cmd: Record<string, unknown>) => {
-            if (cmd.type === "run.interrupt") {
+            if (cmd.type === "run.interrupt" || cmd.type === "queued-run.cancel") {
               interruptedRunIds.push(String(cmd.runId));
               return Effect.succeed({ sequence: interruptedRunIds.length, storedEvents: [] });
             }
@@ -1969,6 +1969,568 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
       );
     } finally {
       await rm(tempHttpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-4 Slice 4 gaps: pre-dispatch revocation clears grant and hides confidential body, requestHandoff returns launching on contested lease, stopMember/setItemFrozen/cancel send queued-run.cancel, 90s reconcile handles transient vs ProjectionStoreThreadNotFoundError and cancelled/interrupted runs, startup backfill prefers getThreadShell projectId over mutated leader default, and HTTP 409 cancel tx failure returns 500", async () => {
+    const { ProjectionStoreThreadNotFoundError } = await import("../orchestration-v2/ProjectionStore.ts");
+    const { XtworkNavigatorHome } = await import("./XtworkNavigatorHome.ts");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE xtwork_squads (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL,
+          topology TEXT NOT NULL,
+          hub_leader_id TEXT NOT NULL,
+          max_hops INTEGER NOT NULL,
+          sequence INTEGER NOT NULL DEFAULT 0,
+          frozen_items_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'active',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`;
+        yield* sql`CREATE TABLE xtwork_squad_members (
+          squad_id TEXT NOT NULL,
+          leader_id TEXT NOT NULL,
+          role_label TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          stopped_through_sequence INTEGER NOT NULL DEFAULT 0,
+          frozen_items_json TEXT NOT NULL DEFAULT '[]',
+          joined_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (squad_id, leader_id)
+        )`;
+        yield* sql`CREATE TABLE xtwork_squad_handoffs (
+          handoff_id TEXT PRIMARY KEY,
+          squad_id TEXT NOT NULL,
+          squad_sequence INTEGER NOT NULL,
+          from_leader_id TEXT NOT NULL,
+          to_leader_id TEXT NOT NULL,
+          parent_handoff_id TEXT,
+          hop_count INTEGER NOT NULL DEFAULT 1,
+          item_id TEXT,
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          requested_action TEXT NOT NULL DEFAULT 'consult',
+          escalation_reasons_json TEXT NOT NULL DEFAULT '[]',
+          inquiry_id TEXT,
+          approval_grant TEXT NOT NULL DEFAULT 'direct',
+          approved_scope_hash TEXT,
+          state TEXT NOT NULL,
+          target_thread_id TEXT,
+          target_run_id TEXT,
+          lease_epoch INTEGER NOT NULL DEFAULT 0,
+          lease_expires_at INTEGER,
+          outcome TEXT,
+          last_error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`;
+
+        const leaders = yield* makeLeaderStore();
+        const hub = yield* leaders.ensureDefaultLeader();
+        yield* leaders.updateLeader(hub.id, {
+          pinnedThreadId: "xtwork-leader-default-r4s4",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          dispatchProjectIds: ["proj-r4-ok", "proj-r4-b", "proj-r4-c"],
+          capabilityTier: "scoped_dispatch",
+        });
+        const peer = yield* leaders.createLeader({
+          id: "leader-r4s4-peer",
+          name: "R4S4 Peer",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          dispatchProjectIds: ["proj-r4-ok", "proj-r4-b", "proj-r4-c"],
+          capabilityTier: "scoped_dispatch",
+        });
+        const peerUpdated = (yield* leaders.updateLeader(peer.id, {
+          pinnedThreadId: "xtwork-leader-r4s4-peer-p1",
+        }))!;
+        const peer2 = yield* leaders.createLeader({
+          id: "leader-r4s4-peer2",
+          name: "R4S4 Peer 2",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+          dispatchProjectIds: ["proj-r4-ok", "proj-r4-b", "proj-r4-c"],
+          capabilityTier: "scoped_dispatch",
+        });
+        const peer2Updated = (yield* leaders.updateLeader(peer2.id, {
+          pinnedThreadId: "xtwork-leader-r4s4-peer2-p1",
+        }))!;
+
+        const bfNow = Date.now();
+        yield* sql`
+          INSERT INTO xtwork_squads (
+            id, name, description, topology, hub_leader_id, max_hops, sequence, frozen_items_json, status, created_at, updated_at
+          ) VALUES ('sq-r4s4', 'Round4 Squad', '', 'bounded_handoff', ${hub.id}, 1, 1, '[]', 'active', ${bfNow}, ${bfNow})
+        `;
+        yield* sql`
+          INSERT INTO xtwork_squad_members (squad_id, leader_id, role_label, status, stopped_through_sequence, frozen_items_json, joined_at, updated_at)
+          VALUES
+            ('sq-r4s4', ${hub.id}, 'hub', 'active', 0, '[]', ${bfNow}, ${bfNow}),
+            ('sq-r4s4', ${peerUpdated.id}, 'member', 'active', 0, '[]', ${bfNow}, ${bfNow}),
+            ('sq-r4s4', ${peer2Updated.id}, 'member', 'active', 0, '[]', ${bfNow}, ${bfNow})
+        `;
+        yield* sql`
+          INSERT INTO xtwork_squad_handoffs (
+            handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+            parent_handoff_id, hop_count, item_id, title, message,
+            requested_action, escalation_reasons_json, inquiry_id, approval_grant, approved_scope_hash,
+            state, target_thread_id, target_run_id, lease_epoch, lease_expires_at,
+            outcome, last_error, created_at, updated_at
+          ) VALUES (
+            'sqh-legacy-shell-backfill', 'sq-r4s4', 1, ${hub.id}, ${peerUpdated.id},
+            NULL, 1, NULL, 'Backfill Thread Shell Priority', 'Prefer projection thread shell',
+            'consult', '[]', NULL, 'direct', NULL,
+            'running', 'thread-legacy-shell-backfill', 'run-legacy-bf', 1, NULL,
+            NULL, NULL, ${bfNow}, ${bfNow}
+          )
+        `;
+
+        const items = yield* makeNavigatorItemsStore();
+        const inquiries = yield* makeNavigatorInquiriesStore();
+
+        const recordsMode = new Map<
+          string,
+          | { readonly kind: "runs"; readonly runs: Array<{ id: RunId; status: string }> }
+          | { readonly kind: "transient"; readonly msg: string }
+          | { readonly kind: "not_found" }
+        >();
+        const dispatchedCmds: Array<Record<string, unknown>> = [];
+        let runSeq = 0;
+        let revokeTitleOnPreDispatch: string | null = null;
+        let stealLeaseTitleOnPreDispatch: string | null = null;
+
+        const wrappedLeaders = {
+          ...leaders,
+          persistPolicyBeforeLaunch: (input: Parameters<typeof leaders.persistPolicyBeforeLaunch>[0]) =>
+            Effect.gen(function* () {
+              yield* leaders.persistPolicyBeforeLaunch(input);
+              if (revokeTitleOnPreDispatch) {
+                const targetTitle = revokeTitleOnPreDispatch;
+                const rows = yield* sql<{ readonly handoffId: string }>`
+                  SELECT handoff_id AS "handoffId"
+                  FROM xtwork_squad_handoffs
+                  WHERE title = ${targetTitle} AND state = 'launching'
+                  LIMIT 1
+                `;
+                if (rows.length > 0) {
+                  revokeTitleOnPreDispatch = null;
+                  yield* leaders.updateLeader(hub.id, { dispatchProjectIds: [] });
+                }
+              }
+              if (stealLeaseTitleOnPreDispatch) {
+                const targetTitle = stealLeaseTitleOnPreDispatch;
+                const rows = yield* sql<{ readonly handoffId: string }>`
+                  SELECT handoff_id AS "handoffId"
+                  FROM xtwork_squad_handoffs
+                  WHERE title = ${targetTitle} AND state = 'launching'
+                  LIMIT 1
+                `;
+                if (rows.length > 0) {
+                  stealLeaseTitleOnPreDispatch = null;
+                  yield* sql`
+                    UPDATE xtwork_squad_handoffs
+                    SET lease_epoch = lease_epoch + 1,
+                        lease_expires_at = ${Date.now() + 60_000},
+                        updated_at = ${Date.now()}
+                    WHERE handoff_id = ${rows[0]!.handoffId}
+                  `;
+                }
+              }
+            }),
+        } as typeof leaders;
+
+        const sharedOrch = {
+          getThreadShell: (tid: ThreadId) =>
+            tid === ThreadId.make("thread-legacy-shell-backfill")
+              ? Effect.succeed({
+                  id: tid,
+                  projectId: ProjectId.make("proj-shell-exact"),
+                  deletedAt: null,
+                  archivedAt: null,
+                })
+              : Effect.succeed(null),
+          getThreadRecords: (tid: ThreadId) => {
+            const mode = recordsMode.get(tid as string);
+            if (!mode || mode.kind === "runs") {
+              return Effect.succeed({ runs: mode?.runs ?? [] });
+            }
+            if (mode.kind === "transient") {
+              return Effect.fail(new Error(mode.msg));
+            }
+            return Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: tid }));
+          },
+          dispatch: (cmd: Record<string, unknown>) => {
+            dispatchedCmds.push(cmd);
+            if (cmd.type === "run.interrupt" || cmd.type === "queued-run.cancel") {
+              return Effect.succeed({ sequence: dispatchedCmds.length, storedEvents: [] });
+            }
+            runSeq += 1;
+            return Effect.succeed({
+              sequence: dispatchedCmds.length,
+              storedEvents: [{ event: { type: "run.created", payload: { id: RunId.make(`run-r4s4-${runSeq}`) } } }],
+            });
+          },
+        } as never;
+
+        const projection = {
+          getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: [] }),
+          getThreadShell: (tid: ThreadId) =>
+            tid === ThreadId.make("thread-legacy-shell-backfill")
+              ? Effect.succeed({
+                  id: tid,
+                  projectId: ProjectId.make("proj-shell-exact"),
+                  deletedAt: null,
+                  archivedAt: null,
+                })
+              : Effect.succeed(null),
+        } as never;
+
+        const crewScheduler = yield* makeCrewScheduler({
+          leaders: wrappedLeaders,
+          items,
+          inquiries,
+          orchestrator: sharedOrch,
+          projection,
+        });
+        const squads = yield* makeSquadStore({
+          leaders: wrappedLeaders,
+          items,
+          inquiries,
+          crewScheduler,
+          orchestrator: sharedOrch,
+          projection,
+        });
+
+        const backfilledRow = yield* squads.getHandoff("sqh-legacy-shell-backfill");
+        expect(backfilledRow?.effectiveProjectId).toBe("proj-shell-exact");
+        yield* sql`
+          UPDATE xtwork_squad_handoffs
+          SET state = 'completed', target_run_id = NULL, lease_expires_at = NULL
+          WHERE handoff_id = 'sqh-legacy-shell-backfill'
+        `;
+
+        revokeTitleOnPreDispatch = "Confidential PreDispatch Secret";
+        const secretBody = "Super confidential message that must stay hidden when revoked before dispatch";
+        const callsBeforePreRevoke = dispatchedCmds.length;
+        const preRevoked = yield* squads.requestHandoff({
+          squadId: "sq-r4s4",
+          fromLeaderId: hub.id,
+          toLeaderId: peerUpdated.id,
+          projectId: "proj-r4-ok",
+          title: "Confidential PreDispatch Secret",
+          message: secretBody,
+          callerOrigin: "desktop_user",
+        });
+        expect(preRevoked.status).toBe("cancelled");
+        expect(preRevoked.handoff.approvalGrant).toBe("none");
+        expect(preRevoked.handoff.targetThreadId).toBeNull();
+        expect(dispatchedCmds.length).toBe(callsBeforePreRevoke);
+
+        const patrols = yield* makeNavigatorPatrolService({ leaders, items });
+        const mcpRuntime = {
+          leaders,
+          items,
+          inquiries,
+          home: new XtworkNavigatorHome(tmpdir()),
+          crewScheduler,
+          patrols,
+          squads,
+        };
+        const freezeItem = (yield* items.createItem({
+          leaderId: hub.id,
+          title: "Freeze Item R4",
+          doneMeans: "Done",
+        })).item;
+        for (const [toolName, args] of [
+          ["navigator__squads_list", {}],
+          ["navigator__squad_get", { squadId: "sq-r4s4" }],
+          ["navigator__squad_freeze_item", { squadId: "sq-r4s4", itemId: freezeItem.id, frozen: true }],
+          ["navigator__squad_stop_member", { squadId: "sq-r4s4", targetLeaderId: peerUpdated.id }],
+        ] as const) {
+          const mcpOut = yield* runNavigatorTool(
+            mcpRuntime,
+            { threadId: peerUpdated.pinnedThreadId!, triggerOrigin: "desktop_user", leaderId: peerUpdated.id },
+            toolName,
+            args,
+          );
+          expect(mcpOut.isError).not.toBe(true);
+          expect(JSON.stringify(mcpOut)).not.toContain("Confidential PreDispatch Secret");
+          expect(JSON.stringify(mcpOut)).not.toContain(secretBody);
+        }
+
+        yield* sql`
+          UPDATE xtwork_squad_members
+          SET status = 'active', stopped_through_sequence = 0, updated_at = ${Date.now()}
+          WHERE squad_id = 'sq-r4s4'
+        `;
+        yield* leaders.updateLeader(hub.id, { dispatchProjectIds: ["proj-r4-ok", "proj-r4-b", "proj-r4-c"] });
+
+        stealLeaseTitleOnPreDispatch = "Contested Launching Lease";
+        const leaseOut = yield* squads.requestHandoff({
+          squadId: "sq-r4s4",
+          fromLeaderId: hub.id,
+          toLeaderId: peerUpdated.id,
+          projectId: "proj-r4-b",
+          title: "Contested Launching Lease",
+          message: "Lease stolen so state stays launching",
+          callerOrigin: "desktop_user",
+        });
+        expect(leaseOut.status).toBe("launching");
+        expect(leaseOut.handoff.state).toBe("launching");
+        yield* squads.cancelHandoff(leaseOut.handoff.handoffId);
+
+        const queuedCancelTarget = yield* squads.requestHandoff({
+          squadId: "sq-r4s4",
+          fromLeaderId: hub.id,
+          toLeaderId: peerUpdated.id,
+          projectId: "proj-r4-ok",
+          title: "Queued Run Interrupt Check",
+          message: "Cancel queued run properly",
+          callerOrigin: "desktop_user",
+        });
+        expect(queuedCancelTarget.status).toBe("launched");
+        recordsMode.set(peerUpdated.pinnedThreadId!, {
+          kind: "runs",
+          runs: [{ id: RunId.make(queuedCancelTarget.handoff.targetRunId!), status: "queued" }],
+        });
+        yield* squads.cancelHandoff(queuedCancelTarget.handoff.handoffId);
+        expect(
+          dispatchedCmds.some(
+            (cmd) =>
+              cmd.type === "queued-run.cancel" &&
+              cmd.threadId === peerUpdated.pinnedThreadId &&
+              cmd.runId === queuedCancelTarget.handoff.targetRunId,
+          ),
+        ).toBe(true);
+
+        const stopQueuedH = yield* squads.requestHandoff({
+          squadId: "sq-r4s4",
+          fromLeaderId: hub.id,
+          toLeaderId: peerUpdated.id,
+          projectId: "proj-r4-ok",
+          title: "StopMember Queued Cancel",
+          message: "stopMember sends queued-run.cancel",
+          callerOrigin: "desktop_user",
+        });
+        recordsMode.set(peerUpdated.pinnedThreadId!, {
+          kind: "runs",
+          runs: [{ id: RunId.make(stopQueuedH.handoff.targetRunId!), status: "queued" }],
+        });
+        yield* squads.stopMember({
+          squadId: "sq-r4s4",
+          leaderId: peerUpdated.id,
+        });
+        expect(
+          dispatchedCmds.some(
+            (cmd) =>
+              cmd.type === "queued-run.cancel" &&
+              cmd.threadId === peerUpdated.pinnedThreadId &&
+              cmd.runId === stopQueuedH.handoff.targetRunId,
+          ),
+        ).toBe(true);
+
+        yield* sql`
+          UPDATE xtwork_squad_members
+          SET status = 'active', stopped_through_sequence = 0, updated_at = ${Date.now()}
+          WHERE squad_id = 'sq-r4s4' AND leader_id = ${peerUpdated.id}
+        `;
+        const freezeItemH = (yield* items.createItem({
+          leaderId: hub.id,
+          title: "Freeze Interrupt Item",
+          doneMeans: "Check freeze interrupt",
+        })).item;
+        const freezeQueuedH = yield* squads.requestHandoff({
+          squadId: "sq-r4s4",
+          fromLeaderId: hub.id,
+          toLeaderId: peer2Updated.id,
+          itemId: freezeItemH.id,
+          projectId: "proj-r4-b",
+          title: "FreezeItem Queued Cancel",
+          message: "setItemFrozen sends queued-run.cancel",
+          callerOrigin: "desktop_user",
+        });
+        recordsMode.set(peer2Updated.pinnedThreadId!, {
+          kind: "runs",
+          runs: [{ id: RunId.make(freezeQueuedH.handoff.targetRunId!), status: "queued" }],
+        });
+        yield* squads.setItemFrozen({
+          squadId: "sq-r4s4",
+          leaderId: peer2Updated.id,
+          itemId: freezeItemH.id,
+          frozen: true,
+        });
+        expect(
+          dispatchedCmds.some(
+            (cmd) =>
+              cmd.type === "queued-run.cancel" &&
+              cmd.threadId === peer2Updated.pinnedThreadId &&
+              cmd.runId === freezeQueuedH.handoff.targetRunId,
+          ),
+        ).toBe(true);
+
+        const graceH = yield* squads.requestHandoff({
+          squadId: "sq-r4s4",
+          fromLeaderId: hub.id,
+          toLeaderId: peerUpdated.id,
+          projectId: "proj-r4-c",
+          title: "Grace Reconcile R4",
+          message: "Transient vs ProjectionStoreThreadNotFoundError",
+          callerOrigin: "desktop_user",
+        });
+        expect(graceH.status).toBe("launched");
+
+        recordsMode.set(peerUpdated.pinnedThreadId!, { kind: "transient", msg: "temporary sqlite error" });
+        yield* squads.reconcileHandoffs(graceH.handoff.updatedAt + 95_000);
+        expect((yield* squads.getHandoff(graceH.handoff.handoffId))?.state).toBe("running");
+
+        recordsMode.set(peerUpdated.pinnedThreadId!, { kind: "not_found" });
+        yield* squads.reconcileHandoffs(graceH.handoff.updatedAt + 96_000);
+        expect((yield* squads.getHandoff(graceH.handoff.handoffId))?.state).toBe("failed");
+
+        const termCancelH = yield* squads.requestHandoff({
+          squadId: "sq-r4s4",
+          fromLeaderId: hub.id,
+          toLeaderId: peerUpdated.id,
+          projectId: "proj-r4-c",
+          title: "Terminal Cancelled Handoff",
+          message: "Map cancelled",
+          callerOrigin: "desktop_user",
+        });
+        recordsMode.set(peerUpdated.pinnedThreadId!, {
+          kind: "runs",
+          runs: [{ id: RunId.make(termCancelH.handoff.targetRunId!), status: "cancelled" }],
+        });
+        yield* squads.reconcileHandoffs(Date.now());
+        expect((yield* squads.getHandoff(termCancelH.handoff.handoffId))?.state).toBe("cancelled");
+
+        const termIntH = yield* squads.requestHandoff({
+          squadId: "sq-r4s4",
+          fromLeaderId: hub.id,
+          toLeaderId: peer2Updated.id,
+          projectId: "proj-r4-c",
+          title: "Terminal Interrupted Handoff",
+          message: "Map interrupted",
+          callerOrigin: "desktop_user",
+        });
+        recordsMode.set(peer2Updated.pinnedThreadId!, {
+          kind: "runs",
+          runs: [{ id: RunId.make(termIntH.handoff.targetRunId!), status: "interrupted" }],
+        });
+        yield* squads.reconcileHandoffs(Date.now());
+        expect((yield* squads.getHandoff(termIntH.handoff.handoffId))?.state).toBe("cancelled");
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+
+    const tempHttp409Dir = await mkdtemp(join(tmpdir(), "xtwork-slice4-r4-http-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const depsLayer = Layer.mergeAll(
+            Layer.succeed(SqlClient.SqlClient, sql),
+            Layer.succeed(ServerConfig, { stateDir: tempHttp409Dir } as never),
+            Layer.succeed(OrchestratorV2, {
+              getThreadShell: () => Effect.succeed(null),
+              getThreadRecords: () => Effect.succeed({ runs: [] }),
+              dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+            } as never),
+            Layer.succeed(ProjectStoreV2, {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-h1"), title: "H1" } as never,
+                  { id: ProjectId.make("proj-h2"), title: "H2" } as never,
+                ]),
+              getShell: (id: ProjectId) => Effect.succeed(Option.some({ id, title: id } as never)),
+            } as never),
+          );
+          const serviceLayer = xtworkImLayer.pipe(Layer.provide(depsLayer));
+          const desktopApp = Layer.mergeAll(xtworkImRoute, HttpPlatform.layer, Etag.layerWeak).pipe(
+            Layer.provideMerge(serviceLayer),
+            Layer.provideMerge(makeDynamicAuthLayer(() => "desktop-bootstrap")),
+            Layer.provideMerge(NodeServices.layer),
+          );
+          const { handler, dispose } = HttpRouter.toWebHandler(desktopApp as never, { disableLogger: true });
+          const callHttp = async (method: string, path: string, body?: Record<string, unknown>) => {
+            const res = await handler(
+              new Request(`http://localhost/api/xtwork/im/${path}`, {
+                method,
+                headers: {
+                  authorization: "Bearer test-token",
+                  ...(body ? { "content-type": "application/json" } : {}),
+                },
+                ...(body ? { body: JSON.stringify(body) } : {}),
+              }),
+            );
+            return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+          };
+          try {
+            yield* Effect.promise(() => callHttp("GET", "leaders"));
+            const runtime = getActiveNavigatorControlPlaneRuntime()!;
+            const hub = (yield* runtime.leaders.updateLeader("leader-default", {
+              pinnedThreadId: "xtwork-leader-default-http-r4s4",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+              capabilityTier: "scoped_dispatch",
+              dispatchProjectIds: ["proj-h1"],
+              pluginToolPolicy: { mode: "none" },
+            }))!;
+            const peer = yield* runtime.leaders.createLeader({
+              id: "leader-http-r4s4-peer",
+              name: "HTTP Peer R4",
+              awarenessScope: { kind: "all_local", projectIds: [] },
+              capabilityTier: "scoped_dispatch",
+              dispatchProjectIds: ["proj-h1"],
+              pluginToolPolicy: { mode: "none" },
+            });
+            const updatedPeer = (yield* runtime.leaders.updateLeader(peer.id, {
+              pinnedThreadId: "xtwork-leader-http-r4s4-peer-p1",
+            }))!;
+            const sq = yield* runtime.squads!.createSquad({
+              id: "sq-http-409-tx-fail",
+              name: "HTTP 409 Cancel Fail Squad",
+              hubLeaderId: hub.id,
+              memberLeaderIds: [updatedPeer.id],
+            });
+            const esc = yield* runtime.squads!.requestHandoff({
+              squadId: sq.id,
+              fromLeaderId: hub.id,
+              toLeaderId: updatedPeer.id,
+              projectId: "proj-h2",
+              requestedAction: "dispatch",
+              title: "Trigger HTTP 500 On 409 Cancel Fail",
+              message: "Surface DB cancel error instead of swallowing via Effect.ignore",
+              callerOrigin: "desktop_user",
+            });
+            expect(esc.status).toBe("pending_approval");
+            yield* runtime.leaders.updateLeader(hub.id, {
+              dispatchProjectIds: ["proj-h1", "proj-drifted-r4"],
+            });
+            yield* sql`
+              CREATE TRIGGER abort_handoff_cancel_on_409
+              BEFORE UPDATE ON xtwork_navigator_inquiries
+              WHEN NEW.status = 'cancelled'
+              BEGIN
+                SELECT RAISE(ABORT, 'forced cancel tx failure');
+              END;
+            `;
+            const failRes = yield* Effect.promise(() =>
+              callHttp("POST", `leaders/${hub.id}/inquiries/${esc.inquiry!.id}/decide`, {
+                expectedPayloadHash: esc.inquiry!.payloadHash,
+                decision: "accepted",
+              }),
+            );
+            expect(failRes.status).toBe(500);
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+            setActiveNavigatorControlPlaneRuntime(undefined);
+            yield* Effect.promise(() => dispose());
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempHttp409Dir, { recursive: true, force: true });
     }
   });
 });

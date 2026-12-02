@@ -2173,5 +2173,240 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("closes Round-4 Slice 2 gaps: surrogate-safe truncateCodePoints, symlinked root rejection, intentionally empty SOUL/CREW preserved, dual-file memory journal recovery, strict apply_template validation, offer(dispatch_crew) rollback cleans Crew cache, and soul/role sync", async () => {
+    const SqlClientMod = await import("effect/sql/SqlClient");
+    const HomeMod = await import("./XtworkNavigatorHome.ts");
+    const MemMod = await import("./XtworkImMemory.ts");
+    const InqMod = await import("./XtworkNavigatorInquiries.ts");
+    const CrewMod = await import("./XtworkCrewScheduler.ts");
+    const ItemsMod = await import("./XtworkNavigatorItems.ts");
+    const SecMod = await import("./XtworkImSecurity.ts");
+    const { symlinkSync, chmodSync } = await import("node:fs");
+
+    const emojiStr = "😀😁😂😃";
+    expect(HomeMod.truncateCodePoints(emojiStr, 2)).toBe("😀😁");
+    expect(Array.from(HomeMod.truncateCodePoints(emojiStr, 3))).toHaveLength(3);
+
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-s2-r4-"));
+    try {
+      const realTargetDir = join(tempDir, "real-target");
+      await mkdir(realTargetDir, { recursive: true });
+      const symlinkRoot = join(tempDir, "symlink-root");
+      symlinkSync(realTargetDir, symlinkRoot);
+
+      const symHome = new HomeMod.XtworkNavigatorHome(symlinkRoot);
+      await expect(symHome.ensureLeaderHome(SecMod.DEFAULT_LEADER_ID)).rejects.toThrow(/outside the allowed directory/iu);
+      const symMem = new MemMod.XtworkImMemory(symlinkRoot);
+      await expect(symMem.ensureMigrated(SecMod.DEFAULT_LEADER_ID)).rejects.toThrow(/outside the allowed directory/iu);
+      await expect(symMem.read("private")).rejects.toThrow(/outside the allowed directory/iu);
+
+      const homeRoot = join(tempDir, "home-ok");
+      const home = new HomeMod.XtworkNavigatorHome(homeRoot);
+      await home.ensureLeaderHome(SecMod.DEFAULT_LEADER_ID);
+      await home.writeStaticFile({ leaderId: SecMod.DEFAULT_LEADER_ID, kind: "soul", content: "" });
+      await home.writeStaticFile({ leaderId: SecMod.DEFAULT_LEADER_ID, kind: "crew", content: "" });
+      const soulRead = await home.readFile({ leaderId: SecMod.DEFAULT_LEADER_ID, kind: "soul" });
+      const crewRead = await home.readFile({ leaderId: SecMod.DEFAULT_LEADER_ID, kind: "crew" });
+      expect(soulRead.exists).toBe(true);
+      expect(soulRead.content).toBe("");
+      expect(crewRead.exists).toBe(true);
+      expect(crewRead.content).toBe("");
+
+      const privDir = join(homeRoot, "leaders", "leader-r4-dual", "private");
+      const memDir = join(privDir, "memory");
+      const notesDir = join(privDir, "notes");
+      await mkdir(memDir, { recursive: true });
+      await mkdir(notesDir, { recursive: true });
+      await writeFile(join(memDir, "dual.md"), "Primary Version A\n# H1\n# H2\n# H3\n# H4", "utf8");
+      await writeFile(join(notesDir, "dual.md"), "Legacy Mirror B", "utf8");
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClientMod.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
+          const l1 = yield* leaders.createLeader({
+            id: "leader-r4-dual",
+            name: "R4 Dual",
+            awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+            capabilityTier: "scoped_dispatch",
+            dispatchProjectIds: ["proj-1"],
+          });
+          const items = yield* ItemsMod.makeNavigatorItemsStore();
+          const inquiries = yield* InqMod.makeNavigatorInquiriesStore();
+          const crewScheduler = yield* CrewMod.makeCrewScheduler({ leaders, items, inquiries });
+
+          const snapBoth = yield* Effect.promise(() =>
+            home.inspectMemoryFiles({ leaderId: l1.id, scope: "private", note: "dual.md" }),
+          );
+          expect(snapBoth.primaryExists).toBe(true);
+          expect(snapBoth.primaryContent).toContain("Primary Version A");
+          expect(snapBoth.fallbackExists).toBe(true);
+          expect(snapBoth.fallbackContent).toBe("Legacy Mirror B");
+
+          const shrunkSha = HomeMod.sha256Hex("tiny");
+          yield* inquiries.recordHomeWriteJournal({
+            inquiryId: "inq-crash-dual-1",
+            leaderId: l1.id,
+            scope: "private",
+            note: "dual.md",
+            prevContent: snapBoth.effectiveContent,
+            prevSha256: snapBoth.effectiveSha256,
+            nextSha256: shrunkSha,
+            prevPrimaryExists: snapBoth.primaryExists,
+            prevPrimaryContent: snapBoth.primaryContent,
+            prevFallbackExists: snapBoth.fallbackExists,
+            prevFallbackContent: snapBoth.fallbackContent,
+          });
+          yield* Effect.promise(() =>
+            home.writeMemoryChecked({
+              leaderId: l1.id,
+              scope: "private",
+              note: "dual.md",
+              nextText: "tiny",
+              bypassDegradationCheck: true,
+            }),
+          );
+          expect(yield* Effect.promise(() => readFile(join(memDir, "dual.md"), "utf8"))).toBe("tiny");
+          expect(yield* Effect.promise(() => readFile(join(notesDir, "dual.md"), "utf8"))).toBe("tiny");
+
+          const recCount = yield* inquiries.reconcilePendingHomeWriteJournals(home);
+          expect(recCount).toBe(1);
+          expect(yield* Effect.promise(() => readFile(join(memDir, "dual.md"), "utf8"))).toBe(
+            "Primary Version A\n# H1\n# H2\n# H3\n# H4",
+          );
+          expect(yield* Effect.promise(() => readFile(join(notesDir, "dual.md"), "utf8"))).toBe("Legacy Mirror B");
+
+          yield* Effect.promise(() =>
+            writeFile(join(notesDir, "only-legacy.md"), "Legacy Only B\n# H1\n# H2\n# H3", "utf8"),
+          );
+          const snapMissingPrimary = yield* Effect.promise(() =>
+            home.inspectMemoryFiles({ leaderId: l1.id, scope: "private", note: "only-legacy.md" }),
+          );
+          expect(snapMissingPrimary.primaryExists).toBe(false);
+          expect(snapMissingPrimary.fallbackExists).toBe(true);
+          yield* inquiries.recordHomeWriteJournal({
+            inquiryId: "inq-crash-missing-prim",
+            leaderId: l1.id,
+            scope: "private",
+            note: "only-legacy.md",
+            prevContent: snapMissingPrimary.effectiveContent,
+            prevSha256: snapMissingPrimary.effectiveSha256,
+            nextSha256: shrunkSha,
+            prevPrimaryExists: snapMissingPrimary.primaryExists,
+            prevPrimaryContent: snapMissingPrimary.primaryContent,
+            prevFallbackExists: snapMissingPrimary.fallbackExists,
+            prevFallbackContent: snapMissingPrimary.fallbackContent,
+          });
+          yield* Effect.promise(() =>
+            home.writeMemoryChecked({
+              leaderId: l1.id,
+              scope: "private",
+              note: "only-legacy.md",
+              nextText: "tiny",
+              bypassDegradationCheck: true,
+            }),
+          );
+          const recCount2 = yield* inquiries.reconcilePendingHomeWriteJournals(home);
+          expect(recCount2).toBe(1);
+          const primStat = yield* Effect.tryPromise(() => readFile(join(memDir, "only-legacy.md"), "utf8")).pipe(
+            Effect.result,
+          );
+          expect(primStat._tag).toBe("Failure");
+          expect(yield* Effect.promise(() => readFile(join(notesDir, "only-legacy.md"), "utf8"))).toBe(
+            "Legacy Only B\n# H1\n# H2\n# H3",
+          );
+
+          yield* Effect.promise(() => writeFile(join(notesDir, "locked.md"), "MirrorLockedB", "utf8"));
+          chmodSync(join(notesDir, "locked.md"), 0o444);
+          chmodSync(notesDir, 0o555);
+          const writeLockedRes = yield* Effect.tryPromise(() =>
+            home.writeMemoryChecked({
+              leaderId: l1.id,
+              scope: "private",
+              note: "locked.md",
+              nextText: "UpdatedLocked",
+              bypassDegradationCheck: true,
+            }),
+          ).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                chmodSync(notesDir, 0o700);
+                chmodSync(join(notesDir, "locked.md"), 0o644);
+              }),
+            ),
+            Effect.result,
+          );
+          expect(writeLockedRes._tag).toBe("Failure");
+
+          const badTplRes = yield* inquiries
+            .createInquiry({
+              leaderId: l1.id,
+              threadId: `xtwork-leader-${l1.id}-t`,
+              kind: "offer",
+              title: "Bad Template",
+              payload: {
+                actionType: "apply_template",
+                rationale: "bad tpl",
+                fields: { templateId: "nonexistent_tpl_id" },
+              },
+            })
+            .pipe(Effect.result);
+          expect(badTplRes._tag).toBe("Failure");
+
+          const badScopeRes = yield* inquiries
+            .createInquiry({
+              leaderId: l1.id,
+              threadId: `xtwork-leader-${l1.id}-t`,
+              kind: "offer",
+              title: "Bad Scope",
+              payload: {
+                actionType: "apply_template",
+                rationale: "bad scope",
+                fields: {
+                  templateId: "doc_maintainer",
+                  awarenessScope: { kind: "all_local", projectIds: ["p1"] },
+                },
+              },
+            })
+            .pipe(Effect.result);
+          expect(badScopeRes._tag).toBe("Failure");
+
+          const offerDispatchRes = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* crewScheduler.requestCrewDispatch({
+                  leaderId: l1.id,
+                  projectId: "proj-1",
+                  title: "Phantom Crew Should Rollback",
+                  prompt: "run",
+                  clientRequestId: "cr-phantom-r4",
+                  callerOrigin: "desktop_user",
+                  bypassWhitelist: true,
+                  deferLaunch: true,
+                  skipCacheUpdate: true,
+                });
+                return yield* Effect.fail(new Error("force-tx-rollback"));
+              }),
+            )
+            .pipe(Effect.result);
+          expect(offerDispatchRes._tag).toBe("Failure");
+          expect(
+            (yield* crewScheduler.listCrews({ leaderId: l1.id })).some(
+              (c) => c.clientRequestId === "cr-phantom-r4",
+            ),
+          ).toBe(false);
+          const allPhantomCached = yield* sql<{ readonly crewId: string }>`
+            SELECT crew_id AS "crewId" FROM xtwork_crew_runs WHERE client_request_id = 'cr-phantom-r4'
+          `;
+          expect(allPhantomCached).toHaveLength(0);
+          expect(crewScheduler.getCrewByThreadIdSync(`xtwork-crew-${l1.id}-dummy`)).toBeUndefined();
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 

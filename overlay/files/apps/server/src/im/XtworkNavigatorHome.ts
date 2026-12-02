@@ -40,6 +40,18 @@ export type CheckedMemoryWriteResult =
   | { readonly status: "needs_approval"; readonly relativePath: string; readonly report: MemoryDegradationReport }
   | { readonly status: "conflict"; readonly code: "sha256_mismatch"; readonly actualSha256: string };
 
+export interface MemoryFilesSnapshot {
+  readonly primaryExists: boolean;
+  readonly primaryContent: string | null;
+  readonly primarySha256: string | null;
+  readonly fallbackExists: boolean;
+  readonly fallbackContent: string | null;
+  readonly fallbackSha256: string | null;
+  readonly effectiveContent: string;
+  readonly effectiveSha256: string;
+  readonly relativePath: string;
+}
+
 export interface NavigatorHomeSnapshot {
   readonly leaderId: string;
   readonly rootDir: string;
@@ -187,13 +199,9 @@ async function copyMissingNotesDir(srcDir: string, dstDir: string): Promise<void
 
 export function truncateCodePoints(text: string, maxChars: number): string {
   if (maxChars <= 0) return "";
-  if (text.length <= maxChars) return text;
-  let end = maxChars;
-  const code = text.charCodeAt(end - 1);
-  if (code >= 0xd800 && code <= 0xdbff) {
-    end -= 1;
-  }
-  return text.slice(0, end);
+  const codePoints = Array.from(text);
+  if (codePoints.length <= maxChars) return text;
+  return codePoints.slice(0, maxChars).join("");
 }
 
 function truncateUtf8Bytes(text: string, maxBytes: number): string {
@@ -329,6 +337,7 @@ export class XtworkNavigatorHome {
 
   async ensureLeaderHome(leaderId: string): Promise<string> {
     const safeLeader = validateLeaderId(leaderId);
+    await assertDirectoryNotSymlink(this.root);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const leadersDir = join(this.root, "leaders");
     await assertDirectoryNotSymlink(leadersDir);
@@ -465,34 +474,43 @@ export class XtworkNavigatorHome {
     readonly scope?: CompanionScope;
     readonly name?: string;
     readonly triggerOrigin?: TriggerOrigin;
-  }): Promise<{ readonly content: string; readonly sha256: string; readonly relativePath: string }> {
+  }): Promise<{ readonly content: string; readonly exists: boolean; readonly sha256: string; readonly relativePath: string }> {
     if (input.kind === "crew" && input.triggerOrigin === "im_inbound") {
       throw new Error("CREW.md is strictly restricted to desktop sessions.");
     }
     const leaderDir = await this.ensureLeaderHome(input.leaderId);
     if (input.kind === "navigator_manifest") {
       const target = await scopedNoSymlinkPath(leaderDir, "NAVIGATOR.md");
-      const content = await readOptionalUtf8(target);
-      return { content, sha256: sha256Hex(content), relativePath: "NAVIGATOR.md" };
+      const raw = await readOptionalUtf8OrMissing(target);
+      const content = raw ?? "";
+      return { content, exists: raw !== undefined, sha256: sha256Hex(content), relativePath: "NAVIGATOR.md" };
     }
     if (input.kind === "soul") {
       const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
       const primarySoul = await readOptionalUtf8OrMissing(soulTarget);
-      const content =
-        primarySoul !== undefined
-          ? primarySoul
-          : await readOptionalUtf8(await scopedNoSymlinkPath(leaderDir, "ROLE.md"));
-      return { content, sha256: sha256Hex(content), relativePath: "SOUL.md" };
+      const legacyRole =
+        primarySoul === undefined
+          ? await readOptionalUtf8OrMissing(await scopedNoSymlinkPath(leaderDir, "ROLE.md"))
+          : undefined;
+      const content = primarySoul ?? legacyRole ?? "";
+      return {
+        content,
+        exists: primarySoul !== undefined || legacyRole !== undefined,
+        sha256: sha256Hex(content),
+        relativePath: "SOUL.md",
+      };
     }
     if (input.kind === "crew") {
       const target = await scopedNoSymlinkPath(leaderDir, "CREW.md");
-      const content = await readOptionalUtf8(target);
-      return { content, sha256: sha256Hex(content), relativePath: "CREW.md" };
+      const raw = await readOptionalUtf8OrMissing(target);
+      const content = raw ?? "";
+      return { content, exists: raw !== undefined, sha256: sha256Hex(content), relativePath: "CREW.md" };
     }
     if (input.kind === "skill") {
       const { target, shortRel } = await this.resolveSkillTarget(input.leaderId, input.name ?? "", false);
-      const content = await readOptionalUtf8(target);
-      return { content, sha256: sha256Hex(content), relativePath: shortRel };
+      const raw = await readOptionalUtf8OrMissing(target);
+      const content = raw ?? "";
+      return { content, exists: raw !== undefined, sha256: sha256Hex(content), relativePath: shortRel };
     }
     const scope = input.scope ?? "private";
     const { target, fallbackTarget, shortRel } = await this.resolveMemoryTargets(
@@ -501,13 +519,15 @@ export class XtworkNavigatorHome {
       input.name,
     );
     const primary = await readOptionalUtf8OrMissing(target);
-    const content =
-      primary !== undefined
-        ? primary
-        : fallbackTarget
-          ? await readOptionalUtf8(fallbackTarget)
-          : "";
-    return { content, sha256: sha256Hex(content), relativePath: shortRel };
+    const fallback =
+      primary === undefined && fallbackTarget ? await readOptionalUtf8OrMissing(fallbackTarget) : undefined;
+    const content = primary ?? fallback ?? "";
+    return {
+      content,
+      exists: primary !== undefined || fallback !== undefined,
+      sha256: sha256Hex(content),
+      relativePath: shortRel,
+    };
   }
 
   async writeStaticFile(input: {
@@ -529,10 +549,16 @@ export class XtworkNavigatorHome {
         try {
           await atomicWriteUtf8(roleTarget, input.content);
         } catch (error) {
-          if (prevSoul !== undefined) {
-            await atomicWriteUtf8(soulTarget, prevSoul).catch(() => undefined);
-          } else {
-            await rm(soulTarget, { force: true }).catch(() => undefined);
+          try {
+            if (prevSoul !== undefined) {
+              await atomicWriteUtf8(soulTarget, prevSoul);
+            } else {
+              await rm(soulTarget, { force: true });
+            }
+          } catch (rollbackError) {
+            const writeMsg = error instanceof Error ? error.message : String(error);
+            const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+            throw new Error(`Failed to update ROLE.md (${writeMsg}) and failed to rollback SOUL.md (${rollbackMsg}).`);
           }
           throw error;
         }
@@ -607,10 +633,16 @@ export class XtworkNavigatorHome {
           }
         } catch (error) {
           if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-            if (primary !== undefined) {
-              await atomicWriteUtf8(target, primary).catch(() => undefined);
-            } else {
-              await rm(target, { force: true }).catch(() => undefined);
+            try {
+              if (primary !== undefined) {
+                await atomicWriteUtf8(target, primary);
+              } else {
+                await rm(target, { force: true });
+              }
+            } catch (rollbackError) {
+              const writeMsg = error instanceof Error ? error.message : String(error);
+              const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+              throw new Error(`Failed to update legacy note mirror (${writeMsg}) and failed to rollback primary file (${rollbackMsg}).`);
             }
             throw error;
           }
@@ -621,6 +653,76 @@ export class XtworkNavigatorHome {
         sha256: sha256Hex(input.nextText),
         relativePath: shortRel,
       };
+    });
+  }
+
+  async inspectMemoryFiles(input: {
+    readonly leaderId: string;
+    readonly scope: CompanionScope;
+    readonly note?: string;
+  }): Promise<MemoryFilesSnapshot> {
+    const { target, fallbackTarget, shortRel } = await this.resolveMemoryTargets(
+      input.leaderId,
+      input.scope,
+      input.note,
+      false,
+    );
+    return this.withPathLock(target, async () => {
+      const primaryContent = await readOptionalUtf8OrMissing(target);
+      const fallbackContent = fallbackTarget
+        ? await readOptionalUtf8OrMissing(fallbackTarget)
+        : undefined;
+      const effectiveContent = primaryContent ?? fallbackContent ?? "";
+      return {
+        primaryExists: primaryContent !== undefined,
+        primaryContent: primaryContent ?? null,
+        primarySha256: primaryContent !== undefined ? sha256Hex(primaryContent) : null,
+        fallbackExists: fallbackContent !== undefined,
+        fallbackContent: fallbackContent ?? null,
+        fallbackSha256: fallbackContent !== undefined ? sha256Hex(fallbackContent) : null,
+        effectiveContent,
+        effectiveSha256: sha256Hex(effectiveContent),
+        relativePath: shortRel,
+      };
+    });
+  }
+
+  async restoreMemoryFiles(input: {
+    readonly leaderId: string;
+    readonly scope: CompanionScope;
+    readonly note?: string;
+    readonly expectedNextSha256: string;
+    readonly primaryExists: boolean;
+    readonly primaryContent: string | null;
+    readonly fallbackExists: boolean;
+    readonly fallbackContent: string | null;
+  }): Promise<{ readonly restored: true }> {
+    const { target, fallbackTarget } = await this.resolveMemoryTargets(
+      input.leaderId,
+      input.scope,
+      input.note,
+      input.primaryExists || input.fallbackExists,
+    );
+    return this.withPathLock(target, async () => {
+      const currentPrimary = await readOptionalUtf8OrMissing(target);
+      if (currentPrimary !== undefined && sha256Hex(currentPrimary) === input.expectedNextSha256) {
+        if (input.primaryExists) {
+          await atomicWriteUtf8(target, input.primaryContent ?? "");
+        } else {
+          await rm(target, { force: true });
+        }
+      }
+      if (fallbackTarget) {
+        const currentFallback = await readOptionalUtf8OrMissing(fallbackTarget);
+        if (currentFallback !== undefined && sha256Hex(currentFallback) === input.expectedNextSha256) {
+          if (input.fallbackExists) {
+            await atomicWriteUtf8(fallbackTarget, input.fallbackContent ?? "");
+          } else {
+            await rm(fallbackTarget, { force: true });
+          }
+        }
+      }
+      return { restored: true as const };
     });
   }
 

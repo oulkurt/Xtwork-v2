@@ -333,6 +333,33 @@ export function NavigatorWorkbenchDrawer({
     }
   }
 
+  async function handleReloadMemoryConflict() {
+    setBusy(true);
+    setError("");
+    try {
+      const homeRes = await leaderRequest<{ home?: NavigatorHomeSnapshot }>(
+        `leaders/${leaderId}/home`,
+      );
+      if (!homeRes.home) {
+        throw new Error(isEn ? "Failed to reload MEMORY.md." : "重新加载 MEMORY.md 失败。");
+      }
+      setHomeSnapshot(homeRes.home);
+      draftBaseShaRef.current.memory = homeRes.home.privateMemorySha256;
+      setDraftMemory(homeRes.home.privateMemory);
+      dirtyHomeRef.current.memory = false;
+      setHomeConflict(false);
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : isEn
+            ? "Failed to reload MEMORY.md."
+            : "重新加载 MEMORY.md 失败。",
+      );
+    }
+    setBusy(false);
+  }
+
   async function handleDispatchCrew(e: FormEvent) {
     e.preventDefault();
     if (!dispatchProjectId || !dispatchTitle.trim() || !dispatchPrompt.trim()) return;
@@ -1417,11 +1444,7 @@ export function NavigatorWorkbenchDrawer({
                     data-testid="workbench-home-reload-btn"
                     disabled={busy}
                     onClick={() => {
-                      dirtyHomeRef.current = { soul: false, crew: false, memory: false };
-                      draftBaseShaRef.current = { soul: "", crew: "", memory: "" };
-                      setHomeConflict(false);
-                      setError("");
-                      void loadAll();
+                      void handleReloadMemoryConflict();
                     }}
                   >
                     {isEn ? "Reload Latest" : "重新载入最新"}

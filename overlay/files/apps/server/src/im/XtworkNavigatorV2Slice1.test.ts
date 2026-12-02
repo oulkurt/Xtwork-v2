@@ -1049,11 +1049,12 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
           context: imAutoContext,
         });
 
+        const reloadedWithPlug = yield* makeLeaderStore();
         setActiveXtworkPolicyHook({
-          ...makeHookFromStore(partialReloaded),
-          getRunPolicy: leaders.getRunPolicySync,
-          resolveRunTriggerOrigin: leaders.resolveRunTriggerOriginSync,
-          findLeaderById: leaders.findLeaderByIdSync,
+          ...makeHookFromStore(reloadedWithPlug),
+          getRunPolicy: reloadedWithPlug.getRunPolicySync,
+          resolveRunTriggerOrigin: reloadedWithPlug.resolveRunTriggerOriginSync,
+          findLeaderById: reloadedWithPlug.findLeaderByIdSync,
         });
         try {
           const readUnknownPartial = evaluateNavigatorThreadAccess(
@@ -1546,16 +1547,21 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
               },
             } as never,
           };
-          const directAutoWrite = yield* Effect.tryPromise(() =>
-            XtworkImMcp.runImTool(
-              imToolDeps,
-              staleExecution,
-              "im__memory_write",
-              { content: "blocked" },
-              new AbortController().signal,
-            ),
-          ).pipe(Effect.result);
+          const directAutoWrite = yield* Effect.tryPromise({
+            try: () =>
+              XtworkImMcp.runImTool(
+                imToolDeps,
+                staleExecution,
+                "im__memory_write",
+                { text: "blocked" },
+                new AbortController().signal,
+              ),
+            catch: (cause) => ({ message: cause instanceof Error ? cause.message : String(cause) }),
+          }).pipe(Effect.result);
           expect(directAutoWrite._tag).toBe("Failure");
+          if (directAutoWrite._tag === "Failure") {
+            expect(directAutoWrite.failure.message).toContain("disabled during automated turns");
+          }
           expect(memWriteCalled).toBe(false);
 
           const directAutoNative = yield* Effect.tryPromise(() =>
@@ -1638,16 +1644,19 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
                     jsonrpc: "2.0",
                     id: 2,
                     method: "tools/call",
-                    params: { name: "im__memory_write", arguments: { content: "x" } },
+                    params: { name: "im__memory_write", arguments: { text: "blocked" } },
                   }),
                 }),
               ),
             );
             const callMemJson = (yield* Effect.promise(() => callMem.json())) as {
-              result?: { isError?: boolean };
+              result?: { isError?: boolean; content?: Array<{ text?: string }> };
               error?: { message: string };
             };
             expect(callMemJson.error ?? callMemJson.result?.isError).toBeTruthy();
+            expect(
+              callMemJson.error?.message ?? callMemJson.result?.content?.[0]?.text ?? "",
+            ).toContain("disabled during automated turns");
             expect(memWriteCalled).toBe(false);
           } finally {
             yield* Effect.promise(() => imSrv.dispose());
@@ -1657,9 +1666,29 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
             INSERT INTO xtwork_protected_threads (
               thread_id, leader_id, binding_id, binding_epoch, policy_digest, policy_json, created_at
             ) VALUES (
-              'thread-corrupt-im-noowner', 'leader-default', NULL, NULL, 'd1', ${JSON.stringify({ source: "im", triggerOrigin: "im_inbound" })}, 1
+              'thread-corrupt-im-noowner', 'leader-default', NULL, NULL, 'd1', ${JSON.stringify({
+                source: "im",
+                triggerOrigin: "im_inbound",
+                replyAudience: "owner_dm",
+                senderRole: "owner",
+                chatKind: "dm",
+                companionScope: "private",
+                connectionId: "conn-c1",
+                chatId: "chat-c1",
+                isolatedWorkspaceRoot: "/tmp/iso-c1",
+              })}, 1
             ), (
-              'thread-corrupt-desk-noowner', 'leader-default', NULL, NULL, 'd2', ${JSON.stringify({ source: "desktop", triggerOrigin: "desktop_user" })}, 2
+              'thread-corrupt-desk-noowner', 'leader-default', NULL, NULL, 'd2', ${JSON.stringify({
+                source: "desktop",
+                triggerOrigin: "desktop_user",
+                replyAudience: "local_only",
+                senderRole: "owner",
+                chatKind: "dm",
+                companionScope: "private",
+                connectionId: null,
+                chatId: null,
+                isolatedWorkspaceRoot: null,
+              })}, 2
             )
           `;
           const reloadedWithCorrupt = yield* makeLeaderStore();
@@ -1751,5 +1780,586 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
         }
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
     );
+  });
+
+  it("closes Round-4 Slice 1 gaps: native auto writes blocked, auto im__memory_share & plugin needsApproval blocked, subagent lineage inherited/fail-closed, Crew run binding & unpinned/completed self/subagent access denied", async () => {
+    const SqlClientMod = await import("effect/sql/SqlClient");
+    const ProjectionStoreMod = await import("../orchestration-v2/ProjectionStore.ts");
+    const secMod = await import("./XtworkImSecurity.ts");
+    const { mkdtempSync, mkdirSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const isoRoot = mkdtempSync(join(tmpdir(), "xtwork-s1-r4-"));
+    mkdirSync(join(isoRoot, "sub"), { recursive: true });
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClientMod.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const def = yield* leaders.ensureDefaultLeader();
+          const navLeader = yield* leaders.createLeader({
+            id: "leader-r4-nav",
+            name: "R4 Nav",
+            awarenessScope: { kind: "projects", projectIds: ["proj-r4"] },
+            capabilityTier: "scoped_dispatch",
+            pluginToolPolicy: { mode: "inherit" },
+          });
+          const navUpdated = (yield* leaders.updateLeader(navLeader.id, {
+            pinnedThreadId: `xtwork-leader-${navLeader.id}-pin00001`,
+          }))!;
+          const archivedNav = yield* leaders.createLeader({
+            id: "leader-r4-arch",
+            name: "R4 Archived",
+            awarenessScope: { kind: "projects", projectIds: ["proj-r4"] },
+            capabilityTier: "scoped_dispatch",
+          });
+          const archivedPinned = `xtwork-leader-${archivedNav.id}-arch0001`;
+          yield* leaders.updateLeader(archivedNav.id, { pinnedThreadId: archivedPinned });
+          yield* sql`UPDATE xtwork_leaders SET status = 'archived' WHERE id = ${archivedNav.id}`;
+          yield* leaders.refreshLeaderCache(archivedNav.id);
+
+          yield* sql`
+            CREATE TABLE IF NOT EXISTS xtwork_crew_runs (
+              crew_id TEXT PRIMARY KEY,
+              thread_id TEXT NOT NULL UNIQUE,
+              leader_id TEXT NOT NULL,
+              created_at INTEGER NOT NULL
+            )
+          `;
+          const crewThreadActive = `xtwork-crew-${navLeader.id}-aaaa1111`;
+          const crewThreadDone = `xtwork-crew-${navLeader.id}-bbbb2222`;
+          yield* sql`
+            INSERT INTO xtwork_crew_runs (crew_id, thread_id, leader_id, created_at)
+            VALUES ('crew-r4-act', ${crewThreadActive}, ${navLeader.id}, 100),
+                   ('crew-r4-done', ${crewThreadDone}, ${navLeader.id}, 200)
+          `;
+
+          expect(secMod.isCrewThreadId(crewThreadActive)).toBe(true);
+          expect(secMod.isNavigatorScopedThread(crewThreadActive)).toBe(true);
+          expect(secMod.isNavigatorScopedThread(navUpdated.pinnedThreadId!)).toBe(true);
+          expect(secMod.isNavigatorScopedThread("ordinary-thread-1")).toBe(false);
+
+          const boundCrewPol = yield* leaders.bindRunPolicySql("cmd-crew-auto-1", crewThreadActive, "run-crew-auto-1");
+          expect(boundCrewPol.triggerOrigin).toBe("auto");
+          expect(boundCrewPol.context.leaderId).toBe(navLeader.id);
+          leaders.publishBoundRunPolicySync(boundCrewPol);
+          expect(leaders.resolveRunTriggerOriginSync(crewThreadActive, "run-crew-auto-1")).toBe("auto");
+          expect(leaders.resolveRunTriggerOriginSync(crewThreadActive, "unbound-crew-run")).toBe("auto");
+
+          yield* sql`
+            INSERT INTO xtwork_protected_threads (
+              thread_id, leader_id, binding_id, binding_epoch, policy_digest, policy_json, created_at
+            ) VALUES (
+              'legacy-corrupt-conflict', 'leader-default', NULL, NULL, 'bad-d', '{not-json', 100
+            )
+          `;
+          yield* leaders.registerLegacyProtectedThread("legacy-corrupt-conflict", {
+            source: "im",
+            triggerOrigin: "im_inbound",
+            leaderId: def.id,
+            connectionId: "c-leg",
+            chatId: "ch-leg",
+            chatKind: "dm",
+            senderRole: "owner",
+            replyAudience: "owner_dm",
+            isolatedWorkspaceRoot: isoRoot,
+            companionScope: "private",
+          });
+          expect(leaders.getProtectedContextSync("legacy-corrupt-conflict")).toBeUndefined();
+
+          const imAutoGroupCtx = normalizeExecutionContext({
+            source: "im",
+            triggerOrigin: "auto",
+            leaderId: navLeader.id,
+            bindingId: null,
+            bindingEpoch: null,
+            connectionId: "conn-r4",
+            chatId: "chat-r4",
+            chatKind: "group",
+            senderRole: "member",
+            replyAudience: "group",
+            isolatedWorkspaceRoot: isoRoot,
+            companionScope: "group:r4",
+          });
+          let imMemReadCalled = false;
+          let imApprovalCalled = false;
+          const mockImDeps = {
+            approvals: {
+              require: async (_exec: unknown, toolName: string) => {
+                imApprovalCalled = true;
+                return toolName;
+              },
+            },
+            markReplySucceeded: () => undefined,
+            leaders,
+            memory: {
+              read: async () => {
+                imMemReadCalled = true;
+                return "secret-private-note";
+              },
+              write: async () => undefined,
+              writeSharedSnapshot: async () => "shared-r4.md",
+            } as never,
+          };
+          const autoExec = {
+            turnId: "run-r4-auto",
+            threadId: "xtwork-im-r4-auto",
+            context: imAutoGroupCtx,
+          };
+
+          const writeInsideBlocked = yield* Effect.tryPromise({
+            try: () =>
+              XtworkImMcp.runImTool(
+                mockImDeps as never,
+                autoExec,
+                "im__native_policy",
+                { toolName: "write", args: { path: "sub/inside.txt" } },
+                new AbortController().signal,
+              ),
+            catch: (cause) => ({ message: cause instanceof Error ? cause.message : String(cause) }),
+          }).pipe(Effect.result);
+          expect(writeInsideBlocked._tag).toBe("Failure");
+          if (writeInsideBlocked._tag === "Failure") {
+            expect(writeInsideBlocked.failure.message).toContain("disabled during automated turns");
+          }
+
+          const editInsideBlocked = yield* Effect.tryPromise(() =>
+            XtworkImMcp.runImTool(
+              mockImDeps as never,
+              autoExec,
+              "im__native_policy",
+              { toolName: "edit", args: { path: "sub/inside.txt" } },
+              new AbortController().signal,
+            ),
+          ).pipe(Effect.result);
+          expect(editInsideBlocked._tag).toBe("Failure");
+
+          const readInsideAllowed = yield* Effect.tryPromise(() =>
+            XtworkImMcp.runImTool(
+              mockImDeps as never,
+              autoExec,
+              "im__native_policy",
+              { toolName: "read", args: { path: "sub/inside.txt" } },
+              new AbortController().signal,
+            ),
+          );
+          expect(readInsideAllowed).toEqual({ allowed: true });
+
+          const readOutsideBlocked = yield* Effect.tryPromise(() =>
+            XtworkImMcp.runImTool(
+              mockImDeps as never,
+              autoExec,
+              "im__native_policy",
+              { toolName: "read", args: { path: "../outside.txt" } },
+              new AbortController().signal,
+            ),
+          ).pipe(Effect.result);
+          expect(readOutsideBlocked._tag).toBe("Failure");
+
+          const autoShareBlocked = yield* Effect.tryPromise(() =>
+            XtworkImMcp.runImTool(
+              mockImDeps as never,
+              autoExec,
+              "im__memory_share",
+              { note: "secret.md" },
+              new AbortController().signal,
+            ),
+          ).pipe(Effect.result);
+          expect(autoShareBlocked._tag).toBe("Failure");
+          expect(imMemReadCalled).toBe(false);
+          expect(imApprovalCalled).toBe(false);
+
+          const autoGroupPrivReadBlocked = yield* Effect.tryPromise(() =>
+            XtworkImMcp.runImTool(
+              mockImDeps as never,
+              autoExec,
+              "im__memory_read",
+              { scope: "private", note: "secret.md" },
+              new AbortController().signal,
+            ),
+          ).pipe(Effect.result);
+          expect(autoGroupPrivReadBlocked._tag).toBe("Failure");
+          expect(imMemReadCalled).toBe(false);
+          expect(imApprovalCalled).toBe(false);
+
+          const inboundApprovalToolNames: string[] = [];
+          const inboundDeps = {
+            ...mockImDeps,
+            approvals: {
+              require: async (_exec: unknown, toolName: string) => {
+                inboundApprovalToolNames.push(toolName);
+              },
+            },
+          };
+          yield* Effect.tryPromise(() =>
+            XtworkImMcp.runImTool(
+              inboundDeps as never,
+              {
+                turnId: "run-r4-in",
+                threadId: "xtwork-im-r4-in",
+                context: { ...imAutoGroupCtx, triggerOrigin: "im_inbound" },
+              },
+              "im__memory_read",
+              { scope: "private" },
+              new AbortController().signal,
+            ),
+          );
+          expect(inboundApprovalToolNames).toEqual(["im__memory_share"]);
+
+          const shellMap = new Map<string, { id: string; lineage: { relationshipToParent: string; parentThreadId: string | null; rootThreadId: string | null } }>([
+            [
+              "sub-nav-1",
+              {
+                id: "sub-nav-1",
+                lineage: {
+                  relationshipToParent: "subagent",
+                  parentThreadId: navUpdated.pinnedThreadId!,
+                  rootThreadId: navUpdated.pinnedThreadId!,
+                },
+              },
+            ],
+            [
+              "sub-mid-1",
+              {
+                id: "sub-mid-1",
+                lineage: {
+                  relationshipToParent: "subagent",
+                  parentThreadId: crewThreadActive,
+                  rootThreadId: crewThreadActive,
+                },
+              },
+            ],
+            [
+              "sub-crew-grandchild",
+              {
+                id: "sub-crew-grandchild",
+                lineage: {
+                  relationshipToParent: "subagent",
+                  parentThreadId: "sub-mid-1",
+                  rootThreadId: crewThreadActive,
+                },
+              },
+            ],
+            [
+              "sub-arch-1",
+              {
+                id: "sub-arch-1",
+                lineage: {
+                  relationshipToParent: "subagent",
+                  parentThreadId: archivedPinned,
+                  rootThreadId: archivedPinned,
+                },
+              },
+            ],
+            [
+              "sub-ord-child",
+              {
+                id: "sub-ord-child",
+                lineage: {
+                  relationshipToParent: "subagent",
+                  parentThreadId: "ordinary-root-1",
+                  rootThreadId: "ordinary-root-1",
+                },
+              },
+            ],
+            [
+              "ordinary-root-1",
+              {
+                id: "ordinary-root-1",
+                lineage: {
+                  relationshipToParent: "none",
+                  parentThreadId: null,
+                  rootThreadId: null,
+                },
+              },
+            ],
+          ]);
+
+          setActiveXtworkPolicyHook({
+            ...makeHookFromStore(leaders),
+            getCrewRunByThread: (tid) =>
+              tid === crewThreadActive
+                ? {
+                    crew: {
+                      crewId: "crew-r4-act",
+                      threadId: crewThreadActive,
+                      leaderId: navLeader.id,
+                      itemId: null,
+                      projectId: "proj-r4",
+                      parentThreadId: navUpdated.pinnedThreadId!,
+                      parentRunId: null,
+                      clientRequestId: "c1",
+                      title: "Active Crew",
+                      prompt: "go",
+                      state: "running",
+                      approvalGrant: "whitelist",
+                      leaseEpoch: 1,
+                      leaseExpiresAt: null,
+                      autoCodingUsed: 0,
+                      terminalOutcome: null,
+                      digestState: "none",
+                      digestDueAt: null,
+                      lastError: null,
+                      createdAt: 1,
+                      updatedAt: 1,
+                    },
+                    leader: navUpdated,
+                  }
+                : tid === crewThreadDone
+                  ? {
+                      crew: {
+                        crewId: "crew-r4-done",
+                        threadId: crewThreadDone,
+                        leaderId: navLeader.id,
+                        itemId: null,
+                        projectId: "proj-r4",
+                        parentThreadId: navUpdated.pinnedThreadId!,
+                        parentRunId: null,
+                        clientRequestId: "c2",
+                        title: "Done Crew",
+                        prompt: "done",
+                        state: "completed",
+                        approvalGrant: "whitelist",
+                        leaseEpoch: 1,
+                        leaseExpiresAt: null,
+                        autoCodingUsed: 0,
+                        terminalOutcome: "done",
+                        digestState: "none",
+                        digestDueAt: null,
+                        lastError: null,
+                        createdAt: 1,
+                        updatedAt: 1,
+                      },
+                      leader: navUpdated,
+                    }
+                  : undefined,
+            findLeaderByCrewThread: (tid) => (tid === crewThreadActive ? navUpdated : undefined),
+          });
+
+          const archivedChildCheck = evaluateNavigatorThreadAccess(
+            archivedPinned,
+            { threadId: "t-any", projectId: "proj-r4", parentThreadId: archivedPinned, rootThreadId: archivedPinned },
+          );
+          expect(archivedChildCheck.allowed).toBe(false);
+          const archivedSelfCheck = evaluateNavigatorThreadAccess(
+            archivedPinned,
+            { threadId: archivedPinned, projectId: "proj-r4" },
+          );
+          expect(archivedSelfCheck.allowed).toBe(false);
+          const doneCrewChildCheck = evaluateNavigatorThreadAccess(
+            crewThreadDone,
+            { threadId: "t-child", projectId: "proj-r4", parentThreadId: crewThreadDone, rootThreadId: crewThreadDone },
+          );
+          expect(doneCrewChildCheck.allowed).toBe(false);
+          const unpinnedProjectCheck = isNavigatorProjectAllowed(archivedPinned, "proj-r4");
+          expect(unpinnedProjectCheck).toBe(false);
+
+          let pluginApprovalCount = 0;
+          let currentThreadSpec: McpInvocationContext.McpInvocationScope["thread"] = {
+            threadId: ThreadId.make("sub-nav-1"),
+            runId: RunId.make("run-sub-1"),
+            subagent: true,
+            providerSessionId: "sess-sub-1",
+            providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+          };
+          let currentImExec: McpInvocationContext.McpInvocationScope["imExecution"] = undefined;
+
+          const pluginTools: PluginTool[] = [
+            {
+              name: "todo__list",
+              title: "List todos",
+              description: "List todos",
+              readOnly: true,
+              inputSchema: { type: "object", properties: {} },
+            },
+            {
+              name: "obsidian__write",
+              title: "Write obsidian",
+              description: "Write obsidian",
+              confirm: true,
+              readOnly: false,
+              inputSchema: { type: "object", properties: {} },
+            },
+          ];
+          const pluginsSvc = makeXtworkPlugins({
+            approvals: {
+              require: async () => {
+                pluginApprovalCount += 1;
+              },
+            } as never,
+            host: {
+              onEvent: () => () => undefined,
+              list: async () => pluginTools,
+              invoke: async (name: string) => ({ ok: true, name }),
+            } as unknown as XtworkPluginHost,
+          });
+          const plugMw = McpServer.middleware<{
+            provides: McpInvocationContext.McpInvocationContext;
+          }>()(
+            (effect) =>
+              Effect.provideService(effect, McpInvocationContext.McpInvocationContext, {
+                environmentId: EnvironmentId.make("env-1"),
+                capabilities: new Set<never>(),
+                issuedAt: 0,
+                requestNamespace: "ns-plug-r4",
+                thread: currentThreadSpec,
+                client: undefined,
+                ...(currentImExec ? { imExecution: currentImExec } : {}),
+              }),
+            { global: true },
+          );
+          const plugHttpLayer = McpServer.layerHttp({
+            name: "r4-plugin-test",
+            version: "1.0.0",
+            path: "/mcp",
+            protocols: [McpProtocol.v2025_06_18],
+            registrations: Layer.mergeAll(XtworkPluginMcp.layer, XtworkPluginMcp.visibilityLayer, plugMw),
+          }).pipe(
+            Layer.provide(Layer.succeed(XtworkPlugins, pluginsSvc)),
+            Layer.provide(
+              Layer.succeed(ProjectionStoreMod.ProjectionStoreV2, {
+                getThreadShell: (tid: ThreadId) => Effect.succeed((shellMap.get(String(tid)) ?? null) as never),
+              } as never),
+            ),
+            Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+          );
+          const plugSrv = HttpRouter.toWebHandler(plugHttpLayer, { disableLogger: true });
+          const headers = {
+            accept: "application/json, text/event-stream",
+            "content-type": "application/json",
+          };
+          const callMcp = async (method: string, params: Record<string, unknown>) => {
+            const initRes = await plugSrv.handler(
+              new Request("http://t3.test/mcp", {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: "2025-06-18",
+                    capabilities: {},
+                    clientInfo: { name: "t", version: "1.0.0" },
+                  },
+                }),
+              }),
+            );
+            const sid = initRes.headers.get("mcp-session-id")!;
+            const res = await plugSrv.handler(
+              new Request("http://t3.test/mcp", {
+                method: "POST",
+                headers: { ...headers, "mcp-session-id": sid },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+              }),
+            );
+            return (await res.json()) as {
+              result?: { isError?: boolean; tools?: Array<{ name: string }>; content?: Array<{ text?: string }> };
+              error?: { message: string };
+            };
+          };
+
+          try {
+            const navChildWrite = yield* Effect.promise(() =>
+              callMcp("tools/call", { name: "obsidian__write", arguments: {} }),
+            );
+            expect(navChildWrite.error ?? navChildWrite.result?.isError).toBeTruthy();
+
+            const navChildRead = yield* Effect.promise(() =>
+              callMcp("tools/call", { name: "todo__list", arguments: {} }),
+            );
+            expect(navChildRead.result?.isError).toBeFalsy();
+
+            currentThreadSpec = {
+              threadId: ThreadId.make("sub-crew-grandchild"),
+              runId: RunId.make("run-sub-crew"),
+              subagent: true,
+              providerSessionId: "sess-sub-crew",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            };
+            const crewChildList = yield* Effect.promise(() => callMcp("tools/list", {}));
+            const crewChildNames = crewChildList.result?.tools?.map((t) => t.name) ?? [];
+            expect(crewChildNames).toContain("todo__list");
+            expect(crewChildNames).not.toContain("obsidian__write");
+
+            currentThreadSpec = {
+              threadId: ThreadId.make("sub-arch-1"),
+              runId: RunId.make("run-arch-sub"),
+              subagent: true,
+              providerSessionId: "sess-arch-sub",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            };
+            const archList = yield* Effect.promise(() => callMcp("tools/list", {}));
+            const archNames = archList.result?.tools?.map((t) => t.name) ?? [];
+            expect(archNames).not.toContain("todo__list");
+            expect(archNames).not.toContain("obsidian__write");
+
+            currentThreadSpec = {
+              threadId: ThreadId.make("sub-orphan-missing"),
+              runId: RunId.make("run-orphan"),
+              subagent: true,
+              providerSessionId: "sess-orphan",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            };
+            const orphanCall = yield* Effect.promise(() =>
+              callMcp("tools/call", { name: "todo__list", arguments: {} }),
+            );
+            expect(orphanCall.error ?? orphanCall.result?.isError).toBeTruthy();
+
+            currentThreadSpec = {
+              threadId: ThreadId.make("ordinary-desk-r4"),
+              runId: RunId.make("run-ordinary-r4"),
+              subagent: false,
+              providerSessionId: "sess-ord-r4",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            };
+            const ordConfirmCall = yield* Effect.promise(() =>
+              callMcp("tools/call", { name: "obsidian__write", arguments: {} }),
+            );
+            expect(ordConfirmCall.result?.isError).toBeFalsy();
+            expect(pluginApprovalCount).toBe(1);
+
+            currentThreadSpec = {
+              threadId: ThreadId.make("xtwork-im-r4-auto"),
+              runId: RunId.make("run-r4-auto"),
+              subagent: false,
+              providerSessionId: "sess-im-r4-plug",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            };
+            currentImExec = {
+              turnId: "run-r4-auto",
+              threadId: "xtwork-im-r4-auto",
+              context: { ...imAutoGroupCtx, triggerOrigin: "auto" },
+            };
+            const autoTodoPrivate = yield* Effect.promise(() =>
+              callMcp("tools/call", { name: "todo__list", arguments: { scope: "private" } }),
+            );
+            expect(autoTodoPrivate.result?.isError).toBe(true);
+            expect(autoTodoPrivate.result?.content?.[0]?.text ?? "").toContain("automated turns");
+            expect(imApprovalCalled).toBe(false);
+            expect(pluginApprovalCount).toBe(1);
+
+            currentThreadSpec = {
+              threadId: ThreadId.make("sub-ord-child"),
+              runId: RunId.make("run-sub-ord"),
+              subagent: true,
+              providerSessionId: "sess-sub-ord",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            };
+            currentImExec = undefined;
+            const ordChildRead = yield* Effect.promise(() =>
+              callMcp("tools/call", { name: "todo__list", arguments: {} }),
+            );
+            expect(ordChildRead.result?.isError).toBeFalsy();
+          } finally {
+            yield* Effect.promise(() => plugSrv.dispose());
+            setActiveXtworkPolicyHook(undefined);
+          }
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      rmSync(isoRoot, { recursive: true, force: true });
+    }
   });
 });

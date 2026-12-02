@@ -11,8 +11,10 @@ import {
   desktopContext,
   extractLeaderIdFromDesktopThread,
   imError,
+  isCrewThreadId,
   isImThread,
   isLeaderDesktopThread,
+  isNavigatorScopedThread,
   normalizeExecutionContext,
   parseAwarenessScopeStrict,
   protectedExecution,
@@ -1357,16 +1359,29 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const normalized = normalizeExecutionContext(context);
     const digest = normalized.policyDigest!;
     const now = Date.now();
-    yield* sql`INSERT OR IGNORE INTO xtwork_protected_threads (
-      thread_id, leader_id, binding_id, binding_epoch, policy_digest, policy_json, created_at
-    ) VALUES (
-      ${threadId}, ${normalized.leaderId ?? DEFAULT_LEADER_ID},
-      ${normalized.bindingId ?? null}, ${normalized.bindingEpoch ?? null},
-      ${digest}, ${JSON.stringify(normalized)}, ${now}
-    )`;
+    const [inserted] = yield* sql<{ readonly policyJson: string }>`
+      INSERT INTO xtwork_protected_threads (
+        thread_id, leader_id, binding_id, binding_epoch, policy_digest, policy_json, created_at
+      ) VALUES (
+        ${threadId}, ${normalized.leaderId ?? DEFAULT_LEADER_ID},
+        ${normalized.bindingId ?? null}, ${normalized.bindingEpoch ?? null},
+        ${digest}, ${JSON.stringify(normalized)}, ${now}
+      )
+      ON CONFLICT(thread_id) DO NOTHING
+      RETURNING policy_json AS "policyJson"
+    `;
     protectedThreadIds.add(threadId);
-    if (!protectedThreads.has(threadId)) {
+    if (inserted) {
       protectedThreads.set(threadId, normalized);
+    } else if (!protectedThreads.has(threadId)) {
+      const [existingRow] = yield* sql<{ readonly policyJson: string }>`
+        SELECT policy_json AS "policyJson" FROM xtwork_protected_threads
+        WHERE thread_id = ${threadId} LIMIT 1
+      `;
+      const parsed = existingRow ? parseProtectedContextSafe(existingRow.policyJson) : undefined;
+      if (parsed !== undefined) {
+        protectedThreads.set(threadId, parsed);
+      }
     }
   });
 
@@ -1379,14 +1394,26 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       FROM xtwork_run_policies WHERE command_id = ${commandId} AND thread_id = ${threadId} LIMIT 1
     `;
     if (!existing) {
-      if (!protectedThreadIds.has(threadId) && !isImThread(threadId) && isLeaderDesktopThread(threadId)) {
-        const leaderId =
-          findLeaderByDesktopThreadSync(threadId)?.id ??
-          extractLeaderIdFromDesktopThread(threadId) ??
-          DEFAULT_LEADER_ID;
+      if (!protectedThreadIds.has(threadId) && !isImThread(threadId) && isNavigatorScopedThread(threadId)) {
+        let leaderId = isLeaderDesktopThread(threadId)
+          ? (findLeaderByDesktopThreadSync(threadId)?.id ?? extractLeaderIdFromDesktopThread(threadId) ?? undefined)
+          : undefined;
+        if (!leaderId && isCrewThreadId(threadId)) {
+          const [hasCrewTable] = yield* sql<{ readonly name: string }>`
+            SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'xtwork_crew_runs' LIMIT 1
+          `;
+          if (hasCrewTable) {
+            const [crewRow] = yield* sql<{ readonly leaderId: string }>`
+              SELECT leader_id AS "leaderId" FROM xtwork_crew_runs
+              WHERE thread_id = ${threadId} ORDER BY created_at DESC LIMIT 1
+            `;
+            leaderId = crewRow?.leaderId;
+          }
+        }
+        const resolvedLeaderId = leaderId ?? DEFAULT_LEADER_ID;
         const autoContext = normalizeExecutionContext({
           ...desktopContext,
-          leaderId,
+          leaderId: resolvedLeaderId,
           triggerOrigin: "auto",
         });
         const policyId = `pol-${randomUUID().slice(0, 12)}`;
@@ -1576,7 +1603,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         return exact.triggerOrigin;
       }
       if (isProtectedThreadSync(threadId)) return "im_inbound";
-      if (isLeaderDesktopThread(threadId)) return "auto";
+      if (isNavigatorScopedThread(threadId)) return "auto";
       return null;
     }
     if (isProtectedThreadSync(threadId)) return "im_inbound";

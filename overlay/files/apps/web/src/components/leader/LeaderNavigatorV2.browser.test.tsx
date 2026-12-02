@@ -1729,3 +1729,151 @@ it(
   },
   25_000,
 );
+
+it("workbench-home-reload-btn preserves dirty SOUL/CREW drafts on reload and keeps MEMORY draft + banner if reload fails", async () => {
+  stubDesktopBridge();
+  const threadId = "xtwork-leader-leader-eng-r4-reload";
+  let homeFetches = 0;
+  let failNextHomeFetch = false;
+
+  const leaderRecord: LeaderOverview["leader"] = {
+    id: "leader-eng",
+    name: "研发领航员",
+    avatar: "研",
+    role: "技术搭档",
+    status: "active",
+    pinnedThreadId: threadId,
+    awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+    dispatchProjectIds: [],
+    capabilityTier: "propose",
+    pluginToolPolicy: { mode: "inherit" },
+    ownerDmDesktopGrants: [],
+    imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const fullUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const urlObj = new URL(fullUrl, "http://localhost");
+      const path = urlObj.pathname.replace(/^\/api\/xtwork\/im\//, "");
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+      if (path === "navigator/catalog") return json(sampleCatalog);
+      if (path === "leaders") {
+        return json({
+          leaders: [
+            {
+              leader: leaderRecord,
+              bindings: [],
+              connections: [],
+              needsYouCount: 0,
+              runningCount: 0,
+              pendingApprovalCount: 0,
+              pausedPendingCount: 0,
+              pendingInquiryCount: 0,
+            },
+          ],
+        });
+      }
+      if (path === "leaders/leader-eng/overview") {
+        return json({
+          leader: leaderRecord,
+          bindings: [],
+          connections: [],
+          pausedPending: [],
+          needsYou: {
+            snapshotSequence: 1,
+            needsYouCount: 0,
+            runningCount: 0,
+            completedCount: 0,
+            failedCount: 0,
+            pendingApprovalCount: 0,
+            threads: [],
+          },
+          approvals: [],
+          pluginApprovals: [],
+          inquiries: [],
+          patrolsSummary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 },
+        });
+      }
+      if (path.startsWith("leaders/leader-eng/items")) {
+        return json({ items: [], summary: { openCount: 0, inProgressCount: 0, waitingUserCount: 0, snoozedCount: 0, doneCount: 0, cancelledCount: 0, owedMailCount: 0 } });
+      }
+      if (path === "leaders/leader-eng/crews") return json({ crews: [] });
+      if (path === "leaders/leader-eng/patrols") return json({ patrols: [], runsByPatrolId: {} });
+      if (path.startsWith("squads")) return json({ squads: [] });
+      if (path === "leaders/leader-eng/home") {
+        homeFetches += 1;
+        if (failNextHomeFetch) {
+          return json({ error: "模拟 Home 读取失败" }, 500);
+        }
+        const remoteUpdated = homeFetches >= 2;
+        return json({
+          home: {
+            leaderId: "leader-eng",
+            rootDir: "/tmp/leaders/leader-eng",
+            navigatorManifest: "# NAV",
+            soul: "# Initial SOUL",
+            soulSha256: "soul-1",
+            crew: "# Initial CREW",
+            crewSha256: "crew-1",
+            privateMemory: remoteUpdated ? "# Remote Memory v2" : "# Initial Memory",
+            privateMemorySha256: remoteUpdated ? "mem-2" : "mem-1",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      if (path === "leaders/leader-eng/home/write" && body?.kind === "memory") {
+        return json({ error: "记忆文件 SHA 不一致，请先重新加载最新版本。", code: "sha256_mismatch", actualSha256: "mem-2" }, 409);
+      }
+      return json({});
+    }),
+  );
+
+  await page.viewport(900, 640);
+  await using _screen = await render(
+    <LeaderSupervisoryBar
+      threadId={threadId}
+      environmentId={EnvironmentId.make("local")}
+      availableProjects={[{ id: "proj-1", title: "Core App" }]}
+    />,
+    { router: "/" },
+  );
+
+  await page.getByTestId("leader-workbench-button").click();
+  await page.getByTestId("workbench-tab-home").click();
+
+  const soulInput = page.getByTestId("workbench-home-soul-input");
+  const crewInput = page.getByTestId("workbench-home-crew-input");
+  const memInput = page.getByTestId("workbench-home-memory-input");
+  await expect.element(memInput).toHaveValue("# Initial Memory");
+
+  await soulInput.fill("# Unsaved dirty SOUL");
+  await crewInput.fill("# Unsaved dirty CREW");
+  await memInput.fill("# Unsaved dirty MEMORY");
+
+  await page.getByTestId("workbench-home-save-memory").click();
+  await expect.element(page.getByTestId("workbench-home-conflict-banner")).toBeVisible();
+
+  failNextHomeFetch = true;
+  await page.getByTestId("workbench-home-reload-btn").click();
+  await expect.element(page.getByRole("alert")).toMatchTextContent(/模拟 Home 读取失败/);
+  await expect.element(page.getByTestId("workbench-home-conflict-banner")).toBeVisible();
+  await expect.element(memInput).toHaveValue("# Unsaved dirty MEMORY");
+  await expect.element(soulInput).toHaveValue("# Unsaved dirty SOUL");
+  await expect.element(crewInput).toHaveValue("# Unsaved dirty CREW");
+
+  failNextHomeFetch = false;
+  await page.getByTestId("workbench-home-reload-btn").click();
+  await expect.element(page.getByTestId("workbench-home-conflict-banner")).not.toBeInTheDocument();
+  await expect.element(memInput).toHaveValue("# Remote Memory v2");
+  await expect.element(soulInput).toHaveValue("# Unsaved dirty SOUL");
+  await expect.element(crewInput).toHaveValue("# Unsaved dirty CREW");
+}, 20_000);

@@ -431,7 +431,8 @@ function filterVisibleSquadHandoffs(squad: SquadRecord, callerLeaderId: string):
         (h.toLeaderId === callerLeaderId &&
           h.state !== "pending_approval" &&
           h.state !== "rejected" &&
-          (h.targetThreadId !== null || (h.state !== "cancelled" && h.approvalGrant !== "none"))),
+          (h.targetThreadId !== null ||
+            (h.state !== "cancelled" && h.state !== "launching" && h.approvalGrant !== "none"))),
     ),
   };
 }

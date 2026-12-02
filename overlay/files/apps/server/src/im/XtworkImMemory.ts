@@ -99,6 +99,7 @@ export class XtworkImMemory {
   async ensureMigrated(defaultLeaderId = DEFAULT_LEADER_ID): Promise<void> {
     if (this.migrated) return;
     const leaderId = validateLeaderId(defaultLeaderId);
+    await assertDirectoryNotSymlink(this.root);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const leaderDir = await scopedNoSymlinkPath(this.root, join("leaders", leaderId));
     await mkdir(leaderDir, { recursive: true, mode: 0o700 });
@@ -125,6 +126,7 @@ export class XtworkImMemory {
     if (note !== undefined && (scope === "role" || !/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(note))) {
       throw new Error("Expected a Markdown note name.");
     }
+    await assertDirectoryNotSymlink(this.root);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     await assertDirectoryNotSymlink(join(this.root, "leaders"));
     const leaderDir = await scopedNoSymlinkPath(this.root, join("leaders", safeLeader));
@@ -223,10 +225,16 @@ export class XtworkImMemory {
         if (error instanceof Error && "code" in error && error.code === "ENOENT") {
           return;
         }
-        if (previousPrimary !== undefined) {
-          await this.atomicWrite(primary, previousPrimary).catch(() => undefined);
-        } else {
-          await rm(primary, { force: true }).catch(() => undefined);
+        try {
+          if (previousPrimary !== undefined) {
+            await this.atomicWrite(primary, previousPrimary);
+          } else {
+            await rm(primary, { force: true });
+          }
+        } catch (rollbackError) {
+          const writeMsg = error instanceof Error ? error.message : String(error);
+          const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          throw new Error(`Failed to update legacy note mirror (${writeMsg}) and failed to rollback primary file (${rollbackMsg}).`);
         }
         throw error;
       }

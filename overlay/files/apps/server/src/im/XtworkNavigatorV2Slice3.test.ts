@@ -677,7 +677,10 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
                 return Effect.succeed({ sequence: patrolDispatched.length, storedEvents: [] });
               },
             } as never,
-            commandRunner: async () => ({ stdout: "", stderr: "gh auth failed", ok: false }),
+            commandRunner: async ({ command }) =>
+              command === "git"
+                ? { stdout: "", stderr: "fatal: not a git repository", ok: false }
+                : { stdout: "", stderr: "gh auth failed", ok: false },
           });
 
           const prPatrol = yield* patrols.createPatrol({
@@ -2075,6 +2078,721 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
           expect(raceAlertItems).toHaveLength(1);
           const raceAlertEvents = yield* items.getItemEvents(raceAlertItems[0]!.id);
           expect(raceAlertEvents).toHaveLength(1);
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-4 Slice 3 gaps: activeFromSnapshot + legacy missing project_id enforce shared arbiter quotas, recovery revocation persists interrupt_pending across transient failures and sends queued-run.cancel/run.interrupt, pre-dispatch CAS revocation aborts dispatch, 90s ProjectionStoreThreadNotFoundError settles failed and cancelled/interrupted runs map to cancelled, withAutoDelegation rolls back on fiber interruption and rejects SQL-paused leaders, and patrols preserve partial multi-repo findings and guard appendFlagEvent failures", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-slice3-r4-"));
+    try {
+      const { makeSquadStore } = await import("./XtworkSquadStore.ts");
+      const { ProjectionStoreThreadNotFoundError } = await import("../orchestration-v2/ProjectionStore.ts");
+      const Fiber = await import("effect/Fiber");
+      const Deferred = await import("effect/Deferred");
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const legacyNow = yield* Clock.currentTimeMillis;
+          yield* sql`CREATE TABLE xtwork_squads (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            topology TEXT NOT NULL,
+            hub_leader_id TEXT NOT NULL,
+            max_hops INTEGER NOT NULL,
+            sequence INTEGER NOT NULL DEFAULT 0,
+            frozen_items_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          )`;
+          yield* sql`CREATE TABLE xtwork_squad_members (
+            squad_id TEXT NOT NULL,
+            leader_id TEXT NOT NULL,
+            role_label TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            stopped_through_sequence INTEGER NOT NULL DEFAULT 0,
+            frozen_items_json TEXT NOT NULL DEFAULT '[]',
+            joined_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (squad_id, leader_id)
+          )`;
+          yield* sql`CREATE TABLE xtwork_squad_handoffs (
+            handoff_id TEXT PRIMARY KEY,
+            squad_id TEXT NOT NULL,
+            squad_sequence INTEGER NOT NULL,
+            from_leader_id TEXT NOT NULL,
+            to_leader_id TEXT NOT NULL,
+            parent_handoff_id TEXT,
+            hop_count INTEGER NOT NULL DEFAULT 1,
+            item_id TEXT,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            requested_action TEXT NOT NULL DEFAULT 'consult',
+            escalation_reasons_json TEXT NOT NULL DEFAULT '[]',
+            inquiry_id TEXT,
+            approval_grant TEXT NOT NULL DEFAULT 'direct',
+            approved_scope_hash TEXT,
+            state TEXT NOT NULL,
+            target_thread_id TEXT,
+            target_run_id TEXT,
+            lease_epoch INTEGER NOT NULL DEFAULT 0,
+            lease_expires_at INTEGER,
+            outcome TEXT,
+            last_error TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          )`;
+
+          const leaders = yield* makeLeaderStore();
+          const l1 = yield* leaders.ensureDefaultLeader();
+          yield* leaders.updateLeader(l1.id, {
+            pinnedThreadId: `xtwork-leader-${l1.id}-r4s3`,
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            dispatchProjectIds: ["proj-arb", "proj-snap-q", "proj-free", "proj-third"],
+            capabilityTier: "scoped_dispatch",
+          });
+          const peer = yield* leaders.createLeader({
+            id: "leader-r4s3-peer",
+            name: "R4S3 Peer",
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            dispatchProjectIds: ["proj-arb"],
+            capabilityTier: "scoped_dispatch",
+          });
+          const peerUpdated = (yield* leaders.updateLeader(peer.id, {
+            pinnedThreadId: "xtwork-leader-r4s3-peer-p1",
+          }))!;
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+
+          yield* sql`
+            INSERT INTO xtwork_squads (
+              id, name, description, topology, hub_leader_id, max_hops, sequence, frozen_items_json, status, created_at, updated_at
+            ) VALUES ('sq-r4-arb', 'Arbiter Squad', '', 'bounded_handoff', ${l1.id}, 1, 1, '[]', 'active', ${legacyNow}, ${legacyNow})
+          `;
+          yield* sql`
+            INSERT INTO xtwork_squad_members (squad_id, leader_id, role_label, status, stopped_through_sequence, frozen_items_json, joined_at, updated_at)
+            VALUES
+              ('sq-r4-arb', ${l1.id}, 'hub', 'active', 0, '[]', ${legacyNow}, ${legacyNow}),
+              ('sq-r4-arb', ${peerUpdated.id}, 'member', 'active', 0, '[]', ${legacyNow}, ${legacyNow})
+          `;
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, title, message,
+              requested_action, escalation_reasons_json, inquiry_id, approval_grant, approved_scope_hash,
+              state, target_thread_id, target_run_id, lease_epoch, lease_expires_at,
+              outcome, last_error, created_at, updated_at
+            ) VALUES (
+              'sqh-v1-missing-projcol', 'sq-r4-arb', 1, ${l1.id}, ${peerUpdated.id},
+              NULL, 1, NULL, 'Legacy v1 Handoff', 'Occupies proj-arb via snapshot',
+              'consult', '[]', NULL, 'direct', NULL,
+              'running', ${peerUpdated.pinnedThreadId!}, 'run-sqh-v1-missing', 1, NULL,
+              NULL, NULL, ${legacyNow}, ${legacyNow}
+            )
+          `;
+
+          const snapNow = DateTime.nowUnsafe();
+          const mkSnap = (id: string, projectId: string, activityRunStatus: string | null, activeRunId: string) =>
+            ({
+              id: ThreadId.make(id),
+              projectId: ProjectId.make(projectId),
+              title: id,
+              status: "running",
+              activityRunStatus,
+              lineage: {
+                parentThreadId: null,
+                rootThreadId: ThreadId.make(id),
+                relationshipToParent: null,
+              },
+              latestRunBackgroundWake: false,
+              latestRunStopRequested: false,
+              modelSelection: { instanceId: "pi-bundled", model: "xtwork/standard" } as AgentAwarenessThread["modelSelection"],
+              pendingBackgroundTasks: [],
+              pendingRuntimeRequest: null,
+              settledOverride: null,
+              creationSource: "web",
+              archivedAt: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              pendingGuestMessageCount: 0,
+              hasActionableProposedPlan: false,
+              activeRunId: RunId.make(activeRunId),
+              latestRunId: null,
+              latestRunCompletedAt: null,
+              updatedAt: snapNow,
+            }) as unknown as AgentAwarenessThread;
+
+          let snapshotThreads: AgentAwarenessThread[] = [
+            mkSnap(peerUpdated.pinnedThreadId!, "proj-arb", "starting", "run-sqh-v1-missing"),
+          ];
+          const recordsByThread = new Map<string, Array<{ id: RunId; status: string }>>([
+            [peerUpdated.pinnedThreadId!, [{ id: RunId.make("run-sqh-v1-missing"), status: "starting" }]],
+          ]);
+          const schedArb = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            orchestrator: {
+              getThreadRecords: (tid: ThreadId) => Effect.succeed({ runs: recordsByThread.get(tid as string) ?? [] }),
+              dispatch: (cmd: Record<string, unknown>) =>
+                Effect.succeed({
+                  sequence: 1,
+                  storedEvents:
+                    cmd.type === "thread.create"
+                      ? [{ event: { type: "run.created", payload: { id: RunId.make("run-arb-new") } } }]
+                      : [],
+                }),
+            } as never,
+            projection: {
+              getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: snapshotThreads }),
+              getThreadShell: (tid: ThreadId) =>
+                tid === peerUpdated.pinnedThreadId
+                  ? Effect.succeed({
+                      id: tid,
+                      projectId: ProjectId.make("proj-arb"),
+                      deletedAt: null,
+                      archivedAt: null,
+                    })
+                  : Effect.succeed(null),
+            } as never,
+          });
+          const squadsArb = yield* makeSquadStore({
+            leaders,
+            items,
+            inquiries,
+            crewScheduler: schedArb,
+            orchestrator: {
+              getThreadRecords: (tid: ThreadId) => Effect.succeed({ runs: recordsByThread.get(tid as string) ?? [] }),
+              dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+            } as never,
+            projection: {
+              getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: snapshotThreads }),
+              getThreadShell: (tid: ThreadId) =>
+                tid === peerUpdated.pinnedThreadId
+                  ? Effect.succeed({
+                      id: tid,
+                      projectId: ProjectId.make("proj-arb"),
+                      deletedAt: null,
+                      archivedAt: null,
+                    })
+                  : Effect.succeed(null),
+            } as never,
+          });
+          const arbUsage = yield* squadsArb.getActiveSlotUsage(yield* Clock.currentTimeMillis);
+          expect(arbUsage.activeCount).toBe(1);
+          expect(arbUsage.activeByProject["proj-arb"]).toBe(1);
+
+          const sameProjCrew = yield* schedArb.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-arb",
+            title: "Blocked By Legacy Squad",
+            prompt: "Queue behind proj-arb squad",
+            parentThreadId: `xtwork-leader-${l1.id}-r4s3`,
+            clientRequestId: "cr-r4-arb-same",
+            callerOrigin: "desktop_user",
+          });
+          expect(sameProjCrew.crew.state).toBe("queued");
+
+          const snapOnlyThreadId = "xtwork-crew-snap-only-r4";
+          yield* sql`
+            INSERT INTO xtwork_crew_runs (
+              crew_id, thread_id, leader_id, item_id, project_id, parent_thread_id, parent_run_id,
+              client_request_id, title, prompt, state, approval_grant, lease_epoch, lease_expires_at,
+              auto_coding_used, terminal_outcome, digest_state, digest_due_at, last_error,
+              dispatched_run_id, interrupt_pending, created_at, updated_at
+            ) VALUES (
+              'crew-snap-active', ${snapOnlyThreadId}, ${l1.id}, NULL, 'proj-snap-q',
+              ${`xtwork-leader-${l1.id}-r4s3`}, NULL, 'cr-snap-active', 'Expired Lease Active Snapshot',
+              'Count via activeFromSnapshot', 'launching', 'whitelist', 1, ${legacyNow - 5_000},
+              0, NULL, 'none', NULL, NULL, 'run-snap-active', 0, ${legacyNow}, ${legacyNow}
+            )
+          `;
+          snapshotThreads = [
+            ...snapshotThreads,
+            mkSnap(snapOnlyThreadId, "proj-snap-q", "queued", "run-snap-active"),
+          ];
+          recordsByThread.set(snapOnlyThreadId, [{ id: RunId.make("run-snap-active"), status: "queued" }]);
+
+          const thirdGlobalCrew = yield* schedArb.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-third",
+            title: "Blocked By Global Cap",
+            prompt: "Must queue when squad + snapshot-active crew occupy 2 global slots",
+            parentThreadId: `xtwork-leader-${l1.id}-r4s3`,
+            clientRequestId: "cr-r4-arb-global",
+            callerOrigin: "desktop_user",
+          });
+          expect(thirdGlobalCrew.crew.state).toBe("queued");
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const l1 = yield* leaders.ensureDefaultLeader();
+          yield* leaders.updateLeader(l1.id, {
+            pinnedThreadId: `xtwork-leader-${l1.id}-r4main`,
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            dispatchProjectIds: ["proj-q", "proj-m"],
+            capabilityTier: "scoped_dispatch",
+          });
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+
+          const recordsMode = new Map<
+            string,
+            | { readonly kind: "runs"; readonly runs: Array<{ id: RunId; status: string }> }
+            | { readonly kind: "transient"; readonly msg: string }
+            | { readonly kind: "not_found" }
+          >();
+          let snapshotThreads: AgentAwarenessThread[] = [];
+          const dispatchedCmds: Array<Record<string, unknown>> = [];
+          let dispatchSeq = 0;
+          let revokeOnPreDispatchTitle: string | null = null;
+
+          const wrappedLeaders = {
+            ...leaders,
+            persistPolicyBeforeLaunch: (input: Parameters<typeof leaders.persistPolicyBeforeLaunch>[0]) =>
+              Effect.gen(function* () {
+                yield* leaders.persistPolicyBeforeLaunch(input);
+                if (revokeOnPreDispatchTitle) {
+                  const targetTitle = revokeOnPreDispatchTitle;
+                  const rows = yield* sql<{ readonly crewId: string }>`
+                    SELECT crew_id AS "crewId"
+                    FROM xtwork_crew_runs
+                    WHERE thread_id = ${input.threadId} AND title = ${targetTitle} AND state = 'launching'
+                    LIMIT 1
+                  `;
+                  if (rows.length > 0) {
+                    revokeOnPreDispatchTitle = null;
+                    yield* leaders.updateLeader(l1.id, { dispatchProjectIds: [] });
+                  }
+                }
+              }),
+          } as typeof leaders;
+
+          const makeOrch = () => ({
+            getThreadRecords: (threadId: ThreadId) => {
+              const mode = recordsMode.get(threadId as string);
+              if (!mode || mode.kind === "runs") {
+                return Effect.succeed({ runs: mode?.runs ?? [] });
+              }
+              if (mode.kind === "transient") {
+                return Effect.fail(imError(mode.msg));
+              }
+              return Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }));
+            },
+            dispatch: (cmd: Record<string, unknown>) => {
+              dispatchedCmds.push(cmd);
+              if (cmd.type === "run.interrupt" || cmd.type === "queued-run.cancel") {
+                return Effect.succeed({ sequence: dispatchedCmds.length, storedEvents: [] });
+              }
+              dispatchSeq += 1;
+              const runId = RunId.make(`run-r4s3-${dispatchSeq}`);
+              return Effect.succeed({
+                sequence: dispatchedCmds.length,
+                storedEvents:
+                  cmd.type === "thread.create"
+                    ? [{ event: { type: "run.created", payload: { id: runId } } }]
+                    : [],
+              });
+            },
+          });
+
+          const projection = {
+            getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: snapshotThreads }),
+          };
+
+          const sched = yield* makeCrewScheduler({
+            leaders: wrappedLeaders,
+            items,
+            inquiries,
+            orchestrator: makeOrch() as never,
+            projection: projection as never,
+          });
+
+          revokeOnPreDispatchTitle = "PreDispatch CAS Revoke";
+          const beforeCasCalls = dispatchedCmds.length;
+          const casCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-q",
+            title: "PreDispatch CAS Revoke",
+            prompt: "Must abort before orchestrator.dispatch",
+            parentThreadId: `xtwork-leader-${l1.id}-r4main`,
+            clientRequestId: "cr-r4-cas-pre",
+            callerOrigin: "desktop_user",
+          });
+          expect(casCrew.crew.state).toBe("cancelled");
+          expect(dispatchedCmds.length).toBe(beforeCasCalls);
+
+          yield* leaders.updateLeader(l1.id, { dispatchProjectIds: ["proj-q", "proj-m"] });
+
+          const recovNow = yield* Clock.currentTimeMillis;
+          const tRecovQ = "xtwork-crew-r4-recov-q";
+          const tRecovRun = "xtwork-crew-r4-recov-run";
+          const tRecovGone = "xtwork-crew-r4-recov-gone";
+          yield* sql`
+            INSERT INTO xtwork_crew_runs (
+              crew_id, thread_id, leader_id, item_id, project_id, parent_thread_id, parent_run_id,
+              client_request_id, title, prompt, state, approval_grant, lease_epoch, lease_expires_at,
+              auto_coding_used, terminal_outcome, digest_state, digest_due_at, last_error,
+              dispatched_run_id, interrupt_pending, created_at, updated_at
+            ) VALUES (
+              'crew-r4-recov-q', ${tRecovQ}, ${l1.id}, NULL, 'proj-q',
+              ${`xtwork-leader-${l1.id}-r4main`}, NULL, 'cr-recov-q', 'Revoked Queued Run Retry',
+              'Interrupt persistently', 'launching', 'whitelist', 1, ${recovNow + 60_000},
+              0, NULL, 'none', NULL, NULL, 'run-recov-q', 0, ${recovNow}, ${recovNow}
+            ), (
+              'crew-r4-recov-run', ${tRecovRun}, ${l1.id}, NULL, 'proj-q',
+              ${`xtwork-leader-${l1.id}-r4main`}, NULL, 'cr-recov-run', 'Pending Interrupt Running',
+              'Send run.interrupt', 'cancelled', 'whitelist', 1, NULL,
+              0, 'cancelled', 'skipped', NULL, NULL, 'run-recov-run', 1, ${recovNow}, ${recovNow}
+            ), (
+              'crew-r4-recov-gone', ${tRecovGone}, ${l1.id}, NULL, 'proj-q',
+              ${`xtwork-leader-${l1.id}-r4main`}, NULL, 'cr-recov-gone', 'Pending Interrupt Gone',
+              'Clear on not found', 'cancelled', 'whitelist', 1, NULL,
+              0, 'cancelled', 'skipped', NULL, NULL, 'run-recov-gone', 1, ${recovNow}, ${recovNow}
+            )
+          `;
+          yield* leaders.updateLeader(l1.id, { dispatchProjectIds: [] });
+          recordsMode.set(tRecovQ, { kind: "transient", msg: "transient db error" });
+          recordsMode.set(tRecovRun, { kind: "transient", msg: "transient db error" });
+          recordsMode.set(tRecovGone, { kind: "transient", msg: "transient db error" });
+          snapshotThreads = [
+            {
+              id: ThreadId.make(tRecovQ),
+              projectId: ProjectId.make("proj-q"),
+              title: tRecovQ,
+              status: "running",
+              activityRunStatus: "queued",
+              lineage: {
+                parentThreadId: null,
+                rootThreadId: ThreadId.make(tRecovQ),
+                relationshipToParent: null,
+              },
+              latestRunBackgroundWake: false,
+              latestRunStopRequested: false,
+              modelSelection: { instanceId: "pi-bundled", model: "xtwork/standard" } as AgentAwarenessThread["modelSelection"],
+              pendingBackgroundTasks: [],
+              pendingRuntimeRequest: null,
+              settledOverride: null,
+              creationSource: "web",
+              archivedAt: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              pendingGuestMessageCount: 0,
+              hasActionableProposedPlan: false,
+              activeRunId: RunId.make("run-recov-q"),
+              latestRunId: null,
+              latestRunCompletedAt: null,
+              updatedAt: DateTime.nowUnsafe(),
+            } as unknown as AgentAwarenessThread,
+          ];
+
+          const schedRecov = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            orchestrator: makeOrch() as never,
+            projection: projection as never,
+          });
+          yield* schedRecov.reconcileCrewRuns(recovNow);
+          snapshotThreads = [];
+
+          expect((yield* schedRecov.getCrew("crew-r4-recov-q"))?.state).toBe("cancelled");
+          const pendAfterTransient = yield* sql<{ readonly crewId: string; readonly interruptPending: number }>`
+            SELECT crew_id AS "crewId", interrupt_pending AS "interruptPending"
+            FROM xtwork_crew_runs
+            WHERE crew_id IN ('crew-r4-recov-q', 'crew-r4-recov-run', 'crew-r4-recov-gone')
+          `;
+          expect(pendAfterTransient.every((r) => r.interruptPending === 1)).toBe(true);
+
+          recordsMode.set(tRecovQ, { kind: "runs", runs: [{ id: RunId.make("run-recov-q"), status: "queued" }] });
+          recordsMode.set(tRecovRun, { kind: "runs", runs: [{ id: RunId.make("run-recov-run"), status: "running" }] });
+          recordsMode.set(tRecovGone, { kind: "not_found" });
+          yield* schedRecov.reconcileCrewRuns(recovNow + 1_000);
+
+          expect(
+            dispatchedCmds.some(
+              (cmd) => cmd.type === "queued-run.cancel" && cmd.threadId === tRecovQ && cmd.runId === "run-recov-q",
+            ),
+          ).toBe(true);
+          expect(
+            dispatchedCmds.some(
+              (cmd) => cmd.type === "run.interrupt" && cmd.threadId === tRecovRun && cmd.runId === "run-recov-run",
+            ),
+          ).toBe(true);
+          const pendAfterFlush = yield* sql<{ readonly crewId: string; readonly interruptPending: number }>`
+            SELECT crew_id AS "crewId", interrupt_pending AS "interruptPending"
+            FROM xtwork_crew_runs
+            WHERE crew_id IN ('crew-r4-recov-q', 'crew-r4-recov-run', 'crew-r4-recov-gone')
+          `;
+          expect(pendAfterFlush.every((r) => r.interruptPending === 0)).toBe(true);
+
+          yield* leaders.updateLeader(l1.id, { dispatchProjectIds: ["proj-q", "proj-m"] });
+          const orphCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-q",
+            title: "Orphan Grace Check",
+            prompt: "Distinguish transient vs not_found",
+            parentThreadId: `xtwork-leader-${l1.id}-r4main`,
+            clientRequestId: "cr-r4-orph",
+            callerOrigin: "desktop_user",
+          });
+          expect(orphCrew.crew.state).toBe("running");
+
+          recordsMode.set(orphCrew.crew.threadId, { kind: "transient", msg: "temporary sqlite lock" });
+          yield* sched.reconcileCrewRuns(orphCrew.crew.updatedAt + 95_000);
+          expect((yield* sched.getCrew(orphCrew.crew.crewId))?.state).toBe("running");
+
+          recordsMode.set(orphCrew.crew.threadId, { kind: "not_found" });
+          yield* sched.reconcileCrewRuns(orphCrew.crew.updatedAt + 96_000);
+          expect((yield* sched.getCrew(orphCrew.crew.crewId))?.state).toBe("failed");
+
+          const termCancelCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-q",
+            title: "Terminal Cancelled Check",
+            prompt: "Map cancelled run status",
+            parentThreadId: `xtwork-leader-${l1.id}-r4main`,
+            clientRequestId: "cr-r4-term-cancel",
+            callerOrigin: "desktop_user",
+          });
+          const termCancelDb = yield* sql<{ readonly dispatchedRunId: string | null }>`
+            SELECT dispatched_run_id AS "dispatchedRunId" FROM xtwork_crew_runs WHERE crew_id = ${termCancelCrew.crew.crewId}
+          `;
+          recordsMode.set(termCancelCrew.crew.threadId, {
+            kind: "runs",
+            runs: [{ id: RunId.make(termCancelDb[0]!.dispatchedRunId!), status: "cancelled" }],
+          });
+          yield* sched.reconcileCrewRuns(yield* Clock.currentTimeMillis);
+          expect((yield* sched.getCrew(termCancelCrew.crew.crewId))?.state).toBe("cancelled");
+
+          const termIntCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-q",
+            title: "Terminal Interrupted Check",
+            prompt: "Map interrupted run status",
+            parentThreadId: `xtwork-leader-${l1.id}-r4main`,
+            clientRequestId: "cr-r4-term-int",
+            callerOrigin: "desktop_user",
+          });
+          const termIntDb = yield* sql<{ readonly dispatchedRunId: string | null }>`
+            SELECT dispatched_run_id AS "dispatchedRunId" FROM xtwork_crew_runs WHERE crew_id = ${termIntCrew.crew.crewId}
+          `;
+          recordsMode.set(termIntCrew.crew.threadId, {
+            kind: "runs",
+            runs: [{ id: RunId.make(termIntDb[0]!.dispatchedRunId!), status: "interrupted" }],
+          });
+          yield* sched.reconcileCrewRuns(yield* Clock.currentTimeMillis);
+          expect((yield* sched.getCrew(termIntCrew.crew.crewId))?.state).toBe("cancelled");
+
+          class R4DelErr extends Schema.TaggedError<R4DelErr, { readonly brand: unique symbol }>()(
+            "R4DelErr",
+            { message: Schema.String },
+          ) {}
+          const delCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-q",
+            title: "Fiber Interrupt Delegation",
+            prompt: "Rollback on interruption",
+            parentThreadId: `xtwork-leader-${l1.id}-r4main`,
+            clientRequestId: "cr-r4-del-fib",
+            callerOrigin: "desktop_user",
+          });
+          const fibStarted = yield* Deferred.make<void>();
+          const fibHold = yield* Deferred.make<void>();
+          const delFib = yield* Effect.forkChild(
+            sched.withAutoDelegation(
+              delCrew.crew.threadId,
+              null,
+              Deferred.succeed(fibStarted, undefined).pipe(Effect.andThen(Deferred.await(fibHold))),
+              (message) => new R4DelErr({ message }),
+              "del-fib-key",
+              "fp-fib-1",
+            ),
+          );
+          yield* Deferred.await(fibStarted);
+          expect((yield* sched.getCrew(delCrew.crew.crewId))?.autoCodingUsed).toBe(1);
+          yield* Fiber.interrupt(delFib);
+          expect((yield* sched.getCrew(delCrew.crew.crewId))?.autoCodingUsed).toBe(0);
+          const fibRowsAfter = yield* sql<{ readonly cnt: number }>`
+            SELECT COUNT(*) AS cnt FROM xtwork_crew_delegations
+            WHERE crew_id = ${delCrew.crew.crewId} AND client_request_id = 'del-fib-key'
+          `;
+          expect(fibRowsAfter[0]!.cnt).toBe(0);
+
+          const delRetryRes = yield* sched.withAutoDelegation(
+            delCrew.crew.threadId,
+            null,
+            Effect.succeed("retried-ok"),
+            (message) => new R4DelErr({ message }),
+            "del-fib-key",
+            "fp-fib-1",
+          );
+          expect(delRetryRes).toBe("retried-ok");
+          expect((yield* sched.getCrew(delCrew.crew.crewId))?.autoCodingUsed).toBe(1);
+
+          const inactiveLeaderCrew = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-m",
+            title: "SQL Paused Leader Gate",
+            prompt: "Reject stale cache when SQL pauses leader",
+            parentThreadId: `xtwork-leader-${l1.id}-r4main`,
+            clientRequestId: "cr-r4-sql-paused",
+            callerOrigin: "desktop_user",
+          });
+          const pauseTs = yield* Clock.currentTimeMillis;
+          yield* sql`
+            UPDATE xtwork_leaders
+            SET status = 'paused', updated_at = ${pauseTs}
+            WHERE id = ${l1.id}
+          `;
+          const sqlPausedGateRes = yield* sched
+            .withAutoDelegation(
+              inactiveLeaderCrew.crew.threadId,
+              null,
+              Effect.succeed("must-not-run"),
+              (message) => new R4DelErr({ message }),
+              "sql-paused-key",
+              "fp-paused",
+            )
+            .pipe(Effect.result);
+          expect(sqlPausedGateRes._tag).toBe("Failure");
+          expect((yield* sched.getCrew(inactiveLeaderCrew.crew.crewId))?.autoCodingUsed).toBe(0);
+
+          const unpauseTs = yield* Clock.currentTimeMillis;
+          yield* sql`
+            UPDATE xtwork_leaders
+            SET status = 'active', updated_at = ${unpauseTs}
+            WHERE id = ${l1.id}
+          `;
+          yield* leaders.updateLeader(l1.id, { awarenessScope: { kind: "projects", projectIds: ["proj-ok", "proj-bad"] } });
+          const okRepoRoot = join(tempDir, "ok-repo");
+          const badRepoRoot = join(tempDir, "bad-repo");
+          yield* Effect.promise(() => mkdir(okRepoRoot, { recursive: true }));
+          yield* Effect.promise(() => mkdir(badRepoRoot, { recursive: true }));
+
+          let flagFailArmed = false;
+          let patrolWakes = 0;
+          const wrappedItems = {
+            ...items,
+            appendFlagEvent: (input: Parameters<typeof items.appendFlagEvent>[0]) => {
+              if (flagFailArmed) {
+                flagFailArmed = false;
+                return Effect.fail(imError("appendFlagEvent sqlite failure") as never);
+              }
+              return items.appendFlagEvent(input);
+            },
+          } as typeof items;
+
+          const multiPatrolSvc = yield* makeNavigatorPatrolService({
+            leaders,
+            items: wrappedItems,
+            projectStore: {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-ok"), title: "OKRepo", workspaceRoot: okRepoRoot } as never,
+                  { id: ProjectId.make("proj-bad"), title: "BadRepo", workspaceRoot: badRepoRoot } as never,
+                ]),
+            } as never,
+            orchestrator: {
+              dispatch: () => {
+                patrolWakes += 1;
+                return Effect.succeed({
+                  sequence: patrolWakes,
+                  storedEvents: [{ event: { type: "run.created", payload: { id: `run-r4-patrol-${patrolWakes}` } } }],
+                });
+              },
+            } as never,
+            commandRunner: async ({ command, args, cwd }) => {
+              if (cwd === badRepoRoot) {
+                return { stdout: "", stderr: "fatal: broken repo", ok: false };
+              }
+              if (command === "git" && args[0] === "rev-parse") {
+                return { stdout: `${okRepoRoot}\n`, stderr: "", ok: true };
+              }
+              if (command === "git" && args[0] === "status") {
+                return { stdout: " M src/dirty.ts\n", stderr: "", ok: true };
+              }
+              if (command === "git" && args[0] === "rev-list") {
+                return { stdout: "1\t0\n", stderr: "", ok: true };
+              }
+              if (command === "git" && args[0] === "log") {
+                return { stdout: "abc1234 feat: partial digest commit\n", stderr: "", ok: true };
+              }
+              if (command === "gh" && args[0] === "run") {
+                return {
+                  stdout: JSON.stringify([{ databaseId: 99, status: "completed", conclusion: "failure", workflowName: "CI" }]),
+                  stderr: "",
+                  ok: true,
+                };
+              }
+              if (command === "gh" && args[0] === "pr") {
+                return { stdout: "[]", stderr: "", ok: true };
+              }
+              return { stdout: "", stderr: "", ok: true };
+            },
+          });
+
+          const partialPrPatrol = yield* multiPatrolSvc.createPatrol({
+            leaderId: l1.id,
+            name: "Multi PR Partial",
+            kind: "pr_ci_watch",
+            projectIds: ["proj-ok", "proj-bad"],
+            config: { wakeLlmOnDelta: true },
+          });
+          const partialPrRun = yield* multiPatrolSvc.runPatrolNow(partialPrPatrol.id, l1.id);
+          expect(partialPrRun.outcome).toBe("error");
+          expect(partialPrRun.itemId).not.toBeNull();
+          expect(patrolWakes).toBe(1);
+          expect(partialPrRun.summary).toContain("BadRepo");
+          expect((yield* multiPatrolSvc.getPatrol(partialPrPatrol.id))?.lastFingerprint).toBeNull();
+          const fetchedPrRuns = yield* multiPatrolSvc.listPatrolRuns(partialPrPatrol.id);
+          expect(fetchedPrRuns.find((r) => r.runId === partialPrRun.runId)?.runId).toBe(partialPrRun.runId);
+          expect((yield* items.listItems({ leaderId: l1.id })).some((i) => i.title === "[巡检] Multi PR Partial")).toBe(true);
+
+          const partialDigestPatrol = yield* multiPatrolSvc.createPatrol({
+            leaderId: l1.id,
+            name: "Multi Digest Partial",
+            kind: "custom_digest",
+            projectIds: ["proj-ok", "proj-bad"],
+            config: { wakeLlmOnDelta: true },
+          });
+          const partialDigestRun = yield* multiPatrolSvc.runPatrolNow(partialDigestPatrol.id, l1.id);
+          expect(partialDigestRun.outcome).toBe("error");
+          expect(partialDigestRun.itemId).not.toBeNull();
+          expect(patrolWakes).toBe(2);
+          expect(partialDigestRun.summary).toContain("BadRepo");
+          expect((yield* multiPatrolSvc.getPatrol(partialDigestPatrol.id))?.lastFingerprint).toBeNull();
+          const fetchedDigestRuns = yield* multiPatrolSvc.listPatrolRuns(partialDigestPatrol.id);
+          expect(fetchedDigestRuns.find((r) => r.runId === partialDigestRun.runId)?.outcome).toBe("error");
+          expect((yield* items.listItems({ leaderId: l1.id })).some((i) => i.title === "[巡检] Multi Digest Partial")).toBe(true);
+
+          const wakeBeforeFlagGuard = patrolWakes;
+          flagFailArmed = true;
+          const flagGuardPatrol = yield* multiPatrolSvc.createPatrol({
+            leaderId: l1.id,
+            name: "Flag Guard Patrol",
+            kind: "git_repo_health",
+            projectIds: ["proj-ok"],
+            config: { wakeLlmOnDelta: true },
+          });
+          const flagFailRun = yield* multiPatrolSvc.runPatrolNow(flagGuardPatrol.id, l1.id);
+          expect(flagFailRun.outcome).toBe("error");
+          expect(patrolWakes).toBe(wakeBeforeFlagGuard);
+          expect((yield* multiPatrolSvc.getPatrol(flagGuardPatrol.id))?.lastFingerprint).toBeNull();
+
+          const flagOkRun = yield* multiPatrolSvc.runPatrolNow(flagGuardPatrol.id, l1.id);
+          expect(flagOkRun.outcome).toBe("woke_llm");
+          expect(patrolWakes).toBe(wakeBeforeFlagGuard + 1);
+          expect((yield* multiPatrolSvc.getPatrol(flagGuardPatrol.id))?.lastFingerprint).not.toBeNull();
         }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
       );
     } finally {

@@ -5,7 +5,6 @@ import * as DateTime from "effect/DateTime";
 import type { PluginApprovalRequest, XtworkPluginApprovals } from "../mcp/XtworkPluginApprovals.ts";
 import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import {
-  DEFAULT_LEADER_ID,
   evaluateThreadAccess,
   extractLeaderIdFromDesktopThread,
   isLeaderDesktopThread,
