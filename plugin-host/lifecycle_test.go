@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -488,4 +490,508 @@ func TestHostServeJSONLAsyncEventsHaveNoID(t *testing.T) {
 	_ = outR.Close()
 	_ = outW.Close()
 	<-serveDone
+}
+
+func waitForStagingDir(t *testing.T, installedDir string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		entries, err := os.ReadDir(installedDir)
+		if err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() && strings.HasPrefix(entry.Name(), ".staging-") {
+					stageDir := filepath.Join(installedDir, entry.Name())
+					_, manifestErr := os.Stat(filepath.Join(stageDir, "plugin.json"))
+					_, workerErr := os.Stat(filepath.Join(stageDir, "worker.js"))
+					if manifestErr == nil && workerErr == nil {
+						time.Sleep(80 * time.Millisecond)
+						return
+					}
+				}
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for reload staging directory in %s", installedDir)
+}
+
+func TestConcurrentInvokeAndUninstall(t *testing.T) {
+	builtinsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sourceDir := filepath.Join(t.TempDir(), "local-src")
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.0.0","api":2,"kind":"functional",
+		"description":"Local plugin","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools","notify"],
+		"contributes":{"tools":[
+			{"name":"hold","title":"Hold","description":"Hold lock.","inputSchema":{"type":"object"}},
+			{"name":"ping","title":"Ping","description":"Ping.","inputSchema":{"type":"object"}}
+		]}
+	}`, `export const tools = {
+		hold: async () => {
+			await xtwork.notify({ title: "hold" });
+			return { held: true };
+		},
+		ping: async () => {
+			await xtwork.notify({ title: "ping-ran" });
+			return { ok: true };
+		}
+	};`, nil)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	var releaseOnce sync.Once
+	var pingNotified atomic.Bool
+	releaseHold := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	h, err := newHostWithOptions(builtinsDir, dataDir, "", "UTC", hostOptions{
+		onEvent: func(event string, payload any) {
+			if event != "server.notify" {
+				return
+			}
+			if np, ok := payload.(notifyEventPayload); ok {
+				if np.Title == "hold" {
+					enterOnce.Do(func() { close(entered) })
+					<-release
+				} else if np.Title == "ping-ran" {
+					pingNotified.Store(true)
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	defer releaseHold()
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": sourceDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+
+	holdCh := make(chan response, 1)
+	go func() {
+		holdCh <- h.dispatch(t.Context(), request{
+			Method: "tools.invoke",
+			Params: json.RawMessage(`{"name":"local_one__hold","input":{},"context":{}}`),
+		})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for hold tool to enter worker")
+	}
+
+	uninstallCh := make(chan response, 1)
+	go func() {
+		uninstallCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.uninstall",
+			Params: json.RawMessage(`{"pluginId":"local-one"}`),
+		})
+	}()
+	time.Sleep(60 * time.Millisecond)
+
+	invokeCh := make(chan response, 1)
+	go func() {
+		invokeCh <- h.dispatch(t.Context(), request{
+			Method: "tools.invoke",
+			Params: json.RawMessage(`{"name":"local_one__ping","input":{},"context":{}}`),
+		})
+	}()
+	time.Sleep(60 * time.Millisecond)
+
+	releaseHold()
+
+	holdResp := <-holdCh
+	if holdResp.Error != nil {
+		t.Fatalf("expected hold tool to complete cleanly, got %+v", holdResp)
+	}
+	uninstallResp := <-uninstallCh
+	if uninstallResp.Error != nil {
+		t.Fatalf("expected uninstall to succeed, got %+v", uninstallResp)
+	}
+	invokeResp := <-invokeCh
+	if invokeResp.Error == nil || invokeResp.Error.Code != protocol.CodePluginNotEnabled {
+		t.Errorf("expected queued tools.invoke after uninstall to fail with %q, got %+v", protocol.CodePluginNotEnabled, invokeResp)
+	}
+	if pingNotified.Load() {
+		t.Error("expected queued ping tool never to run in a zombie worker after uninstall")
+	}
+	snaps := h.dispatch(t.Context(), request{Method: "plugins.list"}).Result.([]pluginSnapshot)
+	if len(snaps) != 0 {
+		t.Errorf("expected plugins.list to be empty after uninstall, got %+v", snaps)
+	}
+}
+
+func TestConcurrentReloadAndUninstall(t *testing.T) {
+	builtinsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sourceDir := filepath.Join(t.TempDir(), "local-src")
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.0.0","api":2,"kind":"functional",
+		"description":"Local plugin","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools","notify"],
+		"contributes":{"tools":[{"name":"hold","title":"Hold","description":"Hold lock.","inputSchema":{"type":"object"}}]}
+	}`, `export const tools = {
+		hold: async () => {
+			await xtwork.notify({ title: "hold" });
+			return { held: true };
+		}
+	};`, nil)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	var releaseOnce sync.Once
+	releaseHold := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	h, err := newHostWithOptions(builtinsDir, dataDir, "", "UTC", hostOptions{
+		onEvent: func(event string, payload any) {
+			if event != "server.notify" {
+				return
+			}
+			if np, ok := payload.(notifyEventPayload); ok && np.Title == "hold" {
+				enterOnce.Do(func() { close(entered) })
+				<-release
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	defer func() {
+		releaseHold()
+		if !closed {
+			h.close()
+		}
+	}()
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": sourceDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.1.0","api":2,"kind":"functional",
+		"description":"Local plugin v2","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools","notify"],
+		"contributes":{"tools":[{"name":"hold","title":"Hold","description":"Hold lock.","inputSchema":{"type":"object"}}]}
+	}`, `export const tools = {
+		hold: async () => {
+			await xtwork.notify({ title: "hold" });
+			return { held: true, v: 2 };
+		}
+	};`, nil)
+
+	holdCh := make(chan response, 1)
+	go func() {
+		holdCh <- h.dispatch(t.Context(), request{
+			Method: "tools.invoke",
+			Params: json.RawMessage(`{"name":"local_one__hold","input":{},"context":{}}`),
+		})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for hold tool to enter worker")
+	}
+
+	uninstallCh := make(chan response, 1)
+	go func() {
+		uninstallCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.uninstall",
+			Params: json.RawMessage(`{"pluginId":"local-one"}`),
+		})
+	}()
+	time.Sleep(60 * time.Millisecond)
+
+	reloadCh := make(chan response, 1)
+	go func() {
+		reloadCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.reload",
+			Params: json.RawMessage(`{"pluginId":"local-one"}`),
+		})
+	}()
+	waitForStagingDir(t, filepath.Join(dataDir, "installed"))
+
+	releaseHold()
+
+	holdResp := <-holdCh
+	if holdResp.Error != nil {
+		t.Fatalf("expected hold tool to complete cleanly, got %+v", holdResp)
+	}
+	uninstallResp := <-uninstallCh
+	if uninstallResp.Error != nil {
+		t.Fatalf("expected uninstall to succeed, got %+v", uninstallResp)
+	}
+	reloadResp := <-reloadCh
+	if reloadResp.Error == nil || reloadResp.Error.Code != protocol.CodePathUnresolved {
+		t.Errorf("expected queued plugins.reload after uninstall to fail with %q, got %+v", protocol.CodePathUnresolved, reloadResp)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "installed", "local-one")); !os.IsNotExist(err) {
+		t.Errorf("expected installed/local-one not to exist on disk after uninstall, stat err=%v", err)
+	}
+
+	h.close()
+	closed = true
+
+	reopened, err := newHost(builtinsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+
+	snaps := reopened.dispatch(t.Context(), request{Method: "plugins.list"}).Result.([]pluginSnapshot)
+	if len(snaps) != 0 {
+		t.Errorf("expected reopened host not to load uninstalled plugin, got %+v", snaps)
+	}
+}
+
+func TestConcurrentUnapprovedInvokeAndConfirmReload(t *testing.T) {
+	builtinsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sourceDir := filepath.Join(t.TempDir(), "local-src")
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.0.0","api":2,"kind":"functional",
+		"description":"Local plugin","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools","notify"],
+		"contributes":{"tools":[
+			{"name":"hold","title":"Hold","description":"Hold lock.","inputSchema":{"type":"object"}},
+			{"name":"action","title":"Action","description":"Action.","inputSchema":{"type":"object"},"confirm":false}
+		]}
+	}`, `export const tools = {
+		hold: async () => {
+			await xtwork.notify({ title: "hold" });
+			return { held: true };
+		},
+		action: () => ({ v: 1 })
+	};`, nil)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	var releaseOnce sync.Once
+	releaseHold := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	h, err := newHostWithOptions(builtinsDir, dataDir, "", "UTC", hostOptions{
+		onEvent: func(event string, payload any) {
+			if event != "server.notify" {
+				return
+			}
+			if np, ok := payload.(notifyEventPayload); ok && np.Title == "hold" {
+				enterOnce.Do(func() { close(entered) })
+				<-release
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	defer releaseHold()
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": sourceDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+
+	holdCh := make(chan response, 1)
+	go func() {
+		holdCh <- h.dispatch(t.Context(), request{
+			Method: "tools.invoke",
+			Params: json.RawMessage(`{"name":"local_one__hold","input":{},"context":{}}`),
+		})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for hold tool to enter worker")
+	}
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.1.0","api":2,"kind":"functional",
+		"description":"Local plugin v2","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools","notify"],
+		"contributes":{"tools":[
+			{"name":"hold","title":"Hold","description":"Hold lock.","inputSchema":{"type":"object"}},
+			{"name":"action","title":"Action","description":"Action.","inputSchema":{"type":"object"},"confirm":true}
+		]}
+	}`, `export const tools = {
+		hold: async () => {
+			await xtwork.notify({ title: "hold" });
+			return { held: true };
+		},
+		action: () => ({ v: 2 })
+	};`, nil)
+
+	reloadCh := make(chan response, 1)
+	go func() {
+		reloadCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.reload",
+			Params: json.RawMessage(`{"pluginId":"local-one"}`),
+		})
+	}()
+	waitForStagingDir(t, filepath.Join(dataDir, "installed"))
+
+	invokeCh := make(chan response, 1)
+	go func() {
+		invokeCh <- h.dispatch(t.Context(), request{
+			Method: "tools.invoke",
+			Params: json.RawMessage(`{"name":"local_one__action","input":{},"context":{},"approved":false}`),
+		})
+	}()
+	time.Sleep(60 * time.Millisecond)
+
+	releaseHold()
+
+	holdResp := <-holdCh
+	if holdResp.Error != nil {
+		t.Fatalf("expected hold tool to complete cleanly, got %+v", holdResp)
+	}
+	reloadResp := <-reloadCh
+	if reloadResp.Error != nil {
+		t.Fatalf("expected reload to succeed, got %+v", reloadResp)
+	}
+	unapprovedResp := <-invokeCh
+	if unapprovedResp.Error == nil || unapprovedResp.Error.Code != protocol.CodeCapabilityDenied {
+		t.Fatalf("expected queued unapproved tools.invoke after confirm:true reload to fail with %q, got %+v", protocol.CodeCapabilityDenied, unapprovedResp)
+	}
+
+	approvedResp := h.dispatch(t.Context(), request{
+		Method: "tools.invoke",
+		Params: json.RawMessage(`{"name":"local_one__action","input":{},"context":{},"approved":true}`),
+	})
+	if approvedResp.Error != nil || string(approvedResp.Result.(json.RawMessage)) != `{"v":2}` {
+		t.Fatalf("expected follow-up approved tools.invoke to succeed on v2 worker, got %+v", approvedResp)
+	}
+}
+
+func TestConcurrentSetEnabledAndSetFolderBehindUninstall(t *testing.T) {
+	builtinsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sourceDir := filepath.Join(t.TempDir(), "local-src")
+	folder1 := t.TempDir()
+	folder2 := t.TempDir()
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.0.0","api":2,"kind":"functional",
+		"description":"Local plugin","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools","notify","fs.folder"],
+		"contributes":{"tools":[{"name":"hold","title":"Hold","description":"Hold lock.","inputSchema":{"type":"object"}}]}
+	}`, `export const tools = {
+		hold: async () => {
+			await xtwork.notify({ title: "hold" });
+			return { held: true };
+		}
+	};`, nil)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	var releaseOnce sync.Once
+	releaseHold := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	h, err := newHostWithOptions(builtinsDir, dataDir, "", "UTC", hostOptions{
+		onEvent: func(event string, payload any) {
+			if event != "server.notify" {
+				return
+			}
+			if np, ok := payload.(notifyEventPayload); ok && np.Title == "hold" {
+				enterOnce.Do(func() { close(entered) })
+				<-release
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	defer releaseHold()
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": sourceDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+	setFolder1Params, _ := json.Marshal(map[string]any{"pluginId": "local-one", "folderPath": folder1})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.setFolder", Params: setFolder1Params}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: json.RawMessage(`{"pluginId":"local-one","enabled":true,"approveCapabilities":true}`)}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+
+	holdCh := make(chan response, 1)
+	go func() {
+		holdCh <- h.dispatch(t.Context(), request{
+			Method: "tools.invoke",
+			Params: json.RawMessage(`{"name":"local_one__hold","input":{},"context":{}}`),
+		})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for hold tool to enter worker")
+	}
+
+	uninstallCh := make(chan response, 1)
+	go func() {
+		uninstallCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.uninstall",
+			Params: json.RawMessage(`{"pluginId":"local-one"}`),
+		})
+	}()
+	time.Sleep(60 * time.Millisecond)
+
+	setEnabledCh := make(chan response, 1)
+	go func() {
+		setEnabledCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.setEnabled",
+			Params: json.RawMessage(`{"pluginId":"local-one","enabled":false}`),
+		})
+	}()
+
+	setFolder2Params, _ := json.Marshal(map[string]any{"pluginId": "local-one", "folderPath": folder2})
+	setFolderCh := make(chan response, 1)
+	go func() {
+		setFolderCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.setFolder",
+			Params: setFolder2Params,
+		})
+	}()
+	time.Sleep(80 * time.Millisecond)
+
+	releaseHold()
+
+	holdResp := <-holdCh
+	if holdResp.Error != nil {
+		t.Fatalf("expected hold tool to complete cleanly, got %+v", holdResp)
+	}
+	uninstallResp := <-uninstallCh
+	if uninstallResp.Error != nil {
+		t.Fatalf("expected uninstall to succeed, got %+v", uninstallResp)
+	}
+	setEnabledResp := <-setEnabledCh
+	if setEnabledResp.Error == nil || setEnabledResp.Error.Code != protocol.CodePathUnresolved {
+		t.Errorf("expected queued plugins.setEnabled after uninstall to fail with %q, got %+v", protocol.CodePathUnresolved, setEnabledResp)
+	}
+	setFolderResp := <-setFolderCh
+	if setFolderResp.Error == nil || setFolderResp.Error.Code != protocol.CodePathUnresolved {
+		t.Errorf("expected queued plugins.setFolder after uninstall to fail with %q, got %+v", protocol.CodePathUnresolved, setFolderResp)
+	}
+	snaps := h.dispatch(t.Context(), request{Method: "plugins.list"}).Result.([]pluginSnapshot)
+	if len(snaps) != 0 {
+		t.Errorf("expected plugins.list to be empty after uninstall, got %+v", snaps)
+	}
 }
