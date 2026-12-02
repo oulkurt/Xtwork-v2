@@ -197,7 +197,7 @@ func (s *pluginStorage) call(method string, params jsontext.Value) (jsontext.Val
 
 func writeStorage(filename string, values map[string]json.RawMessage) error {
 	dir := filepath.Dir(filename)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensureDirDurable(dir); err != nil {
 		return err
 	}
 	file, err := os.CreateTemp(dir, ".storage-*")

@@ -93,7 +93,7 @@ func (a *auditStore) record(rec auditRecord) {
 
 func (a *auditStore) appendLine(rec auditRecord) error {
 	dir := filepath.Dir(a.filename)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensureDirDurable(dir); err != nil {
 		return err
 	}
 	if info, err := os.Stat(a.filename); err == nil && info.Size() >= maxAuditFileSize {

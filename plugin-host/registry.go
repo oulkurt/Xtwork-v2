@@ -169,6 +169,9 @@ func ensureDirDurable(dir string) error {
 		return nil
 	}
 	if err := os.MkdirAll(clean, 0o700); err != nil {
+		for j := 0; j < len(missing); j++ {
+			_ = os.Remove(missing[j])
+		}
 		return err
 	}
 	for i := 0; i < len(missing); i++ {
@@ -445,9 +448,25 @@ func dirIdentity(path string) (string, error) {
 			if dev.IsValid() && ino.IsValid() {
 				return fmt.Sprintf("unix:%v:%v:%o", dev.Interface(), ino.Interface(), info.Mode().Perm()), nil
 			}
+			ct := v.FieldByName("CreationTime")
+			if ct.IsValid() && ct.Kind() == reflect.Struct {
+				hi := ct.FieldByName("HighDateTime")
+				lo := ct.FieldByName("LowDateTime")
+				if hi.IsValid() && lo.IsValid() {
+					return fmt.Sprintf("win:%v:%v:%o", hi.Interface(), lo.Interface(), info.Mode().Perm()), nil
+				}
+			}
 		}
 	}
 	return fmt.Sprintf("stat:%o:%d", info.Mode().Perm(), info.ModTime().UnixNano()), nil
+}
+
+func sameStagedIdentity(path, expectedIdentity string) bool {
+	if path == "" || expectedIdentity == "" {
+		return false
+	}
+	id, err := dirIdentity(path)
+	return err == nil && id == expectedIdentity
 }
 
 func matchesStagedDir(path, expectedFingerprint, expectedIdentity string) bool {
@@ -455,8 +474,7 @@ func matchesStagedDir(path, expectedFingerprint, expectedIdentity string) bool {
 		return false
 	}
 	if expectedIdentity != "" {
-		id, err := dirIdentity(path)
-		if err != nil || id != expectedIdentity {
+		if !sameStagedIdentity(path, expectedIdentity) {
 			return false
 		}
 	}
@@ -465,24 +483,26 @@ func matchesStagedDir(path, expectedFingerprint, expectedIdentity string) bool {
 }
 
 func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
-	if tx.BackupDir == "" {
-		if tx.TargetDir != "" && tx.StagedIdentity != "" && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
-			if removePluginDirAtomic(filepath.Dir(tx.TargetDir), tx.TargetDir, tx.OpID) == nil {
-				return true, false
+	handleMissingBackup := func() (bool, bool) {
+		if tx.TargetDir != "" && tx.StagedIdentity != "" {
+			if matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+				if removePluginDirAtomic(filepath.Dir(tx.TargetDir), tx.TargetDir, tx.OpID) == nil {
+					return true, false
+				}
+				return false, true
 			}
-			return false, true
+			if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
+				return false, true
+			}
 		}
 		return true, false
 	}
+	if tx.BackupDir == "" {
+		return handleMissingBackup()
+	}
 	_, bakErr := os.Lstat(tx.BackupDir)
 	if errors.Is(bakErr, os.ErrNotExist) {
-		if tx.TargetDir != "" && tx.StagedIdentity != "" && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
-			if removePluginDirAtomic(filepath.Dir(tx.TargetDir), tx.TargetDir, tx.OpID) == nil {
-				return true, false
-			}
-			return false, true
-		}
-		return true, false
+		return handleMissingBackup()
 	}
 	if bakErr != nil {
 		return false, false
@@ -1339,18 +1359,22 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 		_ = saveRegistry(dataDir, *reg)
 	}
 
-	if entries, err := os.ReadDir(installedDir); err == nil {
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".staging-") {
-				_ = removeDirForce(filepath.Join(installedDir, entry.Name()))
+	if syncDir(installedDir) == nil {
+		if entries, err := os.ReadDir(installedDir); err == nil {
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".staging-") {
+					_ = removeDirForce(filepath.Join(installedDir, entry.Name()))
+				}
 			}
 		}
 	}
-	if entries, err := os.ReadDir(dataDir); err == nil {
-		for _, entry := range entries {
-			name := entry.Name()
-			if strings.HasPrefix(name, ".staging-") || strings.HasPrefix(name, ".lifecycle-tmp-") || strings.HasPrefix(name, ".registry-") {
-				_ = removeDirForce(filepath.Join(dataDir, name))
+	if syncDir(dataDir) == nil {
+		if entries, err := os.ReadDir(dataDir); err == nil {
+			for _, entry := range entries {
+				name := entry.Name()
+				if strings.HasPrefix(name, ".staging-") || strings.HasPrefix(name, ".lifecycle-tmp-") || strings.HasPrefix(name, ".registry-") {
+					_ = removeDirForce(filepath.Join(dataDir, name))
+				}
 			}
 		}
 	}

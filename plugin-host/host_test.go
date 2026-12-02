@@ -4522,6 +4522,12 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if err := removeLifecycleTx(ulData, ulOp); err == nil {
 			t.Fatal("expected removeLifecycleTx to fail when dataDir sync fails after unlink")
 		}
+		if _, statErr := os.Lstat(lifecycleTxPath(ulData, ulOp)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected WAL file to have been unlinked before dataDir sync failed, statErr=%v", statErr)
+		}
+		if err := removeLifecycleTx(ulData, ulOp); err == nil {
+			t.Fatal("expected removeLifecycleTx retry on ENOENT to still fail while dataDir sync fails")
+		}
 		if err := os.Chmod(ulData, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -4615,21 +4621,52 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	if resp := okh.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: sfEnable}); resp.Error != nil {
 		t.Fatalf("setEnabled bound failed: %+v", resp.Error)
 	}
-	sfSrcV2 := makeSrc("r24folderok", "2.0.0", []string{"storage"})
-	sfReload, _ := json.Marshal(map[string]any{"pluginId": "r24folderok", "sourceDir": sfSrcV2})
-	if resp := okh.dispatch(t.Context(), request{Method: "plugins.reload", Params: sfReload}); resp.Error != nil {
-		t.Fatalf("reload removing fs.folder failed: %+v", resp.Error)
-	}
-	sfClear, _ := json.Marshal(map[string]any{"pluginId": "r24folderok", "folderPath": ""})
-	if resp := okh.dispatch(t.Context(), request{Method: "plugins.setFolder", Params: sfClear}); resp.Error == nil || resp.Error.Code != protocol.CodeCapabilityDenied {
-		t.Fatalf("expected setFolder after reload removed fs.folder to return CodeCapabilityDenied, got=%+v", resp.Error)
-	}
 	okh.mu.Lock()
 	sfEntry := okh.findFunctionalLocked("r24folderok")
-	sfStillEnabled := sfEntry != nil && sfEntry.enabled
+	okh.mu.Unlock()
+	if sfEntry == nil {
+		t.Fatal("expected r24folderok to be loaded")
+	}
+	sfEntry.opMu.Lock()
+	sfDone := make(chan *protocol.Error, 1)
+	go func() {
+		_, err := okh.setFolder(setFolderParams{PluginID: "r24folderok", FolderPath: ""})
+		sfDone <- err
+	}()
+	sfDeadline := time.Now().Add(5 * time.Second)
+	stackBuf := make([]byte, 1<<20)
+	sfBlockedOnOpMu := false
+	for time.Now().Before(sfDeadline) {
+		n := runtime.Stack(stackBuf, true)
+		stacks := string(stackBuf[:n])
+		for _, block := range strings.Split(stacks, "\n\n") {
+			if strings.Contains(block, "(*host).setFolder") && strings.Contains(block, "(*Mutex).Lock") {
+				sfBlockedOnOpMu = true
+				break
+			}
+		}
+		if sfBlockedOnOpMu {
+			break
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+	if !sfBlockedOnOpMu {
+		sfEntry.opMu.Unlock()
+		t.Fatal("timed out waiting for setFolder goroutine to block on opMu")
+	}
+	okh.mu.Lock()
+	sfEntry.manifest.Capabilities = []string{"storage"}
+	okh.mu.Unlock()
+	sfEntry.opMu.Unlock()
+	if sfErr := <-sfDone; sfErr == nil || sfErr.Code != protocol.CodeCapabilityDenied {
+		t.Fatalf("expected concurrent setFolder after fs.folder removal to return CodeCapabilityDenied, got=%+v", sfErr)
+	}
+	okh.mu.Lock()
+	sfStillEnabled := sfEntry.enabled
 	okh.mu.Unlock()
 	if !sfStillEnabled {
-		t.Fatal("expected r24folderok to remain enabled after denied setFolder clear")
+		t.Fatal("expected r24folderok to remain enabled after concurrent denied setFolder clear")
 	}
 
 	piPlugins := t.TempDir()
@@ -4668,6 +4705,50 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	if err := os.Remove(filepath.Join(piTarget, "extra.txt")); err != nil {
 		t.Fatal(err)
 	}
+	prSrc := makeSrc("r26partialreload", "2.0.0", []string{})
+	if err := os.WriteFile(filepath.Join(prSrc, "extra.txt"), []byte("optional"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prTarget := filepath.Join(piInstalled, "r26partialreload")
+	if err := os.Rename(prSrc, prTarget); err != nil {
+		t.Fatal(err)
+	}
+	prFP, err := hashDir(prTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prID, err := dirIdentity(prTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prOp := newOpID()
+	if err := saveRegistry(piData, registryFile{
+		Plugins: map[string]registryRecord{
+			"r26partialreload": {
+				PluginID:            "r26partialreload",
+				Source:              "local",
+				Enabled:             true,
+				Revision:            1,
+				GrantedCapabilities: []string{},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(piData, lifecycleTx{
+		OpID:              prOp,
+		Kind:              "reload",
+		PluginID:          "r26partialreload",
+		TargetDir:         prTarget,
+		StagedFingerprint: prFP,
+		StagedIdentity:    prID,
+		BackupDir:         filepath.Join(piInstalled, ".backup-r26partialreload.missing"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(prTarget, "extra.txt")); err != nil {
+		t.Fatal(err)
+	}
 	pih, err := newHost(piPlugins, piData, "", "UTC")
 	if err != nil {
 		t.Fatal(err)
@@ -4675,8 +4756,15 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	defer pih.close()
 	pih.mu.Lock()
 	piLoaded := pih.findFunctionalLocked("r25partialinst") != nil
+	prLoaded := pih.findFunctionalLocked("r26partialreload") != nil
 	pih.mu.Unlock()
 	if piLoaded {
 		t.Fatal("expected partially-deleted uncommitted install matching StagedIdentity NOT to load")
+	}
+	if prLoaded {
+		t.Fatal("expected partially-deleted uncommitted missing-backup reload matching StagedIdentity NOT to load")
+	}
+	if _, statErr := os.Lstat(lifecycleTxPath(piData, prOp)); statErr != nil {
+		t.Fatalf("expected uncommitted missing-backup reload WAL with matching StagedIdentity to remain on disk, err=%v", statErr)
 	}
 }

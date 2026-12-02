@@ -84,7 +84,7 @@ func (s *pluginScheduler) loadLocked() error {
 
 func (s *pluginScheduler) persistLocked(next map[string]scheduleEntry) error {
 	dir := filepath.Dir(s.filename)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensureDirDurable(dir); err != nil {
 		return err
 	}
 	file, err := os.CreateTemp(dir, ".schedules-*")
