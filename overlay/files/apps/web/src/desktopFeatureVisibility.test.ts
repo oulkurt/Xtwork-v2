@@ -39,6 +39,9 @@ it("exposes providers in ordinary mode while keeping git/worktree/terminal devel
   expect(isDesktopSettingsPathVisible("/settings/diffs", false)).toBe(true);
   expect(isDesktopSettingsPathVisible("/settings/browser", false)).toBe(true);
   expect(isDesktopSettingsPathVisible("/settings/remote-connections", false)).toBe(true);
+  expect(isDesktopSettingsPathVisible("/settings/feedback", false)).toBe(true);
+  expect(isDesktopSettingsPathVisible("/settings/feedback", true)).toBe(true);
+  expect(isDesktopSettingVisible({ to: "/settings/feedback", id: "feedback" }, false)).toBe(true);
   expect(isDesktopSettingVisible({ to: "/settings/diffs", id: "proactive-panels" }, false)).toBe(
     false,
   );

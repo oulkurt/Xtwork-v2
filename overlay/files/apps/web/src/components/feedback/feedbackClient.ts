@@ -162,10 +162,16 @@ export async function fetchFeedbackItem(
 export async function updateFeedbackProfile(
   nickname: string,
 ): Promise<{ readonly identity: FeedbackIdentityState }> {
-  return feedbackRequest<{ readonly identity: FeedbackIdentityState }>("profile", {
+  const payload = await feedbackRequest<unknown>("profile", {
     method: "POST",
     body: { nickname },
   });
+  const record = asRecord(payload);
+  const identity =
+    record && "identity" in record && asRecord(record.identity) !== null
+      ? (record.identity as FeedbackIdentityState)
+      : (payload as FeedbackIdentityState);
+  return { identity };
 }
 
 export async function previewSessionDiagnostic(
@@ -248,10 +254,16 @@ export async function fetchFeedbackDraft(
   signal?: AbortSignal,
 ): Promise<{ readonly draft: FeedbackDraft }> {
   const encoded = encodeURIComponent(draftId);
-  return feedbackRequest<{ readonly draft: FeedbackDraft }>(
+  const payload = await feedbackRequest<unknown>(
     `drafts/${encoded}`,
     signal ? { signal } : {},
   );
+  const record = asRecord(payload);
+  const draft =
+    record && "draft" in record && asRecord(record.draft) !== null
+      ? (record.draft as FeedbackDraft)
+      : (payload as FeedbackDraft);
+  return { draft };
 }
 
 export async function deleteFeedbackDraft(

@@ -1,6 +1,12 @@
 import type { PluginActionReceipt as PluginActionReceiptData } from "@t3tools/shared/xtworkPluginReceipt";
-import { BookOpenIcon, CalendarIcon, ListTodoIcon } from "lucide-react";
+import { useNavigate } from "@tanstack/react-router";
+import { BookOpenIcon, CalendarIcon, LightbulbIcon, ListTodoIcon, ShieldCheckIcon } from "lucide-react";
 import { useState } from "react";
+import { cn } from "~/lib/utils";
+import {
+  FEEDBACK_CATEGORY_BADGE_CLASSES,
+  FEEDBACK_CATEGORY_LABELS,
+} from "../feedback/feedbackClient";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { callPluginView, dispatchPluginViewsNotify, openPluginPanel } from "./pluginClient";
@@ -194,6 +200,64 @@ function ObsidianReceipt({
   );
 }
 
+function FeedbackDraftReceipt({
+  item,
+}: {
+  readonly item: Extract<PluginActionReceiptData, { kind: "app__prepare_feedback" }>;
+}) {
+  const navigate = useNavigate();
+  const bodyPreview = item.bodyPreview.trim();
+
+  return (
+    <div
+      data-testid="feedback-draft-receipt"
+      className="flex flex-wrap items-start gap-x-2.5 gap-y-2 rounded-xl border border-border/80 bg-card/85 px-3 py-2.5 text-sm shadow-2xs"
+    >
+      <LightbulbIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex flex-wrap items-center gap-1.5" role="status">
+          <span
+            className={cn(
+              "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none",
+              FEEDBACK_CATEGORY_BADGE_CLASSES[item.category],
+            )}
+          >
+            {FEEDBACK_CATEGORY_LABELS[item.category]}
+          </span>
+          <span className="min-w-0 break-words font-medium text-foreground">
+            {`已整理反馈草稿：${item.title}`}
+          </span>
+        </div>
+        {bodyPreview.length > 0 ? (
+          <p className="line-clamp-2 break-words text-xs leading-relaxed text-muted-foreground">
+            {bodyPreview}
+          </p>
+        ) : null}
+        {item.attachSession ? (
+          <div className="flex items-center gap-1 text-xs text-muted-foreground">
+            <ShieldCheckIcon aria-hidden className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <span>将脱敏附带当前对话（仅开发者可见）</span>
+          </div>
+        ) : null}
+      </div>
+      <div className="ms-auto flex shrink-0 items-center self-center">
+        <Button
+          variant="outline"
+          size="xs"
+          onClick={() =>
+            void navigate({
+              to: "/settings/feedback",
+              search: { draftId: item.draftId, compose: "1" },
+            })
+          }
+        >
+          查看并提交反馈
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function PluginActionReceipt({ item }: { readonly item: PluginActionReceiptData }) {
   switch (item.kind) {
     case "todo__create":
@@ -202,5 +266,7 @@ export function PluginActionReceipt({ item }: { readonly item: PluginActionRecei
       return <CalendarReceipt item={item} />;
     case "obsidian__write":
       return <ObsidianReceipt item={item} />;
+    case "app__prepare_feedback":
+      return <FeedbackDraftReceipt item={item} />;
   }
 }

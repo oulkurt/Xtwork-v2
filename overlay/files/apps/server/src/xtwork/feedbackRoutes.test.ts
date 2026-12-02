@@ -396,6 +396,16 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
       expect(gotDraft.status).toBe(200);
       expect(gotDraft.body.draftId).toBe(draft.draftId);
 
+      const gotDraftPlural = yield* invokeRoute(service, {
+        method: "GET",
+        path: `/api/xtwork/feedback/drafts/${draft.draftId}`,
+        token: "desktop",
+      });
+      expect(gotDraftPlural.status).toBe(200);
+      expect((gotDraftPlural.body.draft as { draftId?: string } | undefined)?.draftId).toBe(
+        draft.draftId,
+      );
+
       const preview = yield* invokeRoute(service, {
         method: "GET",
         path: "/api/xtwork/feedback/session-preview?threadId=thread-fb-1&includeConversationText=false",
@@ -404,6 +414,16 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
       expect(preview.status).toBe(200);
       expect(preview.body.includeConversationText).toBe(false);
       expect(JSON.stringify(preview.body)).not.toContain("PRIVATE_SESSION_SECRET_PAYLOAD");
+
+      const postPreview = yield* invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/feedback/diagnostic/preview",
+        token: "desktop",
+        body: { threadId: "thread-fb-1", includeConversationText: false },
+      });
+      expect(postPreview.status).toBe(200);
+      expect(postPreview.body.includeConversationText).toBe(false);
+      expect(JSON.stringify(postPreview.body)).not.toContain("PRIVATE_SESSION_SECRET_PAYLOAD");
 
       const badImages = yield* invokeRoute(service, {
         method: "POST",
@@ -485,6 +505,19 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
       expect(delRes.status).toBe(200);
       expect(delRes.body.deleted).toBe(true);
 
+      const thirdDraft = yield* service.createDraft({
+        category: "feature",
+        title: "待删除草稿复数路径",
+        body: "测试删除复数路径",
+      });
+      const delPluralRes = yield* invokeRoute(service, {
+        method: "DELETE",
+        path: `/api/xtwork/feedback/drafts/${thirdDraft.draftId}`,
+        token: "desktop",
+      });
+      expect(delPluralRes.status).toBe(200);
+      expect(delPluralRes.body.deleted).toBe(true);
+
       remoteOnline = false;
       const offlineSubmit = yield* invokeRoute(service, {
         method: "POST",
@@ -508,6 +541,14 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
       });
       expect(offlineItem.status).toBe(200);
       expect(offlineItem.body.number).toBe(42);
+
+      const offlineItemPlural = yield* invokeRoute(service, {
+        method: "GET",
+        path: "/api/xtwork/feedback/items/42",
+        token: "desktop",
+      });
+      expect(offlineItemPlural.status).toBe(200);
+      expect(offlineItemPlural.body.number).toBe(42);
     }).pipe(Effect.scoped),
   );
 });

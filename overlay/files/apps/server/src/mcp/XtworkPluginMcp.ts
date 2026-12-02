@@ -116,7 +116,10 @@ export const visibilityLayer = McpServer.visibility(
     const activeTools = getActivePluginTools(plugins);
     return ({ target }: McpServer.MiddlewareOptions) =>
       Effect.succeed(
-        isPluginToolName(target) && target !== "app__current_time" && !target.startsWith("im__")
+        isPluginToolName(target) &&
+        target !== "app__current_time" &&
+        target !== "app__prepare_feedback" &&
+        !target.startsWith("im__")
           ? activeTools.has(target)
           : true,
       );

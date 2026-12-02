@@ -139,8 +139,10 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
       return jsonResponse(board);
     }
 
-    if (action.startsWith("item/")) {
-      const rawNumber = action.slice("item/".length);
+    if (action.startsWith("item/") || action.startsWith("items/")) {
+      const rawNumber = action.startsWith("items/")
+        ? action.slice("items/".length)
+        : action.slice("item/".length);
       const itemNumber = parsePositiveInt(rawNumber);
       if (itemNumber === undefined) {
         return errorResponse("无效的反馈编号。", 400);
@@ -170,8 +172,11 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
       );
     }
 
-    if (action.startsWith("draft/")) {
-      const draftId = asNonEmptyString(action.slice("draft/".length));
+    if (action.startsWith("draft/") || action.startsWith("drafts/")) {
+      const wrapped = action.startsWith("drafts/");
+      const draftId = asNonEmptyString(
+        wrapped ? action.slice("drafts/".length) : action.slice("draft/".length),
+      );
       if (!draftId) {
         return errorResponse("缺少草稿 ID。", 400);
       }
@@ -179,15 +184,19 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
       if (!draft) {
         return errorResponse("找不到指定的反馈草稿。", 404);
       }
-      return jsonResponse(draft);
+      return jsonResponse(wrapped ? { draft } : draft);
     }
 
     return errorResponse("找不到意见反馈接口。", 404);
   }
 
   if (method === "DELETE") {
-    if (action.startsWith("draft/")) {
-      const draftId = asNonEmptyString(action.slice("draft/".length));
+    if (action.startsWith("draft/") || action.startsWith("drafts/")) {
+      const draftId = asNonEmptyString(
+        action.startsWith("drafts/")
+          ? action.slice("drafts/".length)
+          : action.slice("draft/".length),
+      );
       if (!draftId) {
         return errorResponse("缺少草稿 ID。", 400);
       }
@@ -207,6 +216,21 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
       Effect.option,
     );
     const body = Option.isSome(rawBody) && isRecord(rawBody.value) ? rawBody.value : {};
+
+    if (action === "diagnostic/preview") {
+      const threadId = asNonEmptyString(body.threadId);
+      if (!threadId) {
+        return errorResponse("缺少会话 ID。", 400);
+      }
+      const includeConversationText =
+        typeof body.includeConversationText === "boolean" ? body.includeConversationText : true;
+      return yield* service.previewSession({ threadId, includeConversationText }).pipe(
+        Effect.match({
+          onSuccess: (preview) => jsonResponse(preview),
+          onFailure: serviceErrorResponse,
+        }),
+      );
+    }
 
     if (action === "profile") {
       const nickname = typeof body.nickname === "string" ? body.nickname : "";

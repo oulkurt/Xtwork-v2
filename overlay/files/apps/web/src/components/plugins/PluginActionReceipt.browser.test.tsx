@@ -91,3 +91,63 @@ it("renders obsidian__write conflict notice and opens obsidian panel", async () 
     window.removeEventListener(openPluginPanelEvent, onOpen);
   }
 });
+
+it("renders app__prepare_feedback draft receipt with shield notice and navigates to /settings/feedback", async () => {
+  await using screen = await render(
+    <PluginActionReceipt
+      item={{
+        kind: "app__prepare_feedback",
+        draftId: "draft_9f8e7d6c",
+        category: "bug",
+        title: "切换模型渠道后列表未刷新",
+        bodyPreview: "在模型渠道页保存后返回对话页，下拉列表仍显示旧模型。",
+        threadId: "thread-err-101",
+        attachSession: true,
+        createdAt: "2026-12-02T09:30:00.000Z",
+      }}
+    />,
+    { router: "/" },
+  );
+
+  await expect.element(screen.getByTestId("feedback-draft-receipt")).toBeVisible();
+  await expect.element(screen.getByText("Bug")).toBeVisible();
+  await expect.element(screen.getByText("已整理反馈草稿：切换模型渠道后列表未刷新")).toBeVisible();
+  await expect
+    .element(screen.getByText("在模型渠道页保存后返回对话页，下拉列表仍显示旧模型。"))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText("将脱敏附带当前对话（仅开发者可见）"))
+    .toBeVisible();
+
+  await screen.getByRole("button", { name: "查看并提交反馈" }).click();
+  await vi.waitFor(() => {
+    expect(screen.router?.state.location.pathname).toBe("/settings/feedback");
+    expect(screen.router?.state.location.search).toEqual({
+      draftId: "draft_9f8e7d6c",
+      compose: "1",
+    });
+  });
+});
+
+it("renders feature feedback draft receipt without session shield when attachSession is false", async () => {
+  await using screen = await render(
+    <PluginActionReceipt
+      item={{
+        kind: "app__prepare_feedback",
+        draftId: "draft_feature01",
+        category: "feature",
+        title: "支持批量导出已解决反馈",
+        bodyPreview: "",
+        attachSession: false,
+        createdAt: "2026-12-02T09:40:00.000Z",
+      }}
+    />,
+    { router: "/" },
+  );
+
+  await expect.element(screen.getByText("新功能请求")).toBeVisible();
+  await expect.element(screen.getByText("已整理反馈草稿：支持批量导出已解决反馈")).toBeVisible();
+  await expect
+    .element(screen.getByText("将脱敏附带当前对话（仅开发者可见）"))
+    .not.toBeInTheDocument();
+});

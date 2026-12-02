@@ -1,3 +1,439 @@
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index 1082b47e..3a1be976 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -96,6 +96,7 @@ import { requestUrl } from "../requestUrl.ts";
+ import * as XtworkImMcp from "../im/XtworkImMcp.ts";
+ import { isProtectedXtworkThread, XtworkIm } from "../im/XtworkImService.ts";
+ import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
++import * as XtworkFeedbackMcp from "../xtwork/feedbackMcp.ts";
+ import { isPluginToolName } from "./XtworkPluginHost.ts";
+ 
+ const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
+@@ -1404,6 +1405,8 @@ export const layerTools = Layer.mergeAll(
+   layerMessageToolkit,
+   XtworkPluginMcp.layer,
+   XtworkPluginMcp.visibilityLayer,
++  XtworkFeedbackMcp.layer,
++  XtworkFeedbackMcp.visibilityLayer,
+   XtworkImMcp.layer,
+   McpServer.visibility(({ method, target }) =>
+     Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index aa110ace..6c17d7be 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -94,6 +94,8 @@ import * as XtworkIm from "./im/XtworkImService.ts";
+ import * as XtworkInstallConsent from "./xtwork/installConsent.ts";
+ import * as XtworkProviderProvisioner from "./xtwork/providerProvisioner.ts";
+ import * as XtworkModelChannels from "./xtwork/modelChannelsRoutes.ts";
++import * as XtworkFeedbackRoutes from "./xtwork/feedbackRoutes.ts";
++import * as XtworkFeedbackService from "./xtwork/feedbackService.ts";
+ import * as PeerForwarding from "./peer/PeerForwarding.ts";
+ import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
+ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+@@ -874,6 +876,7 @@ const layerMakeRoutes = Layer.mergeAll(
+     XtworkIm.route,
+     XtworkProviderProvisioner.route,
+     XtworkModelChannels.route,
++    XtworkFeedbackRoutes.route,
+     GuestHttp.layer,
+     DeviceHubProxy.layer,
+     ServerBrowserStream.routeLayer,
+@@ -932,6 +935,7 @@ const layerMakeRoutes = Layer.mergeAll(
+   Layer.provide(ServerHttp.layerBrowserApiCors),
+   Layer.provide(ServerHttp.layerHttpCompression),
+ ).pipe(
++  Layer.provide(XtworkFeedbackService.layer),
+   Layer.provide(XtworkModelChannels.layer),
+ );
+ 
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index dd3b9866..e439b52e 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -2845,6 +2845,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           case "copy-thread-id":
+             copyThreadIdToClipboard(thread.id, { threadId: thread.id });
+             return;
++          case "report-feedback":
++            void router.navigate({
++              to: "/settings/feedback",
++              search: { compose: "1", threadId: threadRef.threadId },
++            });
++            return;
+           case "archive": {
+             if (confirmThreadArchive) {
+               const confirmed = await settlePromise(() =>
+diff --git a/apps/web/src/components/chat/ChatBannerLane.tsx b/apps/web/src/components/chat/ChatBannerLane.tsx
+index a5698341..d1a9cd3a 100644
+--- a/apps/web/src/components/chat/ChatBannerLane.tsx
++++ b/apps/web/src/components/chat/ChatBannerLane.tsx
+@@ -5,12 +5,17 @@ import type {
+   ServerProvider,
+   ThreadId,
+ } from "@t3tools/contracts";
++import { useNavigate } from "@tanstack/react-router";
+ import type { Dispatch, SetStateAction } from "react";
+ import {
+   dismissProviderStatusBannerForSession,
+   ProviderStatusBanner,
+ } from "./ProviderStatusBanner";
+-import { dismissThreadErrorBannerForSession, ThreadErrorBanner } from "./ThreadErrorBanner";
++import {
++  dismissThreadErrorBannerForSession,
++  getThreadErrorBannerMessage,
++  ThreadErrorBanner,
++} from "./ThreadErrorBanner";
+ 
+ /**
+  * The banners pinned above the timeline. The dismiss handlers are built here from plain
+@@ -41,6 +46,7 @@ export function ChatBannerLane(props: {
+     setThreadError,
+     setThreadErrorBannerDismissTick,
+   } = props;
++  const navigate = useNavigate();
+   return (
+     <div className="chat-banner-lane pointer-events-none absolute top-0 z-30 flex flex-col">
+       <ProviderStatusBanner
+@@ -53,6 +59,17 @@ export function ChatBannerLane(props: {
+         error={threadError}
+         errorClass={threadErrorClass}
+         errorCode={threadErrorCode}
++        onReportFeedback={() => {
++          if (!threadError) return;
++          void navigate({
++            to: "/settings/feedback",
++            search: {
++              compose: "1",
++              threadId,
++              error: getThreadErrorBannerMessage(threadError).slice(0, 500),
++            },
++          });
++        }}
+         onDismiss={() => {
+           setThreadError(threadId, null);
+           dismissThreadErrorBannerForSession(threadErrorBannerKey);
+diff --git a/apps/web/src/components/chat/ThreadErrorBanner.tsx b/apps/web/src/components/chat/ThreadErrorBanner.tsx
+index 8d6ebc71..a1f623e0 100644
+--- a/apps/web/src/components/chat/ThreadErrorBanner.tsx
++++ b/apps/web/src/components/chat/ThreadErrorBanner.tsx
+@@ -78,6 +78,7 @@ export function isThreadErrorBannerDismissedForSession(bannerKey: string | null)
+ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
+   error,
+   onDismiss,
++  onReportFeedback,
+   errorClass,
+   errorCode,
+ }: {
+@@ -85,11 +86,13 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
+   errorClass?: OrchestrationV2ProviderFailureClass | null;
+   errorCode?: string | null;
+   onDismiss?: () => void;
++  onReportFeedback?: () => void;
+ }) {
+   const gt = useGT();
+   if (!error) return null;
+   const workspaceLimit = errorCode === CHATGPT_WORKSPACE_USAGE_LIMIT_CODE;
+   const chatGptLimit = workspaceLimit || errorCode === CHATGPT_USAGE_LIMIT_CODE;
++  const showReportFeedback = !chatGptLimit && onReportFeedback !== undefined;
+   const variant = errorClass === "usage_limit" || chatGptLimit ? "warning" : "error";
+   return (
+     <div className="pointer-events-auto mx-auto w-fit max-w-[min(48rem,calc(100%-2rem))] pt-3">
+@@ -117,7 +120,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
+             <ExpandableText text={error} collapsedText={getThreadErrorBannerMessage(error)} />
+           )}
+         </AlertDescription>
+-        {(chatGptLimit || onDismiss) && (
++        {(chatGptLimit || showReportFeedback || onDismiss) && (
+           <AlertAction>
+             {workspaceLimit ? (
+               <Button variant="default" size="sm" onClick={copyAdminRequest}>
+@@ -125,6 +128,10 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
+               </Button>
+             ) : chatGptLimit ? (
+               <ChatGptUsageButton variant="default" size="sm" />
++            ) : showReportFeedback ? (
++              <Button variant="outline" size="xs" onClick={onReportFeedback}>
++                {gt("Report issue")}
++              </Button>
+             ) : null}
+             {onDismiss ? (
+               <Button
+diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+index 9c9d5324..f82c6aa5 100644
+--- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
++++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+@@ -242,7 +242,13 @@ export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEn
+     if (receipt) {
+       return (
+         <PluginActionReceipt
+-          key={receipt.kind === "obsidian__write" ? receipt.path : receipt.id}
++          key={
++            receipt.kind === "obsidian__write"
++              ? receipt.path
++              : receipt.kind === "app__prepare_feedback"
++                ? receipt.draftId
++                : receipt.id
++          }
+           item={receipt}
+         />
+       );
+diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+index 2a1355e7..47be0931 100644
+--- a/apps/web/src/components/settings/SettingsScopeSentence.tsx
++++ b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+@@ -60,6 +60,7 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
+   "/settings/connections",
+   // Access picks its environment on the page itself.
+   "/settings/access",
++  "/settings/feedback",
+   "/settings/about",
+ ]);
+ 
+diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+index bac76d54..f5f73cce 100644
+--- a/apps/web/src/components/settings/SettingsSidebarNav.tsx
++++ b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+@@ -21,6 +21,7 @@ import {
+   GitBranchIcon,
+   GlobeIcon,
+   InfoIcon,
++  LightbulbIcon,
+   Link2Icon,
+   MessageSquareTextIcon,
+   MessagesSquareIcon,
+@@ -118,6 +119,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
+   "/settings/secrets": KeyRoundIcon,
+   "/settings/maintenance": WrenchIcon,
+   "/settings/labs": FlaskConicalIcon,
++  "/settings/feedback": LightbulbIcon,
+   "/settings/about": InfoIcon,
+   "/settings/archived": ArchiveIcon,
+ };
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index bc5f38ad..b7f86f7c 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -42,6 +42,7 @@ export type SettingsPath =
+   | "/settings/secrets"
+   | "/settings/maintenance"
+   | "/settings/labs"
++  | "/settings/feedback"
+   | "/settings/about"
+   | "/settings/archived";
+ 
+@@ -120,6 +121,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
+   "/settings/secrets": msg("Secrets"),
+   "/settings/maintenance": msg("Maintenance"),
+   "/settings/labs": msg("Labs"),
++  "/settings/feedback": msg("Feedback"),
+   "/settings/about": msg("About"),
+   "/settings/voice": msg("Voice"),
+   "/settings/archived": msg("Archive"),
+@@ -181,7 +183,13 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
+   {
+     heading: msg("More"),
+     headingHidden: true,
+-    paths: ["/settings/maintenance", "/settings/labs", "/settings/about", "/settings/archived"],
++    paths: [
++      "/settings/maintenance",
++      "/settings/labs",
++      "/settings/feedback",
++      "/settings/about",
++      "/settings/archived",
++    ],
+   },
+ ];
+ 
+@@ -1485,6 +1493,14 @@ export const SETTINGS_SEARCH_ITEMS = [
+     to: "/settings/plugins",
+     searchTerms: ["plugins todo calendar obsidian appearance vault 扩展 插件 待办 日程 笔记 主题"],
+   },
++  {
++    id: "feedback",
++    title: msg("Feedback"),
++    to: "/settings/feedback",
++    searchTerms: [
++      "feedback bug feature suggestion board issue session diagnostic 意见箱 反馈 提议 建议 报错 会话 诊断",
++    ],
++  },
+   {
+     id: "archive",
+     title: msg("Archived threads"),
+@@ -1522,6 +1538,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
+   "/settings/scheduled-tasks": null,
+   "/settings/maintenance": null,
+   "/settings/labs": null,
++  "/settings/feedback": null,
+   "/settings/about": null,
+   "/settings/archived": "project-defaults",
+ };
+diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
+index 0f95a9a4..880f25c5 100644
+--- a/apps/web/src/components/threadActionMenu.logic.ts
++++ b/apps/web/src/components/threadActionMenu.logic.ts
+@@ -29,6 +29,7 @@ export type ThreadActionMenuId =
+   | "copy-branch"
+   | "copy-thread"
+   | "copy-thread-id"
++  | "report-feedback"
+   | "archive"
+   | "delete";
+ 
+@@ -129,6 +130,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
+     "find",
+     "new-thread-on-branch",
+     "project-settings",
++    "report-feedback",
+     "mark-unread",
+     "share-guest",
+     "copy",
+@@ -286,6 +288,11 @@ export function buildThreadActionMenuItems(
+       ],
+     },
+     { id: "project-settings", label: resolve(msg("Project settings")), icon: "settings" },
++    {
++      id: "report-feedback",
++      label: resolve(msg("Report feedback")),
++      icon: "message-square-warning",
++    },
+     {
+       id: "archive",
+       label: resolve(msg("Archive thread")),
+diff --git a/apps/web/src/hooks/useThreadActionMenu.ts b/apps/web/src/hooks/useThreadActionMenu.ts
+index 4e5914d0..dc090224 100644
+--- a/apps/web/src/hooks/useThreadActionMenu.ts
++++ b/apps/web/src/hooks/useThreadActionMenu.ts
+@@ -317,6 +317,12 @@ export function useThreadActionMenu(input: {
+         case "copy-thread-id":
+           copyThreadIdToClipboard(thread.id, { threadId: thread.id });
+           return;
++        case "report-feedback":
++          void router.navigate({
++            to: "/settings/feedback",
++            search: { compose: "1", threadId: threadRef.threadId },
++          });
++          return;
+         case "archive": {
+           if (confirmThreadArchive) {
+             const confirmed = await settlePromise(() =>
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index aeb8988c..9e7600ea 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -3,6 +3,9 @@
+   "22b5bc4b64f18ca9": "远程连接",
+   "435c0011b2e8fea7": "模型渠道",
+   "c1b7649ac731ed07": "插件",
++  "81cd4e150d2a29be": "意见箱",
++  "7fd3b8d8de343567": "反馈此问题",
++  "66709ec03236840e": "反馈此对话",
+   "d7e7974a9dfe58e5": "选择文件夹（按住 Shift 点击）",
+   "cf2e3864206551a5": "开发者功能",
+   "029c28229b003dbc": "显示开发者功能",
+diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
+index 5e0cdf52..b87dd61f 100644
+--- a/apps/web/src/routeTree.gen.ts
++++ b/apps/web/src/routeTree.gen.ts
+@@ -42,6 +42,7 @@ import { Route as ChatSettingsLabsRouteImport } from './routes/_chat.settings.la
+ import { Route as ChatSettingsKeybindingsRouteImport } from './routes/_chat.settings.keybindings'
+ import { Route as ChatSettingsIntegrationsRouteImport } from './routes/_chat.settings.integrations'
+ import { Route as ChatSettingsGeneralRouteImport } from './routes/_chat.settings.general'
++import { Route as ChatSettingsFeedbackRouteImport } from './routes/_chat.settings.feedback'
+ import { Route as ChatSettingsDiffsRouteImport } from './routes/_chat.settings.diffs'
+ import { Route as ChatSettingsDiagnosticsRouteImport } from './routes/_chat.settings.diagnostics'
+ import { Route as ChatSettingsDevicesRouteImport } from './routes/_chat.settings.devices'
+@@ -227,6 +228,11 @@ const ChatSettingsGeneralRoute = ChatSettingsGeneralRouteImport.update({
+   path: '/general',
+   getParentRoute: () => ChatSettingsRoute,
+ } as any)
++const ChatSettingsFeedbackRoute = ChatSettingsFeedbackRouteImport.update({
++  id: '/feedback',
++  path: '/feedback',
++  getParentRoute: () => ChatSettingsRoute,
++} as any)
+ const ChatSettingsDiffsRoute = ChatSettingsDiffsRouteImport.update({
+   id: '/diffs',
+   path: '/diffs',
+@@ -327,6 +333,7 @@ export interface FileRoutesByFullPath {
+   '/settings/devices': typeof ChatSettingsDevicesRoute
+   '/settings/diagnostics': typeof ChatSettingsDiagnosticsRoute
+   '/settings/diffs': typeof ChatSettingsDiffsRoute
++  '/settings/feedback': typeof ChatSettingsFeedbackRoute
+   '/settings/general': typeof ChatSettingsGeneralRoute
+   '/settings/integrations': typeof ChatSettingsIntegrationsRoute
+   '/settings/keybindings': typeof ChatSettingsKeybindingsRoute
+@@ -375,6 +382,7 @@ export interface FileRoutesByTo {
+   '/settings/devices': typeof ChatSettingsDevicesRoute
+   '/settings/diagnostics': typeof ChatSettingsDiagnosticsRoute
+   '/settings/diffs': typeof ChatSettingsDiffsRoute
++  '/settings/feedback': typeof ChatSettingsFeedbackRoute
+   '/settings/general': typeof ChatSettingsGeneralRoute
+   '/settings/integrations': typeof ChatSettingsIntegrationsRoute
+   '/settings/keybindings': typeof ChatSettingsKeybindingsRoute
+@@ -425,6 +433,7 @@ export interface FileRoutesById {
+   '/_chat/settings/devices': typeof ChatSettingsDevicesRoute
+   '/_chat/settings/diagnostics': typeof ChatSettingsDiagnosticsRoute
+   '/_chat/settings/diffs': typeof ChatSettingsDiffsRoute
++  '/_chat/settings/feedback': typeof ChatSettingsFeedbackRoute
+   '/_chat/settings/general': typeof ChatSettingsGeneralRoute
+   '/_chat/settings/integrations': typeof ChatSettingsIntegrationsRoute
+   '/_chat/settings/keybindings': typeof ChatSettingsKeybindingsRoute
+@@ -475,6 +484,7 @@ export interface FileRouteTypes {
+     | '/settings/devices'
+     | '/settings/diagnostics'
+     | '/settings/diffs'
++    | '/settings/feedback'
+     | '/settings/general'
+     | '/settings/integrations'
+     | '/settings/keybindings'
+@@ -523,6 +533,7 @@ export interface FileRouteTypes {
+     | '/settings/devices'
+     | '/settings/diagnostics'
+     | '/settings/diffs'
++    | '/settings/feedback'
+     | '/settings/general'
+     | '/settings/integrations'
+     | '/settings/keybindings'
+@@ -572,6 +583,7 @@ export interface FileRouteTypes {
+     | '/_chat/settings/devices'
+     | '/_chat/settings/diagnostics'
+     | '/_chat/settings/diffs'
++    | '/_chat/settings/feedback'
+     | '/_chat/settings/general'
+     | '/_chat/settings/integrations'
+     | '/_chat/settings/keybindings'
+@@ -838,6 +850,13 @@ declare module '@tanstack/react-router' {
+       preLoaderRoute: typeof ChatSettingsGeneralRouteImport
+       parentRoute: typeof ChatSettingsRoute
+     }
++    '/_chat/settings/feedback': {
++      id: '/_chat/settings/feedback'
++      path: '/feedback'
++      fullPath: '/settings/feedback'
++      preLoaderRoute: typeof ChatSettingsFeedbackRouteImport
++      parentRoute: typeof ChatSettingsRoute
++    }
+     '/_chat/settings/diffs': {
+       id: '/_chat/settings/diffs'
+       path: '/diffs'
+@@ -952,6 +971,7 @@ interface ChatSettingsRouteChildren {
+   ChatSettingsDevicesRoute: typeof ChatSettingsDevicesRoute
+   ChatSettingsDiagnosticsRoute: typeof ChatSettingsDiagnosticsRoute
+   ChatSettingsDiffsRoute: typeof ChatSettingsDiffsRoute
++  ChatSettingsFeedbackRoute: typeof ChatSettingsFeedbackRoute
+   ChatSettingsGeneralRoute: typeof ChatSettingsGeneralRoute
+   ChatSettingsIntegrationsRoute: typeof ChatSettingsIntegrationsRoute
+   ChatSettingsKeybindingsRoute: typeof ChatSettingsKeybindingsRoute
+@@ -985,6 +1005,7 @@ const ChatSettingsRouteChildren: ChatSettingsRouteChildren = {
+   ChatSettingsDevicesRoute: ChatSettingsDevicesRoute,
+   ChatSettingsDiagnosticsRoute: ChatSettingsDiagnosticsRoute,
+   ChatSettingsDiffsRoute: ChatSettingsDiffsRoute,
++  ChatSettingsFeedbackRoute: ChatSettingsFeedbackRoute,
+   ChatSettingsGeneralRoute: ChatSettingsGeneralRoute,
+   ChatSettingsIntegrationsRoute: ChatSettingsIntegrationsRoute,
+   ChatSettingsKeybindingsRoute: ChatSettingsKeybindingsRoute,
 diff --git a/packages/shared/package.json b/packages/shared/package.json
 index 34ca6182..a7736af9 100644
 --- a/packages/shared/package.json
