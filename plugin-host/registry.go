@@ -1,13 +1,18 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/oulkurt/Xtwork-v2/plugin-host/internal/plugins"
 	"github.com/oulkurt/Xtwork-v2/plugin-host/internal/protocol"
@@ -19,7 +24,86 @@ const (
 )
 
 type registryFile struct {
-	Plugins map[string]registryRecord `json:"plugins"`
+	Plugins         map[string]registryRecord `json:"plugins"`
+	LastCommittedOp string                    `json:"lastCommittedOp,omitempty"`
+	PendingCleanups []string                  `json:"pendingCleanups,omitempty"`
+}
+
+type lifecycleTx struct {
+	OpID          string   `json:"opId"`
+	Kind          string   `json:"kind"`
+	PluginID      string   `json:"pluginId"`
+	TargetDir     string   `json:"targetDir,omitempty"`
+	BackupDir     string   `json:"backupDir,omitempty"`
+	BackupTrash   string   `json:"backupTrash,omitempty"`
+	DataDir       string   `json:"dataDir,omitempty"`
+	DataBackupDir string   `json:"dataBackupDir,omitempty"`
+	DataTrash     string   `json:"dataTrash,omitempty"`
+	LegacyDir     string   `json:"legacyDir,omitempty"`
+	LegacyTrash   string   `json:"legacyTrash,omitempty"`
+	LegacyFiles   []string `json:"legacyFiles,omitempty"`
+}
+
+func (tx lifecycleTx) trashPaths() []string {
+	out := make([]string, 0, 3)
+	if tx.Kind == "reload" {
+		if tx.BackupDir != "" {
+			out = append(out, tx.BackupDir)
+		}
+		return out
+	}
+	if tx.BackupTrash != "" {
+		out = append(out, tx.BackupTrash)
+	}
+	if tx.DataTrash != "" {
+		out = append(out, tx.DataTrash)
+	}
+	if tx.LegacyTrash != "" {
+		out = append(out, tx.LegacyTrash)
+	}
+	return out
+}
+
+func newOpID() string {
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	return fmt.Sprintf("%d-%s", time.Now().UnixNano(), hex.EncodeToString(buf[:]))
+}
+
+func lifecycleTxPath(dataDir, opID string) string {
+	return filepath.Join(dataDir, ".lifecycle-tx-"+opID+".json")
+}
+
+func writeLifecycleTx(dataDir string, tx lifecycleTx) error {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dataDir, ".lifecycle-tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	enc := json.NewEncoder(file)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(tx); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), lifecycleTxPath(dataDir, tx.OpID))
+}
+
+func removeLifecycleTx(dataDir, opID string) {
+	if opID == "" {
+		return
+	}
+	_ = os.Remove(lifecycleTxPath(dataDir, opID))
 }
 
 type registryRecord struct {
@@ -74,63 +158,199 @@ func saveRegistry(dataDir string, reg registryFile) error {
 	return os.Rename(file.Name(), filepath.Join(dataDir, "registry.json"))
 }
 
-func extractTaggedPluginID(entryName, prefix string) string {
-	rest := strings.TrimPrefix(entryName, prefix)
-	if idx := strings.IndexByte(rest, '.'); idx > 0 {
-		return rest[:idx]
+func restoreUncommittedReload(tx lifecycleTx) bool {
+	if tx.BackupDir == "" {
+		return true
 	}
-	return ""
+	_, bakErr := os.Lstat(tx.BackupDir)
+	if errors.Is(bakErr, os.ErrNotExist) {
+		return true
+	}
+	if bakErr != nil {
+		return false
+	}
+	_, targetErr := os.Lstat(tx.TargetDir)
+	if errors.Is(targetErr, os.ErrNotExist) {
+		return os.Rename(tx.BackupDir, tx.TargetDir) == nil
+	}
+	if targetErr != nil {
+		return false
+	}
+	tmpParent, err := os.MkdirTemp(filepath.Dir(tx.TargetDir), ".staging-uncommitted-")
+	if err != nil {
+		return false
+	}
+	stagedTarget := filepath.Join(tmpParent, "pkg")
+	if err := os.Rename(tx.TargetDir, stagedTarget); err != nil {
+		_ = removeDirForce(tmpParent)
+		return false
+	}
+	if err := os.Rename(tx.BackupDir, tx.TargetDir); err != nil {
+		_ = os.Rename(stagedTarget, tx.TargetDir)
+		_ = removeDirForce(tmpParent)
+		return false
+	}
+	_ = removeDirForce(tmpParent)
+	return true
 }
 
-func reconcileStagingDirs(parentDir string, reg registryFile) {
-	entries, err := os.ReadDir(parentDir)
-	if err != nil {
-		return
+func restoreUninstallDirMove(targetDir, backupDir, trashParent string) bool {
+	if trashParent == "" {
+		return true
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		fullPath := filepath.Join(parentDir, name)
-		switch {
-		case strings.HasPrefix(name, ".staging-"):
-			_ = removeDirForce(fullPath)
-		case strings.HasPrefix(name, ".backup-"):
-			pluginID := extractTaggedPluginID(name, ".backup-")
-			if pluginID != "" {
-				if _, existsInReg := reg.Plugins[pluginID]; existsInReg {
-					targetDir := filepath.Join(parentDir, pluginID)
-					if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
-						if os.Rename(fullPath, targetDir) == nil {
-							continue
-						}
-						continue
-					}
-				}
+	if backupDir != "" {
+		_, bakErr := os.Lstat(backupDir)
+		if bakErr == nil {
+			_, targetErr := os.Lstat(targetDir)
+			if !errors.Is(targetErr, os.ErrNotExist) {
+				return false
 			}
-			_ = removeDirForce(fullPath)
-		case strings.HasPrefix(name, ".uninstall-"):
-			pluginID := extractTaggedPluginID(name, ".uninstall-")
-			if pluginID != "" {
-				if _, existsInReg := reg.Plugins[pluginID]; existsInReg {
-					targetDir := filepath.Join(parentDir, pluginID)
-					backupDir := filepath.Join(fullPath, "plugin")
-					if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
-						if _, bakErr := os.Lstat(backupDir); bakErr == nil {
-							if os.Rename(backupDir, targetDir) == nil {
-								_ = removeDirForce(fullPath)
-							}
-							continue
-						}
-					}
-				}
+			if os.Rename(backupDir, targetDir) != nil {
+				return false
 			}
-			_ = removeDirForce(fullPath)
+		} else if !errors.Is(bakErr, os.ErrNotExist) {
+			return false
 		}
 	}
+	_ = removeDirForce(trashParent)
+	return true
 }
 
-func cleanupStagingDirs(installedDir, dataDir string, reg registryFile) {
-	reconcileStagingDirs(installedDir, reg)
-	reconcileStagingDirs(dataDir, reg)
+func restoreUninstallLegacyMove(legacyDir, legacyTrash string, files []string) bool {
+	if legacyTrash == "" {
+		return true
+	}
+	allOK := true
+	for _, name := range files {
+		src := filepath.Join(legacyTrash, name)
+		dst := filepath.Join(legacyDir, name)
+		_, srcErr := os.Lstat(src)
+		if errors.Is(srcErr, os.ErrNotExist) {
+			continue
+		}
+		if srcErr != nil {
+			allOK = false
+			continue
+		}
+		_, dstErr := os.Lstat(dst)
+		if !errors.Is(dstErr, os.ErrNotExist) {
+			allOK = false
+			continue
+		}
+		if os.Rename(src, dst) != nil {
+			allOK = false
+			continue
+		}
+	}
+	if allOK {
+		_ = removeDirForce(legacyTrash)
+	}
+	return allOK
+}
+
+func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFile) map[string]bool {
+	skipLocalIDs := make(map[string]bool)
+	regDirty := false
+
+	if entries, err := os.ReadDir(dataDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasPrefix(name, ".lifecycle-tx-") || !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			txPath := filepath.Join(dataDir, name)
+			raw, err := os.ReadFile(txPath)
+			if err != nil {
+				continue
+			}
+			var tx lifecycleTx
+			if json.Unmarshal(raw, &tx) != nil || tx.OpID == "" {
+				continue
+			}
+			trash := tx.trashPaths()
+			committed := reg.LastCommittedOp == tx.OpID
+			if !committed {
+				for _, tp := range trash {
+					if slices.Contains(reg.PendingCleanups, tp) {
+						committed = true
+						break
+					}
+				}
+			}
+			if committed {
+				for _, tp := range trash {
+					if !slices.Contains(reg.PendingCleanups, tp) {
+						reg.PendingCleanups = append(reg.PendingCleanups, tp)
+						regDirty = true
+					}
+				}
+				_ = os.Remove(txPath)
+				continue
+			}
+			switch tx.Kind {
+			case "install":
+				if tx.TargetDir == "" || removeDirForce(tx.TargetDir) == nil {
+					_ = os.Remove(txPath)
+				} else if tx.PluginID != "" {
+					skipLocalIDs[tx.PluginID] = true
+				}
+			case "reload":
+				if restoreUncommittedReload(tx) {
+					_ = os.Remove(txPath)
+				}
+			case "uninstall":
+				allRestored := true
+				if !restoreUninstallDirMove(tx.TargetDir, tx.BackupDir, tx.BackupTrash) {
+					allRestored = false
+				}
+				if !restoreUninstallDirMove(tx.DataDir, tx.DataBackupDir, tx.DataTrash) {
+					allRestored = false
+				}
+				if !restoreUninstallLegacyMove(tx.LegacyDir, tx.LegacyTrash, tx.LegacyFiles) {
+					allRestored = false
+				}
+				if allRestored {
+					_ = os.Remove(txPath)
+				}
+			}
+		}
+	}
+
+	if len(reg.PendingCleanups) > 0 {
+		remaining := make([]string, 0, len(reg.PendingCleanups))
+		for _, p := range reg.PendingCleanups {
+			if p == "" {
+				regDirty = true
+				continue
+			}
+			if err := removeDirForce(p); err != nil {
+				remaining = append(remaining, p)
+			} else {
+				regDirty = true
+			}
+		}
+		reg.PendingCleanups = remaining
+	}
+	if regDirty {
+		_ = saveRegistry(dataDir, *reg)
+	}
+
+	if entries, err := os.ReadDir(installedDir); err == nil {
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".staging-") {
+				_ = removeDirForce(filepath.Join(installedDir, entry.Name()))
+			}
+		}
+	}
+	if entries, err := os.ReadDir(dataDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".staging-") || strings.HasPrefix(name, ".lifecycle-tmp-") || strings.HasPrefix(name, ".registry-") {
+				_ = removeDirForce(filepath.Join(dataDir, name))
+			}
+		}
+	}
+	return skipLocalIDs
 }
 
 func removeDirForce(dir string) error {
@@ -287,43 +507,77 @@ type directorySwap struct {
 	hadTarget bool
 }
 
-func beginDirectorySwap(stagingDir, targetDir, installedDir string) (*directorySwap, error) {
-	backupDir := filepath.Join(installedDir, ".backup-"+filepath.Base(targetDir)+"."+filepath.Base(stagingDir))
-	_ = removeDirForce(backupDir)
+func swapBackupPath(stagingDir, targetDir, installedDir string) string {
+	return filepath.Join(installedDir, ".backup-"+filepath.Base(targetDir)+"."+filepath.Base(stagingDir))
+}
+
+func beginDirectorySwapTo(stagingDir, targetDir, backupDir string) (*directorySwap, bool, error) {
 	hadTarget := false
 	if _, err := os.Lstat(targetDir); err == nil {
 		hadTarget = true
 		if err := os.Rename(targetDir, backupDir); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	if err := os.Rename(stagingDir, targetDir); err != nil {
 		if hadTarget {
-			_ = os.Rename(backupDir, targetDir)
+			if os.Rename(backupDir, targetDir) != nil {
+				return nil, true, err
+			}
 		}
-		return nil, err
+		return nil, false, err
 	}
 	return &directorySwap{
 		targetDir: targetDir,
 		backupDir: backupDir,
 		hadTarget: hadTarget,
-	}, nil
+	}, false, nil
 }
 
-func (s *directorySwap) commit() {
-	if s != nil && s.hadTarget {
-		_ = removeDirForce(s.backupDir)
+func beginDirectorySwap(stagingDir, targetDir, installedDir string) (*directorySwap, error) {
+	backupDir := swapBackupPath(stagingDir, targetDir, installedDir)
+	_ = removeDirForce(backupDir)
+	swap, _, err := beginDirectorySwapTo(stagingDir, targetDir, backupDir)
+	return swap, err
+}
+
+func (s *directorySwap) commit() error {
+	if s == nil || !s.hadTarget {
+		return nil
 	}
+	return removeDirForce(s.backupDir)
 }
 
-func (s *directorySwap) rollback() {
+func (s *directorySwap) rollback() error {
 	if s == nil {
-		return
+		return nil
 	}
-	_ = removeDirForce(s.targetDir)
-	if s.hadTarget {
-		_ = os.Rename(s.backupDir, s.targetDir)
+	if !s.hadTarget {
+		return removeDirForce(s.targetDir)
 	}
+	_, err := os.Lstat(s.targetDir)
+	if err == nil {
+		tmpParent, mkErr := os.MkdirTemp(filepath.Dir(s.targetDir), ".staging-rollback-")
+		if mkErr != nil {
+			return mkErr
+		}
+		stagedTarget := filepath.Join(tmpParent, "pkg")
+		if renErr := os.Rename(s.targetDir, stagedTarget); renErr != nil {
+			_ = removeDirForce(tmpParent)
+			return renErr
+		}
+		if renErr := os.Rename(s.backupDir, s.targetDir); renErr != nil {
+			_ = os.Rename(stagedTarget, s.targetDir)
+			_ = removeDirForce(tmpParent)
+			return renErr
+		}
+		_ = removeDirForce(tmpParent)
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return os.Rename(s.backupDir, s.targetDir)
+	}
+	return err
 }
 
 func swapDirectoryAtomic(stagingDir, targetDir, installedDir string) error {
@@ -331,7 +585,7 @@ func swapDirectoryAtomic(stagingDir, targetDir, installedDir string) error {
 	if err != nil {
 		return err
 	}
-	swap.commit()
+	_ = swap.commit()
 	return nil
 }
 
@@ -340,9 +594,10 @@ type directoryRemove struct {
 	trashParent string
 	backupDir   string
 	hadTarget   bool
+	executed    bool
 }
 
-func beginDirectoryRemove(targetDir, parentDir, pluginID string) (*directoryRemove, error) {
+func prepareDirectoryRemove(targetDir, parentDir, pluginID string) (*directoryRemove, error) {
 	if _, err := os.Lstat(targetDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &directoryRemove{targetDir: targetDir, hadTarget: false}, nil
@@ -353,35 +608,171 @@ func beginDirectoryRemove(targetDir, parentDir, pluginID string) (*directoryRemo
 	if err != nil {
 		return nil, err
 	}
-	backupDir := filepath.Join(trashParent, "plugin")
-	if err := os.Rename(targetDir, backupDir); err != nil {
-		_ = removeDirForce(trashParent)
-		return nil, err
-	}
 	return &directoryRemove{
 		targetDir:   targetDir,
 		trashParent: trashParent,
-		backupDir:   backupDir,
+		backupDir:   filepath.Join(trashParent, "plugin"),
 		hadTarget:   true,
 	}, nil
 }
 
+func beginDirectoryRemove(targetDir, parentDir, pluginID string) (*directoryRemove, error) {
+	rem, err := prepareDirectoryRemove(targetDir, parentDir, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	if err := rem.execute(); err != nil {
+		rem.discardPrepared()
+		return nil, err
+	}
+	return rem, nil
+}
+
+func (r *directoryRemove) hasWork() bool {
+	return r != nil && r.hadTarget && r.trashParent != ""
+}
+
+func (r *directoryRemove) trashPath() string {
+	if !r.hasWork() {
+		return ""
+	}
+	return r.trashParent
+}
+
+func (r *directoryRemove) discardPrepared() {
+	if r != nil && r.hadTarget && !r.executed && r.trashParent != "" {
+		_ = removeDirForce(r.trashParent)
+	}
+}
+
+func (r *directoryRemove) execute() error {
+	if !r.hasWork() {
+		return nil
+	}
+	if err := os.Rename(r.targetDir, r.backupDir); err != nil {
+		return err
+	}
+	r.executed = true
+	return nil
+}
+
 func (r *directoryRemove) commit() error {
-	if r == nil || !r.hadTarget || r.trashParent == "" {
+	if !r.hasWork() {
 		return nil
 	}
 	return removeDirForce(r.trashParent)
 }
 
 func (r *directoryRemove) rollback() error {
-	if r == nil || !r.hadTarget {
+	if !r.hasWork() {
+		return nil
+	}
+	if !r.executed {
+		_ = removeDirForce(r.trashParent)
 		return nil
 	}
 	if err := os.Rename(r.backupDir, r.targetDir); err != nil {
 		return err
 	}
-	if r.trashParent != "" {
+	r.executed = false
+	_ = removeDirForce(r.trashParent)
+	return nil
+}
+
+type legacyFilesRemove struct {
+	dir         string
+	trashParent string
+	files       []string
+	moved       []string
+}
+
+func prepareLegacyFilesRemove(dir string, names []string) (*legacyFilesRemove, error) {
+	existing := make([]string, 0, len(names))
+	for _, name := range names {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		existing = append(existing, name)
+	}
+	if len(existing) == 0 {
+		return &legacyFilesRemove{dir: dir}, nil
+	}
+	trashParent, err := os.MkdirTemp(dir, ".uninstall-installed-legacy.")
+	if err != nil {
+		return nil, err
+	}
+	return &legacyFilesRemove{
+		dir:         dir,
+		trashParent: trashParent,
+		files:       existing,
+	}, nil
+}
+
+func (r *legacyFilesRemove) hasWork() bool {
+	return r != nil && r.trashParent != "" && len(r.files) > 0
+}
+
+func (r *legacyFilesRemove) trashPath() string {
+	if !r.hasWork() {
+		return ""
+	}
+	return r.trashParent
+}
+
+func (r *legacyFilesRemove) discardPrepared() {
+	if r != nil && len(r.moved) == 0 && r.trashParent != "" {
 		_ = removeDirForce(r.trashParent)
 	}
+}
+
+func (r *legacyFilesRemove) execute() error {
+	if !r.hasWork() {
+		return nil
+	}
+	for _, name := range r.files {
+		src := filepath.Join(r.dir, name)
+		dst := filepath.Join(r.trashParent, name)
+		if err := os.Rename(src, dst); err != nil {
+			return err
+		}
+		r.moved = append(r.moved, name)
+	}
+	return nil
+}
+
+func (r *legacyFilesRemove) commit() error {
+	if !r.hasWork() {
+		return nil
+	}
+	return removeDirForce(r.trashParent)
+}
+
+func (r *legacyFilesRemove) rollback() error {
+	if !r.hasWork() {
+		return nil
+	}
+	if len(r.moved) == 0 {
+		_ = removeDirForce(r.trashParent)
+		return nil
+	}
+	var errs []error
+	remaining := make([]string, 0)
+	for _, name := range r.moved {
+		src := filepath.Join(r.trashParent, name)
+		dst := filepath.Join(r.dir, name)
+		if err := os.Rename(src, dst); err != nil {
+			errs = append(errs, err)
+			remaining = append(remaining, name)
+		}
+	}
+	r.moved = remaining
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	_ = removeDirForce(r.trashParent)
 	return nil
 }

@@ -659,7 +659,6 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* (
               WHERE leader_id = ${input.leaderId}
                 AND kind = 'memory_guard'
                 AND status = 'pending'
-                AND idempotency_key IS NOT NULL
             `;
             const targetKey = canonicalMemoryGuardMatchKey(
               input.leaderId,
@@ -671,13 +670,15 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* (
               storedIdempotencyKey = targetKey;
             }
             existing = pendingGuards.find((row) => {
-              if (row.idempotencyKey === null) return false;
+              if (row.idempotencyKey === null && !idempotencyKey.startsWith("memory_guard:")) {
+                return false;
+              }
               const rowPayload = parseJsonSafe(row.payloadJson);
               return (
                 canonicalMemoryGuardMatchKey(
                   row.leaderId,
                   rowPayload,
-                  row.idempotencyKey,
+                  row.idempotencyKey ?? "memory_guard:",
                   platform,
                 ) === targetKey
               );

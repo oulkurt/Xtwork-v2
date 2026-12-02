@@ -4933,6 +4933,48 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
         yield* r14CrewScheduler.reconcileCrewRuns();
         expect((yield* r14CrewScheduler.getCrew("crew-r14-proj-settle"))?.state).toBe("completed");
         expect((yield* r14CrewScheduler.getSlotBudget()).activeGlobal).toBe(0);
+
+        r14RunsByThread.set("thread-r15-crew-followup-fail", [
+          { id: RunId.make("run-r15-crew-ok"), status: "completed" },
+          { id: RunId.make("run-r15-followup-err"), status: "failed" },
+        ]);
+        yield* sql`
+          INSERT INTO xtwork_crew_runs (
+            crew_id, leader_id, thread_id, project_id, parent_thread_id, client_request_id,
+            item_id, title, prompt, approval_grant, state, dispatched_run_id,
+            lease_epoch, lease_expires_at, interrupt_pending, digest_state, created_at, updated_at
+          ) VALUES (
+            'crew-r15-match-run', ${peer.id}, 'thread-r15-crew-followup-fail', 'proj-r12',
+            'xtwork-leader-r12-peer', 'req-r15-crew-followup-fail',
+            NULL, 'Crew Matched Completed Run', 'Prompt', 'scoped_whitelist', 'running',
+            'run-r15-crew-ok', 1, NULL, 0, 'none', ${now - 10_000}, ${now - 10_000}
+          )
+        `;
+        yield* r14CrewScheduler.reconcileCrewRuns();
+        expect((yield* r14CrewScheduler.getCrew("crew-r15-match-run"))?.state).toBe("completed");
+
+        r14RunsByThread.set("thread-r15-crew-int-followup", [
+          { id: RunId.make("run-r15-crew-cancelled"), status: "cancelled" },
+          { id: RunId.make("run-r15-followup-live"), status: "running" },
+        ]);
+        yield* sql`
+          INSERT INTO xtwork_crew_runs (
+            crew_id, leader_id, thread_id, project_id, parent_thread_id, client_request_id,
+            item_id, title, prompt, approval_grant, state, dispatched_run_id,
+            lease_epoch, lease_expires_at, interrupt_pending, digest_state, created_at, updated_at
+          ) VALUES (
+            'crew-r15-int-clear', ${peer.id}, 'thread-r15-crew-int-followup', 'proj-r12',
+            'xtwork-leader-r12-peer', 'req-r15-crew-int-followup',
+            NULL, 'Crew Cancelled Interrupt Clear', 'Prompt', 'scoped_whitelist', 'cancelled',
+            'run-r15-crew-cancelled', 1, NULL, 1, 'skipped', ${now - 10_000}, ${now - 10_000}
+          )
+        `;
+        yield* r14CrewScheduler.reconcileCrewRuns();
+        const [r15IntRow] = yield* sql<{ readonly interruptPending: number }>`
+          SELECT interrupt_pending AS "interruptPending" FROM xtwork_crew_runs WHERE crew_id = 'crew-r15-int-clear'
+        `;
+        expect(r15IntRow?.interruptPending).toBe(0);
+        expect((yield* r14CrewScheduler.getSlotBudget()).activeGlobal).toBe(0);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });

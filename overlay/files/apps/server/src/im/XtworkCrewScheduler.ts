@@ -693,10 +693,25 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         }
         continue;
       }
-      const activeRuns = runsRes.success.runs.filter((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
+      const matchedDispatched =
+        row.dispatchedRunId !== null
+          ? runsRes.success.runs.find((r) => r.id === row.dispatchedRunId)
+          : undefined;
+      if (
+        matchedDispatched !== undefined &&
+        !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedDispatched.status)
+      ) {
+        yield* sql`
+          UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
+        `;
+        continue;
+      }
+      const activeRuns =
+        matchedDispatched !== undefined
+          ? [matchedDispatched]
+          : runsRes.success.runs.filter((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
       const dispatchedStillUnknown =
-        row.dispatchedRunId !== null &&
-        !runsRes.success.runs.some((r) => r.id === row.dispatchedRunId);
+        row.dispatchedRunId !== null && matchedDispatched === undefined;
       if (activeRuns.length === 0 && !dispatchedStillUnknown) {
         yield* sql`
           UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
@@ -759,17 +774,27 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
             `;
           }
         } else {
-          const stillActive = verifyRes.success.runs.some((r) =>
-            ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
-          );
-          const dispatchedResolved =
-            row.dispatchedRunId === null ||
-            verifyRes.success.runs.some((r) => r.id === row.dispatchedRunId) ||
-            dispatchedConfirmedTerminal;
-          if (!stillActive && dispatchedResolved) {
+          const matchedVerified =
+            row.dispatchedRunId !== null
+              ? verifyRes.success.runs.find((r) => r.id === row.dispatchedRunId)
+              : undefined;
+          if (
+            matchedVerified !== undefined &&
+            !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedVerified.status)
+          ) {
             yield* sql`
               UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
             `;
+          } else if (matchedVerified === undefined) {
+            const stillActive = verifyRes.success.runs.some((r) =>
+              ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
+            );
+            const dispatchedResolved = row.dispatchedRunId === null || dispatchedConfirmedTerminal;
+            if (!stillActive && dispatchedResolved) {
+              yield* sql`
+                UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
+              `;
+            }
           }
         }
       }
@@ -1173,9 +1198,18 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                   if (hasRunRecordReader) {
                     const recordsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
                     if (recordsRes._tag === "Success") {
-                      const activeRun = recordsRes.success.runs.find((r) =>
-                        ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
-                      );
+                      const matchedLaunchRun =
+                        raw.dispatchedRunId !== null
+                          ? recordsRes.success.runs.find((r) => r.id === raw.dispatchedRunId)
+                          : undefined;
+                      const activeRun =
+                        raw.dispatchedRunId !== null
+                          ? matchedLaunchRun && ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedLaunchRun.status)
+                            ? matchedLaunchRun
+                            : undefined
+                          : recordsRes.success.runs.find((r) =>
+                              ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
+                            );
                       if (activeRun) {
                         yield* sql.withTransaction(
                           Effect.gen(function* () {
@@ -1226,9 +1260,10 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                         yield* getCrew(crew.crewId);
                         continue;
                       }
-                      const lastRun = recordsRes.success.runs.at(-1);
-                      if (lastRun) {
-                        const mapped = mapTerminalOrchestratorRunStatus(lastRun.status);
+                      const terminalLaunchRun =
+                        raw.dispatchedRunId !== null ? matchedLaunchRun : recordsRes.success.runs.at(-1);
+                      if (terminalLaunchRun) {
+                        const mapped = mapTerminalOrchestratorRunStatus(terminalLaunchRun.status);
                         yield* recordCrewTerminal({
                           crew,
                           nextState: mapped,
@@ -1260,21 +1295,69 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
               if (crew.updatedAt > snapshotFetchedAt) {
                 continue;
               }
+              const snapShowsDifferentRun =
+                snapThread !== undefined &&
+                raw.dispatchedRunId !== null &&
+                typeof snapThread.latestRunId === "string" &&
+                snapThread.latestRunId.length > 0 &&
+                snapThread.latestRunId !== raw.dispatchedRunId;
+              if (snapThread && isSnapshotThreadActive(snapThread) && snapShowsDifferentRun && hasRunRecordReader) {
+                const runsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
+                if (runsRes._tag === "Success") {
+                  const matchedRun = runsRes.success.runs.find((r) => r.id === raw.dispatchedRunId);
+                  if (matchedRun && !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedRun.status)) {
+                    const mappedState = mapTerminalOrchestratorRunStatus(matchedRun.status);
+                    yield* recordCrewTerminal({
+                      crew,
+                      nextState: mappedState,
+                      outcome:
+                        mappedState === "completed"
+                          ? "已完成"
+                          : mappedState === "cancelled"
+                            ? "已取消"
+                            : "执行失败",
+                      lastError: mappedState === "failed" ? "Crew run failed." : null,
+                      nowMs,
+                    });
+                  }
+                }
+                continue;
+              }
               if (snapThread && !isSnapshotThreadActive(snapThread)) {
                 const rawStatus = snapThread.activityRunStatus ?? snapThread.status;
                 let terminalStatus: string = livePhase === "failed" ? "failed" : rawStatus;
-                if (terminalStatus !== "completed" && terminalStatus !== "failed" && hasRunRecordReader) {
+                if (
+                  hasRunRecordReader &&
+                  (snapShowsDifferentRun || (terminalStatus !== "completed" && terminalStatus !== "failed"))
+                ) {
                   const runsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
                   if (runsRes._tag === "Success") {
-                    const hasLiveRun = runsRes.success.runs.some((r) =>
-                      ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
-                    );
-                    if (hasLiveRun) {
-                      continue;
-                    }
-                    const lastRun = runsRes.success.runs.at(-1);
-                    if (lastRun) {
-                      terminalStatus = lastRun.status;
+                    if (raw.dispatchedRunId !== null) {
+                      const matchedRun = runsRes.success.runs.find((r) => r.id === raw.dispatchedRunId);
+                      if (matchedRun) {
+                        if (ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedRun.status)) {
+                          continue;
+                        }
+                        terminalStatus = matchedRun.status;
+                      } else if (terminalStatus !== "completed" && terminalStatus !== "failed") {
+                        const hasLiveRun = runsRes.success.runs.some((r) =>
+                          ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
+                        );
+                        if (hasLiveRun) {
+                          continue;
+                        }
+                      }
+                    } else {
+                      const hasLiveRun = runsRes.success.runs.some((r) =>
+                        ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
+                      );
+                      if (hasLiveRun) {
+                        continue;
+                      }
+                      const lastRun = runsRes.success.runs.at(-1);
+                      if (lastRun) {
+                        terminalStatus = lastRun.status;
+                      }
                     }
                   } else if (!isThreadNotFoundError(runsRes.failure)) {
                     continue;
@@ -1305,38 +1388,67 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                 const recordsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
                 if (recordsRes._tag === "Success") {
                   const runs = recordsRes.success.runs;
-                  const activeRun = runs.findLast((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
-                  if (activeRun) {
-                    yield* sql`
-                      UPDATE xtwork_crew_runs
-                      SET dispatched_run_id = ${activeRun.id}
-                      WHERE crew_id = ${crew.crewId} AND dispatched_run_id IS NULL
-                    `.pipe(Effect.ignore);
-                  }
-                  const hasLiveRun = activeRun !== undefined;
-                  const lastRun = runs.at(-1);
-                  if (!hasLiveRun && lastRun) {
-                    const mappedState = mapTerminalOrchestratorRunStatus(lastRun.status);
-                    yield* recordCrewTerminal({
-                      crew,
-                      nextState: mappedState,
-                      outcome:
-                        mappedState === "completed"
-                          ? "已完成"
-                          : mappedState === "cancelled"
-                            ? "已取消"
-                            : "执行失败",
-                      lastError: mappedState === "failed" ? "Crew run failed." : null,
-                      nowMs,
-                    });
-                  } else if (!hasLiveRun && runs.length === 0 && nowMs - crew.updatedAt >= 90_000) {
-                    yield* recordCrewTerminal({
-                      crew,
-                      nextState: "failed",
-                      outcome: "Crew 执行记录丢失，90s 超时自动释放槽位",
-                      lastError: "Crew run disappeared without trace.",
-                      nowMs,
-                    });
+                  if (raw.dispatchedRunId !== null) {
+                    const matchedRun = runs.find((r) => r.id === raw.dispatchedRunId);
+                    if (matchedRun) {
+                      if (!ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedRun.status)) {
+                        const mappedState = mapTerminalOrchestratorRunStatus(matchedRun.status);
+                        yield* recordCrewTerminal({
+                          crew,
+                          nextState: mappedState,
+                          outcome:
+                            mappedState === "completed"
+                              ? "已完成"
+                              : mappedState === "cancelled"
+                                ? "已取消"
+                                : "执行失败",
+                          lastError: mappedState === "failed" ? "Crew run failed." : null,
+                          nowMs,
+                        });
+                      }
+                    } else if (nowMs - crew.updatedAt >= 90_000) {
+                      yield* recordCrewTerminal({
+                        crew,
+                        nextState: "failed",
+                        outcome: "Crew 执行记录丢失，90s 超时自动释放槽位",
+                        lastError: "Crew dispatched run disappeared without trace.",
+                        nowMs,
+                      });
+                    }
+                  } else {
+                    const activeRun = runs.findLast((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
+                    if (activeRun) {
+                      yield* sql`
+                        UPDATE xtwork_crew_runs
+                        SET dispatched_run_id = ${activeRun.id}
+                        WHERE crew_id = ${crew.crewId} AND dispatched_run_id IS NULL
+                      `.pipe(Effect.ignore);
+                    }
+                    const hasLiveRun = activeRun !== undefined;
+                    const lastRun = runs.at(-1);
+                    if (!hasLiveRun && lastRun) {
+                      const mappedState = mapTerminalOrchestratorRunStatus(lastRun.status);
+                      yield* recordCrewTerminal({
+                        crew,
+                        nextState: mappedState,
+                        outcome:
+                          mappedState === "completed"
+                            ? "已完成"
+                            : mappedState === "cancelled"
+                              ? "已取消"
+                              : "执行失败",
+                        lastError: mappedState === "failed" ? "Crew run failed." : null,
+                        nowMs,
+                      });
+                    } else if (!hasLiveRun && runs.length === 0 && nowMs - crew.updatedAt >= 90_000) {
+                      yield* recordCrewTerminal({
+                        crew,
+                        nextState: "failed",
+                        outcome: "Crew 执行记录丢失，90s 超时自动释放槽位",
+                        lastError: "Crew run disappeared without trace.",
+                        nowMs,
+                      });
+                    }
                   }
                 } else if (isThreadNotFoundError(recordsRes.failure) && nowMs - crew.updatedAt >= 90_000) {
                   yield* recordCrewTerminal({

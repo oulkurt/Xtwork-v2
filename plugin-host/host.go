@@ -289,7 +289,7 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 		return nil, err
 	}
 	installedDir := filepath.Join(dataDir, "installed")
-	cleanupStagingDirs(installedDir, dataDir, reg)
+	skipLocalIDs := reconcileLifecycleAndCleanups(dataDir, installedDir, &reg)
 
 	scheduleInterval := opts.scheduleInterval
 	if scheduleInterval <= 0 {
@@ -355,7 +355,7 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 	if localDirs, err := os.ReadDir(installedDir); err == nil {
 		for _, dir := range localDirs {
 			name := dir.Name()
-			if !dir.IsDir() || strings.HasPrefix(name, ".") {
+			if !dir.IsDir() || strings.HasPrefix(name, ".") || skipLocalIDs[name] {
 				continue
 			}
 			pluginDir := filepath.Join(installedDir, name)
@@ -746,7 +746,11 @@ func (h *host) rebuildCatalogLocked() {
 }
 
 func (h *host) saveRegistryLocked() error {
-	next := registryFile{Plugins: make(map[string]registryRecord, len(h.plugins)+len(h.appearances))}
+	next := registryFile{
+		Plugins:         make(map[string]registryRecord, len(h.plugins)+len(h.appearances)),
+		LastCommittedOp: h.registry.LastCommittedOp,
+		PendingCleanups: slices.Clone(h.registry.PendingCleanups),
+	}
 	for _, p := range h.plugins {
 		next.Plugins[p.manifest.ID] = registryRecord{
 			PluginID:            p.manifest.ID,
@@ -773,6 +777,34 @@ func (h *host) saveRegistryLocked() error {
 	}
 	h.registry = next
 	return nil
+}
+
+func (h *host) trimPendingCleanups(donePaths []string) {
+	if len(donePaths) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.registry.PendingCleanups) == 0 {
+		return
+	}
+	remaining := make([]string, 0, len(h.registry.PendingCleanups))
+	changed := false
+	for _, p := range h.registry.PendingCleanups {
+		if slices.Contains(donePaths, p) {
+			changed = true
+			continue
+		}
+		remaining = append(remaining, p)
+	}
+	if !changed {
+		return
+	}
+	prev := h.registry.PendingCleanups
+	h.registry.PendingCleanups = remaining
+	if err := h.saveRegistryLocked(); err != nil {
+		h.registry.PendingCleanups = prev
+	}
 }
 
 func (h *host) snapshotsLocked() []pluginSnapshot {
@@ -861,12 +893,17 @@ func (h *host) scheduleLoop() {
 		case <-h.bgCtx.Done():
 			return
 		case <-ticker.C:
-			h.runSchedules(h.bgCtx)
+			h.dispatchDueSchedules(h.bgCtx, &h.bgWG, false)
 		}
 	}
 }
 
 func (h *host) runSchedules(ctx context.Context) {
+	var wg sync.WaitGroup
+	h.dispatchDueSchedules(ctx, &wg, true)
+}
+
+func (h *host) dispatchDueSchedules(ctx context.Context, wg *sync.WaitGroup, wait bool) {
 	h.mu.Lock()
 	candidates := make([]*pluginEntry, 0, len(h.plugins))
 	for _, p := range h.plugins {
@@ -877,7 +914,6 @@ func (h *host) runSchedules(ctx context.Context) {
 	h.mu.Unlock()
 
 	now := h.now()
-	var wg sync.WaitGroup
 	for _, p := range candidates {
 		if ctx.Err() != nil {
 			break
@@ -930,7 +966,9 @@ func (h *host) runSchedules(ctx context.Context) {
 			}
 		}(p)
 	}
-	wg.Wait()
+	if wait {
+		wg.Wait()
+	}
 }
 
 func (h *host) idleLoop() {
@@ -1456,8 +1494,20 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	targetDir := filepath.Join(h.installedDir, manifest.ID)
 	if _, err := os.Lstat(targetDir); err == nil {
 		return nil, diagnosticWireError(errors.New("plugin is already installed"))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, failure(protocol.CodeInternalError, "install_move_failed")
+	}
+	opID := newOpID()
+	if err := writeLifecycleTx(h.dataDir, lifecycleTx{
+		OpID:      opID,
+		Kind:      "install",
+		PluginID:  manifest.ID,
+		TargetDir: targetDir,
+	}); err != nil {
+		return nil, failure(protocol.CodeInternalError, "install_tx_failed")
 	}
 	if err := os.Rename(stagingDir, targetDir); err != nil {
+		removeLifecycleTx(h.dataDir, opID)
 		return nil, failure(protocol.CodeInternalError, "install_move_failed")
 	}
 	cleanupStaging = false
@@ -1465,15 +1515,22 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	if manifest.Kind == "appearance" {
 		app := buildAppearanceEntry("local", params.SourceDir, targetDir, 1, true, manifest)
 		h.mu.Lock()
+		prevLastOp := h.registry.LastCommittedOp
 		h.appearances = append(h.appearances, app)
+		h.registry.LastCommittedOp = opID
 		if err := h.saveRegistryLocked(); err != nil {
 			h.appearances = slices.DeleteFunc(h.appearances, func(item *appearanceEntry) bool { return item == app })
-			_ = os.RemoveAll(targetDir)
+			h.registry.LastCommittedOp = prevLastOp
+			rbErr := removeDirForce(targetDir)
 			h.mu.Unlock()
+			if rbErr == nil {
+				removeLifecycleTx(h.dataDir, opID)
+			}
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		snap := app.snapshot
 		h.mu.Unlock()
+		removeLifecycleTx(h.dataDir, opID)
 		h.emitCurrentSnapshot()
 		return snap, nil
 	}
@@ -1494,23 +1551,32 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 
 	entry, err := h.buildFunctionalEntry(os.DirFS(targetDir), targetDir, "local", params.SourceDir, 1, enabled, granted, "", manifest)
 	if err != nil {
-		_ = os.RemoveAll(targetDir)
+		if removeDirForce(targetDir) == nil {
+			removeLifecycleTx(h.dataDir, opID)
+		}
 		return nil, diagnosticWireError(err)
 	}
 
 	h.mu.Lock()
+	prevLastOp := h.registry.LastCommittedOp
 	h.plugins = append(h.plugins, entry)
+	h.registry.LastCommittedOp = opID
 	if err := h.saveRegistryLocked(); err != nil {
 		h.plugins = slices.DeleteFunc(h.plugins, func(item *pluginEntry) bool { return item == entry })
+		h.registry.LastCommittedOp = prevLastOp
 		h.rebuildCatalogLocked()
-		_ = os.RemoveAll(targetDir)
+		rbErr := removeDirForce(targetDir)
 		h.mu.Unlock()
+		if rbErr == nil {
+			removeLifecycleTx(h.dataDir, opID)
+		}
 		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 	}
 	snap := entry.snapshot
 	h.rebuildCatalogLocked()
 	h.mu.Unlock()
 
+	removeLifecycleTx(h.dataDir, opID)
 	h.emitCurrentSnapshot()
 	return snap, nil
 }
@@ -1574,22 +1640,41 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 			return nil, diagnosticWireError(errors.New("reloaded manifest kind cannot change"))
 		}
 
-		swap, err := beginDirectorySwap(stagingDir, installDir, h.installedDir)
+		opID := newOpID()
+		backupDir := swapBackupPath(stagingDir, installDir, h.installedDir)
+		if err := writeLifecycleTx(h.dataDir, lifecycleTx{
+			OpID:      opID,
+			Kind:      "reload",
+			PluginID:  params.PluginID,
+			TargetDir: installDir,
+			BackupDir: backupDir,
+		}); err != nil {
+			return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
+		}
+		swap, rollbackPending, err := beginDirectorySwapTo(stagingDir, installDir, backupDir)
 		if err != nil {
+			if !rollbackPending {
+				removeLifecycleTx(h.dataDir, opID)
+			}
 			return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
 		}
 		cleanupStaging = false
 
 		h.mu.Lock()
 		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
-			swap.rollback()
+			rbErr := swap.rollback()
 			h.mu.Unlock()
+			if rbErr == nil {
+				removeLifecycleTx(h.dataDir, opID)
+			}
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
 		prevRevision := app.revision
 		prevManifest := app.manifest
 		prevSourceDir := app.sourceDir
 		prevSnapshot := app.snapshot
+		prevLastOp := h.registry.LastCommittedOp
+		prevPendingCleanups := slices.Clone(h.registry.PendingCleanups)
 		app.revision++
 		app.manifest = manifest
 		if params.SourceDir != "" {
@@ -1597,19 +1682,31 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		}
 		updated := buildAppearanceEntry(app.source, app.sourceDir, app.dir, app.revision, app.enabled, manifest)
 		app.snapshot = updated.snapshot
+		h.registry.LastCommittedOp = opID
+		if swap.hadTarget {
+			h.registry.PendingCleanups = append(h.registry.PendingCleanups, backupDir)
+		}
 		if err := h.saveRegistryLocked(); err != nil {
 			app.revision = prevRevision
 			app.manifest = prevManifest
 			app.sourceDir = prevSourceDir
 			app.snapshot = prevSnapshot
-			swap.rollback()
+			h.registry.LastCommittedOp = prevLastOp
+			h.registry.PendingCleanups = prevPendingCleanups
+			rbErr := swap.rollback()
 			h.mu.Unlock()
+			if rbErr == nil {
+				removeLifecycleTx(h.dataDir, opID)
+			}
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		snap := app.snapshot
 		h.mu.Unlock()
 
-		swap.commit()
+		removeLifecycleTx(h.dataDir, opID)
+		if swap.hadTarget && swap.commit() == nil {
+			h.trimPendingCleanups([]string{backupDir})
+		}
 		h.emitCurrentSnapshot()
 		return snap, nil
 	}
@@ -1669,9 +1766,24 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		return nil, diagnosticWireError(err)
 	}
 
+	opID := newOpID()
+	backupDir := swapBackupPath(stagingDir, installDir, h.installedDir)
 	p.assetMu.Lock()
-	swap, err := beginDirectorySwap(stagingDir, installDir, h.installedDir)
+	if err := writeLifecycleTx(h.dataDir, lifecycleTx{
+		OpID:      opID,
+		Kind:      "reload",
+		PluginID:  params.PluginID,
+		TargetDir: installDir,
+		BackupDir: backupDir,
+	}); err != nil {
+		p.assetMu.Unlock()
+		return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
+	}
+	swap, rollbackPending, err := beginDirectorySwapTo(stagingDir, installDir, backupDir)
 	if err != nil {
+		if !rollbackPending {
+			removeLifecycleTx(h.dataDir, opID)
+		}
 		p.assetMu.Unlock()
 		return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
 	}
@@ -1679,9 +1791,12 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 
 	h.mu.Lock()
 	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
-		swap.rollback()
+		rbErr := swap.rollback()
 		h.mu.Unlock()
 		p.assetMu.Unlock()
+		if rbErr == nil {
+			removeLifecycleTx(h.dataDir, opID)
+		}
 		return nil, wireError(protocol.CodePathUnresolved)
 	}
 	prevRevision := p.revision
@@ -1699,6 +1814,8 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	prevLoad.Files = slices.Clone(p.load.Files)
 	prevCrashes := slices.Clone(p.crashes)
 	prevSnapshot := p.snapshot
+	prevLastOp := h.registry.LastCommittedOp
+	prevPendingCleanups := slices.Clone(h.registry.PendingCleanups)
 
 	p.revision++
 	p.manifest = manifest
@@ -1734,6 +1851,10 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	}
 	p.crashes = nil
 	h.syncEntrySnapshotLocked(p, "stopped", "")
+	h.registry.LastCommittedOp = opID
+	if swap.hadTarget {
+		h.registry.PendingCleanups = append(h.registry.PendingCleanups, backupDir)
+	}
 	if err := h.saveRegistryLocked(); err != nil {
 		p.revision = prevRevision
 		p.manifest = prevManifest
@@ -1747,9 +1868,14 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		p.load = prevLoad
 		p.crashes = prevCrashes
 		p.snapshot = prevSnapshot
-		swap.rollback()
+		h.registry.LastCommittedOp = prevLastOp
+		h.registry.PendingCleanups = prevPendingCleanups
+		rbErr := swap.rollback()
 		h.mu.Unlock()
 		p.assetMu.Unlock()
+		if rbErr == nil {
+			removeLifecycleTx(h.dataDir, opID)
+		}
 		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 	}
 	toClose := p.worker
@@ -1758,8 +1884,12 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	h.rebuildCatalogLocked()
 	h.mu.Unlock()
 
-	swap.commit()
+	removeLifecycleTx(h.dataDir, opID)
+	commitErr := swap.commit()
 	p.assetMu.Unlock()
+	if swap.hadTarget && commitErr == nil {
+		h.trimPendingCleanups([]string{backupDir})
+	}
 	if toClose != nil {
 		toClose.close()
 	}
@@ -1770,6 +1900,14 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
+
+	stoppedWorker := false
+	emittedSnapshot := false
+	defer func() {
+		if stoppedWorker && !emittedSnapshot {
+			h.emitCurrentSnapshot()
+		}
+	}()
 
 	h.mu.Lock()
 	p := h.findFunctionalLocked(params.PluginID)
@@ -1787,21 +1925,107 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 	installDir := filepath.Join(h.installedDir, params.PluginID)
 	pluginDataDir := filepath.Clean(filepath.Join(h.dataDir, params.PluginID))
 	isReservedDataAlias := pluginDataDir == filepath.Clean(h.installedDir) || pluginDataDir == filepath.Clean(h.dataDir)
-	stagePluginDataRemove := func() (*directoryRemove, error) {
-		if !params.DeleteData || isReservedDataAlias {
-			return nil, nil
+	prepareAll := func() (string, *directoryRemove, *directoryRemove, *legacyFilesRemove, lifecycleTx, *protocol.Error) {
+		installRem, err := prepareDirectoryRemove(installDir, h.installedDir, params.PluginID)
+		if err != nil {
+			return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_remove_failed")
 		}
-		return beginDirectoryRemove(pluginDataDir, h.dataDir, params.PluginID)
-	}
-	removeLegacyReservedDataFiles := func() error {
-		if !params.DeleteData || !isReservedDataAlias || params.PluginID != "installed" {
-			return nil
-		}
-		var errs []error
-		for _, name := range []string{"storage.json", "schedules.json"} {
-			if err := os.Remove(filepath.Join(h.installedDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				errs = append(errs, err)
+		var dataRem *directoryRemove
+		if params.DeleteData && !isReservedDataAlias {
+			dataRem, err = prepareDirectoryRemove(pluginDataDir, h.dataDir, params.PluginID)
+			if err != nil {
+				installRem.discardPrepared()
+				return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
 			}
+		}
+		var legacyRem *legacyFilesRemove
+		if params.DeleteData && isReservedDataAlias && params.PluginID == "installed" {
+			legacyRem, err = prepareLegacyFilesRemove(h.installedDir, []string{"storage.json", "schedules.json"})
+			if err != nil {
+				dataRem.discardPrepared()
+				installRem.discardPrepared()
+				return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
+			}
+		}
+		opID := newOpID()
+		tx := lifecycleTx{
+			OpID:     opID,
+			Kind:     "uninstall",
+			PluginID: params.PluginID,
+		}
+		if installRem.hasWork() {
+			tx.TargetDir = installRem.targetDir
+			tx.BackupDir = installRem.backupDir
+			tx.BackupTrash = installRem.trashParent
+		}
+		if dataRem.hasWork() {
+			tx.DataDir = dataRem.targetDir
+			tx.DataBackupDir = dataRem.backupDir
+			tx.DataTrash = dataRem.trashParent
+		}
+		if legacyRem.hasWork() {
+			tx.LegacyDir = legacyRem.dir
+			tx.LegacyTrash = legacyRem.trashParent
+			tx.LegacyFiles = slices.Clone(legacyRem.files)
+		}
+		if err := writeLifecycleTx(h.dataDir, tx); err != nil {
+			legacyRem.discardPrepared()
+			dataRem.discardPrepared()
+			installRem.discardPrepared()
+			return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_tx_failed")
+		}
+		if err := installRem.execute(); err != nil {
+			legacyRem.discardPrepared()
+			dataRem.discardPrepared()
+			installRem.discardPrepared()
+			removeLifecycleTx(h.dataDir, opID)
+			return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_remove_failed")
+		}
+		if err := dataRem.execute(); err != nil {
+			legacyRem.discardPrepared()
+			dataRem.discardPrepared()
+			if installRem.rollback() == nil {
+				removeLifecycleTx(h.dataDir, opID)
+			}
+			return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
+		}
+		if err := legacyRem.execute(); err != nil {
+			rbLegacy := legacyRem.rollback()
+			rbData := dataRem.rollback()
+			rbInstall := installRem.rollback()
+			if rbLegacy == nil && rbData == nil && rbInstall == nil {
+				removeLifecycleTx(h.dataDir, opID)
+			}
+			return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
+		}
+		return opID, installRem, dataRem, legacyRem, tx, nil
+	}
+	commitAll := func(installRem, dataRem *directoryRemove, legacyRem *legacyFilesRemove) error {
+		var doneTrash []string
+		var errs []error
+		if tp := installRem.trashPath(); tp != "" {
+			if err := installRem.commit(); err != nil {
+				errs = append(errs, err)
+			} else {
+				doneTrash = append(doneTrash, tp)
+			}
+		}
+		if tp := dataRem.trashPath(); tp != "" {
+			if err := dataRem.commit(); err != nil {
+				errs = append(errs, err)
+			} else {
+				doneTrash = append(doneTrash, tp)
+			}
+		}
+		if tp := legacyRem.trashPath(); tp != "" {
+			if err := legacyRem.commit(); err != nil {
+				errs = append(errs, err)
+			} else {
+				doneTrash = append(doneTrash, tp)
+			}
+		}
+		if len(doneTrash) > 0 {
+			h.trimPendingCleanups(doneTrash)
 		}
 		return errors.Join(errs...)
 	}
@@ -1818,46 +2042,60 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		}
 		toClose := p.worker
 		p.worker = nil
+		if toClose != nil {
+			stoppedWorker = true
+			if p.snapshot.State == "running" {
+				h.syncEntrySnapshotLocked(p, "stopped", "")
+			}
+		}
 		h.mu.Unlock()
 		if toClose != nil {
 			toClose.close()
 		}
 
 		p.assetMu.Lock()
-		installRem, err := beginDirectoryRemove(installDir, h.installedDir, params.PluginID)
-		if err != nil {
+		opID, installRem, dataRem, legacyRem, tx, perr := prepareAll()
+		if perr != nil {
 			p.assetMu.Unlock()
-			return nil, failure(protocol.CodeInternalError, "uninstall_remove_failed")
-		}
-		dataRem, err := stagePluginDataRemove()
-		if err != nil {
-			_ = installRem.rollback()
-			p.assetMu.Unlock()
-			return nil, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
+			return nil, perr
 		}
 
 		h.mu.Lock()
 		if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
-			_ = dataRem.rollback()
-			_ = installRem.rollback()
+			rbLegacy := legacyRem.rollback()
+			rbData := dataRem.rollback()
+			rbInstall := installRem.rollback()
 			h.mu.Unlock()
 			p.assetMu.Unlock()
+			if rbLegacy == nil && rbData == nil && rbInstall == nil {
+				removeLifecycleTx(h.dataDir, opID)
+			}
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
 		prevPlugins := slices.Clone(h.plugins)
 		prevEnabled := p.enabled
+		prevLastOp := h.registry.LastCommittedOp
+		prevPendingCleanups := slices.Clone(h.registry.PendingCleanups)
 		p.enabled = false
 		p.uninstalled = true
 		h.plugins = slices.DeleteFunc(h.plugins, func(item *pluginEntry) bool { return item == p })
+		h.registry.LastCommittedOp = opID
+		h.registry.PendingCleanups = append(h.registry.PendingCleanups, tx.trashPaths()...)
 		if err := h.saveRegistryLocked(); err != nil {
 			h.plugins = prevPlugins
 			p.enabled = prevEnabled
 			p.uninstalled = false
+			h.registry.LastCommittedOp = prevLastOp
+			h.registry.PendingCleanups = prevPendingCleanups
 			h.rebuildCatalogLocked()
-			_ = dataRem.rollback()
-			_ = installRem.rollback()
+			rbLegacy := legacyRem.rollback()
+			rbData := dataRem.rollback()
+			rbInstall := installRem.rollback()
 			h.mu.Unlock()
 			p.assetMu.Unlock()
+			if rbLegacy == nil && rbData == nil && rbInstall == nil {
+				removeLifecycleTx(h.dataDir, opID)
+			}
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		p.load.Files = nil
@@ -1865,44 +2103,56 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		h.mu.Unlock()
 		p.assetMu.Unlock()
 
-		cleanErr = errors.Join(installRem.commit(), dataRem.commit(), removeLegacyReservedDataFiles())
+		removeLifecycleTx(h.dataDir, opID)
+		cleanErr = commitAll(installRem, dataRem, legacyRem)
 	} else {
 		app.opMu.Lock()
 		defer app.opMu.Unlock()
 
-		installRem, err := beginDirectoryRemove(installDir, h.installedDir, params.PluginID)
-		if err != nil {
-			return nil, failure(protocol.CodeInternalError, "uninstall_remove_failed")
-		}
-		dataRem, err := stagePluginDataRemove()
-		if err != nil {
-			_ = installRem.rollback()
-			return nil, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
+		opID, installRem, dataRem, legacyRem, tx, perr := prepareAll()
+		if perr != nil {
+			return nil, perr
 		}
 
 		h.mu.Lock()
 		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
-			_ = dataRem.rollback()
-			_ = installRem.rollback()
+			rbLegacy := legacyRem.rollback()
+			rbData := dataRem.rollback()
+			rbInstall := installRem.rollback()
 			h.mu.Unlock()
+			if rbLegacy == nil && rbData == nil && rbInstall == nil {
+				removeLifecycleTx(h.dataDir, opID)
+			}
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
 		prevApps := slices.Clone(h.appearances)
+		prevLastOp := h.registry.LastCommittedOp
+		prevPendingCleanups := slices.Clone(h.registry.PendingCleanups)
 		app.uninstalled = true
 		h.appearances = slices.DeleteFunc(h.appearances, func(item *appearanceEntry) bool { return item == app })
+		h.registry.LastCommittedOp = opID
+		h.registry.PendingCleanups = append(h.registry.PendingCleanups, tx.trashPaths()...)
 		if err := h.saveRegistryLocked(); err != nil {
 			h.appearances = prevApps
 			app.uninstalled = false
-			_ = dataRem.rollback()
-			_ = installRem.rollback()
+			h.registry.LastCommittedOp = prevLastOp
+			h.registry.PendingCleanups = prevPendingCleanups
+			rbLegacy := legacyRem.rollback()
+			rbData := dataRem.rollback()
+			rbInstall := installRem.rollback()
 			h.mu.Unlock()
+			if rbLegacy == nil && rbData == nil && rbInstall == nil {
+				removeLifecycleTx(h.dataDir, opID)
+			}
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		h.mu.Unlock()
 
-		cleanErr = errors.Join(installRem.commit(), dataRem.commit(), removeLegacyReservedDataFiles())
+		removeLifecycleTx(h.dataDir, opID)
+		cleanErr = commitAll(installRem, dataRem, legacyRem)
 	}
 
+	emittedSnapshot = true
 	h.emitCurrentSnapshot()
 	if cleanErr != nil {
 		return nil, failure(protocol.CodeInternalError, "uninstall_cleanup_failed")

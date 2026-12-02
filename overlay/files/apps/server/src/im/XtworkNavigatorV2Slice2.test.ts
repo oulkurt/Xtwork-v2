@@ -1734,27 +1734,29 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
             );
             expect(mirrorGuardRes.status).toBe(409);
             const mirrorInq = mirrorGuardRes.json.inquiry as { id: string; payloadHash: string };
-            try {
-              yield* Effect.promise(() => chmod(mirrorNotesDir, 0o500));
-              const failMirrorAccept = yield* Effect.promise(() =>
-                api("POST", `leaders/${mirrorLeader.id}/inquiries/${mirrorInq.id}/decide`, {
-                  expectedPayloadHash: mirrorInq.payloadHash,
-                  decision: "accepted",
-                }),
-              );
-              expect(failMirrorAccept.status).toBe(400);
-              expect((yield* runtime.inquiries!.getInquiry(mirrorInq.id))?.status).toBe("pending");
-              const canonicalAfterFail = yield* Effect.promise(() =>
-                runtime.home!.readFile({
-                  leaderId: mirrorLeader.id,
-                  kind: "memory",
-                  scope: "private",
-                  name: "mirror-safe.md",
-                }),
-              );
-              expect(canonicalAfterFail.content).toBe(origMirrorNote);
-            } finally {
-              yield* Effect.promise(() => chmod(mirrorNotesDir, 0o700).catch(() => undefined));
+            if (process.platform !== "win32") {
+              try {
+                yield* Effect.promise(() => chmod(mirrorNotesDir, 0o500));
+                const failMirrorAccept = yield* Effect.promise(() =>
+                  api("POST", `leaders/${mirrorLeader.id}/inquiries/${mirrorInq.id}/decide`, {
+                    expectedPayloadHash: mirrorInq.payloadHash,
+                    decision: "accepted",
+                  }),
+                );
+                expect(failMirrorAccept.status).toBe(400);
+                expect((yield* runtime.inquiries!.getInquiry(mirrorInq.id))?.status).toBe("pending");
+                const canonicalAfterFail = yield* Effect.promise(() =>
+                  runtime.home!.readFile({
+                    leaderId: mirrorLeader.id,
+                    kind: "memory",
+                    scope: "private",
+                    name: "mirror-safe.md",
+                  }),
+                );
+                expect(canonicalAfterFail.content).toBe(origMirrorNote);
+              } finally {
+                yield* Effect.promise(() => chmod(mirrorNotesDir, 0o700).catch(() => undefined));
+              }
             }
             const retryMirrorAccept = yield* Effect.promise(() =>
               api("POST", `leaders/${mirrorLeader.id}/inquiries/${mirrorInq.id}/decide`, {
@@ -2325,27 +2327,29 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
             "Legacy Only B\n# H1\n# H2\n# H3",
           );
 
-          yield* Effect.promise(() => writeFile(join(notesDir, "locked.md"), "MirrorLockedB", "utf8"));
-          chmodSync(join(notesDir, "locked.md"), 0o444);
-          chmodSync(notesDir, 0o555);
-          const writeLockedRes = yield* Effect.tryPromise(() =>
-            home.writeMemoryChecked({
-              leaderId: l1.id,
-              scope: "private",
-              note: "locked.md",
-              nextText: "UpdatedLocked",
-              bypassDegradationCheck: true,
-            }),
-          ).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                chmodSync(notesDir, 0o700);
-                chmodSync(join(notesDir, "locked.md"), 0o644);
+          if (process.platform !== "win32") {
+            yield* Effect.promise(() => writeFile(join(notesDir, "locked.md"), "MirrorLockedB", "utf8"));
+            chmodSync(join(notesDir, "locked.md"), 0o444);
+            chmodSync(notesDir, 0o555);
+            const writeLockedRes = yield* Effect.tryPromise(() =>
+              home.writeMemoryChecked({
+                leaderId: l1.id,
+                scope: "private",
+                note: "locked.md",
+                nextText: "UpdatedLocked",
+                bypassDegradationCheck: true,
               }),
-            ),
-            Effect.result,
-          );
-          expect(writeLockedRes._tag).toBe("Failure");
+            ).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  chmodSync(notesDir, 0o700);
+                  chmodSync(join(notesDir, "locked.md"), 0o644);
+                }),
+              ),
+              Effect.result,
+            );
+            expect(writeLockedRes._tag).toBe("Failure");
+          }
 
           const badTplRes = yield* inquiries
             .createInquiry({
@@ -3008,28 +3012,30 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       expect(migratedHuge.content.length).toBe(oversizedLegacy.length);
 
       const primaryMemDir = join(r7Dir, "leaders", leaderId, "private", "memory");
-      const bigPrimaryPath = join(primaryMemDir, "rollback-huge.md");
-      const bigMirrorPath = join(legacyNotesDir, "rollback-huge.md");
-      const big75k = "P".repeat(75_456);
-      await writeFile(bigPrimaryPath, big75k, "utf8");
-      await writeFile(bigMirrorPath, big75k, "utf8");
-      await chmod(bigMirrorPath, 0o444);
-      await chmod(legacyNotesDir, 0o555);
-      try {
-        await expect(
-          home.writeMemoryChecked({
-            leaderId,
-            scope: "private",
-            note: "rollback-huge.md",
-            nextText: "short",
-            bypassDegradationCheck: true,
-          }),
-        ).rejects.toThrow();
-      } finally {
-        await chmod(legacyNotesDir, 0o700);
-        await chmod(bigMirrorPath, 0o600);
+      if (process.platform !== "win32") {
+        const bigPrimaryPath = join(primaryMemDir, "rollback-huge.md");
+        const bigMirrorPath = join(legacyNotesDir, "rollback-huge.md");
+        const big75k = "P".repeat(75_456);
+        await writeFile(bigPrimaryPath, big75k, "utf8");
+        await writeFile(bigMirrorPath, big75k, "utf8");
+        await chmod(bigMirrorPath, 0o444);
+        await chmod(legacyNotesDir, 0o555);
+        try {
+          await expect(
+            home.writeMemoryChecked({
+              leaderId,
+              scope: "private",
+              note: "rollback-huge.md",
+              nextText: "short",
+              bypassDegradationCheck: true,
+            }),
+          ).rejects.toThrow();
+        } finally {
+          await chmod(legacyNotesDir, 0o700);
+          await chmod(bigMirrorPath, 0o600);
+        }
+        expect((await readFile(bigPrimaryPath, "utf8")).length).toBe(75_456);
       }
-      expect((await readFile(bigPrimaryPath, "utf8")).length).toBe(75_456);
 
       const mem128kPath = join(r7Dir, "leaders", leaderId, "private", "MEMORY.md");
       const mem128k = "M".repeat(131_083);
@@ -3333,31 +3339,33 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           expect(yield* Effect.promise(() => readFile(join(bigLeaderDir, "SOUL.md"), "utf8"))).toBe(role80k);
           expect(yield* Effect.promise(() => readFile(join(bigLeaderDir, "ROLE.md"), "utf8"))).toBe(role80k);
 
-          const lockedDirLeaders: Pick<typeof leaders, "updateLeader"> = {
-            updateLeader: () =>
-              Effect.promise(() => chmod(bigLeaderDir, 0o500)).pipe(
-                Effect.flatMap(() => Effect.fail(imError("simulated db failure with locked rollback"))),
-              ) as unknown as ReturnType<typeof leaders.updateLeader>,
-          };
-          try {
-            const failedRollbackSync = yield* Effect.promise(() =>
-              syncLeaderSoulFilesAndDb({
-                home,
-                leaders: lockedDirLeaders,
-                leaderId: lBig.id,
-                content: "# Uncommitted While Locked",
-              }),
-            );
-            expect(failedRollbackSync.ok).toBe(false);
-            if (!failedRollbackSync.ok) {
-              expect(failedRollbackSync.message).toContain("rollback failed");
+          if (process.platform !== "win32") {
+            const lockedDirLeaders: Pick<typeof leaders, "updateLeader"> = {
+              updateLeader: () =>
+                Effect.promise(() => chmod(bigLeaderDir, 0o500)).pipe(
+                  Effect.flatMap(() => Effect.fail(imError("simulated db failure with locked rollback"))),
+                ) as unknown as ReturnType<typeof leaders.updateLeader>,
+            };
+            try {
+              const failedRollbackSync = yield* Effect.promise(() =>
+                syncLeaderSoulFilesAndDb({
+                  home,
+                  leaders: lockedDirLeaders,
+                  leaderId: lBig.id,
+                  content: "# Uncommitted While Locked",
+                }),
+              );
+              expect(failedRollbackSync.ok).toBe(false);
+              if (!failedRollbackSync.ok) {
+                expect(failedRollbackSync.message).toContain("rollback failed");
+              }
+              expect(
+                (yield* Effect.promise(() => lstat(join(bigLeaderDir, ".xtwork-role-sync.json")))).isFile(),
+              ).toBe(true);
+            } finally {
+              yield* Effect.promise(() => chmod(bigLeaderDir, 0o700));
+              yield* Effect.promise(() => rm(join(bigLeaderDir, ".xtwork-role-sync.json"), { force: true }));
             }
-            expect(
-              (yield* Effect.promise(() => lstat(join(bigLeaderDir, ".xtwork-role-sync.json")))).isFile(),
-            ).toBe(true);
-          } finally {
-            yield* Effect.promise(() => chmod(bigLeaderDir, 0o700));
-            yield* Effect.promise(() => rm(join(bigLeaderDir, ".xtwork-role-sync.json"), { force: true }));
           }
 
           const lJournal = yield* leaders.createLeader({
@@ -3448,13 +3456,15 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
               "utf8",
             ),
           );
-          yield* Effect.promise(() => chmod(syncFile, 0o000));
-          try {
-            yield* Effect.promise(() => home.reconcilePendingMirrorSyncs(lJournal.id));
-            const stillThere = yield* Effect.promise(() => lstat(syncFile));
-            expect(stillThere.isFile()).toBe(true);
-          } finally {
-            yield* Effect.promise(() => chmod(syncFile, 0o600));
+          if (process.platform !== "win32") {
+            yield* Effect.promise(() => chmod(syncFile, 0o000));
+            try {
+              yield* Effect.promise(() => home.reconcilePendingMirrorSyncs(lJournal.id));
+              const stillThere = yield* Effect.promise(() => lstat(syncFile));
+              expect(stillThere.isFile()).toBe(true);
+            } finally {
+              yield* Effect.promise(() => chmod(syncFile, 0o600));
+            }
           }
           yield* Effect.promise(() => home.reconcilePendingMirrorSyncs(lJournal.id));
           expect(yield* Effect.promise(() => readFile(mirrorNote, "utf8"))).toBe("New Primary");
@@ -3476,23 +3486,25 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           expect((yield* Effect.promise(() => lstat(corruptSync))).isFile()).toBe(true);
           yield* Effect.promise(() => rm(corruptSync, { force: true }));
 
-          const grpNotesDir = join(r8Dir, "leaders", lJournal.id, "groups", "grp-r8-snap", "notes");
-          yield* Effect.promise(() => mkdir(grpNotesDir, { recursive: true }));
-          const snapHash = "abcdef1234567890";
-          const snapMirror = join(grpNotesDir, "shared-abcdef123456.md");
-          yield* Effect.promise(() => writeFile(snapMirror, "Old Mirror", "utf8"));
-          yield* Effect.promise(() => chmod(grpNotesDir, 0o500));
-          try {
-            const snapFail = yield* Effect.tryPromise(() =>
-              imMem.writeSharedSnapshot("group:grp-r8-snap", snapHash, "S".repeat(100_000), lJournal.id),
-            ).pipe(Effect.result);
-            expect(snapFail._tag).toBe("Failure");
-            const readAfterRollback = yield* Effect.promise(() =>
-              imMem.read("group:grp-r8-snap", "shared-abcdef123456.md", lJournal.id),
-            );
-            expect(readAfterRollback).toBe("Old Mirror");
-          } finally {
-            yield* Effect.promise(() => chmod(grpNotesDir, 0o700));
+          if (process.platform !== "win32") {
+            const grpNotesDir = join(r8Dir, "leaders", lJournal.id, "groups", "grp-r8-snap", "notes");
+            yield* Effect.promise(() => mkdir(grpNotesDir, { recursive: true }));
+            const snapHash = "abcdef1234567890";
+            const snapMirror = join(grpNotesDir, "shared-abcdef123456.md");
+            yield* Effect.promise(() => writeFile(snapMirror, "Old Mirror", "utf8"));
+            yield* Effect.promise(() => chmod(grpNotesDir, 0o500));
+            try {
+              const snapFail = yield* Effect.tryPromise(() =>
+                imMem.writeSharedSnapshot("group:grp-r8-snap", snapHash, "S".repeat(100_000), lJournal.id),
+              ).pipe(Effect.result);
+              expect(snapFail._tag).toBe("Failure");
+              const readAfterRollback = yield* Effect.promise(() =>
+                imMem.read("group:grp-r8-snap", "shared-abcdef123456.md", lJournal.id),
+              );
+              expect(readAfterRollback).toBe("Old Mirror");
+            } finally {
+              yield* Effect.promise(() => chmod(grpNotesDir, 0o700));
+            }
           }
 
           const createdItem = yield* items.createItem({
@@ -3589,78 +3601,82 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           yield* Effect.promise(() => writeFile(join(chainDir, "SOUL.md"), "# Original Committed Role", "utf8"));
           yield* Effect.promise(() => writeFile(join(chainDir, "ROLE.md"), "# Original Committed Role", "utf8"));
 
-          const lockFailLeaders: Pick<typeof leaders, "updateLeader" | "getLeader"> = {
-            getLeader: (id) => leaders.getLeader(id),
-            updateLeader: () =>
-              Effect.promise(() => chmod(chainDir, 0o500)).pipe(
-                Effect.flatMap(() => Effect.fail(imError("db fail 1"))),
-              ) as unknown as ReturnType<typeof leaders.updateLeader>,
-          };
-          const fail1 = yield* Effect.promise(() =>
-            syncLeaderSoulFilesAndDb({
-              home,
-              leaders: lockFailLeaders,
-              leaderId: lChain.id,
-              content: "# Uncommitted Save 1",
-            }),
-          );
-          expect(fail1.ok).toBe(false);
-          yield* Effect.promise(() => chmod(chainDir, 0o700));
-          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(lChain.id))).toBe(true);
+          if (process.platform !== "win32") {
+            const lockFailLeaders: Pick<typeof leaders, "updateLeader" | "getLeader"> = {
+              getLeader: (id) => leaders.getLeader(id),
+              updateLeader: () =>
+                Effect.promise(() => chmod(chainDir, 0o500)).pipe(
+                  Effect.flatMap(() => Effect.fail(imError("db fail 1"))),
+                ) as unknown as ReturnType<typeof leaders.updateLeader>,
+            };
+            const fail1 = yield* Effect.promise(() =>
+              syncLeaderSoulFilesAndDb({
+                home,
+                leaders: lockFailLeaders,
+                leaderId: lChain.id,
+                content: "# Uncommitted Save 1",
+              }),
+            );
+            expect(fail1.ok).toBe(false);
+            yield* Effect.promise(() => chmod(chainDir, 0o700));
+            expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(lChain.id))).toBe(true);
 
-          const fail2Leaders: Pick<typeof leaders, "updateLeader" | "getLeader"> = {
-            getLeader: (id) => leaders.getLeader(id),
-            updateLeader: () =>
-              Effect.fail(imError("db fail 2")) as unknown as ReturnType<typeof leaders.updateLeader>,
-          };
-          const fail2 = yield* Effect.promise(() =>
-            syncLeaderSoulFilesAndDb({
-              home,
-              leaders: fail2Leaders,
-              leaderId: lChain.id,
-              content: "# Uncommitted Save 2",
-            }),
-          );
-          expect(fail2.ok).toBe(false);
-          expect(yield* Effect.promise(() => readFile(join(chainDir, "SOUL.md"), "utf8"))).toBe("# Original Committed Role");
-          expect(yield* Effect.promise(() => readFile(join(chainDir, "ROLE.md"), "utf8"))).toBe("# Original Committed Role");
+            const fail2Leaders: Pick<typeof leaders, "updateLeader" | "getLeader"> = {
+              getLeader: (id) => leaders.getLeader(id),
+              updateLeader: () =>
+                Effect.fail(imError("db fail 2")) as unknown as ReturnType<typeof leaders.updateLeader>,
+            };
+            const fail2 = yield* Effect.promise(() =>
+              syncLeaderSoulFilesAndDb({
+                home,
+                leaders: fail2Leaders,
+                leaderId: lChain.id,
+                content: "# Uncommitted Save 2",
+              }),
+            );
+            expect(fail2.ok).toBe(false);
+            expect(yield* Effect.promise(() => readFile(join(chainDir, "SOUL.md"), "utf8"))).toBe("# Original Committed Role");
+            expect(yield* Effect.promise(() => readFile(join(chainDir, "ROLE.md"), "utf8"))).toBe("# Original Committed Role");
+          }
 
-          const lBigEsc = yield* leaders.createLeader({
-            id: "leader-r9-esc",
-            name: "Escaped Big Journal Leader",
-            awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
-            capabilityTier: "propose",
-          });
-          const escContent = '"'.repeat(4_194_304);
-          yield* leaders.updateLeader(lBigEsc.id, { role: escContent });
-          const escDir = yield* Effect.promise(() =>
-            home.ensureLeaderHome(lBigEsc.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
-          );
-          yield* Effect.promise(() => writeFile(join(escDir, "SOUL.md"), escContent, "utf8"));
-          yield* Effect.promise(() => writeFile(join(escDir, "ROLE.md"), escContent, "utf8"));
-          const escFail = yield* Effect.promise(() =>
-            syncLeaderSoulFilesAndDb({
-              home,
-              leaders: {
-                getLeader: (id) => leaders.getLeader(id),
-                updateLeader: () =>
-                  Effect.promise(() => chmod(escDir, 0o500)).pipe(
-                    Effect.flatMap(() => Effect.fail(imError("esc db fail"))),
-                  ) as unknown as ReturnType<typeof leaders.updateLeader>,
-              },
-              leaderId: lBigEsc.id,
-              content: "# Small Next",
-            }),
-          );
-          expect(escFail.ok).toBe(false);
-          yield* Effect.promise(() => chmod(escDir, 0o700));
-          const escStat = yield* Effect.promise(() => lstat(join(escDir, ".xtwork-role-sync.json")));
-          expect(escStat.size).toBeGreaterThan(16 * 1024 * 1024);
-          const recEsc = yield* Effect.promise(() =>
-            reconcilePendingRoleSync({ home, leaders, leaderId: lBigEsc.id }),
-          );
-          expect(recEsc.reconciled).toBe(true);
-          expect(yield* Effect.promise(() => readFile(join(escDir, "SOUL.md"), "utf8"))).toBe(escContent);
+          if (process.platform !== "win32") {
+            const lBigEsc = yield* leaders.createLeader({
+              id: "leader-r9-esc",
+              name: "Escaped Big Journal Leader",
+              awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+              capabilityTier: "propose",
+            });
+            const escContent = '"'.repeat(4_194_304);
+            yield* leaders.updateLeader(lBigEsc.id, { role: escContent });
+            const escDir = yield* Effect.promise(() =>
+              home.ensureLeaderHome(lBigEsc.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+            );
+            yield* Effect.promise(() => writeFile(join(escDir, "SOUL.md"), escContent, "utf8"));
+            yield* Effect.promise(() => writeFile(join(escDir, "ROLE.md"), escContent, "utf8"));
+            const escFail = yield* Effect.promise(() =>
+              syncLeaderSoulFilesAndDb({
+                home,
+                leaders: {
+                  getLeader: (id) => leaders.getLeader(id),
+                  updateLeader: () =>
+                    Effect.promise(() => chmod(escDir, 0o500)).pipe(
+                      Effect.flatMap(() => Effect.fail(imError("esc db fail"))),
+                    ) as unknown as ReturnType<typeof leaders.updateLeader>,
+                },
+                leaderId: lBigEsc.id,
+                content: "# Small Next",
+              }),
+            );
+            expect(escFail.ok).toBe(false);
+            yield* Effect.promise(() => chmod(escDir, 0o700));
+            const escStat = yield* Effect.promise(() => lstat(join(escDir, ".xtwork-role-sync.json")));
+            expect(escStat.size).toBeGreaterThan(16 * 1024 * 1024);
+            const recEsc = yield* Effect.promise(() =>
+              reconcilePendingRoleSync({ home, leaders, leaderId: lBigEsc.id }),
+            );
+            expect(recEsc.reconciled).toBe(true);
+            expect(yield* Effect.promise(() => readFile(join(escDir, "SOUL.md"), "utf8"))).toBe(escContent);
+          }
 
           const snapDir = join(r9Dir, "leaders", lChain.id, "groups", "grp-r9-enoent", "notes");
           yield* Effect.promise(() => mkdir(snapDir, { recursive: true }));
@@ -4340,6 +4356,15 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
 
           expect(isValidMarkdownName(`${"कि".repeat(43)}.md`)).toBe(false);
           expect(isValidMarkdownName(`${"कि".repeat(42)}.md`)).toBe(true);
+          const qa43Name = `${"\u0958".repeat(43)}.md`;
+          expect(Buffer.byteLength(qa43Name, "utf8")).toBe(132);
+          expect(isValidMarkdownName(qa43Name)).toBe(true);
+          yield* Effect.promise(() =>
+            legacyMemory.write("private", "# 43x Qa Pre-existing Note\n", qa43Name, defLeader.id),
+          );
+          expect(
+            yield* Effect.promise(() => legacyMemory.read("private", qa43Name, defLeader.id)),
+          ).toBe("# 43x Qa Pre-existing Note\n");
 
           yield* sql`
             INSERT INTO xtwork_navigator_inquiries (
@@ -4395,6 +4420,31 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           });
           expect(distinctSigmaAlpha.id).not.toBe("inq-r14-dup-1");
           expect(distinctSigmaAlpha.id).not.toBe("inq-r14-dup-2");
+
+          const rejectFirstDup = yield* winInquiriesR14.decideInquiry({
+            id: "inq-r14-dup-1",
+            leaderId: defLeader.id,
+            expectedPayloadHash: "hash-r14-dup-1",
+            decision: "rejected",
+          });
+          expect(rejectFirstDup.ok).toBe(true);
+          const resubmittedNullKeyAlias = yield* winInquiriesR14.createInquiry({
+            leaderId: defLeader.id,
+            threadId: "xtwork-leader-r14-win",
+            kind: "memory_guard",
+            title: "Confirm ςᾈ.md again",
+            summary: "Must deduplicate to still-pending migrated alias with NULL idempotency_key",
+            payload: {
+              scope: "private",
+              note: "ςᾈ.md",
+              relativePath: "private/memory/ςᾈ.md",
+              previousSha256: "shaDup1",
+              nextSha256: "shaDup2",
+              proposedText: "dup2",
+            },
+            idempotencyKey: `memory_guard:${defLeader.id}:${normalizeMemoryGuardPathKey("private/memory/ςᾈ.md", "win32")}:shaDup1:shaDup2`,
+          });
+          expect(resubmittedNullKeyAlias.id).toBe("inq-r14-dup-2");
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
       );
     } finally {

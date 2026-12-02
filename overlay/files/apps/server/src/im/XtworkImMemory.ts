@@ -37,10 +37,7 @@ export function isValidMarkdownName(name: string): boolean {
     return false;
   }
   const nfcStem = stem.normalize("NFC");
-  if (
-    Buffer.byteLength(`${nfcStem}.md`, "utf8") > 255 ||
-    !/^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_-]{0,249}$/u.test(nfcStem)
-  ) {
+  if (!/^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_-]{0,249}$/u.test(nfcStem)) {
     return false;
   }
   const baseLen = Array.from(nfcStem.replace(/\p{M}+/gu, "")).length;

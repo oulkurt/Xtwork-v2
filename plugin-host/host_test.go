@@ -1749,10 +1749,25 @@ func TestRound14UninstallCrashRecoveryDeleteDataBusyScheduleAndLegacyCache(t *te
 		t.Fatalf("expected failed rollback to preserve backup copy instead of deleting it, err=%v", statErr)
 	}
 
-	if _, err := beginDirectoryRemove(filepath.Join(h.installedDir, "r14crash"), h.installedDir, "r14crash"); err != nil {
+	r14InstallRem, err := beginDirectoryRemove(filepath.Join(h.installedDir, "r14crash"), h.installedDir, "r14crash")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := beginDirectoryRemove(filepath.Join(dataDir, "r14crash"), dataDir, "r14crash"); err != nil {
+	r14DataRem, err := beginDirectoryRemove(filepath.Join(dataDir, "r14crash"), dataDir, "r14crash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:          newOpID(),
+		Kind:          "uninstall",
+		PluginID:      "r14crash",
+		TargetDir:     r14InstallRem.targetDir,
+		BackupDir:     r14InstallRem.backupDir,
+		BackupTrash:   r14InstallRem.trashParent,
+		DataDir:       r14DataRem.targetDir,
+		DataBackupDir: r14DataRem.backupDir,
+		DataTrash:     r14DataRem.trashParent,
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1854,5 +1869,424 @@ func TestRound14UninstallCrashRecoveryDeleteDataBusyScheduleAndLegacyCache(t *te
 	}
 	if !ranFree {
 		t.Fatalf("expected r14free schedule to run while r14busy was locked, audit=%+v", records)
+	}
+}
+
+func TestRound15LifecycleTxRecoveryReinstallCleanupAsyncTicksAndStoppedSnapshot(t *testing.T) {
+	pluginsDir := t.TempDir()
+	dataDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(dataDir, "installed"), 0o700)
+		_ = os.Chmod(dataDir, 0o700)
+	})
+
+	makeToolPluginSrc := func(id, version, workerCode string, caps []string) string {
+		dir := t.TempDir()
+		capsJSON, _ := json.Marshal(caps)
+		manifest := fmt.Sprintf(`{
+			"api": 2,
+			"id": %q,
+			"name": %q,
+			"version": %q,
+			"kind": "functional",
+			"description": "Round 15 test plugin",
+			"icon": "puzzle",
+			"worker": "worker.js",
+			"capabilities": %s,
+			"contributes": {
+				"tools": [
+					{
+						"name": "ping",
+						"title": "Ping",
+						"description": "Ping tool",
+						"readOnly": true,
+						"inputSchema": { "type": "object", "properties": {} }
+					}
+				]
+			}
+		}`, id, "Plugin "+id, version, string(capsJSON))
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "worker.js"), []byte(workerCode), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	var eventMu sync.Mutex
+	var events []string
+	h, err := newHostWithOptions(pluginsDir, dataDir, "", "UTC", hostOptions{
+		onEvent: func(event string, _ any) {
+			eventMu.Lock()
+			events = append(events, event)
+			eventMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	liveSrc := makeToolPluginSrc("r15live", "1.0.0", `export const tools = { ping: async () => ({ v: 1 }) };`, []string{"agent.tools", "storage"})
+	installLive, _ := json.Marshal(map[string]any{"sourceDir": liveSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installLive}); resp.Error != nil {
+		t.Fatalf("install r15live failed: %+v", resp.Error)
+	}
+	invokeLive, _ := json.Marshal(map[string]any{"name": "r15live__ping", "input": map[string]any{}})
+	if resp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: invokeLive}); resp.Error != nil {
+		t.Fatalf("invoke r15live__ping failed: %+v", resp.Error)
+	}
+	h.mu.Lock()
+	liveBefore := h.findFunctionalLocked("r15live").snapshot.State
+	h.mu.Unlock()
+	if liveBefore != "running" {
+		t.Fatalf("expected r15live running after tools.invoke, got %q", liveBefore)
+	}
+	liveDataFile := filepath.Join(dataDir, "r15live", "storage.json")
+	if err := os.MkdirAll(filepath.Dir(liveDataFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(liveDataFile, []byte(`{"old":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eventMu.Lock()
+	eventsBeforeFail := len(events)
+	eventMu.Unlock()
+	if err := os.Chmod(dataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	uninstallLiveParams, _ := json.Marshal(map[string]any{"pluginId": "r15live", "deleteData": true})
+	failUninstall := h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallLiveParams})
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if failUninstall.Error == nil {
+		t.Fatal("expected uninstall r15live to fail while dataDir is read-only")
+	}
+	h.mu.Lock()
+	liveEntry := h.findFunctionalLocked("r15live")
+	liveAfterState := liveEntry.snapshot.State
+	liveWorkerNil := liveEntry.worker == nil
+	h.mu.Unlock()
+	if !liveWorkerNil || liveAfterState != "stopped" {
+		t.Fatalf("expected failed uninstall after closing worker to report state=stopped and worker=nil, got state=%q workerNil=%v", liveAfterState, liveWorkerNil)
+	}
+	eventMu.Lock()
+	eventsAfterFail := len(events)
+	eventMu.Unlock()
+	if eventsAfterFail <= eventsBeforeFail {
+		t.Fatalf("expected snapshotChanged broadcast when failed uninstall closed running worker")
+	}
+
+	rbTarget := filepath.Join(h.installedDir, "r15live")
+	rbRem, err := beginDirectoryRemove(rbTarget, h.installedDir, "r15live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbTxOp := newOpID()
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:        rbTxOp,
+		Kind:        "uninstall",
+		PluginID:    "r15live",
+		TargetDir:   rbRem.targetDir,
+		BackupDir:   rbRem.backupDir,
+		BackupTrash: rbRem.trashParent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rbTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rbTarget, "blocker.txt"), []byte("block"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rbRem.rollback() == nil {
+		t.Fatal("expected rollback into non-empty blocker to fail")
+	}
+
+	legacyCacheDir := filepath.Join(h.installedDir, "cache")
+	if err := os.MkdirAll(legacyCacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyCacheDir, "plugin.json"), []byte(`{
+		"api": 2,
+		"id": "cache",
+		"name": "Unregistered Cache",
+		"version": "1.0.0",
+		"kind": "functional",
+		"description": "Unregistered legacy local plugin",
+		"icon": "puzzle",
+		"worker": "worker.js",
+		"capabilities": ["storage"],
+		"contributes": {}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyCacheDir, "worker.js"), []byte(`export const tools = {};`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyCacheData := filepath.Join(dataDir, "cache", "storage.json")
+	if err := os.MkdirAll(filepath.Dir(legacyCacheData), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyCacheData, []byte(`{"cacheData":42}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cacheInstallRem, err := beginDirectoryRemove(legacyCacheDir, h.installedDir, "cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDataRem, err := beginDirectoryRemove(filepath.Join(dataDir, "cache"), dataDir, "cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:          newOpID(),
+		Kind:          "uninstall",
+		PluginID:      "cache",
+		TargetDir:     cacheInstallRem.targetDir,
+		BackupDir:     cacheInstallRem.backupDir,
+		BackupTrash:   cacheInstallRem.trashParent,
+		DataDir:       cacheDataRem.targetDir,
+		DataBackupDir: cacheDataRem.backupDir,
+		DataTrash:     cacheDataRem.trashParent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reloadSrcV1 := makeToolPluginSrc("r15reload", "1.0.0", `export const tools = { ping: async () => ({ v: 1 }) };`, []string{"agent.tools"})
+	installReload, _ := json.Marshal(map[string]any{"sourceDir": reloadSrcV1, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installReload}); resp.Error != nil {
+		t.Fatalf("install r15reload failed: %+v", resp.Error)
+	}
+	reloadTarget := filepath.Join(h.installedDir, "r15reload")
+	reloadBackup := filepath.Join(h.installedDir, ".backup-r15reload.simcrash")
+	if err := os.Rename(reloadTarget, reloadBackup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(reloadTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reloadTarget, "plugin.json"), []byte(`{
+		"api": 2,
+		"id": "r15reload",
+		"name": "Plugin r15reload",
+		"version": "2.0.0",
+		"kind": "functional",
+		"description": "Uncommitted V2",
+		"icon": "puzzle",
+		"worker": "worker.js",
+		"capabilities": ["agent.tools"],
+		"contributes": { "tools": [{ "name": "ping", "title": "Ping", "description": "Ping", "readOnly": true, "inputSchema": { "type": "object", "properties": {} } }] }
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reloadTarget, "worker.js"), []byte(`export const tools = { ping: async () => ({ v: 2 }) };`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:      newOpID(),
+		Kind:      "reload",
+		PluginID:  "r15reload",
+		TargetDir: reloadTarget,
+		BackupDir: reloadBackup,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reinstSrc := makeToolPluginSrc("r15reinst", "1.0.0", `export const tools = { ping: async () => ({ v: 1 }) };`, []string{"agent.tools", "storage"})
+	installReinst, _ := json.Marshal(map[string]any{"sourceDir": reinstSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installReinst}); resp.Error != nil {
+		t.Fatalf("install r15reinst failed: %+v", resp.Error)
+	}
+	oldReinstTrash := filepath.Join(dataDir, ".uninstall-r15reinst.stale")
+	if err := os.MkdirAll(filepath.Join(oldReinstTrash, "plugin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldReinstTrash, "plugin", "storage.json"), []byte(`{"deleted":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.registry.PendingCleanups = append(h.registry.PendingCleanups, oldReinstTrash)
+	if err := h.saveRegistryLocked(); err != nil {
+		h.mu.Unlock()
+		t.Fatal(err)
+	}
+	h.mu.Unlock()
+
+	legacyStoragePath := filepath.Join(h.installedDir, "storage.json")
+	if err := os.WriteFile(legacyStoragePath, []byte(`{"legacy":"installed"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyRem, err := prepareLegacyFilesRemove(h.installedDir, []string{"storage.json", "schedules.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyRem.execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(legacyStoragePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected legacy storage.json moved to staging, err=%v", statErr)
+	}
+	if err := legacyRem.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(legacyStoragePath); statErr != nil {
+		t.Fatalf("expected legacy storage.json restored after rollback, err=%v", statErr)
+	}
+	legacyRem2, err := prepareLegacyFilesRemove(h.installedDir, []string{"storage.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyRem2.execute(); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.registry.PendingCleanups = append(h.registry.PendingCleanups, legacyRem2.trashPath())
+	if err := h.saveRegistryLocked(); err != nil {
+		h.mu.Unlock()
+		t.Fatal(err)
+	}
+	h.mu.Unlock()
+
+	h.close()
+
+	reopened, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+
+	if _, statErr := os.Stat(filepath.Join(rbRem.backupDir, "plugin.json")); statErr != nil {
+		t.Fatalf("expected failed-rollback backup to survive restart when blocker exists, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(lifecycleTxPath(dataDir, rbTxOp)); statErr != nil {
+		t.Fatalf("expected failed-rollback lifecycle tx to remain on disk until resolved, err=%v", statErr)
+	}
+	reopened.mu.Lock()
+	restoredCache := reopened.findFunctionalLocked("cache") != nil
+	reloadedEntry := reopened.findFunctionalLocked("r15reload")
+	reloadedVersion := ""
+	if reloadedEntry != nil {
+		reloadedVersion = reloadedEntry.manifest.Version
+	}
+	reopened.mu.Unlock()
+	if !restoredCache {
+		t.Fatal("expected unregistered legacy 'cache' plugin to be restored after interrupted uninstall")
+	}
+	if _, statErr := os.Stat(legacyCacheData); statErr != nil {
+		t.Fatalf("expected unregistered legacy 'cache' data to be restored after interrupted uninstall, err=%v", statErr)
+	}
+	if reloadedVersion != "1.0.0" {
+		t.Fatalf("expected uncommitted reload V2 to roll back to V1 on restart, got version=%q", reloadedVersion)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "r15reinst", "storage.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected committed uninstall trash NOT to be resurrected after reinstall+restart, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(oldReinstTrash); !os.IsNotExist(statErr) {
+		t.Fatalf("expected committed pending cleanup dir to be deleted on restart, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(legacyRem2.trashPath()); !os.IsNotExist(statErr) {
+		t.Fatalf("expected staged legacy installed files trash to be deleted on restart, err=%v", statErr)
+	}
+
+	asyncPluginsDir := t.TempDir()
+	asyncDataDir := t.TempDir()
+	var clockMu sync.Mutex
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	currentNow := baseTime
+	asyncHost, err := newHostWithOptions(asyncPluginsDir, asyncDataDir, "", "UTC", hostOptions{
+		scheduleInterval: 30 * time.Millisecond,
+		now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return currentNow
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer asyncHost.close()
+
+	slowSrc := makeToolPluginSrc(
+		"r15slow",
+		"1.0.0",
+		`export const tools = { ping: async () => ({ slow: true }) }; export const onSchedule = async () => { const end = Date.now() + 700; while (Date.now() < end) {} return { slow: true }; };`,
+		[]string{"schedule", "agent.tools"},
+	)
+	fastSrc := makeToolPluginSrc(
+		"r15fast",
+		"1.0.0",
+		`export const tools = { ping: async () => ({ fast: true }) }; export const onSchedule = async () => ({ fast: true });`,
+		[]string{"schedule", "agent.tools"},
+	)
+	installSlow, _ := json.Marshal(map[string]any{"sourceDir": slowSrc, "approveCapabilities": true})
+	installFast, _ := json.Marshal(map[string]any{"sourceDir": fastSrc, "approveCapabilities": true})
+	if resp := asyncHost.dispatch(t.Context(), request{Method: "plugins.install", Params: installSlow}); resp.Error != nil {
+		t.Fatalf("install r15slow failed: %+v", resp.Error)
+	}
+	if resp := asyncHost.dispatch(t.Context(), request{Method: "plugins.install", Params: installFast}); resp.Error != nil {
+		t.Fatalf("install r15fast failed: %+v", resp.Error)
+	}
+	asyncHost.mu.Lock()
+	slowEntry := asyncHost.findFunctionalLocked("r15slow")
+	fastEntry := asyncHost.findFunctionalLocked("r15fast")
+	asyncHost.mu.Unlock()
+
+	slowEntry.schedule.mu.Lock()
+	slowEntry.schedule.items["slow-job"] = scheduleEntry{
+		ID:      "slow-job",
+		At:      baseTime.Add(-time.Second).UTC().Format(time.RFC3339),
+		Payload: json.RawMessage(`{}`),
+	}
+	slowEntry.schedule.loaded = true
+	_ = slowEntry.schedule.persistLocked(slowEntry.schedule.items)
+	slowEntry.schedule.mu.Unlock()
+
+	fastEntry.schedule.mu.Lock()
+	fastEntry.schedule.items["fast-job"] = scheduleEntry{
+		ID:      "fast-job",
+		At:      baseTime.Add(5 * time.Second).UTC().Format(time.RFC3339),
+		Payload: json.RawMessage(`{}`),
+	}
+	fastEntry.schedule.loaded = true
+	_ = fastEntry.schedule.persistLocked(fastEntry.schedule.items)
+	fastEntry.schedule.mu.Unlock()
+
+	slowStarted := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if slowEntry.opMu.TryLock() {
+			slowEntry.opMu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		slowStarted = true
+		break
+	}
+	if !slowStarted {
+		t.Fatal("expected r15slow schedule to start on scheduleLoop tick")
+	}
+
+	clockMu.Lock()
+	currentNow = baseTime.Add(10 * time.Second)
+	clockMu.Unlock()
+
+	fastFinishedWhileSlowRunning := false
+	fastDeadline := time.Now().Add(450 * time.Millisecond)
+	for time.Now().Before(fastDeadline) {
+		for _, rec := range asyncHost.audit.query("r15fast", 10) {
+			if rec.Kind == "schedule" && rec.Name == "fast-job" && rec.OK {
+				fastFinishedWhileSlowRunning = true
+				break
+			}
+		}
+		if fastFinishedWhileSlowRunning {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !fastFinishedWhileSlowRunning {
+		t.Fatalf("expected r15fast due on later tick to complete promptly while r15slow was still running")
 	}
 }
