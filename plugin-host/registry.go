@@ -524,14 +524,6 @@ func readStageIdentity(dir string) (string, bool) {
 	return tok, ok
 }
 
-func stageIdentityBlocked(path, expectedIdentity string) bool {
-	if path == "" || !strings.HasPrefix(expectedIdentity, "tok:") {
-		return false
-	}
-	_, _, err := readStageIdentityErr(path)
-	return err != nil
-}
-
 func stagingStillPresent(tx lifecycleTx) (bool, error) {
 	if tx.StagingDir == "" {
 		return false, nil
@@ -657,49 +649,74 @@ func plainTokenOnKernelIDVolume(path, expectedIdentity string) bool {
 	return ok
 }
 
-func sameStagedIdentity(path, expectedIdentity string) bool {
+func sameStagedIdentityErr(path, expectedIdentity string) (bool, error) {
 	if path == "" || expectedIdentity == "" {
-		return false
+		return false, nil
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
-		return false
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+		return false, nil
 	}
 	if strings.HasPrefix(expectedIdentity, "tok:") {
 		tokPart, kernelPart, hasKernel := strings.Cut(expectedIdentity, "@")
-		tok, ok := readStageIdentity(path)
+		tok, ok, readErr := readStageIdentityErr(path)
+		if readErr != nil {
+			return false, readErr
+		}
 		if !ok || tok != tokPart {
-			return false
+			return false, nil
 		}
 		if hasKernel {
-			return sameKernelIdentity(path, info, kernelPart)
+			return sameKernelIdentity(path, info, kernelPart), nil
 		}
-		return true
+		return true, nil
 	}
 	if strings.HasPrefix(expectedIdentity, "unixid:") || strings.HasPrefix(expectedIdentity, "unix:") || strings.HasPrefix(expectedIdentity, "winid128:") || strings.HasPrefix(expectedIdentity, "winid64:") || strings.HasPrefix(expectedIdentity, "winid:") {
-		return sameKernelIdentity(path, info, expectedIdentity)
+		return sameKernelIdentity(path, info, expectedIdentity), nil
 	}
 	if strings.HasPrefix(expectedIdentity, "stat:") {
-		return statDirIdentity(info) == expectedIdentity
+		return statDirIdentity(info) == expectedIdentity, nil
 	}
 	if strings.HasPrefix(expectedIdentity, "win:") {
 		id, ok := winCreationDirIdentity(info)
-		return ok && id == expectedIdentity
+		return ok && id == expectedIdentity, nil
 	}
-	return false
+	return false, nil
+}
+
+func sameStagedIdentity(path, expectedIdentity string) bool {
+	matched, err := sameStagedIdentityErr(path, expectedIdentity)
+	return err == nil && matched
+}
+
+func matchesStagedDirErr(path, expectedFingerprint, expectedIdentity string) (bool, bool, error) {
+	idMatched := false
+	if expectedIdentity != "" {
+		matched, err := sameStagedIdentityErr(path, expectedIdentity)
+		if err != nil {
+			return false, false, err
+		}
+		if !matched {
+			return false, false, nil
+		}
+		idMatched = true
+	}
+	if expectedFingerprint == "" {
+		return false, idMatched, nil
+	}
+	fp, err := hashDir(path)
+	return err == nil && fp == expectedFingerprint, idMatched, nil
 }
 
 func matchesStagedDir(path, expectedFingerprint, expectedIdentity string) bool {
-	if expectedFingerprint == "" {
-		return false
-	}
-	if expectedIdentity != "" {
-		if !sameStagedIdentity(path, expectedIdentity) {
-			return false
-		}
-	}
-	fp, err := hashDir(path)
-	return err == nil && fp == expectedFingerprint
+	matched, _, err := matchesStagedDirErr(path, expectedFingerprint, expectedIdentity)
+	return err == nil && matched
 }
 
 func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
@@ -710,22 +727,24 @@ func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 			return true, false
 		}
 		if tx.TargetDir != "" && (tx.StagedIdentity != "" || tx.NoBackup) {
-			if stageIdentityBlocked(tx.TargetDir, tx.StagedIdentity) {
-				return false, true
-			}
 			if plainTokenOnKernelIDVolume(tx.TargetDir, tx.StagedIdentity) {
-				if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
+				idMatch, idErr := sameStagedIdentityErr(tx.TargetDir, tx.StagedIdentity)
+				if idErr != nil || idMatch {
 					return false, true
 				}
 				return true, false
 			}
-			if matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+			fullMatch, idMatch, idErr := matchesStagedDirErr(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity)
+			if idErr != nil {
+				return false, true
+			}
+			if fullMatch {
 				if removePluginDirAtomic(filepath.Dir(tx.TargetDir), tx.TargetDir, tx.OpID) == nil {
 					return true, false
 				}
 				return false, true
 			}
-			if tx.StagedIdentity != "" && sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
+			if idMatch {
 				return false, true
 			}
 		}
@@ -754,7 +773,7 @@ func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 	if plainTokenOnKernelIDVolume(tx.TargetDir, tx.StagedIdentity) {
 		return false, false
 	}
-	if !matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+	if fullMatch, _, idErr := matchesStagedDirErr(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity); idErr != nil || !fullMatch {
 		return false, false
 	}
 	tmpParent, err := os.MkdirTemp(filepath.Dir(tx.TargetDir), ".staging-uncommitted-")
@@ -1411,20 +1430,20 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 		case "install":
 			if tx.TargetDir != "" {
 				if _, statErr := os.Lstat(tx.TargetDir); statErr == nil {
-					if stageIdentityBlocked(tx.TargetDir, tx.StagedIdentity) {
-						skipLocalIDs[tx.PluginID] = true
-					} else if tx.StagedFingerprint != "" {
-						if matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
-							skipLocalIDs[tx.PluginID] = true
-						} else if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
+					if tx.StagedFingerprint != "" {
+						fullMatch, idMatch, idErr := matchesStagedDirErr(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity)
+						if idErr != nil || fullMatch || idMatch {
 							skipLocalIDs[tx.PluginID] = true
 						}
 					} else if tx.StagedIdentity == "" {
 						if _, existsInReg := reg.Plugins[tx.PluginID]; !existsInReg {
 							skipLocalIDs[tx.PluginID] = true
 						}
-					} else if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
-						skipLocalIDs[tx.PluginID] = true
+					} else {
+						idMatch, idErr := sameStagedIdentityErr(tx.TargetDir, tx.StagedIdentity)
+						if idErr != nil || idMatch {
+							skipLocalIDs[tx.PluginID] = true
+						}
 					}
 				}
 			}
@@ -1438,12 +1457,11 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 							hasBackup = true
 						}
 					}
-					if stageIdentityBlocked(tx.TargetDir, tx.StagedIdentity) {
-						skipLocalIDs[tx.PluginID] = true
-					} else if (hasBackup || tx.StagedIdentity != "" || tx.NoBackup) && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
-						skipLocalIDs[tx.PluginID] = true
-					} else if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
-						skipLocalIDs[tx.PluginID] = true
+					if hasBackup || tx.StagedIdentity != "" || tx.NoBackup {
+						fullMatch, idMatch, idErr := matchesStagedDirErr(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity)
+						if idErr != nil || fullMatch || idMatch {
+							skipLocalIDs[tx.PluginID] = true
+						}
 					}
 				}
 			}
