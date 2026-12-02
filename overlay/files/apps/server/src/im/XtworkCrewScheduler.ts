@@ -654,7 +654,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       ? deps.orchestrator.getThreadRecords(threadId, ["runs"]).pipe(Effect.result)
       : deps.projection!.getThreadRecords(threadId, ["runs"]).pipe(Effect.result);
 
-  const flushPendingInterrupts = Effect.fnUntraced(function* () {
+  const flushPendingInterrupts = Effect.fnUntraced(function* (nowMs = Date.now()) {
     if (!hasRunRecordReader) return;
     const pendingRows = yield* sql<{
       readonly crewId: string;
@@ -662,11 +662,13 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       readonly dispatchedRunId: string | null;
       readonly terminalOutcome: string | null;
       readonly lastError: string | null;
+      readonly updatedAt: number;
     }>`
       SELECT crew_id AS "crewId", thread_id AS "threadId",
         dispatched_run_id AS "dispatchedRunId",
         terminal_outcome AS "terminalOutcome",
-        last_error AS "lastError"
+        last_error AS "lastError",
+        updated_at AS "updatedAt"
       FROM xtwork_crew_runs
       WHERE interrupt_pending = 1
     `;
@@ -721,11 +723,16 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         continue;
       }
       if (!deps.orchestrator) {
+        if (dispatchedStillUnknown && nowMs - row.updatedAt >= 90_000) {
+          yield* sql`
+            UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
+          `;
+        }
         continue;
       }
       let anyRejected = false;
       let allConfirmedTerminal = true;
-      let dispatchedConfirmedTerminal = !dispatchedStillUnknown;
+      let dispatchedConfirmedTerminal = false;
       for (const run of activeRuns) {
         const attempt = yield* cancelOrInterruptOrchestratorRun({
           orchestrator: deps.orchestrator,
@@ -738,7 +745,11 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         if (!attempt.accepted) {
           anyRejected = true;
         }
-        if (!attempt.confirmedTerminal) {
+        if (attempt.confirmedTerminal) {
+          if (row.dispatchedRunId !== null && run.id === row.dispatchedRunId) {
+            dispatchedConfirmedTerminal = true;
+          }
+        } else {
           allConfirmedTerminal = false;
         }
       }
@@ -765,7 +776,8 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         `;
         continue;
       }
-      if (!anyRejected) {
+      const missingTimedOut = dispatchedStillUnknown && nowMs - row.updatedAt >= 90_000;
+      if (!anyRejected || missingTimedOut) {
         const verifyRes = yield* deps.orchestrator
           .getThreadRecords(ThreadId.make(row.threadId), ["runs"])
           .pipe(Effect.result);
@@ -784,13 +796,13 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
             if (
               (matchedVerified !== undefined &&
                 !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedVerified.status)) ||
-              (matchedVerified === undefined && dispatchedConfirmedTerminal)
+              (matchedVerified === undefined && (dispatchedConfirmedTerminal || missingTimedOut))
             ) {
               yield* sql`
                 UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
               `;
             }
-          } else {
+          } else if (!anyRejected) {
             const stillActive = verifyRes.success.runs.some((r) =>
               ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
             );
@@ -1099,7 +1111,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     return yield* Effect.gen(function* () {
       yield* promoteLock.withPermit(
         Effect.gen(function* () {
-          yield* flushPendingInterrupts();
+          yield* flushPendingInterrupts(nowMs);
           yield* slotArbiter.withReservationLock(
             Effect.gen(function* () {
               const { snapshotByThread, snapshotFailed } = yield* loadSnapshotWithStatus();
@@ -1122,17 +1134,19 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                 const crew = rowToCrew(raw);
                 setCrewCache(crew);
                 const snapThread = snapshotByThread.get(crew.threadId);
-                const snapRunId =
+                const snapActiveRunId =
                   typeof snapThread?.activeRunId === "string" && snapThread.activeRunId.length > 0
                     ? snapThread.activeRunId
-                    : typeof snapThread?.latestRunId === "string" && snapThread.latestRunId.length > 0
-                      ? snapThread.latestRunId
-                      : null;
+                    : null;
+                const snapLatestRunId =
+                  typeof snapThread?.latestRunId === "string" && snapThread.latestRunId.length > 0
+                    ? snapThread.latestRunId
+                    : null;
                 const snapShowsDifferentRun =
                   snapThread !== undefined &&
                   raw.dispatchedRunId !== null &&
-                  snapRunId !== null &&
-                  snapRunId !== raw.dispatchedRunId;
+                  ((snapActiveRunId !== null && snapActiveRunId !== raw.dispatchedRunId) ||
+                    (snapLatestRunId !== null && snapLatestRunId !== raw.dispatchedRunId));
                 const effectiveSnapThread = snapShowsDifferentRun ? undefined : snapThread;
                 const livePhase = effectiveSnapThread ? deriveThreadLivePhase(effectiveSnapThread) : null;
                 if (crew.state === "launching") {
@@ -1207,7 +1221,8 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                   });
                   continue;
                 }
-                if (crew.leaseExpiresAt !== null && crew.leaseExpiresAt <= nowMs) {
+                const leaseExpired = crew.leaseExpiresAt !== null && crew.leaseExpiresAt <= nowMs;
+                if (snapShowsDifferentRun || leaseExpired) {
                   if (inFlightLaunches.has(`${crew.crewId}:${crew.leaseEpoch}`)) {
                     continue;
                   }
@@ -1223,9 +1238,11 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                           ? matchedLaunchRun && ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedLaunchRun.status)
                             ? matchedLaunchRun
                             : undefined
-                          : recordsRes.success.runs.find((r) =>
-                              ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
-                            );
+                          : leaseExpired
+                            ? recordsRes.success.runs.find((r) =>
+                                ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
+                              )
+                            : undefined;
                       if (activeRun) {
                         yield* sql.withTransaction(
                           Effect.gen(function* () {
@@ -1277,7 +1294,11 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                         continue;
                       }
                       const terminalLaunchRun =
-                        raw.dispatchedRunId !== null ? matchedLaunchRun : recordsRes.success.runs.at(-1);
+                        raw.dispatchedRunId !== null
+                          ? matchedLaunchRun
+                          : leaseExpired
+                            ? recordsRes.success.runs.at(-1)
+                            : undefined;
                       if (terminalLaunchRun) {
                         const mapped = mapTerminalOrchestratorRunStatus(terminalLaunchRun.status);
                         yield* recordCrewTerminal({
@@ -1298,13 +1319,15 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                       continue;
                     }
                   }
-                  yield* recordCrewTerminal({
-                    crew,
-                    nextState: "failed",
-                    outcome: "启动租约已过期（30s 超时自动释放槽位）",
-                    lastError: "Launch lease expired after 30s.",
-                    nowMs,
-                  });
+                  if (leaseExpired) {
+                    yield* recordCrewTerminal({
+                      crew,
+                      nextState: "failed",
+                      outcome: "启动租约已过期（30s 超时自动释放槽位）",
+                      lastError: "Launch lease expired after 30s.",
+                      nowMs,
+                    });
+                  }
                 }
                 continue;
               }

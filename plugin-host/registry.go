@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -25,10 +26,11 @@ const (
 )
 
 type registryFile struct {
-	Plugins         map[string]registryRecord `json:"plugins"`
-	LastCommittedOp string                    `json:"lastCommittedOp,omitempty"`
-	CommittedOps    []string                  `json:"committedOps,omitempty"`
-	PendingCleanups []string                  `json:"pendingCleanups,omitempty"`
+	Plugins              map[string]registryRecord `json:"plugins"`
+	LastCommittedOp      string                    `json:"lastCommittedOp,omitempty"`
+	CommittedOps         []string                  `json:"committedOps,omitempty"`
+	SupersededPackageOps []string                  `json:"supersededPackageOps,omitempty"`
+	PendingCleanups      []string                  `json:"pendingCleanups,omitempty"`
 }
 
 type lifecycleTx struct {
@@ -37,6 +39,7 @@ type lifecycleTx struct {
 	PluginID          string   `json:"pluginId"`
 	TargetDir         string   `json:"targetDir,omitempty"`
 	StagedFingerprint string   `json:"stagedFingerprint,omitempty"`
+	StagedIdentity    string   `json:"stagedIdentity,omitempty"`
 	BackupDir         string   `json:"backupDir,omitempty"`
 	BackupTrash       string   `json:"backupTrash,omitempty"`
 	DataDir           string   `json:"dataDir,omitempty"`
@@ -45,6 +48,23 @@ type lifecycleTx struct {
 	LegacyDir         string   `json:"legacyDir,omitempty"`
 	LegacyTrash       string   `json:"legacyTrash,omitempty"`
 	LegacyFiles       []string `json:"legacyFiles,omitempty"`
+}
+
+func (tx lifecycleTx) packageTrashPaths() []string {
+	if tx.Kind == "reload" {
+		if tx.BackupDir != "" {
+			return []string{tx.BackupDir}
+		}
+		return nil
+	}
+	if tx.BackupTrash != "" {
+		return []string{tx.BackupTrash}
+	}
+	return nil
+}
+
+func (tx lifecycleTx) hasDataBackup() bool {
+	return tx.DataTrash != "" || tx.LegacyTrash != ""
 }
 
 func (tx lifecycleTx) trashPaths() []string {
@@ -262,54 +282,102 @@ func saveRegistry(dataDir string, reg registryFile) error {
 	return os.Rename(file.Name(), filepath.Join(dataDir, "registry.json"))
 }
 
-func restoreUncommittedReload(tx lifecycleTx) bool {
+func dirIdentity(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", errors.New("not a directory")
+	}
+	sys := info.Sys()
+	if sys != nil {
+		v := reflect.ValueOf(sys)
+		if v.Kind() == reflect.Ptr && !v.IsNil() {
+			v = v.Elem()
+		}
+		if v.Kind() == reflect.Struct {
+			dev := v.FieldByName("Dev")
+			ino := v.FieldByName("Ino")
+			if dev.IsValid() && ino.IsValid() {
+				return fmt.Sprintf("unix:%v:%v:%o", dev.Interface(), ino.Interface(), info.Mode().Perm()), nil
+			}
+		}
+	}
+	return fmt.Sprintf("stat:%o:%d", info.Mode().Perm(), info.ModTime().UnixNano()), nil
+}
+
+func matchesStagedDir(path, expectedFingerprint, expectedIdentity string) bool {
+	if expectedFingerprint == "" {
+		return false
+	}
+	if expectedIdentity != "" {
+		id, err := dirIdentity(path)
+		if err != nil || id != expectedIdentity {
+			return false
+		}
+	}
+	fp, err := hashDir(path)
+	return err == nil && fp == expectedFingerprint
+}
+
+func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 	if tx.BackupDir == "" {
-		return true
+		if tx.TargetDir != "" && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+			if removeDirForce(tx.TargetDir) == nil {
+				return true, false
+			}
+			return false, true
+		}
+		return true, false
 	}
 	_, bakErr := os.Lstat(tx.BackupDir)
 	if errors.Is(bakErr, os.ErrNotExist) {
-		return true
+		if tx.TargetDir != "" && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+			if removeDirForce(tx.TargetDir) == nil {
+				return true, false
+			}
+			return false, true
+		}
+		return true, false
 	}
 	if bakErr != nil {
-		return false
+		return false, false
 	}
 	_, targetErr := os.Lstat(tx.TargetDir)
 	if errors.Is(targetErr, os.ErrNotExist) {
-		return os.Rename(tx.BackupDir, tx.TargetDir) == nil
+		return os.Rename(tx.BackupDir, tx.TargetDir) == nil, false
 	}
 	if targetErr != nil {
-		return false
+		return false, false
 	}
-	if tx.StagedFingerprint == "" {
-		return false
-	}
-	targetFP, err := hashDir(tx.TargetDir)
-	if err != nil || targetFP != tx.StagedFingerprint {
-		return false
+	if !matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+		return false, false
 	}
 	tmpParent, err := os.MkdirTemp(filepath.Dir(tx.TargetDir), ".staging-uncommitted-")
 	if err != nil {
-		return false
+		return false, false
 	}
 	stagedTarget := filepath.Join(tmpParent, "pkg")
 	if err := os.Rename(tx.TargetDir, stagedTarget); err != nil {
 		_ = removeDirForce(tmpParent)
-		return false
+		return false, false
 	}
 	if err := os.Rename(tx.BackupDir, tx.TargetDir); err != nil {
 		_ = os.Rename(stagedTarget, tx.TargetDir)
 		_ = removeDirForce(tmpParent)
-		return false
+		return false, false
 	}
 	_ = removeDirForce(tmpParent)
-	return true
+	return true, false
 }
 
-func restoreUntrackedLegacyBackups(parentDir string, reg registryFile, trackedPaths map[string]bool) {
+func restoreUntrackedLegacyBackups(parentDir, installedDir string, reg *registryFile, trackedPaths map[string]bool) bool {
 	entries, err := os.ReadDir(parentDir)
 	if err != nil {
-		return
+		return false
 	}
+	regDirty := false
 	for _, entry := range entries {
 		name := entry.Name()
 		fullPath := filepath.Clean(filepath.Join(parentDir, name))
@@ -322,32 +390,45 @@ func restoreUntrackedLegacyBackups(parentDir string, reg registryFile, trackedPa
 			if pluginID == "" {
 				continue
 			}
-			if _, existsInReg := reg.Plugins[pluginID]; !existsInReg {
+			if _, existsInReg := reg.Plugins[pluginID]; existsInReg {
+				targetDir := filepath.Join(parentDir, pluginID)
+				if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
+					_ = os.Rename(fullPath, targetDir)
+				}
 				continue
 			}
-			targetDir := filepath.Join(parentDir, pluginID)
-			if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
-				_ = os.Rename(fullPath, targetDir)
+			if _, liveErr := os.Lstat(filepath.Join(installedDir, pluginID)); errors.Is(liveErr, os.ErrNotExist) {
+				if removeDirForce(fullPath) != nil && !slices.Contains(reg.PendingCleanups, fullPath) {
+					reg.PendingCleanups = append(reg.PendingCleanups, fullPath)
+					regDirty = true
+				}
 			}
 		case strings.HasPrefix(name, ".uninstall-"):
 			pluginID := extractTaggedPluginID(name, ".uninstall-")
 			if pluginID == "" {
 				continue
 			}
-			if _, existsInReg := reg.Plugins[pluginID]; !existsInReg {
+			if _, existsInReg := reg.Plugins[pluginID]; existsInReg {
+				targetDir := filepath.Join(parentDir, pluginID)
+				backupDir := filepath.Join(fullPath, "plugin")
+				if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
+					if _, bakErr := os.Lstat(backupDir); bakErr == nil {
+						if os.Rename(backupDir, targetDir) == nil {
+							_ = removeDirForce(fullPath)
+						}
+					}
+				}
 				continue
 			}
-			targetDir := filepath.Join(parentDir, pluginID)
-			backupDir := filepath.Join(fullPath, "plugin")
-			if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
-				if _, bakErr := os.Lstat(backupDir); bakErr == nil {
-					if os.Rename(backupDir, targetDir) == nil {
-						_ = removeDirForce(fullPath)
-					}
+			if _, liveErr := os.Lstat(filepath.Join(installedDir, pluginID)); errors.Is(liveErr, os.ErrNotExist) {
+				if removeDirForce(fullPath) != nil && !slices.Contains(reg.PendingCleanups, fullPath) {
+					reg.PendingCleanups = append(reg.PendingCleanups, fullPath)
+					regDirty = true
 				}
 			}
 		}
 	}
+	return regDirty
 }
 
 func restoreUninstallDirMove(targetDir, backupDir, trashParent string) bool {
@@ -425,8 +506,9 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 				continue
 			}
 			trash := tx.trashPaths()
+			pkgSuperseded := slices.Contains(reg.SupersededPackageOps, tx.OpID)
 			committed := reg.LastCommittedOp == tx.OpID || slices.Contains(reg.CommittedOps, tx.OpID)
-			if !committed {
+			if !committed && !pkgSuperseded {
 				for _, tp := range trash {
 					if slices.Contains(reg.PendingCleanups, tp) {
 						committed = true
@@ -450,7 +532,15 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 						reg.CommittedOps = slices.Delete(reg.CommittedOps, idx, idx+1)
 						regDirty = true
 					}
+					if idx := slices.Index(reg.SupersededPackageOps, tx.OpID); idx >= 0 {
+						reg.SupersededPackageOps = slices.Delete(reg.SupersededPackageOps, idx, idx+1)
+						regDirty = true
+					}
 				} else {
+					if !slices.Contains(reg.CommittedOps, tx.OpID) {
+						reg.CommittedOps = append(reg.CommittedOps, tx.OpID)
+						regDirty = true
+					}
 					for _, tp := range trash {
 						trackedPaths[filepath.Clean(tp)] = true
 					}
@@ -464,8 +554,16 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 					removedTx = os.Remove(txPath) == nil
 				} else if _, statErr := os.Lstat(tx.TargetDir); errors.Is(statErr, os.ErrNotExist) {
 					removedTx = os.Remove(txPath) == nil
-				} else if statErr == nil && tx.StagedFingerprint != "" {
-					if targetFP, fpErr := hashDir(tx.TargetDir); fpErr == nil && targetFP == tx.StagedFingerprint {
+				} else if statErr == nil {
+					if tx.StagedFingerprint != "" {
+						if matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+							if removeDirForce(tx.TargetDir) == nil {
+								removedTx = os.Remove(txPath) == nil
+							} else if tx.PluginID != "" {
+								skipLocalIDs[tx.PluginID] = true
+							}
+						}
+					} else if _, existsInReg := reg.Plugins[tx.PluginID]; !existsInReg {
 						if removeDirForce(tx.TargetDir) == nil {
 							removedTx = os.Remove(txPath) == nil
 						} else if tx.PluginID != "" {
@@ -474,12 +572,23 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 					}
 				}
 			case "reload":
-				if restoreUncommittedReload(tx) {
+				done, skipLocal := restoreUncommittedReload(tx)
+				if skipLocal && tx.PluginID != "" {
+					skipLocalIDs[tx.PluginID] = true
+				}
+				if done {
 					removedTx = os.Remove(txPath) == nil
 				}
 			case "uninstall":
 				allRestored := true
-				if !restoreUninstallDirMove(tx.TargetDir, tx.BackupDir, tx.BackupTrash) {
+				if pkgSuperseded {
+					for _, tp := range tx.packageTrashPaths() {
+						if !slices.Contains(reg.PendingCleanups, tp) {
+							reg.PendingCleanups = append(reg.PendingCleanups, tp)
+							regDirty = true
+						}
+					}
+				} else if !restoreUninstallDirMove(tx.TargetDir, tx.BackupDir, tx.BackupTrash) {
 					allRestored = false
 				}
 				if !restoreUninstallDirMove(tx.DataDir, tx.DataBackupDir, tx.DataTrash) {
@@ -490,6 +599,12 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 				}
 				if allRestored {
 					removedTx = os.Remove(txPath) == nil
+					if removedTx {
+						if idx := slices.Index(reg.SupersededPackageOps, tx.OpID); idx >= 0 {
+							reg.SupersededPackageOps = slices.Delete(reg.SupersededPackageOps, idx, idx+1)
+							regDirty = true
+						}
+					}
 				}
 			}
 			if !removedTx {
@@ -515,9 +630,27 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 		}
 		reg.CommittedOps = remainingOps
 	}
+	if len(reg.SupersededPackageOps) > 0 {
+		remainingPkgOps := make([]string, 0, len(reg.SupersededPackageOps))
+		for _, opID := range reg.SupersededPackageOps {
+			if opID == "" {
+				regDirty = true
+				continue
+			}
+			if _, err := os.Lstat(lifecycleTxPath(dataDir, opID)); errors.Is(err, os.ErrNotExist) {
+				regDirty = true
+				continue
+			}
+			remainingPkgOps = append(remainingPkgOps, opID)
+		}
+		reg.SupersededPackageOps = remainingPkgOps
+	}
 	if reg.LastCommittedOp != "" {
 		if _, err := os.Lstat(lifecycleTxPath(dataDir, reg.LastCommittedOp)); errors.Is(err, os.ErrNotExist) {
 			reg.LastCommittedOp = ""
+			regDirty = true
+		} else if !slices.Contains(reg.CommittedOps, reg.LastCommittedOp) {
+			reg.CommittedOps = append(reg.CommittedOps, reg.LastCommittedOp)
 			regDirty = true
 		}
 	}
@@ -538,12 +671,16 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 		}
 		reg.PendingCleanups = remaining
 	}
+
+	if restoreUntrackedLegacyBackups(installedDir, installedDir, reg, trackedPaths) {
+		regDirty = true
+	}
+	if restoreUntrackedLegacyBackups(dataDir, installedDir, reg, trackedPaths) {
+		regDirty = true
+	}
 	if regDirty {
 		_ = saveRegistry(dataDir, *reg)
 	}
-
-	restoreUntrackedLegacyBackups(installedDir, *reg, trackedPaths)
-	restoreUntrackedLegacyBackups(dataDir, *reg, trackedPaths)
 
 	if entries, err := os.ReadDir(installedDir); err == nil {
 		for _, entry := range entries {
@@ -715,6 +852,7 @@ type directorySwap struct {
 	targetDir         string
 	backupDir         string
 	stagedFingerprint string
+	stagedIdentity    string
 	hadTarget         bool
 }
 
@@ -722,7 +860,7 @@ func swapBackupPath(stagingDir, targetDir, installedDir string) string {
 	return filepath.Join(installedDir, ".backup-"+filepath.Base(targetDir)+"."+filepath.Base(stagingDir))
 }
 
-func beginDirectorySwapTo(stagingDir, targetDir, backupDir, stagedFingerprint string) (*directorySwap, bool, error) {
+func beginDirectorySwapTo(stagingDir, targetDir, backupDir, stagedFingerprint, stagedIdentity string) (*directorySwap, bool, error) {
 	hadTarget := false
 	if _, err := os.Lstat(targetDir); err == nil {
 		hadTarget = true
@@ -742,6 +880,7 @@ func beginDirectorySwapTo(stagingDir, targetDir, backupDir, stagedFingerprint st
 		targetDir:         targetDir,
 		backupDir:         backupDir,
 		stagedFingerprint: stagedFingerprint,
+		stagedIdentity:    stagedIdentity,
 		hadTarget:         hadTarget,
 	}, false, nil
 }
@@ -750,7 +889,8 @@ func beginDirectorySwap(stagingDir, targetDir, installedDir string) (*directoryS
 	backupDir := swapBackupPath(stagingDir, targetDir, installedDir)
 	_ = removeDirForce(backupDir)
 	stagedFP, _ := hashDir(stagingDir)
-	swap, _, err := beginDirectorySwapTo(stagingDir, targetDir, backupDir, stagedFP)
+	stagedID, _ := dirIdentity(stagingDir)
+	swap, _, err := beginDirectorySwapTo(stagingDir, targetDir, backupDir, stagedFP, stagedID)
 	return swap, err
 }
 
@@ -766,21 +906,15 @@ func (s *directorySwap) rollback() error {
 		return nil
 	}
 	if !s.hadTarget {
-		if s.stagedFingerprint != "" {
-			targetFP, fpErr := hashDir(s.targetDir)
-			if fpErr != nil || targetFP != s.stagedFingerprint {
-				return errors.New("target directory no longer matches staged package")
-			}
+		if s.stagedFingerprint != "" && !matchesStagedDir(s.targetDir, s.stagedFingerprint, s.stagedIdentity) {
+			return errors.New("target directory no longer matches staged package")
 		}
 		return removeDirForce(s.targetDir)
 	}
 	_, err := os.Lstat(s.targetDir)
 	if err == nil {
-		if s.stagedFingerprint != "" {
-			targetFP, fpErr := hashDir(s.targetDir)
-			if fpErr != nil || targetFP != s.stagedFingerprint {
-				return errors.New("target directory no longer matches staged package")
-			}
+		if s.stagedFingerprint != "" && !matchesStagedDir(s.targetDir, s.stagedFingerprint, s.stagedIdentity) {
+			return errors.New("target directory no longer matches staged package")
 		}
 		tmpParent, mkErr := os.MkdirTemp(filepath.Dir(s.targetDir), ".staging-rollback-")
 		if mkErr != nil {

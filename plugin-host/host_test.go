@@ -2490,3 +2490,252 @@ func TestRound16WalSupersedeFingerprintCommittedOpsAndPreWalBackupUpgrade(t *tes
 		t.Fatal("expected pre-WAL .backup-* directory for registered plugin r16prewalr to be restored on upgrade restart")
 	}
 }
+
+func TestRound17PackageOnlySupersedeMissingTargetReloadLegacyInstallIdentityCopyAndPreWalCleanup(t *testing.T) {
+	pluginsDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	makeSimpleSrc := func(id, version string, caps []string) string {
+		dir := t.TempDir()
+		capsJSON, _ := json.Marshal(caps)
+		manifest := fmt.Sprintf(`{
+			"api": 2,
+			"id": %q,
+			"name": %q,
+			"version": %q,
+			"kind": "functional",
+			"description": "Round 17 test plugin",
+			"icon": "puzzle",
+			"worker": "worker.js",
+			"capabilities": %s,
+			"contributes": {}
+		}`, id, "Plugin "+id, version, string(capsJSON))
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "worker.js"), []byte(`export const tools = {};`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	h, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keepDataSrc := makeSimpleSrc("r17keepdata", "1.0.0", []string{"storage"})
+	installKeep, _ := json.Marshal(map[string]any{"sourceDir": keepDataSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installKeep}); resp.Error != nil {
+		t.Fatalf("install r17keepdata failed: %+v", resp.Error)
+	}
+	keepDataDir := filepath.Join(dataDir, "r17keepdata")
+	keepDataFile := filepath.Join(keepDataDir, "storage.json")
+	if err := os.MkdirAll(keepDataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepDataFile, []byte(`{"precious":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keepPkgRem, err := beginDirectoryRemove(filepath.Join(h.installedDir, "r17keepdata"), h.installedDir, "r17keepdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepDataRem, err := beginDirectoryRemove(keepDataDir, dataDir, "r17keepdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepOldOp := newOpID()
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:          keepOldOp,
+		Kind:          "uninstall",
+		PluginID:      "r17keepdata",
+		TargetDir:     keepPkgRem.targetDir,
+		BackupDir:     keepPkgRem.backupDir,
+		BackupTrash:   keepPkgRem.trashParent,
+		DataDir:       keepDataRem.targetDir,
+		DataBackupDir: keepDataRem.backupDir,
+		DataTrash:     keepDataRem.trashParent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(h.installedDir, "r17keepdata"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.installedDir, "r17keepdata", "blocker.txt"), []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	uninstallKeepDataFalse, _ := json.Marshal(map[string]any{"pluginId": "r17keepdata", "deleteData": false})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallKeepDataFalse}); resp.Error != nil {
+		t.Fatalf("retry uninstall(deleteData=false) failed: %+v", resp.Error)
+	}
+	if _, statErr := os.Stat(filepath.Join(keepDataRem.backupDir, "storage.json")); statErr != nil {
+		t.Fatalf("expected DataTrash backup to be preserved when retry uninstall had deleteData=false, err=%v", statErr)
+	}
+
+	missTargetSrc := makeSimpleSrc("r17missreload", "1.0.0", []string{})
+	installMiss, _ := json.Marshal(map[string]any{"sourceDir": missTargetSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installMiss}); resp.Error != nil {
+		t.Fatalf("install r17missreload failed: %+v", resp.Error)
+	}
+	missTargetDir := filepath.Join(h.installedDir, "r17missreload")
+	if err := os.RemoveAll(missTargetDir); err != nil {
+		t.Fatal(err)
+	}
+	missV2Dir := makeSimpleSrc("r17missreload", "2.0.0", []string{})
+	if err := os.Rename(missV2Dir, missTargetDir); err != nil {
+		t.Fatal(err)
+	}
+	missFP, err := hashDir(missTargetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missID, err := dirIdentity(missTargetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:              newOpID(),
+		Kind:              "reload",
+		PluginID:          "r17missreload",
+		TargetDir:         missTargetDir,
+		StagedFingerprint: missFP,
+		StagedIdentity:    missID,
+		BackupDir:         filepath.Join(h.installedDir, ".backup-r17missreload.nevercreated"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyInstallTarget := filepath.Join(h.installedDir, "r17legacyinst")
+	legacyInstallSrc := makeSimpleSrc("r17legacyinst", "1.0.0", []string{})
+	if err := os.Rename(legacyInstallSrc, legacyInstallTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:      newOpID(),
+		Kind:      "install",
+		PluginID:  "r17legacyinst",
+		TargetDir: legacyInstallTarget,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	copyTarget := filepath.Join(h.installedDir, "r17samecopy")
+	origStaged := makeSimpleSrc("r17samecopy", "2.0.0", []string{})
+	origStagedFP, err := hashDir(origStaged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStagedID, err := dirIdentity(origStaged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacementCopy := makeSimpleSrc("r17samecopy", "2.0.0", []string{})
+	if err := os.Rename(replacementCopy, copyTarget); err != nil {
+		t.Fatal(err)
+	}
+	copyBackup := filepath.Join(h.installedDir, ".backup-r17samecopy.orig")
+	if err := os.MkdirAll(copyBackup, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(copyBackup, "plugin.json"), []byte(`{"v":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:              newOpID(),
+		Kind:              "reload",
+		PluginID:          "r17samecopy",
+		TargetDir:         copyTarget,
+		StagedFingerprint: origStagedFP,
+		StagedIdentity:    origStagedID,
+		BackupDir:         copyBackup,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	preWalCommittedTrash := filepath.Join(dataDir, ".uninstall-r17prewalgone.old")
+	if err := os.MkdirAll(filepath.Join(preWalCommittedTrash, "plugin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(preWalCommittedTrash, "plugin", "storage.json"), []byte(`{"stale":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyCommittedOp := newOpID()
+	legacyCommittedSrc := makeSimpleSrc("r17legacyop", "1.0.0", []string{})
+	installLegacyOp, _ := json.Marshal(map[string]any{"sourceDir": legacyCommittedSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installLegacyOp}); resp.Error != nil {
+		t.Fatalf("install r17legacyop failed: %+v", resp.Error)
+	}
+	legacyOpTarget := filepath.Join(h.installedDir, "r17legacyop")
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:      legacyCommittedOp,
+		Kind:      "install",
+		PluginID:  "r17legacyop",
+		TargetDir: legacyOpTarget,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.registry.LastCommittedOp = legacyCommittedOp
+	h.registry.CommittedOps = nil
+	if err := h.saveRegistryLocked(); err != nil {
+		h.mu.Unlock()
+		t.Fatal(err)
+	}
+	h.mu.Unlock()
+	nextOpSrc := makeSimpleSrc("r17nextop", "1.0.0", []string{})
+	installNextOp, _ := json.Marshal(map[string]any{"sourceDir": nextOpSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installNextOp}); resp.Error != nil {
+		t.Fatalf("install r17nextop failed: %+v", resp.Error)
+	}
+
+	h.close()
+
+	reopened, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+
+	reopened.mu.Lock()
+	keepResurrected := reopened.findFunctionalLocked("r17keepdata") != nil
+	missReloadLoaded := reopened.findFunctionalLocked("r17missreload") != nil
+	legacyInstallLoaded := reopened.findFunctionalLocked("r17legacyinst") != nil
+	legacyOpAlive := reopened.findFunctionalLocked("r17legacyop") != nil
+	reopened.mu.Unlock()
+
+	if keepResurrected {
+		t.Fatal("expected superseded package WAL NOT to resurrect r17keepdata")
+	}
+	if _, statErr := os.Stat(keepDataFile); statErr != nil {
+		t.Fatalf("expected r17keepdata storage.json to be restored when retry uninstall kept data, err=%v", statErr)
+	}
+	if missReloadLoaded {
+		t.Fatal("expected uncommitted reload promoted into missing target NOT to load on restart")
+	}
+	if _, statErr := os.Stat(missTargetDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected uncommitted reload target without backup to be removed, err=%v", statErr)
+	}
+	if legacyInstallLoaded {
+		t.Fatal("expected legacy 3420cae uncommitted install WAL without fingerprint NOT to activate plugin")
+	}
+	if _, statErr := os.Stat(filepath.Join(copyTarget, "plugin.json")); statErr != nil {
+		t.Fatalf("expected replacement copy with identical files but different inode to be preserved, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(preWalCommittedTrash); !os.IsNotExist(statErr) {
+		t.Fatalf("expected pre-WAL committed .uninstall-* trash for unregistered plugin to be cleaned on upgrade, err=%v", statErr)
+	}
+	if !legacyOpAlive {
+		t.Fatal("expected legacy LastCommittedOp to be preserved in CommittedOps across later lifecycle commits")
+	}
+
+	reinstGoneSrc := makeSimpleSrc("r17prewalgone", "1.0.0", []string{"storage"})
+	installReinstGone, _ := json.Marshal(map[string]any{"sourceDir": reinstGoneSrc, "approveCapabilities": true})
+	if resp := reopened.dispatch(t.Context(), request{Method: "plugins.install", Params: installReinstGone}); resp.Error != nil {
+		t.Fatalf("reinstall r17prewalgone failed: %+v", resp.Error)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "r17prewalgone", "storage.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected old deleted pre-WAL data NOT to be resurrected after reinstall, err=%v", statErr)
+	}
+}
