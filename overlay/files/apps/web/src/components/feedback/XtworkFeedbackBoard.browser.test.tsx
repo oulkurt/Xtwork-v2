@@ -14,6 +14,7 @@ import {
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
+import { splitFeedbackContent } from "./FeedbackComposerDialog";
 import { XtworkFeedbackBoard } from "./XtworkFeedbackBoard";
 
 vi.mock("../../environments/primary/desktopAuth", () => ({
@@ -540,19 +541,22 @@ it("defaults diagnostic opt-in off for fromError intent, submits attachSession f
     "true",
   );
   await expect.element(page.getByTestId("feedback-error-context-hint")).toBeVisible();
-  await expect.element(page.getByLabelText("详细说明")).toHaveValue("");
-  await expect.element(page.getByTestId("feedback-diagnostic-recommended-badge")).toBeVisible();
+  await expect.element(page.getByTestId("feedback-content-input")).toHaveValue("");
   await expect
     .element(page.getByTestId("feedback-attach-session-switch"))
     .toHaveAttribute("aria-checked", "false");
+  await expect.element(page.getByTestId("feedback-diagnostic-card")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("feedback-compose-submit")).toBeDisabled();
 
-  await page.getByLabelText("标题").fill("未勾选诊断包的异常反馈");
-  await page.getByLabelText("详细说明").fill("手动描述异常现象");
+  await page.getByTestId("feedback-content-input").fill("未勾选诊断包的异常反馈\n\n手动描述异常现象");
+  await expect.element(page.getByTestId("feedback-compose-submit")).toBeEnabled();
   await page.getByTestId("feedback-compose-submit").click();
 
   await vi.waitFor(() => {
     expect(submitRequests).toHaveLength(1);
   });
+  expect(submitRequests[0]?.title).toBe("未勾选诊断包的异常反馈");
+  expect(submitRequests[0]?.body).toBe("手动描述异常现象");
   expect(submitRequests[0]?.attachSession).toBe(false);
   expect(submitRequests[0]?.threadId).toBeUndefined();
   await expect.element(page.getByTestId("feedback-card-513")).toBeVisible();
@@ -561,6 +565,7 @@ it("defaults diagnostic opt-in off for fromError intent, submits attachSession f
   await expect.element(page.getByTestId("feedback-composer-dialog")).toBeVisible();
   await page.getByTestId("feedback-compose-category-bug").click();
   await page.getByTestId("feedback-attach-session-switch").click();
+  await expect.element(page.getByTestId("feedback-diagnostic-card")).toBeVisible();
   await expect
     .element(page.getByTestId("feedback-privacy-logs-only"))
     .toHaveAttribute("aria-checked", "true");
@@ -576,12 +581,15 @@ it("defaults diagnostic opt-in off for fromError intent, submits attachSession f
   await page.getByRole("button", { name: /summary\.json/ }).click();
   await expect.element(page.getByText(/\[REDACTED\]/)).toBeVisible();
 
-  await page.getByLabelText("标题").fill("对话调用模型偶发 502 超时");
-  await page.getByTestId("feedback-compose-submit").click();
+  const contentInput = page.getByTestId("feedback-content-input");
+  await contentInput.fill("对话调用模型偶发 502 超时");
+  await userEvent.keyboard("{Meta>}{Enter}{/Meta}");
 
   await vi.waitFor(() => {
     expect(submitRequests).toHaveLength(2);
   });
+  expect(submitRequests[1]?.title).toBe("对话调用模型偶发 502 超时");
+  expect(submitRequests[1]?.body).toBe("");
   expect(submitRequests[1]?.threadId).toBe("thread-err-101");
   expect(submitRequests[1]?.attachSession).toBe(true);
   expect(submitRequests[1]?.includeConversationText).toBe(false);
@@ -590,8 +598,13 @@ it("defaults diagnostic opt-in off for fromError intent, submits attachSession f
   await expect.element(page.getByTestId("feedback-column-count-proposed")).toHaveTextContent("3");
 });
 
-it("loads a server draft via draftId intent and allows fallback to prefilled GitHub issue URL", async () => {
-  const bootstrap = makeBootstrap();
+it("loads a server draft via draftId intent and allows fallback to prefilled GitHub issue URL when offline", async () => {
+  const bootstrap = makeBootstrap({
+    board: makeBoard({
+      source: "local-fallback",
+      warning: "无法连接到意见箱服务，当前展示本地缓存数据。",
+    }),
+  });
   const openSpy = vi.fn((_url?: string | URL, _target?: string, _features?: string) => null);
   vi.stubGlobal("open", openSpy);
 
@@ -624,7 +637,9 @@ it("loads a server draft via draftId intent and allows fallback to prefilled Git
   );
 
   await expect.element(page.getByTestId("feedback-draft-banner")).toBeVisible();
-  await expect.element(page.getByLabelText("标题")).toHaveValue("支持看板一键导出 Markdown 周报");
+  await expect
+    .element(page.getByTestId("feedback-content-input"))
+    .toHaveValue("支持看板一键导出 Markdown 周报\n\n希望按周期导出已解决的意见清单。");
   await expect.element(page.getByTestId("feedback-compose-category-feature")).toHaveAttribute(
     "aria-checked",
     "true",
@@ -891,4 +906,32 @@ it("formats internal provider IDs in the recent-thread selector without leaking 
   expect(optionTexts[5]).toContain("Codebuddy Code");
   expect(optionTexts[6]).toContain("DeepSeek Harness");
   expect(optionTexts[7]).toContain("customEngine");
+});
+
+it("splits single-input composer content cleanly into title and body across single-line and multi-line cases", () => {
+  expect(splitFeedbackContent("   ")).toEqual({ title: "", body: "" });
+  expect(splitFeedbackContent("侧边栏字号偏小")).toEqual({
+    title: "侧边栏字号偏小",
+    body: "",
+  });
+  expect(splitFeedbackContent("第一行作为标题\n\n第二行是详细复现步骤\n第三行补充")).toEqual({
+    title: "第一行作为标题",
+    body: "第二行是详细复现步骤\n第三行补充",
+  });
+
+  const longSentence =
+    "在设置页切到暗色主题后回到意见箱看板，卡片底部签收按钮的边框在高分屏下出现轻微发虚。希望能提高暗色边框对比度并检查不同缩放比例下的渲染效果。";
+  const splitLong = splitFeedbackContent(longSentence);
+  expect(splitLong.title).toBe(
+    "在设置页切到暗色主题后回到意见箱看板，卡片底部签收按钮的边框在高分屏下出现轻微发虚。",
+  );
+  expect(splitLong.body).toBe(
+    "希望能提高暗色边框对比度并检查不同缩放比例下的渲染效果。",
+  );
+
+  const veryLongFirstLine = `${"测试内容".repeat(45)}\n后续说明`;
+  const splitOversized = splitFeedbackContent(veryLongFirstLine);
+  expect(splitOversized.title.length).toBeLessThanOrEqual(57);
+  expect(splitOversized.title.endsWith("…")).toBe(true);
+  expect(splitOversized.body).toBe(veryLongFirstLine);
 });

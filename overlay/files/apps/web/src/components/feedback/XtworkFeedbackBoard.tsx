@@ -1124,6 +1124,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
 
         <FeedbackComposerDialog
           identity={identity}
+          isOffline={board.source === "local-fallback"}
           launch={composerLaunch}
           onOpenChange={setComposerOpen}
           onSubmitted={handleSubmitted}

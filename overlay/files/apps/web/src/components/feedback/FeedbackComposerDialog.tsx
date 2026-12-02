@@ -17,13 +17,15 @@ import {
 } from "@t3tools/shared/xtworkFeedback";
 import {
   AlertCircleIcon,
-  Building2Icon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   ExternalLinkIcon,
   FileTextIcon,
   ImagePlusIcon,
+  LightbulbIcon,
   Loader2Icon,
+  SendIcon,
   ShieldCheckIcon,
   Trash2Icon,
   XIcon,
@@ -36,22 +38,20 @@ import {
   type ChangeEvent,
   type ClipboardEvent,
   type DragEvent,
+  type KeyboardEvent,
+  type RefObject,
 } from "react";
 import { APP_VERSION } from "../../branding";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import {
   Dialog,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-import { Input } from "../ui/input";
-import { Switch } from "../ui/switch";
-import { Textarea } from "../ui/textarea";
 import {
   FEEDBACK_CATEGORY_LABELS,
   deleteFeedbackDraft,
@@ -77,6 +77,7 @@ interface FeedbackComposerDialogProps {
   readonly identity: FeedbackIdentityState;
   readonly repository: string;
   readonly recentThreads: ReadonlyArray<FeedbackRecentThread>;
+  readonly isOffline?: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onSubmitted: (response: FeedbackSubmitResponse) => void;
   readonly onDraftDeleted?: (draftId: string) => void;
@@ -86,6 +87,8 @@ interface PendingImageAttachment extends FeedbackImageUploadInput {
   readonly key: string;
   readonly bytes: number;
 }
+
+const SINGLE_LINE_TITLE_TARGET = 56;
 
 const FEEDBACK_THREAD_PROVIDER_LABELS: Readonly<Record<string, string>> = {
   xtworkPi: "小瞳",
@@ -100,6 +103,75 @@ const FEEDBACK_THREAD_PROVIDER_LABELS: Readonly<Record<string, string>> = {
 function formatFeedbackThreadProvider(provider: string): string {
   const trimmed = provider.trim();
   return FEEDBACK_THREAD_PROVIDER_LABELS[trimmed] ?? (trimmed || provider);
+}
+
+function findSentenceBreakEnd(text: string): number | null {
+  const window = text.slice(8, Math.min(text.length, 64));
+  const match = /[。！？.!?]/.exec(window);
+  if (!match || match.index === undefined) {
+    return null;
+  }
+  return 8 + match.index + 1;
+}
+
+function deriveConciseTitle(text: string): string {
+  const normalized = text.trim();
+  if (normalized.length <= SINGLE_LINE_TITLE_TARGET) {
+    return normalized;
+  }
+  const sentenceEnd = findSentenceBreakEnd(normalized);
+  if (sentenceEnd !== null) {
+    return normalized.slice(0, Math.min(sentenceEnd, MAX_FEEDBACK_TITLE_LENGTH)).trim();
+  }
+  return `${normalized.slice(0, SINGLE_LINE_TITLE_TARGET).trimEnd()}…`;
+}
+
+export function splitFeedbackContent(raw: string): {
+  readonly title: string;
+  readonly body: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { title: "", body: "" };
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  const firstLineIndex = lines.findIndex((line) => line.trim().length > 0);
+  if (firstLineIndex < 0) {
+    return { title: "", body: "" };
+  }
+
+  const firstLine = lines[firstLineIndex]!.trim();
+  const remaining = lines.slice(firstLineIndex + 1).join("\n").trim();
+
+  if (remaining.length > 0) {
+    if (firstLine.length <= MAX_FEEDBACK_TITLE_LENGTH) {
+      return { title: firstLine, body: remaining };
+    }
+    return { title: deriveConciseTitle(firstLine), body: trimmed };
+  }
+
+  const sentenceEnd = findSentenceBreakEnd(firstLine);
+  if (sentenceEnd !== null && sentenceEnd < firstLine.length) {
+    const restOfSingleLine = firstLine.slice(sentenceEnd).trim();
+    if (restOfSingleLine.length > 0) {
+      return {
+        title: firstLine.slice(0, sentenceEnd).trim(),
+        body: restOfSingleLine,
+      };
+    }
+  }
+
+  if (firstLine.length <= SINGLE_LINE_TITLE_TARGET) {
+    return { title: firstLine, body: "" };
+  }
+
+  return { title: deriveConciseTitle(firstLine), body: firstLine };
+}
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return true;
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -122,6 +194,8 @@ function FeedbackComposerForm({
   identity,
   repository,
   recentThreads,
+  isOffline,
+  textareaRef,
   onClose,
   onSubmitted,
   onDraftDeleted,
@@ -130,6 +204,8 @@ function FeedbackComposerForm({
   readonly identity: FeedbackIdentityState;
   readonly repository: string;
   readonly recentThreads: ReadonlyArray<FeedbackRecentThread>;
+  readonly isOffline: boolean;
+  readonly textareaRef: RefObject<HTMLTextAreaElement | null>;
   readonly onClose: () => void;
   readonly onSubmitted: (response: FeedbackSubmitResponse) => void;
   readonly onDraftDeleted?: (draftId: string) => void;
@@ -145,9 +221,7 @@ function FeedbackComposerForm({
   const [category, setCategory] = useState<FeedbackCategory>(
     hasErrorOrThreadIntent ? "bug" : "improvement",
   );
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [nickname, setNickname] = useState(identity.nickname || identity.effectiveName);
+  const [content, setContent] = useState("");
   const [images, setImages] = useState<ReadonlyArray<PendingImageAttachment>>([]);
   const [imageError, setImageError] = useState<string | null>(null);
   const [draggingImages, setDraggingImages] = useState(false);
@@ -184,15 +258,16 @@ function FeedbackComposerForm({
         if (controller.signal.aborted) return;
         setLoadedDraft(draft);
         setCategory(draft.category);
-        setTitle(draft.title);
-        setBody(draft.body);
+        const draftTitle = draft.title.trim();
+        const draftBody = draft.body.trim();
+        setContent(draftBody ? `${draftTitle}\n\n${draftBody}` : draftTitle);
         if (draft.threadId) {
           setSelectedThreadId(draft.threadId);
         }
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
-        setDraftError(getFeedbackErrorMessage(error, "加载预填草稿失败，仍可手动填写提交。"));
+        setDraftError(getFeedbackErrorMessage(error, "加载预填草稿失败，仍可直接输入提交。"));
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -240,7 +315,7 @@ function FeedbackComposerForm({
       setImageError(null);
       const remainingSlots = MAX_FEEDBACK_IMAGES - images.length;
       if (remainingSlots <= 0) {
-        setImageError(`最多只能上传 ${MAX_FEEDBACK_IMAGES} 张截图。`);
+        setImageError(`至多上传 ${MAX_FEEDBACK_IMAGES} 张图片。`);
         return;
       }
 
@@ -249,15 +324,15 @@ function FeedbackComposerForm({
 
       for (const file of incoming) {
         if (nextAttachments.length >= remainingSlots) {
-          rejectedMessage = `最多只能上传 ${MAX_FEEDBACK_IMAGES} 张截图，超出部分已忽略。`;
+          rejectedMessage = `至多上传 ${MAX_FEEDBACK_IMAGES} 张图片，超出部分已忽略。`;
           break;
         }
         if (!file.type.startsWith("image/")) {
-          rejectedMessage = "仅支持粘贴或上传图片文件。";
+          rejectedMessage = "仅支持粘贴或拖入图片文件。";
           continue;
         }
         if (file.size > MAX_FEEDBACK_IMAGE_BYTES) {
-          rejectedMessage = `单张截图不能超过 ${formatByteSize(MAX_FEEDBACK_IMAGE_BYTES)}。`;
+          rejectedMessage = `单张图片不能超过 ${formatByteSize(MAX_FEEDBACK_IMAGE_BYTES)}。`;
           continue;
         }
         try {
@@ -333,6 +408,7 @@ function FeedbackComposerForm({
   };
 
   const handleOpenGithubIssue = () => {
+    const { title, body } = splitFeedbackContent(content);
     const url = buildPrefilledGithubIssueUrl({
       repository,
       category,
@@ -343,16 +419,18 @@ function FeedbackComposerForm({
     openExternalFeedbackUrl(url);
   };
 
+  const canSubmit = content.trim().length > 0 && !submitting && !loadingDraft;
+
   const handleSubmit = async () => {
-    const trimmedTitle = title.trim();
-    if (!trimmedTitle) {
-      setSubmitError("请先填写简洁明确的标题。");
+    const { title, body } = splitFeedbackContent(content);
+    if (!title) {
+      setSubmitError("请先写下你的问题或想法。");
       return;
     }
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const trimmedNickname = nickname.trim();
+      const trimmedNickname = (identity.nickname || identity.effectiveName).trim();
       const uploadImages: ReadonlyArray<FeedbackImageUploadInput> = images.map(
         ({ filename, mimeType, dataUrl }) => ({
           filename,
@@ -363,8 +441,8 @@ function FeedbackComposerForm({
       const activeDraftId = loadedDraft?.draftId ?? launch.draftId;
       const payload: FeedbackSubmitRequest = {
         category,
-        title: trimmedTitle,
-        body: body.trim(),
+        title,
+        body,
         ...(!identity.companyMemberName && trimmedNickname ? { nickname: trimmedNickname } : {}),
         ...(uploadImages.length > 0 ? { images: uploadImages } : {}),
         ...(attachSession && selectedThreadId
@@ -388,142 +466,40 @@ function FeedbackComposerForm({
     }
   };
 
-  const highlightDiagnosticCard =
-    category === "bug" ||
-    Boolean(launch.threadId || launch.fromError || loadedDraft?.threadId || loadedDraft?.attachSession);
-  const showErrorContextHint = Boolean(launch.fromError || loadedDraft?.errorSummary);
+  const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      event.key === "Enter" &&
+      !event.nativeEvent.isComposing
+    ) {
+      event.preventDefault();
+      if (canSubmit) {
+        void handleSubmit();
+      }
+    }
+  };
+
+  const hasDiagnosticContext = Boolean(
+    launch.threadId || launch.fromError || loadedDraft?.threadId || loadedDraft?.attachSession,
+  );
   const selectedThreadMissingFromList =
     selectedThreadId.length > 0 &&
     !recentThreads.some((thread) => thread.threadId === selectedThreadId);
+  const showGithubFallback = isOffline || Boolean(submitError);
+  const shortcutLabel = isMacPlatform() ? "⌘ Enter" : "Ctrl Enter";
 
   return (
     <>
-      <DialogHeader className="border-b border-border/60 pb-4">
-        <DialogTitle className="text-base font-semibold text-foreground">发起提议</DialogTitle>
-        <DialogDescription className="text-xs text-muted-foreground">
-          反馈 Bug、已有功能体验问题或新能力想法。每条提议都会在看板中同步进展。
-        </DialogDescription>
+      <DialogHeader className="flex-row items-center gap-2 border-b border-border/60 px-5 py-3.5 pr-12">
+        <LightbulbIcon className="size-4 shrink-0 text-muted-foreground" />
+        <DialogTitle className="text-[15px] font-semibold tracking-[-0.015em] text-foreground">
+          提议
+        </DialogTitle>
       </DialogHeader>
 
-      <DialogPanel className="space-y-4 py-4">
-        {loadingDraft ? (
-          <div className="flex items-center gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-            <Loader2Icon className="size-3.5 animate-spin" />
-            正在载入预填草稿...
-          </div>
-        ) : null}
-
-        {loadedDraft ? (
-          <div
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-sky-500/[0.07] px-3 py-2 text-xs text-sky-900 dark:border-sky-400/25 dark:bg-sky-400/[0.09] dark:text-sky-200"
-            data-testid="feedback-draft-banner"
-          >
-            <span>已从草稿预填内容，可在确认后直接提交。</span>
-            <Button
-              className="xtwork-feedback-press h-6 px-2 text-[11px]"
-              disabled={deletingDraft}
-              onClick={() => void handleDiscardDraft()}
-              size="xs"
-              variant="ghost"
-            >
-              <Trash2Icon className="size-3" />
-              丢弃草稿
-            </Button>
-          </div>
-        ) : null}
-
-        {showErrorContextHint ? (
-          <div
-            className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-xs leading-relaxed text-amber-950 dark:border-amber-400/25 dark:bg-amber-400/[0.08] dark:text-amber-100"
-            data-testid="feedback-error-context-hint"
-            role="status"
-          >
-            <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-            <span>
-              已定位到当前异常对话，如需排查细节，请手动勾选下方「附带会话诊断包」（仅开发者私有可见，不会公开展示）。
-            </span>
-          </div>
-        ) : null}
-
-        {draftError ? (
-          <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-            <AlertCircleIcon className="size-3.5 shrink-0" />
-            <span>{draftError}</span>
-          </div>
-        ) : null}
-
-        <div className="space-y-1.5">
-          <span className="text-xs font-medium text-foreground">分类</span>
-          <div
-            aria-label="意见分类"
-            className="grid grid-cols-3 gap-1.5 rounded-xl border border-border/70 bg-muted/40 p-1 dark:bg-muted/25"
-            role="radiogroup"
-          >
-            {FEEDBACK_CATEGORIES.map((option) => {
-              const selected = category === option;
-              return (
-                <button
-                  aria-checked={selected}
-                  className={cn(
-                    "cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    selected
-                      ? "bg-card text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                  data-testid={`feedback-compose-category-${option}`}
-                  key={option}
-                  onClick={() => setCategory(option)}
-                  role="radio"
-                  type="button"
-                >
-                  {FEEDBACK_CATEGORY_LABELS[option]}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <label className="text-xs font-medium text-foreground" htmlFor="feedback-title-input">
-              标题
-            </label>
-            <span
-              className={cn(
-                "font-mono text-[11px] tabular-nums",
-                title.length > MAX_FEEDBACK_TITLE_LENGTH - 20
-                  ? "text-amber-600 dark:text-amber-400"
-                  : "text-muted-foreground",
-              )}
-            >
-              {title.length}/{MAX_FEEDBACK_TITLE_LENGTH}
-            </span>
-          </div>
-          <Input
-            id="feedback-title-input"
-            maxLength={MAX_FEEDBACK_TITLE_LENGTH}
-            onChange={(event) => {
-              setTitle(event.target.value);
-              if (submitError) setSubmitError(null);
-            }}
-            placeholder={
-              category === "bug"
-                ? "一句话概括遇到的问题..."
-                : category === "feature"
-                  ? "一句话描述你希望新增的能力..."
-                  : "一句话概括你想优化的体验..."
-            }
-            value={title}
-          />
-        </div>
-
+      <DialogPanel className="p-0" scrollFade={false}>
         <div
-          className={cn(
-            "space-y-2 rounded-xl border p-3",
-            draggingImages
-              ? "border-primary bg-primary/[0.04]"
-              : "border-border/70 bg-card",
-          )}
+          className="space-y-3.5 px-5 pt-4 pb-2.5"
           onDragLeave={() => setDraggingImages(false)}
           onDragOver={(event) => {
             event.preventDefault();
@@ -531,48 +507,177 @@ function FeedbackComposerForm({
           }}
           onDrop={handleDrop}
         >
-          <div className="flex items-center justify-between gap-2">
-            <label className="text-xs font-medium text-foreground" htmlFor="feedback-body-input">
-              详细说明
-            </label>
-            <span className="text-[11px] text-muted-foreground">
-              支持直接粘贴或拖拽截图（最多 {MAX_FEEDBACK_IMAGES} 张，单张 ≤ 4 MB）
-            </span>
-          </div>
-          <Textarea
-            id="feedback-body-input"
-            maxLength={MAX_FEEDBACK_BODY_LENGTH}
-            onChange={(event) => setBody(event.target.value)}
-            onPaste={handlePaste}
-            placeholder="补充复现步骤、上下文场景或预期效果..."
-            rows={4}
-            value={body}
-          />
+          {loadingDraft ? (
+            <div className="flex items-center gap-2 rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground">
+              <Loader2Icon className="size-3.5 animate-spin" />
+              正在载入草稿...
+            </div>
+          ) : null}
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-            <div className="flex items-center gap-2">
-              <input
-                accept="image/*"
-                className="hidden"
-                multiple
-                onChange={handleFileChange}
-                ref={fileInputRef}
-                type="file"
-              />
+          {loadedDraft ? (
+            <div
+              className="flex items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-500/[0.07] px-3 py-1.5 text-xs text-sky-900 dark:border-sky-400/25 dark:bg-sky-400/[0.09] dark:text-sky-200"
+              data-testid="feedback-draft-banner"
+            >
+              <span>小瞳已为你整理草稿，确认即可提交</span>
               <Button
-                className="xtwork-feedback-press"
-                disabled={images.length >= MAX_FEEDBACK_IMAGES}
-                onClick={() => fileInputRef.current?.click()}
+                className="xtwork-feedback-press h-6 px-2 text-[11px]"
+                disabled={deletingDraft}
+                onClick={() => void handleDiscardDraft()}
                 size="xs"
-                variant="outline"
+                variant="ghost"
               >
-                <ImagePlusIcon className="size-3.5" />
-                添加截图（{images.length}/{MAX_FEEDBACK_IMAGES}）
+                <Trash2Icon className="size-3" />
+                丢弃
               </Button>
             </div>
-            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-              {body.length}/{MAX_FEEDBACK_BODY_LENGTH}
+          ) : null}
+
+          {draftError ? (
+            <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+              <AlertCircleIcon className="size-3.5 shrink-0" />
+              <span>{draftError}</span>
+            </div>
+          ) : null}
+
+          <div className="flex items-center justify-between gap-3">
+            <div
+              aria-label="意见分类"
+              className="inline-flex items-center rounded-xl border border-border/75 bg-muted/45 p-0.5 dark:bg-muted/25"
+              role="radiogroup"
+            >
+              {FEEDBACK_CATEGORIES.map((option) => {
+                const selected = category === option;
+                return (
+                  <button
+                    aria-checked={selected}
+                    className={cn(
+                      "cursor-pointer rounded-[10px] px-3 py-1.5 text-xs outline-none transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] focus-visible:ring-2 focus-visible:ring-ring",
+                      selected
+                        ? "bg-card font-semibold text-foreground shadow-xs"
+                        : "font-medium text-muted-foreground hover:text-foreground",
+                    )}
+                    data-testid={`feedback-compose-category-${option}`}
+                    key={option}
+                    onClick={() => setCategory(option)}
+                    role="radio"
+                    type="button"
+                  >
+                    {FEEDBACK_CATEGORY_LABELS[option]}
+                  </button>
+                );
+              })}
+            </div>
+
+            <span
+              className={cn(
+                "font-mono text-xs tabular-nums",
+                content.length > MAX_FEEDBACK_BODY_LENGTH - 300
+                  ? "text-amber-600 dark:text-amber-400"
+                  : "text-muted-foreground",
+              )}
+            >
+              {content.length} / {MAX_FEEDBACK_BODY_LENGTH}
             </span>
+          </div>
+
+          <div
+            className={cn(
+              "rounded-xl border bg-background transition-[border-color,box-shadow] duration-150 focus-within:border-foreground/50 focus-within:ring-2 focus-within:ring-foreground/10 dark:bg-background/60 dark:focus-within:border-foreground/40",
+              draggingImages
+                ? "border-primary ring-2 ring-primary/15"
+                : "border-border",
+            )}
+          >
+            <textarea
+              aria-label="提议内容"
+              className="xtwork-feedback-scroll block min-h-[144px] max-h-[260px] w-full resize-none rounded-xl bg-transparent px-3.5 py-3 text-[14px] leading-relaxed text-foreground placeholder:text-muted-foreground/75 outline-none"
+              data-testid="feedback-content-input"
+              id="feedback-content-input"
+              maxLength={MAX_FEEDBACK_BODY_LENGTH}
+              onChange={(event) => {
+                setContent(event.target.value);
+                if (submitError) setSubmitError(null);
+              }}
+              onKeyDown={handleTextareaKeyDown}
+              onPaste={handlePaste}
+              placeholder={
+                category === "feature"
+                  ? "想要什么能力、准备在什么场景下用？越具体越好，截图可直接粘贴"
+                  : "在哪个页面、做了什么、看到什么、本该怎样？越具体越好，截图可直接粘贴"
+              }
+              ref={textareaRef}
+              value={content}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              accept="image/*"
+              className="hidden"
+              multiple
+              onChange={handleFileChange}
+              ref={fileInputRef}
+              type="file"
+            />
+            <button
+              className="xtwork-feedback-press inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-card px-2.5 text-xs font-medium text-foreground shadow-2xs transition-[transform,border-color,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-foreground/25 hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={images.length >= MAX_FEEDBACK_IMAGES}
+              onClick={() => fileInputRef.current?.click()}
+              type="button"
+            >
+              <ImagePlusIcon className="size-3.5 text-muted-foreground" />
+              <span className="tabular-nums">
+                图片 {images.length}/{MAX_FEEDBACK_IMAGES}
+              </span>
+            </button>
+
+            <button
+              aria-checked={attachSession}
+              className={cn(
+                "xtwork-feedback-press inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-[transform,border-color,background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                attachSession
+                  ? "border-emerald-600/35 bg-emerald-500/[0.09] text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-400/[0.12] dark:text-emerald-200"
+                  : "border-border/80 bg-card text-muted-foreground shadow-2xs hover:border-foreground/25 hover:text-foreground",
+              )}
+              data-testid="feedback-attach-session-switch"
+              onClick={() => {
+                const next = !attachSession;
+                setAttachSession(next);
+                if (next && !selectedThreadId && recentThreads[0]) {
+                  setSelectedThreadId(recentThreads[0].threadId);
+                }
+              }}
+              role="switch"
+              type="button"
+            >
+              {attachSession ? (
+                <CheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <>
+                  {hasDiagnosticContext ? (
+                    <span
+                      className="size-1.5 rounded-full bg-emerald-500"
+                      data-testid="feedback-error-context-hint"
+                    />
+                  ) : null}
+                  <ShieldCheckIcon className="size-3.5" />
+                </>
+              )}
+              <span>
+                {attachSession
+                  ? "已附带会话诊断"
+                  : hasDiagnosticContext
+                    ? "附带当前会话诊断"
+                    : "附带会话诊断"}
+              </span>
+            </button>
+
+            {images.length === 0 && !attachSession ? (
+              <span className="text-[11.5px] text-muted-foreground">
+                支持粘贴或拖入（≤ 4 MB）
+              </span>
+            ) : null}
           </div>
 
           {imageError ? (
@@ -582,13 +687,13 @@ function FeedbackComposerForm({
           ) : null}
 
           {images.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-2">
               {images.map((image) => (
                 <div
-                  className="group relative flex flex-col items-center gap-1"
+                  className="group relative flex flex-col items-center gap-0.5"
                   key={image.key}
                 >
-                  <div className="relative size-16 overflow-hidden rounded-lg border border-border/75 bg-muted">
+                  <div className="relative size-14 overflow-hidden rounded-lg border border-border/75 bg-muted">
                     <img
                       alt={image.filename}
                       className="size-full object-cover"
@@ -596,88 +701,36 @@ function FeedbackComposerForm({
                     />
                     <button
                       aria-label={`移除截图 ${image.filename}`}
-                      className="absolute top-0.5 right-0.5 inline-flex size-5 cursor-pointer items-center justify-center rounded-full bg-black/70 text-white hover:bg-black"
+                      className="absolute top-0.5 right-0.5 inline-flex size-4.5 cursor-pointer items-center justify-center rounded-full bg-black/70 text-white transition-[background-color] duration-150 hover:bg-black"
                       onClick={() =>
                         setImages((prev) => prev.filter((entry) => entry.key !== image.key))
                       }
                       type="button"
                     >
-                      <XIcon className="size-3" />
+                      <XIcon className="size-2.5" />
                     </button>
                   </div>
-                  <span className="max-w-16 truncate font-mono text-[10px] text-muted-foreground tabular-nums">
+                  <span className="max-w-14 truncate font-mono text-[10px] text-muted-foreground tabular-nums">
                     {formatByteSize(image.bytes)}
                   </span>
                 </div>
               ))}
             </div>
           ) : null}
-        </div>
-
-        <section
-          aria-label="会话诊断包设置"
-          className={cn(
-            "space-y-3 rounded-xl border p-3.5",
-            highlightDiagnosticCard
-              ? "border-emerald-600/30 bg-emerald-500/[0.04] dark:border-emerald-400/25 dark:bg-emerald-400/[0.06]"
-              : "border-border/70 bg-muted/30 dark:bg-muted/20",
-          )}
-          data-testid="feedback-diagnostic-card"
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-0.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <label
-                  className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-foreground"
-                  htmlFor="feedback-attach-session-switch"
-                >
-                  <ShieldCheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                  附带会话诊断包以帮助排查（仅开发者私密可见，绝不公开展示）
-                </label>
-                {highlightDiagnosticCard && !attachSession ? (
-                  <span
-                    className="inline-flex items-center rounded-md border border-emerald-600/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-emerald-800 dark:border-emerald-400/25 dark:bg-emerald-400/12 dark:text-emerald-200"
-                    data-testid="feedback-diagnostic-recommended-badge"
-                  >
-                    推荐勾选以附带当前会话诊断
-                  </span>
-                ) : null}
-              </div>
-              <p className="text-[11.5px] text-muted-foreground">
-                上传前自动脱敏密钥、Token 与本机路径，{DIAGNOSTIC_RETENTION_DAYS} 天后自动销毁。
-              </p>
-            </div>
-            <Switch
-              checked={attachSession}
-              data-testid="feedback-attach-session-switch"
-              id="feedback-attach-session-switch"
-              onCheckedChange={(checked) => {
-                setAttachSession(checked);
-                if (checked && !selectedThreadId && recentThreads[0]) {
-                  setSelectedThreadId(recentThreads[0].threadId);
-                }
-              }}
-              size="sm"
-            />
-          </div>
 
           {attachSession ? (
-            <div className="space-y-3 border-t border-border/55 pt-3">
-              <div className="space-y-1.5">
-                <label
-                  className="text-xs font-medium text-foreground"
-                  htmlFor="feedback-thread-select"
-                >
-                  关联会话
-                </label>
+            <section
+              aria-label="会话诊断包设置"
+              className="xtwork-feedback-tray-enter space-y-2.5 rounded-xl border border-border/70 bg-muted/30 p-3 dark:bg-muted/20"
+              data-testid="feedback-diagnostic-card"
+            >
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                 {recentThreads.length === 0 && !selectedThreadMissingFromList ? (
-                  <p className="rounded-lg border border-dashed border-border/70 px-3 py-2 text-xs text-muted-foreground">
-                    暂无可附带的本地会话记录。
-                  </p>
+                  <p className="flex-1 text-xs text-muted-foreground">暂无可附带的本地会话。</p>
                 ) : (
                   <select
                     aria-label="关联会话"
-                    className="h-8 w-full rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-input bg-card px-2.5 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
                     data-testid="feedback-thread-select"
                     id="feedback-thread-select"
                     onChange={(event) => {
@@ -687,9 +740,7 @@ function FeedbackComposerForm({
                     value={selectedThreadId}
                   >
                     {selectedThreadMissingFromList ? (
-                      <option value={selectedThreadId}>
-                        当前关联会话（{selectedThreadId}）
-                      </option>
+                      <option value={selectedThreadId}>当前关联会话（{selectedThreadId}）</option>
                     ) : null}
                     {recentThreads.map((thread) => (
                       <option key={thread.threadId} value={thread.threadId}>
@@ -700,36 +751,18 @@ function FeedbackComposerForm({
                     ))}
                   </select>
                 )}
-              </div>
 
-              <div className="space-y-1.5">
-                <span className="text-xs font-medium text-foreground">隐私范围</span>
                 <div
                   aria-label="诊断包隐私模式"
-                  className="grid grid-cols-1 gap-1.5 rounded-lg border border-border/70 bg-muted/45 p-1 sm:grid-cols-2 dark:bg-muted/25"
+                  className="inline-flex shrink-0 items-center rounded-lg border border-border/70 bg-muted/50 p-0.5 dark:bg-muted/30"
                   role="radiogroup"
                 >
                   <button
-                    aria-checked={includeConversationText}
-                    className={cn(
-                      "cursor-pointer rounded-md px-2.5 py-1.5 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      includeConversationText
-                        ? "bg-card text-foreground shadow-xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    data-testid="feedback-privacy-full"
-                    onClick={() => setIncludeConversationText(true)}
-                    role="radio"
-                    type="button"
-                  >
-                    包含脱敏后的完整对话
-                  </button>
-                  <button
                     aria-checked={!includeConversationText}
                     className={cn(
-                      "cursor-pointer rounded-md px-2.5 py-1.5 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium outline-none transition-[background-color,color] duration-150 focus-visible:ring-2 focus-visible:ring-ring",
                       !includeConversationText
-                        ? "bg-card text-foreground shadow-xs"
+                        ? "bg-card text-foreground shadow-2xs"
                         : "text-muted-foreground hover:text-foreground",
                     )}
                     data-testid="feedback-privacy-logs-only"
@@ -737,207 +770,205 @@ function FeedbackComposerForm({
                     role="radio"
                     type="button"
                   >
-                    仅保留错误日志与工具结构
+                    仅日志
+                  </button>
+                  <button
+                    aria-checked={includeConversationText}
+                    className={cn(
+                      "cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium outline-none transition-[background-color,color] duration-150 focus-visible:ring-2 focus-visible:ring-ring",
+                      includeConversationText
+                        ? "bg-card text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    data-testid="feedback-privacy-full"
+                    onClick={() => setIncludeConversationText(true)}
+                    role="radio"
+                    type="button"
+                  >
+                    含脱敏对话
                   </button>
                 </div>
               </div>
 
-              {selectedThreadId ? (
-                <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
+                <span>
+                  自动脱敏密钥与路径，{DIAGNOSTIC_RETENTION_DAYS} 天后销毁，仅开发者可见
+                </span>
+                {selectedThreadId ? (
                   <button
                     aria-expanded={previewOpen}
-                    className="xtwork-feedback-press inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/75 bg-card px-2.5 py-1.5 text-xs font-medium text-foreground hover:border-border"
+                    className="xtwork-feedback-press inline-flex cursor-pointer items-center gap-1 font-medium text-foreground/85 hover:text-foreground"
                     data-testid="feedback-diagnostic-preview-toggle"
                     onClick={() => setPreviewOpen((prev) => !prev)}
                     type="button"
                   >
-                    <span>预览将上传的内容</span>
+                    <span>预览脱敏内容</span>
                     {previewOpen ? (
-                      <ChevronUpIcon className="size-3.5 text-muted-foreground" />
+                      <ChevronUpIcon className="size-3.5" />
                     ) : (
-                      <ChevronDownIcon className="size-3.5 text-muted-foreground" />
+                      <ChevronDownIcon className="size-3.5" />
                     )}
                   </button>
+                ) : null}
+              </div>
 
-                  {previewOpen ? (
-                    <div
-                      className="space-y-2.5 rounded-xl border border-border/70 bg-card p-3"
-                      data-testid="feedback-diagnostic-preview-panel"
-                    >
-                      {previewLoading ? (
-                        <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-                          <Loader2Icon className="size-3.5 animate-spin" />
-                          正在扫描并脱敏会话诊断包...
-                        </div>
-                      ) : previewError ? (
-                        <div className="flex items-center justify-between gap-2 text-xs text-destructive">
-                          <span>{previewError}</span>
-                          <Button
-                            onClick={() => setPreviewRefreshNonce((count) => count + 1)}
-                            size="xs"
-                            variant="outline"
-                          >
-                            重试
-                          </Button>
-                        </div>
-                      ) : diagnosticPreview ? (
-                        <div className="space-y-2.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span
-                              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/[0.08] px-2 py-1 text-[11.5px] font-medium text-emerald-800 dark:border-emerald-400/25 dark:bg-emerald-400/[0.1] dark:text-emerald-200"
-                              data-testid="feedback-redacted-badge"
-                            >
-                              <ShieldCheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                              已自动脱敏 {diagnosticPreview.redactedCount} 处敏感信息，
-                              {DIAGNOSTIC_RETENTION_DAYS} 天后自动销毁
-                            </span>
-                            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                              总计 {formatByteSize(diagnosticPreview.totalBytes)}
-                            </span>
-                          </div>
+              {previewOpen && selectedThreadId ? (
+                <div
+                  className="space-y-2 rounded-lg border border-border/70 bg-card p-2.5"
+                  data-testid="feedback-diagnostic-preview-panel"
+                >
+                  {previewLoading ? (
+                    <div className="flex items-center gap-2 py-1 text-xs text-muted-foreground">
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                      正在扫描并脱敏诊断包...
+                    </div>
+                  ) : previewError ? (
+                    <div className="flex items-center justify-between gap-2 text-xs text-destructive">
+                      <span>{previewError}</span>
+                      <Button
+                        onClick={() => setPreviewRefreshNonce((count) => count + 1)}
+                        size="xs"
+                        variant="outline"
+                      >
+                        重试
+                      </Button>
+                    </div>
+                  ) : diagnosticPreview ? (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/[0.08] px-2 py-0.5 text-[11px] font-medium text-emerald-800 dark:border-emerald-400/25 dark:bg-emerald-400/[0.1] dark:text-emerald-200"
+                          data-testid="feedback-redacted-badge"
+                        >
+                          <ShieldCheckIcon className="size-3 text-emerald-600 dark:text-emerald-400" />
+                          已自动脱敏 {diagnosticPreview.redactedCount} 处敏感信息，
+                          {DIAGNOSTIC_RETENTION_DAYS} 天后自动销毁
+                        </span>
+                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {formatByteSize(diagnosticPreview.totalBytes)}
+                        </span>
+                      </div>
 
-                          <p className="text-[11.5px] text-muted-foreground tabular-nums">
-                            {diagnosticPreview.messageCount} 条消息 ·{" "}
-                            {diagnosticPreview.turnItemCount} 条工具记录 ·{" "}
-                            {diagnosticPreview.logLineCount} 行日志
-                            {diagnosticPreview.model ? ` · ${diagnosticPreview.model}` : ""}
-                          </p>
+                      <p className="text-[11px] text-muted-foreground tabular-nums">
+                        {diagnosticPreview.messageCount} 条消息 · {diagnosticPreview.turnItemCount}{" "}
+                        条工具记录 · {diagnosticPreview.logLineCount} 行日志
+                        {diagnosticPreview.model ? ` · ${diagnosticPreview.model}` : ""}
+                      </p>
 
-                          <div className="divide-y divide-border/60 rounded-lg border border-border/65">
-                            {diagnosticPreview.files.map((file) => {
-                              const expanded = Boolean(expandedFiles[file.name]);
-                              return (
-                                <div className="bg-background/60" key={file.name}>
-                                  <button
-                                    aria-expanded={expanded}
-                                    className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-2 text-left text-xs hover:bg-muted/40"
-                                    onClick={() =>
-                                      setExpandedFiles((prev) => ({
-                                        ...prev,
-                                        [file.name]: !prev[file.name],
-                                      }))
-                                    }
-                                    type="button"
-                                  >
-                                    <span className="flex min-w-0 items-center gap-1.5 font-mono text-[11.5px] text-foreground">
-                                      <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                                      <span className="truncate">{file.name}</span>
-                                    </span>
-                                    <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-                                      {formatByteSize(file.bytes)}
-                                      {expanded ? (
-                                        <ChevronUpIcon className="size-3" />
-                                      ) : (
-                                        <ChevronDownIcon className="size-3" />
-                                      )}
-                                    </span>
-                                  </button>
+                      <div className="divide-y divide-border/60 rounded-lg border border-border/65">
+                        {diagnosticPreview.files.map((file) => {
+                          const expanded = Boolean(expandedFiles[file.name]);
+                          return (
+                            <div className="bg-background/60" key={file.name}>
+                              <button
+                                aria-expanded={expanded}
+                                className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-muted/40"
+                                onClick={() =>
+                                  setExpandedFiles((prev) => ({
+                                    ...prev,
+                                    [file.name]: !prev[file.name],
+                                  }))
+                                }
+                                type="button"
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-foreground">
+                                  <FileTextIcon className="size-3 shrink-0 text-muted-foreground" />
+                                  <span className="truncate">{file.name}</span>
+                                </span>
+                                <span className="flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                                  {formatByteSize(file.bytes)}
                                   {expanded ? (
-                                    <pre className="xtwork-feedback-scroll max-h-40 overflow-auto border-t border-border/50 bg-muted/35 p-2.5 font-mono text-[11px] leading-relaxed text-foreground/85">
-                                      {file.preview}
-                                    </pre>
-                                  ) : null}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      ) : null}
+                                    <ChevronUpIcon className="size-3" />
+                                  ) : (
+                                    <ChevronDownIcon className="size-3" />
+                                  )}
+                                </span>
+                              </button>
+                              {expanded ? (
+                                <pre className="xtwork-feedback-scroll max-h-32 overflow-auto border-t border-border/50 bg-muted/35 p-2 font-mono text-[11px] leading-relaxed text-foreground/85">
+                                  {file.preview}
+                                </pre>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   ) : null}
                 </div>
               ) : null}
+            </section>
+          ) : null}
+
+          {showGithubFallback ? (
+            <div
+              className={cn(
+                "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs",
+                submitError
+                  ? "border-destructive/30 bg-destructive/8 text-destructive"
+                  : "border-amber-500/30 bg-amber-500/[0.08] text-amber-900 dark:text-amber-200",
+              )}
+              role={submitError ? "alert" : "status"}
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <AlertCircleIcon className="size-3.5 shrink-0" />
+                <span>{submitError ?? "当前处于离线模式，也可直接前往 GitHub 提交"}</span>
+              </span>
+              <button
+                className="xtwork-feedback-press inline-flex shrink-0 cursor-pointer items-center gap-1 font-medium underline underline-offset-4"
+                data-testid="feedback-github-fallback-btn"
+                onClick={handleOpenGithubIssue}
+                type="button"
+              >
+                <ExternalLinkIcon className="size-3" />
+                用 GitHub 提 Issue（仅带文字）
+              </button>
             </div>
           ) : null}
-        </section>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/65 bg-muted/30 px-3.5 py-2.5 dark:bg-muted/20">
-          {identity.companyMemberName ? (
-            <div className="flex items-center gap-2 text-xs">
-              <Building2Icon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span className="text-muted-foreground">提交署名：</span>
-              <span className="font-semibold text-foreground">{identity.effectiveName}</span>
-              <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                企业微信已验证
-              </span>
-            </div>
-          ) : (
-            <div className="flex flex-1 flex-wrap items-center gap-2">
-              <label
-                className="shrink-0 text-xs font-medium text-muted-foreground"
-                htmlFor="feedback-compose-nickname"
-              >
-                提交署名
-              </label>
-              <Input
-                className="max-w-[220px]"
-                id="feedback-compose-nickname"
-                maxLength={40}
-                onChange={(event) => setNickname(event.target.value)}
-                placeholder="输入展示昵称"
-                size="compact"
-                value={nickname}
-              />
-            </div>
-          )}
-          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-            v{APP_VERSION}
-          </span>
         </div>
-
-        {submitError ? (
-          <div
-            className="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/8 px-3 py-2 text-xs text-destructive"
-            role="alert"
-          >
-            <AlertCircleIcon className="size-4 shrink-0" />
-            <span>{submitError}</span>
-          </div>
-        ) : null}
       </DialogPanel>
 
-      <DialogFooter className="flex-col items-stretch justify-between gap-3 sm:flex-row sm:items-center">
-        <div className="flex flex-col items-start gap-0.5">
-          <button
-            className="xtwork-feedback-press inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-            data-testid="feedback-github-fallback-btn"
-            onClick={handleOpenGithubIssue}
-            type="button"
-          >
-            <ExternalLinkIcon className="size-3" />
-            用个人 GitHub 账号提 Issue
-          </button>
-          <span className="text-[11px] text-muted-foreground">
-            仅预填文字，绝不带入私有会话数据
-          </span>
-        </div>
+      <DialogFooter
+        className="flex-row items-center justify-between gap-3 px-5 pt-1.5 pb-4 sm:flex-row sm:justify-between"
+        variant="bare"
+      >
+        <span className="text-xs text-muted-foreground select-none">
+          {shortcutLabel} 提交，Enter 换行
+        </span>
 
-        <div className="flex items-center justify-end gap-2">
-          <Button
-            className="xtwork-feedback-press"
+        <div className="flex items-center gap-2">
+          <button
+            className="xtwork-feedback-press inline-flex h-8 cursor-pointer items-center justify-center rounded-xl border border-border/80 bg-card px-4 text-xs font-medium text-foreground shadow-2xs transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-50"
             disabled={submitting}
             onClick={onClose}
-            size="sm"
-            variant="outline"
+            type="button"
           >
             取消
-          </Button>
-          <Button
-            className="xtwork-feedback-press"
+          </button>
+          <button
+            className={cn(
+              "xtwork-feedback-press inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-medium transition-[transform,background-color,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              canSubmit
+                ? "bg-foreground text-background shadow-2xs hover:bg-foreground/90"
+                : "cursor-not-allowed bg-foreground/35 text-background/85 dark:bg-muted dark:text-muted-foreground",
+            )}
             data-testid="feedback-compose-submit"
-            disabled={submitting || loadingDraft}
+            disabled={!canSubmit}
             onClick={() => void handleSubmit()}
-            size="sm"
+            type="button"
           >
             {submitting ? (
               <>
                 <Loader2Icon className="size-3.5 animate-spin" />
-                提交中...
+                提交中
               </>
             ) : (
-              "提交到意见箱"
+              <>
+                <SendIcon className="size-3.5" />
+                提交
+              </>
             )}
-          </Button>
+          </button>
         </div>
       </DialogFooter>
     </>
@@ -950,19 +981,24 @@ export function FeedbackComposerDialog({
   identity,
   repository,
   recentThreads,
+  isOffline = false,
   onOpenChange,
   onSubmitted,
   onDraftDeleted,
 }: FeedbackComposerDialogProps) {
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
   return (
     <Dialog onOpenChange={onOpenChange} open={open}>
       <DialogPopup
-        className="max-w-2xl"
+        className="max-w-[540px]"
         data-testid="feedback-composer-dialog"
+        initialFocus={textareaRef}
       >
         {open ? (
           <FeedbackComposerForm
             identity={identity}
+            isOffline={isOffline}
             key={launch.key}
             launch={launch}
             onClose={() => onOpenChange(false)}
@@ -970,6 +1006,7 @@ export function FeedbackComposerDialog({
             onSubmitted={onSubmitted}
             recentThreads={recentThreads}
             repository={repository}
+            textareaRef={textareaRef}
           />
         ) : null}
       </DialogPopup>
