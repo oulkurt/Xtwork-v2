@@ -1754,7 +1754,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		return nil, failure(protocol.CodeInternalError, "install_tx_failed")
 	}
 	stagedID, idErr := dirIdentity(stagingDir)
-	if idErr != nil {
+	if idErr != nil || stagedID == "" {
 		return nil, failure(protocol.CodeInternalError, "install_tx_failed")
 	}
 	opID := newOpID()
@@ -1763,6 +1763,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		Kind:              "install",
 		PluginID:          manifest.ID,
 		TargetDir:         targetDir,
+		StagingDir:        stagingDir,
 		StagedFingerprint: stagedFP,
 		StagedIdentity:    stagedID,
 	}); err != nil {
@@ -1961,7 +1962,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 			return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
 		}
 		stagedID, idErr := dirIdentity(stagingDir)
-		if idErr != nil {
+		if idErr != nil || stagedID == "" {
 			return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
 		}
 		opID := newOpID()
@@ -1978,6 +1979,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 			Kind:              "reload",
 			PluginID:          params.PluginID,
 			TargetDir:         installDir,
+			StagingDir:        stagingDir,
 			StagedFingerprint: stagedFP,
 			StagedIdentity:    stagedID,
 			NoBackup:          noBackup,
@@ -2143,7 +2145,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
 	}
 	stagedID, idErr := dirIdentity(stagingDir)
-	if idErr != nil {
+	if idErr != nil || stagedID == "" {
 		return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
 	}
 	opID := newOpID()
@@ -2161,6 +2163,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		Kind:              "reload",
 		PluginID:          params.PluginID,
 		TargetDir:         installDir,
+		StagingDir:        stagingDir,
 		StagedFingerprint: stagedFP,
 		StagedIdentity:    stagedID,
 		NoBackup:          noBackup,

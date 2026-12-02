@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	stageMaxFiles = 512
-	stageMaxBytes = 16 << 20
+	stageMaxFiles     = 512
+	stageMaxBytes     = 16 << 20
+	stageIdentityFile = ".xtwork-stage-id"
 )
 
 type registryFile struct {
@@ -41,6 +42,7 @@ type lifecycleTx struct {
 	Kind              string   `json:"kind"`
 	PluginID          string   `json:"pluginId"`
 	TargetDir         string   `json:"targetDir,omitempty"`
+	StagingDir        string   `json:"stagingDir,omitempty"`
 	StagedFingerprint string   `json:"stagedFingerprint,omitempty"`
 	StagedIdentity    string   `json:"stagedIdentity,omitempty"`
 	NoBackup          bool     `json:"noBackup,omitempty"`
@@ -262,6 +264,12 @@ func hashDir(root string) (string, error) {
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
+		if relSlash == stageIdentityFile {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if d.Type()&fs.ModeSymlink != 0 {
 			target, err := os.Readlink(path)
 			if err != nil {
@@ -439,8 +447,64 @@ func saveRegistry(dataDir string, reg registryFile) error {
 	return err
 }
 
-var platformDirIdentity func(path string, info os.FileInfo) (string, bool)
-var platformLegacyWinID func(path string, info os.FileInfo) (string, bool)
+func writeStageIdentity(dir string) (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(buf[:])
+	dst, err := os.OpenFile(filepath.Join(dir, stageIdentityFile), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := dst.WriteString(token)
+	var syncErr error
+	if writeErr == nil {
+		syncErr = dst.Sync()
+	}
+	closeErr := dst.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	if syncErr != nil {
+		return "", syncErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	return "tok:" + token, nil
+}
+
+func readStageIdentity(dir string) (string, bool) {
+	p := filepath.Join(dir, stageIdentityFile)
+	info, err := os.Lstat(p)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 128 {
+		return "", false
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return "", false
+	}
+	tok := strings.TrimSpace(string(raw))
+	if tok == "" {
+		return "", false
+	}
+	return "tok:" + tok, true
+}
+
+func stagingStillPresent(tx lifecycleTx) (bool, error) {
+	if tx.StagingDir == "" {
+		return false, nil
+	}
+	_, err := os.Lstat(tx.StagingDir)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
 
 func statDirIdentity(info os.FileInfo) string {
 	return fmt.Sprintf("stat:%o:%d", info.Mode().Perm(), info.ModTime().UnixNano())
@@ -473,6 +537,26 @@ func winCreationDirIdentity(info os.FileInfo) (string, bool) {
 	return fmt.Sprintf("win:%v:%v:%o", hi.Interface(), lo.Interface(), info.Mode().Perm()), true
 }
 
+func unixDirIdentity(info os.FileInfo) (string, bool) {
+	sys := info.Sys()
+	if sys == nil {
+		return "", false
+	}
+	v := reflect.ValueOf(sys)
+	if v.Kind() == reflect.Ptr && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return "", false
+	}
+	dev := v.FieldByName("Dev")
+	ino := v.FieldByName("Ino")
+	if !dev.IsValid() || !ino.IsValid() {
+		return "", false
+	}
+	return fmt.Sprintf("unix:%v:%v:%o", dev.Interface(), ino.Interface(), info.Mode().Perm()), true
+}
+
 func dirIdentity(path string) (string, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -481,24 +565,11 @@ func dirIdentity(path string) (string, error) {
 	if !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
 		return "", errors.New("not a directory")
 	}
-	sys := info.Sys()
-	if sys != nil {
-		v := reflect.ValueOf(sys)
-		if v.Kind() == reflect.Ptr && !v.IsNil() {
-			v = v.Elem()
-		}
-		if v.Kind() == reflect.Struct {
-			dev := v.FieldByName("Dev")
-			ino := v.FieldByName("Ino")
-			if dev.IsValid() && ino.IsValid() {
-				return fmt.Sprintf("unix:%v:%v:%o", dev.Interface(), ino.Interface(), info.Mode().Perm()), nil
-			}
-		}
+	if tok, ok := readStageIdentity(path); ok {
+		return tok, nil
 	}
-	if platformDirIdentity != nil {
-		if id, ok := platformDirIdentity(path, info); ok {
-			return id, nil
-		}
+	if id, ok := unixDirIdentity(info); ok {
+		return id, nil
 	}
 	return "", nil
 }
@@ -507,34 +578,26 @@ func sameStagedIdentity(path, expectedIdentity string) bool {
 	if path == "" || expectedIdentity == "" {
 		return false
 	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+		return false
+	}
+	if strings.HasPrefix(expectedIdentity, "tok:") {
+		tok, ok := readStageIdentity(path)
+		return ok && tok == expectedIdentity
+	}
+	if strings.HasPrefix(expectedIdentity, "unix:") {
+		id, ok := unixDirIdentity(info)
+		return ok && id == expectedIdentity
+	}
 	if strings.HasPrefix(expectedIdentity, "stat:") {
-		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
-			return false
-		}
 		return statDirIdentity(info) == expectedIdentity
 	}
 	if strings.HasPrefix(expectedIdentity, "win:") {
-		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
-			return false
-		}
 		id, ok := winCreationDirIdentity(info)
 		return ok && id == expectedIdentity
 	}
-	if strings.HasPrefix(expectedIdentity, "winid:") {
-		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
-			return false
-		}
-		if platformLegacyWinID != nil {
-			id, ok := platformLegacyWinID(path, info)
-			return ok && id == expectedIdentity
-		}
-		return false
-	}
-	id, err := dirIdentity(path)
-	return err == nil && id != "" && id == expectedIdentity
+	return false
 }
 
 func matchesStagedDir(path, expectedFingerprint, expectedIdentity string) bool {
@@ -552,6 +615,11 @@ func matchesStagedDir(path, expectedFingerprint, expectedIdentity string) bool {
 
 func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 	handleMissingBackup := func() (bool, bool) {
+		if present, stErr := stagingStillPresent(tx); stErr != nil {
+			return false, false
+		} else if present {
+			return true, false
+		}
 		if tx.TargetDir != "" && (tx.StagedIdentity != "" || tx.NoBackup) {
 			if matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 				if removePluginDirAtomic(filepath.Dir(tx.TargetDir), tx.TargetDir, tx.OpID) == nil {
@@ -580,6 +648,9 @@ func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 		return os.Rename(tx.BackupDir, tx.TargetDir) == nil, false
 	}
 	if targetErr != nil {
+		return false, false
+	}
+	if present, stErr := stagingStillPresent(tx); stErr != nil || present {
 		return false, false
 	}
 	if !matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
@@ -1123,7 +1194,11 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 				uninstallRound = append(uninstallRound, w)
 			case "install":
 				done := false
-				if tx.TargetDir == "" {
+				if present, stErr := stagingStillPresent(tx); stErr != nil {
+					done = false
+				} else if present {
+					done = true
+				} else if tx.TargetDir == "" {
 					done = true
 				} else if _, statErr := os.Lstat(tx.TargetDir); errors.Is(statErr, os.ErrNotExist) {
 					done = true
@@ -1219,6 +1294,9 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 		tx := w.tx
 		for _, tp := range tx.trashPaths() {
 			trackedPaths[filepath.Clean(tp)] = true
+		}
+		if tx.StagingDir != "" {
+			trackedPaths[filepath.Clean(tx.StagingDir)] = true
 		}
 		if tx.PluginID == "" || completedOps[tx.OpID] {
 			continue
@@ -1426,8 +1504,9 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 	if syncDir(installedDir) == nil {
 		if entries, err := os.ReadDir(installedDir); err == nil {
 			for _, entry := range entries {
-				if strings.HasPrefix(entry.Name(), ".staging-") {
-					_ = removeDirForce(filepath.Join(installedDir, entry.Name()))
+				fullPath := filepath.Clean(filepath.Join(installedDir, entry.Name()))
+				if strings.HasPrefix(entry.Name(), ".staging-") && !trackedPaths[fullPath] {
+					_ = removeDirForce(fullPath)
 				}
 			}
 		}
@@ -1555,6 +1634,12 @@ func stageAndValidatePlugin(sourceDir, installedDir string) (string, plugins.Man
 			}
 			return fs.SkipAll
 		}
+		if filepath.ToSlash(rel) == stageIdentityFile {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		dstPath := filepath.Join(stagingDir, rel)
 		if d.IsDir() {
 			return os.MkdirAll(dstPath, 0o700)
@@ -1588,6 +1673,9 @@ func stageAndValidatePlugin(sourceDir, installedDir string) (string, plugins.Man
 	manifest, err := plugins.Validate(os.DirFS(stagingDir))
 	if err != nil {
 		return "", plugins.Manifest{}, diagnosticWireError(err)
+	}
+	if _, err := writeStageIdentity(stagingDir); err != nil {
+		return "", plugins.Manifest{}, failure(protocol.CodeInternalError, "staging_sync_failed")
 	}
 	if err := syncDirTree(stagingDir); err != nil {
 		return "", plugins.Manifest{}, failure(protocol.CodeInternalError, "staging_sync_failed")
@@ -1652,7 +1740,11 @@ func beginDirectorySwapTo(stagingDir, targetDir, backupDir, stagedFingerprint, s
 		if err := os.Rename(targetDir, backupDir); err != nil {
 			return nil, false, err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if errors.Is(err, os.ErrNotExist) {
+		if backupDir != "" {
+			return nil, false, errors.New("expected target directory disappeared")
+		}
+	} else {
 		return nil, false, err
 	}
 	if err := os.Rename(stagingDir, targetDir); err != nil {
@@ -1675,6 +1767,9 @@ func beginDirectorySwapTo(stagingDir, targetDir, backupDir, stagedFingerprint, s
 func beginDirectorySwap(stagingDir, targetDir, installedDir string) (*directorySwap, error) {
 	backupDir := swapBackupPath(stagingDir, targetDir, installedDir)
 	_ = removeDirForce(backupDir)
+	if _, err := os.Lstat(targetDir); errors.Is(err, os.ErrNotExist) {
+		backupDir = ""
+	}
 	stagedFP, _ := hashDir(stagingDir)
 	stagedID, _ := dirIdentity(stagingDir)
 	swap, _, err := beginDirectorySwapTo(stagingDir, targetDir, backupDir, stagedFP, stagedID)

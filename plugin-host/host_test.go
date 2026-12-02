@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -2588,6 +2589,9 @@ func TestRound17PackageOnlySupersedeMissingTargetReloadLegacyInstallIdentityCopy
 	if err := os.Rename(missV2Dir, missTargetDir); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := writeStageIdentity(missTargetDir); err != nil {
+		t.Fatal(err)
+	}
 	missFP, err := hashDir(missTargetDir)
 	if err != nil {
 		t.Fatal(err)
@@ -2624,6 +2628,9 @@ func TestRound17PackageOnlySupersedeMissingTargetReloadLegacyInstallIdentityCopy
 
 	copyTarget := filepath.Join(h.installedDir, "r17samecopy")
 	origStaged := makeSimpleSrc("r17samecopy", "2.0.0", []string{})
+	if _, err := writeStageIdentity(origStaged); err != nil {
+		t.Fatal(err)
+	}
 	origStagedFP, err := hashDir(origStaged)
 	if err != nil {
 		t.Fatal(err)
@@ -3424,6 +3431,9 @@ func TestRound19RecoveryEdgeCases(t *testing.T) {
 	if err := os.Rename(multiWalSrcV2, multiWalTarget); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := writeStageIdentity(multiWalTarget); err != nil {
+		t.Fatal(err)
+	}
 	v2FP, err := hashDir(multiWalTarget)
 	if err != nil {
 		t.Fatal(err)
@@ -3859,6 +3869,9 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if err := os.Rename(chainV2Src, chainBak2); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := writeStageIdentity(chainBak2); err != nil {
+			t.Fatal(err)
+		}
 		v2FP, err := hashDir(chainBak2)
 		if err != nil {
 			t.Fatal(err)
@@ -3869,6 +3882,9 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		}
 		chainV3Src := makeSrc("r20chain", "3.0.0", []string{})
 		if err := os.Rename(chainV3Src, chainTarget); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writeStageIdentity(chainTarget); err != nil {
 			t.Fatal(err)
 		}
 		v3FP, err := hashDir(chainTarget)
@@ -4016,6 +4032,9 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if err := os.Rename(wSrcV2, wTarget); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := writeStageIdentity(wTarget); err != nil {
+			t.Fatal(err)
+		}
 		wV2FP, err := hashDir(wTarget)
 		if err != nil {
 			t.Fatal(err)
@@ -4126,6 +4145,9 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		}
 		owSrcV2 := makeSrc("r23onewal", "2.0.0", []string{})
 		if err := os.Rename(owSrcV2, owTarget); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writeStageIdentity(owTarget); err != nil {
 			t.Fatal(err)
 		}
 		owV2FP, err := hashDir(owTarget)
@@ -4683,13 +4705,16 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	if err := os.Rename(piSrc, piTarget); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := writeStageIdentity(piTarget); err != nil {
+		t.Fatal(err)
+	}
 	piFP, err := hashDir(piTarget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	piID, err := dirIdentity(piTarget)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || piID == "" {
+		t.Fatalf("expected non-empty token dirIdentity, id=%q err=%v", piID, err)
 	}
 	piOp := newOpID()
 	if err := writeLifecycleTx(piData, lifecycleTx{
@@ -4713,13 +4738,16 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	if err := os.Rename(prSrc, prTarget); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := writeStageIdentity(prTarget); err != nil {
+		t.Fatal(err)
+	}
 	prFP, err := hashDir(prTarget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	prID, err := dirIdentity(prTarget)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || prID == "" {
+		t.Fatalf("expected non-empty token dirIdentity, id=%q err=%v", prID, err)
 	}
 	prOp := newOpID()
 	if err := saveRegistry(piData, registryFile{
@@ -4943,6 +4971,98 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	}
 	if id, ok := winCreationDirIdentity(fakeWinDirInfo{hi: 0, lo: 0, mode: os.ModeDir | 0o700}); ok || id != "" {
 		t.Fatalf("expected zero win CreationTime rejected, got id=%q ok=%v", id, ok)
+	}
+
+	spPlugins := t.TempDir()
+	spData := t.TempDir()
+	spInstalled := filepath.Join(spData, "installed")
+	if err := os.MkdirAll(spInstalled, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	spStagedSrc := makeSrc("r29stagingpresent", "1.0.0", []string{})
+	spStagingDir := filepath.Join(spInstalled, ".staging-r29present")
+	if err := os.Rename(spStagedSrc, spStagingDir); err != nil {
+		t.Fatal(err)
+	}
+	spFP, err := hashDir(spStagingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spRestoredSrc := makeSrc("r29stagingpresent", "1.0.0", []string{})
+	spTarget := filepath.Join(spInstalled, "r29stagingpresent")
+	if err := os.Rename(spRestoredSrc, spTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRegistry(spData, registryFile{
+		Plugins: map[string]registryRecord{
+			"r29stagingpresent": {
+				PluginID:            "r29stagingpresent",
+				Source:              "local",
+				Enabled:             true,
+				Revision:            1,
+				GrantedCapabilities: []string{},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(spData, lifecycleTx{
+		OpID:              newOpID(),
+		Kind:              "reload",
+		PluginID:          "r29stagingpresent",
+		TargetDir:         spTarget,
+		StagingDir:        spStagingDir,
+		StagedFingerprint: spFP,
+		NoBackup:          true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sph, err := newHost(spPlugins, spData, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sph.close()
+	sph.mu.Lock()
+	spLoaded := sph.findFunctionalLocked("r29stagingpresent") != nil
+	sph.mu.Unlock()
+	if !spLoaded {
+		t.Fatal("expected user-restored target preserved and loaded when StagingDir was still present before swap")
+	}
+
+	tgBase := t.TempDir()
+	tgStaging := filepath.Join(tgBase, ".staging-tg")
+	if err := os.MkdirAll(tgStaging, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := beginDirectorySwapTo(tgStaging, filepath.Join(tgBase, "gone"), filepath.Join(tgBase, ".backup-gone.1"), "fp", "tok:1"); err == nil {
+		t.Fatal("expected beginDirectorySwapTo to fail when backupDir is set but targetDir disappeared")
+	}
+
+	if runtime.GOOS == "windows" {
+		jBase := t.TempDir()
+		jTarget := filepath.Join(jBase, "real-data")
+		if err := os.MkdirAll(jTarget, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		jLink := filepath.Join(jBase, "data-junction")
+		if out, jErr := exec.Command("cmd", "/c", "mklink", "/J", jLink, jTarget).CombinedOutput(); jErr != nil {
+			t.Fatalf("expected mklink /J to create Windows junction: %v (%s)", jErr, string(out))
+		}
+		if err := ensureDirDurable(filepath.Join(jLink, "installed")); err != nil {
+			t.Fatalf("expected ensureDirDurable under valid Windows junction to succeed, err=%v", err)
+		}
+		if err := os.RemoveAll(jTarget); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureDirDurable(jLink); err == nil {
+			t.Fatal("expected ensureDirDurable on dangling Windows junction to fail")
+		}
+		if err := ensureDirDurable(filepath.Join(jLink, "installed")); err == nil {
+			t.Fatal("expected ensureDirDurable under dangling Windows junction to fail")
+		}
+		if _, lerr := os.Lstat(jLink); lerr != nil {
+			t.Fatalf("expected dangling Windows junction preserved after ensureDirDurable failure, err=%v", lerr)
+		}
 	}
 }
 
