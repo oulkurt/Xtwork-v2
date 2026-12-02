@@ -2105,7 +2105,11 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           }
           const snapThread = runningThreadId ? snapshotByThread.get(runningThreadId) : undefined;
           const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
-          if (snapThread && !isSnapshotThreadActive(snapThread)) {
+          if (
+            snapThread &&
+            snapThread.latestRunId === runningRunId &&
+            !isSnapshotThreadActive(snapThread)
+          ) {
             const rawStatus = snapThread.activityRunStatus ?? snapThread.status;
             const terminalStatus: string = livePhase === "failed" ? "failed" : rawStatus;
             if (terminalStatus === "queued") {

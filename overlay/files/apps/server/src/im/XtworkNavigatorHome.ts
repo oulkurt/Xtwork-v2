@@ -5,7 +5,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { MAX_COMPANION_FILE_BYTES, validateLeaderId } from "./XtworkImMemory.ts";
+import {
+  isValidMarkdownName,
+  MAX_COMPANION_FILE_BYTES,
+  validateLeaderId,
+} from "./XtworkImMemory.ts";
 import {
   scopedNoSymlinkPath,
   type CompanionScope,
@@ -227,6 +231,20 @@ function simpleUnicodeCaseFold(text: string): string {
   return out;
 }
 
+function windowsOrdinalUpCase(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined && cp > 0xffff) {
+      out += ch;
+      continue;
+    }
+    const up = ch.toUpperCase();
+    out += Array.from(up).length === 1 ? up : ch;
+  }
+  return out;
+}
+
 export function normalizeMemoryGuardPathKey(
   relativePath: string,
   platform: NodeJS.Platform = process.platform,
@@ -236,7 +254,7 @@ export function normalizeMemoryGuardPathKey(
     return simpleUnicodeCaseFold(normalized.normalize("NFC"));
   }
   if (platform === "win32") {
-    return simpleUnicodeCaseFold(normalized);
+    return windowsOrdinalUpCase(normalized);
   }
   return normalized;
 }
@@ -249,7 +267,7 @@ export function normalizeMemoryGuardInquiryKey(
     return simpleUnicodeCaseFold(idempotencyKey.normalize("NFC"));
   }
   if (platform === "win32") {
-    return simpleUnicodeCaseFold(idempotencyKey);
+    return windowsOrdinalUpCase(idempotencyKey);
   }
   return idempotencyKey;
 }
@@ -259,7 +277,7 @@ function normalizeLockKey(key: string): string {
     return simpleUnicodeCaseFold(key.normalize("NFC"));
   }
   if (process.platform === "win32") {
-    return simpleUnicodeCaseFold(key);
+    return windowsOrdinalUpCase(key);
   }
   return key;
 }
@@ -350,11 +368,7 @@ async function atomicWriteUtf8(path: string, content: string): Promise<void> {
 }
 
 function validateMarkdownName(name: string): string {
-  if (
-    name.length > 255 ||
-    !/^[\p{L}\p{N}\p{M}_-]{1,250}\.md$/u.test(name) ||
-    !/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(name.normalize("NFC"))
-  ) {
+  if (!isValidMarkdownName(name)) {
     throw new Error("Expected a valid Markdown filename.");
   }
   return name;
@@ -533,7 +547,7 @@ export class XtworkNavigatorHome {
       const expectedMirror = resolve(join(audienceDir, "notes", noteName));
       if (
         normalizeLockKey(dirname(resolvedTarget)) !== normalizeLockKey(resolve(memDir)) ||
-        !/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(noteName) ||
+        !isValidMarkdownName(noteName) ||
         normalizeLockKey(resolvedFallback) !== normalizeLockKey(expectedMirror)
       ) {
         await rm(syncFilePath, { force: true }).catch(() => undefined);

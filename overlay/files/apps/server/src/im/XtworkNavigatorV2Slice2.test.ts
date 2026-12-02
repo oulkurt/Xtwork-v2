@@ -41,7 +41,7 @@ import {
   withCrewAutoDelegationHook,
 } from "./XtworkCrewScheduler.ts";
 import * as XtworkImMcp from "./XtworkImMcp.ts";
-import { XtworkImMemory } from "./XtworkImMemory.ts";
+import { isValidMarkdownName, XtworkImMemory } from "./XtworkImMemory.ts";
 import { imError, isLeaderDesktopThread } from "./XtworkImSecurity.ts";
 import {
   XtworkIm,
@@ -58,6 +58,7 @@ import {
   XtworkNavigatorHome,
   evaluateMemoryDegradation,
   loadNavigatorHomeContextHook,
+  normalizeMemoryGuardInquiryKey,
   normalizeMemoryGuardPathKey,
   reconcilePendingRoleSync,
   setActiveNavigatorHomeContextHook,
@@ -3853,8 +3854,15 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
 
           if (process.platform === "darwin" || process.platform === "win32") {
             const nfcUpper = "private/RÉSUMÉ.md";
+            const nfcLower = "private/résumé.md";
             const nfdLower = "private/re\u0301sume\u0301.md";
-            expect(normalizeMemoryGuardPathKey(nfcUpper)).toBe(normalizeMemoryGuardPathKey(nfdLower));
+            expect(normalizeMemoryGuardPathKey(nfcUpper)).toBe(normalizeMemoryGuardPathKey(nfcLower));
+            const aliasPath = process.platform === "darwin" ? nfdLower : nfcLower;
+            if (process.platform === "darwin") {
+              expect(normalizeMemoryGuardPathKey(nfcUpper)).toBe(normalizeMemoryGuardPathKey(nfdLower));
+            } else {
+              expect(normalizeMemoryGuardPathKey(nfcUpper)).not.toBe(normalizeMemoryGuardPathKey(nfdLower));
+            }
             const firstUni = yield* inquiries.createInquiry({
               leaderId: defLeader.id,
               threadId: "xtwork-leader-r10-uni",
@@ -3874,14 +3882,14 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
               threadId: "xtwork-leader-r10-uni",
               kind: "memory_guard",
               title: "Confirm memory rewrite: private/résumé.md",
-              summary: "Normalized NFD key",
+              summary: "Normalized Unicode key",
               payload: {
-                relativePath: nfdLower,
+                relativePath: aliasPath,
                 previousSha256: "shaU1",
                 nextSha256: "shaU2",
                 proposedText: "u",
               },
-              idempotencyKey: `memory_guard:${defLeader.id}:${normalizeMemoryGuardPathKey(nfdLower)}:shaU1:shaU2`,
+              idempotencyKey: `memory_guard:${defLeader.id}:${normalizeMemoryGuardPathKey(aliasPath)}:shaU1:shaU2`,
             });
             expect(secondUni.id).toBe(firstUni.id);
           }
@@ -4093,6 +4101,95 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       );
     } finally {
       await rm(r11Dir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-12 Slice 2 gaps: NFD mirror sync journals reconcile instead of being discarded, XtworkImMemory accepts NFD note names, and win32 ordinal uppercase preserves I-dot/NFC-NFD separation", async () => {
+    const r12Dir = await mkdtemp(join(tmpdir(), "xtwork-r12-s2-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const defLeader = yield* leaders.ensureDefaultLeader();
+          const home = new XtworkNavigatorHome(r12Dir);
+          const leaderDir = yield* Effect.promise(() =>
+            home.ensureLeaderHome(defLeader.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+          );
+
+          const nfdName = "re\u0301sume\u0301.md";
+          expect(isValidMarkdownName(nfdName)).toBe(true);
+          expect(isValidMarkdownName("../evil.md")).toBe(false);
+
+          const memDir = join(leaderDir, "private", "memory");
+          const notesDir = join(leaderDir, "private", "notes");
+          yield* Effect.promise(() => mkdir(memDir, { recursive: true, mode: 0o700 }));
+          yield* Effect.promise(() => mkdir(notesDir, { recursive: true, mode: 0o700 }));
+
+          const primaryPath = join(memDir, nfdName);
+          const mirrorPath = join(notesDir, nfdName);
+          const updatedPrimary = "# NFD Synced Body\nRecovered cleanly.\n";
+          yield* Effect.promise(() => writeFile(primaryPath, updatedPrimary, "utf8"));
+          yield* Effect.promise(() => writeFile(mirrorPath, "# Stale Mirror\n", "utf8"));
+          const syncJournalPath = join(memDir, ".xtwork-sync-0123456789abcdef.json");
+          yield* Effect.promise(() =>
+            writeFile(
+              syncJournalPath,
+              JSON.stringify({
+                target: primaryPath,
+                fallbackTarget: mirrorPath,
+                nextSha256: sha256Hex(updatedPrimary),
+              }),
+              "utf8",
+            ),
+          );
+
+          yield* Effect.promise(() => home.reconcilePendingMirrorSyncs(defLeader.id));
+          expect(yield* Effect.promise(() => readFile(mirrorPath, "utf8"))).toBe(updatedPrimary);
+          const journalStillExists = yield* Effect.promise(() =>
+            lstat(syncJournalPath)
+              .then(() => true)
+              .catch(() => false),
+          );
+          expect(journalStillExists).toBe(false);
+
+          const legacyMemory = new XtworkImMemory(r12Dir);
+          yield* Effect.promise(() =>
+            legacyMemory.write("private", "# NFD Legacy Memory\n", nfdName, defLeader.id),
+          );
+          expect(
+            yield* Effect.promise(() => legacyMemory.read("private", nfdName, defLeader.id)),
+          ).toBe("# NFD Legacy Memory\n");
+
+          expect(normalizeMemoryGuardPathKey("private/İ.md", "win32")).not.toBe(
+            normalizeMemoryGuardPathKey("private/I\u0307.md", "win32"),
+          );
+          expect(
+            normalizeMemoryGuardInquiryKey("memory_guard:l:private/İ.md:a:b", "win32"),
+          ).not.toBe(
+            normalizeMemoryGuardInquiryKey("memory_guard:l:private/I\u0307.md:a:b", "win32"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/RÉSUMÉ.md", "win32")).toBe(
+            normalizeMemoryGuardPathKey("private/résumé.md", "win32"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/RÉSUMÉ.md", "win32")).not.toBe(
+            normalizeMemoryGuardPathKey("private/re\u0301sume\u0301.md", "win32"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/ß.md", "win32")).not.toBe(
+            normalizeMemoryGuardPathKey("private/ss.md", "win32"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/Σ.md", "win32")).toBe(
+            normalizeMemoryGuardPathKey("private/ς.md", "win32"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/İ.md", "darwin")).toBe(
+            normalizeMemoryGuardPathKey("private/I\u0307.md", "darwin"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/RÉSUMÉ.md", "darwin")).toBe(
+            normalizeMemoryGuardPathKey("private/re\u0301sume\u0301.md", "darwin"),
+          );
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(r12Dir, { recursive: true, force: true });
     }
   });
 });

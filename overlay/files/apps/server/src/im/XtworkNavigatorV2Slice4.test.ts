@@ -72,6 +72,7 @@ function makeThreadSnapshot(input: {
   readonly title: string;
   readonly status: AgentAwarenessThread["status"];
   readonly activityRunStatus?: AgentAwarenessThread["activityRunStatus"];
+  readonly latestRunId?: AgentAwarenessThread["latestRunId"];
 }): AgentAwarenessThread {
   const now = DateTime.nowUnsafe();
   return {
@@ -99,7 +100,7 @@ function makeThreadSnapshot(input: {
     snoozedAt: null,
     pendingGuestMessageCount: 0,
     activeRunId: null,
-    latestRunId: null,
+    latestRunId: input.latestRunId ?? null,
     hasActionableProposedPlan: false,
   };
 }
@@ -4688,6 +4689,109 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
         } finally {
           setActiveXtworkPolicyHook(undefined);
         }
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("closes Round-12 Slice 4 gap: snapshot-only settlement without orchestrator requires snapThread.latestRunId === runningRunId", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        const items = yield* makeNavigatorItemsStore();
+        const inquiries = yield* makeNavigatorInquiriesStore();
+        const hub = yield* leaders.ensureDefaultLeader();
+        const peer = yield* leaders.createLeader({
+          id: "leader-r12-peer",
+          name: "R12 Peer",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r12"] },
+          dispatchProjectIds: ["proj-r12"],
+          capabilityTier: "scoped_dispatch",
+        });
+        yield* leaders.updateLeader(hub.id, { pinnedThreadId: "xtwork-leader-r12-hub" });
+        yield* leaders.updateLeader(peer.id, { pinnedThreadId: "xtwork-leader-r12-peer" });
+
+        let snapshotLatestRunId: RunId | null = RunId.make("run-r12-later");
+        const projection = {
+          getAgentAwarenessSnapshot: () =>
+            Effect.succeed({
+              snapshotSequence: 1,
+              threads: [
+                makeThreadSnapshot({
+                  id: "xtwork-leader-r12-peer",
+                  projectId: "proj-r12",
+                  title: "R12 Peer Pinned Thread",
+                  status: "completed",
+                  activityRunStatus: null,
+                  latestRunId: snapshotLatestRunId,
+                }),
+              ],
+            }),
+          getThreadShell: (tid: ThreadId) =>
+            Effect.succeed(
+              tid === ThreadId.make("xtwork-leader-r12-peer")
+                ? { id: tid, projectId: ProjectId.make("proj-r12") }
+                : null,
+            ),
+        } as unknown as ProjectionStoreV2["Service"];
+
+        const crewScheduler = yield* makeCrewScheduler({
+          leaders,
+          items,
+          inquiries,
+          projection,
+        });
+        const snapshotOnlySquads = yield* makeSquadStore({
+          leaders,
+          items,
+          inquiries,
+          crewScheduler,
+          projection,
+        });
+
+        const sq = yield* snapshotOnlySquads.createSquad({
+          name: "R12 Snapshot Squad",
+          hubLeaderId: hub.id,
+          memberLeaderIds: [peer.id],
+        });
+        const now = Date.now();
+        yield* sql`
+          INSERT INTO xtwork_run_policies (
+            policy_id, run_id, command_id, thread_id, policy_digest, policy_json,
+            trigger_origin, pause_generation, created_at
+          ) VALUES (
+            'pol-r12-snap-run', 'run-r12-own', 'squad-handoff:sqh-r12-snap-run:e1',
+            'xtwork-leader-r12-peer', 'digest-r12', '{}', 'auto', 0, ${now - 20_000}
+          )
+        `;
+        yield* sql`
+          INSERT INTO xtwork_squad_handoffs (
+            handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+            parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+            title, message, requested_action, escalation_reasons_json, inquiry_id,
+            approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+            lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+          ) VALUES (
+            'sqh-r12-snap-run', ${sq.id}, 1, ${hub.id}, ${peer.id},
+            NULL, 1, NULL, 'proj-r12', 'proj-r12',
+            'Snapshot LatestRunId Guard', 'Body', 'consult', '[]', NULL,
+            'attenuated', NULL, 'running', 'xtwork-leader-r12-peer', NULL,
+            1, NULL, NULL, NULL, ${now - 10_000}, ${now - 10_000}
+          )
+        `;
+
+        yield* snapshotOnlySquads.reconcileHandoffs();
+        const afterDifferentRun = yield* snapshotOnlySquads.getHandoff("sqh-r12-snap-run");
+        expect(afterDifferentRun?.state).toBe("running");
+        expect(afterDifferentRun?.targetRunId).toBe("run-r12-own");
+
+        snapshotLatestRunId = null;
+        yield* snapshotOnlySquads.reconcileHandoffs();
+        expect((yield* snapshotOnlySquads.getHandoff("sqh-r12-snap-run"))?.state).toBe("running");
+
+        snapshotLatestRunId = RunId.make("run-r12-own");
+        yield* snapshotOnlySquads.reconcileHandoffs();
+        expect((yield* snapshotOnlySquads.getHandoff("sqh-r12-snap-run"))?.state).toBe("completed");
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });

@@ -96,13 +96,15 @@ type pluginEntry struct {
 }
 
 type appearanceEntry struct {
-	source    string
-	sourceDir string
-	dir       string
-	revision  int
-	enabled   bool
-	manifest  plugins.Manifest
-	snapshot  pluginSnapshot
+	opMu        sync.Mutex
+	source      string
+	sourceDir   string
+	dir         string
+	revision    int
+	enabled     bool
+	uninstalled bool
+	manifest    plugins.Manifest
+	snapshot    pluginSnapshot
 }
 
 type toolDetail struct {
@@ -1126,7 +1128,17 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 	h.mu.Lock()
 	p := h.findFunctionalLocked(params.PluginID)
 	app := h.findAppearanceLocked(params.PluginID)
+	h.mu.Unlock()
+
 	if p == nil && app != nil {
+		app.opMu.Lock()
+		defer app.opMu.Unlock()
+
+		h.mu.Lock()
+		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
+			h.mu.Unlock()
+			return nil, wireError(protocol.CodePathUnresolved)
+		}
 		prevEnabled := app.enabled
 		prevSnapshot := app.snapshot
 		app.enabled = params.Enabled
@@ -1148,7 +1160,6 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		h.emitSnapshotChanged(snapshots)
 		return snap, nil
 	}
-	h.mu.Unlock()
 
 	if p == nil {
 		return nil, wireError(protocol.CodePathUnresolved)
@@ -1420,8 +1431,8 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		h.appearances = append(h.appearances, app)
 		if err := h.saveRegistryLocked(); err != nil {
 			h.appearances = slices.DeleteFunc(h.appearances, func(item *appearanceEntry) bool { return item == app })
-			h.mu.Unlock()
 			_ = os.RemoveAll(targetDir)
+			h.mu.Unlock()
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		snap := app.snapshot
@@ -1456,8 +1467,8 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	if err := h.saveRegistryLocked(); err != nil {
 		h.plugins = slices.DeleteFunc(h.plugins, func(item *pluginEntry) bool { return item == entry })
 		h.rebuildCatalogLocked()
-		h.mu.Unlock()
 		_ = os.RemoveAll(targetDir)
+		h.mu.Unlock()
 		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 	}
 	snap := entry.snapshot
@@ -1477,18 +1488,107 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		h.mu.Unlock()
 		return nil, wireError(protocol.CodePathUnresolved)
 	}
-	var source, sourceDir, installDir, oldKind string
-	if p != nil {
-		source = p.source
-		sourceDir = p.sourceDir
-		installDir = p.dir
-		oldKind = p.manifest.Kind
-	} else {
-		source = app.source
-		sourceDir = app.sourceDir
-		installDir = app.dir
-		oldKind = app.manifest.Kind
+	h.mu.Unlock()
+
+	if app != nil {
+		app.opMu.Lock()
+		defer app.opMu.Unlock()
+
+		h.mu.Lock()
+		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
+			h.mu.Unlock()
+			return nil, wireError(protocol.CodePathUnresolved)
+		}
+		source := app.source
+		sourceDir := app.sourceDir
+		installDir := app.dir
+		oldKind := app.manifest.Kind
+		h.mu.Unlock()
+
+		if source != "local" {
+			return nil, wireError(protocol.CodeCapabilityDenied)
+		}
+
+		stageFrom := installDir
+		if params.SourceDir != "" {
+			stageFrom = params.SourceDir
+		} else if sourceDir != "" {
+			if info, err := os.Stat(sourceDir); err == nil && info.IsDir() {
+				stageFrom = sourceDir
+			}
+		}
+
+		stagingDir, manifest, perr := stageAndValidatePlugin(stageFrom, h.installedDir)
+		if perr != nil {
+			return nil, perr
+		}
+		cleanupStaging := true
+		defer func() {
+			if cleanupStaging {
+				_ = os.RemoveAll(stagingDir)
+			}
+		}()
+
+		if manifest.ID != params.PluginID {
+			return nil, diagnosticWireError(errors.New("reloaded manifest id does not match plugin id"))
+		}
+		if manifest.Kind != oldKind {
+			return nil, diagnosticWireError(errors.New("reloaded manifest kind cannot change"))
+		}
+
+		swap, err := beginDirectorySwap(stagingDir, installDir, h.installedDir)
+		if err != nil {
+			return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
+		}
+		cleanupStaging = false
+
+		h.mu.Lock()
+		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
+			swap.rollback()
+			h.mu.Unlock()
+			return nil, wireError(protocol.CodePathUnresolved)
+		}
+		prevRevision := app.revision
+		prevManifest := app.manifest
+		prevSourceDir := app.sourceDir
+		prevSnapshot := app.snapshot
+		app.revision++
+		app.manifest = manifest
+		if params.SourceDir != "" {
+			app.sourceDir = params.SourceDir
+		}
+		updated := buildAppearanceEntry(app.source, app.sourceDir, app.dir, app.revision, app.enabled, manifest)
+		app.snapshot = updated.snapshot
+		if err := h.saveRegistryLocked(); err != nil {
+			app.revision = prevRevision
+			app.manifest = prevManifest
+			app.sourceDir = prevSourceDir
+			app.snapshot = prevSnapshot
+			swap.rollback()
+			h.mu.Unlock()
+			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+		}
+		snap := app.snapshot
+		snapshots := h.snapshotsLocked()
+		h.mu.Unlock()
+
+		swap.commit()
+		h.emitSnapshotChanged(snapshots)
+		return snap, nil
 	}
+
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+
+	h.mu.Lock()
+	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodePathUnresolved)
+	}
+	source := p.source
+	sourceDir := p.sourceDir
+	installDir := p.dir
+	oldKind := p.manifest.Kind
 	h.mu.Unlock()
 
 	if source != "local" {
@@ -1521,64 +1621,16 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	if manifest.Kind != oldKind {
 		return nil, diagnosticWireError(errors.New("reloaded manifest kind cannot change"))
 	}
-	if manifest.Kind != "appearance" {
-		for _, capName := range manifest.Capabilities {
-			if !supportedCapability(capName) {
-				return nil, diagnosticWireError(fmt.Errorf("unsupported capability %q", capName))
-			}
+	for _, capName := range manifest.Capabilities {
+		if !supportedCapability(capName) {
+			return nil, diagnosticWireError(fmt.Errorf("unsupported capability %q", capName))
 		}
-	}
-
-	if app != nil {
-		swap, err := beginDirectorySwap(stagingDir, installDir, h.installedDir)
-		if err != nil {
-			return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
-		}
-		cleanupStaging = false
-
-		h.mu.Lock()
-		if h.findAppearanceLocked(params.PluginID) != app {
-			h.mu.Unlock()
-			swap.rollback()
-			return nil, wireError(protocol.CodePathUnresolved)
-		}
-		prevApp := *app
-		app.revision++
-		app.manifest = manifest
-		if params.SourceDir != "" {
-			app.sourceDir = params.SourceDir
-		}
-		updated := buildAppearanceEntry(app.source, app.sourceDir, app.dir, app.revision, app.enabled, manifest)
-		*app = *updated
-		if err := h.saveRegistryLocked(); err != nil {
-			*app = prevApp
-			h.mu.Unlock()
-			swap.rollback()
-			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
-		}
-		snap := app.snapshot
-		snapshots := h.snapshotsLocked()
-		h.mu.Unlock()
-
-		swap.commit()
-		h.emitSnapshotChanged(snapshots)
-		return snap, nil
 	}
 
 	workerFiles, err := collectWorkerFiles(os.DirFS(stagingDir))
 	if err != nil {
 		return nil, diagnosticWireError(err)
 	}
-
-	p.opMu.Lock()
-	defer p.opMu.Unlock()
-
-	h.mu.Lock()
-	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
-		h.mu.Unlock()
-		return nil, wireError(protocol.CodePathUnresolved)
-	}
-	h.mu.Unlock()
 
 	swap, err := beginDirectorySwap(stagingDir, installDir, h.installedDir)
 	if err != nil {
@@ -1588,8 +1640,8 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 
 	h.mu.Lock()
 	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
-		h.mu.Unlock()
 		swap.rollback()
+		h.mu.Unlock()
 		return nil, wireError(protocol.CodePathUnresolved)
 	}
 	prevRevision := p.revision
@@ -1655,8 +1707,8 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		p.load = prevLoad
 		p.crashes = prevCrashes
 		p.snapshot = prevSnapshot
-		h.mu.Unlock()
 		swap.rollback()
+		h.mu.Unlock()
 		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 	}
 	toClose := p.worker
@@ -1716,31 +1768,40 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		p.load.Files = nil
 		h.rebuildCatalogLocked()
 		snapshots = h.snapshotsLocked()
+		_ = os.RemoveAll(filepath.Join(h.installedDir, params.PluginID))
+		if params.DeleteData {
+			_ = os.RemoveAll(filepath.Join(h.dataDir, params.PluginID))
+		}
 		h.mu.Unlock()
 		if toClose != nil {
 			toClose.close()
 		}
 		p.opMu.Unlock()
 	} else {
+		app.opMu.Lock()
 		h.mu.Lock()
-		if h.findAppearanceLocked(params.PluginID) != app {
+		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
 			h.mu.Unlock()
+			app.opMu.Unlock()
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
 		prevApps := slices.Clone(h.appearances)
+		app.uninstalled = true
 		h.appearances = slices.DeleteFunc(h.appearances, func(item *appearanceEntry) bool { return item == app })
 		if err := h.saveRegistryLocked(); err != nil {
 			h.appearances = prevApps
+			app.uninstalled = false
 			h.mu.Unlock()
+			app.opMu.Unlock()
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		snapshots = h.snapshotsLocked()
+		_ = os.RemoveAll(filepath.Join(h.installedDir, params.PluginID))
+		if params.DeleteData {
+			_ = os.RemoveAll(filepath.Join(h.dataDir, params.PluginID))
+		}
 		h.mu.Unlock()
-	}
-
-	_ = os.RemoveAll(filepath.Join(h.installedDir, params.PluginID))
-	if params.DeleteData {
-		_ = os.RemoveAll(filepath.Join(h.dataDir, params.PluginID))
+		app.opMu.Unlock()
 	}
 
 	h.emitSnapshotChanged(snapshots)
@@ -1935,10 +1996,21 @@ func (h *host) getViewAsset(params viewAssetParams) (any, *protocol.Error) {
 		h.mu.Unlock()
 		return nil, wireError(protocol.CodePluginNotEnabled)
 	}
+	h.mu.Unlock()
+
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+
+	h.mu.Lock()
+	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p || !p.enabled {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodePluginNotEnabled)
+	}
 	var view *plugins.View
 	for i := range p.manifest.Contributes.Views {
 		if p.manifest.Contributes.Views[i].ID == params.ViewID {
-			view = &p.manifest.Contributes.Views[i]
+			v := p.manifest.Contributes.Views[i]
+			view = &v
 			break
 		}
 	}

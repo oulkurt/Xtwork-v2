@@ -23,6 +23,14 @@ export function validateLeaderId(leaderId: string): string {
   return leaderId;
 }
 
+export function isValidMarkdownName(name: string): boolean {
+  return (
+    name.length <= 255 &&
+    /^[\p{L}\p{N}\p{M}_-]{1,250}\.md$/u.test(name) &&
+    /^[\p{L}\p{N}_-]{1,100}\.md$/u.test(name.normalize("NFC"))
+  );
+}
+
 async function exists(path: string): Promise<boolean> {
   try {
     await access(path);
@@ -125,7 +133,7 @@ export class XtworkImMemory {
   ): Promise<{ readonly primary: string; readonly fallback?: string }> {
     await this.ensureMigrated();
     const safeLeader = validateLeaderId(leaderId);
-    if (note !== undefined && (scope === "role" || !/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(note))) {
+    if (note !== undefined && (scope === "role" || !isValidMarkdownName(note))) {
       throw new Error("Expected a Markdown note name.");
     }
     await assertDirectoryNotSymlink(this.root);

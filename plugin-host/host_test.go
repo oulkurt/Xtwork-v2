@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1145,5 +1147,249 @@ func TestRound11PluginReloadRollbackEntryHashAndFolderCaps(t *testing.T) {
 	}
 	if !strings.Contains(string(installedAppManifest), "R11 App V1") {
 		t.Fatalf("expected failed appearance reload to restore installed plugin.json, got %q", string(installedAppManifest))
+	}
+}
+
+func TestRound12AppearanceReloadUninstallSerializationAndViewAssetIsolation(t *testing.T) {
+	pluginsDir := t.TempDir()
+	dataDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = os.Chmod(dataDir, 0o700)
+	})
+	h, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+
+	appSrcV1 := t.TempDir()
+	appSrcV2 := t.TempDir()
+	appSrcV3 := t.TempDir()
+	appManifestTemplate := `{
+		"api": 2,
+		"id": "r12app",
+		"name": "%s",
+		"version": "1.0.0",
+		"kind": "appearance",
+		"description": "Round 12 appearance plugin",
+		"icon": "palette",
+		"contributes": {
+			"theme": {
+				"id": "r12-theme",
+				"tokens": { "background": "#111111", "foreground": "#eeeeee" }
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(appSrcV1, "plugin.json"), []byte(fmt.Sprintf(appManifestTemplate, "R12 App V1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appSrcV2, "plugin.json"), []byte(fmt.Sprintf(appManifestTemplate, "R12 App V2")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appSrcV3, "plugin.json"), []byte(fmt.Sprintf(appManifestTemplate, "R12 App V3")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	installAppParams, _ := json.Marshal(map[string]any{"sourceDir": appSrcV1})
+	reloadAppV2Params, _ := json.Marshal(map[string]any{"pluginId": "r12app", "sourceDir": appSrcV2})
+	reloadAppV3Params, _ := json.Marshal(map[string]any{"pluginId": "r12app", "sourceDir": appSrcV3})
+	uninstallAppParams, _ := json.Marshal(map[string]any{"pluginId": "r12app", "deleteData": true})
+
+	for range 8 {
+		if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installAppParams}); resp.Error != nil {
+			t.Fatalf("install r12app failed: %+v", resp.Error)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadAppV2Params})
+		}()
+		go func() {
+			defer wg.Done()
+			resp := h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallAppParams})
+			if resp.Error != nil {
+				t.Errorf("uninstall r12app failed: %+v", resp.Error)
+			}
+		}()
+		wg.Wait()
+
+		h.mu.Lock()
+		stillPresent := h.findAppearanceLocked("r12app") != nil
+		h.mu.Unlock()
+		if stillPresent {
+			t.Fatal("expected r12app to be absent from host appearances after uninstall")
+		}
+		if _, statErr := os.Lstat(filepath.Join(h.installedDir, "r12app")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected installed r12app directory to stay deleted after concurrent reload+uninstall, statErr=%v", statErr)
+		}
+	}
+
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installAppParams}); resp.Error != nil {
+		t.Fatalf("reinstall r12app failed: %+v", resp.Error)
+	}
+	if err := os.Chmod(dataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	var reloadWG sync.WaitGroup
+	reloadWG.Add(2)
+	var reloadErr1, reloadErr2 *protocol.Error
+	go func() {
+		defer reloadWG.Done()
+		reloadErr1 = h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadAppV2Params}).Error
+	}()
+	go func() {
+		defer reloadWG.Done()
+		reloadErr2 = h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadAppV3Params}).Error
+	}()
+	reloadWG.Wait()
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if reloadErr1 == nil || reloadErr2 == nil {
+		t.Fatalf("expected both overlapping appearance reloads to fail on read-only dataDir, got err1=%+v err2=%+v", reloadErr1, reloadErr2)
+	}
+	appManifestOnDisk, err := os.ReadFile(filepath.Join(h.installedDir, "r12app", "plugin.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(appManifestOnDisk), "R12 App V1") {
+		t.Fatalf("expected overlapping failed appearance reloads to preserve V1 on disk, got %q", string(appManifestOnDisk))
+	}
+
+	viewSrcV1 := t.TempDir()
+	viewSrcV2 := t.TempDir()
+	viewManifest := `{
+		"api": 2,
+		"id": "r12view",
+		"name": "R12 View Plugin",
+		"version": "1.0.0",
+		"kind": "functional",
+		"description": "Round 12 view asset isolation test plugin",
+		"icon": "puzzle",
+		"worker": "worker.js",
+		"capabilities": [],
+		"contributes": {
+			"views": [
+				{
+					"id": "main",
+					"title": "Main",
+					"placement": "panel",
+					"entry": "ui/index.html"
+				}
+			]
+		}
+	}`
+	for _, pair := range []struct {
+		dir  string
+		html string
+	}{
+		{dir: viewSrcV1, html: "<h1>V1</h1>"},
+		{dir: viewSrcV2, html: "<h1>V2</h1>"},
+	} {
+		if err := os.MkdirAll(filepath.Join(pair.dir, "ui"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pair.dir, "plugin.json"), []byte(viewManifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pair.dir, "worker.js"), []byte(`export const tools = {};`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pair.dir, "ui", "index.html"), []byte(pair.html), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	installViewParams, _ := json.Marshal(map[string]any{"sourceDir": viewSrcV1})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installViewParams}); resp.Error != nil {
+		t.Fatalf("install r12view failed: %+v", resp.Error)
+	}
+
+	assetParams, _ := json.Marshal(map[string]any{"pluginId": "r12view", "viewId": "main"})
+	readViewAsset := func() (string, *protocol.Error) {
+		resp := h.dispatch(t.Context(), request{Method: "views.asset", Params: assetParams})
+		if resp.Error != nil {
+			return "", resp.Error
+		}
+		bodyB64 := resp.Result.(map[string]any)["bodyBase64"].(string)
+		decoded, decErr := base64.StdEncoding.DecodeString(bodyB64)
+		if decErr != nil {
+			t.Fatalf("decode asset base64: %v", decErr)
+		}
+		return string(decoded), nil
+	}
+
+	initialHTML, initialErr := readViewAsset()
+	if initialErr != nil || initialHTML != "<h1>V1</h1>" {
+		t.Fatalf("expected initial views.asset V1, got html=%q err=%+v", initialHTML, initialErr)
+	}
+
+	h.mu.Lock()
+	viewEntry := h.findFunctionalLocked("r12view")
+	h.mu.Unlock()
+	if viewEntry == nil {
+		t.Fatal("expected r12view functional entry")
+	}
+	viewEntry.opMu.Lock()
+	assetDone := make(chan string, 1)
+	go func() {
+		html, perr := readViewAsset()
+		if perr != nil {
+			t.Errorf("blocked views.asset returned error: %+v", perr)
+		}
+		assetDone <- html
+	}()
+	select {
+	case got := <-assetDone:
+		viewEntry.opMu.Unlock()
+		t.Fatalf("expected views.asset to block while p.opMu is held, got %q immediately", got)
+	case <-time.After(25 * time.Millisecond):
+	}
+	viewEntry.opMu.Unlock()
+	if got := <-assetDone; got != "<h1>V1</h1>" {
+		t.Fatalf("expected unblocked views.asset to return V1, got %q", got)
+	}
+
+	reloadViewV2Params, _ := json.Marshal(map[string]any{"pluginId": "r12view", "sourceDir": viewSrcV2})
+	if err := os.Chmod(dataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		for {
+			select {
+			case <-stopReaders:
+				return
+			default:
+				html, perr := readViewAsset()
+				if perr != nil {
+					t.Errorf("concurrent views.asset failed during rolled-back reload: %+v", perr)
+					return
+				}
+				if html != "<h1>V1</h1>" {
+					t.Errorf("concurrent views.asset observed uncommitted reload asset %q", html)
+					return
+				}
+			}
+		}
+	}()
+	for range 10 {
+		resp := h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadViewV2Params})
+		if resp.Error == nil {
+			t.Error("expected functional view reload to fail on read-only dataDir")
+		}
+	}
+	close(stopReaders)
+	readerWG.Wait()
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	afterHTML, afterErr := readViewAsset()
+	if afterErr != nil || afterHTML != "<h1>V1</h1>" {
+		t.Fatalf("expected views.asset after rolled-back reloads to remain V1, got html=%q err=%+v", afterHTML, afterErr)
 	}
 }
