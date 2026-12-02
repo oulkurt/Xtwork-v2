@@ -482,8 +482,7 @@ func clearStageIdentity(dir, expectedIdentity string) {
 	if dir == "" || !strings.HasPrefix(expectedIdentity, "tok:") {
 		return
 	}
-	tokPart, _, _ := strings.Cut(expectedIdentity, "@")
-	if tok, ok := readStageIdentity(dir); ok && tok == tokPart {
+	if sameStagedIdentity(dir, expectedIdentity) {
 		_ = os.Remove(filepath.Join(dir, stageIdentityFile))
 	}
 }
@@ -567,7 +566,7 @@ func unixDirIdentity(info os.FileInfo) (string, bool) {
 	if !dev.IsValid() || !ino.IsValid() {
 		return "", false
 	}
-	return fmt.Sprintf("unix:%v:%v:%o", dev.Interface(), ino.Interface(), info.Mode().Perm()), true
+	return fmt.Sprintf("unixid:%v:%v", dev.Interface(), ino.Interface()), true
 }
 
 func kernelDirIdentity(path string, info os.FileInfo) (string, bool) {
@@ -581,11 +580,18 @@ func kernelDirIdentity(path string, info os.FileInfo) (string, bool) {
 }
 
 func sameKernelIdentity(path string, info os.FileInfo, expected string) bool {
-	if strings.HasPrefix(expected, "unix:") {
+	if strings.HasPrefix(expected, "unixid:") || strings.HasPrefix(expected, "unix:") {
 		id, ok := unixDirIdentity(info)
-		return ok && id == expected
+		if !ok {
+			return false
+		}
+		if strings.HasPrefix(expected, "unixid:") {
+			return expected == id
+		}
+		legacyPrefix := "unix:" + strings.TrimPrefix(id, "unixid:")
+		return expected == legacyPrefix || strings.HasPrefix(expected, legacyPrefix+":")
 	}
-	if strings.HasPrefix(expected, "winid128:") || strings.HasPrefix(expected, "winid:") {
+	if strings.HasPrefix(expected, "winid128:") || strings.HasPrefix(expected, "winid64:") || strings.HasPrefix(expected, "winid:") {
 		return platformMatchKernelDirID != nil && platformMatchKernelDirID(path, info, expected)
 	}
 	return false
@@ -611,6 +617,18 @@ func dirIdentity(path string) (string, error) {
 	return "", nil
 }
 
+func plainTokenOnKernelIDVolume(path, expectedIdentity string) bool {
+	if path == "" || !strings.HasPrefix(expectedIdentity, "tok:") || strings.Contains(expectedIdentity, "@") {
+		return false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+		return false
+	}
+	_, ok := kernelDirIdentity(path, info)
+	return ok
+}
+
 func sameStagedIdentity(path, expectedIdentity string) bool {
 	if path == "" || expectedIdentity == "" {
 		return false
@@ -630,7 +648,7 @@ func sameStagedIdentity(path, expectedIdentity string) bool {
 		}
 		return true
 	}
-	if strings.HasPrefix(expectedIdentity, "unix:") || strings.HasPrefix(expectedIdentity, "winid128:") || strings.HasPrefix(expectedIdentity, "winid:") {
+	if strings.HasPrefix(expectedIdentity, "unixid:") || strings.HasPrefix(expectedIdentity, "unix:") || strings.HasPrefix(expectedIdentity, "winid128:") || strings.HasPrefix(expectedIdentity, "winid64:") || strings.HasPrefix(expectedIdentity, "winid:") {
 		return sameKernelIdentity(path, info, expectedIdentity)
 	}
 	if strings.HasPrefix(expectedIdentity, "stat:") {
@@ -664,6 +682,12 @@ func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 			return true, false
 		}
 		if tx.TargetDir != "" && (tx.StagedIdentity != "" || tx.NoBackup) {
+			if plainTokenOnKernelIDVolume(tx.TargetDir, tx.StagedIdentity) {
+				if sameStagedIdentity(tx.TargetDir, tx.StagedIdentity) {
+					return false, true
+				}
+				return true, false
+			}
 			if matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 				if removePluginDirAtomic(filepath.Dir(tx.TargetDir), tx.TargetDir, tx.OpID) == nil {
 					return true, false
@@ -694,6 +718,9 @@ func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 		return false, false
 	}
 	if present, stErr := stagingStillPresent(tx); stErr != nil || present {
+		return false, false
+	}
+	if plainTokenOnKernelIDVolume(tx.TargetDir, tx.StagedIdentity) {
 		return false, false
 	}
 	if !matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
@@ -1250,7 +1277,7 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 					done = true
 				} else if statErr == nil {
 					if tx.StagedFingerprint != "" {
-						if matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+						if !plainTokenOnKernelIDVolume(tx.TargetDir, tx.StagedIdentity) && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 							done = removePluginDirAtomic(installedDir, tx.TargetDir, tx.OpID) == nil
 						}
 					} else if _, existsInReg := reg.Plugins[tx.PluginID]; !existsInReg {
@@ -1683,7 +1710,13 @@ func stageAndValidatePlugin(sourceDir, installedDir string) (string, plugins.Man
 		relSlash := filepath.ToSlash(rel)
 		if strings.EqualFold(relSlash, stageIdentityFile) {
 			if relSlash == stageIdentityFile && !d.IsDir() {
-				return nil
+				info, infoErr := d.Info()
+				if infoErr != nil {
+					return infoErr
+				}
+				if info.Mode().IsRegular() {
+					return nil
+				}
 			}
 			stageProblem = &plugins.DiagnosticError{
 				Diagnostics: []plugins.Diagnostic{{File: relSlash, Message: "Reserved host metadata filename is not allowed."}},

@@ -5041,9 +5041,12 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 
 	if runtime.GOOS == "windows" {
 		jBase := t.TempDir()
-		jFS := ""
-		if platformVolumeFSName != nil {
-			jFS = platformVolumeFSName(jBase)
+		if platformVolumeFSName == nil {
+			t.Fatal("expected platformVolumeFSName initialized on Windows")
+		}
+		jFS := platformVolumeFSName(jBase)
+		if jFS == "" {
+			t.Fatalf("expected Windows volume filesystem name for %s", jBase)
 		}
 		if strings.EqualFold(jFS, "NTFS") || strings.EqualFold(jFS, "ReFS") {
 			jTarget := filepath.Join(jBase, "real-data")
@@ -5085,6 +5088,14 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	cmOrigID, err := dirIdentity(cmOrig)
 	if err != nil {
 		t.Fatal(err)
+	}
+	expectComposite := runtime.GOOS != "windows"
+	if runtime.GOOS == "windows" && platformVolumeFSName != nil {
+		cmFS := platformVolumeFSName(cmOrig)
+		expectComposite = strings.EqualFold(cmFS, "NTFS") || strings.EqualFold(cmFS, "ReFS")
+	}
+	if expectComposite && !strings.Contains(cmOrigID, "@") {
+		t.Fatalf("expected composite tok@kernel identity on supported volume, got=%q", cmOrigID)
 	}
 	if strings.Contains(cmOrigID, "@") {
 		cmFP, err := hashDir(cmOrig)
@@ -5138,6 +5149,69 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if !cmLoaded {
 			t.Fatal("expected user-restored full copy carrying .xtwork-stage-id preserved on composite kernel-ID volume")
 		}
+
+		clearStageIdentity(cmTarget, cmOrigID)
+		if _, statErr := os.Lstat(filepath.Join(cmTarget, stageIdentityFile)); statErr != nil {
+			t.Fatalf("expected clearStageIdentity NOT to remove marker from copied directory with different kernel ID, err=%v", statErr)
+		}
+
+		ltPlugins := t.TempDir()
+		ltData := t.TempDir()
+		ltInstalled := filepath.Join(ltData, "installed")
+		if err := os.MkdirAll(ltInstalled, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ltCopy := makeSrc("r31legacytok", "1.0.0", []string{})
+		ltTok, err := writeStageIdentity(ltCopy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ltTarget := filepath.Join(ltInstalled, "r31legacytok")
+		if err := os.Rename(ltCopy, ltTarget); err != nil {
+			t.Fatal(err)
+		}
+		ltFP, err := hashDir(ltTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := saveRegistry(ltData, registryFile{
+			Plugins: map[string]registryRecord{
+				"r31legacytok": {
+					PluginID:            "r31legacytok",
+					Source:              "local",
+					Enabled:             true,
+					Revision:            1,
+					GrantedCapabilities: []string{},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeLifecycleTx(ltData, lifecycleTx{
+			OpID:              newOpID(),
+			Kind:              "reload",
+			PluginID:          "r31legacytok",
+			TargetDir:         ltTarget,
+			StagedFingerprint: ltFP,
+			StagedIdentity:    ltTok,
+			NoBackup:          true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lth, err := newHost(ltPlugins, ltData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lth.close()
+		lth.mu.Lock()
+		ltLoaded := lth.findFunctionalLocked("r31legacytok") != nil
+		lth.mu.Unlock()
+		if ltLoaded {
+			t.Fatal("expected legacy plain tok: WAL on kernel-ID volume to block loading via skipLocalIDs")
+		}
+		if _, statErr := os.Lstat(ltTarget); statErr != nil {
+			t.Fatalf("expected legacy plain tok: WAL on kernel-ID volume NOT to delete target directory, err=%v", statErr)
+		}
 	}
 
 	ciSrc := makeSrc("r30caseid", "1.0.0", []string{})
@@ -5158,10 +5232,80 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := plugins.Validate(os.DirFS(qDir)); err != nil {
-		t.Fatalf("expected 512-file plugin plus .xtwork-stage-id to pass plugins.Validate, err=%v", err)
+		t.Fatalf("expected 512-file plugin plus valid 32-byte hex .xtwork-stage-id to pass plugins.Validate, err=%v", err)
+	}
+	if err := os.WriteFile(filepath.Join(qDir, stageIdentityFile), []byte("not-a-valid-32-byte-hex-stage-token-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Validate(os.DirFS(qDir)); err == nil {
+		t.Fatal("expected invalid/oversized .xtwork-stage-id NOT to be exempted from plugins.Validate quota")
 	}
 
 	if canChmod {
+		chPlugins := t.TempDir()
+		chData := t.TempDir()
+		chInstalled := filepath.Join(chData, "installed")
+		if err := os.MkdirAll(chInstalled, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		chSrc := makeSrc("r31chmodreload", "2.0.0", []string{})
+		chTarget := filepath.Join(chInstalled, "r31chmodreload")
+		if err := os.Rename(chSrc, chTarget); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writeStageIdentity(chTarget); err != nil {
+			t.Fatal(err)
+		}
+		chFP, err := hashDir(chTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chID, err := dirIdentity(chTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := saveRegistry(chData, registryFile{
+			Plugins: map[string]registryRecord{
+				"r31chmodreload": {
+					PluginID:            "r31chmodreload",
+					Source:              "local",
+					Enabled:             true,
+					Revision:            1,
+					GrantedCapabilities: []string{},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeLifecycleTx(chData, lifecycleTx{
+			OpID:              newOpID(),
+			Kind:              "reload",
+			PluginID:          "r31chmodreload",
+			TargetDir:         chTarget,
+			StagedFingerprint: chFP,
+			StagedIdentity:    chID,
+			NoBackup:          true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(chTarget, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		chh, err := newHost(chPlugins, chData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer chh.close()
+		chh.mu.Lock()
+		chLoaded := chh.findFunctionalLocked("r31chmodreload") != nil
+		chh.mu.Unlock()
+		if chLoaded {
+			t.Fatal("expected uncommitted noBackup reload after chmod 0o755 to be rolled back and NOT loaded")
+		}
+		if _, statErr := os.Lstat(chTarget); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected uncommitted noBackup reload target removed after chmod 0o755, statErr=%v", statErr)
+		}
+
 		wsPlugins := t.TempDir()
 		wsData := t.TempDir()
 		wsInstalled := filepath.Join(wsData, "installed")

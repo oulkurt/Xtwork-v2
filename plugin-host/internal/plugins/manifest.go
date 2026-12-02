@@ -186,7 +186,7 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 			problems.add(name, "", "Only regular files are allowed.")
 			return nil
 		}
-		if name == ".xtwork-stage-id" {
+		if isValidStageMarker(files, name, info.Size()) {
 			return nil
 		}
 		count++
@@ -321,6 +321,22 @@ func isBuiltinContextKind(kind string) bool {
 		return false
 	}
 }
+func isValidStageMarker(files fs.FS, name string, size int64) bool {
+	if name != ".xtwork-stage-id" || size != 32 {
+		return false
+	}
+	raw, err := fs.ReadFile(files, name)
+	if err != nil || len(raw) != 32 {
+		return false
+	}
+	for _, b := range raw {
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func requireFile(fsys fs.FS, name string) error {
 	if !fs.ValidPath(name) || strings.Contains(name, "\\") || path.Clean(name) != name {
 		return ErrInvalid

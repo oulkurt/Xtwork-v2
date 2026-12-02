@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -27,8 +28,27 @@ func init() {
 	platformVolumeFSName = windowsPathFSName
 }
 
+func windowsExtendedPath(path string) string {
+	clean := filepath.Clean(path)
+	if strings.HasPrefix(clean, `\\?\`) || strings.HasPrefix(clean, `\\.\`) {
+		return clean
+	}
+	if !filepath.IsAbs(clean) {
+		if abs, err := filepath.Abs(clean); err == nil {
+			clean = abs
+		}
+	}
+	if strings.HasPrefix(clean, `\\`) {
+		return `\\?\UNC\` + clean[2:]
+	}
+	if len(clean) >= 3 && clean[1] == ':' && clean[2] == '\\' {
+		return `\\?\` + clean
+	}
+	return clean
+}
+
 func openWindowsDirHandle(path string) (syscall.Handle, error) {
-	p, err := syscall.UTF16PtrFromString(path)
+	p, err := syscall.UTF16PtrFromString(windowsExtendedPath(path))
 	if err != nil {
 		return 0, err
 	}
@@ -87,7 +107,7 @@ func isValidWinFileID128(id [16]byte) bool {
 	return !allZero && !allOnes
 }
 
-func windowsFileID128(h syscall.Handle, info os.FileInfo) (string, bool) {
+func windowsFileID128(h syscall.Handle) (string, bool) {
 	if procGetFileInfoByHandleEx.Find() != nil {
 		return "", false
 	}
@@ -101,10 +121,10 @@ func windowsFileID128(h syscall.Handle, info os.FileInfo) (string, bool) {
 	if r1 == 0 || !isValidWinFileID128(idInfo.FileID) {
 		return "", false
 	}
-	return fmt.Sprintf("winid128:%016x:%x:%o", idInfo.VolumeSerialNumber, idInfo.FileID, info.Mode().Perm()), true
+	return fmt.Sprintf("winid128:%016x:%x", idInfo.VolumeSerialNumber, idInfo.FileID), true
 }
 
-func windowsFileID64(h syscall.Handle, info os.FileInfo) (string, bool) {
+func windowsFileID64(h syscall.Handle) (string, bool) {
 	var data syscall.ByHandleFileInformation
 	if err := syscall.GetFileInformationByHandle(h, &data); err != nil {
 		return "", false
@@ -112,7 +132,7 @@ func windowsFileID64(h syscall.Handle, info os.FileInfo) (string, bool) {
 	if (data.FileIndexHigh == 0 && data.FileIndexLow == 0) || (data.FileIndexHigh == 0xffffffff && data.FileIndexLow == 0xffffffff) {
 		return "", false
 	}
-	return fmt.Sprintf("winid:%x:%x:%x:%o", data.VolumeSerialNumber, data.FileIndexHigh, data.FileIndexLow, info.Mode().Perm()), true
+	return fmt.Sprintf("winid64:%x:%x:%x", data.VolumeSerialNumber, data.FileIndexHigh, data.FileIndexLow), true
 }
 
 func windowsKernelDirIdentity(path string, info os.FileInfo) (string, bool) {
@@ -127,13 +147,13 @@ func windowsKernelDirIdentity(path string, info os.FileInfo) (string, bool) {
 	if !isNTFS && !isReFS {
 		return "", false
 	}
-	if id, ok := windowsFileID128(h, info); ok {
+	if id, ok := windowsFileID128(h); ok {
 		return id, true
 	}
 	if !isNTFS {
 		return "", false
 	}
-	return windowsFileID64(h, info)
+	return windowsFileID64(h)
 }
 
 func windowsMatchKernelDirIdentity(path string, info os.FileInfo, expected string) bool {
@@ -143,12 +163,22 @@ func windowsMatchKernelDirIdentity(path string, info os.FileInfo, expected strin
 	}
 	defer syscall.CloseHandle(h)
 	if strings.HasPrefix(expected, "winid128:") {
-		id, ok := windowsFileID128(h, info)
-		return ok && id == expected
+		id, ok := windowsFileID128(h)
+		if !ok {
+			return false
+		}
+		return expected == id || strings.HasPrefix(expected, id+":")
 	}
-	if strings.HasPrefix(expected, "winid:") {
-		id, ok := windowsFileID64(h, info)
-		return ok && id == expected
+	if strings.HasPrefix(expected, "winid64:") || strings.HasPrefix(expected, "winid:") {
+		id, ok := windowsFileID64(h)
+		if !ok {
+			return false
+		}
+		if strings.HasPrefix(expected, "winid64:") {
+			return expected == id || strings.HasPrefix(expected, id+":")
+		}
+		legacyPrefix := "winid:" + strings.TrimPrefix(id, "winid64:")
+		return expected == legacyPrefix || strings.HasPrefix(expected, legacyPrefix+":")
 	}
 	return false
 }
