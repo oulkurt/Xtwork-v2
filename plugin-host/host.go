@@ -1753,6 +1753,9 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	if fpErr != nil {
 		return nil, failure(protocol.CodeInternalError, "install_tx_failed")
 	}
+	if beforeStageIdentityHook != nil {
+		beforeStageIdentityHook(stagingDir)
+	}
 	stagedID, idErr := dirIdentity(stagingDir)
 	if idErr != nil || !strings.HasPrefix(stagedID, "tok:") {
 		return nil, failure(protocol.CodeInternalError, "install_tx_failed")
@@ -1775,7 +1778,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	}
 	cleanupStaging = false
 	if syncDir(h.installedDir) != nil {
-		if removePluginDirAtomic(h.installedDir, targetDir, opID) == nil {
+		if removeVerifiedPluginDirAtomic(h.installedDir, targetDir, opID, stagedFP, stagedID, true) == nil {
 			_ = removeLifecycleTx(h.dataDir, opID)
 		}
 		return nil, failure(protocol.CodeInternalError, "install_move_failed")
@@ -1805,7 +1808,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 			h.registry.CommittedCleanups = prevCommittedCleanups
 			h.registry.PendingCleanups = prevPendingCleanups
 			h.mu.Unlock()
-			if removePluginDirAtomic(h.installedDir, targetDir, opID) == nil {
+			if removeVerifiedPluginDirAtomic(h.installedDir, targetDir, opID, stagedFP, stagedID, true) == nil {
 				_ = removeLifecycleTx(h.dataDir, opID)
 			}
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
@@ -1840,7 +1843,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 
 	entry, err := h.buildFunctionalEntry(os.DirFS(targetDir), targetDir, "local", params.SourceDir, 1, enabled, granted, "", manifest)
 	if err != nil {
-		if removePluginDirAtomic(h.installedDir, targetDir, opID) == nil {
+		if removeVerifiedPluginDirAtomic(h.installedDir, targetDir, opID, stagedFP, stagedID, true) == nil {
 			_ = removeLifecycleTx(h.dataDir, opID)
 		}
 		return nil, diagnosticWireError(err)
@@ -1869,7 +1872,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		h.registry.PendingCleanups = prevPendingCleanups
 		h.rebuildCatalogLocked()
 		h.mu.Unlock()
-		if removePluginDirAtomic(h.installedDir, targetDir, opID) == nil {
+		if removeVerifiedPluginDirAtomic(h.installedDir, targetDir, opID, stagedFP, stagedID, true) == nil {
 			_ = removeLifecycleTx(h.dataDir, opID)
 		}
 		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
@@ -1962,6 +1965,9 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		stagedFP, fpErr := hashDir(stagingDir)
 		if fpErr != nil {
 			return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
+		}
+		if beforeStageIdentityHook != nil {
+			beforeStageIdentityHook(stagingDir)
 		}
 		stagedID, idErr := dirIdentity(stagingDir)
 		if idErr != nil || !strings.HasPrefix(stagedID, "tok:") {
@@ -2146,6 +2152,9 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	stagedFP, fpErr := hashDir(stagingDir)
 	if fpErr != nil {
 		return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
+	}
+	if beforeStageIdentityHook != nil {
+		beforeStageIdentityHook(stagingDir)
 	}
 	stagedID, idErr := dirIdentity(stagingDir)
 	if idErr != nil || !strings.HasPrefix(stagedID, "tok:") {

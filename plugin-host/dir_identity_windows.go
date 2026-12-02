@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,7 +10,11 @@ import (
 	"unsafe"
 )
 
-const winFileIDInfoClass = 18
+const (
+	winFileIDInfoClass         = 18
+	winMovefileReplaceExisting = 0x1
+	winMovefileWriteThrough    = 0x8
+)
 
 type winFileIDInfo struct {
 	VolumeSerialNumber uint64
@@ -20,12 +25,16 @@ var (
 	winKernel32                = syscall.NewLazyDLL("kernel32.dll")
 	procGetVolumeInfoByHandleW = winKernel32.NewProc("GetVolumeInformationByHandleW")
 	procGetFileInfoByHandleEx  = winKernel32.NewProc("GetFileInformationByHandleEx")
+	procMoveFileExW            = winKernel32.NewProc("MoveFileExW")
+	errWinKernelIDUnavailable  = errors.New("windows kernel directory identity unavailable")
 )
 
 func init() {
 	platformKernelDirIdentity = windowsKernelDirIdentity
 	platformMatchKernelDirID = windowsMatchKernelDirIdentity
 	platformVolumeFSName = windowsPathFSName
+	platformReplaceFileDurable = windowsReplaceFileDurable
+	platformSyncFileDurable = windowsSyncFileDurable
 }
 
 func windowsExtendedPath(path string) string {
@@ -78,12 +87,85 @@ func openWindowsDirHandle(path string) (syscall.Handle, error) {
 	return openWindowsDirHandleRaw(windowsExtendedPath(path))
 }
 
-func windowsVolumeFSName(h syscall.Handle) string {
-	if procGetVolumeInfoByHandleW.Find() != nil {
-		return ""
+func openWindowsFileWriteHandleRaw(path string) (syscall.Handle, error) {
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	return syscall.CreateFile(
+		p,
+		syscall.GENERIC_WRITE,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil,
+		syscall.OPEN_EXISTING,
+		syscall.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+}
+
+func windowsMoveFileWriteThroughRaw(src, dst string) error {
+	if err := procMoveFileExW.Find(); err != nil {
+		return err
+	}
+	from, err := syscall.UTF16PtrFromString(src)
+	if err != nil {
+		return err
+	}
+	to, err := syscall.UTF16PtrFromString(dst)
+	if err != nil {
+		return err
+	}
+	r1, _, e1 := procMoveFileExW.Call(
+		uintptr(unsafe.Pointer(from)),
+		uintptr(unsafe.Pointer(to)),
+		uintptr(winMovefileReplaceExisting|winMovefileWriteThrough),
+	)
+	if r1 == 0 {
+		if e1 != nil && e1 != syscall.Errno(0) {
+			return e1
+		}
+		return syscall.EINVAL
+	}
+	return nil
+}
+
+func windowsReplaceFileDurable(src, dst string) error {
+	if len(src) < 248 && len(dst) < 248 {
+		if err := windowsMoveFileWriteThroughRaw(src, dst); err == nil {
+			return nil
+		}
+	}
+	return windowsMoveFileWriteThroughRaw(windowsExtendedPath(src), windowsExtendedPath(dst))
+}
+
+func windowsSyncFileDurable(path string) error {
+	var h syscall.Handle
+	var err error
+	if len(path) < 248 {
+		h, err = openWindowsFileWriteHandleRaw(path)
+	} else {
+		err = syscall.ENAMETOOLONG
+	}
+	if err != nil {
+		h, err = openWindowsFileWriteHandleRaw(windowsExtendedPath(path))
+		if err != nil {
+			return err
+		}
+	}
+	flushErr := syscall.FlushFileBuffers(h)
+	closeErr := syscall.CloseHandle(h)
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
+}
+
+func windowsVolumeFSNameErr(h syscall.Handle) (string, error) {
+	if err := procGetVolumeInfoByHandleW.Find(); err != nil {
+		return "", err
 	}
 	var fsNameBuf [64]uint16
-	r1, _, _ := procGetVolumeInfoByHandleW.Call(
+	r1, _, e1 := procGetVolumeInfoByHandleW.Call(
 		uintptr(h),
 		0,
 		0,
@@ -94,9 +176,16 @@ func windowsVolumeFSName(h syscall.Handle) string {
 		uintptr(len(fsNameBuf)),
 	)
 	if r1 == 0 {
-		return ""
+		if e1 != nil && e1 != syscall.Errno(0) {
+			return "", e1
+		}
+		return "", errWinKernelIDUnavailable
 	}
-	return syscall.UTF16ToString(fsNameBuf[:])
+	name := syscall.UTF16ToString(fsNameBuf[:])
+	if name == "" {
+		return "", errWinKernelIDUnavailable
+	}
+	return name, nil
 }
 
 func windowsPathFSName(path string) string {
@@ -105,7 +194,11 @@ func windowsPathFSName(path string) string {
 		return ""
 	}
 	defer syscall.CloseHandle(h)
-	return windowsVolumeFSName(h)
+	name, err := windowsVolumeFSNameErr(h)
+	if err != nil {
+		return ""
+	}
+	return name
 }
 
 func isValidWinFileID128(id [16]byte) bool {
@@ -122,78 +215,107 @@ func isValidWinFileID128(id [16]byte) bool {
 	return !allZero && !allOnes
 }
 
-func windowsFileID128(h syscall.Handle) (string, bool) {
-	if procGetFileInfoByHandleEx.Find() != nil {
-		return "", false
+func windowsFileID128Err(h syscall.Handle) (string, bool, error) {
+	if err := procGetFileInfoByHandleEx.Find(); err != nil {
+		return "", false, err
 	}
 	var idInfo winFileIDInfo
-	r1, _, _ := procGetFileInfoByHandleEx.Call(
+	r1, _, e1 := procGetFileInfoByHandleEx.Call(
 		uintptr(h),
 		uintptr(winFileIDInfoClass),
 		uintptr(unsafe.Pointer(&idInfo)),
 		uintptr(unsafe.Sizeof(idInfo)),
 	)
-	if r1 == 0 || !isValidWinFileID128(idInfo.FileID) {
-		return "", false
+	if r1 == 0 {
+		if e1 != nil && e1 != syscall.Errno(0) {
+			return "", false, e1
+		}
+		return "", false, errWinKernelIDUnavailable
 	}
-	return fmt.Sprintf("winid128:%016x:%x", idInfo.VolumeSerialNumber, idInfo.FileID), true
+	if !isValidWinFileID128(idInfo.FileID) {
+		return "", false, errWinKernelIDUnavailable
+	}
+	return fmt.Sprintf("winid128:%016x:%x", idInfo.VolumeSerialNumber, idInfo.FileID), true, nil
 }
 
-func windowsFileID64(h syscall.Handle) (string, bool) {
+func windowsFileID64Err(h syscall.Handle) (string, bool, error) {
 	var data syscall.ByHandleFileInformation
 	if err := syscall.GetFileInformationByHandle(h, &data); err != nil {
-		return "", false
+		return "", false, err
 	}
 	if (data.FileIndexHigh == 0 && data.FileIndexLow == 0) || (data.FileIndexHigh == 0xffffffff && data.FileIndexLow == 0xffffffff) {
-		return "", false
+		return "", false, errWinKernelIDUnavailable
 	}
-	return fmt.Sprintf("winid64:%x:%x:%x", data.VolumeSerialNumber, data.FileIndexHigh, data.FileIndexLow), true
+	return fmt.Sprintf("winid64:%x:%x:%x", data.VolumeSerialNumber, data.FileIndexHigh, data.FileIndexLow), true, nil
 }
 
-func windowsKernelDirIdentity(path string, info os.FileInfo) (string, bool) {
+func windowsKernelDirIdentity(path string, info os.FileInfo) (string, bool, error) {
 	h, err := openWindowsDirHandle(path)
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
 	defer syscall.CloseHandle(h)
-	fsName := windowsVolumeFSName(h)
+	fsName, err := windowsVolumeFSNameErr(h)
+	if err != nil {
+		return "", false, err
+	}
 	isNTFS := strings.EqualFold(fsName, "NTFS")
 	isReFS := strings.EqualFold(fsName, "ReFS")
 	if !isNTFS && !isReFS {
-		return "", false
+		return "", false, nil
 	}
-	if id, ok := windowsFileID128(h); ok {
-		return id, true
+	if id, ok, idErr := windowsFileID128Err(h); ok {
+		return id, true, nil
+	} else if !isNTFS {
+		if idErr != nil {
+			return "", false, idErr
+		}
+		return "", false, errWinKernelIDUnavailable
 	}
-	if !isNTFS {
-		return "", false
-	}
-	return windowsFileID64(h)
+	return windowsFileID64Err(h)
 }
 
-func windowsMatchKernelDirIdentity(path string, info os.FileInfo, expected string) bool {
+func windowsMatchKernelDirIdentity(path string, info os.FileInfo, expected string) (bool, error) {
 	h, err := openWindowsDirHandle(path)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer syscall.CloseHandle(h)
+	fsName, err := windowsVolumeFSNameErr(h)
+	if err != nil {
+		return false, err
+	}
+	isNTFS := strings.EqualFold(fsName, "NTFS")
+	isReFS := strings.EqualFold(fsName, "ReFS")
+	if !isNTFS && !isReFS {
+		return false, nil
+	}
 	if strings.HasPrefix(expected, "winid128:") {
-		id, ok := windowsFileID128(h)
+		id, ok, idErr := windowsFileID128Err(h)
 		if !ok {
-			return false
+			if idErr != nil {
+				return false, idErr
+			}
+			return false, errWinKernelIDUnavailable
 		}
-		return expected == id || strings.HasPrefix(expected, id+":")
+		return expected == id || strings.HasPrefix(expected, id+":"), nil
 	}
 	if strings.HasPrefix(expected, "winid64:") || strings.HasPrefix(expected, "winid:") {
-		id, ok := windowsFileID64(h)
+		if !isNTFS {
+			return false, nil
+		}
+		id, ok, idErr := windowsFileID64Err(h)
 		if !ok {
-			return false
+			if idErr != nil {
+				return false, idErr
+			}
+			return false, errWinKernelIDUnavailable
 		}
 		if strings.HasPrefix(expected, "winid64:") {
-			return expected == id || strings.HasPrefix(expected, id+":")
+			return expected == id || strings.HasPrefix(expected, id+":"), nil
 		}
 		legacyPrefix := "winid:" + strings.TrimPrefix(id, "winid64:")
-		return expected == legacyPrefix || strings.HasPrefix(expected, legacyPrefix+":")
+		return expected == legacyPrefix || strings.HasPrefix(expected, legacyPrefix+":"), nil
 	}
-	return false
+	return false, nil
 }

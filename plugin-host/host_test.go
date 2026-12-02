@@ -5127,8 +5127,9 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		cmOp := newOpID()
 		if err := writeLifecycleTx(cmData, lifecycleTx{
-			OpID:              newOpID(),
+			OpID:              cmOp,
 			Kind:              "reload",
 			PluginID:          "r30copymarker",
 			TargetDir:         cmTarget,
@@ -5149,10 +5150,47 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if !cmLoaded {
 			t.Fatal("expected user-restored full copy carrying .xtwork-stage-id preserved on composite kernel-ID volume")
 		}
+		if _, statErr := os.Lstat(lifecycleTxPath(cmData, cmOp)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected stale WAL removed when target is a different-kernel-ID copy, statErr=%v", statErr)
+		}
+		if _, statErr := os.Lstat(filepath.Join(cmTarget, stageIdentityFile)); statErr != nil {
+			t.Fatalf("expected copied directory marker preserved after startup, err=%v", statErr)
+		}
 
 		clearStageIdentity(cmTarget, cmOrigID)
 		if _, statErr := os.Lstat(filepath.Join(cmTarget, stageIdentityFile)); statErr != nil {
 			t.Fatalf("expected clearStageIdentity NOT to remove marker from copied directory with different kernel ID, err=%v", statErr)
+		}
+
+		if runtime.GOOS == "windows" && expectComposite {
+			lpBase := t.TempDir()
+			for len(lpBase) < 250 {
+				lpBase = filepath.Join(lpBase, strings.Repeat("d", 40))
+			}
+			if err := os.MkdirAll(lpBase, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			lpDirA := filepath.Join(lpBase, "plugin-long-a")
+			lpDirB := filepath.Join(lpBase, "plugin-long-b")
+			if len(lpDirA) < 248 || len(lpDirB) < 248 {
+				t.Fatalf("expected long Windows paths >= 248 chars, got lenA=%d lenB=%d", len(lpDirA), len(lpDirB))
+			}
+			if err := os.MkdirAll(lpDirA, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writeStageIdentity(lpDirA); err != nil {
+				t.Fatal(err)
+			}
+			lpID, err := dirIdentity(lpDirA)
+			if err != nil || !strings.HasPrefix(lpID, "tok:") || !strings.Contains(lpID, "@winid") {
+				t.Fatalf("expected Windows long-path composite dirIdentity, got=%q err=%v", lpID, err)
+			}
+			if err := os.Rename(lpDirA, lpDirB); err != nil {
+				t.Fatal(err)
+			}
+			if !sameStagedIdentity(lpDirB, lpID) {
+				t.Fatalf("expected Windows long-path composite identity to match after rename, id=%q", lpID)
+			}
 		}
 
 		ltPlugins := t.TempDir()
@@ -5259,18 +5297,34 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(qDir, stageIdentityFile), []byte("not-a-valid-32-byte-hex-stage-token-payload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := plugins.Validate(os.DirFS(qDir)); err == nil {
-		t.Fatal("expected invalid/oversized .xtwork-stage-id NOT to be exempted from plugins.Validate quota")
+	hasDiagMsg := func(err error, want string) bool {
+		var diagErr *plugins.DiagnosticError
+		if !errors.As(err, &diagErr) {
+			return false
+		}
+		for _, d := range diagErr.Diagnostics {
+			if strings.Contains(d.Message, want) {
+				return true
+			}
+		}
+		return false
+	}
+	if _, err := plugins.Validate(os.DirFS(qDir)); !hasDiagMsg(err, "Plugin exceeds the 512 file limit.") {
+		t.Fatalf("expected 512 file limit diagnostic for invalid .xtwork-stage-id, err=%v", err)
 	}
 
 	qbDir := makeSrc("r32bytequota", "1.0.0", []string{})
 	qbBaseSize := int64(0)
-	if entries, err := os.ReadDir(qbDir); err == nil {
-		for _, entry := range entries {
-			if info, infoErr := entry.Info(); infoErr == nil {
-				qbBaseSize += info.Size()
-			}
+	qbEntries, err := os.ReadDir(qbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range qbEntries {
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			t.Fatal(infoErr)
 		}
+		qbBaseSize += info.Size()
 	}
 	padSize := (16 << 20) - qbBaseSize
 	if err := os.WriteFile(filepath.Join(qbDir, "pad.bin"), make([]byte, padSize), 0o600); err != nil {
@@ -5285,8 +5339,8 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(qbDir, stageIdentityFile), []byte(strings.Repeat("z", 32)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := plugins.Validate(os.DirFS(qbDir)); err == nil {
-		t.Fatal("expected 32-byte non-hex .xtwork-stage-id exceeding 16 MiB byte quota to fail plugins.Validate")
+	if _, err := plugins.Validate(os.DirFS(qbDir)); !hasDiagMsg(err, "Plugin exceeds the 16 MiB limit.") {
+		t.Fatalf("expected 16 MiB limit diagnostic for 32-byte non-hex .xtwork-stage-id, err=%v", err)
 	}
 
 	if runtime.GOOS != "windows" {
@@ -5454,6 +5508,81 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 			t.Fatalf("expected WAL removed once uncommitted reload rolled back, statErr=%v", statErr)
 		}
 
+		uiPlugins := t.TempDir()
+		uiData := t.TempDir()
+		uiInstalled := filepath.Join(uiData, "installed")
+		if err := os.MkdirAll(uiInstalled, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		uiSrc := makeSrc("r34unreadableinst", "1.0.0", []string{})
+		uiTarget := filepath.Join(uiInstalled, "r34unreadableinst")
+		if err := os.Rename(uiSrc, uiTarget); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writeStageIdentity(uiTarget); err != nil {
+			t.Fatal(err)
+		}
+		uiID, err := dirIdentity(uiTarget)
+		if err != nil || !strings.Contains(uiID, "@") {
+			t.Fatalf("expected composite dirIdentity for r34unreadableinst, got=%q err=%v", uiID, err)
+		}
+		uiFP, err := hashDir(uiTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uiOp := newOpID()
+		if err := writeLifecycleTx(uiData, lifecycleTx{
+			OpID:              uiOp,
+			Kind:              "install",
+			PluginID:          "r34unreadableinst",
+			TargetDir:         uiTarget,
+			StagedFingerprint: uiFP,
+			StagedIdentity:    uiID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		uiMarkerPath := filepath.Join(uiTarget, stageIdentityFile)
+		if err := os.Chmod(uiMarkerPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(uiMarkerPath, 0o600)
+		})
+		if _, readErr := os.ReadFile(uiMarkerPath); readErr == nil {
+			t.Fatal("expected reading chmod 0o000 install .xtwork-stage-id to fail")
+		}
+		uih, err := newHost(uiPlugins, uiData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		uih.mu.Lock()
+		uiLoaded := uih.findFunctionalLocked("r34unreadableinst") != nil
+		uih.mu.Unlock()
+		uih.close()
+		if uiLoaded {
+			t.Fatal("expected uncommitted install with unreadable .xtwork-stage-id NOT to load")
+		}
+		if _, statErr := os.Lstat(uiTarget); statErr != nil {
+			t.Fatalf("expected install target retained when .xtwork-stage-id is unreadable, err=%v", statErr)
+		}
+		if _, statErr := os.Lstat(lifecycleTxPath(uiData, uiOp)); statErr != nil {
+			t.Fatalf("expected install WAL retained when .xtwork-stage-id is unreadable, err=%v", statErr)
+		}
+		if err := os.Chmod(uiMarkerPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		uih2, err := newHost(uiPlugins, uiData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer uih2.close()
+		if _, statErr := os.Lstat(uiTarget); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected uncommitted install target removed once .xtwork-stage-id is readable, statErr=%v", statErr)
+		}
+		if _, statErr := os.Lstat(lifecycleTxPath(uiData, uiOp)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected install WAL removed once rolled back, statErr=%v", statErr)
+		}
+
 		wsPlugins := t.TempDir()
 		wsData := t.TempDir()
 		wsInstalled := filepath.Join(wsData, "installed")
@@ -5462,6 +5591,10 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		}
 		wsStaging := filepath.Join(wsInstalled, ".staging-keep-on-wal-err")
 		if err := os.MkdirAll(wsStaging, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wsDataTmp := filepath.Join(wsData, ".lifecycle-tmp-keep-on-wal-err")
+		if err := os.WriteFile(wsDataTmp, []byte("tmp"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		wsOp := newOpID()
@@ -5488,6 +5621,476 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if _, statErr := os.Lstat(wsStaging); statErr != nil {
 			t.Fatalf("expected .staging-* preserved when walScanFailed is true, err=%v", statErr)
 		}
+		if _, statErr := os.Lstat(wsDataTmp); statErr != nil {
+			t.Fatalf("expected dataDir .lifecycle-tmp-* preserved when walScanFailed is true, err=%v", statErr)
+		}
+		if err := os.Chmod(wsWal, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wsh2, err := newHost(wsPlugins, wsData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wsh2.close()
+		if _, statErr := os.Lstat(wsStaging); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected .staging-* swept after WAL readability returns, statErr=%v", statErr)
+		}
+		if _, statErr := os.Lstat(wsDataTmp); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected dataDir .lifecycle-tmp-* swept after WAL readability returns, statErr=%v", statErr)
+		}
+	}
+
+	makeAppSrc := func(id, version string) string {
+		dir := t.TempDir()
+		manifest := fmt.Sprintf(`{
+			"api": 2,
+			"id": %q,
+			"name": %q,
+			"version": %q,
+			"kind": "appearance",
+			"description": "Round 34 appearance plugin",
+			"icon": "palette",
+			"contributes": {
+				"theme": {
+					"id": %q,
+					"tokens": { "background": "#101010", "foreground": "#f7f7f7" }
+				}
+			}
+		}`, id, "App "+version, version, id+"-theme")
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	if expectComposite {
+		tgPlugins := t.TempDir()
+		tgData := t.TempDir()
+		tgh, err := newHost(tgPlugins, tgData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tgh.close()
+
+		countWals := func(dir string) int {
+			entries, readErr := os.ReadDir(dir)
+			if readErr != nil {
+				return 0
+			}
+			n := 0
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".lifecycle-tx-") && strings.HasSuffix(e.Name(), ".json") {
+					n++
+				}
+			}
+			return n
+		}
+
+		var bareKernelIDSeen string
+		beforeStageIdentityHook = func(stagingDir string) {
+			_ = os.Remove(filepath.Join(stagingDir, stageIdentityFile))
+			bareKernelIDSeen, _ = dirIdentity(stagingDir)
+		}
+		t.Cleanup(func() {
+			beforeStageIdentityHook = nil
+		})
+
+		tgInstSrc := makeSrc("r34tokinst", "1.0.0", []string{})
+		if _, perr := tgh.installPlugin(installParams{SourceDir: tgInstSrc}); perr == nil || perr.Details["reason"] != "install_tx_failed" {
+			t.Fatalf("expected installPlugin to reject missing .xtwork-stage-id with install_tx_failed, got=%+v", perr)
+		}
+		if bareKernelIDSeen == "" || strings.HasPrefix(bareKernelIDSeen, "tok:") {
+			t.Fatalf("expected bare non-empty kernel ID when marker removed on kernel-ID volume, got=%q", bareKernelIDSeen)
+		}
+		if countWals(tgData) != 0 {
+			t.Fatalf("expected zero WAL files written on tok: guard rejection, got=%d", countWals(tgData))
+		}
+		if _, statErr := os.Lstat(filepath.Join(tgData, "installed", "r34tokinst")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected install target not created when tok: guard rejects, statErr=%v", statErr)
+		}
+
+		beforeStageIdentityHook = nil
+		tgFuncV1 := makeSrc("r34tokfunc", "1.0.0", []string{})
+		if _, perr := tgh.installPlugin(installParams{SourceDir: tgFuncV1}); perr != nil {
+			t.Fatalf("install functional plugin failed: %+v", perr)
+		}
+		tgAppV1 := makeAppSrc("r34tokapp", "1.0.0")
+		if _, perr := tgh.installPlugin(installParams{SourceDir: tgAppV1}); perr != nil {
+			t.Fatalf("install appearance plugin failed: %+v", perr)
+		}
+
+		beforeStageIdentityHook = func(stagingDir string) {
+			_ = os.Remove(filepath.Join(stagingDir, stageIdentityFile))
+			bareKernelIDSeen, _ = dirIdentity(stagingDir)
+		}
+		bareKernelIDSeen = ""
+		tgFuncV2 := makeSrc("r34tokfunc", "2.0.0", []string{})
+		if _, perr := tgh.reloadPlugin(reloadParams{PluginID: "r34tokfunc", SourceDir: tgFuncV2}); perr == nil || perr.Details["reason"] != "reload_tx_failed" {
+			t.Fatalf("expected functional reloadPlugin to reject missing .xtwork-stage-id with reload_tx_failed, got=%+v", perr)
+		}
+		if bareKernelIDSeen == "" || strings.HasPrefix(bareKernelIDSeen, "tok:") {
+			t.Fatalf("expected bare kernel ID on functional reload hook, got=%q", bareKernelIDSeen)
+		}
+		if countWals(tgData) != 0 {
+			t.Fatalf("expected zero WAL files written after rejected functional reload, got=%d", countWals(tgData))
+		}
+		if raw, readErr := os.ReadFile(filepath.Join(tgData, "installed", "r34tokfunc", "plugin.json")); readErr != nil || !strings.Contains(string(raw), `"1.0.0"`) {
+			t.Fatalf("expected original functional plugin untouched after rejected reload, err=%v raw=%s", readErr, string(raw))
+		}
+
+		bareKernelIDSeen = ""
+		tgAppV2 := makeAppSrc("r34tokapp", "2.0.0")
+		if _, perr := tgh.reloadPlugin(reloadParams{PluginID: "r34tokapp", SourceDir: tgAppV2}); perr == nil || perr.Details["reason"] != "reload_tx_failed" {
+			t.Fatalf("expected appearance reloadPlugin to reject missing .xtwork-stage-id with reload_tx_failed, got=%+v", perr)
+		}
+		if bareKernelIDSeen == "" || strings.HasPrefix(bareKernelIDSeen, "tok:") {
+			t.Fatalf("expected bare kernel ID on appearance reload hook, got=%q", bareKernelIDSeen)
+		}
+		if countWals(tgData) != 0 {
+			t.Fatalf("expected zero WAL files written after rejected appearance reload, got=%d", countWals(tgData))
+		}
+		if raw, readErr := os.ReadFile(filepath.Join(tgData, "installed", "r34tokapp", "plugin.json")); readErr != nil || !strings.Contains(string(raw), `"1.0.0"`) {
+			t.Fatalf("expected original appearance plugin untouched after rejected reload, err=%v raw=%s", readErr, string(raw))
+		}
+		beforeStageIdentityHook = nil
+
+		for _, tc := range []struct {
+			name       string
+			kind       string
+			withBackup bool
+		}{
+			{name: "r34missingrel", kind: "reload", withBackup: false},
+			{name: "r34missingbakrel", kind: "reload", withBackup: true},
+			{name: "r34missinginst", kind: "install", withBackup: false},
+		} {
+			mmPlugins := t.TempDir()
+			mmData := t.TempDir()
+			mmInstalled := filepath.Join(mmData, "installed")
+			if err := os.MkdirAll(mmInstalled, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			mmSrc := makeSrc(tc.name, "2.0.0", []string{})
+			mmTarget := filepath.Join(mmInstalled, tc.name)
+			if err := os.Rename(mmSrc, mmTarget); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writeStageIdentity(mmTarget); err != nil {
+				t.Fatal(err)
+			}
+			mmID, err := dirIdentity(mmTarget)
+			if err != nil || !strings.Contains(mmID, "@") {
+				t.Fatalf("expected composite dirIdentity for %s, got=%q err=%v", tc.name, mmID, err)
+			}
+			mmFP, err := hashDir(mmTarget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(mmTarget, stageIdentityFile)); err != nil {
+				t.Fatal(err)
+			}
+			mmBackup := ""
+			if tc.withBackup {
+				mmBackupSrc := makeSrc(tc.name, "1.0.0", []string{})
+				mmBackup = filepath.Join(mmInstalled, ".backup-"+tc.name+".r34")
+				if err := os.Rename(mmBackupSrc, mmBackup); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.kind == "reload" {
+				if err := saveRegistry(mmData, registryFile{
+					Plugins: map[string]registryRecord{
+						tc.name: {
+							PluginID:            tc.name,
+							Source:              "local",
+							Enabled:             true,
+							Revision:            1,
+							GrantedCapabilities: []string{},
+						},
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mmOp := newOpID()
+			if err := writeLifecycleTx(mmData, lifecycleTx{
+				OpID:              mmOp,
+				Kind:              tc.kind,
+				PluginID:          tc.name,
+				TargetDir:         mmTarget,
+				BackupDir:         mmBackup,
+				StagedFingerprint: mmFP,
+				StagedIdentity:    mmID,
+				NoBackup:          tc.kind == "reload" && !tc.withBackup,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			mmh, err := newHost(mmPlugins, mmData, "", "UTC")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mmh.mu.Lock()
+			mmLoaded := mmh.findFunctionalLocked(tc.name) != nil
+			mmh.mu.Unlock()
+			mmh.close()
+			if mmLoaded {
+				t.Fatalf("expected %s with missing .xtwork-stage-id on matching kernel ID NOT to load", tc.name)
+			}
+			if _, statErr := os.Lstat(mmTarget); statErr != nil {
+				t.Fatalf("expected %s target retained when marker missing on matching kernel ID, err=%v", tc.name, statErr)
+			}
+			if _, statErr := os.Lstat(lifecycleTxPath(mmData, mmOp)); statErr != nil {
+				t.Fatalf("expected %s WAL retained when marker missing on matching kernel ID, err=%v", tc.name, statErr)
+			}
+		}
+
+		prevWinMatch := platformMatchKernelDirID
+		platformMatchKernelDirID = func(path string, info os.FileInfo, expected string) (bool, error) {
+			return false, errors.New("simulated windows file id query failure")
+		}
+		t.Cleanup(func() {
+			platformMatchKernelDirID = prevWinMatch
+		})
+		wfPlugins := t.TempDir()
+		wfData := t.TempDir()
+		wfInstalled := filepath.Join(wfData, "installed")
+		if err := os.MkdirAll(wfInstalled, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wfSrc := makeSrc("r34winiderr", "2.0.0", []string{})
+		wfTarget := filepath.Join(wfInstalled, "r34winiderr")
+		if err := os.Rename(wfSrc, wfTarget); err != nil {
+			t.Fatal(err)
+		}
+		wfTok, err := writeStageIdentity(wfTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wfFP, err := hashDir(wfTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := saveRegistry(wfData, registryFile{
+			Plugins: map[string]registryRecord{
+				"r34winiderr": {
+					PluginID:            "r34winiderr",
+					Source:              "local",
+					Enabled:             true,
+					Revision:            1,
+					GrantedCapabilities: []string{},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wfOp := newOpID()
+		if err := writeLifecycleTx(wfData, lifecycleTx{
+			OpID:              wfOp,
+			Kind:              "reload",
+			PluginID:          "r34winiderr",
+			TargetDir:         wfTarget,
+			StagedFingerprint: wfFP,
+			StagedIdentity:    wfTok + "@winid128:0000000000000001:0102030405060708090a0b0c0d0e0f10",
+			NoBackup:          true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wfh, err := newHost(wfPlugins, wfData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wfh.mu.Lock()
+		wfLoaded := wfh.findFunctionalLocked("r34winiderr") != nil
+		wfh.mu.Unlock()
+		wfh.close()
+		platformMatchKernelDirID = prevWinMatch
+		if wfLoaded {
+			t.Fatal("expected Windows kernel-ID query failure to fail closed and block loading")
+		}
+		if _, statErr := os.Lstat(wfTarget); statErr != nil {
+			t.Fatalf("expected target retained on Windows kernel-ID query failure, err=%v", statErr)
+		}
+		if _, statErr := os.Lstat(lifecycleTxPath(wfData, wfOp)); statErr != nil {
+			t.Fatalf("expected WAL retained on Windows kernel-ID query failure, err=%v", statErr)
+		}
+
+		for _, withBackup := range []bool{false, true} {
+			rcPlugins := t.TempDir()
+			rcData := t.TempDir()
+			rcInstalled := filepath.Join(rcData, "installed")
+			if err := os.MkdirAll(rcInstalled, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			rcIDName := "r34toctounobak"
+			if withBackup {
+				rcIDName = "r34toctoubak"
+			}
+			rcStaged := makeSrc(rcIDName, "2.0.0", []string{})
+			rcTarget := filepath.Join(rcInstalled, rcIDName)
+			if err := os.Rename(rcStaged, rcTarget); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writeStageIdentity(rcTarget); err != nil {
+				t.Fatal(err)
+			}
+			rcID, err := dirIdentity(rcTarget)
+			if err != nil || !strings.Contains(rcID, "@") {
+				t.Fatalf("expected composite dirIdentity for %s, got=%q err=%v", rcIDName, rcID, err)
+			}
+			rcFP, err := hashDir(rcTarget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rcUserCopy := makeSrc(rcIDName, "1.0.0", []string{})
+			if err := os.WriteFile(filepath.Join(rcUserCopy, "user-marker.txt"), []byte("restored-by-user"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rcBackup := ""
+			if withBackup {
+				rcBakSrc := makeSrc(rcIDName, "0.9.0", []string{})
+				rcBackup = filepath.Join(rcInstalled, ".backup-"+rcIDName+".r34")
+				if err := os.Rename(rcBakSrc, rcBackup); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := saveRegistry(rcData, registryFile{
+				Plugins: map[string]registryRecord{
+					rcIDName: {
+						PluginID:            rcIDName,
+						Source:              "local",
+						Enabled:             true,
+						Revision:            1,
+						GrantedCapabilities: []string{},
+					},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			rcOp := newOpID()
+			if err := writeLifecycleTx(rcData, lifecycleTx{
+				OpID:              rcOp,
+				Kind:              "reload",
+				PluginID:          rcIDName,
+				TargetDir:         rcTarget,
+				BackupDir:         rcBackup,
+				StagedFingerprint: rcFP,
+				StagedIdentity:    rcID,
+				NoBackup:          !withBackup,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			swapped := false
+			beforeVerifiedMoveHook = func(dir string) {
+				if swapped || dir != rcTarget {
+					return
+				}
+				swapped = true
+				_ = os.Rename(rcTarget, filepath.Join(rcInstalled, ".aside-"+rcIDName))
+				_ = os.Rename(rcUserCopy, rcTarget)
+			}
+			t.Cleanup(func() {
+				beforeVerifiedMoveHook = nil
+			})
+			rch, err := newHost(rcPlugins, rcData, "", "UTC")
+			beforeVerifiedMoveHook = nil
+			if err != nil {
+				t.Fatal(err)
+			}
+			rch.close()
+			if !swapped {
+				t.Fatalf("expected beforeVerifiedMoveHook to fire for %s", rcIDName)
+			}
+			rawUser, readErr := os.ReadFile(filepath.Join(rcTarget, "user-marker.txt"))
+			if readErr != nil || string(rawUser) != "restored-by-user" {
+				t.Fatalf("expected TOCTOU swapped user directory preserved and restored to %s, err=%v content=%q", rcTarget, readErr, string(rawUser))
+			}
+			if _, statErr := os.Lstat(lifecycleTxPath(rcData, rcOp)); statErr != nil {
+				t.Fatalf("expected WAL retained after TOCTOU mismatch for %s, err=%v", rcIDName, statErr)
+			}
+		}
+	}
+
+	cwPlugins := t.TempDir()
+	cwData := t.TempDir()
+	cwInstalled := filepath.Join(cwData, "installed")
+	if err := os.MkdirAll(cwInstalled, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cwSrc := makeSrc("r34corruptwal", "1.0.0", []string{})
+	cwTarget := filepath.Join(cwInstalled, "r34corruptwal")
+	if err := os.Rename(cwSrc, cwTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRegistry(cwData, registryFile{
+		Plugins: map[string]registryRecord{
+			"r34corruptwal": {
+				PluginID:            "r34corruptwal",
+				Source:              "local",
+				Enabled:             true,
+				Revision:            1,
+				GrantedCapabilities: []string{},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cwStaging := filepath.Join(cwInstalled, ".staging-keep-corrupt")
+	if err := os.MkdirAll(cwStaging, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cwTmp := filepath.Join(cwData, ".lifecycle-tmp-keep-corrupt")
+	if err := os.WriteFile(cwTmp, []byte("tmp"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lifecycleTxPath(cwData, "corrupt-r34"), []byte(`{"opId":"corrupt`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, findErr := findPendingPluginTxs(cwData, "r34corruptwal", ""); findErr == nil {
+		t.Fatal("expected findPendingPluginTxs to fail closed on corrupt/truncated WAL")
+	}
+	cwh, err := newHost(cwPlugins, cwData, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cwh.close()
+	cwh.mu.Lock()
+	cwLoaded := cwh.findFunctionalLocked("r34corruptwal") != nil
+	cwh.mu.Unlock()
+	if cwLoaded {
+		t.Fatal("expected corrupt WAL to trigger walScanFailed and skip loading local plugins")
+	}
+	if _, statErr := os.Lstat(cwStaging); statErr != nil {
+		t.Fatalf("expected .staging-* preserved on corrupt WAL, err=%v", statErr)
+	}
+	if _, statErr := os.Lstat(cwTmp); statErr != nil {
+		t.Fatalf("expected .lifecycle-tmp-* preserved on corrupt WAL, err=%v", statErr)
+	}
+	cwNewSrc := makeSrc("r34corruptinst", "1.0.0", []string{})
+	if _, perr := cwh.installPlugin(installParams{SourceDir: cwNewSrc}); perr == nil || perr.Details["reason"] != "install_tx_failed" {
+		t.Fatalf("expected installPlugin blocked by corrupt WAL with install_tx_failed, got=%+v", perr)
+	}
+
+	sbDir := t.TempDir()
+	sbSrc := filepath.Join(sbDir, "big.bin")
+	sbDst := filepath.Join(sbDir, "out.bin")
+	if err := os.WriteFile(sbSrc, make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if written, copyErr := copyRegularFile(sbSrc, sbDst, 512); !errors.Is(copyErr, errStageSizeExceeded) || written != 513 {
+		t.Fatalf("expected copyRegularFile to enforce remaining budget and stop at 513 bytes, written=%d err=%v", written, copyErr)
+	}
+	sbPkg := makeSrc("r34stagebudget", "1.0.0", []string{})
+	if err := os.WriteFile(filepath.Join(sbPkg, "a.bin"), make([]byte, 9<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sbPkg, "b.bin"), make([]byte, 9<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sbInst := t.TempDir()
+	if _, _, sbErr := stageAndValidatePlugin(sbPkg, sbInst); sbErr == nil || sbErr.Code != protocol.CodePluginManifestInvalid {
+		t.Fatalf("expected cumulative >16 MiB staging package rejected with CodePluginManifestInvalid, got=%+v", sbErr)
+	}
+	if entries, err := os.ReadDir(sbInst); err != nil || len(entries) != 0 {
+		t.Fatalf("expected failed staging directory cleaned up, entries=%d err=%v", len(entries), err)
 	}
 }
 
