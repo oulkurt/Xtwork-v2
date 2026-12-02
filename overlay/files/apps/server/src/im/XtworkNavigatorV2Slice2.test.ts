@@ -4421,6 +4421,24 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           expect(distinctSigmaAlpha.id).not.toBe("inq-r14-dup-1");
           expect(distinctSigmaAlpha.id).not.toBe("inq-r14-dup-2");
 
+          const preferredKeyedBeforeReject = yield* winInquiriesR14.createInquiry({
+            leaderId: defLeader.id,
+            threadId: "xtwork-leader-r14-win",
+            kind: "memory_guard",
+            title: "Confirm ςᾈ.md before rejecting retained card",
+            summary: "Must prefer keyed retained card while it is still pending",
+            payload: {
+              scope: "private",
+              note: "ςᾈ.md",
+              relativePath: "private/memory/ςᾈ.md",
+              previousSha256: "shaDup1",
+              nextSha256: "shaDup2",
+              proposedText: "dup2",
+            },
+            idempotencyKey: `memory_guard:${defLeader.id}:${normalizeMemoryGuardPathKey("private/memory/ςᾈ.md", "win32")}:shaDup1:shaDup2`,
+          });
+          expect(preferredKeyedBeforeReject.id).toBe("inq-r14-dup-1");
+
           const rejectFirstDup = yield* winInquiriesR14.decideInquiry({
             id: "inq-r14-dup-1",
             leaderId: defLeader.id,

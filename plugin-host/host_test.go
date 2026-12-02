@@ -2084,12 +2084,17 @@ func TestRound15LifecycleTxRecoveryReinstallCleanupAsyncTicksAndStoppedSnapshot(
 	if err := os.WriteFile(filepath.Join(reloadTarget, "worker.js"), []byte(`export const tools = { ping: async () => ({ v: 2 }) };`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	reloadFP, err := hashDir(reloadTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := writeLifecycleTx(dataDir, lifecycleTx{
-		OpID:      newOpID(),
-		Kind:      "reload",
-		PluginID:  "r15reload",
-		TargetDir: reloadTarget,
-		BackupDir: reloadBackup,
+		OpID:              newOpID(),
+		Kind:              "reload",
+		PluginID:          "r15reload",
+		TargetDir:         reloadTarget,
+		StagedFingerprint: reloadFP,
+		BackupDir:         reloadBackup,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2288,5 +2293,200 @@ func TestRound15LifecycleTxRecoveryReinstallCleanupAsyncTicksAndStoppedSnapshot(
 	}
 	if !fastFinishedWhileSlowRunning {
 		t.Fatalf("expected r15fast due on later tick to complete promptly while r15slow was still running")
+	}
+}
+
+func TestRound16WalSupersedeFingerprintCommittedOpsAndPreWalBackupUpgrade(t *testing.T) {
+	pluginsDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	makeSimpleSrc := func(id, version string) string {
+		dir := t.TempDir()
+		manifest := fmt.Sprintf(`{
+			"api": 2,
+			"id": %q,
+			"name": %q,
+			"version": %q,
+			"kind": "functional",
+			"description": "Round 16 test plugin",
+			"icon": "puzzle",
+			"worker": "worker.js",
+			"capabilities": ["storage"],
+			"contributes": {}
+		}`, id, "Plugin "+id, version)
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "worker.js"), []byte(`export const tools = {};`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	h, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []string{"r16retry", "r16blocker", "r16commit1", "r16prewalu", "r16prewalr"} {
+		src := makeSimpleSrc(id, "1.0.0")
+		params, _ := json.Marshal(map[string]any{"sourceDir": src, "approveCapabilities": true})
+		if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: params}); resp.Error != nil {
+			t.Fatalf("install %s failed: %+v", id, resp.Error)
+		}
+	}
+
+	retryTarget := filepath.Join(h.installedDir, "r16retry")
+	retryRem, err := beginDirectoryRemove(retryTarget, h.installedDir, "r16retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryOldOp := newOpID()
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:        retryOldOp,
+		Kind:        "uninstall",
+		PluginID:    "r16retry",
+		TargetDir:   retryRem.targetDir,
+		BackupDir:   retryRem.backupDir,
+		BackupTrash: retryRem.trashParent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(retryTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(retryTarget, "blocker.txt"), []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if retryRem.rollback() == nil {
+		t.Fatal("expected initial rollback for r16retry to fail behind blocker")
+	}
+	uninstallRetryParams, _ := json.Marshal(map[string]any{"pluginId": "r16retry", "deleteData": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallRetryParams}); resp.Error != nil {
+		t.Fatalf("retry uninstall r16retry failed: %+v", resp.Error)
+	}
+	if _, statErr := os.Stat(lifecycleTxPath(dataDir, retryOldOp)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected superseded WAL %s to be deleted after successful uninstall retry, err=%v", retryOldOp, statErr)
+	}
+
+	blockerTarget := filepath.Join(h.installedDir, "r16blocker")
+	blockerBackup := filepath.Join(h.installedDir, ".backup-r16blocker.simswap")
+	if err := os.Rename(blockerTarget, blockerBackup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(blockerTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blockerFile := filepath.Join(blockerTarget, "foreign.txt")
+	if err := os.WriteFile(blockerFile, []byte("foreign-user-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stagedV2Dir := makeSimpleSrc("r16blocker", "2.0.0")
+	stagedV2FP, err := hashDir(stagedV2Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockerOp := newOpID()
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:              blockerOp,
+		Kind:              "reload",
+		PluginID:          "r16blocker",
+		TargetDir:         blockerTarget,
+		StagedFingerprint: stagedV2FP,
+		BackupDir:         blockerBackup,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	commit1Target := filepath.Join(h.installedDir, "r16commit1")
+	commit1FP, err := hashDir(commit1Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leftoverInstallOp := newOpID()
+	if err := writeLifecycleTx(dataDir, lifecycleTx{
+		OpID:              leftoverInstallOp,
+		Kind:              "install",
+		PluginID:          "r16commit1",
+		TargetDir:         commit1Target,
+		StagedFingerprint: commit1FP,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.registry.CommittedOps = append(h.registry.CommittedOps, leftoverInstallOp)
+	h.registry.LastCommittedOp = leftoverInstallOp
+	if err := h.saveRegistryLocked(); err != nil {
+		h.mu.Unlock()
+		t.Fatal(err)
+	}
+	h.mu.Unlock()
+
+	otherSrc := makeSimpleSrc("r16commit2", "1.0.0")
+	installOtherParams, _ := json.Marshal(map[string]any{"sourceDir": otherSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installOtherParams}); resp.Error != nil {
+		t.Fatalf("install r16commit2 failed: %+v", resp.Error)
+	}
+
+	preWalUninstallData := filepath.Join(dataDir, "r16prewalu", "storage.json")
+	if err := os.MkdirAll(filepath.Dir(preWalUninstallData), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(preWalUninstallData, []byte(`{"prewal":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := beginDirectoryRemove(filepath.Join(h.installedDir, "r16prewalu"), h.installedDir, "r16prewalu"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := beginDirectoryRemove(filepath.Join(dataDir, "r16prewalu"), dataDir, "r16prewalu"); err != nil {
+		t.Fatal(err)
+	}
+	preWalReloadTarget := filepath.Join(h.installedDir, "r16prewalr")
+	preWalReloadBackup := filepath.Join(h.installedDir, ".backup-r16prewalr.legacy9009327")
+	if err := os.Rename(preWalReloadTarget, preWalReloadBackup); err != nil {
+		t.Fatal(err)
+	}
+
+	h.close()
+
+	reopened, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+
+	reopened.mu.Lock()
+	retryResurrected := reopened.findFunctionalLocked("r16retry") != nil
+	commit1Alive := reopened.findFunctionalLocked("r16commit1") != nil
+	preWalUninstallAlive := reopened.findFunctionalLocked("r16prewalu") != nil
+	preWalReloadAlive := reopened.findFunctionalLocked("r16prewalr") != nil
+	reopened.mu.Unlock()
+
+	if retryResurrected {
+		t.Fatal("expected superseded failed uninstall WAL NOT to resurrect r16retry after successful uninstall retry")
+	}
+	if _, statErr := os.Stat(retryTarget); !os.IsNotExist(statErr) {
+		t.Fatalf("expected r16retry directory to remain absent after restart, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(blockerFile); statErr != nil {
+		t.Fatalf("expected foreign blocker file to be preserved on reload recovery, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(blockerBackup, "plugin.json")); statErr != nil {
+		t.Fatalf("expected original V1 backup to be preserved when blocker mismatches fingerprint, err=%v", statErr)
+	}
+	if !commit1Alive {
+		t.Fatal("expected committed install r16commit1 to survive restart even when leftover WAL outlived LastCommittedOp")
+	}
+	if _, statErr := os.Stat(lifecycleTxPath(dataDir, leftoverInstallOp)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected leftover committed install WAL to be cleaned on restart, err=%v", statErr)
+	}
+	if !preWalUninstallAlive {
+		t.Fatal("expected pre-WAL .uninstall-* backup for registered plugin r16prewalu to be restored on upgrade restart")
+	}
+	if _, statErr := os.Stat(preWalUninstallData); statErr != nil {
+		t.Fatalf("expected pre-WAL .uninstall-* data backup for r16prewalu to be restored on upgrade restart, err=%v", statErr)
+	}
+	if !preWalReloadAlive {
+		t.Fatal("expected pre-WAL .backup-* directory for registered plugin r16prewalr to be restored on upgrade restart")
 	}
 }

@@ -1881,7 +1881,7 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
           const recovNow = yield* Clock.currentTimeMillis;
           yield* sql`
             UPDATE xtwork_crew_runs
-            SET state = 'launching', lease_expires_at = ${recovNow + 60_000}
+            SET state = 'launching', dispatched_run_id = NULL, lease_expires_at = ${recovNow + 60_000}
             WHERE crew_id = ${recovCrew.crew.crewId}
           `;
           yield* leaders.updateLeader(l1.id, { dispatchProjectIds: [] });

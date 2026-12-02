@@ -669,7 +669,7 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* (
             if (idempotencyKey.startsWith("memory_guard:")) {
               storedIdempotencyKey = targetKey;
             }
-            existing = pendingGuards.find((row) => {
+            const matchesGuard = (row: InquiryRow): boolean => {
               if (row.idempotencyKey === null && !idempotencyKey.startsWith("memory_guard:")) {
                 return false;
               }
@@ -682,7 +682,10 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* (
                   platform,
                 ) === targetKey
               );
-            });
+            };
+            existing =
+              pendingGuards.find((row) => row.idempotencyKey !== null && matchesGuard(row)) ??
+              pendingGuards.find((row) => row.idempotencyKey === null && matchesGuard(row));
           } else {
             const [exact] = yield* sql<InquiryRow>`
               SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",

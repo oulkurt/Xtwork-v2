@@ -707,8 +707,10 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         continue;
       }
       const activeRuns =
-        matchedDispatched !== undefined
-          ? [matchedDispatched]
+        row.dispatchedRunId !== null
+          ? matchedDispatched !== undefined
+            ? [matchedDispatched]
+            : []
           : runsRes.success.runs.filter((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
       const dispatchedStillUnknown =
         row.dispatchedRunId !== null && matchedDispatched === undefined;
@@ -778,19 +780,21 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
             row.dispatchedRunId !== null
               ? verifyRes.success.runs.find((r) => r.id === row.dispatchedRunId)
               : undefined;
-          if (
-            matchedVerified !== undefined &&
-            !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedVerified.status)
-          ) {
-            yield* sql`
-              UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
-            `;
-          } else if (matchedVerified === undefined) {
+          if (row.dispatchedRunId !== null) {
+            if (
+              (matchedVerified !== undefined &&
+                !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedVerified.status)) ||
+              (matchedVerified === undefined && dispatchedConfirmedTerminal)
+            ) {
+              yield* sql`
+                UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
+              `;
+            }
+          } else {
             const stillActive = verifyRes.success.runs.some((r) =>
               ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
             );
-            const dispatchedResolved = row.dispatchedRunId === null || dispatchedConfirmedTerminal;
-            if (!stillActive && dispatchedResolved) {
+            if (!stillActive) {
               yield* sql`
                 UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
               `;
@@ -1118,12 +1122,24 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                 const crew = rowToCrew(raw);
                 setCrewCache(crew);
                 const snapThread = snapshotByThread.get(crew.threadId);
-                const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
+                const snapRunId =
+                  typeof snapThread?.activeRunId === "string" && snapThread.activeRunId.length > 0
+                    ? snapThread.activeRunId
+                    : typeof snapThread?.latestRunId === "string" && snapThread.latestRunId.length > 0
+                      ? snapThread.latestRunId
+                      : null;
+                const snapShowsDifferentRun =
+                  snapThread !== undefined &&
+                  raw.dispatchedRunId !== null &&
+                  snapRunId !== null &&
+                  snapRunId !== raw.dispatchedRunId;
+                const effectiveSnapThread = snapShowsDifferentRun ? undefined : snapThread;
+                const livePhase = effectiveSnapThread ? deriveThreadLivePhase(effectiveSnapThread) : null;
                 if (crew.state === "launching") {
                   if (inFlightLaunches.has(`${crew.crewId}:${crew.leaseEpoch}`)) {
                     continue;
                   }
-                  if (snapThread && isSnapshotThreadActive(snapThread)) {
+                  if (effectiveSnapThread && isSnapshotThreadActive(effectiveSnapThread)) {
                   yield* sql.withTransaction(
                     Effect.gen(function* () {
                       const [leaderRow] = yield* sql<{
@@ -1169,7 +1185,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                   yield* getCrew(crew.crewId);
                   continue;
                 }
-                const snapRawActivity = snapThread?.activityRunStatus as string | null | undefined;
+                const snapRawActivity = effectiveSnapThread?.activityRunStatus as string | null | undefined;
                 if (
                   livePhase === "completed" ||
                   livePhase === "failed" ||
@@ -1295,41 +1311,10 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
               if (crew.updatedAt > snapshotFetchedAt) {
                 continue;
               }
-              const snapShowsDifferentRun =
-                snapThread !== undefined &&
-                raw.dispatchedRunId !== null &&
-                typeof snapThread.latestRunId === "string" &&
-                snapThread.latestRunId.length > 0 &&
-                snapThread.latestRunId !== raw.dispatchedRunId;
-              if (snapThread && isSnapshotThreadActive(snapThread) && snapShowsDifferentRun && hasRunRecordReader) {
-                const runsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
-                if (runsRes._tag === "Success") {
-                  const matchedRun = runsRes.success.runs.find((r) => r.id === raw.dispatchedRunId);
-                  if (matchedRun && !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedRun.status)) {
-                    const mappedState = mapTerminalOrchestratorRunStatus(matchedRun.status);
-                    yield* recordCrewTerminal({
-                      crew,
-                      nextState: mappedState,
-                      outcome:
-                        mappedState === "completed"
-                          ? "已完成"
-                          : mappedState === "cancelled"
-                            ? "已取消"
-                            : "执行失败",
-                      lastError: mappedState === "failed" ? "Crew run failed." : null,
-                      nowMs,
-                    });
-                  }
-                }
-                continue;
-              }
-              if (snapThread && !isSnapshotThreadActive(snapThread)) {
-                const rawStatus = snapThread.activityRunStatus ?? snapThread.status;
+              if (effectiveSnapThread && !isSnapshotThreadActive(effectiveSnapThread)) {
+                const rawStatus = effectiveSnapThread.activityRunStatus ?? effectiveSnapThread.status;
                 let terminalStatus: string = livePhase === "failed" ? "failed" : rawStatus;
-                if (
-                  hasRunRecordReader &&
-                  (snapShowsDifferentRun || (terminalStatus !== "completed" && terminalStatus !== "failed"))
-                ) {
+                if (terminalStatus !== "completed" && terminalStatus !== "failed" && hasRunRecordReader) {
                   const runsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
                   if (runsRes._tag === "Success") {
                     if (raw.dispatchedRunId !== null) {
@@ -1339,7 +1324,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                           continue;
                         }
                         terminalStatus = matchedRun.status;
-                      } else if (terminalStatus !== "completed" && terminalStatus !== "failed") {
+                      } else {
                         const hasLiveRun = runsRes.success.runs.some((r) =>
                           ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
                         );
@@ -1384,7 +1369,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                 });
                 continue;
               }
-              if (!snapThread && hasRunRecordReader) {
+              if (!effectiveSnapThread && hasRunRecordReader) {
                 const recordsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
                 if (recordsRes._tag === "Success") {
                   const runs = recordsRes.success.runs;
@@ -1460,7 +1445,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                   });
                 }
               } else if (
-                !snapThread &&
+                !effectiveSnapThread &&
                 !hasRunRecordReader &&
                 raw.dispatchedRunId === null &&
                 crew.leaseExpiresAt === null &&

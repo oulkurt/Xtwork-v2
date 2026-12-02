@@ -4975,6 +4975,104 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
         `;
         expect(r15IntRow?.interruptPending).toBe(0);
         expect((yield* r14CrewScheduler.getSlotBudget()).activeGlobal).toBe(0);
+
+        const r16DispatchedCmds: Array<{ readonly type: string; readonly runId?: string }> = [];
+        const r16RunsByThread = new Map<string, Array<{ readonly id: RunId; status: string }>>([
+          [
+            "thread-r16-int-missing-own",
+            [{ id: RunId.make("run-r16-unrelated-active"), status: "running" }],
+          ],
+          ["thread-r16-diff-snap-fail", []],
+          ["thread-r16-launch-diff-snap", []],
+        ]);
+        const r16Projection = {
+          getAgentAwarenessSnapshot: () =>
+            Effect.succeed({
+              snapshotSequence: 4,
+              threads: [
+                makeThreadSnapshot({
+                  id: "thread-r16-diff-snap-fail",
+                  projectId: "proj-r12",
+                  title: "Follow-up failed run snapshot",
+                  status: "failed",
+                  activityRunStatus: null,
+                  latestRunId: RunId.make("run-r16-other-failed"),
+                }),
+                makeThreadSnapshot({
+                  id: "thread-r16-launch-diff-snap",
+                  projectId: "proj-r12",
+                  title: "Follow-up active run snapshot",
+                  status: "running",
+                  activityRunStatus: "running",
+                  latestRunId: RunId.make("run-r16-other-active"),
+                }),
+              ],
+            }),
+          getThreadShell: () => Effect.succeed(null),
+          getThreadRecords: (tid: ThreadId) =>
+            Effect.succeed({ runs: r16RunsByThread.get(tid as string) ?? [] }),
+        } as unknown as ProjectionStoreV2["Service"];
+        const r16Orchestrator = {
+          dispatch: (cmd: { readonly type: string; readonly runId?: string }) => {
+            r16DispatchedCmds.push({ type: cmd.type, ...(cmd.runId ? { runId: cmd.runId } : {}) });
+            return Effect.succeed({
+              sequence: 1,
+              storedEvents: [
+                {
+                  event: {
+                    type: "run.interrupted" as const,
+                    payload: { runId: cmd.runId ?? "" },
+                  },
+                },
+              ],
+            });
+          },
+          getThreadRecords: (tid: ThreadId) =>
+            Effect.succeed({ runs: r16RunsByThread.get(tid as string) ?? [] }),
+        } as unknown as OrchestratorV2["Service"];
+        const r16CrewScheduler = yield* makeCrewScheduler({
+          leaders,
+          items,
+          inquiries,
+          projection: r16Projection,
+          orchestrator: r16Orchestrator,
+        });
+
+        yield* sql`
+          INSERT INTO xtwork_crew_runs (
+            crew_id, leader_id, thread_id, project_id, parent_thread_id, client_request_id,
+            item_id, title, prompt, approval_grant, state, dispatched_run_id,
+            lease_epoch, lease_expires_at, interrupt_pending, digest_state, created_at, updated_at
+          ) VALUES (
+            'crew-r16-int-scoped', ${peer.id}, 'thread-r16-int-missing-own', 'proj-r12',
+            'xtwork-leader-r12-peer', 'req-r16-int-scoped',
+            NULL, 'Scoped Interrupt Only Own Run', 'Prompt', 'scoped_whitelist', 'cancelled',
+            'run-r16-own-missing', 1, NULL, 1, 'skipped', ${now - 10_000}, ${now - 10_000}
+          ), (
+            'crew-r16-diff-snap', ${peer.id}, 'thread-r16-diff-snap-fail', 'proj-r12',
+            'xtwork-leader-r12-peer', 'req-r16-diff-snap',
+            NULL, 'Running Crew With Different Failed Snapshot', 'Prompt', 'scoped_whitelist', 'running',
+            'run-r16-own-running', 1, NULL, 0, 'none', ${now - 10_000}, ${now - 10_000}
+          ), (
+            'crew-r16-launch-diff', ${peer.id}, 'thread-r16-launch-diff-snap', 'proj-r12',
+            'xtwork-leader-r12-peer', 'req-r16-launch-diff',
+            NULL, 'Launching Crew With Different Active Snapshot', 'Prompt', 'scoped_whitelist', 'launching',
+            'run-r16-own-launch', 1, ${now + 20_000}, 0, 'none', ${now - 5_000}, ${now - 5_000}
+          )
+        `;
+        yield* r16CrewScheduler.reconcileCrewRuns(now);
+        expect(r16DispatchedCmds.some((c) => c.runId === "run-r16-unrelated-active")).toBe(false);
+        expect(r16DispatchedCmds.some((c) => c.runId === "run-r16-own-missing")).toBe(true);
+        const [r16ScopedInt] = yield* sql<{ readonly interruptPending: number }>`
+          SELECT interrupt_pending AS "interruptPending" FROM xtwork_crew_runs WHERE crew_id = 'crew-r16-int-scoped'
+        `;
+        expect(r16ScopedInt?.interruptPending).toBe(0);
+        expect((yield* r16CrewScheduler.getCrew("crew-r16-diff-snap"))?.state).toBe("running");
+        expect((yield* r16CrewScheduler.getCrew("crew-r16-launch-diff"))?.state).toBe("launching");
+
+        yield* r16CrewScheduler.reconcileCrewRuns(now + 95_000);
+        expect((yield* r16CrewScheduler.getCrew("crew-r16-diff-snap"))?.state).toBe("failed");
+        expect((yield* r16CrewScheduler.getCrew("crew-r16-launch-diff"))?.state).toBe("failed");
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });
