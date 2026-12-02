@@ -62,6 +62,7 @@ export function FeedbackCard({
   const overflowImageCount = Math.max(0, item.images.length - 3);
   const relativeTime = formatRelativeTimeZh(item.updatedAt || item.createdAt);
   const trimmedBody = item.body.trim();
+  const showBodyPreview = trimmedBody.length > 0 && trimmedBody !== item.title.trim();
 
   return (
     <article
@@ -104,7 +105,7 @@ export function FeedbackCard({
           </button>
         </h3>
 
-        {trimmedBody ? (
+        {showBodyPreview ? (
           <p
             className={cn(
               "text-xs leading-relaxed text-muted-foreground break-words",

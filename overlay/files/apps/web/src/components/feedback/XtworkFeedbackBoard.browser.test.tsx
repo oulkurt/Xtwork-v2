@@ -490,13 +490,18 @@ it("defaults diagnostic opt-in off for fromError intent, submits attachSession f
       }
       if (pathname === "submit" && init?.method === "POST") {
         const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        const submittedTitle = typeof body.title === "string" ? body.title.trim() : "";
+        const submittedBody = typeof body.body === "string" ? body.body.trim() : "";
+        if (!submittedTitle || !submittedBody) {
+          return jsonResponse({ error: "标题和反馈内容均不能为空。" }, 400);
+        }
         submitRequests.push(body);
         const currentNumber = nextNumber;
         nextNumber += 1;
         const created: FeedbackItem = {
           number: currentNumber,
-          title: String(body.title ?? ""),
-          body: String(body.body ?? ""),
+          title: submittedTitle,
+          body: submittedBody,
           category: "bug",
           status: "proposed",
           createdAt: "2026-12-02T10:15:00.000Z",
@@ -589,12 +594,14 @@ it("defaults diagnostic opt-in off for fromError intent, submits attachSession f
     expect(submitRequests).toHaveLength(2);
   });
   expect(submitRequests[1]?.title).toBe("对话调用模型偶发 502 超时");
-  expect(submitRequests[1]?.body).toBe("");
+  expect(submitRequests[1]?.body).toBe("对话调用模型偶发 502 超时");
   expect(submitRequests[1]?.threadId).toBe("thread-err-101");
   expect(submitRequests[1]?.attachSession).toBe(true);
   expect(submitRequests[1]?.includeConversationText).toBe(false);
 
-  await expect.element(page.getByTestId("feedback-card-514")).toBeVisible();
+  const createdShortCard = page.getByTestId("feedback-card-514");
+  await expect.element(createdShortCard).toBeVisible();
+  expect(createdShortCard.element().querySelectorAll("p")).toHaveLength(0);
   await expect.element(page.getByTestId("feedback-column-count-proposed")).toHaveTextContent("3");
 });
 
@@ -912,7 +919,7 @@ it("splits single-input composer content cleanly into title and body across sing
   expect(splitFeedbackContent("   ")).toEqual({ title: "", body: "" });
   expect(splitFeedbackContent("侧边栏字号偏小")).toEqual({
     title: "侧边栏字号偏小",
-    body: "",
+    body: "侧边栏字号偏小",
   });
   expect(splitFeedbackContent("第一行作为标题\n\n第二行是详细复现步骤\n第三行补充")).toEqual({
     title: "第一行作为标题",

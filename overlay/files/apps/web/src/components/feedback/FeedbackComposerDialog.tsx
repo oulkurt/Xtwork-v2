@@ -163,7 +163,7 @@ export function splitFeedbackContent(raw: string): {
   }
 
   if (firstLine.length <= SINGLE_LINE_TITLE_TARGET) {
-    return { title: firstLine, body: "" };
+    return { title: firstLine, body: firstLine };
   }
 
   return { title: deriveConciseTitle(firstLine), body: firstLine };
@@ -260,7 +260,9 @@ function FeedbackComposerForm({
         setCategory(draft.category);
         const draftTitle = draft.title.trim();
         const draftBody = draft.body.trim();
-        setContent(draftBody ? `${draftTitle}\n\n${draftBody}` : draftTitle);
+        setContent(
+          draftBody && draftBody !== draftTitle ? `${draftTitle}\n\n${draftBody}` : draftTitle,
+        );
         if (draft.threadId) {
           setSelectedThreadId(draft.threadId);
         }
