@@ -74,10 +74,10 @@ DispatchToolCheck ==
        workerLeaked, invokedWhileUninstalled, invokedUnconfirmed, dirResurrected
      >>
 
-InvokeRejectDisabledOrFailed ==
+InvokeRejectAfterLock ==
   /\ invPc = "checked"
   /\ opLock = "none"
-  /\ (~enabled \/ snapState = "failed")
+  /\ (~inHost \/ ~enabled \/ snapState = "failed" \/ (toolConfirm /\ ~invCallApproved))
   /\ invPc' = "idle"
   /\ UNCHANGED <<
        inHost, dirPresent, enabled, snapState, hasWorker, crashes,
@@ -89,8 +89,10 @@ InvokeRejectDisabledOrFailed ==
 InvokeEnterAndStart ==
   /\ invPc = "checked"
   /\ opLock = "none"
+  /\ inHost
   /\ enabled
   /\ snapState # "failed"
+  /\ (~toolConfirm \/ invCallApproved)
   /\ opLock' = "invoke"
   /\ invPc' = "running"
   /\ hasWorker' = TRUE
@@ -155,9 +157,22 @@ ReloadStageAddCap ==
        workerLeaked, invokedWhileUninstalled, invokedUnconfirmed, dirResurrected
      >>
 
+ReloadRejectUninstalled ==
+  /\ relPc = "staged"
+  /\ opLock = "none"
+  /\ ~inHost
+  /\ relPc' = "done"
+  /\ UNCHANGED <<
+       inHost, dirPresent, enabled, snapState, hasWorker, crashes,
+       declaresFolder, folderBound, grantedFolder, pendingCaps, toolConfirm,
+       opLock, invPc, invCount, invCallApproved, relMode, uniPc,
+       workerLeaked, invokedWhileUninstalled, invokedUnconfirmed, dirResurrected
+     >>
+
 ReloadCommit ==
   /\ relPc = "staged"
   /\ opLock = "none"
+  /\ inHost
   /\ hasWorker' = FALSE
   /\ dirPresent' = TRUE
   /\ dirResurrected' = (dirResurrected \/ ~inHost)
@@ -189,10 +204,11 @@ UninstallCommit ==
   /\ opLock = "none"
   /\ hasWorker' = FALSE
   /\ inHost' = FALSE
+  /\ enabled' = FALSE
   /\ dirPresent' = FALSE
   /\ uniPc' = "done"
   /\ UNCHANGED <<
-       enabled, snapState, crashes,
+       snapState, crashes,
        declaresFolder, folderBound, grantedFolder, pendingCaps, toolConfirm,
        opLock, invPc, invCount, invCallApproved, relPc, relMode,
        workerLeaked, invokedWhileUninstalled, invokedUnconfirmed, dirResurrected
@@ -295,12 +311,13 @@ TerminalDone ==
 
 Next ==
   \/ DispatchToolCheck
-  \/ InvokeRejectDisabledOrFailed
+  \/ InvokeRejectAfterLock
   \/ InvokeEnterAndStart
   \/ InvokeFinishOk
   \/ InvokeFinishCrash
   \/ ReloadStageRequireConfirm
   \/ ReloadStageAddCap
+  \/ ReloadRejectUninstalled
   \/ ReloadCommit
   \/ UninstallLookup
   \/ UninstallCommit

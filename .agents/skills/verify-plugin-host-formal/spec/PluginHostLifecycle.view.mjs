@@ -34,7 +34,7 @@ export const step = (action, from, to) => {
   switch (action) {
     case "DispatchToolCheck":
       return "tool call passes pre-lock check";
-    case "InvokeRejectDisabledOrFailed":
+    case "InvokeRejectAfterLock":
       return "tool call rejected after lock";
     case "InvokeEnterAndStart":
       if (!to.inHost) return "queued tool call starts worker on uninstalled plugin";
@@ -48,6 +48,8 @@ export const step = (action, from, to) => {
       return "reload stages manifest requiring confirm";
     case "ReloadStageAddCap":
       return "reload stages manifest adding new capability";
+    case "ReloadRejectUninstalled":
+      return "reload rejected after uninstall";
     case "ReloadCommit":
       if (!to.inHost) return "reload swaps files back after uninstall";
       return to.pendingCaps ? "reload pauses plugin pending approval" : "reload commits new manifest";

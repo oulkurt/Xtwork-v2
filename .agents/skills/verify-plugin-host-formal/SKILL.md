@@ -9,29 +9,29 @@ description: Formally model-check the Go plugin-host concurrent lifecycle and ca
 
 ## Coverage and Sync Record
 
-- **Sync commit:** `2c352380e306fc40090ee57e61115fb8ded85f12`
+- **Sync commit:** `4969f0c4cc0d0596106231698f2a79efcf988df5`
 - **Covered files and functions:**
-  - `plugin-host/host.go`: `dispatchToolInvoke` (`L1515-L1569`), `invokePlugin` (`L2025-L2088`), `recordCrash` (`L2090-L2118`), `reloadPlugin` (`L1320-L1467`), `uninstallPlugin` (`L1469-L1513`), `setEnabled` (`L1070-L1166`), `setFolder` (`L1168-L1232`), `evictIdleWorkers` (`L862-L887`)
+  - `plugin-host/host.go`: `dispatchToolInvoke` (`L1606-L1680`), `invokePlugin` (`L2205-L2274`), `recordCrash` (`L2276-L2304`), `reloadPlugin` (`L1370-L1531`), `uninstallPlugin` (`L1533-L1604`), `setEnabled` (`L1099-L1208`), `setFolder` (`L1210-L1282`), `evictIdleWorkers` (`L891-L916`)
   - `plugin-host/internal/plugins/manifest.go`: `validateManifest` (`L278-L280`, requiring `"agent.tools"` whenever `contributes.tools` is non-empty)
 - **Check whether a change touches verified code:**
 
 ```sh
-git diff 2c352380e306fc40090ee57e61115fb8ded85f12 -- plugin-host/host.go plugin-host/internal/plugins/manifest.go
+git diff 4969f0c4cc0d0596106231698f2a79efcf988df5 -- plugin-host/host.go plugin-host/internal/plugins/manifest.go
 ```
 
 If that diff is non-empty, inspect whether any lock boundary, state transition, guard, or manifest rule changed before trusting a pass. Move the sync commit above forward **only** after confirming `spec/PluginHostLifecycle.tla` still describes the code at the new commit.
 
 ## Properties Checked
 
-| Invariant | Plain-English Property | User Harm if Broken | Baseline at `2c35238` |
+| Invariant | Plain-English Property | User Harm if Broken | Status at `4969f0c` |
 | --- | --- | --- | --- |
 | `NoRunningWithoutFolderGrant` | A plugin declaring `fs.folder` is never enabled or running a worker when no folder is bound or `fs.folder` is revoked. | Plugin could run or expose folder tools without an explicitly authorized user folder. | **HOLDS** |
 | `NoEnabledWithPendingCaps` | A plugin with unapproved pending capabilities is never enabled or running a worker. | Reloading a plugin with escalated permissions could silently execute new capabilities without user consent. | **HOLDS** |
 | `NoOrphanedWorkerWhenDisabledOrFailed` | An installed plugin that is disabled or tripped into `failed` state has no live worker process. | Disabled or crash-looping plugins keep consuming resources and holding sandbox handles. | **HOLDS** |
 | `NoInvokeWhenDisabledOrFailed` | An installed plugin never runs a worker invocation while disabled or circuit-broken in `failed` state. | Turning off or circuit-breaking a misbehaving plugin fails to stop tool execution. | **HOLDS** |
-| `NoInvokeAfterUninstall` | An uninstalled plugin never starts a worker or executes a tool call, and never leaks a worker outside `h.plugins`. | A plugin the user just uninstalled still executes code and leaks an unkillable zombie worker process that `h.close()` and idle eviction cannot reach. | **VIOLATED (real bug)** |
-| `NoReloadResurrectionAfterUninstall` | Reloading a local plugin concurrently with uninstalling it never rewrites `installedDir/<id>` back to disk after uninstall. | Deleted plugin files reappear on disk and reload automatically on the next host restart. | **VIOLATED (real bug)** |
-| `NoUnconfirmedToolExecution` | A tool call without approval never executes after a concurrent reload upgrades that tool to `confirm: true`. | Security-sensitive tools upgraded to require explicit confirmation execute without approval. | **VIOLATED (real bug)** |
+| `NoInvokeAfterUninstall` | An uninstalled plugin never starts a worker or executes a tool call, and never leaks a worker outside `h.plugins`. | A plugin the user just uninstalled still executes code and leaks an unkillable zombie worker process that `h.close()` and idle eviction cannot reach. | **HOLDS** |
+| `NoReloadResurrectionAfterUninstall` | Reloading a local plugin concurrently with uninstalling it never rewrites `installedDir/<id>` back to disk after uninstall. | Deleted plugin files reappear on disk and reload automatically on the next host restart. | **HOLDS** |
+| `NoUnconfirmedToolExecution` | A tool call without approval never executes after a concurrent reload upgrades that tool to `confirm: true`. | Security-sensitive tools upgraded to require explicit confirmation execute without approval. | **HOLDS** |
 
 ## Run the Check
 
@@ -48,30 +48,31 @@ To check a single invariant (or print full TLC traces):
 .agents/skills/verify-plugin-host-formal/scripts/check-plugin-host.mjs --invariant NoInvokeAfterUninstall --verbose
 ```
 
-Always read every TLA+ check result with the **`/statechart`** skill against [`spec/PluginHostLifecycle.tla`](spec/PluginHostLifecycle.tla), [`spec/PluginHostLifecycle.cfg`](spec/PluginHostLifecycle.cfg), and [`spec/PluginHostLifecycle.view.mjs`](spec/PluginHostLifecycle.view.mjs). `/statechart` translates every invariant violation into its shortest plain-English path and draws the state transition diagram when checking the bounded model (490 distinct states on baseline, within the full-graph budget).
+Always read every TLA+ check result with the **`/statechart`** skill against [`spec/PluginHostLifecycle.tla`](spec/PluginHostLifecycle.tla), [`spec/PluginHostLifecycle.cfg`](spec/PluginHostLifecycle.cfg), and [`spec/PluginHostLifecycle.view.mjs`](spec/PluginHostLifecycle.view.mjs). `/statechart` translates every invariant violation into its shortest plain-English path and draws the state transition diagram when checking the bounded model (373 distinct states at `4969f0c`, within the full-graph budget).
 
 ## Model-to-Code Mapping
 
 Every indivisible TLA+ action corresponds to one lock-delimited step in `plugin-host/host.go`:
 
-- `DispatchToolCheck` -> `dispatchToolInvoke` (`host.go:1520-1546`): acquires `h.mu`, validates `inHost`, `enabled`, `state != "failed"`, `confirm/approved`, then **unlocks `h.mu`** before calling `invokePlugin`.
-- `InvokeRejectDisabledOrFailed` / `InvokeEnterAndStart` -> `invokePlugin` (`host.go:2026-2062`): acquires `p.opMu`, acquires `h.mu`, checks only `plugin.enabled` and `plugin.snapshot.State == "failed"`, unlocks `h.mu`, starts worker (`startWorker`), and calls `w.invoke`.
-- `InvokeFinishOk` / `InvokeFinishCrash` -> `invokePlugin` (`host.go:2064-2087`) and `recordCrash` (`host.go:2090-2118`): updates `lastUsed`, or closes worker and records a crash that trips `"failed"` at `CrashThreshold`.
-- `ReloadStageRequireConfirm` / `ReloadStageAddCap` -> `reloadPlugin` (`host.go:1321-1378`): acquires `h.mu`, finds local `p`, **unlocks `h.mu`**, and stages + validates the new manifest without holding `h.mu` or `p.opMu`.
-- `ReloadCommit` -> `reloadPlugin` (`host.go:1408-1466`): acquires `p.opMu`, closes `p.worker`, runs `swapDirectoryAtomic(stagingDir, installDir, h.installedDir)`, then acquires `h.mu` to update `p.manifest`, `p.grantedCapabilities`, `p.enabled`, and `h.catalog`.
-- `UninstallLookup` -> `uninstallPlugin` (`host.go:1470-1481`): acquires `h.mu`, checks local `p`, **unlocks `h.mu`**.
-- `UninstallCommit` -> `uninstallPlugin` (`host.go:1485-1512`): acquires `p.opMu` and `h.mu`, closes `p.worker`, removes `p` from `h.plugins`, deletes `installedDir/<id>`, and leaves `p.enabled` unchanged.
-- `SetEnabledFalse` / `SetEnabledTrue` / `SetEnabledApprove` -> `setEnabled` (`host.go:1095-1166`).
-- `SetFolderClear` / `SetFolderBind` -> `setFolder` (`host.go:1201-1231`).
-- `EvictIdleWorker` -> `evictIdleWorkers` (`host.go:862-887`).
+- `DispatchToolCheck` -> `dispatchToolInvoke` (`host.go:1611-1640`): acquires `h.mu`, validates `inHost`, `!uninstalled`, `enabled`, `state != "failed"`, `confirm/approved`, captures `checkedRevision`, then **unlocks `h.mu`** before calling `invokePlugin`.
+- `InvokeRejectAfterLock` / `InvokeEnterAndStart` -> `invokePlugin` (`host.go:2206-2248`) and `dispatchToolInvoke` `recheckLocked` (`host.go:1648-1664`): acquires `p.opMu`, acquires `h.mu`, checks `plugin.uninstalled || !plugin.enabled`, `plugin.snapshot.State == "failed"`, and `recheckLocked()` (`h.tools[call.Name]`, `agent.tools`, `cur.confirm && !call.Approved`, revision schema re-validation), unlocks `h.mu`, starts worker (`startWorker`), and calls `w.invoke`.
+- `InvokeFinishOk` / `InvokeFinishCrash` -> `invokePlugin` (`host.go:2250-2273`) and `recordCrash` (`host.go:2276-2304`): updates `lastUsed`, or closes worker and records a crash that trips `"failed"` at `CrashThreshold`.
+- `ReloadStageRequireConfirm` / `ReloadStageAddCap` -> `reloadPlugin` (`host.go:1371-1428`): acquires `h.mu`, finds local `p`, **unlocks `h.mu`**, and stages + validates the new manifest without holding `h.mu` or `p.opMu`.
+- `ReloadRejectUninstalled` -> `reloadPlugin` (`host.go:1468-1475`): acquires `p.opMu` and `h.mu`, observes `p.uninstalled`, and returns `CodePathUnresolved` without closing a worker or running `swapDirectoryAtomic`.
+- `ReloadCommit` -> `reloadPlugin` (`host.go:1468-1530`): acquires `p.opMu`, confirms `!p.uninstalled` under `h.mu`, closes `p.worker`, runs `swapDirectoryAtomic(stagingDir, installDir, h.installedDir)`, then acquires `h.mu` to update `p.manifest`, `p.grantedCapabilities`, `p.enabled`, and `h.catalog`.
+- `UninstallLookup` -> `uninstallPlugin` (`host.go:1534-1545`): acquires `h.mu`, checks local `p`, **unlocks `h.mu`**.
+- `UninstallCommit` -> `uninstallPlugin` (`host.go:1548-1577`): acquires `p.opMu` and `h.mu`, rejects already-uninstalled `p`, sets `p.uninstalled = true` and `p.enabled = false`, clears `p.worker`, closes worker and removes `installedDir/<id>` while holding `p.opMu`, then removes `p` from `h.plugins`, rebuilds catalog, and saves registry.
+- `SetEnabledFalse` / `SetEnabledTrue` / `SetEnabledApprove` -> `setEnabled` (`host.go:1133-1207`), guarding `p.uninstalled` under `p.opMu` and `h.mu`.
+- `SetFolderClear` / `SetFolderBind` -> `setFolder` (`host.go:1243-1281`), guarding `p.uninstalled` and `fs.folder` under `p.opMu` and `h.mu`.
+- `EvictIdleWorker` -> `evictIdleWorkers` (`host.go:891-916`), skipping `p.uninstalled` under `p.opMu` and `h.mu`.
 
-## Baseline Findings (Verified on `2c35238` in Real Go Code)
+## Resolved Baseline Findings (Fixed at `4969f0c`)
 
-All three violations below were replayed against unmodified `plugin-host/host.go` using real concurrent `h.dispatch()` RPCs:
+All three violations originally found at `2c35238` were reproduced with concurrent Go `h.dispatch()` tests in `plugin-host/lifecycle_test.go` (`TestConcurrentInvokeAndUninstall`, `TestConcurrentReloadAndUninstall`, `TestConcurrentUnapprovedInvokeAndConfirmReload`, and `TestConcurrentSetEnabledAndSetFolderBehindUninstall`) and fixed at `4969f0c`:
 
-1. **`NoInvokeAfterUninstall` (4 steps):** `dispatchToolInvoke` passes `h.mu` check (`host.go:1520-1529`) -> `uninstallPlugin` looks up `p` -> `uninstallPlugin` deletes `p` from `h.plugins` and deletes `installedDir/<id>` without setting `p.enabled = false` (`host.go:1485-1509`) -> queued `dispatchToolInvoke` enters `invokePlugin` (`host.go:2026-2062`), observes `p.enabled == true`, spawns a new worker on the uninstalled `p`, executes the tool successfully, and leaks `p.worker` outside `h.plugins`.
-2. **`NoReloadResurrectionAfterUninstall` (4 steps):** `reloadPlugin` looks up `p` and stages `sourceDir` (`host.go:1321-1358`) -> `uninstallPlugin` looks up `p` -> `uninstallPlugin` removes `p` from `h.plugins` and deletes `installedDir/<id>` -> queued `reloadPlugin` acquires `p.opMu` and executes `swapDirectoryAtomic` (`host.go:1419`), recreating `installedDir/<id>` on disk after uninstall.
-3. **`NoUnconfirmedToolExecution` (4 steps):** `dispatchToolInvoke` (`approved: false`) passes `if tool.confirm && !call.Approved` while `confirm == false` (`host.go:1520-1546`) -> `reloadPlugin` stages a v2 manifest flipping `confirm: true` -> `reloadPlugin` commits the new manifest (`pending` is empty, so `p.enabled` stays `true`) -> queued `dispatchToolInvoke` enters `invokePlugin` (`host.go:2026-2062`) and runs the v2 tool with `approved: false`.
+1. **`NoInvokeAfterUninstall` (fixed):** `uninstallPlugin` now sets `p.uninstalled = true` and `p.enabled = false` under `p.opMu` + `h.mu`, and `invokePlugin` rejects `plugin.uninstalled || !plugin.enabled` under `p.opMu` + `h.mu` before starting a worker.
+2. **`NoReloadResurrectionAfterUninstall` (fixed):** `uninstallPlugin` deletes `installedDir/<id>` while holding `p.opMu` before removing `p` from `h.plugins`, and `reloadPlugin` checks `p.uninstalled` under `p.opMu` + `h.mu` before running `swapDirectoryAtomic`.
+3. **`NoUnconfirmedToolExecution` (fixed):** `dispatchToolInvoke` passes a `recheckLocked` callback to `invokePlugin` that re-validates `h.tools[call.Name]`, `agent.tools`, `cur.confirm && !call.Approved`, and revision schema under `p.opMu` + `h.mu` before starting or invoking a worker.
 
 ## Telling a Real Bug from a Modeling Error
 
@@ -94,5 +95,5 @@ When TLC reports an invariant violation after a code change:
 
 ## Scope, Bounds, and Exclusions
 
-- **Bounds:** `1` local functional plugin declaring `fs.folder` + `agent.tools`, `CrashThreshold = 1` (models the 5-crash circuit breaker transition cleanly within 490 distinct states), `MaxInvokes = 2`, at most `1` concurrent `dispatchToolInvoke`, `1` concurrent `reloadPlugin`, and `1` concurrent `uninstallPlugin` alongside `setEnabled`, `setFolder`, and `evictIdleWorkers`.
-- **Not covered by this model:** filesystem symlink/path confinement in `plugin-host/folder.go` and `views.asset`, JS runtime sandbox enforcement in `plugin-host/runtime.go`, JSON-RPC wire framing/sequence validation in `plugin-host/worker.go` and `worker_client.go`, `installPlugin` directory races, multi-plugin 128-tool catalog caps, and `dispatchViewCall`/`runSchedules`/`context*` callers (which enter the same `invokePlugin` path and inherit the uninstall race).
+- **Bounds:** `1` local functional plugin declaring `fs.folder` + `agent.tools`, `CrashThreshold = 1` (models the 5-crash circuit breaker transition cleanly within 373 distinct states), `MaxInvokes = 2`, at most `1` concurrent `dispatchToolInvoke`, `1` concurrent `reloadPlugin`, and `1` concurrent `uninstallPlugin` alongside `setEnabled`, `setFolder`, and `evictIdleWorkers`.
+- **Not covered by this model:** filesystem symlink/path confinement in `plugin-host/folder.go` and `views.asset`, JS runtime sandbox enforcement in `plugin-host/runtime.go`, JSON-RPC wire framing/sequence validation in `plugin-host/worker.go` and `worker_client.go`, `installPlugin` directory races, multi-plugin 128-tool catalog caps, and `dispatchViewCall`/`runSchedules`/`context*` callers (which enter the same guarded `invokePlugin` path with per-caller `recheckLocked` callbacks).
