@@ -1966,6 +1966,13 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		}
 		opID := newOpID()
 		backupDir := swapBackupPath(stagingDir, installDir, h.installedDir)
+		noBackup := false
+		if _, statErr := os.Lstat(installDir); errors.Is(statErr, os.ErrNotExist) {
+			noBackup = true
+			backupDir = ""
+		} else if statErr != nil {
+			return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
+		}
 		if err := writeLifecycleTx(h.dataDir, lifecycleTx{
 			OpID:              opID,
 			Kind:              "reload",
@@ -1973,6 +1980,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 			TargetDir:         installDir,
 			StagedFingerprint: stagedFP,
 			StagedIdentity:    stagedID,
+			NoBackup:          noBackup,
 			BackupDir:         backupDir,
 		}); err != nil {
 			return nil, failure(protocol.CodeInternalError, "reload_tx_failed")
@@ -2140,6 +2148,13 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	}
 	opID := newOpID()
 	backupDir := swapBackupPath(stagingDir, installDir, h.installedDir)
+	noBackup := false
+	if _, statErr := os.Lstat(installDir); errors.Is(statErr, os.ErrNotExist) {
+		noBackup = true
+		backupDir = ""
+	} else if statErr != nil {
+		return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
+	}
 	p.assetMu.Lock()
 	if err := writeLifecycleTx(h.dataDir, lifecycleTx{
 		OpID:              opID,
@@ -2148,6 +2163,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		TargetDir:         installDir,
 		StagedFingerprint: stagedFP,
 		StagedIdentity:    stagedID,
+		NoBackup:          noBackup,
 		BackupDir:         backupDir,
 	}); err != nil {
 		p.assetMu.Unlock()

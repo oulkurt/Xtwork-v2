@@ -4856,17 +4856,116 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		t.Fatalf("expected legacy stat: reload target removed, statErr=%v", statErr)
 	}
 
+	nbPlugins := t.TempDir()
+	nbData := t.TempDir()
+	nbInstalled := filepath.Join(nbData, "installed")
+	if err := os.MkdirAll(nbInstalled, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nbSrc := makeSrc("r28nobackup", "2.0.0", []string{})
+	nbTarget := filepath.Join(nbInstalled, "r28nobackup")
+	if err := os.Rename(nbSrc, nbTarget); err != nil {
+		t.Fatal(err)
+	}
+	nbFP, err := hashDir(nbTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRegistry(nbData, registryFile{
+		Plugins: map[string]registryRecord{
+			"r28nobackup": {
+				PluginID:            "r28nobackup",
+				Source:              "local",
+				Enabled:             true,
+				Revision:            1,
+				GrantedCapabilities: []string{},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLifecycleTx(nbData, lifecycleTx{
+		OpID:              newOpID(),
+		Kind:              "reload",
+		PluginID:          "r28nobackup",
+		TargetDir:         nbTarget,
+		StagedFingerprint: nbFP,
+		NoBackup:          true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nbh, err := newHost(nbPlugins, nbData, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nbh.close()
+	nbh.mu.Lock()
+	nbLoaded := nbh.findFunctionalLocked("r28nobackup") != nil
+	nbh.mu.Unlock()
+	if nbLoaded {
+		t.Fatal("expected uncommitted noBackup reload with empty StagedIdentity NOT to load")
+	}
+	if _, statErr := os.Lstat(nbTarget); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected uncommitted noBackup reload target removed, statErr=%v", statErr)
+	}
+
 	dlBase := t.TempDir()
+	dlTarget := filepath.Join(dlBase, "missing-mount")
+	if err := os.MkdirAll(dlTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	dlLink := filepath.Join(dlBase, "data-link")
-	if symErr := os.Symlink(filepath.Join(dlBase, "missing-mount"), dlLink); symErr == nil {
+	symErr := os.Symlink(dlTarget, dlLink)
+	if symErr != nil {
+		if runtime.GOOS != "windows" {
+			t.Fatalf("expected symlink creation to succeed on %s: %v", runtime.GOOS, symErr)
+		}
+	} else {
+		if err := ensureDirDurable(filepath.Join(dlLink, "valid-sub")); err != nil {
+			t.Fatalf("expected ensureDirDurable under valid directory symlink to succeed, err=%v", err)
+		}
+		if err := os.RemoveAll(dlTarget); err != nil {
+			t.Fatal(err)
+		}
 		if err := ensureDirDurable(dlLink); err == nil {
-			t.Fatal("expected ensureDirDurable on dangling symlink to fail")
+			t.Fatal("expected ensureDirDurable on dangling directory symlink to fail")
 		}
 		if err := ensureDirDurable(filepath.Join(dlLink, "installed")); err == nil {
-			t.Fatal("expected ensureDirDurable under dangling symlink to fail")
+			t.Fatal("expected ensureDirDurable under dangling directory symlink to fail")
 		}
 		if linfo, lerr := os.Lstat(dlLink); lerr != nil || linfo.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("expected dangling symlink preserved after ensureDirDurable failure, linfo=%v lerr=%v", linfo, lerr)
+			t.Fatalf("expected dangling directory symlink preserved after ensureDirDurable failure, linfo=%v lerr=%v", linfo, lerr)
 		}
 	}
+
+	if id, ok := winCreationDirIdentity(fakeWinDirInfo{hi: 12, lo: 34, mode: os.ModeDir | 0o700}); !ok || id != "win:12:34:700" {
+		t.Fatalf("expected non-zero win CreationTime identity, got id=%q ok=%v", id, ok)
+	}
+	if id, ok := winCreationDirIdentity(fakeWinDirInfo{hi: 0, lo: 0, mode: os.ModeDir | 0o700}); ok || id != "" {
+		t.Fatalf("expected zero win CreationTime rejected, got id=%q ok=%v", id, ok)
+	}
+}
+
+type fakeWinFiletime struct {
+	LowDateTime  uint32
+	HighDateTime uint32
+}
+
+type fakeWinAttrData struct {
+	CreationTime fakeWinFiletime
+}
+
+type fakeWinDirInfo struct {
+	hi   uint32
+	lo   uint32
+	mode os.FileMode
+}
+
+func (f fakeWinDirInfo) Name() string       { return "dir" }
+func (f fakeWinDirInfo) Size() int64        { return 0 }
+func (f fakeWinDirInfo) Mode() os.FileMode  { return f.mode }
+func (f fakeWinDirInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeWinDirInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeWinDirInfo) Sys() any {
+	return &fakeWinAttrData{CreationTime: fakeWinFiletime{LowDateTime: f.lo, HighDateTime: f.hi}}
 }
