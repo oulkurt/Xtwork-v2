@@ -1332,6 +1332,13 @@ func TestRound12AppearanceReloadUninstallSerializationAndViewAssetIsolation(t *t
 		t.Fatal("expected r12view functional entry")
 	}
 	viewEntry.opMu.Lock()
+	htmlWhileOpBusy, busyErr := readViewAsset()
+	viewEntry.opMu.Unlock()
+	if busyErr != nil || htmlWhileOpBusy != "<h1>V1</h1>" {
+		t.Fatalf("expected views.asset not to wait behind p.opMu worker lock, got html=%q err=%+v", htmlWhileOpBusy, busyErr)
+	}
+
+	viewEntry.assetMu.Lock()
 	assetDone := make(chan string, 1)
 	go func() {
 		html, perr := readViewAsset()
@@ -1342,11 +1349,11 @@ func TestRound12AppearanceReloadUninstallSerializationAndViewAssetIsolation(t *t
 	}()
 	select {
 	case got := <-assetDone:
-		viewEntry.opMu.Unlock()
-		t.Fatalf("expected views.asset to block while p.opMu is held, got %q immediately", got)
+		viewEntry.assetMu.Unlock()
+		t.Fatalf("expected views.asset to block while p.assetMu write lock is held, got %q immediately", got)
 	case <-time.After(25 * time.Millisecond):
 	}
-	viewEntry.opMu.Unlock()
+	viewEntry.assetMu.Unlock()
 	if got := <-assetDone; got != "<h1>V1</h1>" {
 		t.Fatalf("expected unblocked views.asset to return V1, got %q", got)
 	}
@@ -1391,5 +1398,255 @@ func TestRound12AppearanceReloadUninstallSerializationAndViewAssetIsolation(t *t
 	afterHTML, afterErr := readViewAsset()
 	if afterErr != nil || afterHTML != "<h1>V1</h1>" {
 		t.Fatalf("expected views.asset after rolled-back reloads to remain V1, got html=%q err=%+v", afterHTML, afterErr)
+	}
+}
+
+func TestRound13PluginHostReservedIDUninstallFailureSnapshotOrderAndScheduleGuard(t *testing.T) {
+	pluginsDir := t.TempDir()
+	dataDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(dataDir, "installed"), 0o700)
+		_ = os.Chmod(dataDir, 0o700)
+	})
+
+	var snapMu sync.Mutex
+	var emittedSnapshots [][]pluginSnapshot
+	h, err := newHostWithOptions(pluginsDir, dataDir, "", "UTC", hostOptions{
+		onEvent: func(event string, payload any) {
+			if event != "server.snapshotChanged" {
+				return
+			}
+			m, ok := payload.(map[string]any)
+			if !ok {
+				return
+			}
+			list, ok := m["plugins"].([]pluginSnapshot)
+			if !ok {
+				return
+			}
+			snapMu.Lock()
+			emittedSnapshots = append(emittedSnapshots, slices.Clone(list))
+			snapMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+
+	reservedFuncSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(reservedFuncSrc, "plugin.json"), []byte(`{
+		"api": 2,
+		"id": "installed",
+		"name": "Reserved Func",
+		"version": "1.0.0",
+		"kind": "functional",
+		"description": "Reserved id test",
+		"icon": "puzzle",
+		"worker": "worker.js",
+		"capabilities": []
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reservedFuncSrc, "worker.js"), []byte(`export const tools = {};`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reservedFuncInstall, _ := json.Marshal(map[string]any{"sourceDir": reservedFuncSrc})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: reservedFuncInstall}); resp.Error == nil {
+		t.Fatal("expected installing functional plugin with reserved id 'installed' to fail")
+	}
+
+	reservedAppSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(reservedAppSrc, "plugin.json"), []byte(`{
+		"api": 2,
+		"id": "installed",
+		"name": "Reserved App",
+		"version": "1.0.0",
+		"kind": "appearance",
+		"description": "Reserved app id test",
+		"icon": "palette",
+		"contributes": {
+			"theme": { "id": "res-theme", "tokens": { "background": "#000000" } }
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reservedAppInstall, _ := json.Marshal(map[string]any{"sourceDir": reservedAppSrc})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: reservedAppInstall}); resp.Error == nil {
+		t.Fatal("expected installing appearance plugin with reserved id 'installed' to fail")
+	}
+
+	schedSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(schedSrc, "plugin.json"), []byte(`{
+		"api": 2,
+		"id": "r13sched",
+		"name": "R13 Sched",
+		"version": "1.0.0",
+		"kind": "functional",
+		"description": "Round 13 schedule and uninstall test",
+		"icon": "puzzle",
+		"worker": "worker.js",
+		"capabilities": ["schedule", "agent.tools"],
+		"contributes": {
+			"tools": [
+				{
+					"name": "ping",
+					"title": "Ping",
+					"description": "Ping tool.",
+					"inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+					"readOnly": true,
+					"confirm": false
+				}
+			]
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(schedSrc, "worker.js"), []byte(`export const tools = { ping: async () => ({ ok: true }) }; export const onSchedule = async () => ({});`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installSchedParams, _ := json.Marshal(map[string]any{"sourceDir": schedSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installSchedParams}); resp.Error != nil {
+		t.Fatalf("install r13sched failed: %+v", resp.Error)
+	}
+
+	if err := os.Chmod(h.installedDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	uninstallSchedParams, _ := json.Marshal(map[string]any{"pluginId": "r13sched", "deleteData": true})
+	uninstallFail := h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallSchedParams})
+	if err := os.Chmod(h.installedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if uninstallFail.Error == nil {
+		t.Fatal("expected uninstall to fail when installedDir is read-only and files cannot be removed")
+	}
+	h.mu.Lock()
+	schedEntry := h.findFunctionalLocked("r13sched")
+	h.mu.Unlock()
+	if schedEntry == nil || schedEntry.uninstalled {
+		t.Fatal("expected failed uninstall to keep r13sched registered in host")
+	}
+
+	invokePingParams, _ := json.Marshal(map[string]any{
+		"name":     "r13sched__ping",
+		"input":    map[string]any{},
+		"context":  map[string]any{},
+		"approved": true,
+	})
+	if resp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: invokePingParams}); resp.Error != nil {
+		t.Fatalf("ping r13sched failed: %+v", resp.Error)
+	}
+
+	pastDue := h.now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	schedEntry.schedule.mu.Lock()
+	schedEntry.schedule.items["r13-job"] = scheduleEntry{
+		ID:      "r13-job",
+		At:      pastDue,
+		Repeat:  "daily",
+		Payload: json.RawMessage(`{"tick":1}`),
+	}
+	schedEntry.schedule.loaded = true
+	seedErr := schedEntry.schedule.persistLocked(schedEntry.schedule.items)
+	schedEntry.schedule.mu.Unlock()
+	if seedErr != nil {
+		t.Fatalf("seed schedule job failed: %v", seedErr)
+	}
+
+	schedEntry.opMu.Lock()
+	var tickWG sync.WaitGroup
+	tickWG.Add(1)
+	go func() {
+		defer tickWG.Done()
+		h.runSchedules(t.Context())
+	}()
+	time.Sleep(20 * time.Millisecond)
+	var uninstallResp response
+	var uninstWG sync.WaitGroup
+	uninstWG.Add(1)
+	go func() {
+		defer uninstWG.Done()
+		uninstallResp = h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallSchedParams})
+	}()
+	time.Sleep(20 * time.Millisecond)
+	schedEntry.opMu.Unlock()
+	uninstWG.Wait()
+	tickWG.Wait()
+	if uninstallResp.Error != nil {
+		t.Fatalf("expected r13sched uninstall to succeed, got %+v", uninstallResp.Error)
+	}
+	if _, statErr := os.Lstat(filepath.Join(h.dataDir, "r13sched", "schedules.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected schedules.json not to be recreated after uninstall with deleteData, statErr=%v", statErr)
+	}
+
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installSchedParams}); resp.Error != nil {
+		t.Fatalf("reinstall r13sched failed: %+v", resp.Error)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: invokePingParams}); resp.Error != nil {
+		t.Fatalf("reinstalled ping failed: %+v", resp.Error)
+	}
+
+	var reinstallWG sync.WaitGroup
+	reinstallWG.Add(2)
+	go func() {
+		defer reinstallWG.Done()
+		_ = h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallSchedParams})
+	}()
+	go func() {
+		defer reinstallWG.Done()
+		time.Sleep(5 * time.Millisecond)
+		for range 20 {
+			resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installSchedParams})
+			if resp.Error == nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	reinstallWG.Wait()
+
+	h.mu.Lock()
+	presentNow := h.findFunctionalLocked("r13sched") != nil
+	h.mu.Unlock()
+	snapMu.Lock()
+	var lastEmitted []pluginSnapshot
+	if len(emittedSnapshots) > 0 {
+		lastEmitted = emittedSnapshots[len(emittedSnapshots)-1]
+	}
+	snapMu.Unlock()
+	lastHasSched := false
+	for _, s := range lastEmitted {
+		if s.PluginID == "r13sched" {
+			lastHasSched = true
+			break
+		}
+	}
+	if presentNow != lastHasSched {
+		t.Fatalf("expected final emitted snapshot presence (%v) to match live host state (%v)", lastHasSched, presentNow)
+	}
+
+	reloadSchedParams, _ := json.Marshal(map[string]any{"pluginId": "r13sched", "sourceDir": schedSrc})
+	var raceWG sync.WaitGroup
+	raceWG.Add(2)
+	go func() {
+		defer raceWG.Done()
+		_ = h.dispatch(t.Context(), request{Method: "plugins.install", Params: installSchedParams})
+	}()
+	go func() {
+		defer raceWG.Done()
+		_ = h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadSchedParams})
+	}()
+	raceWG.Wait()
+
+	h.mu.Lock()
+	dupCount := 0
+	for _, entry := range h.plugins {
+		if entry.manifest.ID == "r13sched" {
+			dupCount++
+		}
+	}
+	h.mu.Unlock()
+	if dupCount > 1 {
+		t.Fatalf("expected no duplicate r13sched entries after concurrent install+reload, got %d", dupCount)
 	}
 }

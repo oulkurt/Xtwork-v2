@@ -3802,26 +3802,28 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           yield* Effect.promise(() => writeFile(join(defDir, "SOUL.md"), legacySoul, "utf8"));
           yield* Effect.promise(() => writeFile(join(defDir, "ROLE.md"), legacyRole, "utf8"));
 
-          const crashOnImportLeaders: Pick<typeof leaders, "updateLeader" | "getLeader"> = {
-            getLeader: (id) => leaders.getLeader(id),
-            updateLeader: () =>
-              Effect.promise(() => chmod(defDir, 0o500)).pipe(
-                Effect.flatMap(() => Effect.fail(imError("simulated crash before db commit"))),
-              ) as unknown as ReturnType<typeof leaders.updateLeader>,
-          };
-          const importFail = yield* Effect.promise(() =>
-            syncLeaderSoulFilesAndDb({
-              home,
-              leaders: crashOnImportLeaders,
-              leaderId: defLeader.id,
-              content: legacySoul,
-              mode: "import",
-            }),
-          );
-          expect(importFail.ok).toBe(false);
-          yield* Effect.promise(() => chmod(defDir, 0o700));
-          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(true);
-          expect((yield* leaders.getLeader(defLeader.id))?.role).toBe("");
+          if (process.platform !== "win32") {
+            const crashOnImportLeaders: Pick<typeof leaders, "updateLeader" | "getLeader"> = {
+              getLeader: (id) => leaders.getLeader(id),
+              updateLeader: () =>
+                Effect.promise(() => chmod(defDir, 0o500)).pipe(
+                  Effect.flatMap(() => Effect.fail(imError("simulated crash before db commit"))),
+                ) as unknown as ReturnType<typeof leaders.updateLeader>,
+            };
+            const importFail = yield* Effect.promise(() =>
+              syncLeaderSoulFilesAndDb({
+                home,
+                leaders: crashOnImportLeaders,
+                leaderId: defLeader.id,
+                content: legacySoul,
+                mode: "import",
+              }),
+            );
+            expect(importFail.ok).toBe(false);
+            yield* Effect.promise(() => chmod(defDir, 0o700));
+            expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(true);
+            expect((yield* leaders.getLeader(defLeader.id))?.role).toBe("");
+          }
 
           yield* reconcileAndBootstrapLeaderRoles({ home, leaders });
           expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(false);
@@ -4177,8 +4179,14 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           expect(normalizeMemoryGuardPathKey("private/ß.md", "win32")).not.toBe(
             normalizeMemoryGuardPathKey("private/ss.md", "win32"),
           );
-          expect(normalizeMemoryGuardPathKey("private/Σ.md", "win32")).toBe(
+          expect(normalizeMemoryGuardPathKey("private/Σ.md", "win32")).not.toBe(
             normalizeMemoryGuardPathKey("private/ς.md", "win32"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/Σ.md", "win32")).toBe(
+            normalizeMemoryGuardPathKey("private/σ.md", "win32"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/ᾀ.md", "win32")).toBe(
+            normalizeMemoryGuardPathKey("private/ᾈ.md", "win32"),
           );
           expect(normalizeMemoryGuardPathKey("private/İ.md", "darwin")).toBe(
             normalizeMemoryGuardPathKey("private/I\u0307.md", "darwin"),
@@ -4186,6 +4194,147 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           expect(normalizeMemoryGuardPathKey("private/RÉSUMÉ.md", "darwin")).toBe(
             normalizeMemoryGuardPathKey("private/re\u0301sume\u0301.md", "darwin"),
           );
+
+          const devanagariQaName = "\u0958.md";
+          expect(isValidMarkdownName(devanagariQaName)).toBe(true);
+          expect(isValidMarkdownName("\u0301leading-mark.md")).toBe(false);
+          yield* Effect.promise(() =>
+            legacyMemory.write("private", "# Devanagari Qa Note\n", devanagariQaName, defLeader.id),
+          );
+          expect(
+            yield* Effect.promise(() => legacyMemory.read("private", devanagariQaName, defLeader.id)),
+          ).toBe("# Devanagari Qa Note\n");
+
+          const sql = yield* SqlClient.SqlClient;
+          const winInquiries = yield* makeNavigatorInquiriesStore({ platform: "win32" });
+          const nowWin = Date.now();
+          yield* sql`
+            INSERT INTO xtwork_navigator_inquiries (
+              id, leader_id, thread_id, run_id, kind, status, title, summary,
+              payload_json, payload_hash, result_json, idempotency_key, item_id,
+              created_at, updated_at, decided_at
+            ) VALUES (
+              'inq-r13-win-idot', ${defLeader.id}, 'xtwork-leader-r13-win', NULL,
+              'memory_guard', 'pending', 'Confirm İ.md', 'Legacy folded key',
+              ${JSON.stringify({
+                scope: "private",
+                note: "İ.md",
+                relativePath: "private/memory/İ.md",
+                previousSha256: "shaWin1",
+                nextSha256: "shaWin2",
+                proposedText: "new-idot",
+              })},
+              'hash-r13-idot', NULL,
+              ${`memory_guard:${defLeader.id}:private/memory/i\u0307.md:shaWin1:shaWin2`},
+              NULL, ${nowWin}, ${nowWin}, NULL
+            )
+          `;
+          const winInquiriesAfterUpgrade = yield* makeNavigatorInquiriesStore({ platform: "win32" });
+          const decomposedCard = yield* winInquiriesAfterUpgrade.createInquiry({
+            leaderId: defLeader.id,
+            threadId: "xtwork-leader-r13-win",
+            kind: "memory_guard",
+            title: "Confirm İ.md",
+            summary: "Decomposed I+dot should not reuse İ.md card",
+            payload: {
+              scope: "private",
+              note: "I\u0307.md",
+              relativePath: "private/memory/I\u0307.md",
+              previousSha256: "shaWin1",
+              nextSha256: "shaWin2",
+              proposedText: "new-decomposed",
+            },
+            idempotencyKey: `memory_guard:${defLeader.id}:${normalizeMemoryGuardPathKey("private/memory/I\u0307.md", "win32")}:shaWin1:shaWin2`,
+          });
+          expect(decomposedCard.id).not.toBe("inq-r13-win-idot");
+          expect((decomposedCard.payload as { readonly relativePath: string }).relativePath).toBe(
+            "private/memory/I\u0307.md",
+          );
+          const sameIdotCard = yield* winInquiriesAfterUpgrade.createInquiry({
+            leaderId: defLeader.id,
+            threadId: "xtwork-leader-r13-win",
+            kind: "memory_guard",
+            title: "Confirm İ.md again",
+            summary: "Same İ.md should match upgraded card",
+            payload: {
+              scope: "private",
+              note: "İ.md",
+              relativePath: "private/memory/İ.md",
+              previousSha256: "shaWin1",
+              nextSha256: "shaWin2",
+              proposedText: "new-idot",
+            },
+            idempotencyKey: `memory_guard:${defLeader.id}:${normalizeMemoryGuardPathKey("private/memory/İ.md", "win32")}:shaWin1:shaWin2`,
+          });
+          expect(sameIdotCard.id).toBe("inq-r13-win-idot");
+
+          const greekBase = yield* winInquiries.createInquiry({
+            leaderId: defLeader.id,
+            threadId: "xtwork-leader-r13-win",
+            kind: "memory_guard",
+            title: "Confirm ᾀ.md",
+            summary: "Greek small alpha ypogegrammeni",
+            payload: {
+              scope: "private",
+              note: "ᾀ.md",
+              relativePath: "private/memory/ᾀ.md",
+              previousSha256: "shaG1",
+              nextSha256: "shaG2",
+              proposedText: "g",
+            },
+            idempotencyKey: `memory_guard:${defLeader.id}:private/memory/ᾀ.md:shaG1:shaG2`,
+          });
+          const greekAlias = yield* winInquiries.createInquiry({
+            leaderId: defLeader.id,
+            threadId: "xtwork-leader-r13-win",
+            kind: "memory_guard",
+            title: "Confirm ᾈ.md",
+            summary: "Greek capital alpha prosgegrammeni",
+            payload: {
+              scope: "private",
+              note: "ᾈ.md",
+              relativePath: "private/memory/ᾈ.md",
+              previousSha256: "shaG1",
+              nextSha256: "shaG2",
+              proposedText: "g",
+            },
+            idempotencyKey: `memory_guard:${defLeader.id}:private/memory/ᾈ.md:shaG1:shaG2`,
+          });
+          expect(greekAlias.id).toBe(greekBase.id);
+
+          const sigmaUpper = yield* winInquiries.createInquiry({
+            leaderId: defLeader.id,
+            threadId: "xtwork-leader-r13-win",
+            kind: "memory_guard",
+            title: "Confirm Σ.md",
+            summary: "Greek capital sigma",
+            payload: {
+              scope: "private",
+              note: "Σ.md",
+              relativePath: "private/memory/Σ.md",
+              previousSha256: "shaS1",
+              nextSha256: "shaS2",
+              proposedText: "s",
+            },
+            idempotencyKey: `memory_guard:${defLeader.id}:private/memory/Σ.md:shaS1:shaS2`,
+          });
+          const sigmaFinal = yield* winInquiries.createInquiry({
+            leaderId: defLeader.id,
+            threadId: "xtwork-leader-r13-win",
+            kind: "memory_guard",
+            title: "Confirm ς.md",
+            summary: "Greek final sigma distinct on NTFS",
+            payload: {
+              scope: "private",
+              note: "ς.md",
+              relativePath: "private/memory/ς.md",
+              previousSha256: "shaS1",
+              nextSha256: "shaS2",
+              proposedText: "s",
+            },
+            idempotencyKey: `memory_guard:${defLeader.id}:private/memory/ς.md:shaS1:shaS2`,
+          });
+          expect(sigmaFinal.id).not.toBe(sigmaUpper.id);
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
       );
     } finally {

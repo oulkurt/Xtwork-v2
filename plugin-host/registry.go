@@ -81,10 +81,26 @@ func cleanupStagingDirs(installedDir string) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".staging-") || strings.HasPrefix(name, ".backup-") {
-			_ = os.RemoveAll(filepath.Join(installedDir, name))
+		if strings.HasPrefix(name, ".staging-") || strings.HasPrefix(name, ".backup-") || strings.HasPrefix(name, ".uninstall-") {
+			removeDirForce(filepath.Join(installedDir, name))
 		}
 	}
+}
+
+func removeDirForce(dir string) {
+	if err := os.RemoveAll(dir); err == nil {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(dir)
 }
 
 func diagnosticWireError(err error) *protocol.Error {
@@ -271,4 +287,51 @@ func swapDirectoryAtomic(stagingDir, targetDir, installedDir string) error {
 	}
 	swap.commit()
 	return nil
+}
+
+type directoryRemove struct {
+	targetDir   string
+	trashParent string
+	backupDir   string
+	hadTarget   bool
+}
+
+func beginDirectoryRemove(targetDir, installedDir string) (*directoryRemove, error) {
+	if _, err := os.Lstat(targetDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &directoryRemove{targetDir: targetDir, hadTarget: false}, nil
+		}
+		return nil, err
+	}
+	trashParent, err := os.MkdirTemp(installedDir, ".uninstall-")
+	if err != nil {
+		return nil, err
+	}
+	backupDir := filepath.Join(trashParent, "plugin")
+	if err := os.Rename(targetDir, backupDir); err != nil {
+		_ = os.RemoveAll(trashParent)
+		return nil, err
+	}
+	return &directoryRemove{
+		targetDir:   targetDir,
+		trashParent: trashParent,
+		backupDir:   backupDir,
+		hadTarget:   true,
+	}, nil
+}
+
+func (r *directoryRemove) commit() {
+	if r != nil && r.hadTarget && r.trashParent != "" {
+		removeDirForce(r.trashParent)
+	}
+}
+
+func (r *directoryRemove) rollback() {
+	if r == nil || !r.hadTarget {
+		return
+	}
+	_ = os.Rename(r.backupDir, r.targetDir)
+	if r.trashParent != "" {
+		removeDirForce(r.trashParent)
+	}
 }

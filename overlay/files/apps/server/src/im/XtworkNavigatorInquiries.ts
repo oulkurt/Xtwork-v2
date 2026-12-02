@@ -14,7 +14,11 @@ import {
   type CompanionScope,
   type NavigatorPluginToolPolicy,
 } from "./XtworkImSecurity.ts";
-import { normalizeMemoryGuardInquiryKey, type XtworkNavigatorHome } from "./XtworkNavigatorHome.ts";
+import {
+  normalizeMemoryGuardInquiryKey,
+  normalizeMemoryGuardPathKey,
+  type XtworkNavigatorHome,
+} from "./XtworkNavigatorHome.ts";
 import { getNavigatorTemplate } from "./XtworkNavigatorTemplates.ts";
 
 export type InquiryKind = "ask" | "offer" | "peer_create" | "crew_dispatch" | "memory_guard" | "squad_handoff";
@@ -408,8 +412,37 @@ export function validateInquiryPayload(kind: InquiryKind, raw: unknown): Inquiry
   return raw as unknown as MemoryGuardInquiryPayload;
 }
 
-export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
+function parseJsonSafe(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function canonicalMemoryGuardMatchKey(
+  leaderId: string,
+  payload: unknown,
+  fallbackIdempotencyKey: string,
+  platform: NodeJS.Platform,
+): string {
+  if (
+    fallbackIdempotencyKey.startsWith("memory_guard:") &&
+    isRecord(payload) &&
+    typeof payload.relativePath === "string" &&
+    typeof payload.previousSha256 === "string" &&
+    typeof payload.nextSha256 === "string"
+  ) {
+    return `memory_guard:${leaderId}:${normalizeMemoryGuardPathKey(payload.relativePath, platform)}:${payload.previousSha256}:${payload.nextSha256}`;
+  }
+  return normalizeMemoryGuardInquiryKey(fallbackIdempotencyKey, platform);
+}
+
+export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* (
+  options?: { readonly platform?: NodeJS.Platform },
+) {
   const sql = yield* SqlClient.SqlClient;
+  const platform: NodeJS.Platform = options?.platform ?? process.platform;
 
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_navigator_inquiries (
     id TEXT PRIMARY KEY,
@@ -443,6 +476,33 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
   yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_inquiries_peer_create_run
     ON xtwork_navigator_inquiries(leader_id, run_id)
     WHERE kind = 'peer_create' AND run_id IS NOT NULL`;
+  const pendingMemoryGuardsOnBoot = yield* sql<{
+    readonly id: string;
+    readonly leaderId: string;
+    readonly payloadJson: string;
+    readonly idempotencyKey: string | null;
+  }>`
+    SELECT id, leader_id AS "leaderId", payload_json AS "payloadJson", idempotency_key AS "idempotencyKey"
+    FROM xtwork_navigator_inquiries
+    WHERE kind = 'memory_guard' AND status = 'pending' AND idempotency_key IS NOT NULL
+  `;
+  for (const row of pendingMemoryGuardsOnBoot) {
+    if (!row.idempotencyKey || !row.idempotencyKey.startsWith("memory_guard:")) continue;
+    const parsedPayload = parseJsonSafe(row.payloadJson);
+    const rebuiltKey = canonicalMemoryGuardMatchKey(
+      row.leaderId,
+      parsedPayload,
+      row.idempotencyKey,
+      platform,
+    );
+    if (rebuiltKey !== row.idempotencyKey) {
+      yield* sql`
+        UPDATE xtwork_navigator_inquiries
+        SET idempotency_key = ${rebuiltKey}
+        WHERE id = ${row.id} AND status = 'pending'
+      `.pipe(Effect.ignore);
+    }
+  }
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_home_write_journal (
     inquiry_id TEXT PRIMARY KEY,
     leader_id TEXT NOT NULL,
@@ -553,12 +613,11 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
             return rowToInquiry(existingByRun);
           }
         }
+        let storedIdempotencyKey = idempotencyKey;
         if (idempotencyKey) {
-          const caseInsensitiveGuard =
-            input.kind === "memory_guard" &&
-            (process.platform === "darwin" || process.platform === "win32");
+          const isMemoryGuard = input.kind === "memory_guard";
           let existing: InquiryRow | undefined;
-          if (caseInsensitiveGuard) {
+          if (isMemoryGuard) {
             const pendingGuards = yield* sql<InquiryRow>`
               SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
                 kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
@@ -570,12 +629,27 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
                 AND status = 'pending'
                 AND idempotency_key IS NOT NULL
             `;
-            const targetKey = normalizeMemoryGuardInquiryKey(idempotencyKey);
-            existing = pendingGuards.find(
-              (row) =>
-                row.idempotencyKey !== null &&
-                normalizeMemoryGuardInquiryKey(row.idempotencyKey) === targetKey,
+            const targetKey = canonicalMemoryGuardMatchKey(
+              input.leaderId,
+              normalizedPayload,
+              idempotencyKey,
+              platform,
             );
+            if (idempotencyKey.startsWith("memory_guard:")) {
+              storedIdempotencyKey = targetKey;
+            }
+            existing = pendingGuards.find((row) => {
+              if (row.idempotencyKey === null) return false;
+              const rowPayload = parseJsonSafe(row.payloadJson);
+              return (
+                canonicalMemoryGuardMatchKey(
+                  row.leaderId,
+                  rowPayload,
+                  row.idempotencyKey,
+                  platform,
+                ) === targetKey
+              );
+            });
           } else {
             const [exact] = yield* sql<InquiryRow>`
               SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
@@ -603,7 +677,7 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
           ) VALUES (
             ${id}, ${input.leaderId}, ${input.threadId}, ${normalizedRunId},
             ${input.kind}, ${"pending"}, ${title}, ${summary},
-            ${payloadJson}, ${payloadHash}, ${null}, ${idempotencyKey}, ${input.itemId ?? null}, ${now}, ${now}, ${null}
+            ${payloadJson}, ${payloadHash}, ${null}, ${storedIdempotencyKey}, ${input.itemId ?? null}, ${now}, ${now}, ${null}
           )
         `;
         return (yield* getInquiry(id))!;

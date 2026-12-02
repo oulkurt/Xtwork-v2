@@ -56,6 +56,9 @@ type host struct {
 	idleTimeout      time.Duration
 	now              func() time.Time
 
+	lifecycleMu sync.Mutex
+	snapshotMu  sync.Mutex
+
 	mu          sync.Mutex
 	catalog     []toolDescriptor
 	tools       map[string]toolEntry
@@ -73,6 +76,7 @@ type host struct {
 
 type pluginEntry struct {
 	opMu               sync.Mutex
+	assetMu            sync.RWMutex
 	activeCallApproved bool
 	lastUsed           time.Time
 	crashes            []time.Time
@@ -799,8 +803,13 @@ func (h *host) emitEvent(event string, payload any) {
 	}
 }
 
-func (h *host) emitSnapshotChanged(snapshots []pluginSnapshot) {
+func (h *host) emitCurrentSnapshot() {
+	h.snapshotMu.Lock()
+	h.mu.Lock()
+	snapshots := h.snapshotsLocked()
+	h.mu.Unlock()
 	h.emitEvent("server.snapshotChanged", map[string]any{"plugins": snapshots})
+	h.snapshotMu.Unlock()
 }
 
 func (h *host) handleViewsNotify(pluginID string, params json.RawMessage) ([]byte, *protocol.Error) {
@@ -869,23 +878,42 @@ func (h *host) runSchedules(ctx context.Context) {
 
 	now := h.now()
 	for _, p := range candidates {
-		due := p.schedule.takeDue(now, h.loc)
+		if ctx.Err() != nil {
+			return
+		}
+		p.opMu.Lock()
+		h.mu.Lock()
+		eligible := !p.uninstalled &&
+			h.findFunctionalLocked(p.manifest.ID) == p &&
+			p.enabled &&
+			p.snapshot.State != "failed" &&
+			p.schedule != nil &&
+			slices.Contains(p.grantedCapabilities, "schedule")
+		pluginID := p.manifest.ID
+		sched := p.schedule
+		h.mu.Unlock()
+		if !eligible {
+			p.opMu.Unlock()
+			continue
+		}
+		due := sched.takeDue(now, h.loc)
 		for _, item := range due {
 			if ctx.Err() != nil {
+				p.opMu.Unlock()
 				return
 			}
 			input := item.Payload
 			if len(input) == 0 {
 				input = json.RawMessage("null")
 			}
-			_, perr := h.invokePlugin(ctx, p, protocol.PluginInvokeRequest{
+			_, perr := h.invokePluginLocked(ctx, p, protocol.PluginInvokeRequest{
 				Kind:  "schedule",
 				Name:  item.ID,
 				Input: input,
 			}, false)
 			rec := auditRecord{
 				TS:       h.now().UTC().Format(time.RFC3339Nano),
-				PluginID: p.manifest.ID,
+				PluginID: pluginID,
 				Kind:     "schedule",
 				Name:     item.ID,
 				OK:       perr == nil,
@@ -895,6 +923,7 @@ func (h *host) runSchedules(ctx context.Context) {
 			}
 			h.audit.record(rec)
 		}
+		p.opMu.Unlock()
 	}
 }
 
@@ -1155,9 +1184,8 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		snap := app.snapshot
-		snapshots := h.snapshotsLocked()
 		h.mu.Unlock()
-		h.emitSnapshotChanged(snapshots)
+		h.emitCurrentSnapshot()
 		return snap, nil
 	}
 
@@ -1203,12 +1231,11 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		}
 		snap := p.snapshot
 		h.rebuildCatalogLocked()
-		snapshots := h.snapshotsLocked()
 		h.mu.Unlock()
 		if toClose != nil {
 			toClose.close()
 		}
-		h.emitSnapshotChanged(snapshots)
+		h.emitCurrentSnapshot()
 		return snap, nil
 	}
 
@@ -1283,10 +1310,9 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 	}
 	snap := p.snapshot
 	h.rebuildCatalogLocked()
-	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
-	h.emitSnapshotChanged(snapshots)
+	h.emitCurrentSnapshot()
 	return snap, nil
 }
 
@@ -1373,17 +1399,19 @@ func (h *host) setFolder(params setFolderParams) (any, *protocol.Error) {
 	p.worker = nil
 	snap := p.snapshot
 	h.rebuildCatalogLocked()
-	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
 	if toClose != nil {
 		toClose.close()
 	}
-	h.emitSnapshotChanged(snapshots)
+	h.emitCurrentSnapshot()
 	return snap, nil
 }
 
 func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+
 	stagingDir, manifest, perr := stageAndValidatePlugin(params.SourceDir, h.installedDir)
 	if perr != nil {
 		return nil, perr
@@ -1436,9 +1464,8 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		snap := app.snapshot
-		snapshots := h.snapshotsLocked()
 		h.mu.Unlock()
-		h.emitSnapshotChanged(snapshots)
+		h.emitCurrentSnapshot()
 		return snap, nil
 	}
 
@@ -1473,14 +1500,16 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	}
 	snap := entry.snapshot
 	h.rebuildCatalogLocked()
-	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
-	h.emitSnapshotChanged(snapshots)
+	h.emitCurrentSnapshot()
 	return snap, nil
 }
 
 func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+
 	h.mu.Lock()
 	p := h.findFunctionalLocked(params.PluginID)
 	app := h.findAppearanceLocked(params.PluginID)
@@ -1569,11 +1598,10 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		snap := app.snapshot
-		snapshots := h.snapshotsLocked()
 		h.mu.Unlock()
 
 		swap.commit()
-		h.emitSnapshotChanged(snapshots)
+		h.emitCurrentSnapshot()
 		return snap, nil
 	}
 
@@ -1632,8 +1660,10 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		return nil, diagnosticWireError(err)
 	}
 
+	p.assetMu.Lock()
 	swap, err := beginDirectorySwap(stagingDir, installDir, h.installedDir)
 	if err != nil {
+		p.assetMu.Unlock()
 		return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
 	}
 	cleanupStaging = false
@@ -1642,6 +1672,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
 		swap.rollback()
 		h.mu.Unlock()
+		p.assetMu.Unlock()
 		return nil, wireError(protocol.CodePathUnresolved)
 	}
 	prevRevision := p.revision
@@ -1709,24 +1740,28 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		p.snapshot = prevSnapshot
 		swap.rollback()
 		h.mu.Unlock()
+		p.assetMu.Unlock()
 		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 	}
 	toClose := p.worker
 	p.worker = nil
 	snap := p.snapshot
 	h.rebuildCatalogLocked()
-	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
 	swap.commit()
+	p.assetMu.Unlock()
 	if toClose != nil {
 		toClose.close()
 	}
-	h.emitSnapshotChanged(snapshots)
+	h.emitCurrentSnapshot()
 	return snap, nil
 }
 
 func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+
 	h.mu.Lock()
 	p := h.findFunctionalLocked(params.PluginID)
 	app := h.findAppearanceLocked(params.PluginID)
@@ -1740,13 +1775,34 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 	}
 	h.mu.Unlock()
 
-	var snapshots []pluginSnapshot
+	installDir := filepath.Join(h.installedDir, params.PluginID)
+	deletePluginData := func() {
+		if !params.DeleteData {
+			return
+		}
+		pluginDataDir := filepath.Clean(filepath.Join(h.dataDir, params.PluginID))
+		if pluginDataDir == filepath.Clean(h.installedDir) || pluginDataDir == filepath.Clean(h.dataDir) {
+			return
+		}
+		removeDirForce(pluginDataDir)
+	}
+
 	if p != nil {
 		p.opMu.Lock()
+		defer p.opMu.Unlock()
+
+		p.assetMu.Lock()
+		rem, err := beginDirectoryRemove(installDir, h.installedDir)
+		if err != nil {
+			p.assetMu.Unlock()
+			return nil, failure(protocol.CodeInternalError, "uninstall_remove_failed")
+		}
+
 		h.mu.Lock()
 		if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
+			rem.rollback()
 			h.mu.Unlock()
-			p.opMu.Unlock()
+			p.assetMu.Unlock()
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
 		prevPlugins := slices.Clone(h.plugins)
@@ -1759,30 +1815,36 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 			p.enabled = prevEnabled
 			p.uninstalled = false
 			h.rebuildCatalogLocked()
+			rem.rollback()
 			h.mu.Unlock()
-			p.opMu.Unlock()
+			p.assetMu.Unlock()
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		toClose := p.worker
 		p.worker = nil
 		p.load.Files = nil
 		h.rebuildCatalogLocked()
-		snapshots = h.snapshotsLocked()
-		_ = os.RemoveAll(filepath.Join(h.installedDir, params.PluginID))
-		if params.DeleteData {
-			_ = os.RemoveAll(filepath.Join(h.dataDir, params.PluginID))
-		}
 		h.mu.Unlock()
+		p.assetMu.Unlock()
+
 		if toClose != nil {
 			toClose.close()
 		}
-		p.opMu.Unlock()
+		rem.commit()
+		deletePluginData()
 	} else {
 		app.opMu.Lock()
+		defer app.opMu.Unlock()
+
+		rem, err := beginDirectoryRemove(installDir, h.installedDir)
+		if err != nil {
+			return nil, failure(protocol.CodeInternalError, "uninstall_remove_failed")
+		}
+
 		h.mu.Lock()
 		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
+			rem.rollback()
 			h.mu.Unlock()
-			app.opMu.Unlock()
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
 		prevApps := slices.Clone(h.appearances)
@@ -1791,20 +1853,17 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		if err := h.saveRegistryLocked(); err != nil {
 			h.appearances = prevApps
 			app.uninstalled = false
+			rem.rollback()
 			h.mu.Unlock()
-			app.opMu.Unlock()
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
-		snapshots = h.snapshotsLocked()
-		_ = os.RemoveAll(filepath.Join(h.installedDir, params.PluginID))
-		if params.DeleteData {
-			_ = os.RemoveAll(filepath.Join(h.dataDir, params.PluginID))
-		}
 		h.mu.Unlock()
-		app.opMu.Unlock()
+
+		rem.commit()
+		deletePluginData()
 	}
 
-	h.emitSnapshotChanged(snapshots)
+	h.emitCurrentSnapshot()
 	return map[string]any{"uninstalled": true}, nil
 }
 
@@ -1998,8 +2057,8 @@ func (h *host) getViewAsset(params viewAssetParams) (any, *protocol.Error) {
 	}
 	h.mu.Unlock()
 
-	p.opMu.Lock()
-	defer p.opMu.Unlock()
+	p.assetMu.RLock()
+	defer p.assetMu.RUnlock()
 
 	h.mu.Lock()
 	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p || !p.enabled {
@@ -2459,10 +2518,9 @@ func (h *host) recordCrash(plugin *pluginEntry, reason string) {
 	} else {
 		plugin.snapshot.State = "stopped"
 	}
-	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
 	if tripped {
-		h.emitSnapshotChanged(snapshots)
+		h.emitCurrentSnapshot()
 	}
 }

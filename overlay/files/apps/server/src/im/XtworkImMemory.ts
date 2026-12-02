@@ -24,11 +24,19 @@ export function validateLeaderId(leaderId: string): string {
 }
 
 export function isValidMarkdownName(name: string): boolean {
-  return (
-    name.length <= 255 &&
-    /^[\p{L}\p{N}\p{M}_-]{1,250}\.md$/u.test(name) &&
-    /^[\p{L}\p{N}_-]{1,100}\.md$/u.test(name.normalize("NFC"))
-  );
+  if (name.length === 0 || name.length > 255 || !name.endsWith(".md")) {
+    return false;
+  }
+  const stem = name.slice(0, -3);
+  if (!/^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_-]{0,249}$/u.test(stem)) {
+    return false;
+  }
+  const nfcStem = stem.normalize("NFC");
+  if (!/^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_-]{0,249}$/u.test(nfcStem)) {
+    return false;
+  }
+  const baseLen = Array.from(nfcStem.replace(/\p{M}+/gu, "")).length;
+  return baseLen >= 1 && baseLen <= 100;
 }
 
 async function exists(path: string): Promise<boolean> {

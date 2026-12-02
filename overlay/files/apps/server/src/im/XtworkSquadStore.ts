@@ -1808,6 +1808,13 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
         Effect.gen(function* () {
           const { snapshotByThread, snapshotFailed } = yield* loadSnapshotWithStatus();
           const snapshotFetchedAt = Date.now();
+          const hasRunRecordReader =
+            deps.orchestrator !== undefined ||
+            typeof deps.projection?.getThreadRecords === "function";
+          const readThreadRuns = (threadId: ThreadId) =>
+            deps.orchestrator
+              ? deps.orchestrator.getThreadRecords(threadId, ["runs"]).pipe(Effect.result)
+              : deps.projection!.getThreadRecords(threadId, ["runs"]).pipe(Effect.result);
           const activeRows = yield* sql<SquadHandoffRow>`
             SELECT handoff_id AS "handoffId", squad_id AS "squadId", squad_sequence AS "squadSequence",
               from_leader_id AS "fromLeaderId", to_leader_id AS "toLeaderId",
@@ -1847,10 +1854,8 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
                   if (boundPolicy?.threadId) recoveryThreadId = boundPolicy.threadId;
                   if (boundPolicy?.runId) recoveryRunId = boundPolicy.runId;
                 }
-                if (recoveryThreadId && deps.orchestrator) {
-                  const recordsRes = yield* deps.orchestrator
-                    .getThreadRecords(ThreadId.make(recoveryThreadId), ["runs"])
-                    .pipe(Effect.result);
+                if (recoveryThreadId && hasRunRecordReader) {
+                  const recordsRes = yield* readThreadRuns(ThreadId.make(recoveryThreadId));
                   if (recordsRes._tag === "Failure") {
                     if (!isThreadNotFoundError(recordsRes.failure)) {
                       continue;
@@ -1995,10 +2000,8 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
             }
           }
 
-          if (runningRunId && runningThreadId && deps.orchestrator) {
-            const recordsRes = yield* deps.orchestrator
-              .getThreadRecords(ThreadId.make(runningThreadId), ["runs"])
-              .pipe(Effect.result);
+          if (runningRunId && runningThreadId && hasRunRecordReader) {
+            const recordsRes = yield* readThreadRuns(ThreadId.make(runningThreadId));
             if (recordsRes._tag === "Success") {
               const run = recordsRes.success.runs.find((r) => r.id === runningRunId);
               if (run && !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(run.status)) {
@@ -2038,10 +2041,8 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
             continue;
           }
 
-          if (!runningRunId && runningThreadId && deps.orchestrator) {
-            const recordsRes = yield* deps.orchestrator
-              .getThreadRecords(ThreadId.make(runningThreadId), ["runs"])
-              .pipe(Effect.result);
+          if (!runningRunId && runningThreadId && hasRunRecordReader) {
+            const recordsRes = yield* readThreadRuns(ThreadId.make(runningThreadId));
             if (recordsRes._tag === "Success") {
               const runs = recordsRes.success.runs;
               const expectedExactMsgId = `squad-msg:${handoff.handoffId}:e${handoff.leaseEpoch}`;
