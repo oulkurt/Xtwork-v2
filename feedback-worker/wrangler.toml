@@ -2,6 +2,10 @@ name = "xtwork-feedback-worker"
 main = "src/worker.ts"
 compatibility_date = "2025-11-01"
 
+routes = [
+  { pattern = "feedback.skykale.cn", custom_domain = true }
+]
+
 [vars]
 GITHUB_OWNER = "oulkurt"
 GITHUB_REPO = "Xtwork-v2-feedback"
