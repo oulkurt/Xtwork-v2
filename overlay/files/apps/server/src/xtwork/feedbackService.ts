@@ -535,7 +535,11 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
   const getBoard = Effect.fnUntraced(function* (boardOptions?: {
     readonly forceRefresh?: boolean;
   }) {
-    let request = HttpClientRequest.get(`${endpointUrl}/v1/feedback`).pipe(
+    const boardUrl =
+      boardOptions?.forceRefresh === true
+        ? `${endpointUrl}/v1/feedback?refresh=1`
+        : `${endpointUrl}/v1/feedback`;
+    let request = HttpClientRequest.get(boardUrl).pipe(
       HttpClientRequest.setHeader("x-xtwork-install-id", profile.installId),
     );
     if (boardOptions?.forceRefresh === true) {
@@ -687,7 +691,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
         baseDir,
         logsDir,
         threadId: requestedThreadId,
-        includeConversationText: input.includeConversationText !== false,
+        includeConversationText: input.includeConversationText === true,
         appVersion: resolvedAppVersion,
       }).pipe(
         Effect.mapError((error) => {
@@ -917,9 +921,13 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     const draftId = `draft_${hexId}`;
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     const threadId = normalizeNonEmpty(input.threadId);
-    const errorSummary = normalizeNonEmpty(input.errorSummary);
+    const rawErrorSummary = normalizeNonEmpty(input.errorSummary);
+    const errorSummary =
+      rawErrorSummary !== undefined
+        ? normalizeNonEmpty(redactSensitiveText(rawErrorSummary).text)
+        : undefined;
     const attachSession = input.attachSession ?? input.category === "bug";
-    const includeConversationText = input.includeConversationText ?? true;
+    const includeConversationText = input.includeConversationText ?? false;
     const source: FeedbackDraftSource = input.source ?? "manual";
 
     const draft: FeedbackDraft = {

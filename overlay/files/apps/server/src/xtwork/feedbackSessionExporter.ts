@@ -997,18 +997,29 @@ const exportRedactedSessionBundleInternal = Effect.fnUntraced(function* (
   let files = buildBundleFiles();
   let gzippedBytes = yield* gzipUtf8(stringifyCompact({ schemaVersion: 1, files }));
 
+  const MAX_TRIM_PASSES = 64;
+  let trimPasses = 0;
+
   while (gzippedBytes.byteLength > MAX_DIAGNOSTIC_BUNDLE_BYTES) {
+    trimPasses += 1;
+    if (trimPasses > MAX_TRIM_PASSES) {
+      return yield* new FeedbackSessionExportError({
+        message: "诊断包压缩后仍超过 8 MiB 上限，无法导出。",
+      });
+    }
     if (logsText.length > 0) {
       logsText = trimTextTailHalf(logsText);
       logLineCount = logsText.length === 0 ? 0 : logsText.split("\n").length;
     } else if (redactedTurnItems.length > 0) {
-      const keepCount = redactedTurnItems.length === 1 ? 0 : Math.floor(redactedTurnItems.length / 2);
-      redactedTurnItems = redactedTurnItems.slice(-keepCount);
+      const keepCount =
+        redactedTurnItems.length === 1 ? 0 : Math.floor(redactedTurnItems.length / 2);
+      redactedTurnItems = keepCount === 0 ? [] : redactedTurnItems.slice(-keepCount);
     } else if (piSessionText !== undefined && piSessionText.length > 0) {
       piSessionText = trimTextTailHalf(piSessionText);
     } else if (redactedMessages.length > 0) {
-      const keepCount = redactedMessages.length === 1 ? 0 : Math.floor(redactedMessages.length / 2);
-      redactedMessages = redactedMessages.slice(-keepCount);
+      const keepCount =
+        redactedMessages.length === 1 ? 0 : Math.floor(redactedMessages.length / 2);
+      redactedMessages = keepCount === 0 ? [] : redactedMessages.slice(-keepCount);
     } else {
       return yield* new FeedbackSessionExportError({
         message: "诊断包压缩后仍超过 8 MiB 上限，无法导出。",

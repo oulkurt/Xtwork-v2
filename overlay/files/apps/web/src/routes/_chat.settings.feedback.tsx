@@ -8,7 +8,7 @@ import {
 interface FeedbackRouteSearch {
   readonly compose?: string;
   readonly threadId?: string;
-  readonly error?: string;
+  readonly fromError?: string;
   readonly draftId?: string;
   readonly item?: string;
 }
@@ -25,13 +25,13 @@ function readOptionalSearchString(value: unknown): string | undefined {
 function validateFeedbackRouteSearch(search: Record<string, unknown>): FeedbackRouteSearch {
   const compose = readOptionalSearchString(search.compose);
   const threadId = readOptionalSearchString(search.threadId);
-  const error = readOptionalSearchString(search.error);
+  const fromError = readOptionalSearchString(search.fromError);
   const draftId = readOptionalSearchString(search.draftId);
   const item = readOptionalSearchString(search.item);
   return {
     ...(compose !== undefined ? { compose } : {}),
     ...(threadId !== undefined ? { threadId } : {}),
-    ...(error !== undefined ? { error } : {}),
+    ...(fromError !== undefined ? { fromError } : {}),
     ...(draftId !== undefined ? { draftId } : {}),
     ...(item !== undefined ? { item } : {}),
   };
@@ -49,11 +49,12 @@ function SettingsFeedbackRoute() {
   const search = Route.useSearch();
   const initialIntent = useMemo<FeedbackBoardIntent | undefined>(() => {
     const compose = search.compose === "1" || search.compose === "true";
+    const fromError = search.fromError === "1" || search.fromError === "true";
     const itemNumber = parseItemNumber(search.item);
     if (
       !compose &&
       !search.threadId &&
-      !search.error &&
+      !fromError &&
       !search.draftId &&
       itemNumber === undefined
     ) {
@@ -62,11 +63,11 @@ function SettingsFeedbackRoute() {
     return {
       ...(compose ? { compose: true } : {}),
       ...(search.threadId !== undefined ? { threadId: search.threadId } : {}),
-      ...(search.error !== undefined ? { error: search.error } : {}),
+      ...(fromError ? { fromError: true } : {}),
       ...(search.draftId !== undefined ? { draftId: search.draftId } : {}),
       ...(itemNumber !== undefined ? { itemNumber } : {}),
     };
-  }, [search.compose, search.draftId, search.error, search.item, search.threadId]);
+  }, [search.compose, search.draftId, search.fromError, search.item, search.threadId]);
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">

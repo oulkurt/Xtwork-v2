@@ -21,6 +21,8 @@ import {
 const GITHUB_API_BASE = "https://api.github.com";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DIAGNOSTIC_ID_PATTERN = /^[a-zA-Z0-9_-]{8,64}$/;
+const XTWORK_REPLY_MARKER_PATTERN = /<!--\s*xtwork-reply:/i;
+const SIGNOFF_SIG_PATTERN = /^[0-9a-f]{24}$/i;
 const MAINTAINER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 const AVATAR_PALETTE = [
@@ -472,17 +474,74 @@ export function parseReplyComment(rawBody: string | null | undefined): {
   }
 }
 
-export function formatSignoffComment(signoff: FeedbackSignoff): string {
-  return `反馈人 **${signoff.signedBy}** 已验收确认 #${signoff.ticketNumber}（版本 ${signoff.version}）\n\n<!-- xtwork-signoff:${serializeCommentJson(signoff)} -->`;
+function bytesToHex(bytes: Uint8Array): string {
+  let output = "";
+  for (let index = 0; index < bytes.length; index += 1) {
+    output += (bytes[index] ?? 0).toString(16).padStart(2, "0");
+  }
+  return output;
 }
 
-export function parseSignoffComment(rawBody: string | null | undefined): FeedbackSignoff | null {
+function constantTimeEqualAscii(left: string, right: string): boolean {
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    diff |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  }
+  return diff === 0;
+}
+
+export async function computeSignoffSignature(
+  signoff: FeedbackSignoff,
+  secret: string,
+): Promise<string> {
+  const payload = `signoff:${signoff.ticketNumber}:${signoff.version}:${signoff.signedBy}:${signoff.signedAt}`;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const digest = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
+  return bytesToHex(new Uint8Array(digest)).slice(0, 24);
+}
+
+export function formatSignoffComment(signoff: FeedbackSignoff, sig?: string): string {
+  const payload = sig ? { ...signoff, sig } : signoff;
+  return `反馈人 **${signoff.signedBy}** 已验收确认 #${signoff.ticketNumber}（版本 ${signoff.version}）\n\n<!-- xtwork-signoff:${serializeCommentJson(payload)} -->`;
+}
+
+export async function parseSignoffComment(
+  rawBody: string | null | undefined,
+  options: {
+    readonly expectedTicketNumber?: number;
+    readonly signoffSecret?: string;
+  } = {},
+): Promise<FeedbackSignoff | null> {
   const source = rawBody ?? "";
+  if (XTWORK_REPLY_MARKER_PATTERN.test(source)) return null;
   const markerMatch = /<!--\s*xtwork-signoff:(\{[\s\S]*?\})\s*-->/.exec(source);
   if (!markerMatch?.[1]) return null;
   try {
     const parsed: unknown = JSON.parse(markerMatch[1]);
-    return parseSignoffObject(parsed);
+    const signoff = parseSignoffObject(parsed);
+    if (!signoff) return null;
+    if (
+      options.expectedTicketNumber !== undefined &&
+      signoff.ticketNumber !== options.expectedTicketNumber
+    ) {
+      return null;
+    }
+    const secret = options.signoffSecret?.trim();
+    if (secret) {
+      if (!isRecord(parsed) || typeof parsed.sig !== "string") return null;
+      const providedSig = parsed.sig.trim().toLowerCase();
+      if (!SIGNOFF_SIG_PATTERN.test(providedSig)) return null;
+      const expectedSig = await computeSignoffSignature(signoff, secret);
+      if (!constantTimeEqualAscii(providedSig, expectedSig)) return null;
+    }
+    return signoff;
   } catch {
     return null;
   }
@@ -629,15 +688,17 @@ function pickLatestSignoff(
   return second;
 }
 
-export function mapGithubIssueToRecord(options: {
+export async function mapGithubIssueToRecord(options: {
   readonly issue: GithubIssue;
   readonly comments?: ReadonlyArray<GithubComment>;
   readonly maintainerLogins: Set<string>;
   readonly kvSignoff?: FeedbackSignoff;
   readonly includeReplies: boolean;
   readonly changelogVersion?: string;
-}): InternalFeedbackRecord {
-  const { issue, maintainerLogins, kvSignoff, includeReplies, changelogVersion } = options;
+  readonly signoffSecret?: string;
+}): Promise<InternalFeedbackRecord> {
+  const { issue, maintainerLogins, kvSignoff, includeReplies, changelogVersion, signoffSecret } =
+    options;
   const parsedBody = parseIssueBody(issue.body);
   const category = mapIssueCategory(issue);
   const status = mapIssueStatus(issue);
@@ -654,12 +715,6 @@ export function mapGithubIssueToRecord(options: {
 
   for (const comment of sortedComments) {
     const rawCommentBody = comment.body ?? "";
-    const parsedSignoff = parseSignoffComment(rawCommentBody);
-    if (parsedSignoff) {
-      commentSignoff = pickLatestSignoff(commentSignoff, parsedSignoff);
-      continue;
-    }
-
     const parsedReply = parseReplyComment(rawCommentBody);
     if (parsedReply) {
       replies.push({
@@ -669,6 +724,15 @@ export function mapGithubIssueToRecord(options: {
         isMaintainer: false,
         createdAt: comment.created_at,
       });
+      continue;
+    }
+
+    const parsedSignoff = await parseSignoffComment(rawCommentBody, {
+      expectedTicketNumber: issue.number,
+      signoffSecret,
+    });
+    if (parsedSignoff) {
+      commentSignoff = pickLatestSignoff(commentSignoff, parsedSignoff);
       continue;
     }
 
@@ -692,7 +756,9 @@ export function mapGithubIssueToRecord(options: {
   const resolvedVersion = extractVersionFromIssue(issue, maintainerBodies, changelogVersion);
   const resolvedAt =
     status === "resolved" ? (issue.closed_at ?? issue.updated_at) : undefined;
-  const signoff = pickLatestSignoff(commentSignoff, kvSignoff);
+  const validKvSignoff =
+    kvSignoff && kvSignoff.ticketNumber === issue.number ? kvSignoff : undefined;
+  const signoff = pickLatestSignoff(commentSignoff, validKvSignoff);
   const displayName =
     parsedBody.metadata?.authorName || issue.user?.login?.trim() || "匿名用户";
   const replyCount =
@@ -957,6 +1023,7 @@ export async function syncBoardFromGithub(
   }
 
   const includedIssues = issues.filter((issue) => shouldIncludeGithubIssue(issue, env));
+  const signoffSecret = env.INSTALL_ID_SALT;
   const records = await Promise.all(
     includedIssues.map(async (issue) => {
       const kvSignoff = await readKvSignoff(env.FEEDBACK_KV, issue.number);
@@ -967,6 +1034,7 @@ export async function syncBoardFromGithub(
         kvSignoff,
         includeReplies: false,
         changelogVersion: changelogVersionByIssue.get(issue.number),
+        signoffSecret,
       });
     }),
   );
@@ -1021,6 +1089,7 @@ export async function fetchIssueDetailFromGithub(
     maintainerLogins,
     kvSignoff,
     includeReplies: true,
+    signoffSecret: env.INSTALL_ID_SALT,
   });
 }
 
@@ -1053,6 +1122,7 @@ export async function createFeedbackIssueOnGithub(
     comments: [],
     maintainerLogins: parseMaintainerLogins(env),
     includeReplies: true,
+    signoffSecret: env.INSTALL_ID_SALT,
   });
 }
 

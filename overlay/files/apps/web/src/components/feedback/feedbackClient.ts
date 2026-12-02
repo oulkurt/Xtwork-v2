@@ -95,10 +95,7 @@ async function feedbackRequest<T>(
 }
 
 function normalizeBoardSnapshot(raw: unknown): FeedbackBoardSnapshot {
-  const record = asRecord(raw);
-  const candidate =
-    record && "board" in record && asRecord(record.board) !== null ? record.board : raw;
-  const parsed = parseFeedbackBoardSnapshot(candidate, {
+  const parsed = parseFeedbackBoardSnapshot(raw, {
     endpointUrl: DEFAULT_FEEDBACK_API_URL,
     repository: DEFAULT_FEEDBACK_REPOSITORY,
   });
@@ -106,16 +103,6 @@ function normalizeBoardSnapshot(raw: unknown): FeedbackBoardSnapshot {
     throw createFeedbackApiError("意见箱看板数据格式异常，请稍后重试。", 502, "INVALID_BOARD");
   }
   return parsed;
-}
-
-function normalizeItemResponse(raw: unknown): { readonly item: FeedbackItem } {
-  const record = asRecord(raw);
-  const candidate = record && "item" in record ? record.item : raw;
-  const parsed = parseFeedbackItem(candidate);
-  if (!parsed) {
-    throw createFeedbackApiError("意见条目数据格式异常。", 502, "INVALID_ITEM");
-  }
-  return { item: parsed };
 }
 
 export async function fetchFeedbackBootstrap(
@@ -155,39 +142,35 @@ export async function fetchFeedbackItem(
   signal?: AbortSignal,
 ): Promise<{ readonly item: FeedbackItem }> {
   const encoded = encodeURIComponent(String(number));
-  const payload = await feedbackRequest<unknown>(`items/${encoded}`, signal ? { signal } : {});
-  return normalizeItemResponse(payload);
+  const payload = await feedbackRequest<{ readonly item: unknown }>(
+    `items/${encoded}`,
+    signal ? { signal } : {},
+  );
+  const parsed = parseFeedbackItem(payload.item);
+  if (!parsed) {
+    throw createFeedbackApiError("意见条目数据格式异常。", 502, "INVALID_ITEM");
+  }
+  return { item: parsed };
 }
 
 export async function updateFeedbackProfile(
   nickname: string,
 ): Promise<{ readonly identity: FeedbackIdentityState }> {
-  const payload = await feedbackRequest<unknown>("profile", {
+  return feedbackRequest<{ readonly identity: FeedbackIdentityState }>("profile", {
     method: "POST",
     body: { nickname },
   });
-  const record = asRecord(payload);
-  const identity =
-    record && "identity" in record && asRecord(record.identity) !== null
-      ? (record.identity as FeedbackIdentityState)
-      : (payload as FeedbackIdentityState);
-  return { identity };
 }
 
 export async function previewSessionDiagnostic(
   input: { readonly threadId: string; readonly includeConversationText: boolean },
   signal?: AbortSignal,
 ): Promise<SessionDiagnosticPreview> {
-  const payload = await feedbackRequest<unknown>("diagnostic/preview", {
+  return feedbackRequest<SessionDiagnosticPreview>("diagnostic/preview", {
     method: "POST",
     body: input,
     ...(signal ? { signal } : {}),
   });
-  const record = asRecord(payload);
-  if (record && "preview" in record && asRecord(record.preview) !== null) {
-    return record.preview as SessionDiagnosticPreview;
-  }
-  return payload as SessionDiagnosticPreview;
 }
 
 export async function submitFeedback(
@@ -254,16 +237,10 @@ export async function fetchFeedbackDraft(
   signal?: AbortSignal,
 ): Promise<{ readonly draft: FeedbackDraft }> {
   const encoded = encodeURIComponent(draftId);
-  const payload = await feedbackRequest<unknown>(
+  return feedbackRequest<{ readonly draft: FeedbackDraft }>(
     `drafts/${encoded}`,
     signal ? { signal } : {},
   );
-  const record = asRecord(payload);
-  const draft =
-    record && "draft" in record && asRecord(record.draft) !== null
-      ? (record.draft as FeedbackDraft)
-      : (payload as FeedbackDraft);
-  return { draft };
 }
 
 export async function deleteFeedbackDraft(

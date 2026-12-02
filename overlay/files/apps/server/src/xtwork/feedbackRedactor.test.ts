@@ -44,7 +44,31 @@ describe("feedbackRedactor", () => {
     expect(result.text).not.toContain("quoted-secret-456");
     expect(result.text).not.toContain("MIIEowIBAAKCAQEAtest");
     expect(result.text).toContain("&ok=1");
-    expect(result.text).toContain("HttpOnly");
+    expect(result.text).not.toContain("HttpOnly");
+    expect(result.text).toContain("Set-Cookie: [REDACTED]");
+  });
+
+  it("redacts full multi-cookie header values and preserves valid JSON when secret strings contain escaped quotes", () => {
+    const cookieLine = "Cookie: a=1; session_id=supersecret999; theme=dark";
+    const setCookieLine = "Set-Cookie: sid=abc; HttpOnly; Secure";
+    const cookieResult = redactSensitiveText(`${cookieLine}\n${setCookieLine}`);
+    expect(cookieResult.text).toBe("Cookie: [REDACTED]\nSet-Cookie: [REDACTED]");
+    expect(cookieResult.text).not.toContain("supersecret999");
+    expect(cookieResult.text).not.toContain("theme=dark");
+    expect(cookieResult.text).not.toContain("HttpOnly");
+    expect(cookieResult.text).not.toContain("Secure");
+
+    const jsonWithEscapedQuotes = '{"apiKey":"abc\\"def\\"ghi","ok":true}';
+    const jsonResult = redactSensitiveText(jsonWithEscapedQuotes);
+    const parsed = JSON.parse(jsonResult.text) as { apiKey: string; ok: boolean };
+    expect(parsed).toEqual({ apiKey: "[REDACTED]", ok: true });
+    expect(jsonResult.text).not.toContain("def");
+    expect(jsonResult.text).not.toContain("ghi");
+
+    const embeddedCookieJson = '{"msg":"Cookie: a=1; session_id=supersecret999; theme=dark","ok":true}';
+    const embeddedResult = redactSensitiveText(embeddedCookieJson);
+    const parsedEmbedded = JSON.parse(embeddedResult.text) as { msg: string; ok: boolean };
+    expect(parsedEmbedded).toEqual({ msg: "Cookie: [REDACTED]", ok: true });
   });
 
   it("redacts macOS, Linux, and Windows home directory user paths to ~", () => {

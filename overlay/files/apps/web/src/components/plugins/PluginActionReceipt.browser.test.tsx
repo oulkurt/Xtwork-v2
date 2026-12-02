@@ -151,3 +151,26 @@ it("renders feature feedback draft receipt without session shield when attachSes
     .element(screen.getByText("将脱敏附带当前对话（仅开发者可见）"))
     .not.toBeInTheDocument();
 });
+
+it("renders app__prepare_feedback safely without a RouterProvider and hides navigation button", async () => {
+  const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await using screen = await render(
+    <PluginActionReceipt
+      item={{
+        kind: "app__prepare_feedback",
+        draftId: "draft_no_router",
+        category: "bug",
+        title: "独立渲染测试",
+        bodyPreview: "在没有路由上下文时不应告警",
+        attachSession: false,
+        createdAt: "2026-12-02T09:45:00.000Z",
+      }}
+    />,
+    { router: false },
+  );
+
+  await expect.element(screen.getByTestId("feedback-draft-receipt")).toBeVisible();
+  await expect.element(screen.getByText("已整理反馈草稿：独立渲染测试")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "查看并提交反馈" })).not.toBeInTheDocument();
+  expect(warnSpy).not.toHaveBeenCalled();
+});

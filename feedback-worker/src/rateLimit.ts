@@ -22,21 +22,10 @@ export function extractClientIp(request: Request): string {
   return "unknown";
 }
 
-function parseTimestampList(raw: string | null): number[] {
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const timestamps: number[] = [];
-    for (const entry of parsed) {
-      if (typeof entry === "number" && Number.isFinite(entry)) {
-        timestamps.push(entry);
-      }
-    }
-    return timestamps;
-  } catch {
-    return [];
-  }
+function parseBucketCount(raw: string | null): number {
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
 }
 
 export async function enforceRateLimit(
@@ -47,33 +36,46 @@ export async function enforceRateLimit(
   nowMs: number = Date.now(),
 ): Promise<RateLimitDecision> {
   const limit = RATE_LIMITS[action];
-  const key = `rl:v1:${action}:${ip}:${installIdHash ?? "anon"}`;
-  const existing = parseTimestampList(await kv.get(key));
-  const cutoff = nowMs - WINDOW_MS;
-  const active = existing.filter((timestamp) => timestamp > cutoff).sort((a, b) => a - b);
+  const windowId = Math.floor(nowMs / WINDOW_MS);
+  const resetAtMs = (windowId + 1) * WINDOW_MS;
+  const resetAtSeconds = Math.ceil(resetAtMs / 1000);
 
-  if (active.length >= limit) {
-    const oldest = active[0] ?? nowMs;
-    const resetAtMs = oldest + WINDOW_MS;
+  const ipKey = `rl:ip:${action}:${ip}:${windowId}`;
+  const installKey = installIdHash ? `rl:install:${action}:${installIdHash}:${windowId}` : null;
+
+  const [ipRaw, installRaw] = await Promise.all([
+    kv.get(ipKey),
+    installKey ? kv.get(installKey) : Promise.resolve(null),
+  ]);
+
+  const ipCount = parseBucketCount(ipRaw);
+  const installCount = installKey ? parseBucketCount(installRaw) : 0;
+
+  if (ipCount >= limit || (installKey !== null && installCount >= limit)) {
     const retryAfterSeconds = Math.max(1, Math.ceil((resetAtMs - nowMs) / 1000));
     return {
       allowed: false,
       limit,
       remaining: 0,
-      resetAtSeconds: Math.ceil(resetAtMs / 1000),
+      resetAtSeconds,
       retryAfterSeconds,
     };
   }
 
-  const next = [...active, nowMs];
-  await kv.put(key, JSON.stringify(next), { expirationTtl: WINDOW_SECONDS + 60 });
-  const oldest = next[0] ?? nowMs;
-  const resetAtMs = oldest + WINDOW_MS;
+  const nextIpCount = ipCount + 1;
+  const nextInstallCount = installCount + 1;
+  const putOptions = { expirationTtl: WINDOW_SECONDS + 60 };
+  await Promise.all([
+    kv.put(ipKey, String(nextIpCount), putOptions),
+    ...(installKey ? [kv.put(installKey, String(nextInstallCount), putOptions)] : []),
+  ]);
+
+  const maxUsed = installKey ? Math.max(nextIpCount, nextInstallCount) : nextIpCount;
   return {
     allowed: true,
     limit,
-    remaining: Math.max(0, limit - next.length),
-    resetAtSeconds: Math.ceil(resetAtMs / 1000),
+    remaining: Math.max(0, limit - maxUsed),
+    resetAtSeconds,
     retryAfterSeconds: 0,
   };
 }

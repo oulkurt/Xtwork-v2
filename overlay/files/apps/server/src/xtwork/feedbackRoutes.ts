@@ -110,13 +110,16 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
 
   const method = request.method;
   const writing = method !== "GET";
-  if (
-    !session.value.scopes.includes(
-      writing ? AuthOrchestrationOperateScope : AuthOrchestrationReadScope,
-    ) ||
-    (writing && session.value.subject !== "desktop-bootstrap")
-  ) {
-    return errorResponse("当前会话没有意见反馈管理权限。", 403);
+  const isLocalDesktopOperator =
+    session.value.subject === "desktop-bootstrap" &&
+    session.value.scopes.includes(AuthOrchestrationOperateScope);
+
+  if (writing) {
+    if (!isLocalDesktopOperator) {
+      return errorResponse("当前会话没有意见反馈管理权限。", 403);
+    }
+  } else if (!session.value.scopes.includes(AuthOrchestrationReadScope)) {
+    return errorResponse("当前会话没有意见反馈读取权限。", 403);
   }
 
   const url = new URL(request.url, "http://localhost");
@@ -127,6 +130,17 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
   if (method === "GET") {
     if (action === "bootstrap") {
       const snapshot = yield* service.getBootstrap();
+      if (!isLocalDesktopOperator) {
+        return jsonResponse({
+          ...snapshot,
+          identity: {
+            ...snapshot.identity,
+            installId: "",
+          },
+          recentThreads: [],
+          drafts: [],
+        });
+      }
       return jsonResponse(snapshot);
     }
 
@@ -139,44 +153,25 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
       return jsonResponse(board);
     }
 
-    if (action.startsWith("item/") || action.startsWith("items/")) {
-      const rawNumber = action.startsWith("items/")
-        ? action.slice("items/".length)
-        : action.slice("item/".length);
+    if (action.startsWith("items/")) {
+      const rawNumber = action.slice("items/".length);
       const itemNumber = parsePositiveInt(rawNumber);
       if (itemNumber === undefined) {
         return errorResponse("无效的反馈编号。", 400);
       }
       return yield* service.getItem(itemNumber).pipe(
         Effect.match({
-          onSuccess: (item) => jsonResponse(item),
+          onSuccess: (item) => jsonResponse({ item }),
           onFailure: serviceErrorResponse,
         }),
       );
     }
 
-    if (action === "session-preview") {
-      const threadId = asNonEmptyString(url.searchParams.get("threadId"));
-      if (!threadId) {
-        return errorResponse("缺少会话 ID。", 400);
+    if (action.startsWith("drafts/")) {
+      if (!isLocalDesktopOperator) {
+        return errorResponse("当前会话没有意见反馈管理权限。", 403);
       }
-      const includeConversationText = parseBooleanQuery(
-        url.searchParams.get("includeConversationText"),
-        true,
-      );
-      return yield* service.previewSession({ threadId, includeConversationText }).pipe(
-        Effect.match({
-          onSuccess: (preview) => jsonResponse(preview),
-          onFailure: serviceErrorResponse,
-        }),
-      );
-    }
-
-    if (action.startsWith("draft/") || action.startsWith("drafts/")) {
-      const wrapped = action.startsWith("drafts/");
-      const draftId = asNonEmptyString(
-        wrapped ? action.slice("drafts/".length) : action.slice("draft/".length),
-      );
+      const draftId = asNonEmptyString(action.slice("drafts/".length));
       if (!draftId) {
         return errorResponse("缺少草稿 ID。", 400);
       }
@@ -184,19 +179,15 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
       if (!draft) {
         return errorResponse("找不到指定的反馈草稿。", 404);
       }
-      return jsonResponse(wrapped ? { draft } : draft);
+      return jsonResponse({ draft });
     }
 
     return errorResponse("找不到意见反馈接口。", 404);
   }
 
   if (method === "DELETE") {
-    if (action.startsWith("draft/") || action.startsWith("drafts/")) {
-      const draftId = asNonEmptyString(
-        action.startsWith("drafts/")
-          ? action.slice("drafts/".length)
-          : action.slice("draft/".length),
-      );
+    if (action.startsWith("drafts/")) {
+      const draftId = asNonEmptyString(action.slice("drafts/".length));
       if (!draftId) {
         return errorResponse("缺少草稿 ID。", 400);
       }
@@ -223,7 +214,7 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
         return errorResponse("缺少会话 ID。", 400);
       }
       const includeConversationText =
-        typeof body.includeConversationText === "boolean" ? body.includeConversationText : true;
+        typeof body.includeConversationText === "boolean" ? body.includeConversationText : false;
       return yield* service.previewSession({ threadId, includeConversationText }).pipe(
         Effect.match({
           onSuccess: (preview) => jsonResponse(preview),
@@ -236,7 +227,7 @@ export const serveFeedback = Effect.fnUntraced(function* (service: FeedbackServi
       const nickname = typeof body.nickname === "string" ? body.nickname : "";
       return yield* service.updateNickname(nickname).pipe(
         Effect.match({
-          onSuccess: (identity) => jsonResponse(identity),
+          onSuccess: (identity) => jsonResponse({ identity }),
           onFailure: serviceErrorResponse,
         }),
       );

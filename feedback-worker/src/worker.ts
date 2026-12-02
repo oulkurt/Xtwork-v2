@@ -1,5 +1,6 @@
 import {
   GithubApiError,
+  computeSignoffSignature,
   createFeedbackIssueOnGithub,
   createIssueCommentOnGithub,
   fetchIssueDetailFromGithub,
@@ -37,8 +38,18 @@ const MEDIA_KEY_PATTERN = /^[a-zA-Z0-9_-]{8,64}\.(png|jpg|jpeg|webp|gif)$/;
 const DIAGNOSTIC_ID_PATTERN = /^[a-zA-Z0-9_-]{8,64}$/;
 const DATA_URL_PATTERN = /^data:([a-zA-Z0-9.+/-]+);base64,([A-Za-z0-9+/=\s]+)$/;
 const SIGNATURE_HEADER_PATTERN = /^sha256=([0-9a-f]{64})$/i;
+const XTWORK_MARKER_COMMENT_PATTERN = /<!--\s*xtwork-[\s\S]*?-->/gi;
 const MAX_AUTHOR_NAME_LENGTH = 64;
 const MAX_META_FIELD_LENGTH = 64;
+
+export function stripXtworkMarkers(value: string): string {
+  let current = value;
+  for (;;) {
+    const next = current.replace(XTWORK_MARKER_COMMENT_PATTERN, "");
+    if (next === current) return next;
+    current = next;
+  }
+}
 
 const EXTENSION_MIME_MAP: Readonly<Record<string, string>> = {
   png: "image/png",
@@ -245,7 +256,7 @@ function parsePositiveIssueNumber(raw: string): number | null {
 
 function readOptionalShortString(value: unknown, maxLength: number): string | undefined {
   if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
+  const trimmed = stripXtworkMarkers(value).trim();
   if (!trimmed) return undefined;
   return trimmed.slice(0, maxLength);
 }
@@ -428,7 +439,7 @@ async function handleCreateFeedback(
   if (!isFeedbackCategory(data.category)) {
     return jsonResponse({ error: "Invalid feedback category" }, 400, corsHeaders, rateHeaders);
   }
-  const title = typeof data.title === "string" ? data.title.trim() : "";
+  const title = typeof data.title === "string" ? stripXtworkMarkers(data.title).trim() : "";
   if (!title || title.length > MAX_FEEDBACK_TITLE_LENGTH) {
     return jsonResponse(
       { error: `Title must be 1-${MAX_FEEDBACK_TITLE_LENGTH} characters` },
@@ -437,7 +448,7 @@ async function handleCreateFeedback(
       rateHeaders,
     );
   }
-  const body = typeof data.body === "string" ? data.body.trim() : "";
+  const body = typeof data.body === "string" ? stripXtworkMarkers(data.body).trim() : "";
   if (!body || body.length > MAX_FEEDBACK_BODY_LENGTH) {
     return jsonResponse(
       { error: `Body must be 1-${MAX_FEEDBACK_BODY_LENGTH} characters` },
@@ -482,7 +493,7 @@ async function handleCreateFeedback(
     readOptionalShortString(data.nickname, MAX_AUTHOR_NAME_LENGTH) ??
     readOptionalShortString(data.authorName, MAX_AUTHOR_NAME_LENGTH) ??
     "匿名用户";
-  const isCompanyMember = data.isCompanyMember === true;
+  const isCompanyMember = false;
   const appVersion = readOptionalShortString(data.appVersion, MAX_META_FIELD_LENGTH);
   const platform = readOptionalShortString(data.platform, MAX_META_FIELD_LENGTH);
 
@@ -538,7 +549,8 @@ async function handleCreateReply(
     return jsonResponse({ error: "Invalid JSON body" }, 400, corsHeaders, rateHeaders);
   }
 
-  const body = typeof parsed.data.body === "string" ? parsed.data.body.trim() : "";
+  const body =
+    typeof parsed.data.body === "string" ? stripXtworkMarkers(parsed.data.body).trim() : "";
   if (!body || body.length > MAX_FEEDBACK_BODY_LENGTH) {
     return jsonResponse(
       { error: `Reply body must be 1-${MAX_FEEDBACK_BODY_LENGTH} characters` },
@@ -557,7 +569,7 @@ async function handleCreateReply(
     readOptionalShortString(parsed.data.nickname, MAX_AUTHOR_NAME_LENGTH) ??
     readOptionalShortString(parsed.data.authorName, MAX_AUTHOR_NAME_LENGTH) ??
     "匿名用户";
-  const isCompanyMember = parsed.data.isCompanyMember === true;
+  const isCompanyMember = false;
   const formattedComment = formatReplyComment(body, {
     v: 1,
     authorName,
@@ -635,6 +647,19 @@ async function handleSignoff(
     );
   }
 
+  if (existing.item.signoff) {
+    const personalized = personalizeRecord(existing, callerInstallIdHash);
+    return jsonResponse(
+      {
+        signoff: existing.item.signoff,
+        item: personalized,
+      },
+      200,
+      corsHeaders,
+      rateHeaders,
+    );
+  }
+
   let bodyData: Record<string, unknown> = {};
   const rawBodyText = await request.text();
   if (rawBodyText.trim().length > 0) {
@@ -662,8 +687,10 @@ async function handleSignoff(
     ticketNumber: issueNumber,
   };
 
+  const signoffSecret = env.INSTALL_ID_SALT?.trim();
+  const sig = signoffSecret ? await computeSignoffSignature(signoff, signoffSecret) : undefined;
   await writeKvSignoff(env.FEEDBACK_KV, signoff);
-  await createIssueCommentOnGithub(env, issueNumber, formatSignoffComment(signoff));
+  await createIssueCommentOnGithub(env, issueNumber, formatSignoffComment(signoff, sig));
 
   const { repository } = resolveRepositoryConfig(env);
   await env.FEEDBACK_KV.delete(boardCacheKey(repository));

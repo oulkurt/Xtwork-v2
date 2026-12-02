@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import { isImThread } from "../im/XtworkImSecurity.ts";
 import { isProtectedXtworkThread, XtworkIm } from "../im/XtworkImService.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { redactSensitiveText } from "./feedbackRedactor.ts";
 import { XtworkFeedback } from "./feedbackService.ts";
 
 export const FEEDBACK_DRAFT_TOOL_NAME = "app__prepare_feedback";
@@ -107,7 +108,7 @@ export const layer = Layer.effectDiscard(
             attachCurrentThread: {
               type: "boolean",
               description:
-                "Whether to pre-check attaching a redacted diagnostic bundle for the current thread (defaults to true for bug).",
+                "Whether to recommend attaching a redacted diagnostic bundle for the current thread (user still explicitly opts in before upload).",
             },
             errorSummary: {
               type: "string",
@@ -133,11 +134,17 @@ export const layer = Layer.effectDiscard(
         if (!isFeedbackCategory(category)) {
           return toolError("不支持的反馈分类，请使用 bug、improvement 或 feature。");
         }
-        const title = typeof record.title === "string" ? record.title.trim() : "";
+        const title =
+          typeof record.title === "string"
+            ? redactSensitiveText(record.title).text.trim()
+            : "";
         if (title.length === 0 || title.length > MAX_FEEDBACK_TITLE_LENGTH) {
           return toolError(`反馈标题长度需在 1 到 ${MAX_FEEDBACK_TITLE_LENGTH} 个字符之间。`);
         }
-        const body = typeof record.body === "string" ? record.body.trim() : "";
+        const body =
+          typeof record.body === "string"
+            ? redactSensitiveText(record.body).text.trim()
+            : "";
         if (body.length === 0 || body.length > MAX_FEEDBACK_BODY_LENGTH) {
           return toolError(`反馈内容长度需在 1 到 ${MAX_FEEDBACK_BODY_LENGTH} 个字符之间。`);
         }
@@ -146,10 +153,11 @@ export const layer = Layer.effectDiscard(
           typeof record.attachCurrentThread === "boolean"
             ? record.attachCurrentThread
             : category === "bug";
-        const errorSummary =
-          typeof record.errorSummary === "string" && record.errorSummary.trim().length > 0
-            ? record.errorSummary.trim()
-            : undefined;
+        const redactedErrorSummary =
+          typeof record.errorSummary === "string"
+            ? redactSensitiveText(record.errorSummary).text.trim()
+            : "";
+        const errorSummary = redactedErrorSummary.length > 0 ? redactedErrorSummary : undefined;
         const threadId = invocation?.thread?.threadId;
 
         return yield* feedback

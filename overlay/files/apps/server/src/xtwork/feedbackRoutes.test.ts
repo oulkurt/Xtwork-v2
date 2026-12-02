@@ -74,7 +74,7 @@ const invokeRoute = Effect.fnUntraced(function* (
 
 const createThreadFixture = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
   yield* sql`
-    CREATE TABLE orchestration_v2_projection_threads (
+    CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (
       thread_id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL,
       title TEXT NOT NULL,
@@ -90,7 +90,7 @@ const createThreadFixture = Effect.fnUntraced(function* (sql: SqlClient.SqlClien
     )
   `;
   yield* sql`
-    CREATE TABLE orchestration_v2_projection_messages (
+    CREATE TABLE IF NOT EXISTS orchestration_v2_projection_messages (
       message_id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL,
       run_id TEXT,
@@ -103,11 +103,11 @@ const createThreadFixture = Effect.fnUntraced(function* (sql: SqlClient.SqlClien
     )
   `;
   yield* sql`
-    INSERT INTO orchestration_v2_projection_threads VALUES
+    INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES
     ('thread-fb-1', 'proj-1', 'UI Freeze in /Users/mizu/code', 'pi', 'auto', 'default', NULL, '2026-10-01T00:00:00Z', '2026-10-01T01:00:00Z', NULL, NULL, '{}')
   `;
   yield* sql`
-    INSERT INTO orchestration_v2_projection_messages VALUES
+    INSERT OR REPLACE INTO orchestration_v2_projection_messages VALUES
     ('msg-1', 'thread-fb-1', NULL, NULL, 'user', 0, '2026-10-01T01:00:00Z', '2026-10-01T01:00:00Z', '{"text":"PRIVATE_SESSION_SECRET_PAYLOAD sk-ant-secret1234567890"}')
   `;
 });
@@ -178,7 +178,7 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
 
       const nonDesktopDelete = yield* invokeRoute(service, {
         method: "DELETE",
-        path: "/api/xtwork/feedback/draft/draft_1234",
+        path: "/api/xtwork/feedback/drafts/draft_1234",
         token: "valid",
         subject: "remote-browser",
       });
@@ -188,12 +188,92 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
         method: "GET",
         path: "/api/xtwork/feedback/bootstrap",
         token: "valid",
-        subject: "remote-browser",
+        subject: "remote-viewer",
         scopes: [AuthOrchestrationReadScope],
       });
       expect(readOk.status).toBe(200);
       expect(readOk.headers["cache-control"]).toBe("no-store");
       expect((readOk.body.board as { source: string }).source).toBe("local-fallback");
+      expect((readOk.body.identity as { installId: string }).installId).toBe("");
+      expect(readOk.body.recentThreads).toEqual([]);
+      expect(readOk.body.drafts).toEqual([]);
+
+      const removedSessionPreview = yield* invokeRoute(service, {
+        method: "GET",
+        path: "/api/xtwork/feedback/session-preview?threadId=thread-fb-1",
+        token: "valid",
+      });
+      expect(removedSessionPreview.status).toBe(404);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("gates diagnostic preview and drafts behind desktop-bootstrap + operate scope and scrubs remote bootstrap", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      yield* createThreadFixture(sql);
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-fb-remote-scrub-" });
+      const offlineClient = HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, new Response("offline", { status: 503 }))),
+      );
+      const service = yield* makeService({
+        stateDir: dir,
+        baseDir: dir,
+        logsDir: dir,
+        endpointUrl: "https://feedback.example.test",
+        sql,
+        httpClient: offlineClient,
+      });
+
+      const draft = yield* service.createDraft({
+        category: "bug",
+        title: "Sensitive local draft",
+        body: "Draft details",
+        threadId: "thread-fb-1",
+      });
+
+      const remotePreview = yield* invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/feedback/diagnostic/preview",
+        token: "valid",
+        subject: "remote-viewer",
+        scopes: [AuthOrchestrationReadScope],
+        body: { threadId: "thread-fb-1", includeConversationText: false },
+      });
+      expect(remotePreview.status).toBe(403);
+
+      const remoteDraft = yield* invokeRoute(service, {
+        method: "GET",
+        path: `/api/xtwork/feedback/drafts/${draft.draftId}`,
+        token: "valid",
+        subject: "remote-viewer",
+        scopes: [AuthOrchestrationReadScope],
+      });
+      expect(remoteDraft.status).toBe(403);
+
+      const remoteBootstrap = yield* invokeRoute(service, {
+        method: "GET",
+        path: "/api/xtwork/feedback/bootstrap",
+        token: "valid",
+        subject: "remote-viewer",
+        scopes: [AuthOrchestrationReadScope],
+      });
+      expect(remoteBootstrap.status).toBe(200);
+      expect((remoteBootstrap.body.identity as { installId: string }).installId).toBe("");
+      expect(remoteBootstrap.body.recentThreads).toEqual([]);
+      expect(remoteBootstrap.body.drafts).toEqual([]);
+
+      const desktopBootstrap = yield* invokeRoute(service, {
+        method: "GET",
+        path: "/api/xtwork/feedback/bootstrap",
+        token: "desktop",
+      });
+      expect(desktopBootstrap.status).toBe(200);
+      expect((desktopBootstrap.body.identity as { installId: string }).installId).toMatch(
+        /^[0-9a-f]{32}$/u,
+      );
+      expect((desktopBootstrap.body.recentThreads as ReadonlyArray<unknown>).length).toBe(1);
+      expect((desktopBootstrap.body.drafts as ReadonlyArray<unknown>).length).toBe(1);
     }).pipe(Effect.scoped),
   );
 
@@ -228,9 +308,14 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
         body: { nickname: "阿明" },
       });
       expect(saved.status).toBe(200);
-      expect(saved.body.nickname).toBe("阿明");
-      expect(saved.body.effectiveName).toBe("阿明");
-      expect(saved.body.installId).toMatch(/^[0-9a-f]{32}$/u);
+      const savedIdentity = saved.body.identity as {
+        nickname: string;
+        effectiveName: string;
+        installId: string;
+      };
+      expect(savedIdentity.nickname).toBe("阿明");
+      expect(savedIdentity.effectiveName).toBe("阿明");
+      expect(savedIdentity.installId).toMatch(/^[0-9a-f]{32}$/u);
 
       const companyChannels = {
         manager: {
@@ -266,7 +351,7 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
         companyMemberName?: string;
         effectiveName: string;
       };
-      expect(identity.installId).toBe(saved.body.installId);
+      expect(identity.installId).toBe(savedIdentity.installId);
       expect(identity.nickname).toBe("阿明");
       expect(identity.companyMemberName).toBe("王小明");
       expect(identity.effectiveName).toBe("王小明");
@@ -339,6 +424,28 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
               }),
             );
           }
+          if (request.method === "GET" && request.url.startsWith("https://feedback.example.test/v1/feedback?")) {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(
+                JSON.stringify({
+                  source: "remote",
+                  endpointUrl: "https://feedback.example.test",
+                  repository: "oulkurt/Xtwork-v2-feedback",
+                  items: [sampleItem],
+                  counts: { proposed: 1, accepted: 0, resolved: 0, declined: 0 },
+                  contributors: {
+                    week: { resolvedTotal: 0, contributorTotal: 1, leaders: [] },
+                    month: { resolvedTotal: 0, contributorTotal: 1, leaders: [] },
+                    all: { resolvedTotal: 0, contributorTotal: 1, leaders: [] },
+                  },
+                  changelog: [],
+                  syncedAt: "2026-10-01T01:00:00.000Z",
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            );
+          }
           if (request.method === "GET" && request.url.endsWith("/v1/feedback/42")) {
             return HttpClientResponse.fromWeb(
               request,
@@ -388,13 +495,22 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
         source: "agent",
       });
 
-      const gotDraft = yield* invokeRoute(service, {
+      const boardRefreshed = yield* invokeRoute(service, {
+        method: "GET",
+        path: "/api/xtwork/feedback/board?refresh=1",
+        token: "desktop",
+      });
+      expect(boardRefreshed.status).toBe(200);
+      expect(calls.some((call) => call.url === "https://feedback.example.test/v1/feedback?refresh=1")).toBe(
+        true,
+      );
+
+      const legacyDraftRemoved = yield* invokeRoute(service, {
         method: "GET",
         path: `/api/xtwork/feedback/draft/${draft.draftId}`,
         token: "desktop",
       });
-      expect(gotDraft.status).toBe(200);
-      expect(gotDraft.body.draftId).toBe(draft.draftId);
+      expect(legacyDraftRemoved.status).toBe(404);
 
       const gotDraftPlural = yield* invokeRoute(service, {
         method: "GET",
@@ -406,14 +522,12 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
         draft.draftId,
       );
 
-      const preview = yield* invokeRoute(service, {
+      const removedPreview = yield* invokeRoute(service, {
         method: "GET",
         path: "/api/xtwork/feedback/session-preview?threadId=thread-fb-1&includeConversationText=false",
         token: "desktop",
       });
-      expect(preview.status).toBe(200);
-      expect(preview.body.includeConversationText).toBe(false);
-      expect(JSON.stringify(preview.body)).not.toContain("PRIVATE_SESSION_SECRET_PAYLOAD");
+      expect(removedPreview.status).toBe(404);
 
       const postPreview = yield* invokeRoute(service, {
         method: "POST",
@@ -469,7 +583,7 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
 
       const deletedDraftLookup = yield* invokeRoute(service, {
         method: "GET",
-        path: `/api/xtwork/feedback/draft/${draft.draftId}`,
+        path: `/api/xtwork/feedback/drafts/${draft.draftId}`,
         token: "desktop",
       });
       expect(deletedDraftLookup.status).toBe(404);
@@ -494,25 +608,19 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
 
       const secondDraft = yield* service.createDraft({
         category: "feature",
-        title: "待删除草稿",
-        body: "测试删除",
+        title: "待删除草稿复数路径",
+        body: "测试删除复数路径",
       });
-      const delRes = yield* invokeRoute(service, {
+      const legacyDeleteRemoved = yield* invokeRoute(service, {
         method: "DELETE",
         path: `/api/xtwork/feedback/draft/${secondDraft.draftId}`,
         token: "desktop",
       });
-      expect(delRes.status).toBe(200);
-      expect(delRes.body.deleted).toBe(true);
+      expect(legacyDeleteRemoved.status).toBe(404);
 
-      const thirdDraft = yield* service.createDraft({
-        category: "feature",
-        title: "待删除草稿复数路径",
-        body: "测试删除复数路径",
-      });
       const delPluralRes = yield* invokeRoute(service, {
         method: "DELETE",
-        path: `/api/xtwork/feedback/drafts/${thirdDraft.draftId}`,
+        path: `/api/xtwork/feedback/drafts/${secondDraft.draftId}`,
         token: "desktop",
       });
       expect(delPluralRes.status).toBe(200);
@@ -534,13 +642,12 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
         "https://github.com/oulkurt/Xtwork-v2-feedback/issues/new",
       );
 
-      const offlineItem = yield* invokeRoute(service, {
+      const legacyItemRemoved = yield* invokeRoute(service, {
         method: "GET",
         path: "/api/xtwork/feedback/item/42",
         token: "desktop",
       });
-      expect(offlineItem.status).toBe(200);
-      expect(offlineItem.body.number).toBe(42);
+      expect(legacyItemRemoved.status).toBe(404);
 
       const offlineItemPlural = yield* invokeRoute(service, {
         method: "GET",
@@ -548,7 +655,7 @@ it.layer(testLayer)("feedbackRoutes", (it) => {
         token: "desktop",
       });
       expect(offlineItemPlural.status).toBe(200);
-      expect(offlineItemPlural.body.number).toBe(42);
+      expect((offlineItemPlural.body.item as { number: number }).number).toBe(42);
     }).pipe(Effect.scoped),
   );
 });

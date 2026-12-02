@@ -343,4 +343,55 @@ it.layer(NodeServices.layer)("feedbackSessionExporter", (it) => {
       }).pipe(Effect.scoped),
     ),
   );
+
+  it.effect("terminates promptly when a single oversized incompressible turn item or message exceeds 8 MiB", () =>
+    withFreshSqlite(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* createV2Tables(sql);
+
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-fb-huge-" });
+        const logsDir = path.join(baseDir, "logs");
+        yield* fs.makeDirectory(logsDir, { recursive: true });
+
+        const randomBytes = new Uint8Array(8_500_000);
+        let state = 0x9e3779b9;
+        for (let index = 0; index < randomBytes.length; index += 1) {
+          state ^= state << 13;
+          state ^= state >>> 17;
+          state ^= state << 5;
+          randomBytes[index] = state & 0xff;
+        }
+        const incompressibleBase64 = Buffer.from(randomBytes).toString("base64");
+
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads VALUES
+          ('thread-huge', 'proj-1', 'Huge single item', 'pi', 'auto', 'default', NULL, '2026-10-01T00:00:00Z', '2026-10-01T02:00:00Z', NULL, NULL, '{}')
+        `;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items VALUES
+          ('ti-huge', 'thread-huge', 'r1', NULL, NULL, NULL, NULL, 1, 'tool_output', 'completed', '2026-10-01T02:00:01Z', ${JSON.stringify({ blob: incompressibleBase64 })})
+        `;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_messages VALUES
+          ('m-huge', 'thread-huge', 'r1', NULL, 'user', 0, '2026-10-01T02:00:02Z', '2026-10-01T02:00:02Z', ${JSON.stringify({ text: incompressibleBase64 })})
+        `;
+
+        const exported = yield* exportRedactedSessionBundle({
+          sql,
+          baseDir,
+          logsDir,
+          threadId: "thread-huge",
+          includeConversationText: true,
+          appVersion: "0.1.0-alpha.1",
+        });
+
+        expect(exported.gzippedBytes.byteLength).toBeLessThanOrEqual(MAX_DIAGNOSTIC_BUNDLE_BYTES);
+        expect(exported.preview.turnItemCount).toBe(0);
+        expect(exported.preview.messageCount).toBe(0);
+      }).pipe(Effect.scoped),
+    ),
+  );
 });

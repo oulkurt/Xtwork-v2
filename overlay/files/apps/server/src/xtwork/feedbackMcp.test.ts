@@ -167,6 +167,37 @@ it.layer(NodeServices.layer)("feedbackMcp", (it) => {
         false,
       );
       expect(networkCalls).toBe(0);
+
+      const redactedResult = yield* server
+        .callTool({
+          name: FeedbackMcp.FEEDBACK_DRAFT_TOOL_NAME,
+          arguments: {
+            category: "bug",
+            title: "Crash in /Users/alice/app with sk-ant-secret1234567890",
+            body: "Saw Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 in /Users/alice/logs",
+            errorSummary: "Cookie: sid=topsecret999; theme=dark",
+          },
+        })
+        .pipe(
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            makeInvocation("thread-desktop-1"),
+          ),
+        );
+      expect(redactedResult.isError).toBe(false);
+      const redactedStructured = redactedResult.structuredContent as {
+        draftId: string;
+        title: string;
+        bodyPreview: string;
+      };
+      expect(redactedStructured.title).not.toContain("sk-ant-secret1234567890");
+      expect(redactedStructured.title).not.toContain("/Users/alice");
+      expect(redactedStructured.bodyPreview).not.toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+      expect(redactedStructured.bodyPreview).not.toContain("/Users/alice");
+      const redactedDraft = yield* feedbackService.getDraft(redactedStructured.draftId);
+      expect(redactedDraft?.errorSummary).toBe("Cookie: [REDACTED]");
+      expect(redactedDraft?.includeConversationText).toBe(false);
     }).pipe(Effect.scoped),
   );
 

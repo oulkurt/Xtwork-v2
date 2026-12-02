@@ -23,7 +23,12 @@ interface FeedbackCardProps {
   readonly signingOff?: boolean;
   readonly onSelect: (item: FeedbackItem) => void;
   readonly onSignoff: (item: FeedbackItem) => void;
-  readonly onOpenImage: (images: ReadonlyArray<string>, index: number) => void;
+  readonly onSignoffAnimationEnd?: () => void;
+  readonly onOpenImage: (
+    images: ReadonlyArray<string>,
+    index: number,
+    trigger?: HTMLElement | null,
+  ) => void;
 }
 
 function getMaintainerActionLabel(item: FeedbackItem): string {
@@ -46,6 +51,7 @@ export function FeedbackCard({
   signingOff = false,
   onSelect,
   onSignoff,
+  onSignoffAnimationEnd,
   onOpenImage,
 }: FeedbackCardProps) {
   const authorAvatarColor = item.author.avatarColor || deriveAvatarColor(item.author.displayName);
@@ -147,7 +153,7 @@ export function FeedbackCard({
                   key={`${src}-${index}`}
                   onClick={(event) => {
                     event.stopPropagation();
-                    onOpenImage(item.images, index);
+                    onOpenImage(item.images, index, event.currentTarget);
                   }}
                   type="button"
                 >
@@ -224,7 +230,11 @@ export function FeedbackCard({
         </div>
 
         {item.status === "resolved" && item.signoff ? (
-          <FeedbackSignoffStamp justSigned={justSigned} signoff={item.signoff} />
+          <FeedbackSignoffStamp
+            justSigned={justSigned}
+            {...(onSignoffAnimationEnd ? { onAnimationEnd: onSignoffAnimationEnd } : {})}
+            signoff={item.signoff}
+          />
         ) : null}
 
         {item.status === "resolved" && !item.signoff && item.isMine ? (

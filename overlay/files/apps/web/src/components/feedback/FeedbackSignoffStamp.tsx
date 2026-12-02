@@ -5,6 +5,7 @@ import { cn } from "~/lib/utils";
 interface FeedbackSignoffStampProps {
   readonly signoff: FeedbackSignoff;
   readonly justSigned?: boolean;
+  readonly onAnimationEnd?: () => void;
   readonly className?: string;
 }
 
@@ -55,6 +56,7 @@ function generateDeterministicBarcode(seedText: string): ReadonlyArray<BarcodeBa
 export function FeedbackSignoffStamp({
   signoff,
   justSigned = false,
+  onAnimationEnd,
   className,
 }: FeedbackSignoffStampProps) {
   const bars = useMemo(
@@ -70,6 +72,11 @@ export function FeedbackSignoffStamp({
       )}
       data-just-signed={justSigned ? "true" : undefined}
       data-testid={`feedback-signoff-stamp-${signoff.ticketNumber}`}
+      onAnimationEnd={() => {
+        if (justSigned) {
+          onAnimationEnd?.();
+        }
+      }}
     >
       <div className="flex items-stretch justify-between gap-2.5">
         <div className="flex min-w-0 flex-1 flex-col justify-between gap-1.5">

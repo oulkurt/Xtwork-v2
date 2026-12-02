@@ -51,7 +51,7 @@ import {
 } from "react";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
-import { Dialog, DialogPopup } from "../ui/dialog";
+import { Dialog, DialogClose, DialogPopup } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { FeedbackCard } from "./FeedbackCard";
@@ -81,7 +81,7 @@ import "./feedbackStyles.css";
 export interface FeedbackBoardIntent {
   readonly compose?: boolean;
   readonly threadId?: string;
-  readonly error?: string;
+  readonly fromError?: boolean;
   readonly draftId?: string;
   readonly itemNumber?: number;
 }
@@ -227,7 +227,17 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
   const intentAppliedRef = useRef(false);
   const boardVersionRef = useRef(0);
   const bootstrapReloadNonceRef = useRef(0);
+  const lightboxCloseRef = useRef<HTMLButtonElement | null>(null);
+  const lightboxTriggerRef = useRef<HTMLElement | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+
+  useEffect(() => {
+    if (justSignedNumber === null) return;
+    const timer = window.setTimeout(() => {
+      setJustSignedNumber(null);
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [justSignedNumber]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -286,14 +296,14 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
     if (
       initialIntent.compose ||
       initialIntent.threadId ||
-      initialIntent.error ||
+      initialIntent.fromError ||
       initialIntent.draftId
     ) {
       setComposerLaunch((prev) => ({
         key: prev.key + 1,
         ...(initialIntent.draftId ? { draftId: initialIntent.draftId } : {}),
         ...(initialIntent.threadId ? { threadId: initialIntent.threadId } : {}),
-        ...(initialIntent.error ? { error: initialIntent.error } : {}),
+        ...(initialIntent.fromError ? { fromError: true } : {}),
       }));
       setComposerOpen(true);
     }
@@ -402,8 +412,17 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
     setComposerOpen(true);
   };
 
-  const handleOpenImage = useCallback((images: ReadonlyArray<string>, index: number) => {
-    setLightbox({ images, index });
+  const handleOpenImage = useCallback(
+    (images: ReadonlyArray<string>, index: number, trigger?: HTMLElement | null) => {
+      lightboxTriggerRef.current =
+        trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      setLightbox({ images, index });
+    },
+    [],
+  );
+
+  const handleClearJustSigned = useCallback(() => {
+    setJustSignedNumber(null);
   }, []);
 
   const filteredItems = useMemo(
@@ -498,7 +517,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
   return (
     <TooltipProvider>
       <div
-        className="xtwork-feedback-root flex h-full min-h-0 flex-1 flex-col gap-3.5 overflow-hidden bg-background px-5 py-4"
+        className="xtwork-feedback-root xtwork-feedback-scroll flex h-full min-h-0 flex-1 flex-col gap-3.5 max-xl:overflow-y-auto xl:overflow-hidden bg-background px-5 py-4"
         data-testid="xtwork-feedback-board"
       >
         <header className="flex shrink-0 flex-wrap items-start justify-between gap-3">
@@ -936,7 +955,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
           </div>
         ) : viewMode === "kanban" ? (
           <div
-            className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4"
+            className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:min-h-0 xl:flex-1 xl:grid-cols-4"
             data-testid="feedback-kanban-view"
           >
             {FEEDBACK_STATUSES.map((status) => {
@@ -944,7 +963,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
               return (
                 <section
                   aria-label={FEEDBACK_STATUS_LABELS[status]}
-                  className="flex min-h-0 flex-col gap-2"
+                  className="flex min-h-[220px] flex-col gap-2 xl:min-h-0"
                   data-testid={`feedback-column-${status}`}
                   key={status}
                 >
@@ -961,9 +980,9 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                     </span>
                   </div>
 
-                  <div className="xtwork-feedback-scroll flex min-h-0 flex-1 flex-col space-y-2.5 overflow-y-auto rounded-xl border border-border/60 bg-muted/45 p-2.5 dark:bg-muted/25">
+                  <div className="xtwork-feedback-scroll flex flex-1 flex-col space-y-2.5 rounded-xl border border-border/60 bg-muted/45 p-2.5 xl:min-h-0 xl:overflow-y-auto dark:bg-muted/25">
                     {columnItems.length === 0 ? (
-                      <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-border/60 py-8 text-xs text-muted-foreground/80">
+                      <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-border/60 py-8 text-xs text-muted-foreground">
                         暂无条目
                       </div>
                     ) : (
@@ -975,6 +994,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                           onOpenImage={handleOpenImage}
                           onSelect={(clicked) => setSelectedItemNumber(clicked.number)}
                           onSignoff={(target) => void handleSignoff(target)}
+                          onSignoffAnimationEnd={handleClearJustSigned}
                           signingOff={signingOffNumber === item.number}
                         />
                       ))
@@ -986,7 +1006,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
           </div>
         ) : (
           <div
-            className="xtwork-feedback-scroll min-h-0 flex-1 overflow-y-auto rounded-xl border border-border/75 bg-card"
+            className="xtwork-feedback-scroll rounded-xl border border-border/75 bg-card max-xl:min-h-[240px] xl:min-h-0 xl:flex-1 xl:overflow-y-auto"
             data-testid="feedback-list-view"
           >
             <div className="divide-y divide-border/60">
@@ -1019,9 +1039,17 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                     </span>
 
                     <div className="min-w-0 flex-1 space-y-0.5">
-                      <p className="truncate text-[13px] font-semibold text-foreground">
+                      <button
+                        className="block w-full cursor-pointer truncate rounded-xs text-left text-[13px] font-semibold text-foreground outline-none hover:underline focus-visible:underline focus-visible:ring-2 focus-visible:ring-ring"
+                        data-testid={`feedback-list-title-${item.number}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setSelectedItemNumber(item.number);
+                        }}
+                        type="button"
+                      >
                         {item.title}
-                      </p>
+                      </button>
                       {item.maintainerNote ? (
                         <p className="truncate text-[11.5px] text-muted-foreground">
                           {item.maintainerName ? `${item.maintainerName}：` : ""}
@@ -1089,6 +1117,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
           }}
           onOpenImage={handleOpenImage}
           onSignoff={(target) => void handleSignoff(target)}
+          onSignoffAnimationEnd={handleClearJustSigned}
           open={selectedItem !== null}
           signingOff={selectedItem !== null && signingOffNumber === selectedItem.number}
         />
@@ -1117,10 +1146,24 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
           open={lightbox !== null}
         >
           <DialogPopup
+            aria-label="截图预览"
+            aria-modal="true"
             className="max-w-4xl"
             data-testid="feedback-image-lightbox"
+            finalFocus={lightboxTriggerRef}
+            initialFocus={lightboxCloseRef}
+            role="dialog"
+            showCloseButton={false}
             variant="media"
           >
+            <DialogClose
+              aria-label="Close"
+              className="absolute end-2 top-2"
+              ref={lightboxCloseRef}
+              render={<Button size="icon" variant="ghost" />}
+            >
+              <XIcon />
+            </DialogClose>
             {lightbox && lightbox.images[lightbox.index] ? (
               <div className="relative flex flex-col items-center gap-3">
                 <img

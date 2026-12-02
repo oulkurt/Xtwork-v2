@@ -1,5 +1,5 @@
 import type { PluginActionReceipt as PluginActionReceiptData } from "@t3tools/shared/xtworkPluginReceipt";
-import { useNavigate } from "@tanstack/react-router";
+import { useRouter } from "@tanstack/react-router";
 import { BookOpenIcon, CalendarIcon, LightbulbIcon, ListTodoIcon, ShieldCheckIcon } from "lucide-react";
 import { useState } from "react";
 import { cn } from "~/lib/utils";
@@ -205,7 +205,7 @@ function FeedbackDraftReceipt({
 }: {
   readonly item: Extract<PluginActionReceiptData, { kind: "app__prepare_feedback" }>;
 }) {
-  const navigate = useNavigate();
+  const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
   const bodyPreview = item.bodyPreview.trim();
 
   return (
@@ -240,20 +240,22 @@ function FeedbackDraftReceipt({
           </div>
         ) : null}
       </div>
-      <div className="ms-auto flex shrink-0 items-center self-center">
-        <Button
-          variant="outline"
-          size="xs"
-          onClick={() =>
-            void navigate({
-              to: "/settings/feedback",
-              search: { draftId: item.draftId, compose: "1" },
-            })
-          }
-        >
-          查看并提交反馈
-        </Button>
-      </div>
+      {router ? (
+        <div className="ms-auto flex shrink-0 items-center self-center">
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() =>
+              void router.navigate({
+                to: "/settings/feedback",
+                search: { draftId: item.draftId, compose: "1" },
+              })
+            }
+          >
+            查看并提交反馈
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }

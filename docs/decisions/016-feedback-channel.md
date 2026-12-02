@@ -34,9 +34,9 @@
 
 ### 1. 公开真值源与 Cloudflare Workers 中转层（`feedback-worker/`）
 
-- **公开数据真值源**：专用仓库 `oulkurt/Xtwork-v2-feedback`（由 `overlay/brand/brand.json` 的 `feedbackRepository` 与 `XTWORK_FEEDBACK_REPOSITORY` 配置）的 GitHub Issues 与 Releases 保存公开反馈、回复、维护者说明、签收标记（`<!-- xtwork-signoff:... -->`）与版本更新日志。
-- **Workers 代理与缓存**：`feedback-worker/` 提供 `/v1/health`、`/v1/feedback`、`/v1/feedback/:number`、`/v1/feedback/:number/replies`、`/v1/feedback/:number/signoff`、`/v1/diagnostics`、`/media/:key` 与 `/v1/webhooks/github`；默认端点 `https://feedback.skykale.cn`（可经 `XTWORK_FEEDBACK_API_URL` 覆盖）。
-- **KV 职责**：`FEEDBACK_KV` 缓存看板快照、GitHub App 安装令牌、按 IP 与加盐哈希 `X-Xtwork-Install-Id` 计数的滑动窗口限流（提交 8 次/小时、回复 20 次/小时、签收 20 次/小时、诊断包 10 次/小时）以及签收即时态。
+- **公开数据真值源**：专用仓库 `oulkurt/Xtwork-v2-feedback`（由 `overlay/brand/brand.json` 的 `feedbackRepository` 与 `XTWORK_FEEDBACK_REPOSITORY` 配置）的 GitHub Issues 与 Releases 保存公开反馈、回复、维护者说明、带 HMAC-SHA256 签名校验的签收标记（`<!-- xtwork-signoff:... -->`）与版本更新日志。所有用户提交的标题、正文与回复在入站时递归剥离 `<!-- xtwork-... -->` 标记，回复评论绝不参与签收解析，公开匿名请求强制写入 `isCompanyMember: false`，重复签收请求保持幂等且不重复写入评论。
+- **Workers 代理与缓存**：`feedback-worker/` 提供 `/v1/health`、`/v1/feedback`（支持 `?refresh=1` 强制刷新）、`/v1/feedback/:number`、`/v1/feedback/:number/replies`、`/v1/feedback/:number/signoff`、`/v1/diagnostics`、`/media/:key` 与 `/v1/webhooks/github`；默认端点 `https://feedback.skykale.cn`（可经 `XTWORK_FEEDBACK_API_URL` 覆盖）。
+- **KV 职责**：`FEEDBACK_KV` 缓存看板快照、GitHub App 安装令牌、按独立 IP 桶（`rl:ip:...`）与加盐哈希设备桶（`rl:install:...`）双重校验的限流计数（提交 8 次/小时、回复 20 次/小时、签收 20 次/小时、诊断包 10 次/小时，任一桶超限即返回 `429` 且不递增计数）以及签收即时态。
 - **R2 物理前缀隔离与 30 天 TTL**：
   - 公开截图存储在 `media/<key>`，经 `GET /media/:key` 严格正则校验并附带 `nosniff` 与不可变缓存头返回；
   - 私有会话诊断包（`<= 8 MiB` gzip）存储在 `private-diagnostics/<diagnosticId>.json.gz`，**不暴露任何 HTTP 读取端点**，仅通过 R2 生命周期规则在 30 天后自动销毁；
@@ -44,25 +44,25 @@
 
 ### 2. 本地脱敏导出、身份解析与服务端边界（`overlay/files/apps/server/src/xtwork/`）
 
-- **本地脱敏器（`feedbackRedactor.ts`）与会话导出器（`feedbackSessionExporter.ts`）**：所有诊断包（含线程元数据、事件摘要、可选对话文本、Pi 会话片段与近端错误日志）均在离开本机前完成密钥、Bearer Token、Cookie、私钥、环境变量值及本机用户目录路径脱敏；用户可在提交弹窗中勾选“是否附带当前对话”及“是否包含对话文本”，并在发送前实时展开预览脱敏后的每个文件与脱敏计数。
+- **本地脱敏器（`feedbackRedactor.ts`）与会话导出器（`feedbackSessionExporter.ts`）**：所有诊断包（含线程元数据、事件摘要、可选对话文本、Pi 会话片段与近端错误日志）均在离开本机前完成密钥、Bearer Token、含转义引号的 JSON 凭据、多段 Cookie 头、私钥、环境变量值及本机用户目录路径脱敏；提交弹窗中“附带会话诊断包”与“包含完整对话文本”均严格默认关闭，需用户按次手动勾选并可在发送前实时展开预览脱敏后的每个文件与脱敏计数。
 - **身份解析与离线兜底（`feedbackService.ts`、`feedbackRoutes.ts`）**：
   - 每台设备在 `<数据目录>/feedback-profile.json` 持久化 32 位十六进制 `installId`、用户自定义 `nickname` 与最近本地提交记录；
-  - 已登录企业微信公司渠道（读取 `XtworkModelChannels` 的 `companyAuth` 状态）时自动使用企业成员实名并标记 `isCompanyMember: true`；未登录时使用本地昵称或默认名「小瞳用户」；
+  - 已登录企业微信公司渠道（读取 `XtworkModelChannels` 的 `companyAuth` 状态）时本机优先显示企业成员实名，未登录时使用本地昵称或默认名「小瞳用户」；
   - 中转服务不可达时，看板优雅降级为 `local-fallback` 离线视图，提交接口返回 `503` 并附带预填分类与正文（不含诊断数据）的 GitHub Issue 直链；
-  - `/api/xtwork/feedback/*` 强制校验本机 Bearer Token，所有写操作限定为 `desktop-bootstrap` 会话与 `AuthOrchestrationOperateScope`。
+  - `/api/xtwork/feedback/*` 强制校验本机 Bearer Token，统一采用规范复数路径与包装响应（`POST /profile` → `{ identity }`、`GET /items/:number` → `{ item }`、`GET/DELETE /drafts/:draftId` → `{ draft }`、`POST /diagnostic/preview`）；写操作、`POST /diagnostic/preview` 与 `GET/DELETE /drafts/:draftId` 均严格限定 `desktop-bootstrap` 会话且具备 `AuthOrchestrationOperateScope`，非本地操作会话访问 `GET /bootstrap` 时自动抹除 `installId`、`recentThreads` 与 `drafts`。
 
 ### 3. Agent 草稿工具与安全隔离（`feedbackMcp.ts`）
 
 - 在 T3 会话 MCP 服务中注册 `app__prepare_feedback` 工具，并在 `XtworkPluginMcp.visibilityLayer` 中豁免该工具，由 `XtworkFeedbackMcp.visibilityLayer` 独立控制可见性。
-- 该工具仅在本地内存创建待审阅草稿（`source: "agent"`）并返回结构化回执，**绝不自动提交远程反馈或上传任何会话诊断数据**。
+- 该工具在 MCP 边界对 Agent 传入的 `title`、`body` 与 `errorSummary` 先执行 `redactSensitiveText` 脱敏，再仅在本地内存创建待审阅草稿（`source: "agent"`）并返回结构化回执，**绝不自动提交远程反馈或上传任何会话诊断数据**，且不会将 `errorSummary` 自动拼接进公开反馈正文。
 - IM 受保护线程（含群聊与领航员受保护会话）与外部 MCP 客户端在 `visibilityLayer` 与工具处理器双重 fail-closed 拒绝调用。
 
 ### 4. 桌面界面入口与薄补丁接入（`051-feedback-channel.patch`）
 
-- **设置独立分区**：在「设置 → 意见箱」（`/settings/feedback`）提供四列看板/列表切换、周/月/全量贡献榜、关键词与分类筛选、截图灯箱、详情回复、创作者验收签收条码章、更新日志弹窗、内联昵称编辑与提交弹窗（`XtworkFeedbackBoard` 等组件）。普通模式与开发者模式均可见，不依赖工作区/环境作用域。
+- **设置独立分区**：在「设置 → 意见箱」（`/settings/feedback`）提供四列看板/列表切换（窄屏容器整体纵向滚动、列表标题采用语义按钮支持键盘回车打开）、周/月/全量贡献榜、关键词与分类筛选、带焦点管理与无障碍标签的截图灯箱、详情回复、创作者验收签收条码章、更新日志弹窗、内联昵称编辑与提交弹窗（`XtworkFeedbackBoard` 等组件）。普通模式与开发者模式均可见，不依赖工作区/环境作用域。
 - **对话内三大快捷入口**：
-  1. `PluginActionReceipt` 渲染 `app__prepare_feedback` 草稿回执卡片，点击「查看并提交反馈」跳转 `/settings/feedback?draftId=<id>&compose=1`；
-  2. 非 ChatGPT 配额类的 `ThreadErrorBanner`（经 `ChatBannerLane`）提供「反馈此问题」按钮，携带 `threadId` 与截断错误摘要进入提交弹窗；
+  1. `PluginActionReceipt` 渲染 `app__prepare_feedback` 草稿回执卡片，在路由器可用时点击「查看并提交反馈」跳转 `/settings/feedback?draftId=<id>&compose=1`；
+  2. 非 ChatGPT 配额类的 `ThreadErrorBanner`（经 `ChatBannerLane`）在路由器可用时提供「反馈此问题」按钮，仅携带 `threadId` 与 `fromError=1` 进入提交弹窗，不在 URL 或公开正文中带入原始报错文本；
   3. 会话操作菜单（`threadActionMenu.logic.ts`、`useThreadActionMenu.ts` 与侧栏线程右键菜单 `Sidebar.tsx`）新增「反馈此对话」（只读客户端同样可用），携带 `threadId` 打开提交弹窗。
 - **维护者离线诊断拉取**：仓库脚本 `scripts/fetch-diag.mjs` 使用运维侧 R2 凭据按 `diagnosticId` 拉取并解压 `private-diagnostics/<diagnosticId>.json.gz`，支持 `--out` 落盘与 `--summary` 仅输出摘要。
 

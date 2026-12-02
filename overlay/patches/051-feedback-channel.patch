@@ -66,51 +66,44 @@ index dd3b9866..e439b52e 100644
              if (confirmThreadArchive) {
                const confirmed = await settlePromise(() =>
 diff --git a/apps/web/src/components/chat/ChatBannerLane.tsx b/apps/web/src/components/chat/ChatBannerLane.tsx
-index a5698341..d1a9cd3a 100644
+index a5698341..e3d51a42 100644
 --- a/apps/web/src/components/chat/ChatBannerLane.tsx
 +++ b/apps/web/src/components/chat/ChatBannerLane.tsx
-@@ -5,12 +5,17 @@ import type {
+@@ -5,6 +5,7 @@ import type {
    ServerProvider,
    ThreadId,
  } from "@t3tools/contracts";
-+import { useNavigate } from "@tanstack/react-router";
++import { useRouter } from "@tanstack/react-router";
  import type { Dispatch, SetStateAction } from "react";
  import {
    dismissProviderStatusBannerForSession,
-   ProviderStatusBanner,
- } from "./ProviderStatusBanner";
--import { dismissThreadErrorBannerForSession, ThreadErrorBanner } from "./ThreadErrorBanner";
-+import {
-+  dismissThreadErrorBannerForSession,
-+  getThreadErrorBannerMessage,
-+  ThreadErrorBanner,
-+} from "./ThreadErrorBanner";
- 
- /**
-  * The banners pinned above the timeline. The dismiss handlers are built here from plain
-@@ -41,6 +46,7 @@ export function ChatBannerLane(props: {
+@@ -41,6 +42,7 @@ export function ChatBannerLane(props: {
      setThreadError,
      setThreadErrorBannerDismissTick,
    } = props;
-+  const navigate = useNavigate();
++  const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
    return (
      <div className="chat-banner-lane pointer-events-none absolute top-0 z-30 flex flex-col">
        <ProviderStatusBanner
-@@ -53,6 +59,17 @@ export function ChatBannerLane(props: {
+@@ -53,6 +55,21 @@ export function ChatBannerLane(props: {
          error={threadError}
          errorClass={threadErrorClass}
          errorCode={threadErrorCode}
-+        onReportFeedback={() => {
-+          if (!threadError) return;
-+          void navigate({
-+            to: "/settings/feedback",
-+            search: {
-+              compose: "1",
-+              threadId,
-+              error: getThreadErrorBannerMessage(threadError).slice(0, 500),
-+            },
-+          });
-+        }}
++        {...(router
++          ? {
++              onReportFeedback: () => {
++                if (!threadError) return;
++                void router.navigate({
++                  to: "/settings/feedback",
++                  search: {
++                    compose: "1",
++                    threadId,
++                    fromError: "1",
++                  },
++                });
++              },
++            }
++          : {})}
          onDismiss={() => {
            setThreadError(threadId, null);
            dismissThreadErrorBannerForSession(threadErrorBannerKey);

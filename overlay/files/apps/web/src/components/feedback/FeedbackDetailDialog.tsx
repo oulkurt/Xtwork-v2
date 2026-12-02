@@ -50,7 +50,12 @@ interface FeedbackDetailDialogProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly onItemUpdated: (item: FeedbackItem) => void;
   readonly onSignoff: (item: FeedbackItem) => void;
-  readonly onOpenImage: (images: ReadonlyArray<string>, index: number) => void;
+  readonly onSignoffAnimationEnd?: () => void;
+  readonly onOpenImage: (
+    images: ReadonlyArray<string>,
+    index: number,
+    trigger?: HTMLElement | null,
+  ) => void;
 }
 
 function StatusIcon({ status }: { readonly status: FeedbackStatus }) {
@@ -72,6 +77,7 @@ function FeedbackDetailContent({
   signingOff,
   onItemUpdated,
   onSignoff,
+  onSignoffAnimationEnd,
   onOpenImage,
 }: {
   readonly item: FeedbackItem;
@@ -79,7 +85,12 @@ function FeedbackDetailContent({
   readonly signingOff: boolean;
   readonly onItemUpdated: (item: FeedbackItem) => void;
   readonly onSignoff: (item: FeedbackItem) => void;
-  readonly onOpenImage: (images: ReadonlyArray<string>, index: number) => void;
+  readonly onSignoffAnimationEnd?: () => void;
+  readonly onOpenImage: (
+    images: ReadonlyArray<string>,
+    index: number,
+    trigger?: HTMLElement | null,
+  ) => void;
 }) {
   const [loadingDetail, setLoadingDetail] = useState(item.replies === undefined);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -207,7 +218,7 @@ function FeedbackDetailContent({
                   aria-label={`放大查看截图 ${index + 1}`}
                   className="xtwork-feedback-press group relative aspect-[4/3] cursor-pointer overflow-hidden rounded-lg border border-border/75 bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   key={`${src}-${index}`}
-                  onClick={() => onOpenImage(item.images, index)}
+                  onClick={(event) => onOpenImage(item.images, index, event.currentTarget)}
                   type="button"
                 >
                   <img
@@ -261,7 +272,11 @@ function FeedbackDetailContent({
 
         {item.status === "resolved" && item.signoff ? (
           <div className="space-y-1.5">
-            <FeedbackSignoffStamp justSigned={justSigned} signoff={item.signoff} />
+            <FeedbackSignoffStamp
+              justSigned={justSigned}
+              {...(onSignoffAnimationEnd ? { onAnimationEnd: onSignoffAnimationEnd } : {})}
+              signoff={item.signoff}
+            />
             <p className="text-right text-[11px] text-muted-foreground tabular-nums">
               由 {item.signoff.signedBy} 签收于 {formatCalendarDateZh(item.signoff.signedAt)}
             </p>
@@ -431,6 +446,7 @@ export function FeedbackDetailDialog({
   onOpenChange,
   onItemUpdated,
   onSignoff,
+  onSignoffAnimationEnd,
   onOpenImage,
 }: FeedbackDetailDialogProps) {
   return (
@@ -447,6 +463,7 @@ export function FeedbackDetailDialog({
             onItemUpdated={onItemUpdated}
             onOpenImage={onOpenImage}
             onSignoff={onSignoff}
+            {...(onSignoffAnimationEnd ? { onSignoffAnimationEnd } : {})}
             signingOff={signingOff}
           />
         ) : null}

@@ -68,7 +68,7 @@ export interface FeedbackComposerLaunch {
   readonly key: number;
   readonly draftId?: string;
   readonly threadId?: string;
-  readonly error?: string;
+  readonly fromError?: boolean;
 }
 
 interface FeedbackComposerDialogProps {
@@ -102,11 +102,6 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-function buildInitialErrorBody(errorText?: string): string {
-  if (!errorText?.trim()) return "";
-  return `复现说明：\n\n错误信息：\n${errorText.trim()}`;
-}
-
 function FeedbackComposerForm({
   launch,
   identity,
@@ -124,24 +119,27 @@ function FeedbackComposerForm({
   readonly onSubmitted: (response: FeedbackSubmitResponse) => void;
   readonly onDraftDeleted?: (draftId: string) => void;
 }) {
-  const hasErrorOrThreadIntent = Boolean(launch.threadId || launch.error);
-  const defaultThreadId = launch.threadId ?? recentThreads[0]?.threadId ?? "";
+  const hasErrorOrThreadIntent = Boolean(launch.threadId || launch.fromError);
+  const latestErrorThreadId = recentThreads.find((thread) => thread.hasError)?.threadId;
+  const defaultThreadId =
+    launch.threadId ??
+    (launch.fromError ? latestErrorThreadId : undefined) ??
+    recentThreads[0]?.threadId ??
+    "";
 
   const [category, setCategory] = useState<FeedbackCategory>(
     hasErrorOrThreadIntent ? "bug" : "improvement",
   );
   const [title, setTitle] = useState("");
-  const [body, setBody] = useState(() => buildInitialErrorBody(launch.error));
+  const [body, setBody] = useState("");
   const [nickname, setNickname] = useState(identity.nickname || identity.effectiveName);
   const [images, setImages] = useState<ReadonlyArray<PendingImageAttachment>>([]);
   const [imageError, setImageError] = useState<string | null>(null);
   const [draggingImages, setDraggingImages] = useState(false);
 
-  const [attachSession, setAttachSession] = useState(
-    Boolean(launch.threadId || (launch.error && defaultThreadId)),
-  );
+  const [attachSession, setAttachSession] = useState(false);
   const [selectedThreadId, setSelectedThreadId] = useState(defaultThreadId);
-  const [includeConversationText, setIncludeConversationText] = useState(true);
+  const [includeConversationText, setIncludeConversationText] = useState(false);
 
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -172,16 +170,10 @@ function FeedbackComposerForm({
         setLoadedDraft(draft);
         setCategory(draft.category);
         setTitle(draft.title);
-        setBody(
-          draft.errorSummary && !draft.body.includes(draft.errorSummary)
-            ? `${draft.body}\n\n错误信息：\n${draft.errorSummary}`.trim()
-            : draft.body,
-        );
+        setBody(draft.body);
         if (draft.threadId) {
           setSelectedThreadId(draft.threadId);
         }
-        setAttachSession(draft.attachSession);
-        setIncludeConversationText(draft.includeConversationText);
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
@@ -382,7 +374,9 @@ function FeedbackComposerForm({
   };
 
   const highlightDiagnosticCard =
-    category === "bug" || Boolean(launch.threadId || launch.error || loadedDraft?.threadId);
+    category === "bug" ||
+    Boolean(launch.threadId || launch.fromError || loadedDraft?.threadId || loadedDraft?.attachSession);
+  const showErrorContextHint = Boolean(launch.fromError || loadedDraft?.errorSummary);
   const selectedThreadMissingFromList =
     selectedThreadId.length > 0 &&
     !recentThreads.some((thread) => thread.threadId === selectedThreadId);
@@ -420,6 +414,19 @@ function FeedbackComposerForm({
               <Trash2Icon className="size-3" />
               丢弃草稿
             </Button>
+          </div>
+        ) : null}
+
+        {showErrorContextHint ? (
+          <div
+            className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-xs leading-relaxed text-amber-950 dark:border-amber-400/25 dark:bg-amber-400/[0.08] dark:text-amber-100"
+            data-testid="feedback-error-context-hint"
+            role="status"
+          >
+            <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              已定位到当前异常对话，如需排查细节，请手动勾选下方「附带会话诊断包」（仅开发者私有可见，不会公开展示）。
+            </span>
           </div>
         ) : null}
 
@@ -604,13 +611,23 @@ function FeedbackComposerForm({
         >
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-0.5">
-              <label
-                className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-foreground"
-                htmlFor="feedback-attach-session-switch"
-              >
-                <ShieldCheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                附带会话诊断包以帮助排查（仅开发者私密可见，绝不公开展示）
-              </label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <label
+                  className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-foreground"
+                  htmlFor="feedback-attach-session-switch"
+                >
+                  <ShieldCheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  附带会话诊断包以帮助排查（仅开发者私密可见，绝不公开展示）
+                </label>
+                {highlightDiagnosticCard && !attachSession ? (
+                  <span
+                    className="inline-flex items-center rounded-md border border-emerald-600/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-emerald-800 dark:border-emerald-400/25 dark:bg-emerald-400/12 dark:text-emerald-200"
+                    data-testid="feedback-diagnostic-recommended-badge"
+                  >
+                    推荐勾选以附带当前会话诊断
+                  </span>
+                ) : null}
+              </div>
               <p className="text-[11.5px] text-muted-foreground">
                 上传前自动脱敏密钥、Token 与本机路径，{DIAGNOSTIC_RETENTION_DAYS} 天后自动销毁。
               </p>
@@ -874,7 +891,7 @@ function FeedbackComposerForm({
             <ExternalLinkIcon className="size-3" />
             用个人 GitHub 账号提 Issue
           </button>
-          <span className="text-[11px] text-muted-foreground/85">
+          <span className="text-[11px] text-muted-foreground">
             仅预填文字，绝不带入私有会话数据
           </span>
         </div>

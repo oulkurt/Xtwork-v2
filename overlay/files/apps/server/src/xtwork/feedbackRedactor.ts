@@ -17,7 +17,7 @@ const PEM_PRIVATE_KEY_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
 const JSON_SECRET_FIELD_PATTERN =
-  /"(apiKey|api_key|accessToken|access_token|refreshToken|refresh_token|clientSecret|client_secret|secret|password|token|privateKey|private_key|authorization|set-cookie|cookie|x-api-key|x-auth-token)"(\s*:\s*)"([^"]{4,})"/gi;
+  /"(apiKey|api_key|accessToken|access_token|refreshToken|refresh_token|clientSecret|client_secret|secret|password|token|privateKey|private_key|authorization|set-cookie|cookie|x-api-key|x-auth-token)"(\s*:\s*)"((?:[^"\\]|\\.){4,})"/gi;
 
 const QUERY_SECRET_PATTERN =
   /([?&](?:token|access_token|refresh_token|api_key|apikey|key|secret|password)=)([^&\s"']+)/gi;
@@ -25,8 +25,11 @@ const QUERY_SECRET_PATTERN =
 const XTWORK_ENV_SECRET_PATTERN =
   /(\bXTWORK_[A-Z0-9_]*(?:TOKEN|KEY|SECRET)\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"']+))/g;
 
+const LINE_HEADER_SECRET_PATTERN =
+  /^([ \t]*(?:set-cookie|authorization|cookie|x-api-key|x-auth-token))(\s*[:=]\s*)([^\r\n]+)/gim;
+
 const HEADER_SECRET_PATTERN =
-  /(?<![A-Za-z0-9_"-])(set-cookie|authorization|cookie|x-api-key|x-auth-token)(\s*[:=]\s*)([^\r\n,;"]+)/gi;
+  /(?<![A-Za-z0-9_-])(set-cookie|authorization|cookie|x-api-key|x-auth-token)(\s*[:=]\s*)([^\r\n"]+)/gi;
 
 const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{12,})/gi;
 
@@ -123,6 +126,15 @@ export function redactSensitiveText(input: string): RedactTextResult {
       if (doubleQuoted !== undefined) return `${prefix}"${REDACTED_MARKER}"`;
       if (singleQuoted !== undefined) return `${prefix}'${REDACTED_MARKER}'`;
       return `${prefix}${REDACTED_MARKER}`;
+    },
+  );
+
+  text = text.replace(
+    LINE_HEADER_SECRET_PATTERN,
+    (match, header: string, sep: string, value: string) => {
+      if (isAlreadyRedacted(value)) return match;
+      redactedCount += 1;
+      return `${header}${sep}${REDACTED_MARKER}`;
     },
   );
 

@@ -12,7 +12,7 @@ import {
   type SessionDiagnosticPreview,
 } from "@t3tools/shared/xtworkFeedback";
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { XtworkFeedbackBoard } from "./XtworkFeedbackBoard";
 
@@ -349,6 +349,16 @@ it("signs off a resolved own item via /api/xtwork/feedback/signoff and reveals t
   await expect.element(stamp.getByText("Richard Lin")).toBeVisible();
   expect(stamp.element().querySelectorAll("svg rect").length).toBeGreaterThan(20);
   await expect.element(signoffButton).not.toBeInTheDocument();
+
+  await vi.waitFor(
+    () => {
+      expect(stamp.element().getAttribute("data-just-signed")).toBeNull();
+    },
+    { timeout: 1500 },
+  );
+  await page.getByTestId("feedback-view-list").click();
+  await page.getByTestId("feedback-view-kanban").click();
+  expect(page.getByTestId("feedback-signoff-stamp-481").element().getAttribute("data-just-signed")).toBeNull();
 });
 
 it("opens item detail dialog, loads replies, posts a new reply, and supports jumping from changelog ticket pill", async () => {
@@ -432,10 +442,11 @@ it("opens item detail dialog, loads replies, posts a new reply, and supports jum
   await expect.element(page.getByText("升级到 v1.0.20 后已经显示正确价格了！")).toBeVisible();
 });
 
-it("opens composer from threadId + error intent, inspects live redacted diagnostic preview, and submits feedback", async () => {
+it("defaults diagnostic opt-in off for fromError intent, submits attachSession false unless toggled, and previews logs-only default when enabled", async () => {
   const bootstrap = makeBootstrap();
   const submitRequests: Array<Record<string, unknown>> = [];
   const previewRequests: Array<Record<string, unknown>> = [];
+  let nextNumber = 513;
 
   const mockPreview: SessionDiagnosticPreview = {
     threadId: "thread-err-101",
@@ -448,7 +459,7 @@ it("opens composer from threadId + error intent, inspects live redacted diagnost
     logLineCount: 42,
     totalBytes: 18432,
     redactedCount: 7,
-    includeConversationText: true,
+    includeConversationText: false,
     files: [
       {
         name: "summary.json",
@@ -479,8 +490,10 @@ it("opens composer from threadId + error intent, inspects live redacted diagnost
       if (pathname === "submit" && init?.method === "POST") {
         const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
         submitRequests.push(body);
+        const currentNumber = nextNumber;
+        nextNumber += 1;
         const created: FeedbackItem = {
-          number: 513,
+          number: currentNumber,
           title: String(body.title ?? ""),
           body: String(body.body ?? ""),
           category: "bug",
@@ -495,13 +508,14 @@ it("opens composer from threadId + error intent, inspects live redacted diagnost
           },
           images: [],
           replyCount: 0,
-          diagnosticId: "diag_513xyz99",
+          ...(body.attachSession === true ? { diagnosticId: `diag_${currentNumber}xyz99` } : {}),
           isMine: true,
         };
         return jsonResponse({
           item: created,
-          diagnosticId: "diag_513xyz99",
-          diagnosticBytes: 18432,
+          ...(body.attachSession === true
+            ? { diagnosticId: `diag_${currentNumber}xyz99`, diagnosticBytes: 18432 }
+            : {}),
         });
       }
       return jsonResponse({ error: "not found" }, 404);
@@ -514,7 +528,7 @@ it("opens composer from threadId + error intent, inspects live redacted diagnost
       initialIntent={{
         compose: true,
         threadId: "thread-err-101",
-        error: "HTTP 502 Provider timeout",
+        fromError: true,
       }}
     />,
     { router: "/settings/feedback" },
@@ -525,14 +539,37 @@ it("opens composer from threadId + error intent, inspects live redacted diagnost
     "aria-checked",
     "true",
   );
-  await expect.element(page.getByLabelText("详细说明")).toHaveValue(
-    "复现说明：\n\n错误信息：\nHTTP 502 Provider timeout",
-  );
+  await expect.element(page.getByTestId("feedback-error-context-hint")).toBeVisible();
+  await expect.element(page.getByLabelText("详细说明")).toHaveValue("");
+  await expect.element(page.getByTestId("feedback-diagnostic-recommended-badge")).toBeVisible();
+  await expect
+    .element(page.getByTestId("feedback-attach-session-switch"))
+    .toHaveAttribute("aria-checked", "false");
+
+  await page.getByLabelText("标题").fill("未勾选诊断包的异常反馈");
+  await page.getByLabelText("详细说明").fill("手动描述异常现象");
+  await page.getByTestId("feedback-compose-submit").click();
+
+  await vi.waitFor(() => {
+    expect(submitRequests).toHaveLength(1);
+  });
+  expect(submitRequests[0]?.attachSession).toBe(false);
+  expect(submitRequests[0]?.threadId).toBeUndefined();
+  await expect.element(page.getByTestId("feedback-card-513")).toBeVisible();
+
+  await page.getByTestId("feedback-compose-btn").click();
+  await expect.element(page.getByTestId("feedback-composer-dialog")).toBeVisible();
+  await page.getByTestId("feedback-compose-category-bug").click();
+  await page.getByTestId("feedback-attach-session-switch").click();
+  await expect
+    .element(page.getByTestId("feedback-privacy-logs-only"))
+    .toHaveAttribute("aria-checked", "true");
 
   await page.getByTestId("feedback-diagnostic-preview-toggle").click();
   await vi.waitFor(() => {
     expect(previewRequests).toHaveLength(1);
   });
+  expect(previewRequests[0]?.includeConversationText).toBe(false);
   await expect.element(page.getByTestId("feedback-redacted-badge")).toHaveTextContent(
     "已自动脱敏 7 处敏感信息，30 天后自动销毁",
   );
@@ -543,14 +580,14 @@ it("opens composer from threadId + error intent, inspects live redacted diagnost
   await page.getByTestId("feedback-compose-submit").click();
 
   await vi.waitFor(() => {
-    expect(submitRequests).toHaveLength(1);
+    expect(submitRequests).toHaveLength(2);
   });
-  expect(submitRequests[0]?.threadId).toBe("thread-err-101");
-  expect(submitRequests[0]?.attachSession).toBe(true);
-  expect(submitRequests[0]?.includeConversationText).toBe(true);
+  expect(submitRequests[1]?.threadId).toBe("thread-err-101");
+  expect(submitRequests[1]?.attachSession).toBe(true);
+  expect(submitRequests[1]?.includeConversationText).toBe(false);
 
-  await expect.element(page.getByTestId("feedback-card-513")).toBeVisible();
-  await expect.element(page.getByTestId("feedback-column-count-proposed")).toHaveTextContent("2");
+  await expect.element(page.getByTestId("feedback-card-514")).toBeVisible();
+  await expect.element(page.getByTestId("feedback-column-count-proposed")).toHaveTextContent("3");
 });
 
 it("loads a server draft via draftId intent and allows fallback to prefilled GitHub issue URL", async () => {
@@ -689,15 +726,76 @@ it("opens screenshot lightbox directly from card thumbnail and resets empty sear
     router: "/settings/feedback",
   });
 
-  await page.getByLabelText("查看截图 1").click();
-  await expect.element(page.getByTestId("feedback-image-lightbox")).toBeVisible();
+  const thumbnail = page.getByLabelText("查看截图 1");
+  await thumbnail.click();
+  const lightbox = page.getByTestId("feedback-image-lightbox");
+  await expect.element(lightbox).toBeVisible();
+  await expect.element(lightbox).toHaveAttribute("role", "dialog");
+  await expect.element(lightbox).toHaveAttribute("aria-modal", "true");
+  await expect.element(lightbox).toHaveAttribute("aria-label", "截图预览");
   await expect.element(page.getByTestId("feedback-detail-dialog")).not.toBeInTheDocument();
 
-  await page.getByRole("button", { name: "Close" }).click();
-  await expect.element(page.getByTestId("feedback-image-lightbox")).not.toBeInTheDocument();
+  const closeBtn = page.getByRole("button", { name: "Close" });
+  await vi.waitFor(() => {
+    expect(document.activeElement).toBe(closeBtn.element());
+  });
+  await userEvent.keyboard("{Escape}");
+  await expect.element(lightbox).not.toBeInTheDocument();
+  await vi.waitFor(() => {
+    expect(document.activeElement).toBe(thumbnail.element());
+  });
 
   await page.getByTestId("feedback-search-input").fill("不存在的关键词_xyz");
   await expect.element(page.getByTestId("feedback-empty-filter")).toBeVisible();
   await page.getByTestId("feedback-reset-filters-btn").click();
   await expect.element(page.getByTestId("feedback-card-512")).toBeVisible();
+});
+
+it("keeps board scrollable on compact 768x500 viewport and supports keyboard Enter on list view rows", async () => {
+  const offlineBoard = makeBoard({
+    source: "local-fallback",
+    warning: "当前无法连接反馈中转服务，已切换至本机离线视图。",
+  });
+  const bootstrap = makeBootstrap({ board: offlineBoard });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const { pathname } = parseFeedbackPath(input);
+      if (pathname === "bootstrap") return jsonResponse(bootstrap);
+      if (pathname === "items/481") {
+        const target = SAMPLE_ITEMS.find((entry) => entry.number === 481)!;
+        return jsonResponse({ item: { ...target, replies: [] } });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    }),
+  );
+
+  await page.viewport(768, 500);
+  await using _screen = await render(
+    <div style={{ height: "500px", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      <XtworkFeedbackBoard />
+    </div>,
+    { router: "/settings/feedback" },
+  );
+
+  const root = page.getByTestId("xtwork-feedback-board");
+  await expect.element(root).toBeVisible();
+  await expect.element(page.getByTestId("feedback-offline-banner")).toBeVisible();
+
+  const rootEl = root.element();
+  expect(getComputedStyle(rootEl).overflowY).toBe("auto");
+  expect(rootEl.scrollHeight).toBeGreaterThan(rootEl.clientHeight);
+
+  const cardEl = page.getByTestId("feedback-card-512").element();
+  expect(cardEl.getBoundingClientRect().height).toBeGreaterThan(50);
+
+  await page.getByTestId("feedback-view-list").click();
+  await expect.element(page.getByTestId("feedback-list-view")).toBeVisible();
+
+  const listTitleButton = page.getByTestId("feedback-list-title-481").element() as HTMLButtonElement;
+  expect(listTitleButton.tagName).toBe("BUTTON");
+  listTitleButton.focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByTestId("feedback-detail-dialog")).toBeVisible();
 });
