@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -488,4 +490,393 @@ func TestHostServeJSONLAsyncEventsHaveNoID(t *testing.T) {
 	_ = outR.Close()
 	_ = outW.Close()
 	<-serveDone
+}
+
+func awaitResponse(t *testing.T, ch <-chan response, label string) response {
+	t.Helper()
+	select {
+	case resp := <-ch:
+		return resp
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s response", label)
+		return response{}
+	}
+}
+
+func awaitSignal(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func TestConcurrentInvokeAndUninstall(t *testing.T) {
+	builtinsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sourceDir := filepath.Join(t.TempDir(), "local-src")
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.0.0","api":2,"kind":"functional",
+		"description":"Local plugin","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools","notify"],
+		"contributes":{"tools":[
+			{"name":"ping","title":"Ping","description":"Ping.","inputSchema":{"type":"object"}}
+		]}
+	}`, `export const tools = {
+		ping: async () => {
+			await xtwork.notify({ title: "ping-ran" });
+			return { ok: true };
+		}
+	};`, nil)
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	var pauseOnce sync.Once
+	var releaseOnce sync.Once
+	var armed atomic.Bool
+	var pingNotified atomic.Bool
+	releaseInvoke := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	h, err := newHostWithOptions(builtinsDir, dataDir, "", "UTC", hostOptions{
+		onEvent: func(event string, payload any) {
+			if event == "server.notify" {
+				if np, ok := payload.(notifyEventPayload); ok && np.Title == "ping-ran" && armed.Load() {
+					pingNotified.Store(true)
+				}
+			}
+		},
+		beforeOpLock: func(op string) {
+			if op == "invoke" && armed.Load() {
+				pauseOnce.Do(func() { close(paused) })
+				<-release
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	defer releaseInvoke()
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": sourceDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: json.RawMessage(`{"name":"local_one__ping","input":{},"context":{}}`)}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+
+	armed.Store(true)
+	invokeCh := make(chan response, 1)
+	go func() {
+		invokeCh <- h.dispatch(t.Context(), request{
+			Method: "tools.invoke",
+			Params: json.RawMessage(`{"name":"local_one__ping","input":{},"context":{}}`),
+		})
+	}()
+
+	awaitSignal(t, paused, "tools.invoke before opMu")
+
+	uninstallResp := h.dispatch(t.Context(), request{
+		Method: "plugins.uninstall",
+		Params: json.RawMessage(`{"pluginId":"local-one"}`),
+	})
+	if uninstallResp.Error != nil {
+		t.Fatalf("expected uninstall to succeed, got %+v", uninstallResp)
+	}
+
+	releaseInvoke()
+
+	invokeResp := awaitResponse(t, invokeCh, "tools.invoke")
+	if invokeResp.Error == nil || invokeResp.Error.Code != protocol.CodePluginNotEnabled {
+		t.Errorf("expected queued tools.invoke after uninstall to fail with %q, got %+v", protocol.CodePluginNotEnabled, invokeResp)
+	}
+	if pingNotified.Load() {
+		t.Error("expected queued ping tool never to run in a zombie worker after uninstall")
+	}
+	snaps := h.dispatch(t.Context(), request{Method: "plugins.list"}).Result.([]pluginSnapshot)
+	if len(snaps) != 0 {
+		t.Errorf("expected plugins.list to be empty after uninstall, got %+v", snaps)
+	}
+}
+
+func TestConcurrentReloadAndUninstall(t *testing.T) {
+	builtinsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sourceDir := filepath.Join(t.TempDir(), "local-src")
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.0.0","api":2,"kind":"functional",
+		"description":"Local plugin","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools"],
+		"contributes":{"tools":[{"name":"ping","title":"Ping","description":"Ping.","inputSchema":{"type":"object"}}]}
+	}`, `export const tools = { ping: () => ({ v: 1 }) };`, nil)
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	var pauseOnce sync.Once
+	var releaseOnce sync.Once
+	releaseReload := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	h, err := newHostWithOptions(builtinsDir, dataDir, "", "UTC", hostOptions{
+		beforeOpLock: func(op string) {
+			if op == "reload" {
+				pauseOnce.Do(func() { close(paused) })
+				<-release
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	defer func() {
+		releaseReload()
+		if !closed {
+			h.close()
+		}
+	}()
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": sourceDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.1.0","api":2,"kind":"functional",
+		"description":"Local plugin v2","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools"],
+		"contributes":{"tools":[{"name":"ping","title":"Ping","description":"Ping.","inputSchema":{"type":"object"}}]}
+	}`, `export const tools = { ping: () => ({ v: 2 }) };`, nil)
+
+	reloadCh := make(chan response, 1)
+	go func() {
+		reloadCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.reload",
+			Params: json.RawMessage(`{"pluginId":"local-one"}`),
+		})
+	}()
+
+	awaitSignal(t, paused, "plugins.reload after staging before opMu")
+
+	uninstallResp := h.dispatch(t.Context(), request{
+		Method: "plugins.uninstall",
+		Params: json.RawMessage(`{"pluginId":"local-one"}`),
+	})
+	if uninstallResp.Error != nil {
+		t.Fatalf("expected uninstall to succeed, got %+v", uninstallResp)
+	}
+
+	releaseReload()
+
+	reloadResp := awaitResponse(t, reloadCh, "plugins.reload")
+	if reloadResp.Error == nil || reloadResp.Error.Code != protocol.CodePathUnresolved {
+		t.Errorf("expected queued plugins.reload after uninstall to fail with %q, got %+v", protocol.CodePathUnresolved, reloadResp)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "installed", "local-one")); !os.IsNotExist(err) {
+		t.Errorf("expected installed/local-one not to exist on disk after uninstall, stat err=%v", err)
+	}
+
+	h.close()
+	closed = true
+
+	reopened, err := newHost(builtinsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+
+	snaps := reopened.dispatch(t.Context(), request{Method: "plugins.list"}).Result.([]pluginSnapshot)
+	if len(snaps) != 0 {
+		t.Errorf("expected reopened host not to load uninstalled plugin, got %+v", snaps)
+	}
+}
+
+func TestConcurrentUnapprovedInvokeAndConfirmReload(t *testing.T) {
+	builtinsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sourceDir := filepath.Join(t.TempDir(), "local-src")
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.0.0","api":2,"kind":"functional",
+		"description":"Local plugin","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools"],
+		"contributes":{"tools":[
+			{"name":"action","title":"Action","description":"Action.","inputSchema":{"type":"object"},"confirm":false}
+		]}
+	}`, `export const tools = { action: () => ({ v: 1 }) };`, nil)
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	var pauseOnce sync.Once
+	var releaseOnce sync.Once
+	var armed atomic.Bool
+	releaseInvoke := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	h, err := newHostWithOptions(builtinsDir, dataDir, "", "UTC", hostOptions{
+		beforeOpLock: func(op string) {
+			if op == "invoke" && armed.Load() {
+				pauseOnce.Do(func() { close(paused) })
+				<-release
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	defer releaseInvoke()
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": sourceDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+
+	armed.Store(true)
+	invokeCh := make(chan response, 1)
+	go func() {
+		invokeCh <- h.dispatch(t.Context(), request{
+			Method: "tools.invoke",
+			Params: json.RawMessage(`{"name":"local_one__action","input":{},"context":{},"approved":false}`),
+		})
+	}()
+
+	awaitSignal(t, paused, "unapproved tools.invoke before opMu")
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.1.0","api":2,"kind":"functional",
+		"description":"Local plugin v2","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools"],
+		"contributes":{"tools":[
+			{"name":"action","title":"Action","description":"Action.","inputSchema":{"type":"object"},"confirm":true}
+		]}
+	}`, `export const tools = { action: () => ({ v: 2 }) };`, nil)
+
+	reloadResp := h.dispatch(t.Context(), request{
+		Method: "plugins.reload",
+		Params: json.RawMessage(`{"pluginId":"local-one"}`),
+	})
+	if reloadResp.Error != nil {
+		t.Fatalf("expected reload to succeed, got %+v", reloadResp)
+	}
+
+	armed.Store(false)
+	releaseInvoke()
+
+	unapprovedResp := awaitResponse(t, invokeCh, "unapproved tools.invoke")
+	if unapprovedResp.Error == nil || unapprovedResp.Error.Code != protocol.CodeCapabilityDenied {
+		t.Fatalf("expected queued unapproved tools.invoke after confirm:true reload to fail with %q, got %+v", protocol.CodeCapabilityDenied, unapprovedResp)
+	}
+
+	approvedResp := h.dispatch(t.Context(), request{
+		Method: "tools.invoke",
+		Params: json.RawMessage(`{"name":"local_one__action","input":{},"context":{},"approved":true}`),
+	})
+	if approvedResp.Error != nil || string(approvedResp.Result.(json.RawMessage)) != `{"v":2}` {
+		t.Fatalf("expected follow-up approved tools.invoke to succeed on v2 worker, got %+v", approvedResp)
+	}
+}
+
+func TestConcurrentSetEnabledAndSetFolderBehindUninstall(t *testing.T) {
+	builtinsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sourceDir := filepath.Join(t.TempDir(), "local-src")
+	folder1 := t.TempDir()
+	folder2 := t.TempDir()
+
+	writeSyntheticPlugin(t, sourceDir, `{
+		"id":"local-one","name":"Local One","version":"1.0.0","api":2,"kind":"functional",
+		"description":"Local plugin","icon":"puzzle","worker":"worker.js","capabilities":["agent.tools","fs.folder"],
+		"contributes":{"tools":[{"name":"ping","title":"Ping","description":"Ping.","inputSchema":{"type":"object"}}]}
+	}`, `export const tools = { ping: () => ({ ok: true }) };`, nil)
+
+	setEnabledPaused := make(chan struct{})
+	setFolderPaused := make(chan struct{})
+	release := make(chan struct{})
+	var setEnabledOnce sync.Once
+	var setFolderOnce sync.Once
+	var releaseOnce sync.Once
+	var armed atomic.Bool
+	releaseAll := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	h, err := newHostWithOptions(builtinsDir, dataDir, "", "UTC", hostOptions{
+		beforeOpLock: func(op string) {
+			if !armed.Load() {
+				return
+			}
+			if op == "setEnabled" {
+				setEnabledOnce.Do(func() { close(setEnabledPaused) })
+				<-release
+			} else if op == "setFolder" {
+				setFolderOnce.Do(func() { close(setFolderPaused) })
+				<-release
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	defer releaseAll()
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": sourceDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+	setFolder1Params, _ := json.Marshal(map[string]any{"pluginId": "local-one", "folderPath": folder1})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.setFolder", Params: setFolder1Params}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: json.RawMessage(`{"pluginId":"local-one","enabled":true,"approveCapabilities":true}`)}); resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+
+	armed.Store(true)
+	setEnabledCh := make(chan response, 1)
+	go func() {
+		setEnabledCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.setEnabled",
+			Params: json.RawMessage(`{"pluginId":"local-one","enabled":false}`),
+		})
+	}()
+
+	setFolder2Params, _ := json.Marshal(map[string]any{"pluginId": "local-one", "folderPath": folder2})
+	setFolderCh := make(chan response, 1)
+	go func() {
+		setFolderCh <- h.dispatch(t.Context(), request{
+			Method: "plugins.setFolder",
+			Params: setFolder2Params,
+		})
+	}()
+
+	awaitSignal(t, setEnabledPaused, "plugins.setEnabled before opMu")
+	awaitSignal(t, setFolderPaused, "plugins.setFolder before opMu")
+
+	uninstallResp := h.dispatch(t.Context(), request{
+		Method: "plugins.uninstall",
+		Params: json.RawMessage(`{"pluginId":"local-one"}`),
+	})
+	if uninstallResp.Error != nil {
+		t.Fatalf("expected uninstall to succeed, got %+v", uninstallResp)
+	}
+
+	releaseAll()
+
+	setEnabledResp := awaitResponse(t, setEnabledCh, "plugins.setEnabled")
+	if setEnabledResp.Error == nil || setEnabledResp.Error.Code != protocol.CodePathUnresolved {
+		t.Errorf("expected queued plugins.setEnabled after uninstall to fail with %q, got %+v", protocol.CodePathUnresolved, setEnabledResp)
+	}
+	setFolderResp := awaitResponse(t, setFolderCh, "plugins.setFolder")
+	if setFolderResp.Error == nil || setFolderResp.Error.Code != protocol.CodePathUnresolved {
+		t.Errorf("expected queued plugins.setFolder after uninstall to fail with %q, got %+v", protocol.CodePathUnresolved, setFolderResp)
+	}
+	snaps := h.dispatch(t.Context(), request{Method: "plugins.list"}).Result.([]pluginSnapshot)
+	if len(snaps) != 0 {
+		t.Errorf("expected plugins.list to be empty after uninstall, got %+v", snaps)
+	}
 }
