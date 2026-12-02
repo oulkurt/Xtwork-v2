@@ -36,6 +36,7 @@ type hostOptions struct {
 	idleTimeout      time.Duration
 	now              func() time.Time
 	onEvent          func(event string, payload any)
+	beforeOpLock     func(op string)
 }
 
 type host struct {
@@ -52,6 +53,7 @@ type host struct {
 	scheduleInterval time.Duration
 	idleTimeout      time.Duration
 	now              func() time.Time
+	beforeOpLock     func(op string)
 
 	mu          sync.Mutex
 	catalog     []toolDescriptor
@@ -316,6 +318,7 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 		scheduleInterval: scheduleInterval,
 		idleTimeout:      idleTimeout,
 		now:              nowFn,
+		beforeOpLock:     opts.beforeOpLock,
 		eventSink:        opts.onEvent,
 		catalog:          []toolDescriptor{},
 		tools:            map[string]toolEntry{},
@@ -854,7 +857,7 @@ func (h *host) runSchedules(ctx context.Context) {
 					return wireError(protocol.CodeCapabilityDenied)
 				}
 				return nil
-			})
+			}, nil)
 			rec := auditRecord{
 				TS:       h.now().UTC().Format(time.RFC3339Nano),
 				PluginID: target.pluginID,
@@ -1130,6 +1133,9 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		return nil, wireError(protocol.CodePathUnresolved)
 	}
 
+	if h.beforeOpLock != nil {
+		h.beforeOpLock("setEnabled")
+	}
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
@@ -1240,6 +1246,9 @@ func (h *host) setFolder(params setFolderParams) (any, *protocol.Error) {
 		_ = root.Close()
 	}
 
+	if h.beforeOpLock != nil {
+		h.beforeOpLock("setFolder")
+	}
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
@@ -1465,6 +1474,9 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		return nil, diagnosticWireError(err)
 	}
 
+	if h.beforeOpLock != nil {
+		h.beforeOpLock("reload")
+	}
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
@@ -1645,6 +1657,7 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 		Input:   call.Input,
 		Context: call.Context,
 	}
+	var schemaToRevalidate *jsonschema.Schema
 	res, perr := h.invokePlugin(ctx, plugin, &req, call.Approved, func() *protocol.Error {
 		cur, ok := h.tools[call.Name]
 		if !ok || cur.plugin != plugin {
@@ -1656,10 +1669,15 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 		if cur.confirm && !call.Approved {
 			return wireError(protocol.CodeCapabilityDenied)
 		}
-		if plugin.revision != checkedRevision && cur.schema.Validate(input) != nil {
-			return wireError(protocol.CodeSchemaInvalid)
+		if plugin.revision != checkedRevision {
+			schemaToRevalidate = cur.schema
 		}
 		req.Name = cur.workerName
+		return nil
+	}, func() *protocol.Error {
+		if schemaToRevalidate != nil && schemaToRevalidate.Validate(input) != nil {
+			return wireError(protocol.CodeSchemaInvalid)
+		}
 		return nil
 	})
 
@@ -1703,6 +1721,7 @@ func (h *host) dispatchViewCall(ctx context.Context, raw json.RawMessage) (any, 
 	var auditName string
 	var req protocol.PluginInvokeRequest
 	var recheckLocked func() *protocol.Error
+	var validateUnlocked func() *protocol.Error
 
 	if params.PluginID != "" {
 		if params.Method == "" {
@@ -1773,6 +1792,7 @@ func (h *host) dispatchViewCall(ctx context.Context, raw json.RawMessage) (any, 
 			Name:  tool.workerName,
 			Input: params.Input,
 		}
+		var schemaToRevalidate *jsonschema.Schema
 		recheckLocked = func() *protocol.Error {
 			if !plugin.load.View {
 				return wireError(protocol.CodePluginNotEnabled)
@@ -1781,15 +1801,21 @@ func (h *host) dispatchViewCall(ctx context.Context, raw json.RawMessage) (any, 
 			if !ok || cur.plugin != plugin {
 				return wireError(protocol.CodePluginNotEnabled)
 			}
-			if plugin.revision != checkedRevision && cur.schema.Validate(input) != nil {
-				return wireError(protocol.CodeSchemaInvalid)
+			if plugin.revision != checkedRevision {
+				schemaToRevalidate = cur.schema
 			}
 			req.Name = cur.workerName
 			return nil
 		}
+		validateUnlocked = func() *protocol.Error {
+			if schemaToRevalidate != nil && schemaToRevalidate.Validate(input) != nil {
+				return wireError(protocol.CodeSchemaInvalid)
+			}
+			return nil
+		}
 	}
 
-	res, perr := h.invokePlugin(ctx, plugin, &req, false, recheckLocked)
+	res, perr := h.invokePlugin(ctx, plugin, &req, false, recheckLocked, validateUnlocked)
 
 	rec := auditRecord{
 		TS:       h.now().UTC().Format(time.RFC3339Nano),
@@ -1992,7 +2018,7 @@ func (h *host) contextSearch(ctx context.Context, params contextSearchParams) (a
 				defaultKind = p.manifest.Contributes.ContextKinds[0].Kind
 			}
 			return nil
-		})
+		}, nil)
 		h.audit.record(auditRecord{
 			TS:       h.now().UTC().Format(time.RFC3339Nano),
 			PluginID: target.pluginID,
@@ -2089,7 +2115,7 @@ func (h *host) contextResolve(ctx context.Context, params contextResolveParams) 
 			return wireError(protocol.CodeCapabilityDenied)
 		}
 		return nil
-	})
+	}, nil)
 	h.audit.record(auditRecord{
 		TS:       h.now().UTC().Format(time.RFC3339Nano),
 		PluginID: pluginID,
@@ -2148,7 +2174,7 @@ func (h *host) contextSuggest(ctx context.Context, params contextSuggestParams) 
 			}
 			defaultKind = p.manifest.Contributes.ContextKinds[0].Kind
 			return nil
-		})
+		}, nil)
 		h.audit.record(auditRecord{
 			TS:       h.now().UTC().Format(time.RFC3339Nano),
 			PluginID: target.pluginID,
@@ -2178,7 +2204,7 @@ func (h *host) contextSuggest(ctx context.Context, params contextSuggestParams) 
 			}
 			defaultKind = p.manifest.Contributes.ContextKinds[0].Kind
 			return nil
-		})
+		}, nil)
 		h.audit.record(auditRecord{
 			TS:       h.now().UTC().Format(time.RFC3339Nano),
 			PluginID: target.pluginID,
@@ -2202,7 +2228,10 @@ func errorCodeOf(err *protocol.Error) string {
 	return string(err.Code)
 }
 
-func (h *host) invokePlugin(ctx context.Context, plugin *pluginEntry, req *protocol.PluginInvokeRequest, approved bool, recheckLocked func() *protocol.Error) (json.RawMessage, *protocol.Error) {
+func (h *host) invokePlugin(ctx context.Context, plugin *pluginEntry, req *protocol.PluginInvokeRequest, approved bool, recheckLocked func() *protocol.Error, validateUnlocked func() *protocol.Error) (json.RawMessage, *protocol.Error) {
+	if h.beforeOpLock != nil {
+		h.beforeOpLock("invoke")
+	}
 	plugin.opMu.Lock()
 	defer plugin.opMu.Unlock()
 
@@ -2220,6 +2249,13 @@ func (h *host) invokePlugin(ctx context.Context, plugin *pluginEntry, req *proto
 			h.mu.Unlock()
 			return nil, perr
 		}
+	}
+	if validateUnlocked != nil {
+		h.mu.Unlock()
+		if perr := validateUnlocked(); perr != nil {
+			return nil, perr
+		}
+		h.mu.Lock()
 	}
 	w := plugin.worker
 	if w == nil {
