@@ -323,7 +323,7 @@ func matchesStagedDir(path, expectedFingerprint, expectedIdentity string) bool {
 
 func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 	if tx.BackupDir == "" {
-		if tx.TargetDir != "" && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+		if tx.TargetDir != "" && tx.StagedIdentity != "" && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 			if removeDirForce(tx.TargetDir) == nil {
 				return true, false
 			}
@@ -333,7 +333,7 @@ func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 	}
 	_, bakErr := os.Lstat(tx.BackupDir)
 	if errors.Is(bakErr, os.ErrNotExist) {
-		if tx.TargetDir != "" && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
+		if tx.TargetDir != "" && tx.StagedIdentity != "" && matchesStagedDir(tx.TargetDir, tx.StagedFingerprint, tx.StagedIdentity) {
 			if removeDirForce(tx.TargetDir) == nil {
 				return true, false
 			}
@@ -372,15 +372,29 @@ func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 	return true, false
 }
 
-func restoreUntrackedLegacyBackups(parentDir, installedDir string, reg *registryFile, trackedPaths map[string]bool) bool {
-	entries, err := os.ReadDir(parentDir)
-	if err != nil {
-		return false
+func quarantineLegacyEntry(parentDir, name string) {
+	quarantineDir := filepath.Join(parentDir, ".quarantine")
+	if err := os.MkdirAll(quarantineDir, 0o700); err != nil {
+		return
 	}
-	regDirty := false
+	src := filepath.Join(parentDir, name)
+	dst := filepath.Join(quarantineDir, name)
+	if _, err := os.Lstat(dst); err == nil {
+		dst = filepath.Join(quarantineDir, name+"-"+newOpID())
+	}
+	_ = os.Rename(src, dst)
+}
+
+func restoreUntrackedLegacyPackageBackups(installedDir string, reg *registryFile, trackedPaths map[string]bool) (map[string]bool, map[string]bool) {
+	restoredUninstallIDs := make(map[string]bool)
+	pendingUninstallIDs := make(map[string]bool)
+	entries, err := os.ReadDir(installedDir)
+	if err != nil {
+		return restoredUninstallIDs, pendingUninstallIDs
+	}
 	for _, entry := range entries {
 		name := entry.Name()
-		fullPath := filepath.Clean(filepath.Join(parentDir, name))
+		fullPath := filepath.Clean(filepath.Join(installedDir, name))
 		if trackedPaths[fullPath] {
 			continue
 		}
@@ -391,73 +405,131 @@ func restoreUntrackedLegacyBackups(parentDir, installedDir string, reg *registry
 				continue
 			}
 			if _, existsInReg := reg.Plugins[pluginID]; existsInReg {
-				targetDir := filepath.Join(parentDir, pluginID)
+				targetDir := filepath.Join(installedDir, pluginID)
 				if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
 					_ = os.Rename(fullPath, targetDir)
+				} else if statErr == nil {
+					quarantineLegacyEntry(installedDir, name)
 				}
 				continue
 			}
-			if _, liveErr := os.Lstat(filepath.Join(installedDir, pluginID)); errors.Is(liveErr, os.ErrNotExist) {
-				if removeDirForce(fullPath) != nil && !slices.Contains(reg.PendingCleanups, fullPath) {
-					reg.PendingCleanups = append(reg.PendingCleanups, fullPath)
-					regDirty = true
-				}
-			}
+			quarantineLegacyEntry(installedDir, name)
 		case strings.HasPrefix(name, ".uninstall-"):
 			pluginID := extractTaggedPluginID(name, ".uninstall-")
 			if pluginID == "" {
 				continue
 			}
 			if _, existsInReg := reg.Plugins[pluginID]; existsInReg {
-				targetDir := filepath.Join(parentDir, pluginID)
+				targetDir := filepath.Join(installedDir, pluginID)
 				backupDir := filepath.Join(fullPath, "plugin")
-				if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
+				_, statErr := os.Lstat(targetDir)
+				if errors.Is(statErr, os.ErrNotExist) {
+					if _, bakErr := os.Lstat(backupDir); bakErr == nil {
+						if os.Rename(backupDir, targetDir) == nil {
+							_ = removeDirForce(fullPath)
+							restoredUninstallIDs[pluginID] = true
+						} else {
+							pendingUninstallIDs[pluginID] = true
+						}
+					} else if errors.Is(bakErr, os.ErrNotExist) {
+						quarantineLegacyEntry(installedDir, name)
+					} else {
+						pendingUninstallIDs[pluginID] = true
+					}
+				} else if statErr == nil {
+					quarantineLegacyEntry(installedDir, name)
+				} else {
+					pendingUninstallIDs[pluginID] = true
+				}
+				continue
+			}
+			quarantineLegacyEntry(installedDir, name)
+		}
+	}
+	return restoredUninstallIDs, pendingUninstallIDs
+}
+
+func restoreUntrackedLegacyDataBackups(dataDir string, trackedPaths, restoredUninstallIDs, pendingUninstallIDs map[string]bool) {
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		fullPath := filepath.Clean(filepath.Join(dataDir, name))
+		if trackedPaths[fullPath] {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(name, ".backup-"):
+			if extractTaggedPluginID(name, ".backup-") != "" {
+				quarantineLegacyEntry(dataDir, name)
+			}
+		case strings.HasPrefix(name, ".uninstall-"):
+			pluginID := extractTaggedPluginID(name, ".uninstall-")
+			if pluginID == "" {
+				continue
+			}
+			if restoredUninstallIDs[pluginID] {
+				targetDir := filepath.Join(dataDir, pluginID)
+				backupDir := filepath.Join(fullPath, "plugin")
+				_, statErr := os.Lstat(targetDir)
+				if errors.Is(statErr, os.ErrNotExist) {
 					if _, bakErr := os.Lstat(backupDir); bakErr == nil {
 						if os.Rename(backupDir, targetDir) == nil {
 							_ = removeDirForce(fullPath)
 						}
+					} else if errors.Is(bakErr, os.ErrNotExist) {
+						quarantineLegacyEntry(dataDir, name)
 					}
+				} else if statErr == nil {
+					quarantineLegacyEntry(dataDir, name)
 				}
 				continue
 			}
-			if _, liveErr := os.Lstat(filepath.Join(installedDir, pluginID)); errors.Is(liveErr, os.ErrNotExist) {
-				if removeDirForce(fullPath) != nil && !slices.Contains(reg.PendingCleanups, fullPath) {
-					reg.PendingCleanups = append(reg.PendingCleanups, fullPath)
-					regDirty = true
-				}
+			if pendingUninstallIDs[pluginID] {
+				continue
 			}
+			quarantineLegacyEntry(dataDir, name)
 		}
 	}
-	return regDirty
 }
 
-func restoreUninstallDirMove(targetDir, backupDir, trashParent string) bool {
+func restoreUninstallDirMoveEx(targetDir, backupDir, trashParent string) (bool, bool) {
 	if trashParent == "" {
-		return true
+		return true, false
 	}
+	moved := false
 	if backupDir != "" {
 		_, bakErr := os.Lstat(backupDir)
 		if bakErr == nil {
 			_, targetErr := os.Lstat(targetDir)
 			if !errors.Is(targetErr, os.ErrNotExist) {
-				return false
+				return false, false
 			}
 			if os.Rename(backupDir, targetDir) != nil {
-				return false
+				return false, false
 			}
+			moved = true
 		} else if !errors.Is(bakErr, os.ErrNotExist) {
-			return false
+			return false, false
 		}
 	}
 	_ = removeDirForce(trashParent)
-	return true
+	return true, moved
 }
 
-func restoreUninstallLegacyMove(legacyDir, legacyTrash string, files []string) bool {
+func restoreUninstallDirMove(targetDir, backupDir, trashParent string) bool {
+	ok, _ := restoreUninstallDirMoveEx(targetDir, backupDir, trashParent)
+	return ok
+}
+
+func restoreUninstallLegacyMoveEx(legacyDir, legacyTrash string, files []string) (bool, bool) {
 	if legacyTrash == "" {
-		return true
+		return true, false
 	}
 	allOK := true
+	moved := false
 	for _, name := range files {
 		src := filepath.Join(legacyTrash, name)
 		dst := filepath.Join(legacyDir, name)
@@ -478,11 +550,23 @@ func restoreUninstallLegacyMove(legacyDir, legacyTrash string, files []string) b
 			allOK = false
 			continue
 		}
+		moved = true
 	}
 	if allOK {
 		_ = removeDirForce(legacyTrash)
 	}
-	return allOK
+	return allOK, moved
+}
+
+func restoreUninstallLegacyMove(legacyDir, legacyTrash string, files []string) bool {
+	ok, _ := restoreUninstallLegacyMoveEx(legacyDir, legacyTrash, files)
+	return ok
+}
+
+func restoreRetainedDataBackup(tx lifecycleTx) (bool, bool) {
+	dataOK, dataMoved := restoreUninstallDirMoveEx(tx.DataDir, tx.DataBackupDir, tx.DataTrash)
+	legacyOK, legacyMoved := restoreUninstallLegacyMoveEx(tx.LegacyDir, tx.LegacyTrash, tx.LegacyFiles)
+	return dataOK && legacyOK, dataMoved || legacyMoved
 }
 
 func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFile) map[string]bool {
@@ -672,12 +756,8 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 		reg.PendingCleanups = remaining
 	}
 
-	if restoreUntrackedLegacyBackups(installedDir, installedDir, reg, trackedPaths) {
-		regDirty = true
-	}
-	if restoreUntrackedLegacyBackups(dataDir, installedDir, reg, trackedPaths) {
-		regDirty = true
-	}
+	restoredUninstallIDs, pendingUninstallIDs := restoreUntrackedLegacyPackageBackups(installedDir, reg, trackedPaths)
+	restoreUntrackedLegacyDataBackups(dataDir, trackedPaths, restoredUninstallIDs, pendingUninstallIDs)
 	if regDirty {
 		_ = saveRegistry(dataDir, *reg)
 	}

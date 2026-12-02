@@ -5142,14 +5142,38 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
 
         yield* r16CrewScheduler.reconcileCrewRuns(now + 25_000);
         expect((yield* r16CrewScheduler.getCrew("crew-r16-launch-diff"))?.state).toBe("failed");
+        const [r16ScopedIntAt35s] = yield* sql<{ readonly interruptPending: number }>`
+          SELECT interrupt_pending AS "interruptPending" FROM xtwork_crew_runs WHERE crew_id = 'crew-r16-int-scoped'
+        `;
+        expect(r16ScopedIntAt35s?.interruptPending).toBe(1);
+        const [r17UnconfirmedIntAt35s] = yield* sql<{ readonly interruptPending: number }>`
+          SELECT interrupt_pending AS "interruptPending" FROM xtwork_crew_runs WHERE crew_id = 'crew-r17-int-unconfirmed'
+        `;
+        expect(r17UnconfirmedIntAt35s?.interruptPending).toBe(1);
         expect((yield* r16CrewScheduler.getCrew("crew-r16-diff-snap"))?.state).toBe("running");
         expect((yield* r16CrewScheduler.getCrew("crew-r17-conflict-ids"))?.state).toBe("running");
 
-        yield* r16CrewScheduler.reconcileCrewRuns(now + 95_000);
+        yield* r16CrewScheduler.reconcileCrewRuns(now - 10_000 + 89_999);
+        const [r16ScopedIntAt89999] = yield* sql<{ readonly interruptPending: number }>`
+          SELECT interrupt_pending AS "interruptPending" FROM xtwork_crew_runs WHERE crew_id = 'crew-r16-int-scoped'
+        `;
+        expect(r16ScopedIntAt89999?.interruptPending).toBe(1);
+        const [r17UnconfirmedIntAt89999] = yield* sql<{ readonly interruptPending: number }>`
+          SELECT interrupt_pending AS "interruptPending" FROM xtwork_crew_runs WHERE crew_id = 'crew-r17-int-unconfirmed'
+        `;
+        expect(r17UnconfirmedIntAt89999?.interruptPending).toBe(1);
+        expect((yield* r16CrewScheduler.getCrew("crew-r16-diff-snap"))?.state).toBe("running");
+        expect((yield* r16CrewScheduler.getCrew("crew-r17-conflict-ids"))?.state).toBe("running");
+
+        yield* r16CrewScheduler.reconcileCrewRuns(now - 10_000 + 90_000);
         const [r16ScopedIntAfter90s] = yield* sql<{ readonly interruptPending: number }>`
           SELECT interrupt_pending AS "interruptPending" FROM xtwork_crew_runs WHERE crew_id = 'crew-r16-int-scoped'
         `;
         expect(r16ScopedIntAfter90s?.interruptPending).toBe(0);
+        const [r17UnconfirmedIntAfter90s] = yield* sql<{ readonly interruptPending: number }>`
+          SELECT interrupt_pending AS "interruptPending" FROM xtwork_crew_runs WHERE crew_id = 'crew-r17-int-unconfirmed'
+        `;
+        expect(r17UnconfirmedIntAfter90s?.interruptPending).toBe(0);
         expect((yield* r16CrewScheduler.getCrew("crew-r16-diff-snap"))?.state).toBe("failed");
         expect((yield* r16CrewScheduler.getCrew("crew-r17-conflict-ids"))?.state).toBe("failed");
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

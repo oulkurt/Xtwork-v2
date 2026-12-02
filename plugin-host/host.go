@@ -781,6 +781,42 @@ func (h *host) saveRegistryLocked() error {
 	return nil
 }
 
+func (h *host) isTxDataCommittedLocked(tx lifecycleTx) bool {
+	if h.registry.LastCommittedOp == tx.OpID || slices.Contains(h.registry.CommittedOps, tx.OpID) {
+		return true
+	}
+	if tx.DataTrash != "" && slices.Contains(h.registry.PendingCleanups, tx.DataTrash) {
+		return true
+	}
+	if tx.LegacyTrash != "" && slices.Contains(h.registry.PendingCleanups, tx.LegacyTrash) {
+		return true
+	}
+	return false
+}
+
+func (h *host) committedDataOpsLocked(txs []lifecycleTx) map[string]bool {
+	committed := make(map[string]bool, len(txs))
+	for _, tx := range txs {
+		if h.isTxDataCommittedLocked(tx) {
+			committed[tx.OpID] = true
+		}
+	}
+	return committed
+}
+
+func (h *host) restoreRetainedDataBeforeExpose(txs []lifecycleTx, committedDataOps map[string]bool) bool {
+	restoredAny := false
+	for _, oldTx := range txs {
+		if !oldTx.hasDataBackup() || committedDataOps[oldTx.OpID] {
+			continue
+		}
+		if _, moved := restoreRetainedDataBackup(oldTx); moved {
+			restoredAny = true
+		}
+	}
+	return restoredAny
+}
+
 func (h *host) recordCommittedOpLocked(opID string, trashPaths []string, superseded []lifecycleTx, allowDataDelete bool) {
 	if h.registry.LastCommittedOp != "" && !slices.Contains(h.registry.CommittedOps, h.registry.LastCommittedOp) {
 		h.registry.CommittedOps = append(h.registry.CommittedOps, h.registry.LastCommittedOp)
@@ -795,7 +831,7 @@ func (h *host) recordCommittedOpLocked(opID string, trashPaths []string, superse
 		}
 	}
 	for _, oldTx := range superseded {
-		if allowDataDelete || !oldTx.hasDataBackup() {
+		if allowDataDelete || !oldTx.hasDataBackup() || h.isTxDataCommittedLocked(oldTx) {
 			if oldTx.OpID != "" && !slices.Contains(h.registry.CommittedOps, oldTx.OpID) {
 				h.registry.CommittedOps = append(h.registry.CommittedOps, oldTx.OpID)
 			}
@@ -879,12 +915,12 @@ func (h *host) finishCommittedLifecycle(removedOps, doneTrash []string) {
 	}
 }
 
-func (h *host) cleanupSupersededTxs(superseded []lifecycleTx, allowDataDelete bool) ([]string, []string, error) {
+func (h *host) cleanupSupersededTxs(superseded []lifecycleTx, allowDataDelete bool, committedDataOps map[string]bool) ([]string, []string, error) {
 	var removedOps []string
 	var doneTrash []string
 	var errs []error
 	for _, oldTx := range superseded {
-		if allowDataDelete || !oldTx.hasDataBackup() {
+		if allowDataDelete || !oldTx.hasDataBackup() || committedDataOps[oldTx.OpID] {
 			if removeLifecycleTx(h.dataDir, oldTx.OpID) == nil {
 				removedOps = append(removedOps, oldTx.OpID)
 			}
@@ -902,6 +938,11 @@ func (h *host) cleanupSupersededTxs(superseded []lifecycleTx, allowDataDelete bo
 				errs = append(errs, err)
 			} else {
 				doneTrash = append(doneTrash, tp)
+			}
+		}
+		if restored, _ := restoreRetainedDataBackup(oldTx); restored {
+			if removeLifecycleTx(h.dataDir, oldTx.OpID) == nil {
+				removedOps = append(removedOps, oldTx.OpID)
 			}
 		}
 	}
@@ -1624,6 +1665,10 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	cleanupStaging = false
 
 	superseded := findPendingPluginTxs(h.dataDir, manifest.ID, opID)
+	h.mu.Lock()
+	committedDataOps := h.committedDataOpsLocked(superseded)
+	h.mu.Unlock()
+	h.restoreRetainedDataBeforeExpose(superseded, committedDataOps)
 	if manifest.Kind == "appearance" {
 		app := buildAppearanceEntry("local", params.SourceDir, targetDir, 1, true, manifest)
 		h.mu.Lock()
@@ -1648,7 +1693,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		}
 		snap := app.snapshot
 		h.mu.Unlock()
-		removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false)
+		removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false, committedDataOps)
 		if removeLifecycleTx(h.dataDir, opID) == nil {
 			removedOps = append(removedOps, opID)
 		}
@@ -1704,7 +1749,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	h.rebuildCatalogLocked()
 	h.mu.Unlock()
 
-	removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false)
+	removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false, committedDataOps)
 	if removeLifecycleTx(h.dataDir, opID) == nil {
 		removedOps = append(removedOps, opID)
 	}
@@ -1804,6 +1849,10 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 
 		superseded := findPendingPluginTxs(h.dataDir, params.PluginID, opID)
 		h.mu.Lock()
+		committedDataOps := h.committedDataOpsLocked(superseded)
+		h.mu.Unlock()
+		h.restoreRetainedDataBeforeExpose(superseded, committedDataOps)
+		h.mu.Lock()
 		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
 			rbErr := swap.rollback()
 			h.mu.Unlock()
@@ -1851,7 +1900,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		snap := app.snapshot
 		h.mu.Unlock()
 
-		removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false)
+		removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false, committedDataOps)
 		if removeLifecycleTx(h.dataDir, opID) == nil {
 			removedOps = append(removedOps, opID)
 		}
@@ -1953,6 +2002,10 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 
 	superseded := findPendingPluginTxs(h.dataDir, params.PluginID, opID)
 	h.mu.Lock()
+	committedDataOps := h.committedDataOpsLocked(superseded)
+	h.mu.Unlock()
+	restoredRetainedData := h.restoreRetainedDataBeforeExpose(superseded, committedDataOps)
+	h.mu.Lock()
 	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
 		rbErr := swap.rollback()
 		h.mu.Unlock()
@@ -1998,7 +2051,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	if slices.Contains(manifest.Capabilities, "storage") && p.storage == nil {
 		p.storage = &pluginStorage{filename: filepath.Join(h.dataDir, manifest.ID, "storage.json")}
 	}
-	if slices.Contains(manifest.Capabilities, "schedule") && p.schedule == nil {
+	if slices.Contains(manifest.Capabilities, "schedule") && (p.schedule == nil || restoredRetainedData) {
 		p.schedule = newPluginScheduler(h.dataDir, manifest.ID)
 	}
 	if slices.Contains(manifest.Capabilities, "notify") && p.notify == nil {
@@ -2052,7 +2105,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	h.rebuildCatalogLocked()
 	h.mu.Unlock()
 
-	removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false)
+	removedOps, doneTrash, _ := h.cleanupSupersededTxs(superseded, false, committedDataOps)
 	if removeLifecycleTx(h.dataDir, opID) == nil {
 		removedOps = append(removedOps, opID)
 	}
@@ -2172,8 +2225,8 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		}
 		return opID, installRem, dataRem, legacyRem, tx, nil
 	}
-	commitAll := func(opID string, superseded []lifecycleTx, installRem, dataRem *directoryRemove, legacyRem *legacyFilesRemove) error {
-		removedOps, doneTrash, supErr := h.cleanupSupersededTxs(superseded, params.DeleteData)
+	commitAll := func(opID string, superseded []lifecycleTx, committedDataOps map[string]bool, installRem, dataRem *directoryRemove, legacyRem *legacyFilesRemove) error {
+		removedOps, doneTrash, supErr := h.cleanupSupersededTxs(superseded, params.DeleteData, committedDataOps)
 		if removeLifecycleTx(h.dataDir, opID) == nil {
 			removedOps = append(removedOps, opID)
 		}
@@ -2249,6 +2302,7 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 			}
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
+		committedDataOps := h.committedDataOpsLocked(superseded)
 		prevPlugins := slices.Clone(h.plugins)
 		prevEnabled := p.enabled
 		prevLastOp := h.registry.LastCommittedOp
@@ -2283,7 +2337,7 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		h.mu.Unlock()
 		p.assetMu.Unlock()
 
-		cleanErr = commitAll(opID, superseded, installRem, dataRem, legacyRem)
+		cleanErr = commitAll(opID, superseded, committedDataOps, installRem, dataRem, legacyRem)
 	} else {
 		app.opMu.Lock()
 		defer app.opMu.Unlock()
@@ -2305,6 +2359,7 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 			}
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
+		committedDataOps := h.committedDataOpsLocked(superseded)
 		prevApps := slices.Clone(h.appearances)
 		prevLastOp := h.registry.LastCommittedOp
 		prevCommittedOps := slices.Clone(h.registry.CommittedOps)
@@ -2331,7 +2386,7 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		}
 		h.mu.Unlock()
 
-		cleanErr = commitAll(opID, superseded, installRem, dataRem, legacyRem)
+		cleanErr = commitAll(opID, superseded, committedDataOps, installRem, dataRem, legacyRem)
 	}
 
 	emittedSnapshot = true
