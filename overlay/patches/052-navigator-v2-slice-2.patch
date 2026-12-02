@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
-index 1082b47e..aa6dff2e 100644
+index 1082b47e..cfd051e5 100644
 --- a/apps/server/src/mcp/McpHttpServer.ts
 +++ b/apps/server/src/mcp/McpHttpServer.ts
 @@ -32,6 +32,7 @@ import * as ServerSettings from "../serverSettings.ts";
@@ -70,7 +70,7 @@ index 1082b47e..aa6dff2e 100644
            Effect.provideService(PreviewAutomationBroker.PreviewAutomationBroker, broker),
            Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
-@@ -1405,27 +1442,102 @@ export const layerTools = Layer.mergeAll(
+@@ -1405,27 +1442,105 @@ export const layerTools = Layer.mergeAll(
    XtworkPluginMcp.layer,
    XtworkPluginMcp.visibilityLayer,
    XtworkImMcp.layer,
@@ -159,6 +159,9 @@ index 1082b47e..aa6dff2e 100644
 +          const threadId = invocation?.thread?.threadId ?? invocation?.imExecution?.threadId;
 +          const isProtected =
 +            invocation?.imExecution !== undefined || isProtectedXtworkThread(threadId);
++          if (!XtworkImMcp.imToolAllowed(threadId, target, true, isProtected)) {
++            return false;
++          }
 +          const callerLineage: NavigatorCallerLineage | undefined =
 +            threadId && !isProtected && !isLeaderDesktopThread(threadId) && getThreadShell
 +              ? yield* buildNavigatorCallerLineage(getThreadShell, threadId, undefined).pipe(
@@ -211,7 +214,7 @@ index cb1ff850..9926c342 100644
          .filter((match) => match.score > 0)
          .sort((a, b) => b.score - a.score)
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index dde830ac..9a88ff1b 100644
+index 72c3c43e..c238dd7f 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -91,6 +91,10 @@ import * as Ref from "effect/Ref";
@@ -406,15 +409,21 @@ index 8c438ad7..a060fcc0 100644
        if (response.status === 404) {
          const renewed = yield* openSession(resolved.url, resolved.token, limitHeader);
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
-index b2b64549..525c3f6e 100644
+index b2b64549..53c981ea 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
-@@ -396,6 +396,26 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -394,8 +394,31 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     process.env.XTWORK_PROTECTED_SESSION === "1" ||
+     process.env.T3CODE_THREAD_ID?.startsWith("xtwork-im-") === true;
    const isAutoTurn = process.env.XTWORK_TRIGGER_ORIGIN === "auto";
-   const isNavigatorDesktop =
-     !imSession && process.env.T3CODE_THREAD_ID?.startsWith("xtwork-leader-") === true;
 +  const isCrewSession =
 +    !imSession && process.env.T3CODE_THREAD_ID?.startsWith("xtwork-crew-") === true;
+   const isNavigatorDesktop =
+-    !imSession && process.env.T3CODE_THREAD_ID?.startsWith("xtwork-leader-") === true;
++    !imSession &&
++    !isCrewSession &&
++    (process.env.XTWORK_NAVIGATOR_SCOPED === "1" ||
++      process.env.T3CODE_THREAD_ID?.startsWith("xtwork-leader-") === true);
 +
 +  const isBridgeRegisteredTool = (name: string) => {
 +    const extensionPath = env(EXTENSION_PATH_ENV);
@@ -436,7 +445,7 @@ index b2b64549..525c3f6e 100644
  
    pi.on("tool_call", async (event, ctx) => {
      const isReadOnlyTool =
-@@ -406,11 +426,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -406,11 +429,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
          return { block: true, reason: "Autonomous runs are read-only; mutations require desktop user confirmation." };
        }
        if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
@@ -449,7 +458,7 @@ index b2b64549..525c3f6e 100644
        const toolName = isBridgeTool
          ? catalog.find((tool) => ["mcp__t3-code__", "mcp__t3_code__"].some(
            (prefix) => event.toolName === prefix + tool.name))?.name
-@@ -428,10 +444,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -428,10 +447,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
        return { block: true, reason: "This tool call did not receive IM authorization." };
      }
      if (isAutoTurn) {

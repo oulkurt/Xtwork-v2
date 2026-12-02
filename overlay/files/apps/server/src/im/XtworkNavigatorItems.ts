@@ -320,6 +320,8 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     readonly includeClosed?: boolean;
     readonly excludeSourceOrigin?: string;
     readonly updatedAfter?: number;
+    readonly updatedAfterCursor?: { readonly updatedAt: number; readonly id: string };
+    readonly orderByUpdatedAsc?: boolean;
     readonly limit?: number;
   }) {
     const limit = Math.max(1, Math.min(input.limit ?? 100, 200));
@@ -329,34 +331,55 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
         : input.includeClosed
           ? undefined
           : (["open", "in_progress", "waiting_user", "snoozed"] as const);
-    const rows = yield* sql<ItemRow>`
-      SELECT i.id, i.leader_id AS "leaderId", i.title, i.description, i.done_means AS "doneMeans",
-        i.status, i.priority, i.version, i.others_last_event_id AS "othersLastEventId",
-        i.snoozed_until AS "snoozedUntil", i.cancelled_by AS "cancelledBy",
-        i.source_origin AS "sourceOrigin", i.created_at AS "createdAt",
-        i.updated_at AS "updatedAt", i.closed_at AS "closedAt",
-        COALESCE((SELECT MAX(seq) FROM xtwork_item_events e WHERE e.item_id = i.id), 0) AS "latestEventSeq",
-        COALESCE((SELECT COUNT(*) FROM xtwork_item_events e WHERE e.item_id = i.id AND e.mail = 'owed'), 0) AS "owedMailCount"
-      FROM xtwork_items i
-      WHERE ${sql.and([
-        sql`i.leader_id = ${input.leaderId}`,
-        ...(statuses !== undefined && statuses.length > 0 ? [sql.in("i.status", statuses)] : []),
-        ...(input.excludeSourceOrigin !== undefined
-          ? [sql`i.source_origin != ${input.excludeSourceOrigin}`]
+    const whereClause = sql.and([
+      sql`i.leader_id = ${input.leaderId}`,
+      ...(statuses !== undefined && statuses.length > 0 ? [sql.in("i.status", statuses)] : []),
+      ...(input.excludeSourceOrigin !== undefined
+        ? [sql`i.source_origin != ${input.excludeSourceOrigin}`]
+        : []),
+      ...(input.updatedAfterCursor !== undefined
+        ? [
+            sql`(i.updated_at > ${input.updatedAfterCursor.updatedAt} OR (i.updated_at = ${input.updatedAfterCursor.updatedAt} AND i.id > ${input.updatedAfterCursor.id}))`,
+          ]
+        : input.updatedAfter !== undefined
+          ? [sql`i.updated_at > ${input.updatedAfter}`]
           : []),
-        ...(input.updatedAfter !== undefined ? [sql`i.updated_at > ${input.updatedAfter}`] : []),
-      ])}
-      ORDER BY
-        CASE i.status
-          WHEN 'waiting_user' THEN 0
-          WHEN 'in_progress' THEN 1
-          WHEN 'open' THEN 2
-          WHEN 'snoozed' THEN 3
-          ELSE 4
-        END,
-        i.updated_at DESC
-      LIMIT ${limit}
-    `;
+    ]);
+    const rows = input.orderByUpdatedAsc
+      ? yield* sql<ItemRow>`
+          SELECT i.id, i.leader_id AS "leaderId", i.title, i.description, i.done_means AS "doneMeans",
+            i.status, i.priority, i.version, i.others_last_event_id AS "othersLastEventId",
+            i.snoozed_until AS "snoozedUntil", i.cancelled_by AS "cancelledBy",
+            i.source_origin AS "sourceOrigin", i.created_at AS "createdAt",
+            i.updated_at AS "updatedAt", i.closed_at AS "closedAt",
+            COALESCE((SELECT MAX(seq) FROM xtwork_item_events e WHERE e.item_id = i.id), 0) AS "latestEventSeq",
+            COALESCE((SELECT COUNT(*) FROM xtwork_item_events e WHERE e.item_id = i.id AND e.mail = 'owed'), 0) AS "owedMailCount"
+          FROM xtwork_items i
+          WHERE ${whereClause}
+          ORDER BY i.updated_at ASC, i.id ASC
+          LIMIT ${limit}
+        `
+      : yield* sql<ItemRow>`
+          SELECT i.id, i.leader_id AS "leaderId", i.title, i.description, i.done_means AS "doneMeans",
+            i.status, i.priority, i.version, i.others_last_event_id AS "othersLastEventId",
+            i.snoozed_until AS "snoozedUntil", i.cancelled_by AS "cancelledBy",
+            i.source_origin AS "sourceOrigin", i.created_at AS "createdAt",
+            i.updated_at AS "updatedAt", i.closed_at AS "closedAt",
+            COALESCE((SELECT MAX(seq) FROM xtwork_item_events e WHERE e.item_id = i.id), 0) AS "latestEventSeq",
+            COALESCE((SELECT COUNT(*) FROM xtwork_item_events e WHERE e.item_id = i.id AND e.mail = 'owed'), 0) AS "owedMailCount"
+          FROM xtwork_items i
+          WHERE ${whereClause}
+          ORDER BY
+            CASE i.status
+              WHEN 'waiting_user' THEN 0
+              WHEN 'in_progress' THEN 1
+              WHEN 'open' THEN 2
+              WHEN 'snoozed' THEN 3
+              ELSE 4
+            END,
+            i.updated_at DESC
+          LIMIT ${limit}
+        `;
     const linksByItem = yield* loadLinksForItems(rows.map((r) => r.id));
     return rows.map((row) => rowToItem(row, linksByItem.get(row.id) ?? []));
   });

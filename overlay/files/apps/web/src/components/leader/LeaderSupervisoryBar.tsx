@@ -278,6 +278,11 @@ export function LeaderSupervisoryBar({
   const needsYouTriggerRef = useRef<HTMLButtonElement>(null);
   const manageTriggerRef = useRef<HTMLButtonElement>(null);
   const syncNowRef = useRef<(() => void) | null>(null);
+  const activeThreadIdRef = useRef(threadId);
+  activeThreadIdRef.current = threadId;
+  const activeMatchedLeaderIdRef = useRef<string | null>(matchedLeaderId);
+  activeMatchedLeaderIdRef.current = matchedLeaderId;
+  const overviewReqSeqRef = useRef(0);
 
   const audienceLabel = (audience: "local_only" | "owner_dm" | "group") => {
     if (isEn) {
@@ -310,6 +315,7 @@ export function LeaderSupervisoryBar({
   };
 
   useEffect(() => {
+    overviewReqSeqRef.current += 1;
     setMatchedLeaderId(null);
     setOverview(null);
     setLoadedThreadId(null);
@@ -380,6 +386,7 @@ export function LeaderSupervisoryBar({
             return;
           }
           if (detail.leader.pinnedThreadId === threadId) {
+            overviewReqSeqRef.current += 1;
             setOverview(detail);
             setLoadedThreadId(threadId);
             setLoadError("");
@@ -418,6 +425,7 @@ export function LeaderSupervisoryBar({
           controller.signal,
         );
         if (!controller.signal.aborted) {
+          overviewReqSeqRef.current += 1;
           setOverview(detail);
           setLoadedThreadId(threadId);
           setLoadError("");
@@ -717,13 +725,25 @@ export function LeaderSupervisoryBar({
   }
 
   async function refreshOverview() {
-    if (!matchedLeaderId) return;
+    const targetLeaderId = matchedLeaderId;
+    const targetThreadId = threadId;
+    if (!targetLeaderId) return;
+    const reqSeq = ++overviewReqSeqRef.current;
     const [listRes, detail] = await Promise.all([
       leaderRequest<{ leaders?: LeaderListItem[] }>("leaders"),
-      leaderRequest<LeaderOverview>(`leaders/${matchedLeaderId}/overview`),
+      leaderRequest<LeaderOverview>(`leaders/${targetLeaderId}/overview`),
     ]);
+    if (
+      overviewReqSeqRef.current !== reqSeq ||
+      activeThreadIdRef.current !== targetThreadId ||
+      activeMatchedLeaderIdRef.current !== targetLeaderId ||
+      detail.leader.pinnedThreadId !== targetThreadId
+    ) {
+      return;
+    }
     if (Array.isArray(listRes.leaders)) setAllLeaders(listRes.leaders);
     setOverview(detail);
+    setLoadedThreadId(targetThreadId);
     emitNavigatorsChanged();
   }
 

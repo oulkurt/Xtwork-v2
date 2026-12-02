@@ -582,16 +582,51 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
       WHERE interrupt_pending = 1
     `;
     for (const row of pendingRows) {
-      if (!row.threadId) {
-        yield* sql`
-          UPDATE xtwork_squad_handoffs
-          SET interrupt_pending = 0, interrupt_thread_id = NULL
-          WHERE handoff_id = ${row.handoffId}
-        `;
+      let resolvedThreadId = row.threadId;
+      let resolvedRunId = row.targetRunId;
+      if (!resolvedThreadId || !resolvedRunId) {
+        let recoveredPolicy: { readonly threadId: string | null; readonly runId: string | null } | undefined;
+        if (resolvedRunId) {
+          const [byRun] = yield* sql<{ readonly threadId: string | null; readonly runId: string | null }>`
+            SELECT thread_id AS "threadId", run_id AS "runId"
+            FROM xtwork_run_policies
+            WHERE run_id = ${resolvedRunId}
+            LIMIT 1
+          `;
+          recoveredPolicy = byRun;
+        }
+        if (!recoveredPolicy) {
+          const cmdPrefix = `squad-handoff:${row.handoffId}:%`;
+          const [byCmd] = yield* sql<{ readonly threadId: string | null; readonly runId: string | null }>`
+            SELECT thread_id AS "threadId", run_id AS "runId"
+            FROM xtwork_run_policies
+            WHERE command_id LIKE ${cmdPrefix}
+            ORDER BY (run_id IS NOT NULL) DESC, created_at DESC
+            LIMIT 1
+          `;
+          recoveredPolicy = byCmd;
+        }
+        if (recoveredPolicy?.threadId && !resolvedThreadId) {
+          resolvedThreadId = recoveredPolicy.threadId;
+        }
+        if (recoveredPolicy?.runId && !resolvedRunId) {
+          resolvedRunId = recoveredPolicy.runId;
+        }
+        if ((resolvedThreadId && !row.threadId) || (resolvedRunId && !row.targetRunId)) {
+          yield* sql`
+            UPDATE xtwork_squad_handoffs
+            SET interrupt_thread_id = COALESCE(interrupt_thread_id, ${resolvedThreadId}),
+              target_thread_id = CASE WHEN ${resolvedRunId ? 1 : 0} = 1 OR state = 'running' THEN COALESCE(target_thread_id, ${resolvedThreadId}) ELSE target_thread_id END,
+              target_run_id = COALESCE(target_run_id, ${resolvedRunId})
+            WHERE handoff_id = ${row.handoffId}
+          `.pipe(Effect.ignore);
+        }
+      }
+      if (!resolvedThreadId) {
         continue;
       }
       const recordsRes = yield* deps.orchestrator
-        .getThreadRecords(ThreadId.make(row.threadId), ["runs"])
+        .getThreadRecords(ThreadId.make(resolvedThreadId), ["runs"])
         .pipe(Effect.result);
       if (recordsRes._tag === "Failure") {
         if (isThreadNotFoundError(recordsRes.failure)) {
@@ -600,11 +635,11 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
             SET interrupt_pending = 0, interrupt_thread_id = NULL
             WHERE handoff_id = ${row.handoffId}
           `;
-        } else if (row.targetRunId) {
+        } else if (resolvedRunId) {
           const attempt = yield* cancelOrInterruptOrchestratorRun({
             orchestrator: deps.orchestrator,
-            threadId: row.threadId,
-            runId: row.targetRunId,
+            threadId: resolvedThreadId,
+            runId: resolvedRunId,
             commandIdPrefix: `squad-int:${row.handoffId}`,
             reason: row.outcome ?? row.lastError ?? "Squad handoff cancelled.",
           });
@@ -619,7 +654,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
         continue;
       }
       const runs = recordsRes.success.runs;
-      let activeRunId: string | null = row.targetRunId;
+      let activeRunId: string | null = resolvedRunId;
       let activeRunStatus: string | undefined = activeRunId
         ? runs.find((r) => r.id === activeRunId)?.status
         : undefined;
@@ -636,32 +671,31 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
         continue;
       }
       if (!activeRunId) {
-        if (isLeaderDesktopThread(row.threadId)) {
-          const matchedRun = runs.findLast(
-            (r) =>
-              typeof r.userMessageId === "string" &&
-              r.userMessageId.startsWith(`squad-msg:${row.handoffId}:`),
-          );
-          if (matchedRun) {
-            if (!ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedRun.status)) {
-              yield* sql`
-                UPDATE xtwork_squad_handoffs
-                SET interrupt_pending = 0, interrupt_thread_id = NULL
-                WHERE handoff_id = ${row.handoffId}
-              `;
-              continue;
-            }
-            activeRunId = matchedRun.id;
-            activeRunStatus = matchedRun.status;
+        const matchedRun = runs.findLast(
+          (r) =>
+            typeof r.userMessageId === "string" &&
+            r.userMessageId.startsWith(`squad-msg:${row.handoffId}:`),
+        );
+        if (matchedRun) {
+          if (!ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedRun.status)) {
+            yield* sql`
+              UPDATE xtwork_squad_handoffs
+              SET interrupt_pending = 0, interrupt_thread_id = NULL,
+                target_run_id = COALESCE(target_run_id, ${matchedRun.id})
+              WHERE handoff_id = ${row.handoffId}
+            `;
+            continue;
           }
-        } else {
+          activeRunId = matchedRun.id;
+          activeRunStatus = matchedRun.status;
+        } else if (!isLeaderDesktopThread(resolvedThreadId)) {
           const activeRun = runs.findLast((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
           activeRunId = activeRun?.id ?? null;
           activeRunStatus = activeRun?.status;
         }
       }
       if (!activeRunId) {
-        if (!row.targetRunId || runs.length > 0 || isLeaderDesktopThread(row.threadId)) {
+        if (!resolvedRunId || runs.length > 0 || isLeaderDesktopThread(resolvedThreadId)) {
           yield* sql`
             UPDATE xtwork_squad_handoffs
             SET interrupt_pending = 0, interrupt_thread_id = NULL
@@ -672,7 +706,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
       }
       const attempt = yield* cancelOrInterruptOrchestratorRun({
         orchestrator: deps.orchestrator,
-        threadId: row.threadId,
+        threadId: resolvedThreadId,
         runId: activeRunId,
         runStatus: activeRunStatus,
         commandIdPrefix: `squad-int:${row.handoffId}`,
@@ -688,7 +722,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
       }
       if (attempt.accepted) {
         const verifyRes = yield* deps.orchestrator
-          .getThreadRecords(ThreadId.make(row.threadId), ["runs"])
+          .getThreadRecords(ThreadId.make(resolvedThreadId), ["runs"])
           .pipe(Effect.result);
         if (verifyRes._tag === "Failure") {
           if (isThreadNotFoundError(verifyRes.failure)) {
@@ -703,8 +737,8 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           const isTerminal =
             (verifiedRun !== undefined && !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(verifiedRun.status)) ||
             (verifiedRun === undefined &&
-              !row.targetRunId &&
-              !isLeaderDesktopThread(row.threadId) &&
+              !resolvedRunId &&
+              !isLeaderDesktopThread(resolvedThreadId) &&
               !verifyRes.success.runs.some((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status)));
           if (isTerminal) {
             yield* sql`
@@ -969,17 +1003,47 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     let policyThreadId: string | null = null;
     let policyRunId: string | null = null;
     if (needsInterrupt && (!existing.targetThreadId || !existing.targetRunId)) {
-      const expectedCmdId = `squad-handoff:${existing.handoffId}:e${existing.leaseEpoch}`;
-      const [boundPolicy] = yield* sql<{
-        readonly threadId: string | null;
-        readonly runId: string | null;
-      }>`
-        SELECT thread_id AS "threadId", run_id AS "runId"
-        FROM xtwork_run_policies
-        WHERE command_id = ${expectedCmdId} AND run_id IS NOT NULL
-        LIMIT 1
-      `;
-      if (boundPolicy?.runId) {
+      let boundPolicy: { readonly threadId: string | null; readonly runId: string | null } | undefined;
+      if (existing.targetRunId) {
+        const [byRun] = yield* sql<{
+          readonly threadId: string | null;
+          readonly runId: string | null;
+        }>`
+          SELECT thread_id AS "threadId", run_id AS "runId"
+          FROM xtwork_run_policies
+          WHERE run_id = ${existing.targetRunId}
+          LIMIT 1
+        `;
+        boundPolicy = byRun;
+      }
+      if (!boundPolicy) {
+        const expectedCmdId = `squad-handoff:${existing.handoffId}:e${existing.leaseEpoch}`;
+        const [byExact] = yield* sql<{
+          readonly threadId: string | null;
+          readonly runId: string | null;
+        }>`
+          SELECT thread_id AS "threadId", run_id AS "runId"
+          FROM xtwork_run_policies
+          WHERE command_id = ${expectedCmdId}
+          LIMIT 1
+        `;
+        boundPolicy = byExact;
+      }
+      if (!boundPolicy) {
+        const cmdPrefix = `squad-handoff:${existing.handoffId}:%`;
+        const [byPrefix] = yield* sql<{
+          readonly threadId: string | null;
+          readonly runId: string | null;
+        }>`
+          SELECT thread_id AS "threadId", run_id AS "runId"
+          FROM xtwork_run_policies
+          WHERE command_id LIKE ${cmdPrefix}
+          ORDER BY (run_id IS NOT NULL) DESC, created_at DESC
+          LIMIT 1
+        `;
+        boundPolicy = byPrefix;
+      }
+      if (boundPolicy) {
         policyThreadId = boundPolicy.threadId;
         policyRunId = boundPolicy.runId;
       }
@@ -988,6 +1052,9 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     const effectiveRunId = existing.targetRunId ?? policyRunId;
     const hasDispatchedRun =
       effectiveRunId !== null || (existing.state === "running" && effectiveThreadId !== null);
+    const shouldMarkInterruptPending =
+      needsInterrupt &&
+      (effectiveThreadId !== null || effectiveRunId !== null || existing.state === "running");
     yield* sql`
       UPDATE xtwork_squad_handoffs
       SET state = 'cancelled',
@@ -997,7 +1064,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
         interrupt_thread_id = CASE WHEN ${needsInterrupt ? 1 : 0} = 1 THEN COALESCE(target_thread_id, interrupt_thread_id, ${policyThreadId}) ELSE interrupt_thread_id END,
         lease_epoch = lease_epoch + 1,
         lease_expires_at = NULL,
-        interrupt_pending = CASE WHEN ${needsInterrupt ? 1 : 0} = 1 AND COALESCE(target_thread_id, interrupt_thread_id, ${policyThreadId}) IS NOT NULL THEN 1 ELSE interrupt_pending END,
+        interrupt_pending = CASE WHEN ${shouldMarkInterruptPending ? 1 : 0} = 1 THEN 1 ELSE interrupt_pending END,
         outcome = ${cancelOutcome},
         updated_at = ${now}
       WHERE handoff_id = ${existing.handoffId} AND state IN ('pending_approval', 'queued', 'launching', 'running')
@@ -1254,8 +1321,17 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     return "proj-scratch";
   });
 
+  const getThreadShellForArbiter =
+    deps.projection && typeof deps.projection.getThreadShell === "function"
+      ? (tid: ThreadId) =>
+          deps.projection!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
+      : deps.orchestrator && typeof deps.orchestrator.getThreadShell === "function"
+        ? (tid: ThreadId) =>
+            deps.orchestrator!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
+        : undefined;
+
   const getActiveSlotUsage = Effect.fnUntraced(function* (_nowMs = Date.now()) {
-    const [, rows] = yield* Effect.all([
+    const [snapshotByThread, rows] = yield* Effect.all([
       loadSnapshotMap(),
       sql<SquadHandoffRow & { readonly interruptPending: number }>`
         SELECT handoff_id AS "handoffId", squad_id AS "squadId", squad_sequence AS "squadSequence",
@@ -1273,6 +1349,10 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
         WHERE state IN ('launching', 'running', 'queued') OR interrupt_pending = 1
       `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<SquadHandoffRow & { readonly interruptPending: number }>)),
     ]);
+    const handoffProjectByHandoffId = yield* slotArbiter.resolveLegacyHandoffProjects({
+      snapshotByThread,
+      ...(getThreadShellForArbiter ? { getThreadShell: getThreadShellForArbiter } : {}),
+    });
     const activeByProject: Record<string, number> = {};
     const activeIds: string[] = [];
     let queuedCount = 0;
@@ -1286,7 +1366,12 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
       }
       if (interrupting || handoff.state === "running" || handoff.state === "launching") {
         activeIds.push(handoff.handoffId);
-        const effProjId = handoff.effectiveProjectId ?? handoff.projectId;
+        const snap = handoff.targetThreadId ? snapshotByThread.get(handoff.targetThreadId) : undefined;
+        const effProjId =
+          handoff.effectiveProjectId ??
+          handoff.projectId ??
+          handoffProjectByHandoffId.get(handoff.handoffId) ??
+          (snap?.projectId ? String(snap.projectId) : undefined);
         if (effProjId) {
           activeByProject[effProjId] = (activeByProject[effProjId] ?? 0) + 1;
         }
@@ -1305,6 +1390,11 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     handoff: SquadHandoffRecord,
     leaseEpoch: number,
     nowMs = Date.now(),
+    plannedTarget?: {
+      readonly targetThreadId: string;
+      readonly useExistingPinned: boolean;
+      readonly effectiveProjectId: string;
+    },
   ) {
     const inFlightKey = `${handoff.handoffId}:${leaseEpoch}`;
     inFlightHandoffLaunches.add(inFlightKey);
@@ -1324,11 +1414,28 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
         return (yield* getHandoff(handoff.handoffId))!;
       }
 
-      const useExistingPinned = Boolean(toLeader.pinnedThreadId);
+      if (plannedTarget && !handoff.projectId) {
+        const expectedPinned = plannedTarget.useExistingPinned ? plannedTarget.targetThreadId : null;
+        if ((toLeader.pinnedThreadId ?? null) !== expectedPinned) {
+          yield* sql`
+            UPDATE xtwork_squad_handoffs
+            SET state = 'queued',
+              effective_project_id = NULL,
+              lease_expires_at = NULL,
+              updated_at = ${nowMs}
+            WHERE handoff_id = ${handoff.handoffId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+          `;
+          return (yield* getHandoff(handoff.handoffId))!;
+        }
+      }
+
+      const useExistingPinned = plannedTarget ? plannedTarget.useExistingPinned : Boolean(toLeader.pinnedThreadId);
       const targetThreadId =
+        plannedTarget?.targetThreadId ??
         toLeader.pinnedThreadId ??
         `xtwork-leader-${toLeader.id}-${hashArgs(`squad:${handoff.handoffId}`).slice(0, 8)}`;
       const resolvedProjectIdString =
+        plannedTarget?.effectiveProjectId ??
         handoff.effectiveProjectId ??
         (yield* resolveEffectiveHandoffProjectId(toLeader, handoff.projectId));
 
@@ -1651,7 +1758,15 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     options?: { readonly settleOnly?: boolean },
   ) {
     yield* flushPendingInterrupts();
-    const reservedToLaunch: Array<{ readonly handoff: SquadHandoffRecord; readonly leaseEpoch: number }> = [];
+    const reservedToLaunch: Array<{
+      readonly handoff: SquadHandoffRecord;
+      readonly leaseEpoch: number;
+      readonly plannedTarget: {
+        readonly targetThreadId: string;
+        readonly useExistingPinned: boolean;
+        readonly effectiveProjectId: string;
+      };
+    }> = [];
     return yield* Effect.gen(function* () {
       yield* slotArbiter.withReservationLock(
         Effect.gen(function* () {
@@ -1887,6 +2002,84 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
             continue;
           }
 
+          if (!runningRunId && runningThreadId && deps.orchestrator) {
+            const recordsRes = yield* deps.orchestrator
+              .getThreadRecords(ThreadId.make(runningThreadId), ["runs"])
+              .pipe(Effect.result);
+            if (recordsRes._tag === "Success") {
+              const runs = recordsRes.success.runs;
+              const expectedExactMsgId = `squad-msg:${handoff.handoffId}:e${handoff.leaseEpoch}`;
+              const expectedPrefix = `squad-msg:${handoff.handoffId}:`;
+              const matchedRun =
+                runs.findLast((r) => r.userMessageId === expectedExactMsgId) ??
+                runs.findLast(
+                  (r) => typeof r.userMessageId === "string" && r.userMessageId.startsWith(expectedPrefix),
+                );
+              if (matchedRun) {
+                yield* sql`
+                  UPDATE xtwork_squad_handoffs
+                  SET target_run_id = COALESCE(target_run_id, ${matchedRun.id})
+                  WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
+                `.pipe(Effect.ignore);
+                if (!ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(matchedRun.status)) {
+                  const mapped = mapTerminalOrchestratorRunStatus(matchedRun.status);
+                  yield* sql`
+                    UPDATE xtwork_squad_handoffs
+                    SET state = ${mapped},
+                      outcome = ${mapped === "completed" ? "已完成" : mapped === "cancelled" ? "已取消" : "执行失败"},
+                      last_error = ${mapped === "failed" ? "Squad handoff failed." : null},
+                      updated_at = ${nowMs}
+                    WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
+                  `;
+                }
+                continue;
+              }
+              const hasAttributedRuns = runs.some(
+                (r) => typeof r.userMessageId === "string" && r.userMessageId.length > 0,
+              );
+              if (!hasAttributedRuns && !isLeaderDesktopThread(runningThreadId)) {
+                const hasLive = runs.some((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
+                const lastRun = runs.at(-1);
+                if (!hasLive && lastRun && handoff.updatedAt <= snapshotFetchedAt) {
+                  const mapped = mapTerminalOrchestratorRunStatus(lastRun.status);
+                  yield* sql`
+                    UPDATE xtwork_squad_handoffs
+                    SET state = ${mapped},
+                      outcome = ${mapped === "completed" ? "已完成" : mapped === "cancelled" ? "已取消" : "执行失败"},
+                      last_error = ${mapped === "failed" ? "Squad handoff failed." : null},
+                      updated_at = ${nowMs}
+                    WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
+                  `;
+                  continue;
+                }
+              }
+              if (handoff.updatedAt <= snapshotFetchedAt && nowMs - handoff.updatedAt >= 90_000) {
+                yield* sql`
+                  UPDATE xtwork_squad_handoffs
+                  SET state = 'failed',
+                    outcome = '交接运行记录丢失，90s 超时释放槽位',
+                    last_error = 'Squad handoff run disappeared without trace.',
+                    updated_at = ${nowMs}
+                  WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
+                `;
+              }
+            } else if (
+              isThreadNotFoundError(recordsRes.failure) &&
+              handoff.updatedAt <= snapshotFetchedAt &&
+              nowMs - handoff.updatedAt >= 90_000
+            ) {
+              yield* sql`
+                UPDATE xtwork_squad_handoffs
+                SET state = 'failed',
+                  outcome = '交接目标线程已不存在，90s 超时释放槽位',
+                  last_error = 'Squad handoff thread no longer exists.',
+                  updated_at = ${nowMs}
+                WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
+              `;
+            }
+            continue;
+          }
+
           if (handoff.updatedAt > snapshotFetchedAt) {
             continue;
           }
@@ -1894,24 +2087,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
           if (snapThread && !isSnapshotThreadActive(snapThread)) {
             const rawStatus = snapThread.activityRunStatus ?? snapThread.status;
-            let terminalStatus: string = livePhase === "failed" ? "failed" : rawStatus;
-            if (terminalStatus !== "completed" && terminalStatus !== "failed" && deps.orchestrator && runningThreadId) {
-              const runsRes = yield* deps.orchestrator
-                .getThreadRecords(ThreadId.make(runningThreadId), ["runs"])
-                .pipe(Effect.result);
-              if (runsRes._tag === "Success") {
-                const hasLive = runsRes.success.runs.some((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
-                if (hasLive) {
-                  continue;
-                }
-                const lastRun = runsRes.success.runs.at(-1);
-                if (lastRun) {
-                  terminalStatus = lastRun.status;
-                }
-              } else if (!isThreadNotFoundError(runsRes.failure)) {
-                continue;
-              }
-            }
+            const terminalStatus: string = livePhase === "failed" ? "failed" : rawStatus;
             if (terminalStatus === "queued") {
               continue;
             }
@@ -1927,44 +2103,6 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
                 updated_at = ${nowMs}
               WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
             `;
-          } else if (!snapThread && runningThreadId && deps.orchestrator && nowMs - handoff.updatedAt >= 90_000) {
-            const recordsRes = yield* deps.orchestrator
-              .getThreadRecords(ThreadId.make(runningThreadId), ["runs"])
-              .pipe(Effect.result);
-            if (recordsRes._tag === "Success") {
-              const runs = recordsRes.success.runs;
-              const hasLive = runs.some((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
-              const lastRun = runs.at(-1);
-              if (!hasLive && lastRun) {
-                const mapped = mapTerminalOrchestratorRunStatus(lastRun.status);
-                yield* sql`
-                  UPDATE xtwork_squad_handoffs
-                  SET state = ${mapped},
-                    outcome = ${mapped === "completed" ? "已完成" : mapped === "cancelled" ? "已取消" : "执行失败"},
-                    last_error = ${mapped === "failed" ? "Squad handoff failed." : null},
-                    updated_at = ${nowMs}
-                  WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
-                `;
-              } else if (!hasLive && runs.length === 0) {
-                yield* sql`
-                  UPDATE xtwork_squad_handoffs
-                  SET state = 'failed',
-                    outcome = '交接运行记录丢失，90s 超时释放槽位',
-                    last_error = 'Squad handoff run disappeared without trace.',
-                    updated_at = ${nowMs}
-                  WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
-                `;
-              }
-            } else if (isThreadNotFoundError(recordsRes.failure)) {
-              yield* sql`
-                UPDATE xtwork_squad_handoffs
-                SET state = 'failed',
-                  outcome = '交接目标线程已不存在，90s 超时释放槽位',
-                  last_error = 'Squad handoff thread no longer exists.',
-                  updated_at = ${nowMs}
-                WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
-              `;
-            }
           }
         }
 
@@ -1987,35 +2125,44 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           WHERE state = 'queued'
           ORDER BY created_at ASC
         `;
-        const effectiveProjectByHandoffId = new Map<string, string>();
+        const plannedTargetByHandoffId = new Map<
+          string,
+          {
+            readonly targetThreadId: string;
+            readonly useExistingPinned: boolean;
+            readonly effectiveProjectId: string;
+          }
+        >();
         for (const raw of preQueuedRows) {
-          if (raw.effectiveProjectId) {
-            effectiveProjectByHandoffId.set(raw.handoffId, raw.effectiveProjectId);
-          } else if (raw.projectId) {
-            effectiveProjectByHandoffId.set(raw.handoffId, raw.projectId);
+          const targetLeaderRes = yield* deps.leaders.getLeader(raw.toLeaderId).pipe(Effect.result);
+          if (targetLeaderRes._tag === "Failure" || !targetLeaderRes.success) {
+            continue;
+          }
+          const targetLeader = targetLeaderRes.success;
+          const useExistingPinned = Boolean(targetLeader.pinnedThreadId);
+          const targetThreadId =
+            targetLeader.pinnedThreadId ??
+            `xtwork-leader-${targetLeader.id}-${hashArgs(`squad:${raw.handoffId}`).slice(0, 8)}`;
+          let effectiveProjectId: string | undefined;
+          if (raw.projectId) {
+            effectiveProjectId = raw.projectId;
           } else {
-            const targetLeaderRes = yield* deps.leaders.getLeader(raw.toLeaderId).pipe(Effect.result);
-            if (targetLeaderRes._tag === "Failure") {
-              continue;
-            }
-            const effProjRes = yield* resolveEffectiveHandoffProjectId(
-              targetLeaderRes.success,
-              null,
-            ).pipe(Effect.result);
+            const effProjRes = yield* resolveEffectiveHandoffProjectId(targetLeader, null).pipe(
+              Effect.result,
+            );
             if (effProjRes._tag === "Success") {
-              effectiveProjectByHandoffId.set(raw.handoffId, effProjRes.success);
+              effectiveProjectId = effProjRes.success;
             }
+          }
+          if (effectiveProjectId) {
+            plannedTargetByHandoffId.set(raw.handoffId, {
+              targetThreadId,
+              useExistingPinned,
+              effectiveProjectId,
+            });
           }
         }
 
-        const getThreadShellForArbiter =
-          deps.projection && typeof deps.projection.getThreadShell === "function"
-            ? (tid: ThreadId) =>
-                deps.projection!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
-            : deps.orchestrator && typeof deps.orchestrator.getThreadShell === "function"
-              ? (tid: ThreadId) =>
-                  deps.orchestrator!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
-              : undefined;
         const handoffProjectByHandoffId = yield* slotArbiter.resolveLegacyHandoffProjects({
           snapshotByThread,
           ...(getThreadShellForArbiter ? { getThreadShell: getThreadShellForArbiter } : {}),
@@ -2106,11 +2253,13 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
                 continue;
               }
 
-              const effectiveProjId =
-                handoff.effectiveProjectId ??
-                effectiveProjectByHandoffId.get(handoff.handoffId) ??
-                handoff.projectId;
-              if (!effectiveProjId) continue;
+              const planned = plannedTargetByHandoffId.get(handoff.handoffId);
+              if (!planned) continue;
+              const expectedPinned = planned.useExistingPinned ? planned.targetThreadId : null;
+              if (!handoff.projectId && (toLeader.pinnedThreadId ?? null) !== expectedPinned) {
+                continue;
+              }
+              const effectiveProjId = planned.effectiveProjectId;
               if (activeGlobal >= usage.maxGlobal) break;
               const projUsed = activeByProject[effectiveProjId] ?? 0;
               if (projUsed >= usage.maxPerProject) continue;
@@ -2132,8 +2281,9 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
               activeByProject[effectiveProjId] = (activeByProject[effectiveProjId] ?? 0) + 1;
               inFlightHandoffLaunches.add(`${handoff.handoffId}:${nextEpoch}`);
               reservedToLaunch.push({
-                handoff: { ...handoff, effectiveProjectId: effectiveProjId ?? handoff.effectiveProjectId },
+                handoff: { ...handoff, effectiveProjectId: effectiveProjId },
                 leaseEpoch: nextEpoch,
+                plannedTarget: planned,
               });
             }
           }),
@@ -2143,7 +2293,10 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
 
       yield* Effect.forEach(
         reservedToLaunch,
-        (entry) => launchReservedHandoff(entry.handoff, entry.leaseEpoch, nowMs).pipe(Effect.result),
+        (entry) =>
+          launchReservedHandoff(entry.handoff, entry.leaseEpoch, nowMs, entry.plannedTarget).pipe(
+            Effect.result,
+          ),
         { concurrency: "unbounded" },
       );
 
@@ -2151,6 +2304,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
         nowMs: Date.now(),
         snapshotByThread: yield* loadSnapshotMap(),
         hasProjection: deps.projection !== undefined,
+        ...(getThreadShellForArbiter ? { getThreadShell: getThreadShellForArbiter } : {}),
       });
     }).pipe(
       Effect.ensuring(
@@ -2716,15 +2870,18 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
   const missingEffectiveProjectRows = yield* sql<{
     readonly handoffId: string;
     readonly toLeaderId: string;
+    readonly state: string;
+    readonly interruptPending: number;
     readonly projectId: string | null;
     readonly targetThreadId: string | null;
     readonly targetRunId: string | null;
   }>`
     SELECT handoff_id AS "handoffId", to_leader_id AS "toLeaderId",
+      state, interrupt_pending AS "interruptPending",
       project_id AS "projectId", target_thread_id AS "targetThreadId", target_run_id AS "targetRunId"
     FROM xtwork_squad_handoffs
     WHERE effective_project_id IS NULL
-      AND state IN ('pending_approval', 'queued', 'launching', 'running')
+      AND (state IN ('pending_approval', 'queued', 'launching', 'running') OR interrupt_pending = 1)
   `;
   for (const missingRow of missingEffectiveProjectRows) {
     let threadProjectId: string | null = null;
@@ -2772,8 +2929,15 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
       }
     }
     if (transientLookupFailed) continue;
+    const isAlreadyDispatchedOrActive =
+      missingRow.state === "launching" ||
+      missingRow.state === "running" ||
+      Number(missingRow.interruptPending ?? 0) === 1;
     let backfilledProjectId: string | null = missingRow.projectId ?? threadProjectId;
     if (!backfilledProjectId) {
+      if (isAlreadyDispatchedOrActive) {
+        continue;
+      }
       const toLdrRes = yield* deps.leaders.getLeader(missingRow.toLeaderId).pipe(Effect.result);
       if (toLdrRes._tag === "Failure") {
         continue;

@@ -557,28 +557,38 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
           const caseInsensitiveGuard =
             input.kind === "memory_guard" &&
             (process.platform === "darwin" || process.platform === "win32");
-          const [existing] = caseInsensitiveGuard
-            ? yield* sql<InquiryRow>`
-                SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
-                  kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
-                  result_json AS "resultJson", idempotency_key AS "idempotencyKey", item_id AS "itemId",
-                  created_at AS "createdAt", updated_at AS "updatedAt", decided_at AS "decidedAt"
-                FROM xtwork_navigator_inquiries
-                WHERE LOWER(idempotency_key) = LOWER(${idempotencyKey})
-                  AND kind = 'memory_guard'
-                  AND status = 'pending'
-                LIMIT 1
-              `
-            : yield* sql<InquiryRow>`
-                SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
-                  kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
-                  result_json AS "resultJson", idempotency_key AS "idempotencyKey", item_id AS "itemId",
-                  created_at AS "createdAt", updated_at AS "updatedAt", decided_at AS "decidedAt"
-                FROM xtwork_navigator_inquiries
-                WHERE idempotency_key = ${idempotencyKey}
-                  AND (kind != 'memory_guard' OR status = 'pending')
-                LIMIT 1
-              `;
+          let existing: InquiryRow | undefined;
+          if (caseInsensitiveGuard) {
+            const pendingGuards = yield* sql<InquiryRow>`
+              SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
+                kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
+                result_json AS "resultJson", idempotency_key AS "idempotencyKey", item_id AS "itemId",
+                created_at AS "createdAt", updated_at AS "updatedAt", decided_at AS "decidedAt"
+              FROM xtwork_navigator_inquiries
+              WHERE leader_id = ${input.leaderId}
+                AND kind = 'memory_guard'
+                AND status = 'pending'
+                AND idempotency_key IS NOT NULL
+            `;
+            const targetKey = idempotencyKey.normalize("NFC").toLowerCase();
+            existing = pendingGuards.find(
+              (row) =>
+                row.idempotencyKey !== null &&
+                row.idempotencyKey.normalize("NFC").toLowerCase() === targetKey,
+            );
+          } else {
+            const [exact] = yield* sql<InquiryRow>`
+              SELECT id, leader_id AS "leaderId", thread_id AS "threadId", run_id AS "runId",
+                kind, status, title, summary, payload_json AS "payloadJson", payload_hash AS "payloadHash",
+                result_json AS "resultJson", idempotency_key AS "idempotencyKey", item_id AS "itemId",
+                created_at AS "createdAt", updated_at AS "updatedAt", decided_at AS "decidedAt"
+              FROM xtwork_navigator_inquiries
+              WHERE idempotency_key = ${idempotencyKey}
+                AND (kind != 'memory_guard' OR status = 'pending')
+              LIMIT 1
+            `;
+            existing = exact;
+          }
           if (existing) {
             if (input.kind === "peer_create" && existing.payloadHash !== payloadHash) {
               return yield* imError("同一回合最多提议新建 1 个同级领航员，请先确认或忽略现有提案。");

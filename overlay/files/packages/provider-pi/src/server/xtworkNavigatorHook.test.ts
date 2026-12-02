@@ -288,5 +288,38 @@ describe("ADR-014 Slice 1-3: Pi extension triggerOrigin and desktop Navigator ca
     expect(allowlist.has("XTWORK_TRIGGER_ORIGIN")).toBe(true);
     expect(allowlist.has("XTWORK_PROTECTED_SESSION")).toBe(true);
     expect(allowlist.has("XTWORK_POLICY_DIGEST")).toBe(true);
+    expect(allowlist.has("XTWORK_NAVIGATOR_SCOPED")).toBe(true);
+  });
+
+  it("requires per-call confirmation on ordinary-ID Navigator forks even under full-access and auto-accept-edits", async () => {
+    const extPath = "/tmp/pi-t3-mcp-extension.ts";
+    for (const mode of ["full-access", "auto-accept-edits"] as const) {
+      const hook = await loadToolCallHook(
+        {
+          T3CODE_THREAD_ID: "thread-ordinary-nav-fork-r10",
+          XTWORK_TRIGGER_ORIGIN: "desktop_user",
+          XTWORK_NAVIGATOR_SCOPED: "1",
+          [T3_PI_RUNTIME_MODE_ENV]: mode,
+          [T3_PI_MCP_EXTENSION_PATH_ENV]: extPath,
+        },
+        [{ name: "mcp__t3-code__navigator__items_list", sourceInfo: { path: extPath } }],
+      );
+      const confirmTitles: string[] = [];
+      const ctx = {
+        ui: {
+          confirm: async (title: string) => {
+            confirmTitles.push(title);
+            return false;
+          },
+          notify: () => {},
+        },
+      };
+      expect(await hook({ toolName: "read", input: { path: "README.md" } }, ctx)).toBeUndefined();
+      const editRes = await hook({ toolName: "edit", input: { path: "a.ts" } }, ctx);
+      expect(editRes?.block).toBe(true);
+      const bashRes = await hook({ toolName: "bash", input: { command: "rm -rf /tmp/x" } }, ctx);
+      expect(bashRes?.block).toBe(true);
+      expect(confirmTitles).toEqual(["Allow edit?", "Allow bash?"]);
+    }
   });
 });

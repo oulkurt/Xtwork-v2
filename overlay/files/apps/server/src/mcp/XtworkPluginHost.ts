@@ -13,6 +13,7 @@ export interface PluginTool {
   readonly confirm?: boolean;
   readonly readOnly?: boolean;
   readonly surface?: "chip";
+  readonly descriptorHash?: string;
   readonly inputSchema: ToolJson;
 }
 
@@ -170,7 +171,8 @@ const isTool = (value: unknown): value is PluginTool =>
   value.inputSchema.type === "object" &&
   (value.confirm === undefined || typeof value.confirm === "boolean") &&
   (value.readOnly === undefined || typeof value.readOnly === "boolean") &&
-  (value.surface === undefined || value.surface === "chip");
+  (value.surface === undefined || value.surface === "chip") &&
+  (value.descriptorHash === undefined || typeof value.descriptorHash === "string");
 
 export class XtworkPluginHost {
   private connection: Connection | undefined;
@@ -302,6 +304,7 @@ export class XtworkPluginHost {
     signal: AbortSignal,
     approved = false,
     requireReadOnly = false,
+    expectedDescriptorHash?: string,
   ) {
     return this.request(
       "tools.invoke",
@@ -311,6 +314,7 @@ export class XtworkPluginHost {
         context,
         approved,
         ...(requireReadOnly ? { requireReadOnly: true } : {}),
+        ...(expectedDescriptorHash ? { expectedDescriptorHash } : {}),
       },
       signal,
     );

@@ -894,6 +894,118 @@ export const syncBridgeBindingsOnce = Effect.fnUntraced(function* (
 
 const readCompanionEnvDir = () => process.env.XTWORK_COMPANION_DIR;
 
+export const reconcileAndBootstrapLeaderRoles = Effect.fnUntraced(function* (input: {
+  readonly home: XtworkNavigatorHome;
+  readonly leaders: LeaderStore;
+}) {
+  const { home, leaders } = input;
+  const ensuredDefaultLeader = yield* leaders.ensureDefaultLeader();
+  const existingLeaders = yield* leaders.listLeaders().pipe(Effect.orElseSucceed(() => [ensuredDefaultLeader]));
+  let defaultLeaderRoleSyncOk = true;
+  for (const existingLeader of existingLeaders) {
+    yield* tryWork(() => home.reconcilePendingMirrorSyncs(existingLeader.id)).pipe(Effect.ignore);
+    const roleRecRes = yield* tryWork(() =>
+      reconcilePendingRoleSync({ home, leaders, leaderId: existingLeader.id }),
+    ).pipe(Effect.result);
+    if (roleRecRes._tag === "Failure" && existingLeader.id === ensuredDefaultLeader.id) {
+      defaultLeaderRoleSyncOk = false;
+    }
+  }
+  const defaultLeader = (yield* leaders.getLeader(ensuredDefaultLeader.id)) ?? ensuredDefaultLeader;
+  const hasPendingDefaultJournal = yield* tryWork(() =>
+    home.hasPendingRoleSyncJournal(defaultLeader.id),
+  ).pipe(Effect.orElseSucceed(() => true));
+  const defaultTpl = getNavigatorTemplate("chief_of_staff");
+  if (defaultLeaderRoleSyncOk && !hasPendingDefaultJournal) {
+    const inspected = yield* tryWork(() => home.inspectSoulFiles(defaultLeader.id)).pipe(Effect.result);
+    if (inspected._tag === "Success") {
+      const { soulExists, soulContent, roleExists, roleContent } = inspected.success;
+      if (!defaultLeader.role) {
+        if (soulExists || roleExists) {
+          const canonical = soulExists ? (soulContent ?? "") : (roleContent ?? "");
+          if (canonical.length > 0 && Buffer.byteLength(canonical, "utf8") <= MAX_COMPANION_FILE_BYTES) {
+            yield* tryWork(() =>
+              syncLeaderSoulFilesAndDb({
+                home,
+                leaders,
+                leaderId: defaultLeader.id,
+                content: canonical,
+                mode: "import",
+              }),
+            ).pipe(Effect.ignore);
+          } else if (canonical.length > 0) {
+            const mirrored = yield* tryWork(() =>
+              home.restoreSoulFiles(defaultLeader.id, {
+                soulExists: true,
+                soulContent: canonical,
+                roleExists: true,
+                roleContent: canonical,
+              }),
+            ).pipe(Effect.result);
+            if (mirrored._tag === "Success") {
+              yield* leaders.updateLeader(defaultLeader.id, { role: canonical }).pipe(Effect.ignore);
+            }
+          } else if (!soulExists || !roleExists || soulContent !== "" || roleContent !== "") {
+            yield* tryWork(() =>
+              home.restoreSoulFiles(defaultLeader.id, {
+                soulExists: true,
+                soulContent: "",
+                roleExists: true,
+                roleContent: "",
+              }),
+            ).pipe(Effect.ignore);
+          }
+        } else if (defaultTpl) {
+          yield* tryWork(() =>
+            syncLeaderSoulFilesAndDb({
+              home,
+              leaders,
+              leaderId: defaultLeader.id,
+              content: defaultTpl.soulMarkdown,
+            }),
+          ).pipe(Effect.ignore);
+        }
+      } else if (!soulExists || !roleExists) {
+        if (Buffer.byteLength(defaultLeader.role, "utf8") <= MAX_COMPANION_FILE_BYTES) {
+          yield* tryWork(() =>
+            syncLeaderSoulFilesAndDb({
+              home,
+              leaders,
+              leaderId: defaultLeader.id,
+              content: defaultLeader.role,
+            }),
+          ).pipe(Effect.ignore);
+        } else {
+          yield* tryWork(() =>
+            home.restoreSoulFiles(defaultLeader.id, {
+              soulExists: true,
+              soulContent: defaultLeader.role,
+              roleExists: true,
+              roleContent: defaultLeader.role,
+            }),
+          ).pipe(Effect.ignore);
+        }
+      }
+    }
+  }
+  const syncedDefaultLeader = (yield* leaders.getLeader(defaultLeader.id)) ?? defaultLeader;
+  yield* tryWork(() => home.syncNavigatorManifest(syncedDefaultLeader)).pipe(Effect.ignore);
+  if (defaultTpl) {
+    const existingCrew = yield* tryWork(() =>
+      home.readFile({ leaderId: syncedDefaultLeader.id, kind: "crew" }),
+    ).pipe(Effect.orElseSucceed(() => ({ content: "", exists: true })));
+    if (!existingCrew.exists) {
+      yield* tryWork(() =>
+        home.writeStaticFile({
+          leaderId: syncedDefaultLeader.id,
+          kind: "crew",
+          content: defaultTpl.crewGuidelinesMarkdown,
+        }),
+      ).pipe(Effect.ignore);
+    }
+  }
+});
+
 export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   const approvals = new ImApprovals();
   const pendingBindingSyncs = new Map<string, string>();
@@ -1044,110 +1156,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     yield* inquiries.reconcilePendingHomeWriteJournals(home).pipe(Effect.ignore);
   }
   if (leaders && home) {
-    const ensuredDefaultLeader = yield* leaders.ensureDefaultLeader();
-    const existingLeaders = yield* leaders.listLeaders().pipe(Effect.orElseSucceed(() => [ensuredDefaultLeader]));
-    let defaultLeaderRoleSyncOk = true;
-    for (const existingLeader of existingLeaders) {
-      yield* tryWork(() => home.reconcilePendingMirrorSyncs(existingLeader.id)).pipe(Effect.ignore);
-      const roleRecRes = yield* tryWork(() =>
-        reconcilePendingRoleSync({ home, leaders, leaderId: existingLeader.id }),
-      ).pipe(Effect.result);
-      if (roleRecRes._tag === "Failure" && existingLeader.id === ensuredDefaultLeader.id) {
-        defaultLeaderRoleSyncOk = false;
-      }
-    }
-    const defaultLeader = (yield* leaders.getLeader(ensuredDefaultLeader.id)) ?? ensuredDefaultLeader;
-    const hasPendingDefaultJournal = yield* tryWork(() =>
-      home.hasPendingRoleSyncJournal(defaultLeader.id),
-    ).pipe(Effect.orElseSucceed(() => true));
-    const defaultTpl = getNavigatorTemplate("chief_of_staff");
-    if (defaultLeaderRoleSyncOk && !hasPendingDefaultJournal) {
-      const inspected = yield* tryWork(() => home.inspectSoulFiles(defaultLeader.id)).pipe(Effect.result);
-      if (inspected._tag === "Success") {
-        const { soulExists, soulContent, roleExists, roleContent } = inspected.success;
-        if (!defaultLeader.role) {
-          if (soulExists || roleExists) {
-            const canonical = soulExists ? (soulContent ?? "") : (roleContent ?? "");
-            if (canonical.length > 0 && Buffer.byteLength(canonical, "utf8") <= MAX_COMPANION_FILE_BYTES) {
-              yield* tryWork(() =>
-                syncLeaderSoulFilesAndDb({
-                  home,
-                  leaders,
-                  leaderId: defaultLeader.id,
-                  content: canonical,
-                }),
-              ).pipe(Effect.ignore);
-            } else if (canonical.length > 0) {
-              const mirrored = yield* tryWork(() =>
-                home.restoreSoulFiles(defaultLeader.id, {
-                  soulExists: true,
-                  soulContent: canonical,
-                  roleExists: true,
-                  roleContent: canonical,
-                }),
-              ).pipe(Effect.result);
-              if (mirrored._tag === "Success") {
-                yield* leaders.updateLeader(defaultLeader.id, { role: canonical }).pipe(Effect.ignore);
-              }
-            } else if (!soulExists || !roleExists || soulContent !== "" || roleContent !== "") {
-              yield* tryWork(() =>
-                home.restoreSoulFiles(defaultLeader.id, {
-                  soulExists: true,
-                  soulContent: "",
-                  roleExists: true,
-                  roleContent: "",
-                }),
-              ).pipe(Effect.ignore);
-            }
-          } else if (defaultTpl) {
-            yield* tryWork(() =>
-              syncLeaderSoulFilesAndDb({
-                home,
-                leaders,
-                leaderId: defaultLeader.id,
-                content: defaultTpl.soulMarkdown,
-              }),
-            ).pipe(Effect.ignore);
-          }
-        } else if (!soulExists || !roleExists) {
-          if (Buffer.byteLength(defaultLeader.role, "utf8") <= MAX_COMPANION_FILE_BYTES) {
-            yield* tryWork(() =>
-              syncLeaderSoulFilesAndDb({
-                home,
-                leaders,
-                leaderId: defaultLeader.id,
-                content: defaultLeader.role,
-              }),
-            ).pipe(Effect.ignore);
-          } else {
-            yield* tryWork(() =>
-              home.restoreSoulFiles(defaultLeader.id, {
-                soulExists: true,
-                soulContent: defaultLeader.role,
-                roleExists: true,
-                roleContent: defaultLeader.role,
-              }),
-            ).pipe(Effect.ignore);
-          }
-        }
-      }
-    }
-    const syncedDefaultLeader = (yield* leaders.getLeader(defaultLeader.id)) ?? defaultLeader;
-    yield* tryWork(() => home.syncNavigatorManifest(syncedDefaultLeader)).pipe(Effect.ignore);
-    if (defaultTpl) {
-      const existingCrew = yield* tryWork(() =>
-        home.readFile({ leaderId: syncedDefaultLeader.id, kind: "crew" }),
-      ).pipe(Effect.orElseSucceed(() => ({ content: "", exists: true })));
-      if (!existingCrew.exists) {
-        yield* tryWork(() =>
-          home.writeStaticFile({
-            leaderId: syncedDefaultLeader.id,
-            kind: "crew",
-            content: defaultTpl.crewGuidelinesMarkdown,
-          }),
-        ).pipe(Effect.ignore);
-      }
-    }
+    yield* reconcileAndBootstrapLeaderRoles({ home, leaders });
   }
 
   if (leaders && items && inquiries && home && crewScheduler && patrols) {

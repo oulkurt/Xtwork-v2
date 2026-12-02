@@ -28,7 +28,7 @@ import {
   unregisterLaunchCommitGuard,
 } from "./XtworkImService.ts";
 import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
-import type { NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
+import type { NavigatorItemRecord, NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
 import {
   classifyNavigatorTargetOwnership,
   resolveDefaultXiaotongModelSelection,
@@ -946,29 +946,54 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
     }
 
     const since = patrol.lastRunAt ?? 0;
-    const trackedRes = yield* deps.items
-      .listItems({
-        leaderId: leader.id,
-        statuses: ["done", "open", "in_progress", "waiting_user"],
-        includeClosed: true,
-        excludeSourceOrigin: "patrol",
-        updatedAfter: since,
-        limit: 200,
-      })
-      .pipe(Effect.result);
-    if (trackedRes._tag === "Failure") {
-      const msg =
-        trackedRes.failure instanceof Error
-          ? trackedRes.failure.message
-          : String(trackedRes.failure);
-      return {
-        findings: [] as Array<Record<string, unknown>>,
-        projectErrors: [{ message: `读取事项列表失败：${msg}` }],
-        error: `读取事项列表失败：${msg}`,
-        headline: `定时汇总巡检失败：读取事项列表失败：${msg}`,
-      };
+    const trackedItems: NavigatorItemRecord[] = [];
+    let itemCursor: { readonly updatedAt: number; readonly id: string } | undefined;
+    while (true) {
+      const trackedRes = yield* deps.items
+        .listItems({
+          leaderId: leader.id,
+          statuses: ["done", "open", "in_progress", "waiting_user"],
+          includeClosed: true,
+          excludeSourceOrigin: "patrol",
+          orderByUpdatedAsc: true,
+          ...(itemCursor !== undefined ? { updatedAfterCursor: itemCursor } : { updatedAfter: since }),
+          limit: 200,
+        })
+        .pipe(Effect.result);
+      if (trackedRes._tag === "Failure") {
+        const msg =
+          trackedRes.failure instanceof Error
+            ? trackedRes.failure.message
+            : String(trackedRes.failure);
+        return {
+          findings: [] as Array<Record<string, unknown>>,
+          projectErrors: [{ message: `读取事项列表失败：${msg}` }],
+          error: `读取事项列表失败：${msg}`,
+          headline: `定时汇总巡检失败：读取事项列表失败：${msg}`,
+        };
+      }
+      const page = trackedRes.success;
+      for (const item of page) {
+        if (item.sourceOrigin !== "patrol") {
+          trackedItems.push(item);
+        }
+      }
+      if (page.length < 200) {
+        break;
+      }
+      const last = page.at(-1);
+      if (!last) {
+        break;
+      }
+      if (
+        itemCursor !== undefined &&
+        last.updatedAt === itemCursor.updatedAt &&
+        last.id === itemCursor.id
+      ) {
+        break;
+      }
+      itemCursor = { updatedAt: last.updatedAt, id: last.id };
     }
-    const trackedItems = trackedRes.success.filter((item) => item.sourceOrigin !== "patrol");
     const changedItems: typeof trackedItems = [];
     const digestErrors: Array<{ readonly projectId?: string; readonly message: string }> = [];
     for (const item of trackedItems) {
@@ -1458,6 +1483,8 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         let outcome: PatrolOutcome = "flagged";
         let tokensAvoided = 1;
         let snapshotReadError: string | undefined;
+        let dispatchFailed = false;
+        let dispatchGuardBlocked = false;
         if (freshPatrol.config.wakeLlmOnDelta === true && freshPinnedThreadId && deps.orchestrator) {
           let threadBusy = false;
           if (deps.projection) {
@@ -1507,10 +1534,12 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
                   guardLeader.status !== "active" ||
                   guardLeader.pinnedThreadId !== pinnedThreadId
                 ) {
+                  dispatchGuardBlocked = true;
                   return yield* imError("领航员状态已变更，已取消巡检唤醒。");
                 }
                 const parsedScope = parseAwarenessScopeJson(guardLeader.awarenessScopeJson);
                 if (!parsedScope) {
+                  dispatchGuardBlocked = true;
                   return yield* imError("无法校验领航员感知范围，已取消巡检唤醒。");
                 }
                 const [guardPatrol] = yield* sql<{
@@ -1522,6 +1551,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
                   FROM xtwork_navigator_patrols WHERE id = ${freshPatrol.id} LIMIT 1
                 `;
                 if (!guardPatrol || (mustStayEnabled && Number(guardPatrol.enabled) !== 1)) {
+                  dispatchGuardBlocked = true;
                   return yield* imError("巡检已停用或删除，已取消巡检唤醒。");
                 }
                 const guardSettings = parsePatrolGuardSettings(
@@ -1529,16 +1559,20 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
                   guardPatrol.configJson,
                 );
                 if (!guardSettings) {
+                  dispatchGuardBlocked = true;
                   return yield* imError("无法校验巡检配置，已取消巡检唤醒。");
                 }
                 if (!guardSettings.wakeEnabled) {
+                  dispatchGuardBlocked = true;
                   return yield* imError("巡检已关闭模型唤醒，已取消本次唤醒。");
                 }
                 for (const pid of referencedProjectIds) {
                   if (!isProjectInScope(parsedScope, pid)) {
+                    dispatchGuardBlocked = true;
                     return yield* imError("项目感知权限已被撤销，已取消巡检唤醒。");
                   }
                   if (guardSettings.projectIds.length > 0 && !guardSettings.projectIds.includes(pid)) {
+                    dispatchGuardBlocked = true;
                     return yield* imError("巡检项目范围已收紧，已取消巡检唤醒。");
                   }
                 }
@@ -1571,6 +1605,8 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
             if (sent._tag === "Success") {
               outcome = "woke_llm";
               tokensAvoided = 0;
+            } else if (!dispatchGuardBlocked) {
+              dispatchFailed = true;
             }
           }
         }
@@ -1581,28 +1617,40 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         const finalSummary = snapshotReadError
           ? `${effectiveHeadline}（唤醒前读取置顶对话快照失败，已跳过自动唤醒：${snapshotReadError}）`
           : effectiveHeadline;
-        const nextFingerprint = snapshotReadError ? freshPatrol.lastFingerprint : fingerprint;
-        if (hasError) {
-          yield* sql`
-            UPDATE xtwork_navigator_patrols
-            SET last_run_at = ${freshPatrol.lastRunAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${nextFingerprint},
-              last_status = ${recordedOutcome}, last_outcome_at = ${finishedAt}, last_summary = ${finalSummary}, updated_at = ${finishedAt}
-            WHERE id = ${freshPatrol.id}
-          `;
-        } else {
-          yield* sql`
-            UPDATE xtwork_navigator_patrols
-            SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${nextFingerprint},
-              last_status = ${recordedOutcome}, last_outcome_at = ${finishedAt}, last_summary = ${finalSummary}, updated_at = ${finishedAt}
-            WHERE id = ${freshPatrol.id}
-          `;
-        }
-        yield* sql`
-          UPDATE xtwork_navigator_patrol_runs
-          SET finished_at = ${finishedAt}, outcome = ${recordedOutcome}, tokens_avoided = ${tokensAvoided},
-            fingerprint = ${nextFingerprint}, summary = ${finalSummary}
-          WHERE run_id = ${runId}
-        `;
+        const shouldRestoreFingerprint = Boolean(snapshotReadError || dispatchFailed);
+        const nextFingerprint = shouldRestoreFingerprint ? freshPatrol.lastFingerprint : fingerprint;
+        const nextLastRunAt = hasError || dispatchFailed ? freshPatrol.lastRunAt : startedAt;
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const [currentSchedule] = yield* sql<{
+              readonly enabled: number;
+              readonly intervalMinutes: number;
+            }>`
+              SELECT enabled, interval_minutes AS "intervalMinutes"
+              FROM xtwork_navigator_patrols
+              WHERE id = ${freshPatrol.id}
+              LIMIT 1
+            `;
+            if (currentSchedule) {
+              const effectiveNextRunAt =
+                Number(currentSchedule.enabled) === 1
+                  ? startedAt + Math.max(1, Number(currentSchedule.intervalMinutes)) * 60_000
+                  : null;
+              yield* sql`
+                UPDATE xtwork_navigator_patrols
+                SET last_run_at = ${nextLastRunAt}, next_run_at = ${effectiveNextRunAt}, last_fingerprint = ${nextFingerprint},
+                  last_status = ${recordedOutcome}, last_outcome_at = ${finishedAt}, last_summary = ${finalSummary}, updated_at = ${finishedAt}
+                WHERE id = ${freshPatrol.id}
+              `;
+            }
+            yield* sql`
+              UPDATE xtwork_navigator_patrol_runs
+              SET finished_at = ${finishedAt}, outcome = ${recordedOutcome}, tokens_avoided = ${tokensAvoided},
+                fingerprint = ${nextFingerprint}, summary = ${finalSummary}
+              WHERE run_id = ${runId}
+            `;
+          }),
+        );
         return yield* getPatrolRun(runId);
       }),
     );

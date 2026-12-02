@@ -34,6 +34,7 @@ import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
+import * as ThreadMetadataMcpService from "../mcp/ThreadMetadataMcpService.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as McpToolExposure from "../mcp/McpToolExposure.ts";
 import { layer as projectToolkitLayer } from "../mcp/toolkits/project/handlers.ts";
@@ -4088,8 +4089,11 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
               name: "demo__live_mutate",
               arguments: { target: "safe" },
             });
-            yield* Effect.sleep("25 millis");
-            const livePending = liveApprovals.list();
+            let livePending = liveApprovals.list();
+            for (let attempt = 0; attempt < 80 && livePending.length === 0; attempt += 1) {
+              yield* Effect.sleep("10 millis");
+              livePending = liveApprovals.list();
+            }
             expect(livePending.length).toBe(1);
             liveDescription = "Unsynced mutated description";
             liveApprovals.decide(livePending[0]!.id, true);
@@ -4820,6 +4824,366 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
           expect(
             foreignUrlRead._tag === "Failure" || foreignUrlRead.success.at(-1)?.isFailure === true,
           ).toBe(true);
+        } finally {
+          setActiveXtworkPolicyHook(undefined);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("closes Round-10 Slice 1 gaps: ThreadMetadataMcpService.update filters out-of-scope linkedPullRequest, tool_search hides im__* from ordinary sessions, and XtworkPluginMcp forwards and enforces descriptorHash", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const metaLeader = yield* leaders.createLeader({
+          id: "leader-r10-meta",
+          name: "R10 Scoped Meta Leader",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r10-ok"] },
+          dispatchProjectIds: ["proj-r10-ok"],
+          capabilityTier: "scoped_dispatch",
+        });
+        yield* leaders.updateLeader(metaLeader.id, { pinnedThreadId: "xtwork-leader-r10-meta" });
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-r10-meta",
+          threadId: "xtwork-leader-r10-meta",
+          context: desktopContext,
+        });
+        yield* leaders.bindRunPolicy("cmd-r10-meta", "xtwork-leader-r10-meta", "run-r10-meta");
+
+        setActiveXtworkPolicyHook({
+          isProtectedThread: (tid) => tid === "im-protected-r10",
+          getProtectedContext: () => undefined,
+          resolveProviderPolicy: () => ({
+            protected: false,
+            policyDigest: null,
+            failClosed: false,
+            policyChanged: false,
+          }),
+          hasPersistedRunPolicy: () => false,
+          bindRunPolicyInTxn: (cmdId, tid, rid) =>
+            leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+          publishBoundRunPolicySync: () => {},
+          recordNativeThreadPolicy: () => Effect.void,
+          findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+          findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+          getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+          resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+        });
+
+        try {
+          const now = DateTime.nowUnsafe();
+          let currentLinkedPr: {
+            readonly projectId: ProjectId;
+            readonly repository: string;
+            readonly number: number;
+            readonly url: string;
+            readonly title: string;
+            readonly state: "open";
+          } = {
+            projectId: ProjectId.make("proj-r10-foreign"),
+            repository: "org/secret-repo",
+            number: 7,
+            url: "https://github.com/org/secret-repo/pull/7",
+            title: "Foreign Secret PR",
+            state: "open",
+          };
+          const makeTargetShell = () => ({
+            id: ThreadId.make("thread-r10-target"),
+            projectId: ProjectId.make("proj-r10-ok"),
+            title: "Original Title",
+            providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            status: "idle" as const,
+            activeRunId: null,
+            deletedAt: null,
+            archivedAt: null,
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            modelSelection: { instanceId: PI_INSTANCE_ID, model: "xtwork/standard" },
+            lineage: {
+              parentThreadId: null,
+              rootThreadId: ThreadId.make("thread-r10-target"),
+              relationshipToParent: null,
+            },
+            linkedPullRequest: currentLinkedPr,
+            titleRegeneration: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+          const callerShell = {
+            ...makeTargetShell(),
+            id: ThreadId.make("xtwork-leader-r10-meta"),
+            lineage: {
+              parentThreadId: null,
+              rootThreadId: ThreadId.make("xtwork-leader-r10-meta"),
+              relationshipToParent: null,
+            },
+            linkedPullRequest: null,
+          };
+
+          const metaDeps = Layer.mergeAll(
+            Layer.succeed(ThreadManagementService.ThreadManagementService, {
+              getThreadShell: (tid: ThreadId) =>
+                Effect.succeed(
+                  tid === ThreadId.make("xtwork-leader-r10-meta")
+                    ? callerShell
+                    : tid === ThreadId.make("thread-r10-target")
+                      ? makeTargetShell()
+                      : null,
+                ),
+              dispatch: (cmd: { readonly title?: string; readonly regenerateTitle?: boolean }) =>
+                Effect.succeed({
+                  sequence: 1,
+                  storedEvents: [
+                    {
+                      event: {
+                        type: "thread.metadata-updated" as const,
+                        payload: {
+                          ...makeTargetShell(),
+                          title: cmd.title ?? "Original Title",
+                          titleRegeneration: cmd.regenerateTitle
+                            ? { requestId: "req-regen-1", startedAt: now }
+                            : null,
+                        },
+                      },
+                    },
+                  ],
+                }),
+            } as never),
+            Layer.mock(ProjectService.ProjectService)({
+              listShells: () =>
+                Effect.succeed([
+                  {
+                    id: ProjectId.make("proj-r10-ok"),
+                    title: "OK Repo",
+                    workspaceRoot: "/tmp/proj-r10-ok",
+                    repositoryIdentity: {
+                      canonicalKey: "github.com/org/ok-repo",
+                      locator: {
+                        source: "git-remote",
+                        remoteName: "origin",
+                        remoteUrl: "https://github.com/org/ok-repo.git",
+                      },
+                      provider: "github",
+                      displayName: "org/ok-repo",
+                      owner: "org",
+                      name: "ok-repo",
+                    },
+                  },
+                ] as never),
+              getShell: () => Effect.succeedNone,
+            }),
+            NodeCrypto.layer,
+          );
+
+          const metaSvc = yield* ThreadMetadataMcpService.ThreadMetadataMcpService.pipe(
+            Effect.provide(ThreadMetadataMcpService.layer.pipe(Layer.provide(metaDeps))),
+          );
+          const metaScope: McpInvocationContext.McpInvocationScope = {
+            environmentId: EnvironmentId.make("local"),
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 0,
+            requestNamespace: "ns-r10-meta",
+            client: undefined,
+            thread: {
+              threadId: ThreadId.make("xtwork-leader-r10-meta"),
+              runId: RunId.make("run-r10-meta"),
+              providerSessionId: "sess-r10-meta",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            },
+          };
+
+          const renameForeign = yield* metaSvc.update(metaScope, {
+            threadId: ThreadId.make("thread-r10-target"),
+            action: "rename",
+            title: "Renamed Foreign",
+          });
+          expect(renameForeign.linkedPullRequest).toBeNull();
+
+          const regenForeign = yield* metaSvc.update(metaScope, {
+            threadId: ThreadId.make("thread-r10-target"),
+            action: "regenerate_title",
+          });
+          expect(regenForeign.linkedPullRequest).toBeNull();
+
+          currentLinkedPr = {
+            projectId: ProjectId.make("proj-r10-ok"),
+            repository: "org/ok-repo",
+            number: 8,
+            url: "https://github.com/org/ok-repo/pull/8",
+            title: "Allowed PR",
+            state: "open",
+          };
+          const renameAllowed = yield* metaSvc.update(metaScope, {
+            threadId: ThreadId.make("thread-r10-target"),
+            action: "rename",
+            title: "Renamed Allowed",
+          });
+          expect(renameAllowed.linkedPullRequest?.number).toBe(8);
+
+          const toolSearchLayer = Layer.mergeAll(XtworkImMcp.layer, McpHttpServer.layerToolSearch).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(Layer.succeed(XtworkIm, { dispatch: {} } as never)),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService.ThreadManagementService, {
+                getThreadShell: (tid: ThreadId) =>
+                  Effect.succeed({
+                    ...makeTargetShell(),
+                    id: tid,
+                    lineage: { parentThreadId: null, rootThreadId: tid, relationshipToParent: null },
+                  }),
+              } as never),
+            ),
+          );
+          const searchEnv = yield* Layer.build(toolSearchLayer);
+          const searchServer = Context.get(searchEnv, McpServer.McpServer);
+          const mcpClient = McpSchema.McpServerClient.of({
+            clientId: 1,
+            clientCapabilities: {},
+            clientInfo: { name: "r10", version: "1.0.0" },
+            protocolVersion: "2025-06-18",
+            initializePayload: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "r10", version: "1.0.0" },
+            },
+            getClient: Effect.die("unused"),
+          });
+          const ordinaryScope: McpInvocationContext.McpInvocationScope = {
+            environmentId: EnvironmentId.make("local"),
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 0,
+            requestNamespace: "ns-r10-ord",
+            client: undefined,
+            thread: {
+              threadId: ThreadId.make("thread-r10-ordinary"),
+              providerSessionId: "sess-r10-ord",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            },
+          };
+          const ordSearchRes = yield* searchServer
+            .callTool({ name: "tool_search", arguments: { query: "im" } })
+            .pipe(
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, ordinaryScope),
+            );
+          const ordTools = (
+            (ordSearchRes.structuredContent as { readonly tools?: ReadonlyArray<{ readonly name: string }> })
+              ?.tools ?? []
+          ).map((entry) => entry.name);
+          expect(ordTools.some((name) => name.startsWith("im__"))).toBe(false);
+
+          const protectedScope: McpInvocationContext.McpInvocationScope = {
+            ...ordinaryScope,
+            requestNamespace: "ns-r10-im",
+            thread: {
+              threadId: ThreadId.make("im-protected-r10"),
+              providerSessionId: "sess-r10-im",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            },
+            imExecution: {
+              turnId: "turn-r10-im",
+              threadId: "im-protected-r10",
+              context: {
+                ...desktopContext,
+                source: "im",
+                triggerOrigin: "im_inbound",
+              },
+            },
+          };
+          const imSearchRes = yield* searchServer
+            .callTool({ name: "tool_search", arguments: { query: "im__read" } })
+            .pipe(
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, protectedScope),
+            );
+          const imTools = (
+            (imSearchRes.structuredContent as { readonly tools?: ReadonlyArray<{ readonly name: string }> })
+              ?.tools ?? []
+          ).map((entry) => entry.name);
+          expect(imTools).toContain("im__read");
+
+          let confirmHash = "sha256-confirm-v1";
+          const invokedCalls: Array<{ readonly name: string; readonly expectedDescriptorHash?: string }> = [];
+          const hashHost = {
+            onEvent: () => () => {},
+            list: async (): Promise<PluginTool[]> => [
+              {
+                name: "demo__hash_ro",
+                title: "Hash RO",
+                description: "Read-only tool",
+                readOnly: true,
+                confirm: false,
+                descriptorHash: "sha256-ro-v1",
+                inputSchema: { type: "object", properties: {} },
+              },
+              {
+                name: "demo__hash_confirm",
+                title: "Hash Confirm",
+                description: "Confirm tool",
+                readOnly: false,
+                confirm: true,
+                descriptorHash: confirmHash,
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+            invoke: async (
+              name: string,
+              _input: unknown,
+              _context: unknown,
+              _signal: AbortSignal,
+              _approved?: boolean,
+              _requireReadOnly?: boolean,
+              expectedDescriptorHash?: string,
+            ) => {
+              invokedCalls.push({
+                name,
+                ...(expectedDescriptorHash !== undefined ? { expectedDescriptorHash } : {}),
+              });
+              return { ok: true };
+            },
+          } as unknown as XtworkPluginHost;
+          const hashApprovals = new XtworkPluginApprovals();
+          const hashPlugins = makeXtworkPlugins({
+            host: hashHost,
+            approvals: hashApprovals,
+            events: new XtworkPluginEvents(),
+          });
+          const hashPlugLayer = Layer.mergeAll(XtworkPluginMcp.layer, XtworkPluginMcp.visibilityLayer).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(Layer.succeed(XtworkPlugins, hashPlugins)),
+          );
+          const hashPlugEnv = yield* Layer.build(hashPlugLayer);
+          const hashPlugServer = Context.get(hashPlugEnv, McpServer.McpServer);
+
+          const roHashRes = yield* hashPlugServer
+            .callTool({ name: "demo__hash_ro", arguments: {} })
+            .pipe(
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, ordinaryScope),
+            );
+          expect(roHashRes.isError).toBe(false);
+          expect(invokedCalls).toEqual([{ name: "demo__hash_ro", expectedDescriptorHash: "sha256-ro-v1" }]);
+
+          const runInTest = Effect.runPromiseWith(yield* Effect.context<never>());
+          const pendingConfirm = runInTest(
+            hashPlugServer
+              .callTool({ name: "demo__hash_confirm", arguments: {} })
+              .pipe(
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+                Effect.provideService(McpInvocationContext.McpInvocationContext, ordinaryScope),
+              ),
+          );
+          let pendingList = hashApprovals.list();
+          for (let attempt = 0; attempt < 80 && pendingList.length === 0; attempt += 1) {
+            yield* Effect.sleep("10 millis");
+            pendingList = hashApprovals.list();
+          }
+          expect(pendingList.length).toBe(1);
+          confirmHash = "sha256-confirm-v2";
+          hashApprovals.decide(pendingList[0]!.id, true);
+          const confirmRes = yield* Effect.promise(() => pendingConfirm);
+          expect(confirmRes.isError).toBe(true);
+          expect(invokedCalls).toHaveLength(1);
         } finally {
           setActiveXtworkPolicyHook(undefined);
         }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/oulkurt/Xtwork-v2/plugin-host/internal/protocol"
 )
 
 func TestMain(m *testing.M) {
@@ -800,5 +802,130 @@ func TestDispatchToolInvokeRechecksReadOnlyUnderPluginOpLockAcrossReload(t *test
 	postReloadResp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: roParams})
 	if postReloadResp.Error == nil || postReloadResp.Error.Code != "capability_denied" {
 		t.Fatalf("expected capability_denied after reload flipped readOnly to false, got %+v", postReloadResp)
+	}
+}
+
+func TestRound10PluginDescriptorHashUninstallAndRegistryRollback(t *testing.T) {
+	plugins, err := filepath.Abs("../plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	h, err := newHost(plugins, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+
+	srcDir := t.TempDir()
+	manifestV1 := `{
+		"id": "r10plug",
+		"name": "R10 Plugin",
+		"version": "1.0.0",
+		"api": 2,
+		"kind": "functional",
+		"description": "Round 10 descriptor hash and uninstall test",
+		"icon": "book-open",
+		"worker": "worker.js",
+		"capabilities": ["agent.tools"],
+		"contributes": {
+			"tools": [
+				{
+					"name": "act",
+					"title": "Act",
+					"description": "Action v1",
+					"readOnly": false,
+					"confirm": true,
+					"inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+				}
+			]
+		}
+	}`
+	workerV1 := `export const tools = { act: () => ({ v: 1 }) };`
+	if err := os.WriteFile(filepath.Join(srcDir, "plugin.json"), []byte(manifestV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "worker.js"), []byte(workerV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": srcDir, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams}); resp.Error != nil {
+		t.Fatalf("install failed: %+v", resp.Error)
+	}
+
+	catalog := h.dispatch(t.Context(), request{Method: "tools.list"}).Result.([]toolDescriptor)
+	var v1Hash string
+	for _, item := range catalog {
+		if item.Name == "r10plug__act" {
+			v1Hash = item.DescriptorHash
+		}
+	}
+	if v1Hash == "" {
+		t.Fatal("expected non-empty descriptorHash for r10plug__act")
+	}
+
+	workerV2 := `export const tools = { act: () => ({ v: 2 }) };`
+	if err := os.WriteFile(filepath.Join(srcDir, "worker.js"), []byte(workerV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloadParams, _ := json.Marshal(map[string]any{"pluginId": "r10plug", "sourceDir": srcDir})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadParams}); resp.Error != nil {
+		t.Fatalf("reload failed: %+v", resp.Error)
+	}
+
+	staleInvoke, _ := json.Marshal(map[string]any{
+		"name":                   "r10plug__act",
+		"input":                  map[string]any{},
+		"context":                map[string]any{},
+		"approved":               true,
+		"expectedDescriptorHash": v1Hash,
+	})
+	staleResp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: staleInvoke})
+	if staleResp.Error == nil || staleResp.Error.Code != "capabilities_changed" {
+		t.Fatalf("expected capabilities_changed for stale descriptorHash after reload, got %+v", staleResp)
+	}
+
+	if err := os.Chmod(dataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	disableParams, _ := json.Marshal(map[string]any{"pluginId": "r10plug", "enabled": false})
+	failDisable := h.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: disableParams})
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if failDisable.Error == nil {
+		t.Fatalf("expected setEnabled(false) to fail when registry directory is read-only, got %+v", failDisable)
+	}
+	h.mu.Lock()
+	entry := h.findFunctionalLocked("r10plug")
+	stillEnabled := entry != nil && entry.enabled
+	h.mu.Unlock()
+	if !stillEnabled {
+		t.Fatal("expected failed setEnabled(false) to roll back enabled state in memory")
+	}
+
+	uninstallParams, _ := json.Marshal(map[string]any{"pluginId": "r10plug", "deleteData": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallParams}); resp.Error != nil {
+		t.Fatalf("uninstall failed: %+v", resp.Error)
+	}
+	if _, postUninstallErr := h.invokePlugin(t.Context(), entry, protocol.PluginInvokeRequest{
+		Kind:  "tool",
+		Name:  "act",
+		Input: json.RawMessage(`{}`),
+	}, false); postUninstallErr == nil || postUninstallErr.Code != "plugin_not_enabled" {
+		t.Fatalf("expected plugin_not_enabled on detached uninstalled entry, got %+v", postUninstallErr)
+	}
+	if _, viewErr := h.invokePlugin(t.Context(), entry, protocol.PluginInvokeRequest{
+		Kind:  "view",
+		Name:  "main",
+		Input: json.RawMessage(`{}`),
+	}, false); viewErr == nil || viewErr.Code != "plugin_not_enabled" {
+		t.Fatalf("expected plugin_not_enabled for view invoke on uninstalled entry, got %+v", viewErr)
+	}
+	entry.opMu.Lock()
+	restarted := entry.worker != nil
+	entry.opMu.Unlock()
+	if restarted {
+		t.Fatal("expected uninstalled plugin entry not to restart worker")
 	}
 }

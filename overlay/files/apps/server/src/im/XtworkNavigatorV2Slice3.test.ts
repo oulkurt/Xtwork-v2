@@ -4466,4 +4466,219 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("closes Round-10 Slice 3 gaps: legacy no-orchestrator running Crew is reaped past grace without orchestrator, concurrent disable preserves next_run_at null during patrol finalization, transient dispatch failure restores last_fingerprint and last_run_at for retry wake, and custom_digest paginates beyond 200 items", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-r10-s3-"));
+    const repoDir = join(tempDir, "repo-r10");
+    await mkdir(repoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@xtwork.local"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Xtwork Test"], { cwd: repoDir, stdio: "ignore" });
+    await writeFile(join(repoDir, "README.md"), "# R10\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+    await writeFile(join(repoDir, "dirty.txt"), "dirty\n", "utf8");
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const sql = yield* SqlClient.SqlClient;
+          const now = yield* Clock.currentTimeMillis;
+
+          const lMain = yield* leaders.createLeader({
+            id: "leader-r10-s3",
+            name: "R10 Slice3 Leader",
+            awarenessScope: { kind: "projects", projectIds: ["proj-r10-a", "proj-r10-b"] },
+            dispatchProjectIds: ["proj-r10-a", "proj-r10-b"],
+            capabilityTier: "scoped_dispatch",
+          });
+          yield* leaders.updateLeader(lMain.id, { pinnedThreadId: "xtwork-leader-r10-s3" });
+
+          const lDigest = yield* leaders.createLeader({
+            id: "leader-r10-digest",
+            name: "R10 Digest Leader",
+            awarenessScope: { kind: "projects", projectIds: ["proj-r10-a"] },
+            dispatchProjectIds: ["proj-r10-a"],
+            capabilityTier: "scoped_dispatch",
+          });
+          yield* leaders.updateLeader(lDigest.id, { pinnedThreadId: "xtwork-leader-r10-digest" });
+
+          const schedNoOrch = yield* makeCrewScheduler({ leaders, items, inquiries });
+
+          yield* sql`
+            INSERT INTO xtwork_crew_runs (
+              crew_id, thread_id, leader_id, item_id, project_id,
+              parent_thread_id, parent_run_id, client_request_id, title, prompt,
+              state, approval_grant, lease_epoch, lease_expires_at, auto_coding_used,
+              terminal_outcome, digest_state, digest_due_at, last_error,
+              dispatched_run_id, interrupt_pending, created_at, updated_at
+            ) VALUES (
+              'crew-r10-legacy-stale', 'xtwork-crew-r10-legacy-stale', ${lMain.id}, NULL, 'proj-r10-a',
+              'xtwork-leader-r10-s3', NULL, 'req-r10-legacy-stale', 'Stale Legacy Crew', 'Work',
+              'running', 'desktop_user', 1, NULL, 0,
+              NULL, 'none', NULL, NULL,
+              NULL, 0, ${now - 120_000}, ${now - 120_000}
+            )
+          `;
+          yield* sql`
+            INSERT INTO xtwork_crew_runs (
+              crew_id, thread_id, leader_id, item_id, project_id,
+              parent_thread_id, parent_run_id, client_request_id, title, prompt,
+              state, approval_grant, lease_epoch, lease_expires_at, auto_coding_used,
+              terminal_outcome, digest_state, digest_due_at, last_error,
+              dispatched_run_id, interrupt_pending, created_at, updated_at
+            ) VALUES (
+              'crew-r10-legacy-fresh', 'xtwork-crew-r10-legacy-fresh', ${lMain.id}, NULL, 'proj-r10-b',
+              'xtwork-leader-r10-s3', NULL, 'req-r10-legacy-fresh', 'Fresh Legacy Crew', 'Work',
+              'running', 'desktop_user', 1, NULL, 0,
+              NULL, 'none', NULL, NULL,
+              NULL, 0, ${now - 5_000}, ${now - 5_000}
+            )
+          `;
+
+          yield* schedNoOrch.reconcileCrewRuns();
+          const staleAfter = yield* schedNoOrch.getCrew("crew-r10-legacy-stale");
+          const freshAfter = yield* schedNoOrch.getCrew("crew-r10-legacy-fresh");
+          expect(staleAfter?.state).toBe("failed");
+          expect(freshAfter?.state).toBe("running");
+          const budgetAfterReap = yield* schedNoOrch.getSlotBudget();
+          expect(budgetAfterReap.activeByProject["proj-r10-a"] ?? 0).toBe(0);
+          expect(budgetAfterReap.activeByProject["proj-r10-b"]).toBe(1);
+
+          const runChild = Effect.runPromiseWith(yield* Effect.context<never>());
+          let onBeforeDispatch: (() => Promise<void>) | null = null;
+          let failDispatch = false;
+          const wakeTexts: string[] = [];
+
+          setActiveXtworkPolicyHook({
+            isProtectedThread: () => false,
+            getProtectedContext: () => undefined,
+            resolveProviderPolicy: () => ({
+              protected: false,
+              policyDigest: null,
+              failClosed: false,
+              policyChanged: false,
+            }),
+            hasPersistedRunPolicy: () => false,
+            bindRunPolicyInTxn: (cmdId, tid, rid) =>
+              leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+            publishBoundRunPolicySync: () => {},
+            recordNativeThreadPolicy: () => Effect.void,
+            findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+            findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+            getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+            resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+          });
+
+          try {
+            const patrolSvc = yield* makeNavigatorPatrolService({
+              leaders,
+              items,
+              projectStore: {
+                listShells: () =>
+                  Effect.succeed([
+                    { id: ProjectId.make("proj-r10-a"), title: "RepoR10", workspaceRoot: repoDir },
+                  ]),
+              } as never,
+              projection: {
+                getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: [] }),
+              } as never,
+              orchestrator: {
+                dispatch: (cmd: { readonly commandId: string; readonly threadId: string; readonly text?: string }) =>
+                  Effect.gen(function* () {
+                    if (failDispatch) {
+                      return yield* imError("transient orchestrator dispatch outage");
+                    }
+                    if (hasActiveLaunchCommitGuard(cmd.commandId)) {
+                      yield* bindXtworkRunPolicyInTxn(cmd.commandId, cmd.threadId, `run-${cmd.commandId}`);
+                    }
+                    if (cmd.text) wakeTexts.push(cmd.text);
+                    if (onBeforeDispatch) {
+                      const cb = onBeforeDispatch;
+                      onBeforeDispatch = null;
+                      yield* Effect.promise(cb);
+                    }
+                    return { storedEvents: [] };
+                  }),
+              } as never,
+              commandRunner: async (input) => {
+                const stdout = execFileSync(input.command, [...input.args], {
+                  cwd: input.cwd,
+                  encoding: "utf8",
+                });
+                return { stdout, stderr: "", ok: true };
+              },
+            });
+
+            const pDisable = yield* patrolSvc.createPatrol({
+              leaderId: lMain.id,
+              name: "Concurrent Disable Patrol",
+              kind: "git_repo_health",
+              projectIds: ["proj-r10-a"],
+              intervalMinutes: 30,
+              config: { wakeLlmOnDelta: true },
+            });
+            onBeforeDispatch = async () => {
+              await runChild(patrolSvc.updatePatrol(pDisable.id, lMain.id, { enabled: false }));
+            };
+            const disableRun = yield* patrolSvc.runPatrolNow(pDisable.id, lMain.id);
+            expect(disableRun.outcome).toBe("woke_llm");
+            const afterDisable = yield* patrolSvc.getPatrol(pDisable.id);
+            expect(afterDisable?.enabled).toBe(false);
+            expect(afterDisable?.nextRunAt).toBeNull();
+
+            const pRetry = yield* patrolSvc.createPatrol({
+              leaderId: lMain.id,
+              name: "Transient Dispatch Failure Retry",
+              kind: "git_repo_health",
+              projectIds: ["proj-r10-a"],
+              intervalMinutes: 30,
+              config: { wakeLlmOnDelta: true },
+            });
+            const wakesBeforeRetry = wakeTexts.length;
+            failDispatch = true;
+            const failRun = yield* patrolSvc.runPatrolNow(pRetry.id, lMain.id);
+            expect(failRun.outcome).toBe("flagged");
+            const midRetryPatrol = yield* patrolSvc.getPatrol(pRetry.id);
+            expect(midRetryPatrol?.lastFingerprint).toBeNull();
+            expect(midRetryPatrol?.lastRunAt).toBeNull();
+            expect(wakeTexts.length).toBe(wakesBeforeRetry);
+
+            failDispatch = false;
+            const okRetryRun = yield* patrolSvc.runPatrolNow(pRetry.id, lMain.id);
+            expect(okRetryRun.outcome).toBe("woke_llm");
+            expect(wakeTexts.length).toBe(wakesBeforeRetry + 1);
+
+            const beforeDigestTs = (yield* Clock.currentTimeMillis) - 5_000;
+            for (let idx = 1; idx <= 205; idx++) {
+              yield* items.createItem({
+                leaderId: lDigest.id,
+                title: `Digest Item ${idx}`,
+                doneMeans: "Done",
+              });
+            }
+            const pDigest = yield* patrolSvc.createPatrol({
+              leaderId: lDigest.id,
+              name: "Digest Over 200 Items",
+              kind: "custom_digest",
+              projectIds: ["proj-r10-a"],
+            });
+            yield* sql`UPDATE xtwork_navigator_patrols SET last_run_at = ${beforeDigestTs} WHERE id = ${pDigest.id}`;
+            const digestRun = yield* patrolSvc.runPatrolNow(pDigest.id, lDigest.id, {
+              nowMs: (yield* Clock.currentTimeMillis) + 10_000,
+            });
+            expect(digestRun.outcome).toBe("flagged");
+            expect(digestRun.summary).toContain("205 项事项变动");
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+          }
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

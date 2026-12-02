@@ -48,6 +48,7 @@ import {
   findXtworkLeaderByDesktopThread,
   isProtectedXtworkThread,
   layer as xtworkImLayer,
+  reconcileAndBootstrapLeaderRoles,
   route as xtworkImRoute,
   setActiveXtworkPolicyHook,
 } from "./XtworkImService.ts";
@@ -3778,6 +3779,116 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       );
     } finally {
       await rm(r9Dir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-10 Slice 2 gaps: crashed first-import journal restores legacy SOUL.md and converges on restart, malformed role-sync journal is retained and blocks backfill, and non-ASCII Unicode memory_guard keys deduplicate across case and NFC/NFD", async () => {
+    const r10Dir = await mkdtemp(join(tmpdir(), "xtwork-r10-s2-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const home = new XtworkNavigatorHome(r10Dir);
+
+          const defLeader = yield* leaders.ensureDefaultLeader();
+          expect(defLeader.role).toBe("");
+          const defDir = yield* Effect.promise(() =>
+            home.ensureLeaderHome(defLeader.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+          );
+          const legacySoul = "# Legacy Soul Content To Preserve";
+          const legacyRole = "# Legacy Role Previous Mirror";
+          yield* Effect.promise(() => writeFile(join(defDir, "SOUL.md"), legacySoul, "utf8"));
+          yield* Effect.promise(() => writeFile(join(defDir, "ROLE.md"), legacyRole, "utf8"));
+
+          const crashOnImportLeaders: Pick<typeof leaders, "updateLeader" | "getLeader"> = {
+            getLeader: (id) => leaders.getLeader(id),
+            updateLeader: () =>
+              Effect.promise(() => chmod(defDir, 0o500)).pipe(
+                Effect.flatMap(() => Effect.fail(imError("simulated crash before db commit"))),
+              ) as unknown as ReturnType<typeof leaders.updateLeader>,
+          };
+          const importFail = yield* Effect.promise(() =>
+            syncLeaderSoulFilesAndDb({
+              home,
+              leaders: crashOnImportLeaders,
+              leaderId: defLeader.id,
+              content: legacySoul,
+              mode: "import",
+            }),
+          );
+          expect(importFail.ok).toBe(false);
+          yield* Effect.promise(() => chmod(defDir, 0o700));
+          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(true);
+          expect((yield* leaders.getLeader(defLeader.id))?.role).toBe("");
+
+          yield* reconcileAndBootstrapLeaderRoles({ home, leaders });
+          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(false);
+          expect((yield* leaders.getLeader(defLeader.id))?.role).toBe(legacySoul);
+          expect(yield* Effect.promise(() => readFile(join(defDir, "SOUL.md"), "utf8"))).toBe(legacySoul);
+          expect(yield* Effect.promise(() => readFile(join(defDir, "ROLE.md"), "utf8"))).toBe(legacySoul);
+
+          const corruptLeader = yield* leaders.createLeader({
+            id: "leader-r10-corrupt",
+            name: "Corrupt Journal Leader",
+            role: "",
+            awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+            capabilityTier: "propose",
+          });
+          const corruptDir = yield* Effect.promise(() =>
+            home.ensureLeaderHome(corruptLeader.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+          );
+          yield* Effect.promise(() => writeFile(join(corruptDir, "SOUL.md"), "# Uncommitted Draft", "utf8"));
+          yield* Effect.promise(() => writeFile(join(corruptDir, ".xtwork-role-sync.json"), "{corrupt-json", "utf8"));
+
+          const directCorrupt = yield* Effect.tryPromise(() =>
+            reconcilePendingRoleSync({ home, leaders, leaderId: corruptLeader.id }),
+          ).pipe(Effect.result);
+          expect(directCorrupt._tag).toBe("Failure");
+          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(corruptLeader.id))).toBe(true);
+
+          yield* reconcileAndBootstrapLeaderRoles({ home, leaders });
+          expect((yield* leaders.getLeader(corruptLeader.id))?.role).toBe("");
+          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(corruptLeader.id))).toBe(true);
+
+          if (process.platform === "darwin" || process.platform === "win32") {
+            const nfcUpper = "private/RÉSUMÉ.md";
+            const nfdLower = "private/re\u0301sume\u0301.md";
+            expect(normalizeMemoryGuardPathKey(nfcUpper)).toBe(normalizeMemoryGuardPathKey(nfdLower));
+            const firstUni = yield* inquiries.createInquiry({
+              leaderId: defLeader.id,
+              threadId: "xtwork-leader-r10-uni",
+              kind: "memory_guard",
+              title: "Confirm memory rewrite: private/RÉSUMÉ.md",
+              summary: "Pre-upgrade Unicode upper key",
+              payload: {
+                relativePath: nfcUpper,
+                previousSha256: "shaU1",
+                nextSha256: "shaU2",
+                proposedText: "u",
+              },
+              idempotencyKey: `memory_guard:${defLeader.id}:${nfcUpper}:shaU1:shaU2`,
+            });
+            const secondUni = yield* inquiries.createInquiry({
+              leaderId: defLeader.id,
+              threadId: "xtwork-leader-r10-uni",
+              kind: "memory_guard",
+              title: "Confirm memory rewrite: private/résumé.md",
+              summary: "Normalized NFD key",
+              payload: {
+                relativePath: nfdLower,
+                previousSha256: "shaU1",
+                nextSha256: "shaU2",
+                proposedText: "u",
+              },
+              idempotencyKey: `memory_guard:${defLeader.id}:${normalizeMemoryGuardPathKey(nfdLower)}:shaU1:shaU2`,
+            });
+            expect(secondUni.id).toBe(firstUni.id);
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(r10Dir, { recursive: true, force: true });
     }
   });
 });

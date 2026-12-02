@@ -740,22 +740,98 @@ index bc0e6002..72c3c43e 100644
            const transfer = taskResultTransfer(parent.thread.id, target, task);
            const resultRunId = transfer?.sourcePoint.runId ?? delegatedTaskRun(target, task)?.id;
 diff --git a/apps/server/src/mcp/ThreadMetadataMcpService.ts b/apps/server/src/mcp/ThreadMetadataMcpService.ts
-index 355fba95..67726930 100644
+index 355fba95..ad8d2e60 100644
 --- a/apps/server/src/mcp/ThreadMetadataMcpService.ts
 +++ b/apps/server/src/mcp/ThreadMetadataMcpService.ts
-@@ -14,6 +14,11 @@ import * as DateTime from "effect/DateTime";
+@@ -1,5 +1,6 @@
+ import {
+   CommandId,
++  type OrchestrationProjectShell,
+   OrchestratorMcpFailure,
+   type OrchestrationV2AppThread,
+   type OrchestrationV2Command,
+@@ -13,8 +14,19 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
+ import * as DateTime from "effect/DateTime";
  import * as Effect from "effect/Effect";
  import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
  
 +import {
 +  assertNavigatorThreadAccess,
 +  buildNavigatorCallerLineage,
 +  buildNavigatorTargetThread,
++  isNavigatorProjectAllowed,
++  isScopedXtworkNavigatorCaller,
 +} from "../im/XtworkNavigatorScope.ts";
  import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
++import * as ProjectService from "../project/ProjectService.ts";
++import { pullRequestSyncKey } from "../pullRequest/pullRequestSyncKey.ts";
++import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
  import type { McpInvocationScope } from "./McpInvocationContext.ts";
  import { threadNotFound } from "./threadAccess.ts";
-@@ -149,6 +154,25 @@ const make = Effect.gen(function* () {
+ 
+@@ -109,9 +121,60 @@ function resultFromThread(input: {
+   };
+ }
+ 
++function isLinkedPullRequestAllowedForProjects(
++  allowedProjects: ReadonlyArray<OrchestrationProjectShell>,
++  linkedPullRequest: NonNullable<OrchestrationV2AppThread["linkedPullRequest"]>,
++  callerThreadId: ThreadId | undefined,
++  callerLineage: Parameters<typeof isNavigatorProjectAllowed>[2],
++): boolean {
++  if (!isNavigatorProjectAllowed(callerThreadId, linkedPullRequest.projectId, callerLineage)) {
++    return false;
++  }
++  let host = "";
++  try {
++    host = new URL(linkedPullRequest.url).host.toLowerCase();
++  } catch {
++    host = "";
++  }
++  if (host !== "") {
++    return allowedProjects.some((project) => {
++      if (project.repositoryIdentity == null) return false;
++      const own = pullRequestSyncKey(
++        { projectId: project.id, host, repository: linkedPullRequest.repository, number: 1 },
++        project.repositoryIdentity,
++      );
++      const projectKey = pullRequestSyncKey(
++        {
++          projectId: project.id,
++          repository: sourceControlDefinitions.repositorySelector(project.repositoryIdentity) ?? "",
++          number: 1,
++        },
++        project.repositoryIdentity,
++      );
++      return (
++        own !== null &&
++        projectKey !== null &&
++        own.host === projectKey.host &&
++        own.repository === projectKey.repository
++      );
++    });
++  }
++  return allowedProjects.some((project) => {
++    if (project.repositoryIdentity == null) return false;
++    const selector = sourceControlDefinitions.repositorySelector(project.repositoryIdentity);
++    return (
++      selector !== null &&
++      selector.toLowerCase() === linkedPullRequest.repository.toLowerCase()
++    );
++  });
++}
++
+ const make = Effect.gen(function* () {
+   const random = yield* SecureRandom.SecureRandom;
+   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
++  const projects = Option.getOrUndefined(
++    yield* Effect.serviceOption(ProjectService.ProjectService),
++  );
+ 
+   const update = Effect.fn("ThreadMetadataMcpService.update")(function* (
+     scope: McpInvocationScope,
+@@ -149,6 +212,25 @@ const make = Effect.gen(function* () {
          `Thread ${threadId} was not found.`,
        );
      }
@@ -781,6 +857,43 @@ index 355fba95..67726930 100644
      const requestKey =
        input.clientRequestId === undefined ? yield* random.uuidV4() : input.clientRequestId;
      const updateCommandId = commandId({
+@@ -189,11 +271,35 @@ const make = Effect.gen(function* () {
+         `Thread ${threadId} metadata update completed without a resultant state.`,
+       );
+     }
++    let filteredThread = thread;
++    if (
++      isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage) &&
++      thread.linkedPullRequest !== undefined &&
++      thread.linkedPullRequest !== null
++    ) {
++      const allProjects =
++        projects !== undefined && typeof projects.listShells === "function"
++          ? yield* projects.listShells().pipe(Effect.orElseSucceed(() => []))
++          : [];
++      const allowedProjects = allProjects.filter((project) =>
++        isNavigatorProjectAllowed(scope.thread?.threadId, project.id, callerLineage),
++      );
++      if (
++        !isLinkedPullRequestAllowedForProjects(
++          allowedProjects,
++          thread.linkedPullRequest,
++          scope.thread?.threadId,
++          callerLineage,
++        )
++      ) {
++        filteredThread = { ...thread, linkedPullRequest: null };
++      }
++    }
+     return resultFromThread({
+       action: input.action,
+       commandId: updateCommandId,
+       sequence: dispatched.sequence,
+-      thread,
++      thread: filteredThread,
+     });
+   });
+ 
 diff --git a/apps/server/src/mcp/threadAccess.ts b/apps/server/src/mcp/threadAccess.ts
 index f387f481..66f9ad1b 100644
 --- a/apps/server/src/mcp/threadAccess.ts
@@ -2170,7 +2283,7 @@ index be816dbd..59bff256 100644
          );
          return { snapshotSequence: sequenceRows[0]?.snapshot_sequence ?? 0, threads };
 diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
-index dc7db499..462fd934 100644
+index dc7db499..29320d5e 100644
 --- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 +++ b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 @@ -1,8 +1,16 @@
@@ -2235,7 +2348,7 @@ index dc7db499..462fd934 100644
                  const existing = yield* mcpSessions.read(threadId);
                  if (existing !== undefined) {
                    // Reserve before async validation so release cannot revoke between validation and reservation.
-@@ -604,10 +634,11 @@ export const layerWithOptions = (
+@@ -604,10 +634,12 @@ export const layerWithOptions = (
                      resolved.capabilities.has("device") === deviceToolsAvailable &&
                      // A credential issued while the lineage read failed is replaced once it works.
                      (resolved.thread.subagent === true) === subagent &&
@@ -2245,19 +2358,21 @@ index dc7db499..462fd934 100644
                      existing.xtworkProtectedPolicy?.policyDigest === xtworkProtectedPolicy.policyDigest &&
 -                    existing.xtworkProtectedPolicy?.failClosed === xtworkProtectedPolicy.failClosed
 +                    existing.xtworkProtectedPolicy?.failClosed === xtworkProtectedPolicy.failClosed &&
-+                    (existing.xtworkTriggerOrigin ?? null) === xtworkTriggerOrigin
++                    (existing.xtworkTriggerOrigin ?? null) === xtworkTriggerOrigin &&
++                    (existing.xtworkNavigatorScoped === true) === scopedNavigatorThread
                    ) {
                      return { mcpCredentialId: existing.providerSessionId, issued: false };
                    }
-@@ -625,6 +656,7 @@ export const layerWithOptions = (
+@@ -625,6 +657,8 @@ export const layerWithOptions = (
                  yield* mcpSessions.set({
                    ...credential.config,
                    xtworkProtectedPolicy,
 +                  xtworkTriggerOrigin,
++                  xtworkNavigatorScoped: scopedNavigatorThread,
                    hasPendingWake: projectionStore
                      .getThreadRecords(threadId, ["runs", "subagents"])
                      .pipe(
-@@ -2499,7 +2531,27 @@ export const layerWithOptions = (
+@@ -2499,7 +2533,27 @@ export const layerWithOptions = (
                    cause: "Execution policy changed; a fresh provider session is required.",
                  });
                }
@@ -2286,7 +2401,7 @@ index dc7db499..462fd934 100644
                  if (mcpSessionRegistry.bindRun) yield* mcpSessionRegistry.bindRun(input.threadId, input.runId);
                }
              }).pipe(
-@@ -3049,14 +3101,25 @@ export const layerWithOptions = (
+@@ -3049,14 +3103,25 @@ export const layerWithOptions = (
                    cause: "Protected session refused: missing verified execution policy for this run.",
                  });
                }
@@ -2313,7 +2428,7 @@ index dc7db499..462fd934 100644
                    yield* releaseEntry({
                      providerSessionId: live.runtime.providerSessionId,
                      reason: "idle_timeout",
-@@ -3077,7 +3140,11 @@ export const layerWithOptions = (
+@@ -3077,7 +3142,11 @@ export const layerWithOptions = (
                    });
                  }
                  if (!attached) yield* agentScope.clear(input.threadId);
@@ -2326,7 +2441,7 @@ index dc7db499..462fd934 100644
                    if (mcpSessionRegistry.bindRun) yield* mcpSessionRegistry.bindRun(input.threadId, input.runId);
                  }
                  yield* ensureThreadAttached({
-@@ -3186,6 +3253,9 @@ export const layerWithOptions = (
+@@ -3186,6 +3255,9 @@ export const layerWithOptions = (
                  policyDigestByThread: new Map([
                    [input.threadId, nextPolicy.policyDigest],
                  ]),
@@ -2627,41 +2742,47 @@ index 885b016b..60fc5636 100644
          const [page, viewer] = yield* Effect.all([
            linear.getComments({ identifier, first: COMMENTS_PAGE, after: input.cursor }),
 diff --git a/packages/provider-core/src/server/mcpSession.ts b/packages/provider-core/src/server/mcpSession.ts
-index 963e641c..3ddf3148 100644
+index 963e641c..855a47ab 100644
 --- a/packages/provider-core/src/server/mcpSession.ts
 +++ b/packages/provider-core/src/server/mcpSession.ts
-@@ -26,6 +26,7 @@ export interface McpProviderSessionConfig {
+@@ -26,6 +26,8 @@ export interface McpProviderSessionConfig {
      readonly policyDigest: string | null;
      readonly failClosed: boolean;
    };
 +  readonly xtworkTriggerOrigin?: "desktop_user" | "im_inbound" | "auto" | null;
++  readonly xtworkNavigatorScoped?: boolean;
  }
  
  export function withAgentDeviceEnvironment(
 diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
-index 9e7e5dd0..e06bfbd1 100644
+index 9e7e5dd0..755df885 100644
 --- a/packages/provider-pi/src/server/adapter.ts
 +++ b/packages/provider-pi/src/server/adapter.ts
-@@ -508,7 +508,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -508,7 +508,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
        const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
        const mcpSession = yield* mcpSessions.read(input.threadId);
        const protectedPolicy = mcpSession?.xtworkProtectedPolicy;
 +      const triggerOrigin = mcpSession?.xtworkTriggerOrigin ?? null;
 +      const isAutoTurn = triggerOrigin === "auto";
        const imSession = protectedPolicy?.protected === true || input.threadId.startsWith("xtwork-im-");
-+      const isNavigatorDesktop = !imSession && (input.threadId.startsWith("xtwork-leader-") || input.threadId.startsWith("xtwork-crew-"));
++      const isNavigatorDesktop =
++        !imSession &&
++        (mcpSession?.xtworkNavigatorScoped === true ||
++          input.threadId.startsWith("xtwork-leader-") ||
++          input.threadId.startsWith("xtwork-crew-"));
        if (imSession && (protectedPolicy?.failClosed === true || !protectedPolicy?.policyDigest)) {
          return yield* protocolError("Protected session is missing a verified execution policy.");
        }
-@@ -562,6 +565,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -562,6 +569,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
              environment: {
                ...options.environment,
                T3CODE_THREAD_ID: input.threadId,
 +              ...(triggerOrigin ? { XTWORK_TRIGGER_ORIGIN: triggerOrigin } : {}),
++              ...(isNavigatorDesktop ? { XTWORK_NAVIGATOR_SCOPED: "1" } : {}),
                ...(imSession
                  ? {
                      XTWORK_PROTECTED_SESSION: "1",
-@@ -1881,7 +1885,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -1881,7 +1890,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
          }
          const approvalTitle = recordString(event, "title") ?? "";
          const approvalKey = `${approvalTitle.length}:${approvalTitle}${recordString(event, "message") ?? ""}`;
@@ -2670,7 +2791,7 @@ index 9e7e5dd0..e06bfbd1 100644
            yield* connection.send({
              type: "extension_ui_response",
              id: nativeRequestId,
-@@ -3939,7 +3943,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -3939,7 +3948,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
              });
              pendingPrompts.delete(String(requestInput.requestId));
              if (pending.expirationFiber !== null) yield* Fiber.interrupt(pending.expirationFiber);

@@ -549,14 +549,28 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
     readonly nowMs?: number;
     readonly snapshotByThread?: ReadonlyMap<string, AgentAwarenessThread>;
     readonly hasProjection?: boolean;
+    readonly getThreadShell?: (
+      threadId: ThreadId,
+    ) => Effect.Effect<{ readonly projectId?: string | null } | null>;
+    readonly handoffProjectByHandoffId?: ReadonlyMap<string, string>;
   }): Effect.Effect<CrewSlotBudgetView> =>
-    withReservationTxn(
-      computeUsageInTxn({
-        nowMs: input.nowMs ?? Date.now(),
-        snapshotByThread: input.snapshotByThread ?? new Map(),
-        hasProjection: input.hasProjection ?? false,
-      }),
-    ).pipe(
+    Effect.gen(function* () {
+      const snapshotByThread = input.snapshotByThread ?? new Map<string, AgentAwarenessThread>();
+      const handoffProjectByHandoffId =
+        input.handoffProjectByHandoffId ??
+        (yield* resolveLegacyHandoffProjects({
+          snapshotByThread,
+          ...(input.getThreadShell ? { getThreadShell: input.getThreadShell } : {}),
+        }));
+      return yield* withReservationTxn(
+        computeUsageInTxn({
+          nowMs: input.nowMs ?? Date.now(),
+          snapshotByThread,
+          hasProjection: input.hasProjection ?? false,
+          handoffProjectByHandoffId,
+        }),
+      );
+    }).pipe(
       Effect.map((usage) => ({
         activeGlobal: usage.activeGlobal,
         maxGlobal: usage.maxGlobal,

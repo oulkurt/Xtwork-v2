@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,6 +82,7 @@ type pluginEntry struct {
 	dir                 string
 	revision            int
 	enabled             bool
+	uninstalled         bool
 	folderPath          string
 	manifest            plugins.Manifest
 	grantedCapabilities []string
@@ -135,13 +139,14 @@ type pluginSnapshot struct {
 }
 
 type toolDescriptor struct {
-	Name        string          `json:"name"`
-	Title       string          `json:"title"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"`
-	Confirm     bool            `json:"confirm,omitempty"`
-	ReadOnly    bool            `json:"readOnly,omitempty"`
-	Surface     string          `json:"surface,omitempty"`
+	Name           string          `json:"name"`
+	Title          string          `json:"title"`
+	Description    string          `json:"description"`
+	InputSchema    json.RawMessage `json:"inputSchema"`
+	Confirm        bool            `json:"confirm,omitempty"`
+	ReadOnly       bool            `json:"readOnly,omitempty"`
+	Surface        string          `json:"surface,omitempty"`
+	DescriptorHash string          `json:"descriptorHash,omitempty"`
 }
 
 type toolEntry struct {
@@ -171,11 +176,12 @@ type hostEvent struct {
 }
 
 type toolInvocation struct {
-	Name            string          `json:"name"`
-	Input           json.RawMessage `json:"input"`
-	Context         json.RawMessage `json:"context"`
-	Approved        bool            `json:"approved"`
-	RequireReadOnly bool            `json:"requireReadOnly,omitempty"`
+	Name                   string          `json:"name"`
+	Input                  json.RawMessage `json:"input"`
+	Context                json.RawMessage `json:"context"`
+	Approved               bool            `json:"approved"`
+	RequireReadOnly        bool            `json:"requireReadOnly,omitempty"`
+	ExpectedDescriptorHash string          `json:"expectedDescriptorHash,omitempty"`
 }
 
 type viewCallParams struct {
@@ -650,6 +656,38 @@ func (h *host) syncEntrySnapshotLocked(entry *pluginEntry, state, errMsg string)
 	}
 }
 
+func computeToolDescriptorHash(plugin *pluginEntry, tool plugins.Tool, qname string) string {
+	type fileDigest struct {
+		Path   string `json:"path"`
+		Source string `json:"source"`
+	}
+	files := make([]fileDigest, 0, len(plugin.load.Files))
+	for _, f := range plugin.load.Files {
+		files = append(files, fileDigest{Path: f.Path, Source: f.Text})
+	}
+	slices.SortFunc(files, func(a, b fileDigest) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+	var canonicalSchema any
+	_ = json.Unmarshal(tool.InputSchema, &canonicalSchema)
+	payload, _ := json.Marshal(map[string]any{
+		"pluginId":    plugin.manifest.ID,
+		"revision":    plugin.revision,
+		"version":     plugin.manifest.Version,
+		"qname":       qname,
+		"workerName":  tool.Name,
+		"title":       tool.Title,
+		"description": tool.Description,
+		"confirm":     tool.Confirm,
+		"readOnly":    tool.ReadOnly,
+		"surface":     tool.Surface,
+		"inputSchema": canonicalSchema,
+		"files":       files,
+	})
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
+
 func (h *host) rebuildCatalogLocked() {
 	catalog := make([]toolDescriptor, 0)
 	tools := make(map[string]toolEntry)
@@ -665,13 +703,14 @@ func (h *host) rebuildCatalogLocked() {
 				continue
 			}
 			desc := toolDescriptor{
-				Name:        qname,
-				Title:       tool.Title,
-				Description: tool.Description,
-				InputSchema: tool.InputSchema,
-				Confirm:     tool.Confirm,
-				ReadOnly:    tool.ReadOnly,
-				Surface:     tool.Surface,
+				Name:           qname,
+				Title:          tool.Title,
+				Description:    tool.Description,
+				InputSchema:    tool.InputSchema,
+				Confirm:        tool.Confirm,
+				ReadOnly:       tool.ReadOnly,
+				Surface:        tool.Surface,
+				DescriptorHash: computeToolDescriptorHash(plugin, tool, qname),
 			}
 			tools[qname] = toolEntry{
 				plugin:     plugin,
@@ -713,8 +752,11 @@ func (h *host) saveRegistryLocked() error {
 			GrantedCapabilities: []string{},
 		}
 	}
+	if err := saveRegistry(h.dataDir, next); err != nil {
+		return err
+	}
 	h.registry = next
-	return saveRegistry(h.dataDir, next)
+	return nil
 }
 
 func (h *host) snapshotsLocked() []pluginSnapshot {
@@ -1075,6 +1117,8 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 	p := h.findFunctionalLocked(params.PluginID)
 	app := h.findAppearanceLocked(params.PluginID)
 	if p == nil && app != nil {
+		prevEnabled := app.enabled
+		prevSnapshot := app.snapshot
 		app.enabled = params.Enabled
 		app.snapshot.Enabled = params.Enabled
 		if params.Enabled {
@@ -1082,8 +1126,13 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		} else {
 			app.snapshot.State = "stopped"
 		}
+		if err := h.saveRegistryLocked(); err != nil {
+			app.enabled = prevEnabled
+			app.snapshot = prevSnapshot
+			h.mu.Unlock()
+			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+		}
 		snap := app.snapshot
-		_ = h.saveRegistryLocked()
 		snapshots := h.snapshotsLocked()
 		h.mu.Unlock()
 		h.emitSnapshotChanged(snapshots)
@@ -1100,17 +1149,31 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 
 	var toClose *workerClient
 	h.mu.Lock()
+	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodePathUnresolved)
+	}
 	if !params.Enabled {
+		prevEnabled := p.enabled
+		prevCrashes := p.crashes
+		prevSnapshot := p.snapshot
+		p.enabled = false
+		p.crashes = nil
+		h.syncEntrySnapshotLocked(p, "stopped", "")
+		if err := h.saveRegistryLocked(); err != nil {
+			p.enabled = prevEnabled
+			p.crashes = prevCrashes
+			p.snapshot = prevSnapshot
+			h.rebuildCatalogLocked()
+			h.mu.Unlock()
+			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+		}
 		if p.worker != nil {
 			toClose = p.worker
 			p.worker = nil
 		}
-		p.enabled = false
-		p.crashes = nil
-		h.syncEntrySnapshotLocked(p, "stopped", "")
 		snap := p.snapshot
 		h.rebuildCatalogLocked()
-		_ = h.saveRegistryLocked()
 		snapshots := h.snapshotsLocked()
 		h.mu.Unlock()
 		if toClose != nil {
@@ -1119,6 +1182,11 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		h.emitSnapshotChanged(snapshots)
 		return snap, nil
 	}
+
+	prevEnabled := p.enabled
+	prevCrashes := p.crashes
+	prevGranted := slices.Clone(p.grantedCapabilities)
+	prevSnapshot := p.snapshot
 
 	pendingAll := computePendingCapabilities(p.manifest.Capabilities, p.grantedCapabilities)
 	pendingNonFolder := make([]string, 0, len(pendingAll))
@@ -1146,7 +1214,12 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 	hasFolderCap := slices.Contains(p.manifest.Capabilities, "fs.folder")
 	if hasFolderCap && (p.folderPath == "" || !slices.Contains(p.grantedCapabilities, "fs.folder")) {
 		h.syncEntrySnapshotLocked(p, p.snapshot.State, p.snapshot.Error)
-		_ = h.saveRegistryLocked()
+		if err := h.saveRegistryLocked(); err != nil {
+			p.grantedCapabilities = prevGranted
+			p.snapshot = prevSnapshot
+			h.mu.Unlock()
+			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+		}
 		h.mu.Unlock()
 		return nil, wireError(protocol.CodeFolderNotSelected)
 	}
@@ -1158,9 +1231,17 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		state = "running"
 	}
 	h.syncEntrySnapshotLocked(p, state, "")
+	if err := h.saveRegistryLocked(); err != nil {
+		p.enabled = prevEnabled
+		p.crashes = prevCrashes
+		p.grantedCapabilities = prevGranted
+		p.snapshot = prevSnapshot
+		h.rebuildCatalogLocked()
+		h.mu.Unlock()
+		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+	}
 	snap := p.snapshot
 	h.rebuildCatalogLocked()
-	_ = h.saveRegistryLocked()
 	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
@@ -1205,8 +1286,14 @@ func (h *host) setFolder(params setFolderParams) (any, *protocol.Error) {
 	defer p.opMu.Unlock()
 
 	h.mu.Lock()
-	toClose := p.worker
-	p.worker = nil
+	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodePathUnresolved)
+	}
+	prevFolderPath := p.folderPath
+	prevGranted := slices.Clone(p.grantedCapabilities)
+	prevEnabled := p.enabled
+	prevSnapshot := p.snapshot
 	p.folderPath = cleanedPath
 	if p.folder != nil {
 		p.folder.setPath(cleanedPath)
@@ -1221,9 +1308,22 @@ func (h *host) setFolder(params setFolderParams) (any, *protocol.Error) {
 		}
 	}
 	h.syncEntrySnapshotLocked(p, "stopped", "")
+	if err := h.saveRegistryLocked(); err != nil {
+		p.folderPath = prevFolderPath
+		if p.folder != nil {
+			p.folder.setPath(prevFolderPath)
+		}
+		p.grantedCapabilities = prevGranted
+		p.enabled = prevEnabled
+		p.snapshot = prevSnapshot
+		h.rebuildCatalogLocked()
+		h.mu.Unlock()
+		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+	}
+	toClose := p.worker
+	p.worker = nil
 	snap := p.snapshot
 	h.rebuildCatalogLocked()
-	_ = h.saveRegistryLocked()
 	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
@@ -1280,8 +1380,13 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		app := buildAppearanceEntry("local", params.SourceDir, targetDir, 1, true, manifest)
 		h.mu.Lock()
 		h.appearances = append(h.appearances, app)
+		if err := h.saveRegistryLocked(); err != nil {
+			h.appearances = slices.DeleteFunc(h.appearances, func(item *appearanceEntry) bool { return item == app })
+			h.mu.Unlock()
+			_ = os.RemoveAll(targetDir)
+			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+		}
 		snap := app.snapshot
-		_ = h.saveRegistryLocked()
 		snapshots := h.snapshotsLocked()
 		h.mu.Unlock()
 		h.emitSnapshotChanged(snapshots)
@@ -1310,9 +1415,15 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 
 	h.mu.Lock()
 	h.plugins = append(h.plugins, entry)
+	if err := h.saveRegistryLocked(); err != nil {
+		h.plugins = slices.DeleteFunc(h.plugins, func(item *pluginEntry) bool { return item == entry })
+		h.rebuildCatalogLocked()
+		h.mu.Unlock()
+		_ = os.RemoveAll(targetDir)
+		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+	}
 	snap := entry.snapshot
 	h.rebuildCatalogLocked()
-	_ = h.saveRegistryLocked()
 	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
@@ -1387,6 +1498,11 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		cleanupStaging = false
 
 		h.mu.Lock()
+		if h.findAppearanceLocked(params.PluginID) != app {
+			h.mu.Unlock()
+			return nil, wireError(protocol.CodePathUnresolved)
+		}
+		prevApp := *app
 		app.revision++
 		app.manifest = manifest
 		if params.SourceDir != "" {
@@ -1394,8 +1510,12 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		}
 		updated := buildAppearanceEntry(app.source, app.sourceDir, app.dir, app.revision, app.enabled, manifest)
 		*app = *updated
+		if err := h.saveRegistryLocked(); err != nil {
+			*app = prevApp
+			h.mu.Unlock()
+			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+		}
 		snap := app.snapshot
-		_ = h.saveRegistryLocked()
 		snapshots := h.snapshotsLocked()
 		h.mu.Unlock()
 
@@ -1412,6 +1532,10 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	defer p.opMu.Unlock()
 
 	h.mu.Lock()
+	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodePathUnresolved)
+	}
 	toClose := p.worker
 	p.worker = nil
 	h.mu.Unlock()
@@ -1461,11 +1585,14 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	h.syncEntrySnapshotLocked(p, "stopped", "")
 	snap := p.snapshot
 	h.rebuildCatalogLocked()
-	_ = h.saveRegistryLocked()
+	saveErr := h.saveRegistryLocked()
 	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
 	h.emitSnapshotChanged(snapshots)
+	if saveErr != nil {
+		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+	}
 	return snap, nil
 }
 
@@ -1487,11 +1614,29 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 	if p != nil {
 		p.opMu.Lock()
 		h.mu.Lock()
+		if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
+			h.mu.Unlock()
+			p.opMu.Unlock()
+			return nil, wireError(protocol.CodePathUnresolved)
+		}
+		prevPlugins := slices.Clone(h.plugins)
+		prevEnabled := p.enabled
+		p.enabled = false
+		p.uninstalled = true
+		h.plugins = slices.DeleteFunc(h.plugins, func(item *pluginEntry) bool { return item == p })
+		if err := h.saveRegistryLocked(); err != nil {
+			h.plugins = prevPlugins
+			p.enabled = prevEnabled
+			p.uninstalled = false
+			h.rebuildCatalogLocked()
+			h.mu.Unlock()
+			p.opMu.Unlock()
+			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+		}
 		toClose := p.worker
 		p.worker = nil
-		h.plugins = slices.DeleteFunc(h.plugins, func(item *pluginEntry) bool { return item == p })
+		p.load.Files = nil
 		h.rebuildCatalogLocked()
-		_ = h.saveRegistryLocked()
 		snapshots = h.snapshotsLocked()
 		h.mu.Unlock()
 		if toClose != nil {
@@ -1500,8 +1645,17 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		p.opMu.Unlock()
 	} else {
 		h.mu.Lock()
+		if h.findAppearanceLocked(params.PluginID) != app {
+			h.mu.Unlock()
+			return nil, wireError(protocol.CodePathUnresolved)
+		}
+		prevApps := slices.Clone(h.appearances)
 		h.appearances = slices.DeleteFunc(h.appearances, func(item *appearanceEntry) bool { return item == app })
-		_ = h.saveRegistryLocked()
+		if err := h.saveRegistryLocked(); err != nil {
+			h.appearances = prevApps
+			h.mu.Unlock()
+			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+		}
 		snapshots = h.snapshotsLocked()
 		h.mu.Unlock()
 	}
@@ -1539,7 +1693,7 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 
 	h.mu.Lock()
 	tool, ok := h.tools[call.Name]
-	if !ok || tool.plugin != plugin {
+	if !ok || tool.plugin != plugin || plugin.uninstalled || h.findFunctionalLocked(plugin.manifest.ID) != plugin {
 		h.mu.Unlock()
 		return nil, wireError(protocol.CodePluginNotEnabled)
 	}
@@ -1549,6 +1703,7 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 	confirm := tool.confirm
 	readOnly := tool.readOnly
 	schema := tool.schema
+	descriptorHash := tool.descriptor.DescriptorHash
 	workerName := tool.workerName
 	pluginID := plugin.manifest.ID
 	h.mu.Unlock()
@@ -1561,6 +1716,9 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 	}
 	if !hasAgentTools {
 		return nil, wireError(protocol.CodeCapabilityDenied)
+	}
+	if call.ExpectedDescriptorHash != "" && descriptorHash != call.ExpectedDescriptorHash {
+		return nil, failure(protocol.CodeCapabilitiesChanged, "plugin_tool_changed")
 	}
 	if confirm && !call.Approved {
 		return nil, wireError(protocol.CodeCapabilityDenied)
@@ -2057,13 +2215,25 @@ func (h *host) invokePlugin(ctx context.Context, plugin *pluginEntry, req protoc
 
 func (h *host) invokePluginLocked(ctx context.Context, plugin *pluginEntry, req protocol.PluginInvokeRequest, approved bool) (json.RawMessage, *protocol.Error) {
 	h.mu.Lock()
-	if !plugin.enabled {
+	if plugin.uninstalled || !plugin.enabled || h.findFunctionalLocked(plugin.manifest.ID) != plugin {
 		h.mu.Unlock()
 		return nil, wireError(protocol.CodePluginNotEnabled)
 	}
 	if plugin.snapshot.State == "failed" {
 		h.mu.Unlock()
 		return nil, wireError(protocol.CodePluginFailed)
+	}
+	if req.Kind == "schedule" && !slices.Contains(plugin.grantedCapabilities, "schedule") {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodeCapabilityDenied)
+	}
+	if req.Kind == "view" && !plugin.load.View {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodePluginNotEnabled)
+	}
+	if req.Kind == "context" && !slices.Contains(plugin.grantedCapabilities, "context") {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodeCapabilityDenied)
 	}
 	w := plugin.worker
 	if w == nil {

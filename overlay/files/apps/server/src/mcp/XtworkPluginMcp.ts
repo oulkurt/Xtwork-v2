@@ -582,6 +582,7 @@ export const layer = Layer.effectDiscard(
               const initialConfirm = currentTool.confirm === true;
               const initialDescription = currentTool.description;
               const initialInputSchema = currentTool.inputSchema;
+              const initialDescriptorHash = currentTool.descriptorHash;
               const invocation = Option.getOrUndefined(
                 Context.getOption(fiber.context, McpInvocationContext.McpInvocationContext),
               );
@@ -678,11 +679,14 @@ export const layer = Layer.effectDiscard(
                               const latestReadOnly = isReadOnlyPluginTool(latestTool);
                               const latestConfirm = latestTool.confirm === true;
                               const latestDescription = latestTool.description;
+                              const latestDescriptorHash = latestTool.descriptorHash;
                               if (
                                 latestReadOnly !== initialReadOnly ||
                                 latestConfirm !== initialConfirm ||
                                 latestDescription !== initialDescription ||
-                                !equalPluginValue(latestTool.inputSchema, initialInputSchema)
+                                !equalPluginValue(latestTool.inputSchema, initialInputSchema) ||
+                                (initialDescriptorHash !== undefined &&
+                                  latestDescriptorHash !== initialDescriptorHash)
                               ) {
                                 throw new Error(
                                   `Plugin tool "${currentTool.name}" changed while executing. Please re-run the tool.`,
@@ -718,6 +722,7 @@ export const layer = Layer.effectDiscard(
                                 signal,
                                 needsApproval,
                                 latestReadOnly,
+                                latestDescriptorHash ?? initialDescriptorHash,
                               );
                             },
                             catch: pluginHostError,

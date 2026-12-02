@@ -2831,3 +2831,398 @@ it("closes Round-9 UI drawer reuse races: switching A->B mid-save keeps B Save e
     await screen.unmount();
   }
 }, 25_000);
+
+it("closes Round-10 UI drawer & supervisory bar races: 4s quiet poll does not cancel delayed initial /home, switching leader clears stale squads on 503, mid-create switch preserves B item draft, and late A overview refresh does not unmount B drawer", async () => {
+  stubDesktopBridge();
+
+  let releaseDelayedHomeA: (() => void) | null = null;
+  let delayedHomeAEnteredResolve: (() => void) | null = null;
+  const delayedHomeAEntered = new Promise<void>((resolve) => {
+    delayedHomeAEnteredResolve = resolve;
+  });
+  let holdNextHomeA = true;
+  let squadsAPollCount = 0;
+
+  let failHomeB = false;
+
+  let releaseCreateItemA: (() => void) | null = null;
+  let createItemAEnteredResolve: (() => void) | null = null;
+  const createItemAEntered = new Promise<void>((resolve) => {
+    createItemAEnteredResolve = resolve;
+  });
+
+  const makeSquad = (id: string, name: string, hubLeaderId: string): SquadRecord => ({
+    id,
+    name,
+    description: "",
+    topology: "hub_only",
+    maxHops: 1,
+    sequence: 0,
+    hubLeaderId,
+    status: "active",
+    frozenItems: [],
+    members: [],
+    handoffs: [],
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const fullUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const urlObj = new URL(fullUrl, "http://localhost");
+      const path = urlObj.pathname.replace(/^\/api\/xtwork\/im\//, "");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+      if (path === "leaders") return json({ leaders: [] });
+      if (path === "leaders/leader-a/items" && method === "POST") {
+        createItemAEnteredResolve?.();
+        createItemAEnteredResolve = null;
+        await new Promise<void>((resolve) => {
+          releaseCreateItemA = resolve;
+        });
+        return json({ item: { id: "item-a-1", version: 1 } });
+      }
+      if (path.endsWith("/items")) {
+        return json({
+          items: [],
+          summary: {
+            openCount: 0,
+            inProgressCount: 0,
+            waitingUserCount: 0,
+            snoozedCount: 0,
+            doneCount: 0,
+            cancelledCount: 0,
+            owedMailCount: 0,
+          },
+        });
+      }
+      if (path.endsWith("/crews")) return json({ crews: [] });
+      if (path.endsWith("/patrols")) return json({ patrols: [], runsByPatrolId: {} });
+      if (path === "squads") {
+        const lid = urlObj.searchParams.get("leaderId") ?? "";
+        if (lid === "leader-a") {
+          squadsAPollCount += 1;
+          return json({ squads: [makeSquad("sq-r10-a", "Squad A R10", "leader-a")] });
+        }
+        return json({ squads: [] });
+      }
+      if (path === "leaders/leader-a/home") {
+        if (holdNextHomeA) {
+          holdNextHomeA = false;
+          delayedHomeAEnteredResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseDelayedHomeA = resolve;
+          });
+        }
+        return json({
+          home: {
+            leaderId: "leader-a",
+            rootDir: "/tmp/a",
+            navigatorManifest: "# A",
+            soul: "# SOUL A Delayed",
+            soulSha256: "sa-r10",
+            crew: "# CREW A",
+            crewSha256: "ca-r10",
+            privateMemory: "# MEM A",
+            privateMemorySha256: "ma-r10",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      if (path === "leaders/leader-b/home") {
+        if (failHomeB) {
+          return json({ error: "B Home 503" }, 503);
+        }
+        return json({
+          home: {
+            leaderId: "leader-b",
+            rootDir: "/tmp/b",
+            navigatorManifest: "# B",
+            soul: "# SOUL B",
+            soulSha256: "sb-r10",
+            crew: "# CREW B",
+            crewSha256: "cb-r10",
+            privateMemory: "# MEM B",
+            privateMemorySha256: "mb-r10",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      return json({});
+    }),
+  );
+
+  await page.viewport(900, 640);
+  const screen = await render(
+    <NavigatorWorkbenchDrawer
+      open={true}
+      leaderId="leader-a"
+      leaderName="Leader A"
+      projects={[{ id: "proj-1", title: "Core App" }]}
+      isEn={true}
+      onClose={() => {}}
+    />,
+    { router: "/" },
+  );
+  try {
+    await delayedHomeAEntered;
+    await page.getByTestId("workbench-tab-squads").click();
+    await vi.waitFor(
+      () => {
+        expect(squadsAPollCount).toBeGreaterThanOrEqual(2);
+      },
+      { timeout: 8_000 },
+    );
+    releaseDelayedHomeA?.();
+    await page.getByTestId("workbench-tab-home").click();
+    await expect.element(page.getByTestId("workbench-home-soul-input")).toHaveValue("# SOUL A Delayed");
+    await expect.element(page.getByText("Loading...")).not.toBeInTheDocument();
+
+    failHomeB = true;
+    await screen.rerender(
+      <NavigatorWorkbenchDrawer
+        open={true}
+        leaderId="leader-b"
+        leaderName="Leader B"
+        projects={[{ id: "proj-1", title: "Core App" }]}
+        isEn={true}
+        onClose={() => {}}
+      />,
+    );
+    await page.getByTestId("workbench-tab-squads").click();
+    await expect.element(page.getByText("Squad A R10")).not.toBeInTheDocument();
+
+    failHomeB = false;
+    await screen.rerender(
+      <NavigatorWorkbenchDrawer
+        open={true}
+        leaderId="leader-a"
+        leaderName="Leader A"
+        projects={[{ id: "proj-1", title: "Core App" }]}
+        isEn={true}
+        onClose={() => {}}
+      />,
+    );
+    await page.getByTestId("workbench-tab-items").click();
+    await page.getByTestId("workbench-item-title-input").fill("Item For A");
+    await page.getByTestId("workbench-item-done-means-input").fill("Done For A");
+    await page.getByTestId("workbench-item-create-btn").click();
+    await createItemAEntered;
+
+    await screen.rerender(
+      <NavigatorWorkbenchDrawer
+        open={true}
+        leaderId="leader-b"
+        leaderName="Leader B"
+        projects={[{ id: "proj-1", title: "Core App" }]}
+        isEn={true}
+        onClose={() => {}}
+      />,
+    );
+    await page.getByTestId("workbench-item-title-input").fill("Draft For B");
+    await page.getByTestId("workbench-item-done-means-input").fill("Done For B");
+    releaseCreateItemA?.();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await expect.element(page.getByTestId("workbench-item-title-input")).toHaveValue("Draft For B");
+    await expect.element(page.getByTestId("workbench-item-done-means-input")).toHaveValue("Done For B");
+  } finally {
+    await screen.unmount();
+  }
+
+  const threadA = "xtwork-leader-r10-bar-a";
+  const threadB = "xtwork-leader-r10-bar-b";
+  let overviewACalls = 0;
+  let releaseLateOverviewA: (() => void) | null = null;
+  let lateOverviewAEnteredResolve: (() => void) | null = null;
+  const lateOverviewAEntered = new Promise<void>((resolve) => {
+    lateOverviewAEnteredResolve = resolve;
+  });
+
+  const makeBarLeader = (id: string, name: string, pinnedThreadId: string): LeaderOverview["leader"] => ({
+    id,
+    name,
+    role: `# ${name}`,
+    avatar: "bot:v1:prism:#2563eb",
+    status: "active",
+    pinnedThreadId,
+    awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+    dispatchProjectIds: ["proj-1"],
+    capabilityTier: "scoped_dispatch",
+    imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+    pluginToolPolicy: { mode: "none" },
+    isDefault: id === "leader-bar-a",
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  const leaderBarA = makeBarLeader("leader-bar-a", "Bar Leader A", threadA);
+  const leaderBarB = makeBarLeader("leader-bar-b", "Bar Leader B", threadB);
+
+  const makeOverviewPayload = (leader: LeaderOverview["leader"]) => ({
+    leader,
+    bindings: [],
+    connections: [],
+    pausedPending: [],
+    needsYou: {
+      snapshotSequence: 1,
+      needsYouCount: 0,
+      runningCount: 0,
+      completedCount: 0,
+      failedCount: 0,
+      pendingApprovalCount: 0,
+      threads: [],
+    },
+    approvals: [],
+    pluginApprovals: [],
+    inquiries: [],
+    crewBudget: {
+      activeGlobal: 0,
+      maxGlobal: 2,
+      maxPerProject: 1,
+      activeByProject: {},
+      activeCrewIds: [],
+      queuedCount: 0,
+    },
+    patrolsSummary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 },
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const fullUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const urlObj = new URL(fullUrl, "http://localhost");
+      const path = urlObj.pathname.replace(/^\/api\/xtwork\/im\//, "");
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+      if (path === "navigator/catalog") return json(sampleCatalog);
+      if (path === "leaders") {
+        return json({
+          leaders: [leaderBarA, leaderBarB].map((leader) => ({
+            leader,
+            bindings: [],
+            connections: [],
+            needsYouCount: 0,
+            runningCount: 0,
+            pendingApprovalCount: 0,
+            pausedPendingCount: 0,
+            pendingInquiryCount: 0,
+          })),
+        });
+      }
+      if (path === "leaders/leader-bar-a/overview") {
+        overviewACalls += 1;
+        if (overviewACalls === 2) {
+          lateOverviewAEnteredResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseLateOverviewA = resolve;
+          });
+        }
+        return json(makeOverviewPayload(leaderBarA));
+      }
+      if (path === "leaders/leader-bar-b/overview") {
+        return json(makeOverviewPayload(leaderBarB));
+      }
+      if (path.endsWith("/items")) {
+        return json({
+          items: [],
+          summary: {
+            openCount: 0,
+            inProgressCount: 0,
+            waitingUserCount: 0,
+            snoozedCount: 0,
+            doneCount: 0,
+            cancelledCount: 0,
+            owedMailCount: 0,
+          },
+        });
+      }
+      if (path.endsWith("/crews")) return json({ crews: [] });
+      if (path.endsWith("/patrols")) return json({ patrols: [], runsByPatrolId: {} });
+      if (path === "squads") return json({ squads: [] });
+      if (path === "leaders/leader-bar-a/home") {
+        return json({
+          home: {
+            leaderId: "leader-bar-a",
+            rootDir: "/tmp/bar-a",
+            navigatorManifest: "# Bar A",
+            soul: "# Bar A SOUL",
+            soulSha256: "ba-1",
+            crew: "# Bar A CREW",
+            crewSha256: "ba-c1",
+            privateMemory: "# Bar A MEM",
+            privateMemorySha256: "ba-m1",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      if (path === "leaders/leader-bar-b/home") {
+        return json({
+          home: {
+            leaderId: "leader-bar-b",
+            rootDir: "/tmp/bar-b",
+            navigatorManifest: "# Bar B",
+            soul: "# Bar B SOUL",
+            soulSha256: "bb-1",
+            crew: "# Bar B CREW",
+            crewSha256: "bb-c1",
+            privateMemory: "# Bar B MEM",
+            privateMemorySha256: "bb-m1",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      if (path === "leaders/leader-bar-a/home/write") {
+        return json({ status: "written", sha256: "ba-2" });
+      }
+      return json({});
+    }),
+  );
+
+  const barScreen = await render(
+    <LeaderSupervisoryBar
+      threadId={threadA}
+      environmentId={EnvironmentId.make("local")}
+      availableProjects={[{ id: "proj-1", title: "Core App" }]}
+    />,
+    { router: "/" },
+  );
+  try {
+    await page.getByTestId("leader-workbench-button").click();
+    await page.getByTestId("workbench-tab-home").click();
+    await page.getByTestId("workbench-home-soul-input").fill("# Bar A Updated");
+    await page.getByTestId("workbench-home-save-soul").click();
+    await lateOverviewAEntered;
+
+    await barScreen.rerender(
+      <LeaderSupervisoryBar
+        threadId={threadB}
+        environmentId={EnvironmentId.make("local")}
+        availableProjects={[{ id: "proj-1", title: "Core App" }]}
+      />,
+    );
+    await expect.element(page.getByText("Bar Leader B")).toBeVisible();
+    await page.getByTestId("leader-workbench-button").click();
+    await page.getByTestId("workbench-tab-home").click();
+    await expect.element(page.getByTestId("workbench-home-soul-input")).toHaveValue("# Bar B SOUL");
+    await page.getByTestId("workbench-home-soul-input").fill("# Bar B Draft Keep");
+
+    releaseLateOverviewA?.();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await expect.element(page.getByTestId("navigator-workbench-drawer")).toBeVisible();
+    await expect.element(page.getByTestId("workbench-home-soul-input")).toHaveValue("# Bar B Draft Keep");
+  } finally {
+    await barScreen.unmount();
+  }
+}, 25_000);

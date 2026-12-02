@@ -583,10 +583,19 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
 
   const getSlotBudget = Effect.fnUntraced(function* (nowMs = Date.now()) {
     const snapshotByThread = yield* loadSnapshotMap();
+    const getThreadShellForArbiter =
+      deps.projection && typeof deps.projection.getThreadShell === "function"
+        ? (tid: ThreadId) =>
+            deps.projection!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
+        : deps.orchestrator && typeof deps.orchestrator.getThreadShell === "function"
+          ? (tid: ThreadId) =>
+              deps.orchestrator!.getThreadShell(tid).pipe(Effect.orElseSucceed(() => null))
+          : undefined;
     return yield* slotArbiter.getBudgetView({
       nowMs,
       snapshotByThread,
       hasProjection: deps.projection !== undefined,
+      ...(getThreadShellForArbiter ? { getThreadShell: getThreadShellForArbiter } : {}),
     });
   });
 
@@ -1056,11 +1065,12 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
             Effect.gen(function* () {
               const { snapshotByThread, snapshotFailed } = yield* loadSnapshotWithStatus();
               const snapshotFetchedAt = Date.now();
-              const activeRows = yield* sql<CrewRow>`
+              const activeRows = yield* sql<CrewRow & { readonly dispatchedRunId: string | null }>`
                 SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
                   project_id AS "projectId", parent_thread_id AS "parentThreadId", parent_run_id AS "parentRunId",
                   client_request_id AS "clientRequestId", title, prompt, state, approval_grant AS "approvalGrant",
                   lease_epoch AS "leaseEpoch", lease_expires_at AS "leaseExpiresAt",
+                  dispatched_run_id AS "dispatchedRunId",
                   auto_coding_used AS "autoCodingUsed", terminal_outcome AS "terminalOutcome",
                   digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
                   created_at AS "createdAt", updated_at AS "updatedAt"
@@ -1333,6 +1343,20 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                     nowMs,
                   });
                 }
+              } else if (
+                !snapThread &&
+                !deps.orchestrator &&
+                raw.dispatchedRunId === null &&
+                crew.leaseExpiresAt === null &&
+                nowMs - crew.updatedAt >= 90_000
+              ) {
+                yield* recordCrewTerminal({
+                  crew,
+                  nextState: "failed",
+                  outcome: "Crew 执行器不可用且无运行记录，90s 超时自动释放槽位",
+                  lastError: "Legacy Crew run has no dispatchedRunId while orchestrator is unavailable.",
+                  nowMs,
+                });
               }
             }
 

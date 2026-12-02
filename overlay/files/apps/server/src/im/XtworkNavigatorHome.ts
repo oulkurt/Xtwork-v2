@@ -219,7 +219,7 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
 }
 
 export function normalizeMemoryGuardPathKey(relativePath: string): string {
-  const normalized = relativePath.replace(/\\/gu, "/");
+  const normalized = relativePath.replace(/\\/gu, "/").normalize("NFC");
   return process.platform === "darwin" || process.platform === "win32"
     ? normalized.toLowerCase()
     : normalized;
@@ -1275,6 +1275,7 @@ export async function syncLeaderSoulFilesAndDb(input: {
   readonly leaderId: string;
   readonly content: string;
   readonly extraPatch?: Omit<Parameters<LeaderStore["updateLeader"]>[1], "role"> | undefined;
+  readonly mode?: "update" | "import" | undefined;
 }): Promise<
   | {
       readonly ok: true;
@@ -1314,11 +1315,13 @@ export async function syncLeaderSoulFilesAndDb(input: {
           message: readErr instanceof Error ? readErr.message : String(readErr),
         };
       }
+      let journalMode: "update" | "import" = input.mode ?? "update";
       if (existingRaw !== undefined) {
         let existingParsed:
           | {
               readonly leaderId?: unknown;
               readonly nextRole?: unknown;
+              readonly mode?: unknown;
               readonly prevSoulExists?: unknown;
               readonly prevSoulContent?: unknown;
               readonly prevRoleExists?: unknown;
@@ -1357,6 +1360,9 @@ export async function syncLeaderSoulFilesAndDb(input: {
             roleContent: existingDbLeader.role,
           };
         } else {
+          if (existingParsed.mode === "import") {
+            journalMode = "import";
+          }
           prev = {
             soulExists: existingParsed.prevSoulExists === true,
             soulContent: typeof existingParsed.prevSoulContent === "string" ? existingParsed.prevSoulContent : null,
@@ -1368,6 +1374,7 @@ export async function syncLeaderSoulFilesAndDb(input: {
       const serializedJournal = JSON.stringify({
         leaderId: input.leaderId,
         nextRole: input.content,
+        mode: journalMode,
         prevSoulExists: prev.soulExists,
         prevSoulContent: prev.soulContent,
         prevRoleExists: prev.roleExists,
@@ -1483,6 +1490,7 @@ export async function reconcilePendingRoleSync(input: {
       | {
           readonly leaderId?: unknown;
           readonly nextRole?: unknown;
+          readonly mode?: unknown;
           readonly prevSoulExists?: unknown;
           readonly prevSoulContent?: unknown;
           readonly prevRoleExists?: unknown;
@@ -1492,12 +1500,10 @@ export async function reconcilePendingRoleSync(input: {
     try {
       parsed = JSON.parse(raw) as typeof parsed;
     } catch {
-      await rm(journalPath, { force: true }).catch(() => undefined);
-      return { reconciled: false };
+      throw new Error("Role sync journal is malformed and cannot be automatically recovered.");
     }
     if (!parsed || parsed.leaderId !== input.leaderId || typeof parsed.nextRole !== "string") {
-      await rm(journalPath, { force: true }).catch(() => undefined);
-      return { reconciled: false };
+      throw new Error("Role sync journal is invalid for this leader and cannot be automatically recovered.");
     }
     const dbLeader = await Effect.runPromise(input.leaders.getLeader(input.leaderId));
     const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
@@ -1522,10 +1528,11 @@ export async function reconcilePendingRoleSync(input: {
     } else {
       const prevSoul = typeof parsed.prevSoulContent === "string" ? parsed.prevSoulContent : null;
       const prevRole = typeof parsed.prevRoleContent === "string" ? parsed.prevRoleContent : null;
+      const restorePrevImportOnEmptyDb = parsed.mode === "import" && dbLeader.role === "";
       const bothPrevMatchDb =
         (parsed.prevSoulExists === true ? prevSoul === dbLeader.role : dbLeader.role === "") &&
         (parsed.prevRoleExists === true ? prevRole === dbLeader.role : dbLeader.role === "");
-      if (bothPrevMatchDb) {
+      if (restorePrevImportOnEmptyDb || bothPrevMatchDb) {
         await input.home.restoreSoulFiles(
           input.leaderId,
           {
