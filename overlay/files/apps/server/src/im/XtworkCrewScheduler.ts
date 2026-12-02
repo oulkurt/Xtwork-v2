@@ -645,8 +645,17 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     }
   });
 
+  const hasRunRecordReader =
+    deps.orchestrator !== undefined ||
+    typeof deps.projection?.getThreadRecords === "function";
+
+  const readThreadRuns = (threadId: ThreadId) =>
+    deps.orchestrator
+      ? deps.orchestrator.getThreadRecords(threadId, ["runs"]).pipe(Effect.result)
+      : deps.projection!.getThreadRecords(threadId, ["runs"]).pipe(Effect.result);
+
   const flushPendingInterrupts = Effect.fnUntraced(function* () {
-    if (!deps.orchestrator) return;
+    if (!hasRunRecordReader) return;
     const pendingRows = yield* sql<{
       readonly crewId: string;
       readonly threadId: string;
@@ -662,15 +671,13 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       WHERE interrupt_pending = 1
     `;
     for (const row of pendingRows) {
-      const runsRes = yield* deps.orchestrator
-        .getThreadRecords(ThreadId.make(row.threadId), ["runs"])
-        .pipe(Effect.result);
+      const runsRes = yield* readThreadRuns(ThreadId.make(row.threadId));
       if (runsRes._tag === "Failure") {
         if (isThreadNotFoundError(runsRes.failure)) {
           yield* sql`
             UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
           `;
-        } else if (row.dispatchedRunId) {
+        } else if (row.dispatchedRunId && deps.orchestrator) {
           const attempt = yield* cancelOrInterruptOrchestratorRun({
             orchestrator: deps.orchestrator,
             threadId: row.threadId,
@@ -694,6 +701,9 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         yield* sql`
           UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
         `;
+        continue;
+      }
+      if (!deps.orchestrator) {
         continue;
       }
       let anyRejected = false;
@@ -1160,10 +1170,8 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                   if (inFlightLaunches.has(`${crew.crewId}:${crew.leaseEpoch}`)) {
                     continue;
                   }
-                  if (deps.orchestrator) {
-                    const recordsRes = yield* deps.orchestrator
-                      .getThreadRecords(ThreadId.make(crew.threadId), ["runs"])
-                      .pipe(Effect.result);
+                  if (hasRunRecordReader) {
+                    const recordsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
                     if (recordsRes._tag === "Success") {
                       const activeRun = recordsRes.success.runs.find((r) =>
                         ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
@@ -1255,10 +1263,8 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
               if (snapThread && !isSnapshotThreadActive(snapThread)) {
                 const rawStatus = snapThread.activityRunStatus ?? snapThread.status;
                 let terminalStatus: string = livePhase === "failed" ? "failed" : rawStatus;
-                if (terminalStatus !== "completed" && terminalStatus !== "failed" && deps.orchestrator) {
-                  const runsRes = yield* deps.orchestrator
-                    .getThreadRecords(ThreadId.make(crew.threadId), ["runs"])
-                    .pipe(Effect.result);
+                if (terminalStatus !== "completed" && terminalStatus !== "failed" && hasRunRecordReader) {
+                  const runsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
                   if (runsRes._tag === "Success") {
                     const hasLiveRun = runsRes.success.runs.some((r) =>
                       ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
@@ -1295,10 +1301,8 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                 });
                 continue;
               }
-              if (!snapThread && deps.orchestrator) {
-                const recordsRes = yield* deps.orchestrator
-                  .getThreadRecords(ThreadId.make(crew.threadId), ["runs"])
-                  .pipe(Effect.result);
+              if (!snapThread && hasRunRecordReader) {
+                const recordsRes = yield* readThreadRuns(ThreadId.make(crew.threadId));
                 if (recordsRes._tag === "Success") {
                   const runs = recordsRes.success.runs;
                   const activeRun = runs.findLast((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
@@ -1345,7 +1349,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                 }
               } else if (
                 !snapThread &&
-                !deps.orchestrator &&
+                !hasRunRecordReader &&
                 raw.dispatchedRunId === null &&
                 crew.leaseExpiresAt === null &&
                 nowMs - crew.updatedAt >= 90_000

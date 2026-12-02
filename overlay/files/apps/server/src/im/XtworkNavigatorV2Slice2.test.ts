@@ -3920,21 +3920,23 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           yield* Effect.promise(() => writeFile(join(defDir, "SOUL.md"), realImportSoul, "utf8"));
           yield* Effect.promise(() => writeFile(join(defDir, "ROLE.md"), realImportOldRole, "utf8"));
 
-          const crashingStartupLeaders: typeof leaders = {
-            ...leaders,
-            updateLeader: () =>
-              Effect.promise(() => chmod(defDir, 0o500)).pipe(
-                Effect.flatMap(() => Effect.fail(imError("simulated startup crash before db commit"))),
-              ) as unknown as ReturnType<typeof leaders.updateLeader>,
-          };
-          yield* reconcileAndBootstrapLeaderRoles({ home, leaders: crashingStartupLeaders });
-          yield* Effect.promise(() => chmod(defDir, 0o700));
-          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(true);
-          const writtenJournalRaw = yield* Effect.promise(() =>
-            readFile(join(defDir, ".xtwork-role-sync.json"), "utf8"),
-          );
-          expect((JSON.parse(writtenJournalRaw) as { readonly mode?: string }).mode).toBe("import");
-          expect((yield* leaders.getLeader(defLeader.id))?.role).toBe("");
+          if (process.platform !== "win32") {
+            const crashingStartupLeaders: typeof leaders = {
+              ...leaders,
+              updateLeader: () =>
+                Effect.promise(() => chmod(defDir, 0o500)).pipe(
+                  Effect.flatMap(() => Effect.fail(imError("simulated startup crash before db commit"))),
+                ) as unknown as ReturnType<typeof leaders.updateLeader>,
+            };
+            yield* reconcileAndBootstrapLeaderRoles({ home, leaders: crashingStartupLeaders });
+            yield* Effect.promise(() => chmod(defDir, 0o700));
+            expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(true);
+            const writtenJournalRaw = yield* Effect.promise(() =>
+              readFile(join(defDir, ".xtwork-role-sync.json"), "utf8"),
+            );
+            expect((JSON.parse(writtenJournalRaw) as { readonly mode?: string }).mode).toBe("import");
+            expect((yield* leaders.getLeader(defLeader.id))?.role).toBe("");
+          }
 
           yield* reconcileAndBootstrapLeaderRoles({ home, leaders });
           expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(false);
@@ -4335,6 +4337,64 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
             idempotencyKey: `memory_guard:${defLeader.id}:private/memory/ς.md:shaS1:shaS2`,
           });
           expect(sigmaFinal.id).not.toBe(sigmaUpper.id);
+
+          expect(isValidMarkdownName(`${"कि".repeat(43)}.md`)).toBe(false);
+          expect(isValidMarkdownName(`${"कि".repeat(42)}.md`)).toBe(true);
+
+          yield* sql`
+            INSERT INTO xtwork_navigator_inquiries (
+              id, leader_id, thread_id, run_id, kind, status, title, summary,
+              payload_json, payload_hash, result_json, idempotency_key, item_id,
+              created_at, updated_at, decided_at
+            ) VALUES (
+              'inq-r14-dup-1', ${defLeader.id}, 'xtwork-leader-r14-win', NULL,
+              'memory_guard', 'pending', 'Confirm ςᾀ.md', 'First pre-upgrade alias',
+              ${JSON.stringify({
+                scope: "private",
+                note: "ςᾀ.md",
+                relativePath: "private/memory/ςᾀ.md",
+                previousSha256: "shaDup1",
+                nextSha256: "shaDup2",
+                proposedText: "dup1",
+              })},
+              'hash-r14-dup-1', NULL,
+              ${`memory_guard:${defLeader.id}:PRIVATE/MEMORY/Σᾀ.MD:shaDup1:shaDup2`},
+              NULL, ${nowWin + 1}, ${nowWin + 1}, NULL
+            ), (
+              'inq-r14-dup-2', ${defLeader.id}, 'xtwork-leader-r14-win', NULL,
+              'memory_guard', 'pending', 'Confirm ςᾈ.md', 'Second pre-upgrade alias holding stale Σᾈ key',
+              ${JSON.stringify({
+                scope: "private",
+                note: "ςᾈ.md",
+                relativePath: "private/memory/ςᾈ.md",
+                previousSha256: "shaDup1",
+                nextSha256: "shaDup2",
+                proposedText: "dup2",
+              })},
+              'hash-r14-dup-2', NULL,
+              ${`memory_guard:${defLeader.id}:PRIVATE/MEMORY/Σᾈ.MD:shaDup1:shaDup2`},
+              NULL, ${nowWin + 2}, ${nowWin + 2}, NULL
+            )
+          `;
+          const winInquiriesR14 = yield* makeNavigatorInquiriesStore({ platform: "win32" });
+          const distinctSigmaAlpha = yield* winInquiriesR14.createInquiry({
+            leaderId: defLeader.id,
+            threadId: "xtwork-leader-r14-win",
+            kind: "memory_guard",
+            title: "Confirm Σᾈ.md",
+            summary: "Distinct uppercase sigma note must not hit UNIQUE constraint",
+            payload: {
+              scope: "private",
+              note: "Σᾈ.md",
+              relativePath: "private/memory/Σᾈ.md",
+              previousSha256: "shaDup1",
+              nextSha256: "shaDup2",
+              proposedText: "distinct",
+            },
+            idempotencyKey: `memory_guard:${defLeader.id}:private/memory/Σᾈ.md:shaDup1:shaDup2`,
+          });
+          expect(distinctSigmaAlpha.id).not.toBe("inq-r14-dup-1");
+          expect(distinctSigmaAlpha.id).not.toBe("inq-r14-dup-2");
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
       );
     } finally {

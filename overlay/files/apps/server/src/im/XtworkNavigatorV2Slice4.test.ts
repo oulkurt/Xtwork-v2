@@ -4845,6 +4845,94 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
         `;
         yield* minimalSnapshotSquads.reconcileHandoffs();
         expect((yield* minimalSnapshotSquads.getHandoff("sqh-r13-snap-mismatch"))?.state).toBe("running");
+
+        yield* sql`DELETE FROM xtwork_squad_handoffs WHERE handoff_id = 'sqh-r13-snap-mismatch'`;
+        const r14RunsByThread = new Map<
+          string,
+          Array<{ readonly id: RunId; status: string; readonly userMessageId?: string }>
+        >([
+          [
+            "xtwork-leader-r12-peer",
+            [{ id: RunId.make("run-r14-cancel"), status: "running", userMessageId: "squad-msg:sqh-r14-int:e1" }],
+          ],
+          [
+            "thread-r14-crew-missing-snap",
+            [{ id: RunId.make("run-r14-crew-done"), status: "completed" }],
+          ],
+        ]);
+        const r14Projection = {
+          getAgentAwarenessSnapshot: () =>
+            Effect.succeed({
+              snapshotSequence: 3,
+              threads: [],
+            }),
+          getThreadShell: (tid: ThreadId) =>
+            Effect.succeed(
+              tid === ThreadId.make("xtwork-leader-r12-peer")
+                ? { id: tid, projectId: ProjectId.make("proj-r12") }
+                : null,
+            ),
+          getThreadRecords: (tid: ThreadId) =>
+            Effect.succeed({
+              runs: r14RunsByThread.get(tid as string) ?? [],
+            }),
+        } as unknown as ProjectionStoreV2["Service"];
+        const r14CrewScheduler = yield* makeCrewScheduler({
+          leaders,
+          items,
+          inquiries,
+          projection: r14Projection,
+        });
+        const r14Squads = yield* makeSquadStore({
+          leaders,
+          items,
+          inquiries,
+          crewScheduler: r14CrewScheduler,
+          projection: r14Projection,
+        });
+        yield* sql`
+          INSERT INTO xtwork_squad_handoffs (
+            handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+            parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+            title, message, requested_action, escalation_reasons_json, inquiry_id,
+            approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+            interrupt_thread_id, interrupt_pending,
+            lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+          ) VALUES (
+            'sqh-r14-int', ${sq.id}, 3, ${hub.id}, ${peer.id},
+            NULL, 1, NULL, 'proj-r12', 'proj-r12',
+            'Cancelled Pending Interrupt', 'Body', 'consult', '[]', NULL,
+            'attenuated', NULL, 'cancelled', 'xtwork-leader-r12-peer', 'run-r14-cancel',
+            'xtwork-leader-r12-peer', 1,
+            1, NULL, '已取消', NULL, ${now - 10_000}, ${now - 10_000}
+          )
+        `;
+        yield* r14Squads.reconcileHandoffs();
+        expect((yield* r14Squads.getActiveSlotUsage()).activeCount).toBe(1);
+        const archiveWhileRunning = yield* r14Squads.archiveSquad(sq.id).pipe(Effect.result);
+        expect(archiveWhileRunning._tag).toBe("Failure");
+
+        r14RunsByThread.get("xtwork-leader-r12-peer")![0]!.status = "cancelled";
+        yield* r14Squads.reconcileHandoffs();
+        expect((yield* r14Squads.getActiveSlotUsage()).activeCount).toBe(0);
+        const archivedAfterTerminal = yield* r14Squads.archiveSquad(sq.id);
+        expect(archivedAfterTerminal.status).toBe("archived");
+
+        yield* sql`
+          INSERT INTO xtwork_crew_runs (
+            crew_id, leader_id, thread_id, project_id, parent_thread_id, client_request_id,
+            item_id, title, prompt, approval_grant, state, dispatched_run_id,
+            lease_epoch, lease_expires_at, interrupt_pending, digest_state, created_at, updated_at
+          ) VALUES (
+            'crew-r14-proj-settle', ${peer.id}, 'thread-r14-crew-missing-snap', 'proj-r12',
+            'xtwork-leader-r12-peer', 'req-r14-crew-missing-snap',
+            NULL, 'Crew Missing Snapshot', 'Prompt', 'scoped_whitelist', 'running',
+            'run-r14-crew-done', 1, NULL, 0, 'none', ${now - 10_000}, ${now - 10_000}
+          )
+        `;
+        yield* r14CrewScheduler.reconcileCrewRuns();
+        expect((yield* r14CrewScheduler.getCrew("crew-r14-proj-settle"))?.state).toBe("completed");
+        expect((yield* r14CrewScheduler.getSlotBudget()).activeGlobal).toBe(0);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });

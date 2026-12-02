@@ -485,9 +485,20 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* (
     SELECT id, leader_id AS "leaderId", payload_json AS "payloadJson", idempotency_key AS "idempotencyKey"
     FROM xtwork_navigator_inquiries
     WHERE kind = 'memory_guard' AND status = 'pending' AND idempotency_key IS NOT NULL
+    ORDER BY created_at ASC, id ASC
   `;
+  const bootPlan: Array<{
+    readonly id: string;
+    readonly currentKey: string;
+    readonly nextKey: string | null;
+  }> = [];
+  const seenBootKeys = new Set<string>();
   for (const row of pendingMemoryGuardsOnBoot) {
-    if (!row.idempotencyKey || !row.idempotencyKey.startsWith("memory_guard:")) continue;
+    if (!row.idempotencyKey) continue;
+    if (!row.idempotencyKey.startsWith("memory_guard:")) {
+      seenBootKeys.add(row.idempotencyKey);
+      continue;
+    }
     const parsedPayload = parseJsonSafe(row.payloadJson);
     const rebuiltKey = canonicalMemoryGuardMatchKey(
       row.leaderId,
@@ -495,13 +506,34 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* (
       row.idempotencyKey,
       platform,
     );
-    if (rebuiltKey !== row.idempotencyKey) {
-      yield* sql`
-        UPDATE xtwork_navigator_inquiries
-        SET idempotency_key = ${rebuiltKey}
-        WHERE id = ${row.id} AND status = 'pending'
-      `.pipe(Effect.ignore);
+    const targetKey = seenBootKeys.has(rebuiltKey) ? null : rebuiltKey;
+    if (targetKey !== null) {
+      seenBootKeys.add(targetKey);
     }
+    if (targetKey !== row.idempotencyKey) {
+      bootPlan.push({ id: row.id, currentKey: row.idempotencyKey, nextKey: targetKey });
+    }
+  }
+  if (bootPlan.length > 0) {
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        for (const item of bootPlan) {
+          yield* sql`
+            UPDATE xtwork_navigator_inquiries
+            SET idempotency_key = NULL
+            WHERE id = ${item.id} AND status = 'pending'
+          `;
+        }
+        for (const item of bootPlan) {
+          if (item.nextKey === null) continue;
+          yield* sql`
+            UPDATE xtwork_navigator_inquiries
+            SET idempotency_key = ${item.nextKey}
+            WHERE id = ${item.id} AND status = 'pending'
+          `;
+        }
+      }),
+    );
   }
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_home_write_journal (
     inquiry_id TEXT PRIMARY KEY,

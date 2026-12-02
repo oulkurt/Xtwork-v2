@@ -254,9 +254,6 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 	if result.API == 1 {
 		result.Kind = "functional"
 	}
-	if isReservedPluginID(result.ID) {
-		problems.add("plugin.json", "/id", fmt.Sprintf("Plugin id %q is reserved.", result.ID))
-	}
 	if result.Worker != "" && requireFile(files, result.Worker) != nil {
 		problems.add("plugin.json", "/worker", "Worker file is missing or invalid.")
 	}
@@ -311,15 +308,6 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 		return Manifest{}, err
 	}
 	return result, nil
-}
-
-func isReservedPluginID(id string) bool {
-	switch id {
-	case "installed", "registry", "audit", "tmp", "cache":
-		return true
-	default:
-		return false
-	}
 }
 
 func isBuiltinContextKind(kind string) bool {

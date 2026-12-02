@@ -289,7 +289,7 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 		return nil, err
 	}
 	installedDir := filepath.Join(dataDir, "installed")
-	cleanupStagingDirs(installedDir)
+	cleanupStagingDirs(installedDir, dataDir, reg)
 
 	scheduleInterval := opts.scheduleInterval
 	if scheduleInterval <= 0 {
@@ -877,54 +877,60 @@ func (h *host) runSchedules(ctx context.Context) {
 	h.mu.Unlock()
 
 	now := h.now()
+	var wg sync.WaitGroup
 	for _, p := range candidates {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		p.opMu.Lock()
-		h.mu.Lock()
-		eligible := !p.uninstalled &&
-			h.findFunctionalLocked(p.manifest.ID) == p &&
-			p.enabled &&
-			p.snapshot.State != "failed" &&
-			p.schedule != nil &&
-			slices.Contains(p.grantedCapabilities, "schedule")
-		pluginID := p.manifest.ID
-		sched := p.schedule
-		h.mu.Unlock()
-		if !eligible {
-			p.opMu.Unlock()
+		if !p.opMu.TryLock() {
 			continue
 		}
-		due := sched.takeDue(now, h.loc)
-		for _, item := range due {
-			if ctx.Err() != nil {
-				p.opMu.Unlock()
+		wg.Add(1)
+		go func(entry *pluginEntry) {
+			defer wg.Done()
+			defer entry.opMu.Unlock()
+			h.mu.Lock()
+			eligible := !entry.uninstalled &&
+				h.findFunctionalLocked(entry.manifest.ID) == entry &&
+				entry.enabled &&
+				entry.snapshot.State != "failed" &&
+				entry.schedule != nil &&
+				slices.Contains(entry.grantedCapabilities, "schedule")
+			pluginID := entry.manifest.ID
+			sched := entry.schedule
+			h.mu.Unlock()
+			if !eligible {
 				return
 			}
-			input := item.Payload
-			if len(input) == 0 {
-				input = json.RawMessage("null")
+			due := sched.takeDue(now, h.loc)
+			for _, item := range due {
+				if ctx.Err() != nil {
+					return
+				}
+				input := item.Payload
+				if len(input) == 0 {
+					input = json.RawMessage("null")
+				}
+				_, perr := h.invokePluginLocked(ctx, entry, protocol.PluginInvokeRequest{
+					Kind:  "schedule",
+					Name:  item.ID,
+					Input: input,
+				}, false)
+				rec := auditRecord{
+					TS:       h.now().UTC().Format(time.RFC3339Nano),
+					PluginID: pluginID,
+					Kind:     "schedule",
+					Name:     item.ID,
+					OK:       perr == nil,
+				}
+				if perr != nil {
+					rec.Error = string(perr.Code)
+				}
+				h.audit.record(rec)
 			}
-			_, perr := h.invokePluginLocked(ctx, p, protocol.PluginInvokeRequest{
-				Kind:  "schedule",
-				Name:  item.ID,
-				Input: input,
-			}, false)
-			rec := auditRecord{
-				TS:       h.now().UTC().Format(time.RFC3339Nano),
-				PluginID: pluginID,
-				Kind:     "schedule",
-				Name:     item.ID,
-				OK:       perr == nil,
-			}
-			if perr != nil {
-				rec.Error = string(perr.Code)
-			}
-			h.audit.record(rec)
-		}
-		p.opMu.Unlock()
+		}(p)
 	}
+	wg.Wait()
 }
 
 func (h *host) idleLoop() {
@@ -1423,6 +1429,9 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		}
 	}()
 
+	if manifest.ID == "installed" {
+		return nil, diagnosticWireError(errors.New("plugin id \"installed\" is reserved"))
+	}
 	if manifest.Kind != "appearance" {
 		for _, capName := range manifest.Capabilities {
 			if !supportedCapability(capName) {
@@ -1776,31 +1785,61 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 	h.mu.Unlock()
 
 	installDir := filepath.Join(h.installedDir, params.PluginID)
-	deletePluginData := func() {
-		if !params.DeleteData {
-			return
+	pluginDataDir := filepath.Clean(filepath.Join(h.dataDir, params.PluginID))
+	isReservedDataAlias := pluginDataDir == filepath.Clean(h.installedDir) || pluginDataDir == filepath.Clean(h.dataDir)
+	stagePluginDataRemove := func() (*directoryRemove, error) {
+		if !params.DeleteData || isReservedDataAlias {
+			return nil, nil
 		}
-		pluginDataDir := filepath.Clean(filepath.Join(h.dataDir, params.PluginID))
-		if pluginDataDir == filepath.Clean(h.installedDir) || pluginDataDir == filepath.Clean(h.dataDir) {
-			return
+		return beginDirectoryRemove(pluginDataDir, h.dataDir, params.PluginID)
+	}
+	removeLegacyReservedDataFiles := func() error {
+		if !params.DeleteData || !isReservedDataAlias || params.PluginID != "installed" {
+			return nil
 		}
-		removeDirForce(pluginDataDir)
+		var errs []error
+		for _, name := range []string{"storage.json", "schedules.json"} {
+			if err := os.Remove(filepath.Join(h.installedDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
 	}
 
+	var cleanErr error
 	if p != nil {
 		p.opMu.Lock()
 		defer p.opMu.Unlock()
 
+		h.mu.Lock()
+		if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
+			h.mu.Unlock()
+			return nil, wireError(protocol.CodePathUnresolved)
+		}
+		toClose := p.worker
+		p.worker = nil
+		h.mu.Unlock()
+		if toClose != nil {
+			toClose.close()
+		}
+
 		p.assetMu.Lock()
-		rem, err := beginDirectoryRemove(installDir, h.installedDir)
+		installRem, err := beginDirectoryRemove(installDir, h.installedDir, params.PluginID)
 		if err != nil {
 			p.assetMu.Unlock()
 			return nil, failure(protocol.CodeInternalError, "uninstall_remove_failed")
 		}
+		dataRem, err := stagePluginDataRemove()
+		if err != nil {
+			_ = installRem.rollback()
+			p.assetMu.Unlock()
+			return nil, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
+		}
 
 		h.mu.Lock()
 		if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
-			rem.rollback()
+			_ = dataRem.rollback()
+			_ = installRem.rollback()
 			h.mu.Unlock()
 			p.assetMu.Unlock()
 			return nil, wireError(protocol.CodePathUnresolved)
@@ -1815,35 +1854,36 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 			p.enabled = prevEnabled
 			p.uninstalled = false
 			h.rebuildCatalogLocked()
-			rem.rollback()
+			_ = dataRem.rollback()
+			_ = installRem.rollback()
 			h.mu.Unlock()
 			p.assetMu.Unlock()
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
-		toClose := p.worker
-		p.worker = nil
 		p.load.Files = nil
 		h.rebuildCatalogLocked()
 		h.mu.Unlock()
 		p.assetMu.Unlock()
 
-		if toClose != nil {
-			toClose.close()
-		}
-		rem.commit()
-		deletePluginData()
+		cleanErr = errors.Join(installRem.commit(), dataRem.commit(), removeLegacyReservedDataFiles())
 	} else {
 		app.opMu.Lock()
 		defer app.opMu.Unlock()
 
-		rem, err := beginDirectoryRemove(installDir, h.installedDir)
+		installRem, err := beginDirectoryRemove(installDir, h.installedDir, params.PluginID)
 		if err != nil {
 			return nil, failure(protocol.CodeInternalError, "uninstall_remove_failed")
+		}
+		dataRem, err := stagePluginDataRemove()
+		if err != nil {
+			_ = installRem.rollback()
+			return nil, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
 		}
 
 		h.mu.Lock()
 		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
-			rem.rollback()
+			_ = dataRem.rollback()
+			_ = installRem.rollback()
 			h.mu.Unlock()
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
@@ -1853,17 +1893,20 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 		if err := h.saveRegistryLocked(); err != nil {
 			h.appearances = prevApps
 			app.uninstalled = false
-			rem.rollback()
+			_ = dataRem.rollback()
+			_ = installRem.rollback()
 			h.mu.Unlock()
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		h.mu.Unlock()
 
-		rem.commit()
-		deletePluginData()
+		cleanErr = errors.Join(installRem.commit(), dataRem.commit(), removeLegacyReservedDataFiles())
 	}
 
 	h.emitCurrentSnapshot()
+	if cleanErr != nil {
+		return nil, failure(protocol.CodeInternalError, "uninstall_cleanup_failed")
+	}
 	return map[string]any{"uninstalled": true}, nil
 }
 

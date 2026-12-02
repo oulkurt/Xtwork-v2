@@ -24,7 +24,12 @@ export function validateLeaderId(leaderId: string): string {
 }
 
 export function isValidMarkdownName(name: string): boolean {
-  if (name.length === 0 || name.length > 255 || !name.endsWith(".md")) {
+  if (
+    name.length === 0 ||
+    name.length > 255 ||
+    Buffer.byteLength(name, "utf8") > 255 ||
+    !name.endsWith(".md")
+  ) {
     return false;
   }
   const stem = name.slice(0, -3);
@@ -32,7 +37,10 @@ export function isValidMarkdownName(name: string): boolean {
     return false;
   }
   const nfcStem = stem.normalize("NFC");
-  if (!/^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_-]{0,249}$/u.test(nfcStem)) {
+  if (
+    Buffer.byteLength(`${nfcStem}.md`, "utf8") > 255 ||
+    !/^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_-]{0,249}$/u.test(nfcStem)
+  ) {
     return false;
   }
   const baseLen = Array.from(nfcStem.replace(/\p{M}+/gu, "")).length;

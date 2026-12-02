@@ -1650,3 +1650,209 @@ func TestRound13PluginHostReservedIDUninstallFailureSnapshotOrderAndScheduleGuar
 		t.Fatalf("expected no duplicate r13sched entries after concurrent install+reload, got %d", dupCount)
 	}
 }
+
+func TestRound14UninstallCrashRecoveryDeleteDataBusyScheduleAndLegacyCache(t *testing.T) {
+	pluginsDir := t.TempDir()
+	dataDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(dataDir, "installed"), 0o700)
+		_ = os.Chmod(dataDir, 0o700)
+	})
+
+	h, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeSchedPluginSrc := func(id string) string {
+		dir := t.TempDir()
+		manifest := fmt.Sprintf(`{
+			"api": 2,
+			"id": %q,
+			"name": %q,
+			"version": "1.0.0",
+			"kind": "functional",
+			"description": "Round 14 test plugin",
+			"icon": "puzzle",
+			"worker": "worker.js",
+			"capabilities": ["schedule", "storage"],
+			"contributes": {}
+		}`, id, "Plugin "+id)
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "worker.js"), []byte(`export const tools = {}; export const onSchedule = async () => ({ ok: true });`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	crashSrc := makeSchedPluginSrc("r14crash")
+	installCrashParams, _ := json.Marshal(map[string]any{"sourceDir": crashSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installCrashParams}); resp.Error != nil {
+		t.Fatalf("install r14crash failed: %+v", resp.Error)
+	}
+	crashDataFile := filepath.Join(dataDir, "r14crash", "storage.json")
+	if err := os.MkdirAll(filepath.Dir(crashDataFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(crashDataFile, []byte(`{"keep":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(dataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	uninstallCrashParams, _ := json.Marshal(map[string]any{"pluginId": "r14crash", "deleteData": true})
+	deleteDataFail := h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallCrashParams})
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if deleteDataFail.Error == nil {
+		t.Fatal("expected uninstall with deleteData=true to fail when dataDir is read-only")
+	}
+	h.mu.Lock()
+	stillRegistered := h.findFunctionalLocked("r14crash") != nil
+	h.mu.Unlock()
+	if !stillRegistered {
+		t.Fatal("expected r14crash to remain registered when dataDir removal fails")
+	}
+	if _, err := os.Stat(filepath.Join(h.installedDir, "r14crash", "plugin.json")); err != nil {
+		t.Fatalf("expected installed r14crash to be rolled back intact, err=%v", err)
+	}
+	if _, err := os.Stat(crashDataFile); err != nil {
+		t.Fatalf("expected r14crash data file to remain intact after failed uninstall, err=%v", err)
+	}
+
+	rollbackTestDir := t.TempDir()
+	rbTarget := filepath.Join(rollbackTestDir, "rbplug")
+	if err := os.MkdirAll(rbTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rbTarget, "marker.txt"), []byte("only-copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rbRem, err := beginDirectoryRemove(rbTarget, rollbackTestDir, "rbplug")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rbTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rbTarget, "blocker.txt"), []byte("block"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rbErr := rbRem.rollback(); rbErr == nil {
+		t.Fatal("expected rollback into non-empty target to return error")
+	}
+	if _, statErr := os.Stat(filepath.Join(rbRem.backupDir, "marker.txt")); statErr != nil {
+		t.Fatalf("expected failed rollback to preserve backup copy instead of deleting it, err=%v", statErr)
+	}
+
+	if _, err := beginDirectoryRemove(filepath.Join(h.installedDir, "r14crash"), h.installedDir, "r14crash"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := beginDirectoryRemove(filepath.Join(dataDir, "r14crash"), dataDir, "r14crash"); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyCacheDir := filepath.Join(h.installedDir, "cache")
+	if err := os.MkdirAll(legacyCacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyCacheDir, "plugin.json"), []byte(`{
+		"api": 2,
+		"id": "cache",
+		"name": "Legacy Cache Plugin",
+		"version": "1.0.0",
+		"kind": "functional",
+		"description": "Pre-upgrade plugin named cache",
+		"icon": "puzzle",
+		"worker": "worker.js",
+		"capabilities": [],
+		"contributes": {}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyCacheDir, "worker.js"), []byte(`export const tools = {};`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.close()
+
+	reopened, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+
+	reopened.mu.Lock()
+	restoredCrash := reopened.findFunctionalLocked("r14crash") != nil
+	loadedLegacyCache := reopened.findFunctionalLocked("cache") != nil
+	reopened.mu.Unlock()
+	if !restoredCrash {
+		t.Fatal("expected interrupted uninstall backup to be restored on restart when registry still lists r14crash")
+	}
+	if _, err := os.Stat(crashDataFile); err != nil {
+		t.Fatalf("expected interrupted uninstall data backup to be restored on restart, err=%v", err)
+	}
+	if !loadedLegacyCache {
+		t.Fatal("expected pre-existing local plugin named 'cache' to remain visible after upgrade")
+	}
+	uninstallCacheParams, _ := json.Marshal(map[string]any{"pluginId": "cache", "deleteData": true})
+	if resp := reopened.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallCacheParams}); resp.Error != nil {
+		t.Fatalf("expected pre-existing 'cache' plugin to be uninstallable, got %+v", resp.Error)
+	}
+
+	busySrc := makeSchedPluginSrc("r14busy")
+	freeSrc := makeSchedPluginSrc("r14free")
+	installBusy, _ := json.Marshal(map[string]any{"sourceDir": busySrc, "approveCapabilities": true})
+	installFree, _ := json.Marshal(map[string]any{"sourceDir": freeSrc, "approveCapabilities": true})
+	if resp := reopened.dispatch(t.Context(), request{Method: "plugins.install", Params: installBusy}); resp.Error != nil {
+		t.Fatalf("install r14busy failed: %+v", resp.Error)
+	}
+	if resp := reopened.dispatch(t.Context(), request{Method: "plugins.install", Params: installFree}); resp.Error != nil {
+		t.Fatalf("install r14free failed: %+v", resp.Error)
+	}
+
+	reopened.mu.Lock()
+	busyEntry := reopened.findFunctionalLocked("r14busy")
+	freeEntry := reopened.findFunctionalLocked("r14free")
+	reopened.mu.Unlock()
+	pastDue := reopened.now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	freeEntry.schedule.mu.Lock()
+	freeEntry.schedule.items["free-job"] = scheduleEntry{
+		ID:      "free-job",
+		At:      pastDue,
+		Repeat:  "daily",
+		Payload: json.RawMessage(`{"ok":true}`),
+	}
+	freeEntry.schedule.loaded = true
+	_ = freeEntry.schedule.persistLocked(freeEntry.schedule.items)
+	freeEntry.schedule.mu.Unlock()
+
+	busyEntry.opMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		reopened.runSchedules(t.Context())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		busyEntry.opMu.Unlock()
+		t.Fatal("expected runSchedules not to block behind busy plugin's opMu")
+	}
+	busyEntry.opMu.Unlock()
+
+	records := reopened.audit.query("r14free", 10)
+	ranFree := false
+	for _, rec := range records {
+		if rec.Kind == "schedule" && rec.Name == "free-job" && rec.OK {
+			ranFree = true
+			break
+		}
+	}
+	if !ranFree {
+		t.Fatalf("expected r14free schedule to run while r14busy was locked, audit=%+v", records)
+	}
+}

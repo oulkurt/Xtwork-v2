@@ -74,22 +74,68 @@ func saveRegistry(dataDir string, reg registryFile) error {
 	return os.Rename(file.Name(), filepath.Join(dataDir, "registry.json"))
 }
 
-func cleanupStagingDirs(installedDir string) {
-	entries, err := os.ReadDir(installedDir)
+func extractTaggedPluginID(entryName, prefix string) string {
+	rest := strings.TrimPrefix(entryName, prefix)
+	if idx := strings.IndexByte(rest, '.'); idx > 0 {
+		return rest[:idx]
+	}
+	return ""
+}
+
+func reconcileStagingDirs(parentDir string, reg registryFile) {
+	entries, err := os.ReadDir(parentDir)
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".staging-") || strings.HasPrefix(name, ".backup-") || strings.HasPrefix(name, ".uninstall-") {
-			removeDirForce(filepath.Join(installedDir, name))
+		fullPath := filepath.Join(parentDir, name)
+		switch {
+		case strings.HasPrefix(name, ".staging-"):
+			_ = removeDirForce(fullPath)
+		case strings.HasPrefix(name, ".backup-"):
+			pluginID := extractTaggedPluginID(name, ".backup-")
+			if pluginID != "" {
+				if _, existsInReg := reg.Plugins[pluginID]; existsInReg {
+					targetDir := filepath.Join(parentDir, pluginID)
+					if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
+						if os.Rename(fullPath, targetDir) == nil {
+							continue
+						}
+						continue
+					}
+				}
+			}
+			_ = removeDirForce(fullPath)
+		case strings.HasPrefix(name, ".uninstall-"):
+			pluginID := extractTaggedPluginID(name, ".uninstall-")
+			if pluginID != "" {
+				if _, existsInReg := reg.Plugins[pluginID]; existsInReg {
+					targetDir := filepath.Join(parentDir, pluginID)
+					backupDir := filepath.Join(fullPath, "plugin")
+					if _, statErr := os.Lstat(targetDir); errors.Is(statErr, os.ErrNotExist) {
+						if _, bakErr := os.Lstat(backupDir); bakErr == nil {
+							if os.Rename(backupDir, targetDir) == nil {
+								_ = removeDirForce(fullPath)
+							}
+							continue
+						}
+					}
+				}
+			}
+			_ = removeDirForce(fullPath)
 		}
 	}
 }
 
-func removeDirForce(dir string) {
+func cleanupStagingDirs(installedDir, dataDir string, reg registryFile) {
+	reconcileStagingDirs(installedDir, reg)
+	reconcileStagingDirs(dataDir, reg)
+}
+
+func removeDirForce(dir string) error {
 	if err := os.RemoveAll(dir); err == nil {
-		return
+		return nil
 	}
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -100,7 +146,7 @@ func removeDirForce(dir string) {
 		}
 		return nil
 	})
-	_ = os.RemoveAll(dir)
+	return os.RemoveAll(dir)
 }
 
 func diagnosticWireError(err error) *protocol.Error {
@@ -242,8 +288,8 @@ type directorySwap struct {
 }
 
 func beginDirectorySwap(stagingDir, targetDir, installedDir string) (*directorySwap, error) {
-	backupDir := filepath.Join(installedDir, ".backup-"+filepath.Base(stagingDir))
-	_ = os.RemoveAll(backupDir)
+	backupDir := filepath.Join(installedDir, ".backup-"+filepath.Base(targetDir)+"."+filepath.Base(stagingDir))
+	_ = removeDirForce(backupDir)
 	hadTarget := false
 	if _, err := os.Lstat(targetDir); err == nil {
 		hadTarget = true
@@ -266,7 +312,7 @@ func beginDirectorySwap(stagingDir, targetDir, installedDir string) (*directoryS
 
 func (s *directorySwap) commit() {
 	if s != nil && s.hadTarget {
-		_ = os.RemoveAll(s.backupDir)
+		_ = removeDirForce(s.backupDir)
 	}
 }
 
@@ -274,7 +320,7 @@ func (s *directorySwap) rollback() {
 	if s == nil {
 		return
 	}
-	_ = os.RemoveAll(s.targetDir)
+	_ = removeDirForce(s.targetDir)
 	if s.hadTarget {
 		_ = os.Rename(s.backupDir, s.targetDir)
 	}
@@ -296,20 +342,20 @@ type directoryRemove struct {
 	hadTarget   bool
 }
 
-func beginDirectoryRemove(targetDir, installedDir string) (*directoryRemove, error) {
+func beginDirectoryRemove(targetDir, parentDir, pluginID string) (*directoryRemove, error) {
 	if _, err := os.Lstat(targetDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &directoryRemove{targetDir: targetDir, hadTarget: false}, nil
 		}
 		return nil, err
 	}
-	trashParent, err := os.MkdirTemp(installedDir, ".uninstall-")
+	trashParent, err := os.MkdirTemp(parentDir, ".uninstall-"+pluginID+".")
 	if err != nil {
 		return nil, err
 	}
 	backupDir := filepath.Join(trashParent, "plugin")
 	if err := os.Rename(targetDir, backupDir); err != nil {
-		_ = os.RemoveAll(trashParent)
+		_ = removeDirForce(trashParent)
 		return nil, err
 	}
 	return &directoryRemove{
@@ -320,18 +366,22 @@ func beginDirectoryRemove(targetDir, installedDir string) (*directoryRemove, err
 	}, nil
 }
 
-func (r *directoryRemove) commit() {
-	if r != nil && r.hadTarget && r.trashParent != "" {
-		removeDirForce(r.trashParent)
+func (r *directoryRemove) commit() error {
+	if r == nil || !r.hadTarget || r.trashParent == "" {
+		return nil
 	}
+	return removeDirForce(r.trashParent)
 }
 
-func (r *directoryRemove) rollback() {
+func (r *directoryRemove) rollback() error {
 	if r == nil || !r.hadTarget {
-		return
+		return nil
 	}
-	_ = os.Rename(r.backupDir, r.targetDir)
+	if err := os.Rename(r.backupDir, r.targetDir); err != nil {
+		return err
+	}
 	if r.trashParent != "" {
-		removeDirForce(r.trashParent)
+		_ = removeDirForce(r.trashParent)
 	}
+	return nil
 }
