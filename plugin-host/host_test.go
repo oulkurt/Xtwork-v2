@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -4418,32 +4419,264 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 			t.Fatalf("expected setEnabled unbound fs.folder branch to emit server.snapshotChanged with committed storage grant, events=%d granted=%v", fbEventCount, fbGranted)
 		}
 
-		fbSrc2 := makeSrc("r24folderok", "1.0.0", []string{"storage", "fs.folder"})
-		fbInstall2, _ := json.Marshal(map[string]any{"sourceDir": fbSrc2, "approveCapabilities": false})
-		if resp := fbh.dispatch(t.Context(), request{Method: "plugins.install", Params: fbInstall2}); resp.Error != nil {
-			t.Fatalf("install r24folderok failed: %+v", resp.Error)
+		pwPlugins := t.TempDir()
+		pwData := t.TempDir()
+		pwh, err := newHost(pwPlugins, pwData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
 		}
-		fbMu.Lock()
-		fbEvents = nil
-		fbMu.Unlock()
-		fbEnable2, _ := json.Marshal(map[string]any{"pluginId": "r24folderok", "enabled": true, "approveCapabilities": true})
-		fbResp2 := fbh.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: fbEnable2})
-		if fbResp2.Error == nil || fbResp2.Error.Code != protocol.CodeFolderNotSelected {
-			t.Fatalf("expected setEnabled unbound fs.folder branch to return CodeFolderNotSelected, got=%+v", fbResp2.Error)
+		pwSrcV1 := makeSrc("r25walprewal", "1.0.0", []string{"storage"})
+		pwInstall, _ := json.Marshal(map[string]any{"sourceDir": pwSrcV1, "approveCapabilities": true})
+		if resp := pwh.dispatch(t.Context(), request{Method: "plugins.install", Params: pwInstall}); resp.Error != nil {
+			t.Fatalf("install r25walprewal failed: %+v", resp.Error)
 		}
-		fbMu.Lock()
-		fbEventCount2 := len(fbEvents)
-		var fbGranted2 []string
-		if fbEventCount2 > 0 {
-			for _, item := range fbEvents[fbEventCount2-1] {
-				if item.PluginID == "r24folderok" {
-					fbGranted2 = slices.Clone(item.GrantedCapabilities)
-				}
+		pwDataDir := filepath.Join(pwData, "r25walprewal")
+		if err := os.MkdirAll(pwDataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pwDataDir, "storage.json"), []byte(`{"legacy":1}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pwTarget := filepath.Join(pwh.installedDir, "r25walprewal")
+		pwPkgTrash := filepath.Join(pwh.installedDir, ".uninstall-r25walprewal.p1")
+		pwPkgBak := filepath.Join(pwPkgTrash, "plugin")
+		if err := os.MkdirAll(pwPkgTrash, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(pwTarget, pwPkgBak); err != nil {
+			t.Fatal(err)
+		}
+		pwDataTrash := filepath.Join(pwData, ".uninstall-r25walprewal.d1")
+		pwDataBak := filepath.Join(pwDataTrash, "plugin")
+		if err := os.MkdirAll(pwDataTrash, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(pwDataDir, pwDataBak); err != nil {
+			t.Fatal(err)
+		}
+		pwOtherOp := newOpID()
+		if err := writeLifecycleTx(pwData, lifecycleTx{
+			OpID:     pwOtherOp,
+			Kind:     "install",
+			PluginID: "r25other",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pwh.close()
+
+		pwOtherWal := lifecycleTxPath(pwData, pwOtherOp)
+		if err := os.Chmod(pwOtherWal, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(pwOtherWal, 0o600)
+		})
+		pwh2, err := newHost(pwPlugins, pwData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(pwOtherWal, 0o600); err != nil {
+			pwh2.close()
+			t.Fatal(err)
+		}
+		pwSrcV2 := makeSrc("r25walprewal", "2.0.0", []string{"storage"})
+		pwReinstall, _ := json.Marshal(map[string]any{"sourceDir": pwSrcV2, "approveCapabilities": true})
+		pwResp := pwh2.dispatch(t.Context(), request{Method: "plugins.install", Params: pwReinstall})
+		if pwResp.Error == nil || pwResp.Error.Details["reason"] != "install_recovery_pending" {
+			pwh2.close()
+			t.Fatalf("expected plugins.install to fail with install_recovery_pending when untracked pre-WAL backups exist, got=%+v", pwResp.Error)
+		}
+		pwh2.close()
+
+		pwh3, err := newHost(pwPlugins, pwData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pwh3.close()
+		pwh3.mu.Lock()
+		pwRec := pwh3.findFunctionalLocked("r25walprewal")
+		pwVer := ""
+		if pwRec != nil {
+			pwVer = pwRec.manifest.Version
+		}
+		pwh3.mu.Unlock()
+		if pwVer != "1.0.0" {
+			t.Fatalf("expected r25walprewal to recover v1.0.0 from pre-WAL backups on restart, got=%q", pwVer)
+		}
+		pwRaw, err := os.ReadFile(filepath.Join(pwDataDir, "storage.json"))
+		if err != nil || string(pwRaw) != `{"legacy":1}` {
+			t.Fatalf("expected r25walprewal legacy storage restored intact, raw=%q err=%v", string(pwRaw), err)
+		}
+
+		ulData := t.TempDir()
+		ulOp := newOpID()
+		if err := writeLifecycleTx(ulData, lifecycleTx{OpID: ulOp, Kind: "install", PluginID: "r25unlinksync"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(ulData, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(ulData, 0o700)
+		})
+		if err := removeLifecycleTx(ulData, ulOp); err == nil {
+			t.Fatal("expected removeLifecycleTx to fail when dataDir sync fails after unlink")
+		}
+		if err := os.Chmod(ulData, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeLifecycleTx(ulData, ulOp); err != nil {
+			t.Fatalf("expected removeLifecycleTx to succeed once dataDir sync succeeds, err=%v", err)
+		}
+
+		fpParent := t.TempDir()
+		if err := os.Chmod(fpParent, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(fpParent, 0o700)
+		})
+		fpData := filepath.Join(fpParent, "fresh-data")
+		fpInstalled := filepath.Join(fpData, "installed")
+		if err := ensureDirDurable(fpInstalled); err == nil {
+			t.Fatal("expected ensureDirDurable to fail when existing parent directory cannot be synced")
+		}
+		if _, statErr := os.Stat(fpData); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected ensureDirDurable to remove newly created dirs on parent sync failure, err=%v", statErr)
+		}
+		if err := os.Chmod(fpParent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureDirDurable(fpInstalled); err != nil {
+			t.Fatalf("expected ensureDirDurable to succeed once parent directory is syncable, err=%v", err)
+		}
+	}
+
+	okPlugins := t.TempDir()
+	okData := t.TempDir()
+	var okMu sync.Mutex
+	var okEvents [][]pluginSnapshot
+	okh, err := newHostWithOptions(okPlugins, okData, "", "UTC", hostOptions{
+		onEvent: func(event string, payload any) {
+			if event != "server.snapshotChanged" {
+				return
+			}
+			m, ok := payload.(map[string]any)
+			if !ok {
+				return
+			}
+			list, ok := m["plugins"].([]pluginSnapshot)
+			if !ok {
+				return
+			}
+			okMu.Lock()
+			okEvents = append(okEvents, slices.Clone(list))
+			okMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer okh.close()
+	fbSrc2 := makeSrc("r24folderok", "1.0.0", []string{"storage", "fs.folder"})
+	fbInstall2, _ := json.Marshal(map[string]any{"sourceDir": fbSrc2, "approveCapabilities": false})
+	if resp := okh.dispatch(t.Context(), request{Method: "plugins.install", Params: fbInstall2}); resp.Error != nil {
+		t.Fatalf("install r24folderok failed: %+v", resp.Error)
+	}
+	okMu.Lock()
+	okEvents = nil
+	okMu.Unlock()
+	fbEnable2, _ := json.Marshal(map[string]any{"pluginId": "r24folderok", "enabled": true, "approveCapabilities": true})
+	fbResp2 := okh.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: fbEnable2})
+	if fbResp2.Error == nil || fbResp2.Error.Code != protocol.CodeFolderNotSelected {
+		t.Fatalf("expected setEnabled unbound fs.folder branch to return CodeFolderNotSelected, got=%+v", fbResp2.Error)
+	}
+	okMu.Lock()
+	fbEventCount2 := len(okEvents)
+	var fbGranted2 []string
+	if fbEventCount2 > 0 {
+		for _, item := range okEvents[fbEventCount2-1] {
+			if item.PluginID == "r24folderok" {
+				fbGranted2 = slices.Clone(item.GrantedCapabilities)
 			}
 		}
-		fbMu.Unlock()
-		if fbEventCount2 == 0 || !slices.Contains(fbGranted2, "storage") {
-			t.Fatalf("expected setEnabled unbound fs.folder durable branch to emit server.snapshotChanged with committed storage grant, events=%d granted=%v", fbEventCount2, fbGranted2)
-		}
+	}
+	okMu.Unlock()
+	if fbEventCount2 == 0 || !slices.Contains(fbGranted2, "storage") {
+		t.Fatalf("expected setEnabled unbound fs.folder durable branch to emit server.snapshotChanged with committed storage grant, events=%d granted=%v", fbEventCount2, fbGranted2)
+	}
+
+	sfFolder := t.TempDir()
+	sfBind, _ := json.Marshal(map[string]any{"pluginId": "r24folderok", "folderPath": sfFolder})
+	if resp := okh.dispatch(t.Context(), request{Method: "plugins.setFolder", Params: sfBind}); resp.Error != nil {
+		t.Fatalf("setFolder bind failed: %+v", resp.Error)
+	}
+	sfEnable, _ := json.Marshal(map[string]any{"pluginId": "r24folderok", "enabled": true})
+	if resp := okh.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: sfEnable}); resp.Error != nil {
+		t.Fatalf("setEnabled bound failed: %+v", resp.Error)
+	}
+	sfSrcV2 := makeSrc("r24folderok", "2.0.0", []string{"storage"})
+	sfReload, _ := json.Marshal(map[string]any{"pluginId": "r24folderok", "sourceDir": sfSrcV2})
+	if resp := okh.dispatch(t.Context(), request{Method: "plugins.reload", Params: sfReload}); resp.Error != nil {
+		t.Fatalf("reload removing fs.folder failed: %+v", resp.Error)
+	}
+	sfClear, _ := json.Marshal(map[string]any{"pluginId": "r24folderok", "folderPath": ""})
+	if resp := okh.dispatch(t.Context(), request{Method: "plugins.setFolder", Params: sfClear}); resp.Error == nil || resp.Error.Code != protocol.CodeCapabilityDenied {
+		t.Fatalf("expected setFolder after reload removed fs.folder to return CodeCapabilityDenied, got=%+v", resp.Error)
+	}
+	okh.mu.Lock()
+	sfEntry := okh.findFunctionalLocked("r24folderok")
+	sfStillEnabled := sfEntry != nil && sfEntry.enabled
+	okh.mu.Unlock()
+	if !sfStillEnabled {
+		t.Fatal("expected r24folderok to remain enabled after denied setFolder clear")
+	}
+
+	piPlugins := t.TempDir()
+	piData := t.TempDir()
+	piInstalled := filepath.Join(piData, "installed")
+	if err := os.MkdirAll(piInstalled, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	piSrc := makeSrc("r25partialinst", "1.0.0", []string{})
+	if err := os.WriteFile(filepath.Join(piSrc, "extra.txt"), []byte("optional"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	piTarget := filepath.Join(piInstalled, "r25partialinst")
+	if err := os.Rename(piSrc, piTarget); err != nil {
+		t.Fatal(err)
+	}
+	piFP, err := hashDir(piTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	piID, err := dirIdentity(piTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	piOp := newOpID()
+	if err := writeLifecycleTx(piData, lifecycleTx{
+		OpID:              piOp,
+		Kind:              "install",
+		PluginID:          "r25partialinst",
+		TargetDir:         piTarget,
+		StagedFingerprint: piFP,
+		StagedIdentity:    piID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(piTarget, "extra.txt")); err != nil {
+		t.Fatal(err)
+	}
+	pih, err := newHost(piPlugins, piData, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pih.close()
+	pih.mu.Lock()
+	piLoaded := pih.findFunctionalLocked("r25partialinst") != nil
+	pih.mu.Unlock()
+	if piLoaded {
+		t.Fatal("expected partially-deleted uncommitted install matching StagedIdentity NOT to load")
 	}
 }

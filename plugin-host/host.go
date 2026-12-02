@@ -1615,6 +1615,10 @@ func (h *host) setFolder(params setFolderParams) (any, *protocol.Error) {
 		h.mu.Unlock()
 		return nil, wireError(protocol.CodePathUnresolved)
 	}
+	if !slices.Contains(p.manifest.Capabilities, "fs.folder") {
+		h.mu.Unlock()
+		return nil, wireError(protocol.CodeCapabilityDenied)
+	}
 	prevFolderPath := p.folderPath
 	prevGranted := slices.Clone(p.grantedCapabilities)
 	prevEnabled := p.enabled
@@ -1719,9 +1723,29 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	if supErr != nil {
 		return nil, failure(protocol.CodeInternalError, "install_tx_failed")
 	}
+	tracked := make(map[string]bool)
 	h.mu.Lock()
 	committedDataOps := h.committedDataOpsLocked(superseded)
+	for _, tp := range h.registry.CommittedCleanups {
+		if tp != "" {
+			tracked[filepath.Clean(tp)] = true
+		}
+	}
 	h.mu.Unlock()
+	for _, tx := range superseded {
+		for _, tp := range tx.trashPaths() {
+			if tp != "" {
+				tracked[filepath.Clean(tp)] = true
+			}
+		}
+	}
+	hasLegacy, legacyErr := hasUntrackedLegacyBackupForPlugin(h.installedDir, h.dataDir, manifest.ID, tracked)
+	if legacyErr != nil {
+		return nil, failure(protocol.CodeInternalError, "install_tx_failed")
+	}
+	if hasLegacy {
+		return nil, failure(protocol.CodeInternalError, "install_recovery_pending")
+	}
 	if _, err := h.restoreRetainedDataBeforeExpose(superseded, committedDataOps); err != nil {
 		return nil, failure(protocol.CodeInternalError, "install_data_restore_failed")
 	}
@@ -1750,7 +1774,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	}
 	cleanupStaging = false
 	if syncDir(h.installedDir) != nil {
-		if removeDirForce(targetDir) == nil && syncDir(h.installedDir) == nil {
+		if removePluginDirAtomic(h.installedDir, targetDir, opID) == nil {
 			_ = removeLifecycleTx(h.dataDir, opID)
 		}
 		return nil, failure(protocol.CodeInternalError, "install_move_failed")
@@ -1779,9 +1803,8 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 			h.registry.SupersededPackageOps = prevSupersededPkgOps
 			h.registry.CommittedCleanups = prevCommittedCleanups
 			h.registry.PendingCleanups = prevPendingCleanups
-			rbErr := removeDirForce(targetDir)
 			h.mu.Unlock()
-			if rbErr == nil && syncDir(h.installedDir) == nil {
+			if removePluginDirAtomic(h.installedDir, targetDir, opID) == nil {
 				_ = removeLifecycleTx(h.dataDir, opID)
 			}
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
@@ -1815,7 +1838,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 
 	entry, err := h.buildFunctionalEntry(os.DirFS(targetDir), targetDir, "local", params.SourceDir, 1, enabled, granted, "", manifest)
 	if err != nil {
-		if removeDirForce(targetDir) == nil && syncDir(h.installedDir) == nil {
+		if removePluginDirAtomic(h.installedDir, targetDir, opID) == nil {
 			_ = removeLifecycleTx(h.dataDir, opID)
 		}
 		return nil, diagnosticWireError(err)
@@ -1843,9 +1866,8 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		h.registry.CommittedCleanups = prevCommittedCleanups
 		h.registry.PendingCleanups = prevPendingCleanups
 		h.rebuildCatalogLocked()
-		rbErr := removeDirForce(targetDir)
 		h.mu.Unlock()
-		if rbErr == nil && syncDir(h.installedDir) == nil {
+		if removePluginDirAtomic(h.installedDir, targetDir, opID) == nil {
 			_ = removeLifecycleTx(h.dataDir, opID)
 		}
 		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
@@ -2374,7 +2396,20 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 			}
 			return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
 		}
-		if syncDir(h.installedDir) != nil || ((params.DeleteData || dataRem.hasWork()) && syncDir(h.dataDir) != nil) {
+		syncOK := syncDir(h.installedDir) == nil
+		if syncOK && installRem.hasWork() {
+			syncOK = syncDir(installRem.trashPath()) == nil
+		}
+		if syncOK && (params.DeleteData || dataRem.hasWork()) {
+			syncOK = syncDir(h.dataDir) == nil
+		}
+		if syncOK && dataRem.hasWork() {
+			syncOK = syncDir(dataRem.trashPath()) == nil
+		}
+		if syncOK && legacyRem.hasWork() {
+			syncOK = syncDir(legacyRem.trashPath()) == nil
+		}
+		if !syncOK {
 			rbLegacy := legacyRem.rollback()
 			rbData := dataRem.rollback()
 			rbInstall := installRem.rollback()
