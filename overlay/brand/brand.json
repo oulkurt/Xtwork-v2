@@ -7,6 +7,8 @@
   "slug": "xtwork-v2",
   "scheme": "xtwork-v2",
   "repository": "oulkurt/Xtwork-v2",
+  "feedbackRepository": "oulkurt/Xtwork-v2-feedback",
+  "feedbackApiUrl": "https://feedback.skykale.cn",
   "supportUrl": "https://github.com/oulkurt/Xtwork-v2/issues",
   "updateUrl": "https://xiaotongwork.skykale.cn/xtwork-v2/updates"
 }

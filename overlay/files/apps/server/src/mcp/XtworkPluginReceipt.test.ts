@@ -105,6 +105,48 @@ describe("xtworkPluginReceipt", () => {
     });
   });
 
+  it("parses app__prepare_feedback receipts with and without threadId", () => {
+    const withThread = makeDynamicToolItem("mcp__t3-code__app__prepare_feedback", {
+      draftId: "draft-abc_123",
+      category: "bug",
+      title: "Provider auth hangs on retry",
+      bodyPreview: "Reproduced after switching workspaces",
+      threadId: "thread-42",
+      attachSession: true,
+      createdAt: "2026-12-02T10:00:00.000Z",
+    });
+
+    expect(readPluginActionReceipt(withThread)).toEqual({
+      kind: "app__prepare_feedback",
+      draftId: "draft-abc_123",
+      category: "bug",
+      title: "Provider auth hangs on retry",
+      bodyPreview: "Reproduced after switching workspaces",
+      threadId: "thread-42",
+      attachSession: true,
+      createdAt: "2026-12-02T10:00:00.000Z",
+    });
+
+    const withoutThread = makeDynamicToolItem("mcp__t3-code__app__prepare_feedback", {
+      draftId: "draft_minimal_1",
+      category: "feature",
+      title: "Export board as markdown",
+      bodyPreview: "",
+      attachSession: false,
+      createdAt: "2026-12-02T10:05:00.000Z",
+    });
+
+    expect(readPluginActionReceipt(withoutThread)).toEqual({
+      kind: "app__prepare_feedback",
+      draftId: "draft_minimal_1",
+      category: "feature",
+      title: "Export board as markdown",
+      bodyPreview: "",
+      attachSession: false,
+      createdAt: "2026-12-02T10:05:00.000Z",
+    });
+  });
+
   it("rejects undone, incomplete, or malformed receipts", () => {
     expect(
       readPluginActionReceipt(
@@ -140,6 +182,83 @@ describe("xtworkPluginReceipt", () => {
           written: true,
           path: "notes/review.md",
         }),
+      ),
+    ).toBeNull();
+    expect(
+      readPluginActionReceipt(
+        makeDynamicToolItem("mcp__t3-code__app__prepare_feedback", {
+          draftId: "INVALID-UPPERCASE",
+          category: "bug",
+          title: "Crash",
+          bodyPreview: "details",
+          attachSession: true,
+          createdAt: "2026-12-02T10:00:00.000Z",
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      readPluginActionReceipt(
+        makeDynamicToolItem("mcp__t3-code__app__prepare_feedback", {
+          draftId: "draft-1",
+          category: "invalid_category",
+          title: "Crash",
+          bodyPreview: "details",
+          attachSession: true,
+          createdAt: "2026-12-02T10:00:00.000Z",
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      readPluginActionReceipt(
+        makeDynamicToolItem("mcp__t3-code__app__prepare_feedback", {
+          draftId: "draft-1",
+          category: "improvement",
+          title: "   ",
+          bodyPreview: "details",
+          attachSession: false,
+          createdAt: "2026-12-02T10:00:00.000Z",
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      readPluginActionReceipt(
+        makeDynamicToolItem("mcp__t3-code__app__prepare_feedback", {
+          draftId: "draft-1",
+          category: "improvement",
+          title: "Speed up boot",
+          bodyPreview: "details",
+          attachSession: "yes",
+          createdAt: "2026-12-02T10:00:00.000Z",
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      readPluginActionReceipt(
+        makeDynamicToolItem("mcp__t3-code__app__prepare_feedback", {
+          draftId: "draft-1",
+          category: "bug",
+          title: "Speed up boot",
+          bodyPreview: "details",
+          threadId: 123,
+          attachSession: true,
+          createdAt: "2026-12-02T10:00:00.000Z",
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      readPluginActionReceipt(
+        makeDynamicToolItem(
+          "mcp__t3-code__app__prepare_feedback",
+          {
+            draftId: "draft-1",
+            category: "bug",
+            title: "Speed up boot",
+            bodyPreview: "details",
+            attachSession: true,
+            createdAt: "2026-12-02T10:00:00.000Z",
+          },
+          "failed",
+        ),
       ),
     ).toBeNull();
   });
