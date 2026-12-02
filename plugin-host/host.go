@@ -1418,7 +1418,8 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		} else {
 			app.snapshot.State = "stopped"
 		}
-		if err := h.saveRegistryLocked(); err != nil {
+		durable, saveErr := h.saveRegistryCommitLocked()
+		if saveErr != nil {
 			app.enabled = prevEnabled
 			app.snapshot = prevSnapshot
 			h.mu.Unlock()
@@ -1427,6 +1428,9 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		snap := app.snapshot
 		h.mu.Unlock()
 		h.emitCurrentSnapshot()
+		if !durable {
+			return nil, failure(protocol.CodeInternalError, "registry_sync_failed")
+		}
 		return snap, nil
 	}
 
@@ -1454,7 +1458,8 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		p.enabled = false
 		p.crashes = nil
 		h.syncEntrySnapshotLocked(p, "stopped", "")
-		if err := h.saveRegistryLocked(); err != nil {
+		durable, saveErr := h.saveRegistryCommitLocked()
+		if saveErr != nil {
 			p.enabled = prevEnabled
 			p.crashes = prevCrashes
 			p.load.Capabilities = prevLoadCaps
@@ -1477,6 +1482,9 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 			toClose.close()
 		}
 		h.emitCurrentSnapshot()
+		if !durable {
+			return nil, failure(protocol.CodeInternalError, "registry_sync_failed")
+		}
 		return snap, nil
 	}
 
@@ -1515,7 +1523,8 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 	hasFolderCap := slices.Contains(p.manifest.Capabilities, "fs.folder")
 	if hasFolderCap && (p.folderPath == "" || !slices.Contains(p.grantedCapabilities, "fs.folder")) {
 		h.syncEntrySnapshotLocked(p, p.snapshot.State, p.snapshot.Error)
-		if err := h.saveRegistryLocked(); err != nil {
+		durable, saveErr := h.saveRegistryCommitLocked()
+		if saveErr != nil {
 			p.grantedCapabilities = prevGranted
 			p.load.Capabilities = prevLoadCaps
 			p.load.Schedule = prevLoadSchedule
@@ -1526,6 +1535,9 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		h.mu.Unlock()
+		if !durable {
+			return nil, failure(protocol.CodeInternalError, "registry_sync_failed")
+		}
 		return nil, wireError(protocol.CodeFolderNotSelected)
 	}
 
@@ -1536,7 +1548,8 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		state = "running"
 	}
 	h.syncEntrySnapshotLocked(p, state, "")
-	if err := h.saveRegistryLocked(); err != nil {
+	durable, saveErr := h.saveRegistryCommitLocked()
+	if saveErr != nil {
 		p.enabled = prevEnabled
 		p.crashes = prevCrashes
 		p.grantedCapabilities = prevGranted
@@ -1554,6 +1567,9 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 	h.mu.Unlock()
 
 	h.emitCurrentSnapshot()
+	if !durable {
+		return nil, failure(protocol.CodeInternalError, "registry_sync_failed")
+	}
 	return snap, nil
 }
 
@@ -1620,7 +1636,8 @@ func (h *host) setFolder(params setFolderParams) (any, *protocol.Error) {
 		}
 	}
 	h.syncEntrySnapshotLocked(p, "stopped", "")
-	if err := h.saveRegistryLocked(); err != nil {
+	durable, saveErr := h.saveRegistryCommitLocked()
+	if saveErr != nil {
 		p.folderPath = prevFolderPath
 		if p.folder != nil {
 			p.folder.setPath(prevFolderPath)
@@ -1646,6 +1663,9 @@ func (h *host) setFolder(params setFolderParams) (any, *protocol.Error) {
 		toClose.close()
 	}
 	h.emitCurrentSnapshot()
+	if !durable {
+		return nil, failure(protocol.CodeInternalError, "registry_sync_failed")
+	}
 	return snap, nil
 }
 
@@ -1725,6 +1745,12 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 		return nil, failure(protocol.CodeInternalError, "install_move_failed")
 	}
 	cleanupStaging = false
+	if syncDir(h.installedDir) != nil {
+		if removeDirForce(targetDir) == nil && syncDir(h.installedDir) == nil {
+			_ = removeLifecycleTx(h.dataDir, opID)
+		}
+		return nil, failure(protocol.CodeInternalError, "install_move_failed")
+	}
 
 	if manifest.Kind == "appearance" {
 		app := buildAppearanceEntry("local", params.SourceDir, targetDir, 1, true, manifest)
@@ -1930,6 +1956,12 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 			return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
 		}
 		cleanupStaging = false
+		if syncDir(h.installedDir) != nil {
+			if swap.rollback() == nil && syncDir(h.installedDir) == nil {
+				_ = removeLifecycleTx(h.dataDir, opID)
+			}
+			return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
+		}
 
 		h.mu.Lock()
 		if app.uninstalled || h.findAppearanceLocked(params.PluginID) != app {
@@ -2098,6 +2130,14 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
 	}
 	cleanupStaging = false
+	if syncDir(h.installedDir) != nil {
+		rbErr := swap.rollback()
+		p.assetMu.Unlock()
+		if rbErr == nil && syncDir(h.installedDir) == nil {
+			_ = removeLifecycleTx(h.dataDir, opID)
+		}
+		return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
+	}
 
 	h.mu.Lock()
 	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
@@ -2323,6 +2363,15 @@ func (h *host) uninstallPlugin(params uninstallParams) (any, *protocol.Error) {
 				_ = removeLifecycleTx(h.dataDir, opID)
 			}
 			return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_data_remove_failed")
+		}
+		if (installRem.hasWork() || legacyRem.hasWork()) && syncDir(h.installedDir) != nil || (dataRem.hasWork() && syncDir(h.dataDir) != nil) {
+			rbLegacy := legacyRem.rollback()
+			rbData := dataRem.rollback()
+			rbInstall := installRem.rollback()
+			if rbLegacy == nil && rbData == nil && rbInstall == nil && syncDir(h.installedDir) == nil && syncDir(h.dataDir) == nil {
+				_ = removeLifecycleTx(h.dataDir, opID)
+			}
+			return "", nil, nil, nil, lifecycleTx{}, failure(protocol.CodeInternalError, "uninstall_remove_failed")
 		}
 		return opID, installRem, dataRem, legacyRem, tx, nil
 	}

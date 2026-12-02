@@ -805,6 +805,12 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 			txPath := filepath.Join(dataDir, name)
 			raw, err := os.ReadFile(txPath)
 			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					walScanFailed = true
+					for id := range reg.Plugins {
+						pendingRecoveryIDs[id] = true
+					}
+				}
 				continue
 			}
 			var tx lifecycleTx

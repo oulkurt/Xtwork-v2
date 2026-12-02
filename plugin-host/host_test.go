@@ -4088,8 +4088,105 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if err := os.Chmod(qSyncDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.Chmod(qSyncParent, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(qSyncParent, 0o700)
+		})
+		if quarantineLegacyEntry(qSyncParent, ".uninstall-gone.1") {
+			t.Fatal("expected quarantineLegacyEntry to return false when parentDir sync fails even if source is missing")
+		}
+		if err := os.Chmod(qSyncParent, 0o700); err != nil {
+			t.Fatal(err)
+		}
 		if !quarantineLegacyEntry(qSyncParent, ".uninstall-gone.1") {
-			t.Fatal("expected quarantineLegacyEntry to succeed once .quarantine sync succeeds")
+			t.Fatal("expected quarantineLegacyEntry to succeed once both .quarantine and parentDir syncs succeed")
+		}
+
+		oneWalPlugins := t.TempDir()
+		oneWalData := t.TempDir()
+		owh, err := newHost(oneWalPlugins, oneWalData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		owSrcV1 := makeSrc("r23onewal", "1.0.0", []string{})
+		owInstall, _ := json.Marshal(map[string]any{"sourceDir": owSrcV1, "approveCapabilities": true})
+		if resp := owh.dispatch(t.Context(), request{Method: "plugins.install", Params: owInstall}); resp.Error != nil {
+			t.Fatalf("install r23onewal failed: %+v", resp.Error)
+		}
+		owTarget := filepath.Join(owh.installedDir, "r23onewal")
+		owBak := filepath.Join(owh.installedDir, ".backup-r23onewal.v1")
+		if err := os.Rename(owTarget, owBak); err != nil {
+			t.Fatal(err)
+		}
+		owSrcV2 := makeSrc("r23onewal", "2.0.0", []string{})
+		if err := os.Rename(owSrcV2, owTarget); err != nil {
+			t.Fatal(err)
+		}
+		owV2FP, err := hashDir(owTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owV2ID, err := dirIdentity(owTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owOp := newOpID()
+		if err := writeLifecycleTx(oneWalData, lifecycleTx{
+			OpID:              owOp,
+			Kind:              "reload",
+			PluginID:          "r23onewal",
+			TargetDir:         owTarget,
+			StagedFingerprint: owV2FP,
+			StagedIdentity:    owV2ID,
+			BackupDir:         owBak,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		owh.close()
+
+		owWalPath := lifecycleTxPath(oneWalData, owOp)
+		if err := os.Chmod(owWalPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(owWalPath, 0o600)
+		})
+		owh2, err := newHost(oneWalPlugins, oneWalData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		owh2.mu.Lock()
+		owLoadedWhileWalBlocked := owh2.findFunctionalLocked("r23onewal") != nil
+		owh2.mu.Unlock()
+		if owLoadedWhileWalBlocked {
+			owh2.close()
+			t.Fatal("expected uncommitted reload NOT to load when its WAL file is unreadable")
+		}
+		if _, statErr := os.Stat(owBak); statErr != nil {
+			owh2.close()
+			t.Fatalf("expected old backup NOT to be quarantined while WAL file is unreadable, err=%v", statErr)
+		}
+		owh2.close()
+
+		if err := os.Chmod(owWalPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		owh3, err := newHost(oneWalPlugins, oneWalData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer owh3.close()
+		owh3.mu.Lock()
+		owRecovered := owh3.findFunctionalLocked("r23onewal")
+		owVer := ""
+		if owRecovered != nil {
+			owVer = owRecovered.manifest.Version
+		}
+		owh3.mu.Unlock()
+		if owVer != "1.0.0" {
+			t.Fatalf("expected r23onewal to roll back to v1.0.0 once WAL file is readable, got=%q", owVer)
 		}
 	}
 }
