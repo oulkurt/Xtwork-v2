@@ -35,14 +35,22 @@ All write endpoints use per-hour sliding windows keyed by client IP and hashed `
 
 ## Setup and deployment
 
+Production deployment (live as of 2026-12-02):
+- Public GitHub repository: `oulkurt/Xtwork-v2-feedback` (8 canonical labels + active webhook targeting `https://feedback.skykale.cn/v1/webhooks/github`)
+- Worker & Custom Domain: `xtwork-feedback-worker` on `https://feedback.skykale.cn`
+- Bindings: `FEEDBACK_KV` (`feccbdfefd6b4db489c9cd11255ba603`), `FEEDBACK_R2` (`xtwork-feedback`, with 30-day lifecycle rule `expire-private-diagnostics` on `private-diagnostics/`), and `FEEDBACK_COORDINATOR` (`FeedbackCoordinator` SQLite Durable Object, migration `v1`)
+- Secrets configured in Cloudflare Workers: `GITHUB_TOKEN` (fine-grained PAT scoped to `oulkurt/Xtwork-v2-feedback`), `GITHUB_WEBHOOK_SECRET`, and `INSTALL_ID_SALT`
+
+For a fresh deployment:
+
 1. Create the KV namespace and R2 bucket, then update `wrangler.toml` with the KV namespace ID and bucket name.
-2. Add the 30-day R2 lifecycle expiration rule for private diagnostics:
+2. Add the 30-day R2 lifecycle expiration rule for private diagnostics (Wrangler v4 positional syntax):
 
 ```bash
-wrangler r2 bucket lifecycle add xtwork-feedback \
-  --name expire-private-diagnostics \
-  --prefix private-diagnostics/ \
-  --expire-days 30
+npx wrangler r2 bucket lifecycle add xtwork-feedback \
+  expire-private-diagnostics \
+  private-diagnostics/ \
+  --expire-days 30 -y
 ```
 
 3. Configure secrets with `wrangler secret put`:

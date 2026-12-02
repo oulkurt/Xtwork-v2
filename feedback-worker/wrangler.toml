@@ -15,7 +15,7 @@ BOARD_CACHE_TTL_SECONDS = "60"
 
 [[kv_namespaces]]
 binding = "FEEDBACK_KV"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "feccbdfefd6b4db489c9cd11255ba603"
 
 [[r2_buckets]]
 binding = "FEEDBACK_R2"

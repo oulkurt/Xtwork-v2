@@ -66,13 +66,15 @@
   3. 会话操作菜单（`threadActionMenu.logic.ts`、`useThreadActionMenu.ts` 与侧栏线程右键菜单 `Sidebar.tsx`）新增「反馈此对话」（只读客户端同样可用），携带 `threadId` 打开提交弹窗。
 - **维护者离线诊断拉取**：仓库脚本 `scripts/fetch-diag.mjs` 使用运维侧 R2 凭据按 `diagnosticId` 拉取并解压 `private-diagnostics/<diagnosticId>.json.gz`，支持 `--out` 落盘与 `--summary` 仅输出摘要。
 
-### 5. 部署步骤
+### 5. 部署步骤与上线状态
 
-1. 在 Cloudflare 创建 `FEEDBACK_KV` 命名空间与 `xtwork-feedback` R2 存储桶并更新 `feedback-worker/wrangler.toml`（已内置 `FEEDBACK_COORDINATOR` Durable Object 绑定与 `v1` SQLite migration）；
-2. 为 `private-diagnostics/` 前缀配置 30 天 R2 生命周期自动过期规则；
-3. 通过 `wrangler secret put` 注入 GitHub App 凭据（`GITHUB_APP_ID`、`GITHUB_APP_INSTALLATION_ID`、`GITHUB_APP_PRIVATE_KEY` 或回退 `GITHUB_TOKEN`）、`GITHUB_WEBHOOK_SECRET` 与必填的 `INSTALL_ID_SALT`（用于设备哈希与签收 HMAC 签名验证）；
-4. 在 `oulkurt/Xtwork-v2-feedback` 配置指向 `https://feedback.skykale.cn/v1/webhooks/github` 的 Webhook（订阅 `issues`、`issue_comment`、`release`）；
-5. 在 `feedback-worker/` 运行类型检查、单测与 `npm run deploy`。详见 [feedback-worker 说明](../../feedback-worker/README.md)。
+已完成生产部署与全链路验证（2026-12-02）：
+
+1. 公开仓库 `oulkurt/Xtwork-v2-feedback` 已创建并初始化 `README.md` 及 8 个标准标签（`public-feedback`、`kind:bug`、`kind:improvement`、`kind:feature`、`status:proposed`、`status:accepted`、`status:resolved`、`status:declined`）；
+2. Cloudflare 已创建 `FEEDBACK_KV` 命名空间（`feccbdfefd6b4db489c9cd11255ba603`）、`xtwork-feedback` R2 存储桶与 `private-diagnostics/` 30 天自动过期规则 `expire-private-diagnostics`，并在 `feedback-worker/wrangler.toml` 绑定 `FEEDBACK_COORDINATOR` Durable Object（`v1` SQLite migration）与自定义域名 `feedback.skykale.cn`；
+3. 已通过 `wrangler secret put` 注入仅限 `oulkurt/Xtwork-v2-feedback` 的细粒度 `GITHUB_TOKEN`、`GITHUB_WEBHOOK_SECRET` 与必填 `INSTALL_ID_SALT`（支持后续随时切换为 GitHub App 凭据 `GITHUB_APP_ID` / `GITHUB_APP_INSTALLATION_ID` / `GITHUB_APP_PRIVATE_KEY`）；
+4. 已在 `oulkurt/Xtwork-v2-feedback` 注册指向 `https://feedback.skykale.cn/v1/webhooks/github` 的 Webhook（订阅 `issues`、`issue_comment`、`release`），GitHub `ping` 投递实测返回 `200 OK`；
+5. 线上接口实测通过：`GET /v1/health` 与 `GET /v1/feedback` 返回 `200`，`GET /media/..%2fprivate-diagnostics%2f...` 与 `/media/private-diagnostics/...` 返回 `404`，未签名 `POST /v1/webhooks/github` 返回 `401`。完整运维命令详见 [feedback-worker 说明](../../feedback-worker/README.md)。
 
 ## Consequences and Trade-offs
 
