@@ -20,6 +20,7 @@ import {
   untrustedEnvelope,
 } from "./XtworkImSecurity.ts";
 import { buildCountsOnlyAwareness } from "./XtworkLeaderAwareness.ts";
+import { syncLeaderSoulFilesAndDb } from "./XtworkNavigatorHome.ts";
 import { getXtworkRunPolicy, XtworkIm } from "./XtworkImService.ts";
 
 const field = { type: "string" } as const;
@@ -345,20 +346,22 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       return { saved: writeRes.status === "written" };
     }
     if (scope === "role") {
+      if (note !== undefined && note.trim().length > 0) {
+        throw new Error("Role memory does not support named notes.");
+      }
       if (service.home) {
-        const prevSoul = await service.home.inspectSoulFiles(leaderId);
-        await service.home.writeStaticFile({ leaderId, kind: "soul", content: nextText });
-        if (service.leaders) {
-          try {
-            await Effect.runPromise(service.leaders.updateLeader(leaderId, { role: nextText }));
-          } catch (error) {
-            await service.home.restoreSoulFiles(leaderId, prevSoul).catch(() => {});
-            throw error;
-          }
+        const synced = await syncLeaderSoulFilesAndDb({
+          home: service.home,
+          ...(service.leaders ? { leaders: service.leaders } : {}),
+          leaderId,
+          content: nextText,
+        });
+        if (!synced.ok) {
+          throw new Error(synced.message);
         }
         return { saved: true };
       }
-      await service.memory.write(scope, nextText, note, leaderId);
+      await service.memory.write(scope, nextText, undefined, leaderId);
       if (service.leaders) {
         await Effect.runPromise(service.leaders.updateLeader(leaderId, { role: nextText }));
       }

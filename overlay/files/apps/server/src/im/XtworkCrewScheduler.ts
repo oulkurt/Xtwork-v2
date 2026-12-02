@@ -29,6 +29,10 @@ import {
   sanitizeDispatchProjectIds,
   type TriggerOrigin,
 } from "./XtworkImSecurity.ts";
+import {
+  registerLaunchCommitGuard,
+  unregisterLaunchCommitGuard,
+} from "./XtworkImService.ts";
 import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
 import type { NavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
 import type { NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
@@ -326,6 +330,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     ));
   const budget: ExecutionBudget = { ...slotArbiter.budget, ...(deps.budget ?? {}) };
   const promoteLock = Semaphore.makeUnsafe(1);
+  const inFlightLaunches = new Set<string>();
   const crewByThreadCache = new Map<string, CrewRunRecord>();
   const setCrewCache = (record: CrewRunRecord | undefined) => {
     if (!record) return;
@@ -578,6 +583,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     readonly nextState: "completed" | "failed" | "cancelled";
     readonly outcome: string;
     readonly lastError?: string | null;
+    readonly expectedLeaseEpoch?: number;
     readonly nowMs: number;
   }) {
     const dueAt = input.nowMs + budget.digestDebounceMs;
@@ -590,7 +596,9 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         digest_state = CASE WHEN digest_state = 'none' THEN 'pending' ELSE digest_state END,
         digest_due_at = ${dueAt},
         updated_at = ${input.nowMs}
-      WHERE crew_id = ${input.crew.crewId} AND state IN ('launching', 'running')
+      WHERE crew_id = ${input.crew.crewId}
+        AND state IN ('launching', 'running')
+        ${input.expectedLeaseEpoch !== undefined ? sql`AND lease_epoch = ${input.expectedLeaseEpoch}` : sql``}
       RETURNING crew_id AS "crewId"
     `;
     if (updated.length > 0) {
@@ -642,13 +650,18 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
             UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
           `;
         } else if (row.dispatchedRunId) {
-          yield* cancelOrInterruptOrchestratorRun({
+          const attempt = yield* cancelOrInterruptOrchestratorRun({
             orchestrator: deps.orchestrator,
             threadId: row.threadId,
             runId: row.dispatchedRunId,
             commandIdPrefix: `crew-int:${row.crewId}`,
             reason: row.terminalOutcome ?? row.lastError ?? "Crew authorization revoked.",
           });
+          if (attempt.confirmedTerminal) {
+            yield* sql`
+              UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
+            `;
+          }
         }
         continue;
       }
@@ -656,9 +669,17 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       const dispatchedStillUnknown =
         row.dispatchedRunId !== null &&
         !runsRes.success.runs.some((r) => r.id === row.dispatchedRunId);
-      let allHandled = true;
+      if (activeRuns.length === 0 && !dispatchedStillUnknown) {
+        yield* sql`
+          UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
+        `;
+        continue;
+      }
+      let anyRejected = false;
+      let allConfirmedTerminal = true;
+      let dispatchedConfirmedTerminal = !dispatchedStillUnknown;
       for (const run of activeRuns) {
-        const ok = yield* cancelOrInterruptOrchestratorRun({
+        const attempt = yield* cancelOrInterruptOrchestratorRun({
           orchestrator: deps.orchestrator,
           threadId: row.threadId,
           runId: run.id,
@@ -666,26 +687,60 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
           commandIdPrefix: `crew-int:${row.crewId}`,
           reason: row.terminalOutcome ?? row.lastError ?? "Crew authorization revoked.",
         });
-        if (!ok) {
-          allHandled = false;
+        if (!attempt.accepted) {
+          anyRejected = true;
+        }
+        if (!attempt.confirmedTerminal) {
+          allConfirmedTerminal = false;
         }
       }
       if (dispatchedStillUnknown && row.dispatchedRunId) {
-        const ok = yield* cancelOrInterruptOrchestratorRun({
+        const attempt = yield* cancelOrInterruptOrchestratorRun({
           orchestrator: deps.orchestrator,
           threadId: row.threadId,
           runId: row.dispatchedRunId,
           commandIdPrefix: `crew-int:${row.crewId}`,
           reason: row.terminalOutcome ?? row.lastError ?? "Crew authorization revoked.",
         });
-        if (!ok) {
-          allHandled = false;
+        if (!attempt.accepted) {
+          anyRejected = true;
+        }
+        if (attempt.confirmedTerminal) {
+          dispatchedConfirmedTerminal = true;
+        } else {
+          allConfirmedTerminal = false;
         }
       }
-      if (allHandled) {
+      if (allConfirmedTerminal) {
         yield* sql`
           UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
         `;
+        continue;
+      }
+      if (!anyRejected) {
+        const verifyRes = yield* deps.orchestrator
+          .getThreadRecords(ThreadId.make(row.threadId), ["runs"])
+          .pipe(Effect.result);
+        if (verifyRes._tag === "Failure") {
+          if (isThreadNotFoundError(verifyRes.failure)) {
+            yield* sql`
+              UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
+            `;
+          }
+        } else {
+          const stillActive = verifyRes.success.runs.some((r) =>
+            ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status),
+          );
+          const dispatchedResolved =
+            row.dispatchedRunId === null ||
+            verifyRes.success.runs.some((r) => r.id === row.dispatchedRunId) ||
+            dispatchedConfirmedTerminal;
+          if (!stillActive && dispatchedResolved) {
+            yield* sql`
+              UPDATE xtwork_crew_runs SET interrupt_pending = 0 WHERE crew_id = ${row.crewId}
+            `;
+          }
+        }
       }
     }
   });
@@ -695,175 +750,253 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     leaseEpoch: number,
     nowMs = Date.now(),
   ) {
-    if (!deps.orchestrator) {
-      yield* sql`
-        UPDATE xtwork_crew_runs
-        SET state = 'running', lease_expires_at = NULL, updated_at = ${nowMs}
-        WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
-      `;
-      return (yield* getCrew(crew.crewId))!;
-    }
-    const modelSelection: ModelSelection = yield* resolveDefaultXiaotongModelSelection(deps.settings);
-    const commandId = CommandId.make(`crew-launch:${crew.crewId}:e${leaseEpoch}`);
-    const persistedPolicy = yield* deps.leaders
-      .persistPolicyBeforeLaunch({
-        commandId,
-        threadId: crew.threadId,
-        context: {
-          ...desktopContext,
-          leaderId: crew.leaderId,
-          triggerOrigin: "desktop_user",
-        },
-      })
-      .pipe(Effect.result);
-    if (persistedPolicy._tag === "Failure") {
-      const msg =
-        persistedPolicy.failure instanceof Error
-          ? persistedPolicy.failure.message
-          : "Failed to persist Crew execution policy.";
-      yield* recordCrewTerminal({
-        crew,
-        nextState: "failed",
-        outcome: msg,
-        lastError: msg,
-        nowMs: Date.now(),
-      });
-      return (yield* getCrew(crew.crewId))!;
-    }
-    const preAuthorized = yield* sql.withTransaction(
-      Effect.gen(function* () {
-        const [preDispatchLease] = yield* sql<{ readonly crewId: string }>`
-          SELECT crew_id AS "crewId" FROM xtwork_crew_runs
+    const inFlightKey = `${crew.crewId}:${leaseEpoch}`;
+    inFlightLaunches.add(inFlightKey);
+    return yield* Effect.gen(function* () {
+      if (!deps.orchestrator) {
+        yield* sql`
+          UPDATE xtwork_crew_runs
+          SET state = 'running', lease_expires_at = NULL, updated_at = ${nowMs}
           WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
-          LIMIT 1
         `;
-        if (!preDispatchLease) {
-          return false;
-        }
-        const [leaderRow] = yield* sql<{
-          readonly status: string;
-          readonly capabilityTier: string;
-          readonly dispatchProjectIdsJson: string;
-          readonly awarenessScopeJson: string;
-        }>`
-          SELECT status, capability_tier AS "capabilityTier",
-            dispatch_project_ids_json AS "dispatchProjectIdsJson",
-            awareness_scope_json AS "awarenessScopeJson"
-          FROM xtwork_leaders WHERE id = ${crew.leaderId} LIMIT 1
-        `;
-        const authorized =
-          leaderRow !== undefined &&
-          isLeaderSqlAuthorizedForCrew(leaderRow, crew.projectId, crew.approvalGrant);
-        if (!authorized) {
+        return (yield* getCrew(crew.crewId))!;
+      }
+      const modelSelection: ModelSelection = yield* resolveDefaultXiaotongModelSelection(deps.settings);
+      const commandId = CommandId.make(`crew-launch:${crew.crewId}:e${leaseEpoch}`);
+      const persistedPolicy = yield* deps.leaders
+        .persistPolicyBeforeLaunch({
+          commandId,
+          threadId: crew.threadId,
+          context: {
+            ...desktopContext,
+            leaderId: crew.leaderId,
+            triggerOrigin: "desktop_user",
+          },
+        })
+        .pipe(Effect.result);
+      if (persistedPolicy._tag === "Failure") {
+        const msg =
+          persistedPolicy.failure instanceof Error
+            ? persistedPolicy.failure.message
+            : "Failed to persist Crew execution policy.";
+        yield* recordCrewTerminal({
+          crew,
+          nextState: "failed",
+          outcome: msg,
+          lastError: msg,
+          expectedLeaseEpoch: leaseEpoch,
+          nowMs: Date.now(),
+        });
+        return (yield* getCrew(crew.crewId))!;
+      }
+      const preAuthorized = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [preDispatchLease] = yield* sql<{ readonly crewId: string }>`
+            SELECT crew_id AS "crewId" FROM xtwork_crew_runs
+            WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+            LIMIT 1
+          `;
+          if (!preDispatchLease) {
+            return false;
+          }
+          const [leaderRow] = yield* sql<{
+            readonly status: string;
+            readonly capabilityTier: string;
+            readonly dispatchProjectIdsJson: string;
+            readonly awarenessScopeJson: string;
+          }>`
+            SELECT status, capability_tier AS "capabilityTier",
+              dispatch_project_ids_json AS "dispatchProjectIdsJson",
+              awareness_scope_json AS "awarenessScopeJson"
+            FROM xtwork_leaders WHERE id = ${crew.leaderId} LIMIT 1
+          `;
+          const authorized =
+            leaderRow !== undefined &&
+            isLeaderSqlAuthorizedForCrew(leaderRow, crew.projectId, crew.approvalGrant);
+          if (!authorized) {
+            yield* sql`
+              UPDATE xtwork_crew_runs
+              SET state = 'cancelled',
+                lease_expires_at = NULL,
+                terminal_outcome = '派发前领航员权限或派单白名单已收紧，工单已取消',
+                digest_state = 'skipped',
+                updated_at = ${Date.now()}
+              WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+            `;
+            return false;
+          }
+          return true;
+        }),
+      );
+      if (!preAuthorized) {
+        return (yield* getCrew(crew.crewId))!;
+      }
+      let commitGuardRejection:
+        | { readonly kind: "cancelled_already" | "revoked"; readonly reason: string }
+        | null = null;
+      registerLaunchCommitGuard(commandId, () =>
+        Effect.gen(function* () {
+          const [guardCrew] = yield* sql<{ readonly state: string; readonly leaseEpoch: number }>`
+            SELECT state, lease_epoch AS "leaseEpoch"
+            FROM xtwork_crew_runs
+            WHERE crew_id = ${crew.crewId} LIMIT 1
+          `;
+          if (!guardCrew || guardCrew.state !== "launching" || Number(guardCrew.leaseEpoch) !== leaseEpoch) {
+            commitGuardRejection = {
+              kind: "cancelled_already",
+              reason: "Crew launch superseded or cancelled before commit.",
+            };
+            return yield* imError(commitGuardRejection.reason);
+          }
+          const [guardLeader] = yield* sql<{
+            readonly status: string;
+            readonly capabilityTier: string;
+            readonly dispatchProjectIdsJson: string;
+            readonly awarenessScopeJson: string;
+          }>`
+            SELECT status, capability_tier AS "capabilityTier",
+              dispatch_project_ids_json AS "dispatchProjectIdsJson",
+              awareness_scope_json AS "awarenessScopeJson"
+            FROM xtwork_leaders WHERE id = ${crew.leaderId} LIMIT 1
+          `;
+          const guardAuthorized =
+            guardLeader !== undefined &&
+            isLeaderSqlAuthorizedForCrew(guardLeader, crew.projectId, crew.approvalGrant);
+          if (!guardAuthorized) {
+            commitGuardRejection = {
+              kind: "revoked",
+              reason: "派发提交前领航员权限或派单白名单已收紧，工单已取消",
+            };
+            return yield* imError(commitGuardRejection.reason);
+          }
+        }).pipe(
+          Effect.asVoid,
+          Effect.catchTag("SqlError", (err) => imError(err)),
+        ),
+      );
+      const dispatched = yield* deps.orchestrator
+        .dispatch({
+          type: "thread.create",
+          commandId,
+          threadId: ThreadId.make(crew.threadId),
+          projectId: ProjectId.make(crew.projectId),
+          title: crew.title,
+          modelSelection,
+          worktreePath: null,
+          branch: null,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdBy: "user",
+          creationSource: "server",
+          initialMessage: {
+            messageId: MessageId.make(`crew-msg:${crew.crewId}`),
+            text: crew.prompt,
+            attachments: [],
+          },
+        })
+        .pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              unregisterLaunchCommitGuard(commandId);
+            }),
+          ),
+          Effect.result,
+        );
+
+      if (dispatched._tag === "Failure") {
+        const rejection = commitGuardRejection as
+          | { readonly kind: "cancelled_already" | "revoked"; readonly reason: string }
+          | null;
+        if (rejection?.kind === "revoked") {
           yield* sql`
             UPDATE xtwork_crew_runs
             SET state = 'cancelled',
               lease_expires_at = NULL,
-              terminal_outcome = '派发前领航员权限或派单白名单已收紧，工单已取消',
+              terminal_outcome = ${rejection.reason},
               digest_state = 'skipped',
               updated_at = ${Date.now()}
             WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
           `;
-          return false;
+        } else if (rejection?.kind !== "cancelled_already") {
+          yield* recordCrewTerminal({
+            crew,
+            nextState: "failed",
+            outcome: dispatched.failure instanceof Error ? dispatched.failure.message : "Crew launch failed.",
+            lastError: dispatched.failure instanceof Error ? dispatched.failure.message : "Crew launch failed.",
+            expectedLeaseEpoch: leaseEpoch,
+            nowMs: Date.now(),
+          });
         }
-        return true;
-      }),
+        yield* flushPendingInterrupts();
+        return (yield* getCrew(crew.crewId))!;
+      }
+
+      const createdEvt = dispatched.success.storedEvents.find((e) => e.event.type === "run.created")?.event;
+      const dispatchedRunId = createdEvt?.type === "run.created" ? createdEvt.payload.id : null;
+      if (dispatchedRunId !== null) {
+        yield* deps.leaders.attachRunId(commandId, dispatchedRunId).pipe(Effect.ignore);
+      }
+
+      const latestLeader = yield* deps.leaders.getLeader(crew.leaderId);
+      const stillAuthorized =
+        latestLeader !== undefined &&
+        latestLeader.status === "active" &&
+        latestLeader.capabilityTier !== "observe" &&
+        isProjectInAwarenessScope(latestLeader, crew.projectId) &&
+        (crew.approvalGrant === "explicit" ||
+          ((latestLeader.capabilityTier === "scoped_dispatch" ||
+            latestLeader.capabilityTier === "full_crew") &&
+            latestLeader.dispatchProjectIds.includes(crew.projectId)));
+
+      let claimed = false;
+      if (stillAuthorized) {
+        const updatedRows = yield* sql<{ readonly crewId: string }>`
+          UPDATE xtwork_crew_runs
+          SET state = 'running',
+            lease_expires_at = NULL,
+            dispatched_run_id = COALESCE(${dispatchedRunId}, dispatched_run_id),
+            updated_at = ${Date.now()}
+          WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+          RETURNING crew_id AS "crewId"
+        `;
+        claimed = updatedRows.length > 0;
+      } else {
+        yield* sql`
+          UPDATE xtwork_crew_runs
+          SET state = 'cancelled',
+            lease_expires_at = NULL,
+            dispatched_run_id = COALESCE(${dispatchedRunId}, dispatched_run_id),
+            interrupt_pending = 1,
+            terminal_outcome = '启动期间领航员权限或派单白名单已收紧，工单已取消',
+            digest_state = 'skipped',
+            updated_at = ${Date.now()}
+          WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+        `;
+      }
+      if (!claimed) {
+        yield* sql`
+          UPDATE xtwork_crew_runs
+          SET dispatched_run_id = COALESCE(${dispatchedRunId}, dispatched_run_id),
+            interrupt_pending = 1
+          WHERE crew_id = ${crew.crewId}
+        `;
+        yield* flushPendingInterrupts();
+      }
+      return (yield* getCrew(crew.crewId))!;
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          inFlightLaunches.delete(inFlightKey);
+        }),
+      ),
     );
-    if (!preAuthorized) {
-      return (yield* getCrew(crew.crewId))!;
-    }
-    const dispatched = yield* deps.orchestrator
-      .dispatch({
-        type: "thread.create",
-        commandId,
-        threadId: ThreadId.make(crew.threadId),
-        projectId: ProjectId.make(crew.projectId),
-        title: crew.title,
-        modelSelection,
-        worktreePath: null,
-        branch: null,
-        runtimeMode: "approval-required",
-        interactionMode: "default",
-        createdBy: "user",
-        creationSource: "server",
-        initialMessage: {
-          messageId: MessageId.make(`crew-msg:${crew.crewId}`),
-          text: crew.prompt,
-          attachments: [],
-        },
-      })
-      .pipe(Effect.result);
-
-    if (dispatched._tag === "Failure") {
-      yield* recordCrewTerminal({
-        crew,
-        nextState: "failed",
-        outcome: dispatched.failure instanceof Error ? dispatched.failure.message : "Crew launch failed.",
-        lastError: dispatched.failure instanceof Error ? dispatched.failure.message : "Crew launch failed.",
-        nowMs: Date.now(),
-      });
-      return (yield* getCrew(crew.crewId))!;
-    }
-
-    const createdEvt = dispatched.success.storedEvents.find((e) => e.event.type === "run.created")?.event;
-    const dispatchedRunId = createdEvt?.type === "run.created" ? createdEvt.payload.id : null;
-    if (dispatchedRunId !== null) {
-      yield* deps.leaders.attachRunId(commandId, dispatchedRunId).pipe(Effect.ignore);
-    }
-
-    const latestLeader = yield* deps.leaders.getLeader(crew.leaderId);
-    const stillAuthorized =
-      latestLeader !== undefined &&
-      latestLeader.status === "active" &&
-      latestLeader.capabilityTier !== "observe" &&
-      isProjectInAwarenessScope(latestLeader, crew.projectId) &&
-      (crew.approvalGrant === "explicit" ||
-        ((latestLeader.capabilityTier === "scoped_dispatch" ||
-          latestLeader.capabilityTier === "full_crew") &&
-          latestLeader.dispatchProjectIds.includes(crew.projectId)));
-
-    let claimed = false;
-    if (stillAuthorized) {
-      const updatedRows = yield* sql<{ readonly crewId: string }>`
-        UPDATE xtwork_crew_runs
-        SET state = 'running',
-          lease_expires_at = NULL,
-          dispatched_run_id = COALESCE(${dispatchedRunId}, dispatched_run_id),
-          updated_at = ${Date.now()}
-        WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
-        RETURNING crew_id AS "crewId"
-      `;
-      claimed = updatedRows.length > 0;
-    } else {
-      yield* sql`
-        UPDATE xtwork_crew_runs
-        SET state = 'cancelled',
-          lease_expires_at = NULL,
-          dispatched_run_id = COALESCE(${dispatchedRunId}, dispatched_run_id),
-          interrupt_pending = 1,
-          terminal_outcome = '启动期间领航员权限或派单白名单已收紧，工单已取消',
-          digest_state = 'skipped',
-          updated_at = ${Date.now()}
-        WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
-      `;
-    }
-    if (!claimed) {
-      yield* sql`
-        UPDATE xtwork_crew_runs
-        SET dispatched_run_id = COALESCE(${dispatchedRunId}, dispatched_run_id),
-          interrupt_pending = 1
-        WHERE crew_id = ${crew.crewId}
-      `;
-      yield* flushPendingInterrupts();
-    }
-    return (yield* getCrew(crew.crewId))!;
   });
 
   const reconcileCrewRuns = Effect.fnUntraced(function* (nowMs = Date.now()) {
-    return yield* promoteLock.withPermit(
+    const reservedToLaunch: Array<{ readonly crew: CrewRunRecord; readonly leaseEpoch: number }> = [];
+    yield* promoteLock.withPermit(
       Effect.gen(function* () {
         yield* flushPendingInterrupts();
-        const reservedToLaunch: Array<{ readonly crew: CrewRunRecord; readonly leaseEpoch: number }> = [];
         yield* slotArbiter.withReservationLock(
           Effect.gen(function* () {
             const snapshotByThread = yield* loadSnapshotMap();
@@ -956,6 +1089,9 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                   continue;
                 }
                 if (crew.leaseExpiresAt !== null && crew.leaseExpiresAt <= nowMs) {
+                  if (inFlightLaunches.has(`${crew.crewId}:${crew.leaseEpoch}`)) {
+                    continue;
+                  }
                   if (deps.orchestrator) {
                     const recordsRes = yield* deps.orchestrator
                       .getThreadRecords(ThreadId.make(crew.threadId), ["runs"])
@@ -1215,6 +1351,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                   setCrewCache(updatedRec);
                   activeGlobal += 1;
                   activeByProject[crew.projectId] = projectActive + 1;
+                  inFlightLaunches.add(`${updatedRec.crewId}:${nextEpoch}`);
                   reservedToLaunch.push({ crew: updatedRec, leaseEpoch: nextEpoch });
                 }
               }),
@@ -1223,13 +1360,24 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         );
 
         yield* flushPendingInterrupts();
-        for (const entry of reservedToLaunch) {
-          yield* launchReservedCrew(entry.crew, entry.leaseEpoch, nowMs);
-        }
-
-        return yield* getSlotBudget(Date.now());
       }),
     );
+
+    yield* Effect.gen(function* () {
+      for (const entry of reservedToLaunch) {
+        yield* launchReservedCrew(entry.crew, entry.leaseEpoch, nowMs);
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          for (const entry of reservedToLaunch) {
+            inFlightLaunches.delete(`${entry.crew.crewId}:${entry.leaseEpoch}`);
+          }
+        }),
+      ),
+    );
+
+    return yield* getSlotBudget(Date.now());
   });
 
   const mapCrewDispatchStatus = (state: CrewRunState) => {
@@ -1492,10 +1640,20 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
   });
 
   const prepareArchiveForLeader = Effect.fnUntraced(function* (leaderId: string) {
-    const blocking = yield* listCrews({
-      leaderId,
-      states: ["launching", "running", "queued"],
-    });
+    const blockingRows = yield* sql<CrewRow>`
+      SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
+        project_id AS "projectId", parent_thread_id AS "parentThreadId", parent_run_id AS "parentRunId",
+        client_request_id AS "clientRequestId", title, prompt, state, approval_grant AS "approvalGrant",
+        lease_epoch AS "leaseEpoch", lease_expires_at AS "leaseExpiresAt",
+        auto_coding_used AS "autoCodingUsed", terminal_outcome AS "terminalOutcome",
+        digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
+        created_at AS "createdAt", updated_at AS "updatedAt"
+      FROM xtwork_crew_runs
+      WHERE leader_id = ${leaderId}
+        AND (state IN ('launching', 'running', 'queued') OR interrupt_pending = 1)
+      ORDER BY created_at DESC
+    `;
+    const blocking = blockingRows.map(rowToCrew);
     if (blocking.length > 0) {
       return {
         blocked: true as const,

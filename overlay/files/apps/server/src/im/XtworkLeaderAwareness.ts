@@ -6,14 +6,17 @@ import type { PluginApprovalRequest, XtworkPluginApprovals } from "../mcp/Xtwork
 import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import {
   evaluateThreadAccess,
-  extractLeaderIdFromDesktopThread,
-  isLeaderDesktopThread,
   type ApprovalRequest,
   type ImApprovals,
   type ReplyAudience,
   type TurnExecutionContext,
 } from "./XtworkImSecurity.ts";
 import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
+import {
+  classifyNavigatorTargetOwnership,
+  resolveSnapshotThreadAncestors,
+  type NavigatorTargetThread,
+} from "./XtworkNavigatorScope.ts";
 
 export interface ScopedThreadSummary {
   readonly threadId: string;
@@ -63,6 +66,7 @@ export interface ScopedAwarenessInput {
   readonly leaderStore: Pick<LeaderStore, "isProtectedThreadSync" | "getProtectedContextSync">;
   readonly approvals: Pick<ImApprovals, "listStatusSummary">;
   readonly pluginApprovals?: Pick<XtworkPluginApprovals, "list"> | undefined;
+  readonly unlistedPluginApprovalTargets?: ReadonlyMap<string, NavigatorTargetThread> | undefined;
   readonly environmentId?: EnvironmentId;
   readonly excludeThreadId?: string | null;
 }
@@ -80,8 +84,12 @@ function resolveAuthorizedThreadIds(input: ScopedAwarenessInput): {
   readonly allowedThreadIds: ReadonlySet<string>;
   readonly snapshotThreadIds: ReadonlySet<string>;
 } {
-  const { caller, leader, snapshotThreads, leaderStore, excludeThreadId } = input;
+  const { caller, leader, snapshotThreads, excludeThreadId } = input;
   const ownerDmGrants = new Set(leader.ownerDmDesktopGrants);
+  const threadsById = new Map<string, AgentAwarenessThread>();
+  for (const thread of snapshotThreads) {
+    threadsById.set(thread.id, thread);
+  }
   const authorizedThreads: Array<{
     readonly thread: AgentAwarenessThread;
     readonly isProtected: boolean;
@@ -93,10 +101,20 @@ function resolveAuthorizedThreadIds(input: ScopedAwarenessInput): {
   for (const thread of snapshotThreads) {
     snapshotThreadIds.add(thread.id);
     if (excludeThreadId && thread.id === excludeThreadId) continue;
-    const isProtected = leaderStore.isProtectedThreadSync(thread.id);
-    const protectedCtx = isProtected ? leaderStore.getProtectedContextSync(thread.id) : undefined;
-    const replyAudience: ReplyAudience = protectedCtx?.replyAudience ?? (isProtected ? "group" : "local_only");
-    const isLeaderDesktop = !isProtected && isLeaderDesktopThread(thread.id);
+    const resolvedAncestry = resolveSnapshotThreadAncestors(thread, threadsById);
+    const ownership = classifyNavigatorTargetOwnership(
+      {
+        threadId: thread.id,
+        projectId: thread.projectId,
+        forkedFromThreadId: resolvedAncestry.forkedFromThreadId,
+        parentThreadId: resolvedAncestry.parentThreadId,
+        rootThreadId: resolvedAncestry.rootThreadId,
+        ancestorThreadIds: resolvedAncestry.ancestorThreadIds,
+      },
+      input.leaderStore,
+    );
+    const isProtected = ownership.isProtected;
+    const replyAudience = ownership.replyAudience;
 
     const decision = evaluateThreadAccess({
       caller,
@@ -110,19 +128,13 @@ function resolveAuthorizedThreadIds(input: ScopedAwarenessInput): {
         threadId: thread.id,
         projectId: thread.projectId,
         isProtected,
-        isLeaderDesktop,
+        isLeaderDesktop: ownership.isLeaderDesktop,
         replyAudience,
-        leaderId:
-          protectedCtx?.leaderId ??
-          (isProtected
-            ? "__unassigned__"
-            : isLeaderDesktop
-              ? extractLeaderIdFromDesktopThread(thread.id)
-              : null),
-        connectionId: protectedCtx?.connectionId ?? null,
-        chatId: protectedCtx?.chatId ?? null,
-        parentThreadId: thread.lineage?.parentThreadId ?? null,
-        rootThreadId: thread.lineage?.rootThreadId ?? null,
+        leaderId: ownership.ownerLeaderId,
+        connectionId: ownership.connectionId,
+        chatId: ownership.chatId,
+        parentThreadId: resolvedAncestry.parentThreadId ?? resolvedAncestry.forkedFromThreadId,
+        rootThreadId: resolvedAncestry.rootThreadId,
       },
     });
     if (!decision.allowed) continue;
@@ -139,14 +151,16 @@ function filterScopedPluginApprovals(input: {
   readonly leader: LeaderRecord;
   readonly allowedThreadIds: ReadonlySet<string>;
   readonly snapshotThreadIds: ReadonlySet<string>;
-  readonly leaderStore: Pick<LeaderStore, "isProtectedThreadSync">;
+  readonly leaderStore: Pick<LeaderStore, "isProtectedThreadSync" | "getProtectedContextSync">;
   readonly pluginApprovals?: Pick<XtworkPluginApprovals, "list"> | undefined;
+  readonly unlistedPluginApprovalTargets?: ReadonlyMap<string, NavigatorTargetThread> | undefined;
 }): readonly PluginApprovalRequest[] {
   if (!isVerifiedDesktopOwnerCaller(input.caller) || !input.pluginApprovals) {
     return [];
   }
   const all = input.pluginApprovals.list();
   if (all.length === 0) return [];
+  const ownerDmGrants = new Set(input.leader.ownerDmDesktopGrants);
   return all.filter((item) => {
     if (input.leader.pinnedThreadId && item.threadId === input.leader.pinnedThreadId) {
       return true;
@@ -160,10 +174,38 @@ function filterScopedPluginApprovals(input: {
     if (input.leaderStore.isProtectedThreadSync(item.threadId)) {
       return false;
     }
-    if (isLeaderDesktopThread(item.threadId)) {
-      return extractLeaderIdFromDesktopThread(item.threadId) === input.leader.id;
+    const target = input.unlistedPluginApprovalTargets?.get(item.threadId) ?? {
+      threadId: item.threadId,
+    };
+    const ownership = classifyNavigatorTargetOwnership(target, input.leaderStore);
+    if (ownership.isProtected) {
+      return false;
     }
-    return input.leader.awarenessScope.kind === "all_local";
+    if (ownership.isLeaderDesktop || ownership.ownerLeaderId !== null) {
+      return ownership.ownerLeaderId === input.leader.id;
+    }
+    const decision = evaluateThreadAccess({
+      caller: input.caller,
+      callerLeaderId: input.leader.id,
+      callerThreadId: input.leader.pinnedThreadId,
+      awarenessScope: input.leader.awarenessScope,
+      ownerDmDesktopGrants: ownerDmGrants,
+      imPolicy: input.leader.imPolicy,
+      action: "status_read",
+      target: {
+        threadId: target.threadId,
+        projectId: target.projectId ?? null,
+        isProtected: ownership.isProtected,
+        isLeaderDesktop: ownership.isLeaderDesktop,
+        replyAudience: ownership.replyAudience,
+        leaderId: ownership.ownerLeaderId,
+        connectionId: ownership.connectionId,
+        chatId: ownership.chatId,
+        parentThreadId: target.parentThreadId ?? target.forkedFromThreadId ?? null,
+        rootThreadId: target.rootThreadId ?? null,
+      },
+    });
+    return decision.allowed;
   });
 }
 
@@ -189,6 +231,7 @@ export function buildScopedAwareness(input: ScopedAwarenessInput): ScopedAwarene
     snapshotThreadIds,
     leaderStore,
     pluginApprovals,
+    unlistedPluginApprovalTargets: input.unlistedPluginApprovalTargets,
   });
   const pluginCountByThread: Record<string, number> = {};
   let pluginCountInThreads = 0;
@@ -328,6 +371,7 @@ export function buildOwnerNeedsYou(input: {
   readonly leaderStore: Pick<LeaderStore, "isProtectedThreadSync" | "getProtectedContextSync">;
   readonly approvals: Pick<ImApprovals, "list" | "listStatusSummary">;
   readonly pluginApprovals?: Pick<XtworkPluginApprovals, "list"> | undefined;
+  readonly unlistedPluginApprovalTargets?: ReadonlyMap<string, NavigatorTargetThread> | undefined;
   readonly environmentId?: EnvironmentId;
 }): OwnerNeedsYouView {
   const scopedInput: ScopedAwarenessInput = {
@@ -347,6 +391,7 @@ export function buildOwnerNeedsYou(input: {
     snapshotThreadIds,
     leaderStore: input.leaderStore,
     pluginApprovals: input.pluginApprovals,
+    unlistedPluginApprovalTargets: input.unlistedPluginApprovalTargets,
   });
   return { awareness, approvals, pluginApprovals };
 }

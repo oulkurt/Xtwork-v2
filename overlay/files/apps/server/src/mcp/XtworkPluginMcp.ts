@@ -60,6 +60,25 @@ const toolError = (message: string) =>
 
 const isReadOnlyPluginTool = (tool: PluginTool): boolean => tool.readOnly === true;
 
+const equalPluginValue = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true;
+  if (typeof left !== typeof right || left === null || right === null) return false;
+  if (typeof left !== "object") return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((item, index) => equalPluginValue(item, right[index]));
+  }
+  if (Array.isArray(right)) return false;
+  const leftObj = left as Record<string, unknown>;
+  const rightObj = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftObj).filter((key) => leftObj[key] !== undefined);
+  const rightKeys = Object.keys(rightObj).filter((key) => rightObj[key] !== undefined);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(
+    (key) => Object.hasOwn(rightObj, key) && equalPluginValue(leftObj[key], rightObj[key]),
+  );
+};
+
 type AncestorClassification =
   | { readonly kind: "none" }
   | { readonly kind: "unverified_subagent"; readonly reason: string }
@@ -106,6 +125,16 @@ function wrapShellLookup<E>(
   };
 }
 
+const scopedClassRank = (
+  value: AncestorClassification | undefined,
+): number => {
+  if (!value) return 0;
+  if (value.kind === "protected") return 3;
+  if (value.kind === "desktop") return 2;
+  if (value.kind === "crew") return 1;
+  return 0;
+};
+
 function inspectAncestorChain(
   projection: ThreadShellLookup | undefined,
   threadId: string,
@@ -120,13 +149,52 @@ function inspectAncestorChain(
           }
         : { kind: "none" };
     }
+    const rootRes = yield* Effect.result(projection.getThreadShell(ThreadId.make(threadId)));
+    if (rootRes._tag === "Failure") {
+      return {
+        kind: "unverified_subagent",
+        reason: "Plugin tools are disabled because subagent lineage could not be verified.",
+      };
+    }
+    const rootShell = rootRes.success;
+    if (rootShell === null) {
+      return subagentClaim
+        ? {
+            kind: "unverified_subagent",
+            reason: "Plugin tools are disabled because delegated parent lineage is unavailable.",
+          }
+        : { kind: "none" };
+    }
+    if (rootShell.delegatedFrom != null) {
+      return {
+        kind: "unverified_subagent",
+        reason: "Plugin tools are disabled for cross-environment delegated threads.",
+      };
+    }
+    let isSubagentLineage =
+      subagentClaim || rootShell.lineage?.relationshipToParent === "subagent";
     const visited = new Set<string>([threadId]);
-    const queue: Array<string> = [threadId];
-    let isSubagentLineage = subagentClaim;
+    const queue: Array<string> = [];
+    const rootForked =
+      rootShell.forkedFrom?.type === "run" ? rootShell.forkedFrom.threadId : undefined;
+    for (const parentId of [
+      rootForked,
+      rootShell.lineage?.parentThreadId,
+      rootShell.lineage?.rootThreadId,
+    ]) {
+      if (!parentId || parentId === threadId || visited.has(parentId)) continue;
+      visited.add(parentId);
+      queue.push(parentId);
+    }
     let hops = 0;
+    let matched: AncestorClassification | undefined;
     while (queue.length > 0 && hops < 16) {
       const currentId = queue.shift()!;
       hops += 1;
+      const directClass = classifyScopedThreadId(currentId);
+      if (directClass && scopedClassRank(directClass) > scopedClassRank(matched)) {
+        matched = directClass;
+      }
       const shellRes = yield* Effect.result(projection.getThreadShell(ThreadId.make(currentId)));
       if (shellRes._tag === "Failure") {
         return {
@@ -136,13 +204,15 @@ function inspectAncestorChain(
       }
       const shell = shellRes.success;
       if (shell === null) {
-        if (isSubagentLineage) {
-          return {
-            kind: "unverified_subagent",
-            reason: "Plugin tools are disabled because delegated parent lineage is unavailable.",
-          };
+        if (directClass !== undefined) {
+          continue;
         }
-        continue;
+        return {
+          kind: "unverified_subagent",
+          reason: isSubagentLineage
+            ? "Plugin tools are disabled because delegated parent lineage is unavailable."
+            : "Plugin tools are disabled because thread parent lineage is unavailable.",
+        };
       }
       if (shell.delegatedFrom != null) {
         return {
@@ -156,23 +226,18 @@ function inspectAncestorChain(
       const forkedThreadId = shell.forkedFrom?.type === "run" ? shell.forkedFrom.threadId : undefined;
       const parents = [forkedThreadId, shell.lineage?.parentThreadId, shell.lineage?.rootThreadId];
       for (const parentId of parents) {
-        if (!parentId) continue;
-        const directClass = classifyScopedThreadId(parentId);
-        if (directClass !== undefined) {
-          return directClass;
-        }
-        if (!visited.has(parentId)) {
-          visited.add(parentId);
-          queue.push(parentId);
-        }
+        if (!parentId || parentId === currentId || visited.has(parentId)) continue;
+        visited.add(parentId);
+        queue.push(parentId);
       }
     }
-    return queue.length > 0
-      ? {
-          kind: "unverified_subagent",
-          reason: "Plugin tools are disabled because thread lineage depth exceeded limit.",
-        }
-      : { kind: "none" };
+    if (queue.length > 0) {
+      return {
+        kind: "unverified_subagent",
+        reason: "Plugin tools are disabled because thread lineage depth exceeded limit.",
+      };
+    }
+    return matched ?? { kind: "none" };
   });
 }
 
@@ -506,6 +571,10 @@ export const layer = Layer.effectDiscard(
               if (currentTool === undefined) {
                 return Effect.succeed(toolError(`Plugin tool "${tool.name}" is disabled.`));
               }
+              const initialReadOnly = isReadOnlyPluginTool(currentTool);
+              const initialConfirm = currentTool.confirm === true;
+              const initialDescription = currentTool.description;
+              const initialInputSchema = currentTool.inputSchema;
               const invocation = Option.getOrUndefined(
                 Context.getOption(fiber.context, McpInvocationContext.McpInvocationContext),
               );
@@ -529,7 +598,7 @@ export const layer = Layer.effectDiscard(
                 execution,
                 projection,
                 toolName: currentTool.name,
-                readOnly,
+                readOnly: initialReadOnly,
               }).pipe(
                 Effect.flatMap((policy) => {
                   if (!policy.allowed) {
@@ -553,7 +622,7 @@ export const layer = Layer.effectDiscard(
                   const needsApproval = pluginNeedsApproval(
                     effectiveContext,
                     scope,
-                    currentTool.confirm === true,
+                    initialConfirm,
                   );
                   return Effect.context<never>().pipe(
                     Effect.flatMap((effectContext) => {
@@ -588,6 +657,25 @@ export const layer = Layer.effectDiscard(
                                     signal,
                                   );
                                 }
+                              }
+                              const latestTool = activeTools.get(currentTool.name);
+                              if (latestTool === undefined) {
+                                throw new Error(`Plugin tool "${currentTool.name}" is disabled.`);
+                              }
+                              const latestReadOnly = isReadOnlyPluginTool(latestTool);
+                              const latestConfirm = latestTool.confirm === true;
+                              const latestDescription = latestTool.description;
+                              if (
+                                latestReadOnly !== initialReadOnly ||
+                                latestConfirm !== initialConfirm ||
+                                latestDescription !== initialDescription ||
+                                !equalPluginValue(latestTool.inputSchema, initialInputSchema)
+                              ) {
+                                throw new Error(
+                                  `Plugin tool "${currentTool.name}" changed while executing. Please re-run the tool.`,
+                                );
+                              }
+                              if (needsApproval) {
                                 const recheckedPolicy = await runRecheck(
                                   resolvePluginCallerPolicy({
                                     threadId: thread.threadId,
@@ -595,20 +683,20 @@ export const layer = Layer.effectDiscard(
                                     subagent: thread.subagent,
                                     execution,
                                     projection,
-                                    toolName: currentTool.name,
-                                    readOnly,
+                                    toolName: latestTool.name,
+                                    readOnly: latestReadOnly,
                                   }),
                                 );
                                 if (!recheckedPolicy.allowed || recheckedPolicy.triggerOrigin === "auto") {
                                   throw new Error(
                                     !recheckedPolicy.allowed
                                       ? recheckedPolicy.reason
-                                      : `Plugin tool "${currentTool.name}" requires interactive approval and is disabled during automated turns.`,
+                                      : `Plugin tool "${latestTool.name}" requires interactive approval and is disabled during automated turns.`,
                                   );
                                 }
                               }
                               return host.invoke(
-                                currentTool.name,
+                                latestTool.name,
                                 (scoped ? toolArgs : input ?? {}) as typeof input & {},
                                 {
                                   threadId: thread.threadId,

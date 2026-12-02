@@ -73,8 +73,13 @@ import { buildOwnerNeedsYou, redactDiagnosticText } from "./XtworkLeaderAwarenes
 import {
   XtworkNavigatorHome,
   setActiveNavigatorHomeContextHook,
+  syncLeaderSoulFilesAndDb,
   truncateCodePoints,
 } from "./XtworkNavigatorHome.ts";
+import {
+  buildNavigatorTargetThread,
+  type NavigatorTargetThread,
+} from "./XtworkNavigatorScope.ts";
 import {
   makeNavigatorInquiriesStore,
   type AskInquiryPayload,
@@ -152,9 +157,29 @@ export interface XtworkPolicyHook {
 
 let activePolicyHook: XtworkPolicyHook | undefined;
 let policyStoreInitFailed = false;
+const activeLaunchCommitGuards = new Map<string, () => Effect.Effect<void, ImError>>();
+
+export function registerLaunchCommitGuard(
+  commandId: string,
+  guard: () => Effect.Effect<void, ImError>,
+): void {
+  activeLaunchCommitGuards.set(commandId, guard);
+}
+
+export function unregisterLaunchCommitGuard(commandId: string): void {
+  activeLaunchCommitGuards.delete(commandId);
+}
+
+export function hasActiveLaunchCommitGuard(commandId: string): boolean {
+  return activeLaunchCommitGuards.has(commandId);
+}
 
 export function setActiveXtworkPolicyHook(hook: XtworkPolicyHook | undefined): void {
   activePolicyHook = hook;
+}
+
+export function hasActiveXtworkPolicyHook(): boolean {
+  return activePolicyHook !== undefined || policyStoreInitFailed;
 }
 
 export function isProtectedXtworkThread(threadId: string | undefined): boolean {
@@ -231,11 +256,19 @@ export function bindXtworkRunPolicyInTxn(
   threadId: string,
   runId: string,
 ): Effect.Effect<PersistedRunPolicy | undefined, ImError> {
-  if (activePolicyHook) return activePolicyHook.bindRunPolicyInTxn(commandId, threadId, runId);
-  if (isImThread(threadId) || policyStoreInitFailed) {
-    return Effect.fail(imError("Protected run refused: Leader policy service is unavailable."));
-  }
-  return Effect.undefined;
+  return Effect.gen(function* () {
+    const launchGuard = activeLaunchCommitGuards.get(commandId);
+    if (launchGuard) {
+      yield* launchGuard();
+    }
+    if (activePolicyHook) {
+      return yield* activePolicyHook.bindRunPolicyInTxn(commandId, threadId, runId);
+    }
+    if (isImThread(threadId) || policyStoreInitFailed) {
+      return yield* imError("Protected run refused: Leader policy service is unavailable.");
+    }
+    return undefined;
+  });
 }
 
 export function publishXtworkBoundRunPolicySync(record: PersistedRunPolicy): void {
@@ -1006,6 +1039,10 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     yield* inquiries.reconcilePendingHomeWriteJournals(home).pipe(Effect.ignore);
   }
   if (leaders && home) {
+    const existingLeaders = yield* leaders.listLeaders().pipe(Effect.orElseSucceed(() => [] as LeaderRecord[]));
+    for (const existingLeader of existingLeaders) {
+      yield* tryWork(() => home.reconcilePendingMirrorSyncs(existingLeader.id)).pipe(Effect.ignore);
+    }
     const defaultLeader = yield* leaders.ensureDefaultLeader();
     if (memory) {
       const migratedRole = yield* tryWork(() => memory.read("role", undefined, DEFAULT_LEADER_ID)).pipe(
@@ -1516,6 +1553,50 @@ const EMPTY_PATROL_SUMMARY: PatrolSummaryView = {
   tokensAvoidedTotal: 0,
 };
 
+const resolveUnlistedPluginApprovalTargets = Effect.fnUntraced(function* (
+  service: ImService,
+  pluginApprovals: Pick<XtworkPluginApprovals, "list"> | undefined,
+  snapshotThreads: ReadonlyArray<{ readonly id: string }>,
+): Effect.fn.Return<ReadonlyMap<string, NavigatorTargetThread>> {
+  const map = new Map<string, NavigatorTargetThread>();
+  const getShell = service.orchestrator
+    ? (tid: ThreadId) =>
+        service.orchestrator!.getThreadShell(tid).pipe(Effect.mapError((cause) => imError(cause)))
+    : service.projection
+      ? (tid: ThreadId) =>
+          service.projection!.getThreadShell(tid).pipe(Effect.mapError((cause) => imError(cause)))
+      : undefined;
+  if (!pluginApprovals || !getShell) return map;
+  const snapshotIds = new Set(snapshotThreads.map((t) => String(t.id)));
+  const missingIds = [
+    ...new Set(
+      pluginApprovals
+        .list()
+        .map((item) => item.threadId)
+        .filter((tid) => !snapshotIds.has(tid)),
+    ),
+  ];
+  for (const tid of missingIds) {
+    const shellRes = yield* getShell(ThreadId.make(tid)).pipe(Effect.result);
+    if (shellRes._tag === "Failure") {
+      map.set(tid, { threadId: tid, ancestorThreadIds: ["__unresolved_ancestor__"] });
+      continue;
+    }
+    const shell = shellRes.success;
+    const target = yield* buildNavigatorTargetThread(
+      getShell,
+      shell ?? { id: tid, checkAncestors: true },
+    ).pipe(
+      Effect.orElseSucceed(() => ({
+        threadId: tid,
+        ancestorThreadIds: ["__unresolved_ancestor__"],
+      })),
+    );
+    map.set(tid, target);
+  }
+  return map;
+});
+
 const fetchLeaderOverview = Effect.fnUntraced(function* (
   service: ImService,
   leaderId: string,
@@ -1539,6 +1620,11 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (
         Effect.orElseSucceed(() => ({ snapshotSequence: 0, threads: [] })),
       )
     : { snapshotSequence: 0, threads: [] };
+  const unlistedPluginApprovalTargets = yield* resolveUnlistedPluginApprovalTargets(
+    service,
+    pluginApprovals,
+    snapshot.threads,
+  );
   const projectTitleById = yield* loadProjectTitleById(service.projectStore);
 
   const latestLeader = (yield* service.leaders.getLeader(leader.id)) ?? leader;
@@ -1554,6 +1640,7 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (
     leaderStore: service.leaders,
     approvals: service.approvals,
     pluginApprovals,
+    unlistedPluginApprovalTargets,
   });
 
   const boundPlatforms = yield* service.leaders.listBoundPlatforms(latestLeader.id);
@@ -1618,6 +1705,11 @@ const fetchAllLeaderOverviews = Effect.fnUntraced(function* (
         Effect.orElseSucceed(() => ({ snapshotSequence: 0, threads: [] })),
       )
     : { snapshotSequence: 0, threads: [] };
+  const unlistedPluginApprovalTargets = yield* resolveUnlistedPluginApprovalTargets(
+    service,
+    pluginApprovals,
+    snapshot.threads,
+  );
   const projectTitleById = yield* loadProjectTitleById(service.projectStore);
   const latestLeaders = yield* leadersStore.listLeaders();
   const latestLeaderById = new Map(latestLeaders.map((item) => [item.id, item]));
@@ -1671,6 +1763,7 @@ const fetchAllLeaderOverviews = Effect.fnUntraced(function* (
         leaderStore: leadersStore,
         approvals: service.approvals,
         pluginApprovals,
+        unlistedPluginApprovalTargets,
       });
       const boundPlatforms = boundPlatformsByLeader.get(latestLeader.id) ?? [];
       return {
@@ -3166,109 +3259,147 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             if (existing.kind === "memory_guard" && decision === "accepted") {
               if (!service.home) return failure("领航员档案服务暂不可用。", 503);
               const payload = existing.payload as MemoryGuardInquiryPayload;
-              const snapshotRes = yield* tryWork(() =>
-                service.home!.inspectMemoryFiles({
-                  leaderId,
-                  scope: payload.scope,
-                  ...(payload.note ? { note: payload.note } : {}),
-                }),
-              ).pipe(Effect.result);
-              if (snapshotRes._tag === "Failure") {
-                return failure(snapshotRes.failure.message, 400);
-              }
-              const snapshot = snapshotRes.success;
-              if (snapshot.effectiveSha256 !== payload.previousSha256) {
-                return failure("记忆文件在等待确认期间已被修改，当前提案快照已失效。", 409);
-              }
-              const journalRes = yield* inquiriesStore
-                .recordHomeWriteJournal({
-                  inquiryId,
-                  leaderId,
-                  scope: payload.scope,
-                  ...(payload.note ? { note: payload.note } : {}),
-                  prevContent: snapshot.effectiveContent,
-                  prevSha256: payload.previousSha256,
-                  nextSha256: payload.nextSha256,
-                  prevPrimaryExists: snapshot.primaryExists,
-                  prevPrimaryContent: snapshot.primaryContent,
-                  prevFallbackExists: snapshot.fallbackExists,
-                  prevFallbackContent: snapshot.fallbackContent,
-                })
-                .pipe(Effect.result);
-              if (journalRes._tag === "Failure") {
-                return failure("记录记忆写入保护日志失败，已拒绝覆盖写入。", 500);
-              }
-              let writeAttempted = false;
-              let returnedPreWriteConflict = false;
-              const txRes = yield* runInTx(
-                Effect.gen(function* () {
-                  const decided = yield* inquiriesStore.decideInquiry({
-                    id: inquiryId,
-                    leaderId,
-                    expectedPayloadHash,
-                    decision: "accepted",
-                    result: resultObj,
-                  });
-                  if (!decided.ok) {
-                    return yield* Effect.fail(routeFail(decided.code === "not_found" ? 404 : 409, decided.message));
-                  }
-                  yield* appendInquiryItemEvent(decided.inquiry).pipe(
-                    Effect.mapError((err) => routeFail(400, err instanceof Error ? err.message : String(err))),
+              return yield* Effect.context<never>().pipe(
+                Effect.flatMap((effectContext) => {
+                  const runInCurrentEffect = Effect.runPromiseWith(effectContext);
+                  return tryWork(() =>
+                    service.home!.withMemoryFileLock(
+                      {
+                        leaderId,
+                        scope: payload.scope,
+                        ...(payload.note ? { note: payload.note } : {}),
+                      },
+                      () =>
+                        runInCurrentEffect(
+                          Effect.gen(function* () {
+                            const snapshotRes = yield* tryWork(() =>
+                              service.home!.inspectMemoryFiles({
+                                leaderId,
+                                scope: payload.scope,
+                                ...(payload.note ? { note: payload.note } : {}),
+                                skipLock: true,
+                              }),
+                            ).pipe(Effect.result);
+                            if (snapshotRes._tag === "Failure") {
+                              return failure(snapshotRes.failure.message, 400);
+                            }
+                            const snapshot = snapshotRes.success;
+                            if (snapshot.effectiveSha256 !== payload.previousSha256) {
+                              return failure("记忆文件在等待确认期间已被修改，当前提案快照已失效。", 409);
+                            }
+                            const journalRes = yield* inquiriesStore
+                              .recordHomeWriteJournal({
+                                inquiryId,
+                                leaderId,
+                                scope: payload.scope,
+                                ...(payload.note ? { note: payload.note } : {}),
+                                prevContent: snapshot.effectiveContent,
+                                prevSha256: payload.previousSha256,
+                                nextSha256: payload.nextSha256,
+                                prevPrimaryExists: snapshot.primaryExists,
+                                prevPrimaryContent: snapshot.primaryContent,
+                                prevFallbackExists: snapshot.fallbackExists,
+                                prevFallbackContent: snapshot.fallbackContent,
+                              })
+                              .pipe(Effect.result);
+                            if (journalRes._tag === "Failure") {
+                              return failure("记录记忆写入保护日志失败，已拒绝覆盖写入。", 500);
+                            }
+                            let writeAttempted = false;
+                            let returnedPreWriteConflict = false;
+                            const txRes = yield* runInTx(
+                              Effect.gen(function* () {
+                                const decided = yield* inquiriesStore.decideInquiry({
+                                  id: inquiryId,
+                                  leaderId,
+                                  expectedPayloadHash,
+                                  decision: "accepted",
+                                  result: resultObj,
+                                });
+                                if (!decided.ok) {
+                                  return yield* Effect.fail(
+                                    routeFail(decided.code === "not_found" ? 404 : 409, decided.message),
+                                  );
+                                }
+                                yield* appendInquiryItemEvent(decided.inquiry).pipe(
+                                  Effect.mapError((err) =>
+                                    routeFail(400, err instanceof Error ? err.message : String(err)),
+                                  ),
+                                );
+                                writeAttempted = true;
+                                const writeRes = yield* tryWork(() =>
+                                  service.home!.writeMemoryChecked({
+                                    leaderId,
+                                    scope: payload.scope,
+                                    ...(payload.note ? { note: payload.note } : {}),
+                                    nextText: payload.proposedText,
+                                    expectedSha256: payload.previousSha256,
+                                    bypassDegradationCheck: true,
+                                    skipLock: true,
+                                  }),
+                                ).pipe(Effect.mapError((err) => routeFail(400, err.message)));
+                                if (writeRes.status !== "written") {
+                                  returnedPreWriteConflict = true;
+                                  return yield* Effect.fail(
+                                    routeFail(409, "记忆文件在等待确认期间已被修改，当前提案快照已失效。"),
+                                  );
+                                }
+                                yield* inquiriesStore
+                                  .deleteHomeWriteJournal(inquiryId)
+                                  .pipe(Effect.mapError(() => routeFail(500, "清理记忆写入日志失败。")));
+                                return { inquiry: decided.inquiry, writeResult: writeRes };
+                              }),
+                            ).pipe(Effect.result);
+                            if (txRes._tag === "Failure") {
+                              const shouldRestoreFiles = writeAttempted && !returnedPreWriteConflict;
+                              let rollbackSucceeded = !shouldRestoreFiles;
+                              if (shouldRestoreFiles) {
+                                const restored = yield* tryWork(() =>
+                                  service.home!.restoreMemoryFiles({
+                                    leaderId,
+                                    scope: payload.scope,
+                                    ...(payload.note ? { note: payload.note } : {}),
+                                    expectedNextSha256: payload.nextSha256,
+                                    primaryExists: snapshot.primaryExists,
+                                    primaryContent: snapshot.primaryContent,
+                                    fallbackExists: snapshot.fallbackExists,
+                                    fallbackContent: snapshot.fallbackContent,
+                                    skipLock: true,
+                                  }),
+                                ).pipe(Effect.result);
+                                rollbackSucceeded =
+                                  restored._tag === "Success" && restored.success.restored;
+                              }
+                              if (rollbackSucceeded) {
+                                yield* inquiriesStore
+                                  .deleteHomeWriteJournal(inquiryId)
+                                  .pipe(Effect.ignore);
+                              }
+                              const err = txRes.failure;
+                              if (
+                                err &&
+                                typeof err === "object" &&
+                                "_tag" in err &&
+                                err._tag === "RouteFail"
+                              ) {
+                                return failure((err as RouteFail).message, (err as RouteFail).status);
+                              }
+                              return failure(
+                                err instanceof Error ? err.message : "确认记忆更新失败。",
+                                400,
+                              );
+                            }
+                            return response({
+                              inquiry: txRes.success.inquiry,
+                              writeResult: txRes.success.writeResult,
+                            });
+                          }),
+                        ),
+                    ),
                   );
-                  writeAttempted = true;
-                  const writeRes = yield* tryWork(() =>
-                    service.home!.writeMemoryChecked({
-                      leaderId,
-                      scope: payload.scope,
-                      ...(payload.note ? { note: payload.note } : {}),
-                      nextText: payload.proposedText,
-                      expectedSha256: payload.previousSha256,
-                      bypassDegradationCheck: true,
-                    }),
-                  ).pipe(Effect.mapError((err) => routeFail(400, err.message)));
-                  if (writeRes.status !== "written") {
-                    returnedPreWriteConflict = true;
-                    return yield* Effect.fail(
-                      routeFail(409, "记忆文件在等待确认期间已被修改，当前提案快照已失效。"),
-                    );
-                  }
-                  yield* inquiriesStore
-                    .deleteHomeWriteJournal(inquiryId)
-                    .pipe(Effect.mapError(() => routeFail(500, "清理记忆写入日志失败。")));
-                  return { inquiry: decided.inquiry, writeResult: writeRes };
                 }),
-              ).pipe(Effect.result);
-              if (txRes._tag === "Failure") {
-                const shouldRestoreFiles = writeAttempted && !returnedPreWriteConflict;
-                let rollbackSucceeded = !shouldRestoreFiles;
-                if (shouldRestoreFiles) {
-                  const restored = yield* tryWork(() =>
-                    service.home!.restoreMemoryFiles({
-                      leaderId,
-                      scope: payload.scope,
-                      ...(payload.note ? { note: payload.note } : {}),
-                      expectedNextSha256: payload.nextSha256,
-                      primaryExists: snapshot.primaryExists,
-                      primaryContent: snapshot.primaryContent,
-                      fallbackExists: snapshot.fallbackExists,
-                      fallbackContent: snapshot.fallbackContent,
-                    }),
-                  ).pipe(Effect.result);
-                  rollbackSucceeded = restored._tag === "Success" && restored.success.restored;
-                }
-                if (rollbackSucceeded) {
-                  yield* inquiriesStore.deleteHomeWriteJournal(inquiryId).pipe(Effect.ignore);
-                }
-                const err = txRes.failure;
-                if (err && typeof err === "object" && "_tag" in err && err._tag === "RouteFail") {
-                  return failure((err as RouteFail).message, (err as RouteFail).status);
-                }
-                return failure(err instanceof Error ? err.message : "确认记忆更新失败。", 400);
-              }
-              return response({
-                inquiry: txRes.success.inquiry,
-                writeResult: txRes.success.writeResult,
-              });
+                Effect.catch((err) => Effect.succeed(failure(err.message, 500))),
+              );
             }
 
             if (existing.kind === "crew_dispatch" && !service.crewScheduler) {
@@ -3923,18 +4054,34 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             }),
           );
         }
-        if (kind === "soul" || kind === "crew" || kind === "skill") {
+        if (kind === "soul") {
+          const syncedRes = yield* tryWork(() =>
+            syncLeaderSoulFilesAndDb({
+              home: service.home!,
+              ...(service.leaders ? { leaders: service.leaders } : {}),
+              leaderId,
+              content,
+            }),
+          ).pipe(Effect.result);
+          if (syncedRes._tag === "Failure") {
+            return failure(syncedRes.failure.message, 400);
+          }
+          if (!syncedRes.success.ok) {
+            return failure(
+              syncedRes.success.message,
+              syncedRes.success.reason === "not_found" ? 404 : 500,
+            );
+          }
+          return response({
+            sha256: syncedRes.success.sha256,
+            relativePath: syncedRes.success.relativePath,
+          });
+        }
+        if (kind === "crew" || kind === "skill") {
           return yield* withLeaderLock(
             service,
             leaderId,
             Effect.gen(function* () {
-              const prevSoulSnap =
-                kind === "soul"
-                  ? yield* tryWork(() => service.home!.inspectSoulFiles(leaderId)).pipe(Effect.result)
-                  : undefined;
-              if (prevSoulSnap && prevSoulSnap._tag === "Failure") {
-                return failure(prevSoulSnap.failure.message, 400);
-              }
               const writeRes = yield* tryWork(() =>
                 service.home!.writeStaticFile({
                   leaderId,
@@ -3947,19 +4094,6 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               ).pipe(Effect.result);
               if (writeRes._tag === "Failure") {
                 return failure(writeRes.failure.message, 400);
-              }
-              if (kind === "soul" && service.leaders) {
-                const updated = yield* service.leaders
-                  .updateLeader(leaderId, { role: content })
-                  .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
-                if (updated._tag === "Failure") {
-                  if (prevSoulSnap && prevSoulSnap._tag === "Success") {
-                    yield* tryWork(() =>
-                      service.home!.restoreSoulFiles(leaderId, prevSoulSnap.success),
-                    ).pipe(Effect.ignore);
-                  }
-                  return failure(updated.failure.message, 500);
-                }
               }
               return response(writeRes.success);
             }),
@@ -4313,6 +4447,30 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     if (Buffer.byteLength(nextRoleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
       return failure("角色说明不能超过 64 KiB。", 400);
     }
+    if (service.home) {
+      if (service.leaders) {
+        const existingLeader = yield* service.leaders.getLeader(leaderId);
+        if (!existingLeader || existingLeader.status === "archived") {
+          return failure("找不到对应的领航员。", 404);
+        }
+      }
+      const syncedRes = yield* tryWork(() =>
+        syncLeaderSoulFilesAndDb({
+          home: service.home!,
+          ...(service.leaders ? { leaders: service.leaders } : {}),
+          leaderId,
+          content: nextRoleText,
+        }),
+      ).pipe(Effect.result);
+      if (syncedRes._tag === "Failure") return failure(syncedRes.failure.message, 400);
+      if (!syncedRes.success.ok) {
+        return failure(
+          syncedRes.success.message,
+          syncedRes.success.reason === "not_found" ? 404 : 500,
+        );
+      }
+      return response({ text: nextRoleText });
+    }
     return yield* withLeaderLock(
       service,
       leaderId,
@@ -4323,15 +4481,10 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             return failure("找不到对应的领航员。", 404);
           }
         }
-        const roleResult = service.home
-          ? yield* tryWork(async () => {
-              await service.home!.writeStaticFile({ leaderId, kind: "soul", content: nextRoleText });
-              return { text: nextRoleText };
-            }).pipe(Effect.result)
-          : yield* tryWork(async () => {
-              await memory.write("role", nextRoleText, undefined, leaderId);
-              return { text: await memory.read("role", undefined, leaderId) };
-            }).pipe(Effect.result);
+        const roleResult = yield* tryWork(async () => {
+          await memory.write("role", nextRoleText, undefined, leaderId);
+          return { text: await memory.read("role", undefined, leaderId) };
+        }).pipe(Effect.result);
         if (roleResult._tag === "Failure") return failure(roleResult.failure.message, 400);
         if (service.leaders) {
           const updated = yield* service.leaders

@@ -268,6 +268,20 @@ function InquiryCardRow({
                 : inquiry.itemId
                   ? `item=${inquiry.itemId}`
                   : "",
+              typeof fields.title === "string" && fields.title ? `title=${fields.title}` : "",
+              typeof fields.status === "string" && fields.status ? `status=${fields.status}` : "",
+              typeof fields.priority === "string" && fields.priority ? `priority=${fields.priority}` : "",
+              typeof fields.doneMeans === "string" && fields.doneMeans ? `doneMeans=${fields.doneMeans}` : "",
+              typeof fields.description === "string" && fields.description
+                ? `description=${fields.description}`
+                : "",
+              typeof fields.expectedVersion === "number" && Number.isFinite(fields.expectedVersion)
+                ? `expectedVersion=${fields.expectedVersion}`
+                : "",
+              typeof fields.note === "string" && fields.note ? `note=${fields.note}` : "",
+              fields.snoozedUntil !== undefined && fields.snoozedUntil !== null
+                ? `snoozedUntil=${String(fields.snoozedUntil)}`
+                : "",
               typeof fields.templateId === "string" && fields.templateId ? `template=${fields.templateId}` : "",
               effectiveTier ? `tier=${effectiveTier}` : "",
               fields.awarenessScope !== undefined

@@ -118,42 +118,163 @@ export function extractForkedFromThreadId(
   return forkedFrom?.type === "run" ? (forkedFrom.threadId as string) : null;
 }
 
+export function isKnownScopedXtworkThreadId(id: string): boolean {
+  return (
+    isProtectedXtworkThread(id) ||
+    isLeaderDesktopThread(id) ||
+    isCrewThreadId(id) ||
+    getXtworkCrewRunByThread(id) !== undefined ||
+    findXtworkLeaderByCrewThread(id) !== undefined
+  );
+}
+
+export interface SnapshotAncestryNode {
+  readonly id: string;
+  readonly projectId?: string | null | undefined;
+  readonly lineage?: OrchestrationV2ThreadShell["lineage"] | null | undefined;
+  readonly forkedFrom?: OrchestrationV2ThreadShell["forkedFrom"] | null | undefined;
+  readonly ancestorThreadIds?: ReadonlyArray<string> | undefined;
+}
+
+export function resolveSnapshotThreadAncestors(
+  thread: SnapshotAncestryNode,
+  threadsById: ReadonlyMap<string, SnapshotAncestryNode>,
+): {
+  readonly forkedFromThreadId: string | null;
+  readonly parentThreadId: string | null;
+  readonly rootThreadId: string | null;
+  readonly ancestorThreadIds: ReadonlyArray<string>;
+} {
+  const directForked = extractForkedFromThreadId(thread.forkedFrom);
+  const parentThreadId = thread.lineage?.parentThreadId ?? null;
+  const rootThreadId = thread.lineage?.rootThreadId ?? null;
+  if (thread.ancestorThreadIds !== undefined) {
+    return {
+      forkedFromThreadId: directForked,
+      parentThreadId,
+      rootThreadId,
+      ancestorThreadIds: thread.ancestorThreadIds,
+    };
+  }
+  const visited = new Set<string>([thread.id]);
+  const queue: Array<string> = [];
+  const ancestors: Array<string> = [];
+  for (const nextId of [directForked, parentThreadId, rootThreadId]) {
+    if (!nextId || nextId === thread.id) continue;
+    if (!ancestors.includes(nextId)) {
+      ancestors.push(nextId);
+    }
+    if (!visited.has(nextId)) {
+      visited.add(nextId);
+      queue.push(nextId);
+    }
+  }
+  let hops = 0;
+  while (queue.length > 0 && hops < 16) {
+    const currentId = queue.shift()!;
+    hops += 1;
+    const node = threadsById.get(currentId);
+    if (!node) {
+      if (
+        !isKnownScopedXtworkThreadId(currentId) &&
+        !ancestors.includes("__unresolved_ancestor__")
+      ) {
+        ancestors.push("__unresolved_ancestor__");
+      }
+      continue;
+    }
+    const forkedId = extractForkedFromThreadId(node.forkedFrom);
+    for (const nextId of [forkedId, node.lineage?.parentThreadId, node.lineage?.rootThreadId]) {
+      if (!nextId || nextId === node.id) continue;
+      if (!ancestors.includes(nextId)) {
+        ancestors.push(nextId);
+      }
+      if (!visited.has(nextId)) {
+        visited.add(nextId);
+        queue.push(nextId);
+      }
+    }
+  }
+  if (queue.length > 0 && !ancestors.includes("__unresolved_ancestor__")) {
+    ancestors.push("__unresolved_ancestor__");
+  }
+  return {
+    forkedFromThreadId: directForked,
+    parentThreadId,
+    rootThreadId,
+    ancestorThreadIds: ancestors as ReadonlyArray<string>,
+  };
+}
+
 export function collectThreadAncestorIds<E>(
   getShell:
     | ((threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null, E>)
     | undefined,
   startThreadId: string | undefined,
+  seed?: {
+    readonly forkedFromThreadId?: string | null | undefined;
+    readonly parentThreadId?: string | null | undefined;
+    readonly rootThreadId?: string | null | undefined;
+  },
 ) {
   return Effect.gen(function* () {
+    const seedForked = seed?.forkedFromThreadId ?? null;
     if (!getShell || !startThreadId) {
       return {
-        forkedFromThreadId: null as string | null,
+        forkedFromThreadId: seedForked as string | null,
         ancestorThreadIds: [] as ReadonlyArray<string>,
       };
     }
     const visited = new Set<string>([startThreadId]);
-    const queue: Array<string> = [startThreadId];
+    const queue: Array<string> = [];
     const ancestors: Array<string> = [];
-    let directForkedFrom: string | null = null;
+    const rootShellRes = yield* Effect.result(getShell(ThreadId.make(startThreadId)));
+    if (rootShellRes._tag === "Failure") {
+      ancestors.push("__unresolved_ancestor__");
+      return {
+        forkedFromThreadId: seedForked as string | null,
+        ancestorThreadIds: ancestors as ReadonlyArray<string>,
+      };
+    }
+    const rootShell = rootShellRes.success;
+    const directForked =
+      (rootShell !== null ? extractForkedFromThreadId(rootShell.forkedFrom) : null) ?? seedForked;
+    const rootParent = rootShell?.lineage?.parentThreadId ?? seed?.parentThreadId ?? null;
+    const rootRoot = rootShell?.lineage?.rootThreadId ?? seed?.rootThreadId ?? null;
+    for (const nextId of [directForked, rootParent, rootRoot]) {
+      if (!nextId || nextId === startThreadId) continue;
+      if (!ancestors.includes(nextId)) {
+        ancestors.push(nextId);
+      }
+      if (!visited.has(nextId)) {
+        visited.add(nextId);
+        queue.push(nextId);
+      }
+    }
     let hops = 0;
     while (queue.length > 0 && hops < 16) {
       const currentId = queue.shift()!;
       hops += 1;
       const shellRes = yield* Effect.result(getShell(ThreadId.make(currentId)));
       if (shellRes._tag === "Failure") {
-        ancestors.push("__unresolved_ancestor__");
-        break;
-      }
-      const shell = shellRes.success;
-      if (shell === null) {
+        if (!ancestors.includes("__unresolved_ancestor__")) {
+          ancestors.push("__unresolved_ancestor__");
+        }
         continue;
       }
-      const forkedId = extractForkedFromThreadId(shell.forkedFrom);
-      if (currentId === startThreadId) {
-        directForkedFrom = forkedId;
+      if (shellRes.success === null) {
+        if (
+          !isKnownScopedXtworkThreadId(currentId) &&
+          !ancestors.includes("__unresolved_ancestor__")
+        ) {
+          ancestors.push("__unresolved_ancestor__");
+        }
+        continue;
       }
+      const shell = shellRes.success;
+      const forkedId = extractForkedFromThreadId(shell.forkedFrom);
       for (const nextId of [forkedId, shell.lineage?.parentThreadId, shell.lineage?.rootThreadId]) {
-        if (!nextId) continue;
+        if (!nextId || nextId === currentId) continue;
         if (!ancestors.includes(nextId)) {
           ancestors.push(nextId);
         }
@@ -167,7 +288,7 @@ export function collectThreadAncestorIds<E>(
       ancestors.push("__unresolved_ancestor__");
     }
     return {
-      forkedFromThreadId: directForkedFrom,
+      forkedFromThreadId: directForked,
       ancestorThreadIds: ancestors as ReadonlyArray<string>,
     };
   });
@@ -192,7 +313,11 @@ export function buildNavigatorCallerLineage<E>(
         caller.lineage?.rootThreadId !== undefined &&
         caller.lineage?.rootThreadId !== callerThreadId);
     const collected = needsWalk
-      ? yield* collectThreadAncestorIds(getShell, callerThreadId)
+      ? yield* collectThreadAncestorIds(getShell, callerThreadId, {
+          forkedFromThreadId: directForked,
+          parentThreadId: caller?.lineage?.parentThreadId ?? null,
+          rootThreadId: caller?.lineage?.rootThreadId ?? null,
+        })
       : { forkedFromThreadId: directForked, ancestorThreadIds: [] as ReadonlyArray<string> };
     return {
       forkedFromThreadId: directForked ?? collected.forkedFromThreadId,
@@ -225,7 +350,11 @@ export function buildNavigatorTargetThread<E>(
         target.lineage?.rootThreadId !== undefined &&
         target.lineage?.rootThreadId !== target.id);
     const collected = needsWalk
-      ? yield* collectThreadAncestorIds(getShell, target.id)
+      ? yield* collectThreadAncestorIds(getShell, target.id, {
+          forkedFromThreadId: directForked,
+          parentThreadId: target.lineage?.parentThreadId ?? null,
+          rootThreadId: target.lineage?.rootThreadId ?? null,
+        })
       : { forkedFromThreadId: directForked, ancestorThreadIds: [] as ReadonlyArray<string> };
     return {
       threadId: target.id,
@@ -236,6 +365,26 @@ export function buildNavigatorTargetThread<E>(
       ancestorThreadIds: collected.ancestorThreadIds,
     } satisfies NavigatorTargetThread;
   });
+}
+
+export function isExplicitlyScopedXtworkCaller(
+  callerThreadId: string | undefined,
+  callerLineage?: NavigatorCallerLineage | null,
+): boolean {
+  const candidates = [
+    callerThreadId,
+    callerLineage?.forkedFromThreadId ?? undefined,
+    callerLineage?.parentThreadId ?? undefined,
+    callerLineage?.rootThreadId ?? undefined,
+    ...(callerLineage?.ancestorThreadIds ?? []),
+  ];
+  for (const tid of candidates) {
+    if (!tid || tid === "__unresolved_ancestor__") continue;
+    if (isKnownScopedXtworkThreadId(tid)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isScopedXtworkNavigatorCaller(
@@ -251,13 +400,7 @@ export function isScopedXtworkNavigatorCaller(
   ];
   for (const tid of candidates) {
     if (!tid) continue;
-    if (
-      tid === "__unresolved_ancestor__" ||
-      isLeaderDesktopThread(tid) ||
-      isCrewThreadId(tid) ||
-      getXtworkCrewRunByThread(tid) !== undefined ||
-      findXtworkLeaderByCrewThread(tid) !== undefined
-    ) {
+    if (tid === "__unresolved_ancestor__" || isKnownScopedXtworkThreadId(tid)) {
       return true;
     }
   }
@@ -279,6 +422,13 @@ function resolveDesktopNavigatorContext(
     callerLineage?.rootThreadId ?? undefined,
     ...(callerLineage?.ancestorThreadIds ?? []),
   ];
+  if (candidates.includes("__unresolved_ancestor__")) {
+    return {
+      leaderId: "",
+      awarenessScope: EMPTY_AWARENESS_SCOPE,
+      resolvedThreadId: callerThreadId,
+    };
+  }
   for (const candidate of candidates) {
     if (!candidate) continue;
     if (!isProtectedXtworkThread(candidate) && isLeaderDesktopThread(candidate)) {
@@ -336,7 +486,22 @@ function resolveDesktopNavigatorContext(
   };
 }
 
-function classifyNavigatorTargetOwnership(target: NavigatorTargetThread): {
+export interface ProtectedThreadLookup {
+  readonly isProtectedThreadSync: (threadId: string) => boolean;
+  readonly getProtectedContextSync: (threadId: string) =>
+    | {
+        readonly leaderId?: string | null | undefined;
+        readonly replyAudience?: ReplyAudience | undefined;
+        readonly connectionId?: string | null | undefined;
+        readonly chatId?: string | null | undefined;
+      }
+    | undefined;
+}
+
+export function classifyNavigatorTargetOwnership(
+  target: NavigatorTargetThread,
+  protectedLookup?: ProtectedThreadLookup,
+): {
   readonly isProtected: boolean;
   readonly isLeaderDesktop: boolean;
   readonly replyAudience: ReplyAudience;
@@ -352,19 +517,21 @@ function classifyNavigatorTargetOwnership(target: NavigatorTargetThread): {
     ...(target.ancestorThreadIds ?? []),
   ].filter((value): value is string => typeof value === "string" && value.length > 0);
 
+  if (candidates.includes("__unresolved_ancestor__")) {
+    return {
+      isProtected: false,
+      isLeaderDesktop: true,
+      replyAudience: "local_only",
+      ownerLeaderId: "__unassigned__",
+      connectionId: null,
+      chatId: null,
+    };
+  }
+
   for (const id of candidates) {
-    if (id === "__unresolved_ancestor__") {
-      return {
-        isProtected: false,
-        isLeaderDesktop: true,
-        replyAudience: "local_only",
-        ownerLeaderId: "__unassigned__",
-        connectionId: null,
-        chatId: null,
-      };
-    }
-    if (isProtectedXtworkThread(id)) {
-      const protectedCtx = getXtworkProtectedContext(id);
+    if (isProtectedXtworkThread(id) || protectedLookup?.isProtectedThreadSync(id) === true) {
+      const protectedCtx =
+        getXtworkProtectedContext(id) ?? protectedLookup?.getProtectedContextSync(id);
       return {
         isProtected: true,
         isLeaderDesktop: false,

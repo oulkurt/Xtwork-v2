@@ -31,7 +31,13 @@ import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import { ProjectionStoreV2, type AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import { makeCrewScheduler } from "./XtworkCrewScheduler.ts";
 import { imError } from "./XtworkImSecurity.ts";
-import { layer as xtworkImLayer, route as xtworkImRoute, setActiveXtworkPolicyHook } from "./XtworkImService.ts";
+import {
+  bindXtworkRunPolicyInTxn,
+  hasActiveLaunchCommitGuard,
+  layer as xtworkImLayer,
+  route as xtworkImRoute,
+  setActiveXtworkPolicyHook,
+} from "./XtworkImService.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import { XtworkNavigatorHome, loadNavigatorHomeContextHook } from "./XtworkNavigatorHome.ts";
 import { makeNavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
@@ -404,7 +410,13 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
           crewScheduler,
           orchestrator: {
             dispatch: (cmd: Record<string, unknown>) => {
-              if (cmd.type === "run.interrupt") interrupted.push(cmd);
+              if (cmd.type === "run.interrupt") {
+                interrupted.push(cmd);
+                return Effect.succeed({
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "run.interrupted", payload: { id: cmd.runId } } }],
+                });
+              }
               return Effect.succeed({
                 sequence: 1,
                 storedEvents:
@@ -1375,7 +1387,27 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
           dispatch: (cmd: Record<string, unknown>) => {
             if (cmd.type === "run.interrupt" || cmd.type === "queued-run.cancel") {
               interruptedRunIds.push(String(cmd.runId));
-              return Effect.succeed({ sequence: interruptedRunIds.length, storedEvents: [] });
+              const tid = String(cmd.threadId ?? "");
+              const rid = String(cmd.runId ?? "");
+              const list = runsByThread.get(tid);
+              if (list) {
+                const nextStatus = cmd.type === "queued-run.cancel" ? "cancelled" : "interrupted";
+                runsByThread.set(
+                  tid,
+                  list.map((r) => (r.id === rid ? { ...r, status: nextStatus } : r)),
+                );
+              }
+              return Effect.succeed({
+                sequence: interruptedRunIds.length,
+                storedEvents: [
+                  {
+                    event: {
+                      type: cmd.type === "queued-run.cancel" ? "run.cancelled" : "run.interrupted",
+                      payload: { id: cmd.runId },
+                    },
+                  },
+                ],
+              });
             }
             dispatchedCount += 1;
             const threadKey = String(cmd.threadId);
@@ -2185,7 +2217,27 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
           dispatch: (cmd: Record<string, unknown>) => {
             dispatchedCmds.push(cmd);
             if (cmd.type === "run.interrupt" || cmd.type === "queued-run.cancel") {
-              return Effect.succeed({ sequence: dispatchedCmds.length, storedEvents: [] });
+              const tid = String(cmd.threadId ?? "");
+              const rid = String(cmd.runId ?? "");
+              const mode = recordsMode.get(tid);
+              if (mode && mode.kind === "runs") {
+                const nextStatus = cmd.type === "queued-run.cancel" ? "cancelled" : "interrupted";
+                recordsMode.set(tid, {
+                  kind: "runs",
+                  runs: mode.runs.map((r) => (r.id === rid ? { ...r, status: nextStatus } : r)),
+                });
+              }
+              return Effect.succeed({
+                sequence: dispatchedCmds.length,
+                storedEvents: [
+                  {
+                    event: {
+                      type: cmd.type === "queued-run.cancel" ? "run.cancelled" : "run.interrupted",
+                      payload: { id: cmd.runId },
+                    },
+                  },
+                ],
+              });
             }
             runSeq += 1;
             return Effect.succeed({
@@ -2890,6 +2942,221 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
           WHERE handoff_id = 'sqh-backfill-transient'
         `;
         expect(backfillRow[0]?.effectiveProjectId).toBeNull();
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("closes Round-6 Slice 4 gaps: hides legacy un-dispatched handoffs lacking targetRunId, revokes grant on lease expiry, aborts dispatch via commit guard, keeps interrupt_pending & archive block until run terminates, and resolves pinned project via projection fallback", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        const items = yield* makeNavigatorItemsStore();
+        const inquiries = yield* makeNavigatorInquiriesStore();
+
+        const hub = yield* leaders.createLeader({
+          id: "leader-r6-hub",
+          name: "R6 Hub",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r6-sq"] },
+          capabilityTier: "propose",
+        });
+        const peer = yield* leaders.createLeader({
+          id: "leader-r6-peer",
+          name: "R6 Peer",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r6-sq"] },
+          capabilityTier: "propose",
+        });
+        yield* leaders.updateLeader(hub.id, { pinnedThreadId: `xtwork-leader-${hub.id}-main` });
+        yield* leaders.updateLeader(peer.id, { pinnedThreadId: `xtwork-leader-${peer.id}-main` });
+
+        const runsByThread = new Map<string, Array<{ id: RunId; status: string; userMessageId?: string }>>();
+        const committedCommands: string[] = [];
+        let cancelDuringDispatch = false;
+        let runSeq = 0;
+
+        const orch = {
+          getThreadRecords: (tid: ThreadId) =>
+            Effect.succeed({ runs: runsByThread.get(tid as string) ?? [] }),
+          dispatch: (cmd: Record<string, unknown>) =>
+            Effect.gen(function* () {
+              if (cmd.type === "run.interrupt" || cmd.type === "queued-run.cancel") {
+                return { sequence: 1, storedEvents: [] };
+              }
+              const commandId = String(cmd.commandId);
+              const threadId = String(cmd.threadId);
+              if (cancelDuringDispatch) {
+                cancelDuringDispatch = false;
+                yield* sql`
+                  UPDATE xtwork_squad_handoffs
+                  SET state = 'cancelled', lease_epoch = lease_epoch + 1, lease_expires_at = NULL
+                  WHERE state = 'launching'
+                `;
+              }
+              expect(hasActiveLaunchCommitGuard(commandId)).toBe(true);
+              runSeq += 1;
+              const runId = RunId.make(`run-r6-sq-${runSeq}`);
+              yield* sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* bindXtworkRunPolicyInTxn(commandId, threadId, runId);
+                  committedCommands.push(commandId);
+                  const list = runsByThread.get(threadId) ?? [];
+                  list.push({
+                    id: runId,
+                    status: "running",
+                    ...(typeof cmd.messageId === "string" ? { userMessageId: cmd.messageId } : {}),
+                  });
+                  runsByThread.set(threadId, list);
+                }),
+              );
+              return {
+                sequence: runSeq,
+                storedEvents: [{ event: { type: "run.created", payload: { id: runId } } }],
+              };
+            }),
+        };
+
+        const projection = {
+          getAgentAwarenessSnapshot: () => Effect.succeed({ snapshotSequence: 1, threads: [] }),
+          getThreadShell: (tid: ThreadId) =>
+            tid === ThreadId.make(`xtwork-leader-${peer.id}-main`)
+              ? Effect.succeed({
+                  id: tid,
+                  projectId: ProjectId.make("proj-r6-sq"),
+                  deletedAt: null,
+                  archivedAt: null,
+                })
+              : Effect.succeed(null),
+        };
+
+        const crewScheduler = yield* makeCrewScheduler({
+          leaders,
+          items,
+          inquiries,
+          orchestrator: orch as never,
+          projection: projection as never,
+        });
+        const squads = yield* makeSquadStore({
+          leaders,
+          items,
+          inquiries,
+          crewScheduler,
+          orchestrator: orch as never,
+          projection: projection as never,
+        });
+
+        const squad = yield* squads.createSquad({
+          id: "sq-r6-main",
+          name: "R6 Squad",
+          topology: "hub_only",
+          hubLeaderId: hub.id,
+          memberLeaderIds: [peer.id],
+        });
+
+        const nowMs = Date.now();
+        yield* sql`
+          INSERT INTO xtwork_squad_handoffs (
+            handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+            parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+            title, message, requested_action, escalation_reasons_json, inquiry_id,
+            approval_grant, state, target_thread_id, target_run_id, lease_epoch,
+            lease_expires_at, outcome, last_error, created_at, updated_at
+          ) VALUES (
+            'sqh-legacy-failed-leak', ${squad.id}, 1, ${hub.id}, ${peer.id},
+            NULL, 1, NULL, 'proj-r6-sq', 'proj-r6-sq',
+            'Legacy Secret Failed', 'NEVER SHOW THIS BODY', 'consult', '[]', NULL,
+            'attenuated', 'failed', ${`xtwork-leader-${peer.id}-main`}, NULL, 1,
+            NULL, 'expired', 'lease expired', ${nowMs - 60_000}, ${nowMs - 60_000}
+          ), (
+            'sqh-legacy-launching-exp', ${squad.id}, 2, ${hub.id}, ${peer.id},
+            NULL, 1, NULL, 'proj-r6-sq', 'proj-r6-sq',
+            'Legacy Launching Expired', 'NEVER SHOW LAUNCH BODY', 'consult', '[]', NULL,
+            'attenuated', 'launching', ${`xtwork-leader-${peer.id}-main`}, NULL, 1,
+            ${nowMs - 10_000}, NULL, NULL, ${nowMs - 60_000}, ${nowMs - 60_000}
+          )
+        `;
+
+        const usageBeforeReconcile = yield* squads.getActiveSlotUsage(nowMs);
+        expect(usageBeforeReconcile.activeIds).toContain("sqh-legacy-launching-exp");
+
+        const runtimeStub = {
+          leaders,
+          items,
+          inquiries,
+          squads,
+        } as never;
+        setActiveNavigatorControlPlaneRuntime(runtimeStub);
+        try {
+          const peerViewBefore = yield* runNavigatorTool(
+            runtimeStub,
+            {
+              threadId: `xtwork-leader-${peer.id}-main`,
+              triggerOrigin: "desktop_user",
+              leaderId: peer.id,
+            },
+            "navigator__squad_get",
+            { squadId: squad.id },
+          );
+          const beforeIds = (
+            (peerViewBefore.structuredContent as { squad: { handoffs: Array<{ handoffId: string }> } }).squad
+              .handoffs
+          ).map((h) => h.handoffId);
+          expect(beforeIds).not.toContain("sqh-legacy-failed-leak");
+          expect(beforeIds).not.toContain("sqh-legacy-launching-exp");
+
+          yield* squads.reconcileHandoffs(nowMs);
+          const expiredRow = (yield* squads.getHandoff("sqh-legacy-launching-exp"))!;
+          expect(expiredRow.state).toBe("failed");
+          expect(expiredRow.approvalGrant).toBe("none");
+          expect(expiredRow.targetThreadId).toBeNull();
+        } finally {
+          setActiveNavigatorControlPlaneRuntime(undefined);
+        }
+
+        cancelDuringDispatch = true;
+        const aborted = yield* squads.requestHandoff({
+          squadId: squad.id,
+          fromLeaderId: hub.id,
+          toLeaderId: peer.id,
+          title: "Abort In Commit Guard",
+          message: "Must not commit when cancelled",
+          callerOrigin: "desktop_user",
+        });
+        expect(aborted.handoff.state).toBe("cancelled");
+        expect(aborted.handoff.effectiveProjectId).toBe("proj-r6-sq");
+        expect(committedCommands).toHaveLength(0);
+
+        const liveH = yield* squads.requestHandoff({
+          squadId: squad.id,
+          fromLeaderId: hub.id,
+          toLeaderId: peer.id,
+          title: "Live Running Handoff",
+          message: "Holds slot while stopping",
+          callerOrigin: "desktop_user",
+        });
+        expect(liveH.handoff.state).toBe("running");
+        expect(liveH.handoff.effectiveProjectId).toBe("proj-r6-sq");
+
+        yield* squads.cancelHandoff(liveH.handoff.handoffId, "stop live handoff");
+        const [pendRow] = yield* sql<{ readonly interruptPending: number }>`
+          SELECT interrupt_pending AS "interruptPending"
+          FROM xtwork_squad_handoffs WHERE handoff_id = ${liveH.handoff.handoffId}
+        `;
+        expect(pendRow?.interruptPending).toBe(1);
+        expect((yield* squads.getActiveSlotUsage(Date.now())).activeIds).toContain(liveH.handoff.handoffId);
+        expect((yield* squads.prepareArchiveForLeader(peer.id)).blocked).toBe(true);
+
+        const peerRuns = runsByThread.get(`xtwork-leader-${peer.id}-main`)!;
+        runsByThread.set(
+          `xtwork-leader-${peer.id}-main`,
+          peerRuns.map((r) => (r.id === liveH.handoff.targetRunId ? { ...r, status: "interrupted" } : r)),
+        );
+        yield* squads.reconcileHandoffs(Date.now());
+        const [clearedRow] = yield* sql<{ readonly interruptPending: number }>`
+          SELECT interrupt_pending AS "interruptPending"
+          FROM xtwork_squad_handoffs WHERE handoff_id = ${liveH.handoff.handoffId}
+        `;
+        expect(clearedRow?.interruptPending).toBe(0);
+        expect((yield* squads.getActiveSlotUsage(Date.now())).activeCount).toBe(0);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });

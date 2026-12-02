@@ -752,7 +752,9 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
       FROM xtwork_home_write_journal
     `;
     let recovered = 0;
+    const leadersForSync = new Set<string>();
     for (const entry of entries) {
+      leadersForSync.add(entry.leaderId);
       const inquiry = yield* getInquiry(entry.inquiryId);
       if (inquiry && inquiry.status === "accepted") {
         yield* deleteHomeWriteJournal(entry.inquiryId);
@@ -768,8 +770,15 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
           : primaryExists
             ? entry.prevContent
             : null;
+      const legacyDefaultMigrated =
+        entry.prevPrimaryContent === null &&
+        entry.prevFallbackContent === null &&
+        Number(entry.prevPrimaryExists) === 1 &&
+        Number(entry.prevFallbackExists) === 0;
       const fallbackExists =
-        entry.prevFallbackExists === null || entry.prevFallbackExists === undefined
+        entry.prevFallbackExists === null ||
+        entry.prevFallbackExists === undefined ||
+        legacyDefaultMigrated
           ? null
           : Number(entry.prevFallbackExists) === 1;
       const fallbackContent =
@@ -796,6 +805,12 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
         recovered += 1;
         yield* deleteHomeWriteJournal(entry.inquiryId);
       }
+    }
+    for (const syncLeaderId of leadersForSync) {
+      yield* Effect.tryPromise({
+        try: () => home.reconcilePendingMirrorSyncs(syncLeaderId),
+        catch: () => imError("Failed to reconcile pending mirror syncs."),
+      }).pipe(Effect.ignore);
     }
     return recovered;
   });

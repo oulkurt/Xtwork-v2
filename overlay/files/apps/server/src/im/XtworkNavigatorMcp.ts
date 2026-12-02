@@ -20,7 +20,10 @@ import {
   resolveXtworkRunTriggerOrigin,
 } from "./XtworkImService.ts";
 import type { LeaderStore } from "./XtworkLeaderStore.ts";
-import type { XtworkNavigatorHome } from "./XtworkNavigatorHome.ts";
+import {
+  syncLeaderSoulFilesAndDb,
+  type XtworkNavigatorHome,
+} from "./XtworkNavigatorHome.ts";
 import type { InquiryStatus, NavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
 import { sanitizeItemPriority, sanitizeItemStatus, type NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
 import type { NavigatorPatrolService } from "./XtworkNavigatorPatrol.ts";
@@ -430,6 +433,7 @@ function filterVisibleSquadHandoffs(squad: SquadRecord, callerLeaderId: string):
         h.fromLeaderId === callerLeaderId ||
         (h.toLeaderId === callerLeaderId &&
           h.targetThreadId !== null &&
+          h.targetRunId !== null &&
           h.approvalGrant !== "none" &&
           h.state !== "pending_approval" &&
           h.state !== "rejected" &&
@@ -722,6 +726,7 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
               nextHeadings: report.nextHeadings,
               diffPreview: report.diffPreview,
             },
+            idempotencyKey: `memory_guard:${leader.id}:private:${note ?? "MEMORY.md"}:${report.previousSha256}:${report.nextSha256}`,
           });
           return toolResult({
             status: "pending_approval",
@@ -730,6 +735,26 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
           });
         }
         return toolResult(checked.success);
+      }
+      if (kind === "soul") {
+        const synced = yield* Effect.tryPromise(() =>
+          syncLeaderSoulFilesAndDb({
+            home: runtime.home,
+            leaders: runtime.leaders,
+            leaderId: leader.id,
+            content,
+          }),
+        ).pipe(Effect.result);
+        if (synced._tag === "Failure") {
+          return toolResult(
+            synced.failure instanceof Error ? synced.failure.message : "Failed to update soul/role.",
+            true,
+          );
+        }
+        if (!synced.success.ok) {
+          return toolResult(synced.success.message, true);
+        }
+        return toolResult({ sha256: synced.success.sha256, relativePath: synced.success.relativePath });
       }
       const written = yield* Effect.tryPromise(() =>
         runtime.home.writeStaticFile({
@@ -741,9 +766,6 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
       ).pipe(Effect.result);
       if (written._tag === "Failure") {
         return toolResult(written.failure instanceof Error ? written.failure.message : "Failed to write file.", true);
-      }
-      if (kind === "soul") {
-        yield* runtime.leaders.updateLeader(leader.id, { role: content }).pipe(Effect.ignore);
       }
       return toolResult(written.success);
     }
@@ -803,10 +825,19 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
         }
         offerItemId = offerItemId ?? targetItemId;
         rawFields.itemId = targetItemId;
-        rawFields.expectedVersion =
-          typeof rawFields.expectedVersion === "number" && Number.isFinite(rawFields.expectedVersion)
-            ? Math.round(rawFields.expectedVersion)
-            : item.version;
+        if (rawFields.expectedVersion !== undefined) {
+          if (
+            typeof rawFields.expectedVersion !== "number" ||
+            !Number.isFinite(rawFields.expectedVersion) ||
+            Math.round(rawFields.expectedVersion) !== item.version
+          ) {
+            return toolResult(
+              `Item version conflict: expected version ${item.version}, got ${String(rawFields.expectedVersion)}.`,
+              true,
+            );
+          }
+        }
+        rawFields.expectedVersion = item.version;
       }
       const inquiry = yield* runtime.inquiries
         .createInquiry({

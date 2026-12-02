@@ -9,6 +9,7 @@ import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import { randomUUID } from "node:crypto";
 import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 
@@ -124,6 +125,44 @@ export function mapTerminalOrchestratorRunStatus(
   return "failed";
 }
 
+function storedEventsConfirmTerminal(
+  storedEvents: ReadonlyArray<{
+    readonly event?: {
+      readonly type?: unknown;
+      readonly payload?: unknown;
+    };
+  }>,
+  runId: string,
+): boolean {
+  for (const entry of storedEvents) {
+    const ev = entry.event;
+    if (!ev || typeof ev.type !== "string" || !ev.payload || typeof ev.payload !== "object") {
+      continue;
+    }
+    const payload = ev.payload as Record<string, unknown>;
+    const payloadRunId = payload.id ?? payload.runId;
+    if (payloadRunId !== undefined && payloadRunId !== runId) {
+      continue;
+    }
+    if (
+      ev.type === "run.cancelled" ||
+      ev.type === "run.interrupted" ||
+      ev.type === "run.completed" ||
+      ev.type === "run.failed"
+    ) {
+      return true;
+    }
+    if (
+      ev.type === "run.updated" &&
+      typeof payload.status === "string" &&
+      !ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(payload.status)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const cancelOrInterruptOrchestratorRun = Effect.fnUntraced(function* (input: {
   readonly orchestrator: Pick<OrchestratorV2["Service"], "dispatch">;
   readonly threadId: string;
@@ -134,46 +173,75 @@ export const cancelOrInterruptOrchestratorRun = Effect.fnUntraced(function* (inp
 }) {
   const tid = ThreadId.make(input.threadId);
   const rid = RunId.make(input.runId);
+  const attemptId = randomUUID().slice(0, 12);
   if (input.runStatus === "queued") {
     const cancelled = yield* input.orchestrator
       .dispatch({
         type: "queued-run.cancel",
-        commandId: CommandId.make(`${input.commandIdPrefix}:cancel:${input.runId}`),
+        commandId: CommandId.make(`${input.commandIdPrefix}:cancel:${input.runId}:${attemptId}`),
         threadId: tid,
         runId: rid,
       })
       .pipe(Effect.result);
-    if (cancelled._tag === "Success") return true;
+    if (cancelled._tag === "Success") {
+      return {
+        accepted: true,
+        confirmedTerminal: storedEventsConfirmTerminal(cancelled.success.storedEvents, input.runId),
+      };
+    }
     const fallbackInterrupt = yield* input.orchestrator
       .dispatch({
         type: "run.interrupt",
-        commandId: CommandId.make(`${input.commandIdPrefix}:int:${input.runId}`),
+        commandId: CommandId.make(`${input.commandIdPrefix}:int:${input.runId}:${attemptId}`),
         threadId: tid,
         runId: rid,
         ...(input.reason ? { reason: input.reason } : {}),
       })
       .pipe(Effect.result);
-    return fallbackInterrupt._tag === "Success";
+    if (fallbackInterrupt._tag === "Success") {
+      return {
+        accepted: true,
+        confirmedTerminal: storedEventsConfirmTerminal(
+          fallbackInterrupt.success.storedEvents,
+          input.runId,
+        ),
+      };
+    }
+    return { accepted: false, confirmedTerminal: false };
   }
   const interrupted = yield* input.orchestrator
     .dispatch({
       type: "run.interrupt",
-      commandId: CommandId.make(`${input.commandIdPrefix}:int:${input.runId}`),
+      commandId: CommandId.make(`${input.commandIdPrefix}:int:${input.runId}:${attemptId}`),
       threadId: tid,
       runId: rid,
       ...(input.reason ? { reason: input.reason } : {}),
     })
     .pipe(Effect.result);
-  if (interrupted._tag === "Success") return true;
+  if (interrupted._tag === "Success") {
+    return {
+      accepted: true,
+      confirmedTerminal: storedEventsConfirmTerminal(interrupted.success.storedEvents, input.runId),
+    };
+  }
   const fallbackCancel = yield* input.orchestrator
     .dispatch({
       type: "queued-run.cancel",
-      commandId: CommandId.make(`${input.commandIdPrefix}:cancel:${input.runId}`),
+      commandId: CommandId.make(`${input.commandIdPrefix}:cancel:${input.runId}:${attemptId}`),
       threadId: tid,
       runId: rid,
     })
     .pipe(Effect.result);
-  return fallbackCancel._tag === "Success";
+  if (fallbackCancel._tag === "Success") {
+    return {
+      accepted: true,
+      confirmedTerminal: storedEventsConfirmTerminal(
+        fallbackCancel.success.storedEvents,
+        input.runId,
+      ),
+    };
+  }
+  return { accepted: false, confirmedTerminal: false };
 });
 
 type ArbiterCrewRow = {
@@ -244,13 +312,14 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           queuedCrewCount += 1;
           continue;
         }
-        const leaseExpiresAt =
-          row.leaseExpiresAt === null || row.leaseExpiresAt === undefined ? null : Number(row.leaseExpiresAt);
-        const activeFromLease =
-          row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
         const snap = input.snapshotByThread.get(row.threadId);
         const activeFromSnapshot = snap !== undefined && isSnapshotThreadActive(snap);
-        if (interrupting || row.state === "running" || activeFromLease || activeFromSnapshot) {
+        if (
+          interrupting ||
+          row.state === "launching" ||
+          row.state === "running" ||
+          activeFromSnapshot
+        ) {
           activeCrewIds.push(row.crewId);
           activeByProject[row.projectId] = (activeByProject[row.projectId] ?? 0) + 1;
         }
@@ -342,13 +411,14 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           queuedHandoffCount += 1;
           continue;
         }
-        const leaseExpiresAt =
-          row.leaseExpiresAt === null || row.leaseExpiresAt === undefined ? null : Number(row.leaseExpiresAt);
-        const activeFromLease =
-          row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
         const snap = row.targetThreadId ? input.snapshotByThread.get(row.targetThreadId) : undefined;
         const activeFromSnapshot = snap !== undefined && isSnapshotThreadActive(snap);
-        if (interrupting || row.state === "running" || activeFromLease || activeFromSnapshot) {
+        if (
+          interrupting ||
+          row.state === "launching" ||
+          row.state === "running" ||
+          activeFromSnapshot
+        ) {
           activeHandoffIds.push(row.handoffId);
           const effectiveProjectId =
             row.projectId || (snap?.projectId ? String(snap.projectId) : "proj-scratch");

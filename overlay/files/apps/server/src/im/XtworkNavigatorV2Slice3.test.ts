@@ -40,6 +40,8 @@ import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import { imError, isNavigatorPluginToolAllowed } from "./XtworkImSecurity.ts";
 import {
+  bindXtworkRunPolicyInTxn,
+  hasActiveLaunchCommitGuard,
   layer as xtworkImLayer,
   route as xtworkImRoute,
   setActiveXtworkPolicyHook,
@@ -1365,7 +1367,19 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
               dispatch: (cmd: Record<string, unknown>) => {
                 if (cmd.type === "run.interrupt") {
                   interrupted.push(cmd);
-                  return Effect.succeed({ sequence: interrupted.length, storedEvents: [] });
+                  const tid = String(cmd.threadId ?? "");
+                  const rid = String(cmd.runId ?? "");
+                  const list = waitRuns.get(tid);
+                  if (list) {
+                    waitRuns.set(
+                      tid,
+                      list.map((r) => (r.id === rid ? { ...r, status: "interrupted" } : r)),
+                    );
+                  }
+                  return Effect.succeed({
+                    sequence: interrupted.length,
+                    storedEvents: [{ event: { type: "run.interrupted", payload: { id: cmd.runId } } }],
+                  });
                 }
                 dispatchedCmds.push(cmd);
                 if (cmd.type === "thread.create" && String(cmd.title).includes("MidRevoke")) {
@@ -1737,7 +1751,10 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
             dispatch: (cmd: Record<string, unknown>) => {
               if (cmd.type === "run.interrupt") {
                 interrupts.push(cmd);
-                return Effect.succeed({ sequence: interrupts.length, storedEvents: [] });
+                return Effect.succeed({
+                  sequence: interrupts.length,
+                  storedEvents: [{ event: { type: "run.interrupted", payload: { id: cmd.runId } } }],
+                });
               }
               runSeq += 1;
               const runId = RunId.make(`run-r3s3-${runSeq}`);
@@ -1908,7 +1925,22 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
             orchestrator: {
               getThreadRecords: (tid: ThreadId) => Effect.succeed({ runs: recovRuns.get(tid as string) ?? [] }),
               dispatch: (cmd: Record<string, unknown>) => {
-                if (cmd.type === "run.interrupt") interrupts.push(cmd);
+                if (cmd.type === "run.interrupt") {
+                  interrupts.push(cmd);
+                  const tid = String(cmd.threadId ?? "");
+                  const rid = String(cmd.runId ?? "");
+                  const list = recovRuns.get(tid);
+                  if (list) {
+                    recovRuns.set(
+                      tid,
+                      list.map((r) => (r.id === rid ? { ...r, status: "interrupted" } : r)),
+                    );
+                  }
+                  return Effect.succeed({
+                    sequence: 1,
+                    storedEvents: [{ event: { type: "run.interrupted", payload: { id: cmd.runId } } }],
+                  });
+                }
                 return Effect.succeed({ sequence: 1, storedEvents: [] });
               },
             } as never,
@@ -2394,6 +2426,16 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
             dispatch: (cmd: Record<string, unknown>) => {
               dispatchedCmds.push(cmd);
               if (cmd.type === "run.interrupt" || cmd.type === "queued-run.cancel") {
+                const tid = String(cmd.threadId ?? "");
+                const rid = String(cmd.runId ?? "");
+                const mode = recordsMode.get(tid);
+                if (mode && mode.kind === "runs") {
+                  const nextStatus = cmd.type === "queued-run.cancel" ? "cancelled" : "interrupted";
+                  recordsMode.set(tid, {
+                    kind: "runs",
+                    runs: mode.runs.map((r) => (r.id === rid ? { ...r, status: nextStatus } : r)),
+                  });
+                }
                 return Effect.succeed({ sequence: dispatchedCmds.length, storedEvents: [] });
               }
               dispatchSeq += 1;
@@ -3242,6 +3284,280 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
           const dueRuns = yield* patrolSvcR5.runDuePatrols(50_000);
           expect(dueRuns.some((r) => r.patrolId === activeDuePatrol.id)).toBe(true);
           expect(dueRuns.some((r) => r.leaderId === pausedLeader.id)).toBe(false);
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-6 Slice 3 gaps: commit guard aborts cancelled/revoked Crew before commit, run.interrupt keeps slot & interrupt_pending until terminal, archive blocks on interrupt_pending, launching lease stays counted & protected in-flight, and patrol blocks orphan forks + surfaces git rev-list errors while preserving last_run_at", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-r6-s3-"));
+    try {
+      const repoDir = join(tempDir, "repo-r6");
+      await mkdir(repoDir, { recursive: true });
+      execFileSync("git", ["init"], { cwd: repoDir });
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const l1 = yield* leaders.createLeader({
+            id: "leader-r6-s3",
+            name: "R6 S3 Navigator",
+            awarenessScope: { kind: "projects", projectIds: ["proj-r6-a", "proj-r6-b"] },
+            capabilityTier: "scoped_dispatch",
+            dispatchProjectIds: ["proj-r6-a", "proj-r6-b"],
+          });
+          yield* leaders.updateLeader(l1.id, { pinnedThreadId: `xtwork-leader-${l1.id}-main` });
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+
+          const runsByThread = new Map<string, Array<{ id: RunId; status: string }>>();
+          const committedThreads: string[] = [];
+          let revokeInDispatchForTitle: string | null = null;
+          let cancelInDispatchForTitle: string | null = null;
+          let slowDispatchGate: Deferred.Deferred<void> | null = null;
+          let slowDispatchEntered: Deferred.Deferred<void> | null = null;
+          let runCounter = 0;
+
+          const orch = {
+            getThreadRecords: (tid: ThreadId) =>
+              Effect.succeed({ runs: runsByThread.get(tid as string) ?? [] }),
+            dispatch: (cmd: Record<string, unknown>) =>
+              Effect.gen(function* () {
+                if (cmd.type === "run.interrupt") {
+                  return { sequence: 1, storedEvents: [] };
+                }
+                if (cmd.type === "queued-run.cancel") {
+                  return { sequence: 1, storedEvents: [] };
+                }
+                const commandId = String(cmd.commandId);
+                const threadId = String(cmd.threadId);
+                const title = String(cmd.title ?? "");
+                if (revokeInDispatchForTitle === title) {
+                  revokeInDispatchForTitle = null;
+                  yield* leaders.updateLeader(l1.id, { dispatchProjectIds: ["proj-r6-b"] });
+                }
+                if (cancelInDispatchForTitle === title) {
+                  cancelInDispatchForTitle = null;
+                  yield* sql`
+                    UPDATE xtwork_crew_runs
+                    SET state = 'cancelled', lease_epoch = lease_epoch + 1, lease_expires_at = NULL
+                    WHERE thread_id = ${threadId} AND state = 'launching'
+                  `;
+                }
+                if (slowDispatchGate && slowDispatchEntered && title === "Slow InFlight Crew") {
+                  yield* Deferred.succeed(slowDispatchEntered, undefined);
+                  yield* Deferred.await(slowDispatchGate);
+                }
+                expect(hasActiveLaunchCommitGuard(commandId)).toBe(true);
+                runCounter += 1;
+                const runId = RunId.make(`run-r6-s3-${runCounter}`);
+                yield* sql.withTransaction(
+                  Effect.gen(function* () {
+                    yield* bindXtworkRunPolicyInTxn(commandId, threadId, runId);
+                    committedThreads.push(threadId);
+                    runsByThread.set(threadId, [{ id: runId, status: "running" }]);
+                  }),
+                );
+                return {
+                  sequence: runCounter,
+                  storedEvents: [{ event: { type: "run.created", payload: { id: runId } } }],
+                };
+              }),
+          };
+
+          const sched = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            orchestrator: orch as never,
+          });
+
+          cancelInDispatchForTitle = "Cancel Before Commit";
+          const cancelledCommit = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-r6-a",
+            title: "Cancel Before Commit",
+            prompt: "Must abort in commit guard",
+            parentThreadId: `xtwork-leader-${l1.id}-main`,
+            clientRequestId: "cr-r6-cancel-commit",
+            callerOrigin: "desktop_user",
+          });
+          expect(cancelledCommit.crew.state).toBe("cancelled");
+          expect(committedThreads).not.toContain(cancelledCommit.crew.threadId);
+
+          revokeInDispatchForTitle = "Revoke Before Commit";
+          const revokedCommit = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-r6-a",
+            title: "Revoke Before Commit",
+            prompt: "Must abort on revoke in commit guard",
+            parentThreadId: `xtwork-leader-${l1.id}-main`,
+            clientRequestId: "cr-r6-revoke-commit",
+            callerOrigin: "desktop_user",
+          });
+          expect(revokedCommit.crew.state).toBe("cancelled");
+          expect(committedThreads).not.toContain(revokedCommit.crew.threadId);
+
+          yield* leaders.updateLeader(l1.id, { dispatchProjectIds: ["proj-r6-a", "proj-r6-b"] });
+          const runningA = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-r6-a",
+            title: "Running Provider Crew A",
+            prompt: "Hold slot until actually interrupted",
+            parentThreadId: `xtwork-leader-${l1.id}-main`,
+            clientRequestId: "cr-r6-run-a",
+            callerOrigin: "desktop_user",
+          });
+          expect(runningA.crew.state).toBe("running");
+
+          yield* sched.cancelCrew({ crewId: runningA.crew.crewId, leaderId: l1.id, reason: "stop A" });
+          const [pendingRow] = yield* sql<{ readonly interruptPending: number }>`
+            SELECT interrupt_pending AS "interruptPending"
+            FROM xtwork_crew_runs WHERE crew_id = ${runningA.crew.crewId}
+          `;
+          expect(pendingRow?.interruptPending).toBe(1);
+
+          const archiveBlocked = yield* sched.prepareArchiveForLeader(l1.id);
+          expect(archiveBlocked.blocked).toBe(true);
+
+          const queuedB = yield* sched.requestCrewDispatch({
+            leaderId: l1.id,
+            projectId: "proj-r6-a",
+            title: "Queued Behind Stopping A",
+            prompt: "Must wait until A reaches terminal",
+            parentThreadId: `xtwork-leader-${l1.id}-main`,
+            clientRequestId: "cr-r6-run-b",
+            callerOrigin: "desktop_user",
+          });
+          expect(queuedB.crew.state).toBe("queued");
+
+          const runAId = runsByThread.get(runningA.crew.threadId)![0]!.id;
+          runsByThread.set(runningA.crew.threadId, [{ id: runAId, status: "interrupted" }]);
+          yield* sched.reconcileCrewRuns(yield* Clock.currentTimeMillis);
+          const [clearedRow] = yield* sql<{ readonly interruptPending: number }>`
+            SELECT interrupt_pending AS "interruptPending"
+            FROM xtwork_crew_runs WHERE crew_id = ${runningA.crew.crewId}
+          `;
+          expect(clearedRow?.interruptPending).toBe(0);
+          expect((yield* sched.getCrew(queuedB.crew.crewId))?.state).toBe("running");
+
+          const runBId = runsByThread.get(queuedB.crew.threadId)![0]!.id;
+          runsByThread.set(queuedB.crew.threadId, [{ id: runBId, status: "completed" }]);
+          yield* sched.cancelCrew({ crewId: queuedB.crew.crewId, leaderId: l1.id });
+          yield* sched.reconcileCrewRuns(yield* Clock.currentTimeMillis);
+
+          slowDispatchGate = yield* Deferred.make<void>();
+          slowDispatchEntered = yield* Deferred.make<void>();
+          const inFlightFiber = yield* Effect.forkChild(
+            sched.requestCrewDispatch({
+              leaderId: l1.id,
+              projectId: "proj-r6-b",
+              title: "Slow InFlight Crew",
+              prompt: "Must not expire while in-flight",
+              parentThreadId: `xtwork-leader-${l1.id}-main`,
+              clientRequestId: "cr-r6-inflight",
+              callerOrigin: "desktop_user",
+            }),
+          );
+          yield* Deferred.await(slowDispatchEntered);
+          const futureNow = (yield* Clock.currentTimeMillis) + 120_000;
+          const budgetDuringExpiredLease = yield* sched.getSlotBudget(futureNow);
+          expect(budgetDuringExpiredLease.activeGlobal).toBe(1);
+          yield* sched.reconcileCrewRuns(futureNow);
+          const [stillLaunching] = yield* sql<{ readonly state: string }>`
+            SELECT state FROM xtwork_crew_runs WHERE title = 'Slow InFlight Crew' LIMIT 1
+          `;
+          expect(stillLaunching?.state).toBe("launching");
+          yield* Deferred.succeed(slowDispatchGate, undefined);
+          const inFlightRes = yield* Fiber.join(inFlightFiber);
+          expect(inFlightRes.crew.state).toBe("running");
+
+          const patrols = yield* makeNavigatorPatrolService({
+            leaders,
+            items,
+            projectStore: {
+              listShells: () =>
+                Effect.succeed([
+                  { id: ProjectId.make("proj-r6-a"), title: "Repo R6", workspaceRoot: repoDir },
+                ] as never),
+            } as never,
+            projection: {
+              getAgentAwarenessSnapshot: () =>
+                Effect.succeed({
+                  snapshotSequence: 1,
+                  threads: [
+                    {
+                      id: ThreadId.make("th-r6-patrol-orphan"),
+                      projectId: ProjectId.make("proj-r6-a"),
+                      title: "Orphan Failing Fork",
+                      status: "failed",
+                      activityRunStatus: "failed",
+                      lineage: {
+                        parentThreadId: ThreadId.make("th-r6-missing-parent"),
+                        rootThreadId: ThreadId.make("th-r6-missing-parent"),
+                        relationshipToParent: "fork",
+                      },
+                      forkedFrom: {
+                        type: "run",
+                        threadId: ThreadId.make("th-r6-missing-parent"),
+                        runId: RunId.make("run-0"),
+                      },
+                      latestRunBackgroundWake: false,
+                      latestRunStopRequested: false,
+                      modelSelection: { instanceId: "pi-bundled", model: "xtwork/standard" },
+                      pendingBackgroundTasks: [],
+                      pendingRuntimeRequest: null,
+                      settledOverride: null,
+                      creationSource: "web",
+                      archivedAt: null,
+                      snoozedUntil: null,
+                      snoozedAt: null,
+                      pendingGuestMessageCount: 0,
+                      hasActionableProposedPlan: false,
+                      activeRunId: null,
+                      latestRunId: null,
+                      latestRunCompletedAt: null,
+                      updatedAt: DateTime.nowUnsafe(),
+                    },
+                  ],
+                }),
+            } as never,
+            commandRunner: async (input) => {
+              if (input.args[0] === "rev-list") {
+                return { stdout: "", stderr: "fatal: bad object HEAD", ok: false };
+              }
+              const stdout = execFileSync(input.command, [...input.args], {
+                cwd: input.cwd,
+                encoding: "utf8",
+              });
+              return { stdout, stderr: "", ok: true };
+            },
+          });
+
+          const threadPatrol = yield* patrols.createPatrol({
+            leaderId: l1.id,
+            name: "Orphan Thread Patrol",
+            kind: "threads_attention",
+            projectIds: ["proj-r6-a"],
+          });
+          const threadPatrolRun = yield* patrols.runPatrolNow(threadPatrol.id, l1.id);
+          expect(threadPatrolRun.outcome).toBe("silent_clean");
+
+          const gitErrPatrol = yield* patrols.createPatrol({
+            leaderId: l1.id,
+            name: "Git RevList Err Patrol",
+            kind: "git_repo_health",
+            projectIds: ["proj-r6-a"],
+          });
+          const gitErrRun = yield* patrols.runPatrolNow(gitErrPatrol.id, l1.id);
+          expect(gitErrRun.outcome).toBe("error");
+          const reloadedGitErrPatrol = yield* patrols.getPatrol(gitErrPatrol.id);
+          expect(reloadedGitErrPatrol?.lastRunAt).toBeNull();
+          const leaderSummary = yield* patrols.summarizeLeader(l1.id);
+          expect(leaderSummary.lastOutcome).toBe("error");
         }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
       );
     } finally {

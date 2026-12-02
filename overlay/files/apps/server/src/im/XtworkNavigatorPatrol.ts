@@ -17,20 +17,17 @@ import { isRecord } from "./XtworkImBridgeHost.ts";
 import {
   desktopContext,
   evaluateThreadAccess,
-  extractLeaderIdFromDesktopThread,
   hashArgs,
   imError,
   inside,
-  isLeaderDesktopThread,
 } from "./XtworkImSecurity.ts";
-import {
-  findXtworkLeaderByDesktopThread,
-  getXtworkProtectedContext,
-  isProtectedXtworkThread,
-} from "./XtworkImService.ts";
 import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
 import type { NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
-import { resolveDefaultXiaotongModelSelection } from "./XtworkNavigatorScope.ts";
+import {
+  classifyNavigatorTargetOwnership,
+  resolveDefaultXiaotongModelSelection,
+  resolveSnapshotThreadAncestors,
+} from "./XtworkNavigatorScope.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -478,14 +475,24 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         : { snapshotSequence: 0, threads: [] };
       const projectIdsAllowed = new Set(authorizedProjects.map((p) => p.id));
       const callerThreadId = leader.pinnedThreadId ?? `xtwork-leader-${leader.id}-patrol`;
+      const threadsById = new Map(snapshot.threads.map((t) => [t.id as string, t]));
       const findings: Array<Record<string, unknown>> = [];
       for (const thread of snapshot.threads) {
         if (thread.archivedAt !== null) continue;
         if (leader.awarenessScope.kind === "none") continue;
         if (patrol.projectIds.length > 0 && !projectIdsAllowed.has(thread.projectId)) continue;
-        const isProtected = isProtectedXtworkThread(thread.id);
-        const protectedCtx = isProtected ? getXtworkProtectedContext(thread.id) : undefined;
-        const isLeaderDesktop = !isProtected && isLeaderDesktopThread(thread.id);
+        const resolvedAncestry = resolveSnapshotThreadAncestors(thread, threadsById);
+        const ownership = classifyNavigatorTargetOwnership(
+          {
+            threadId: thread.id,
+            projectId: thread.projectId ?? null,
+            forkedFromThreadId: resolvedAncestry.forkedFromThreadId,
+            parentThreadId: resolvedAncestry.parentThreadId,
+            rootThreadId: resolvedAncestry.rootThreadId,
+            ancestorThreadIds: resolvedAncestry.ancestorThreadIds,
+          },
+          deps.leaders,
+        );
         const access = evaluateThreadAccess({
           caller: { ...desktopContext, leaderId: leader.id },
           callerLeaderId: leader.id,
@@ -495,20 +502,14 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           target: {
             threadId: thread.id,
             projectId: thread.projectId ?? null,
-            isProtected,
-            isLeaderDesktop,
-            replyAudience: protectedCtx?.replyAudience ?? (isProtected ? "group" : "local_only"),
-            leaderId: isProtected
-              ? (protectedCtx?.leaderId ?? "__unassigned__")
-              : isLeaderDesktop
-                ? (findXtworkLeaderByDesktopThread(thread.id)?.id ??
-                    extractLeaderIdFromDesktopThread(thread.id) ??
-                    "__unassigned__")
-                : null,
-            connectionId: protectedCtx?.connectionId ?? null,
-            chatId: protectedCtx?.chatId ?? null,
-            parentThreadId: thread.lineage.parentThreadId ?? null,
-            rootThreadId: thread.lineage.rootThreadId ?? null,
+            isProtected: ownership.isProtected,
+            isLeaderDesktop: ownership.isLeaderDesktop,
+            replyAudience: ownership.replyAudience,
+            leaderId: ownership.ownerLeaderId,
+            connectionId: ownership.connectionId,
+            chatId: ownership.chatId,
+            parentThreadId: resolvedAncestry.parentThreadId ?? resolvedAncestry.forkedFromThreadId,
+            rootThreadId: resolvedAncestry.rootThreadId,
           },
         });
         if (!access.allowed) continue;
@@ -644,17 +645,39 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         let ahead = 0;
         let behind = 0;
         if (repoInfo.isRepoRoot) {
-          const aheadRes = yield* Effect.tryPromise(() =>
-            runCommand({
-              command: "git",
-              args: ["rev-list", "--left-right", "--count", "HEAD...@{u}"],
-              cwd: proj.workspaceRoot,
-              timeoutMs: 5_000,
-            }),
-          ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "", ok: false })));
-          const aheadParts = aheadRes.ok ? aheadRes.stdout.trim().split(/\s+/u) : [];
-          ahead = Number(aheadParts[0] ?? 0);
-          behind = Number(aheadParts[1] ?? 0);
+          const aheadRes = yield* Effect.tryPromise({
+            try: () =>
+              runCommand({
+                command: "git",
+                args: ["rev-list", "--left-right", "--count", "HEAD...@{u}"],
+                cwd: proj.workspaceRoot,
+                timeoutMs: 5_000,
+              }),
+            catch: (cause) => {
+              const rec = cause as { readonly stderr?: unknown; readonly message?: unknown } | null;
+              return typeof rec?.stderr === "string"
+                ? rec.stderr
+                : Buffer.isBuffer(rec?.stderr)
+                  ? rec.stderr.toString("utf8")
+                  : typeof rec?.message === "string"
+                    ? rec.message
+                    : "git rev-list failed";
+            },
+          }).pipe(Effect.catch((stderr) => Effect.succeed({ stdout: "", stderr, ok: false })));
+          if (!aheadRes.ok) {
+            const stderr = aheadRes.stderr.trim();
+            if (
+              !/no upstream|does not point to a branch|no tracked branch|unknown revision|ambiguous argument.*@\{u\}/iu.test(
+                stderr,
+              )
+            ) {
+              errors.push(`${proj.title}: ${stderr || "git rev-list failed"}`);
+            }
+          } else {
+            const aheadParts = aheadRes.stdout.trim().split(/\s+/u);
+            ahead = Number(aheadParts[0] ?? 0);
+            behind = Number(aheadParts[1] ?? 0);
+          }
         }
         if (dirtyLines.length > 0 || behind > 0 || ahead > 0) {
           findings.push({
@@ -900,7 +923,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           const runId = `prun-${randomUUID().slice(0, 10)}`;
           yield* sql`
             UPDATE xtwork_navigator_patrols
-            SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt},
+            SET next_run_at = ${nextRunAt},
               last_status = 'error', last_summary = ${precheck.headline}, updated_at = ${finishedAt}
             WHERE id = ${patrol.id}
           `;
@@ -921,7 +944,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           const summary = `${precheck.headline}（已知告警指纹未变化，仅记录异常跳过重复唤醒）`;
           yield* sql`
             UPDATE xtwork_navigator_patrols
-            SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
+            SET next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
               last_status = 'error', last_summary = ${summary}, updated_at = ${finishedAt}
             WHERE id = ${patrol.id}
           `;
@@ -1095,13 +1118,22 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       SELECT outer_p.leader_id AS "leaderId",
         COUNT(*) AS "totalCount",
         SUM(CASE WHEN outer_p.enabled = 1 THEN 1 ELSE 0 END) AS "enabledCount",
-        (
-          SELECT inner_p.last_status
-          FROM xtwork_navigator_patrols inner_p
-          WHERE inner_p.leader_id = outer_p.leader_id
-            AND inner_p.last_run_at IS NOT NULL
-          ORDER BY inner_p.last_run_at DESC, inner_p.updated_at DESC
-          LIMIT 1
+        COALESCE(
+          (
+            SELECT inner_p.last_status
+            FROM xtwork_navigator_patrols inner_p
+            WHERE inner_p.leader_id = outer_p.leader_id
+              AND (inner_p.last_run_at IS NOT NULL OR inner_p.last_status IS NOT NULL)
+            ORDER BY MAX(COALESCE(inner_p.last_run_at, 0), inner_p.updated_at) DESC, inner_p.updated_at DESC
+            LIMIT 1
+          ),
+          (
+            SELECT inner_r.outcome
+            FROM xtwork_navigator_patrol_runs inner_r
+            WHERE inner_r.leader_id = outer_p.leader_id
+            ORDER BY inner_r.finished_at DESC, inner_r.started_at DESC
+            LIMIT 1
+          )
         ) AS "lastOutcome"
       FROM xtwork_navigator_patrols outer_p
       GROUP BY outer_p.leader_id

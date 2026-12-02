@@ -22,7 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpProtocol, McpServer } from "effect/ai";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -2789,6 +2789,182 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       }
     } finally {
       await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-6 Slice 2 gaps: oversized 128 KiB MEMORY.md reads/writes without truncation, rejects symlinks via O_NOFOLLOW, rejects im__memory_write(role) with note, enforces update_item expectedVersion, preserves mirror on c63b179-migrated journal, and reconciles pending mirror sync files", async () => {
+    const { runNavigatorTool, setActiveNavigatorControlPlaneRuntime } = await import("./XtworkNavigatorMcp.ts");
+    const r6Dir = await realpath(await mkdtemp(join(tmpdir(), "xtwork-r6-s2-")));
+    try {
+      const home = new XtworkNavigatorHome(r6Dir);
+      const leaderId = "leader-r6-s2";
+      await home.ensureLeaderHome(leaderId);
+
+      const bigBody = "# Large Memory\n" + "A".repeat(128 * 1024);
+      const memFile = join(r6Dir, "leaders", leaderId, "private", "MEMORY.md");
+      await writeFile(memFile, bigBody, "utf8");
+      const readBig = await home.readFile({ leaderId, kind: "memory", scope: "private" });
+      expect(readBig.content.length).toBe(bigBody.length);
+      await expect(
+        home.writeMemoryChecked({
+          leaderId,
+          scope: "private",
+          nextText: bigBody,
+          expectedSha256: sha256Hex(bigBody),
+          bypassDegradationCheck: false,
+        }),
+      ).rejects.toThrow(/64 KiB/u);
+      const truncatedSlice = bigBody.slice(0, 64 * 1024);
+      const truncatedConflict = await home.writeMemoryChecked({
+        leaderId,
+        scope: "private",
+        nextText: truncatedSlice,
+        expectedSha256: sha256Hex(truncatedSlice),
+        bypassDegradationCheck: false,
+      });
+      expect(truncatedConflict.status).toBe("conflict");
+      const shrinkGuard = await home.writeMemoryChecked({
+        leaderId,
+        scope: "private",
+        nextText: truncatedSlice,
+        expectedSha256: sha256Hex(bigBody),
+        bypassDegradationCheck: false,
+      });
+      expect(shrinkGuard.status).toBe("needs_approval");
+      expect((await readFile(memFile, "utf8")).length).toBe(bigBody.length);
+
+      const outsideTarget = join(r6Dir, "outside-secret.txt");
+      await writeFile(outsideTarget, "ORIGINAL-OUTSIDE", "utf8");
+      const symlinkNote = join(r6Dir, "leaders", leaderId, "private", "memory", "evil.md");
+      await mkdir(join(r6Dir, "leaders", leaderId, "private", "memory"), { recursive: true });
+      await symlink(outsideTarget, symlinkNote);
+      await expect(home.readFile({ leaderId, kind: "memory", scope: "private", name: "evil" })).rejects.toThrow();
+      await expect(
+        home.writeMemoryChecked({
+          leaderId,
+          scope: "private",
+          note: "evil",
+          nextText: "OVERWRITTEN",
+          bypassDegradationCheck: true,
+        }),
+      ).rejects.toThrow();
+      expect(await readFile(outsideTarget, "utf8")).toBe("ORIGINAL-OUTSIDE");
+
+      const legacyNotesDir = join(r6Dir, "leaders", leaderId, "private", "notes");
+      const primaryMemDir = join(r6Dir, "leaders", leaderId, "private", "memory");
+      await mkdir(legacyNotesDir, { recursive: true });
+      const primaryNote = join(primaryMemDir, "mig-r6.md");
+      const mirrorNote = join(legacyNotesDir, "mig-r6.md");
+      await writeFile(primaryNote, "New Content", "utf8");
+      await writeFile(mirrorNote, "New Content", "utf8");
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const leaders = yield* makeLeaderStore();
+          const items = yield* makeNavigatorItemsStore();
+          const l1 = yield* leaders.createLeader({
+            id: leaderId,
+            name: "R6 S2 Leader",
+            awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+            capabilityTier: "propose",
+          });
+          yield* leaders.updateLeader(l1.id, { pinnedThreadId: `xtwork-leader-${l1.id}-main` });
+
+          yield* sql`
+            INSERT INTO xtwork_home_write_journal (
+              inquiry_id, leader_id, scope, note,
+              prev_content, prev_sha256, next_sha256,
+              prev_primary_content, prev_primary_exists,
+              prev_fallback_content, prev_fallback_exists,
+              created_at
+            ) VALUES (
+              'inq-c63b-mig', ${leaderId}, 'private', 'mig-r6.md',
+              'Old Shared', ${sha256Hex("Old Shared")}, ${sha256Hex("New Content")},
+              NULL, 1, NULL, 0, 1000
+            )
+          `;
+          const recovered = yield* inquiries.reconcilePendingHomeWriteJournals(home);
+          expect(recovered).toBeGreaterThanOrEqual(1);
+          const restoredPrimary = yield* Effect.promise(() => readFile(primaryNote, "utf8"));
+          const restoredMirror = yield* Effect.promise(() => readFile(mirrorNote, "utf8"));
+          expect(restoredPrimary).toBe("Old Shared");
+          expect(restoredMirror).toBe("Old Shared");
+
+          const imMem = new XtworkImMemory(r6Dir);
+          const roleNoteRes = yield* Effect.tryPromise(() =>
+            XtworkImMcp.runImTool(
+              { memory: imMem, leaders, home } as never,
+              { leaderId: l1.id, threadId: `xtwork-leader-${l1.id}-main`, replyAudience: "local_only" } as never,
+              "im__memory_write",
+              { scope: "role", note: "forbidden-note", text: "Should fail" },
+              new AbortController().signal,
+            ),
+          ).pipe(Effect.result);
+          expect(roleNoteRes._tag).toBe("Failure");
+
+          const item = yield* items.createItem({
+            leaderId: l1.id,
+            title: "Versioned Item",
+            doneMeans: "Done",
+          });
+          yield* items.updateItem({
+            leaderId: l1.id,
+            itemId: item.item.id,
+            expectedVersion: item.item.version,
+            patch: { title: "Updated V2" },
+            actorKind: "owner",
+          });
+          const runtimeStub = {
+            leaders,
+            items,
+            inquiries,
+            home,
+          } as never;
+          setActiveNavigatorControlPlaneRuntime(runtimeStub);
+          try {
+            const staleOffer = yield* runNavigatorTool(
+              runtimeStub,
+              {
+                threadId: `xtwork-leader-${l1.id}-main`,
+                triggerOrigin: "desktop_user",
+                leaderId: l1.id,
+              },
+              "navigator__offer",
+              {
+                title: "Stale update offer",
+                summary: "Should fail on mismatched expectedVersion",
+                actionType: "update_item",
+                itemId: item.item.id,
+                actionPayload: { expectedVersion: 1, title: "Stale V1" },
+              },
+            );
+            expect(staleOffer.isError).toBe(true);
+          } finally {
+            setActiveNavigatorControlPlaneRuntime(undefined);
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+
+      const syncPrimary = join(primaryMemDir, "sync-r6.md");
+      const syncMirror = join(legacyNotesDir, "sync-r6.md");
+      await writeFile(syncPrimary, "Crashed Primary Note", "utf8");
+      await writeFile(syncMirror, "Stale Mirror Note", "utf8");
+      const syncJournalFile = join(primaryMemDir, ".xtwork-sync-deadbeef12345678.json");
+      await writeFile(
+        syncJournalFile,
+        JSON.stringify({
+          target: syncPrimary,
+          fallbackTarget: syncMirror,
+          nextSha256: sha256Hex("Crashed Primary Note"),
+          nextText: "Crashed Primary Note",
+        }),
+        "utf8",
+      );
+      await home.reconcilePendingMirrorSyncs(leaderId);
+      expect(await readFile(syncMirror, "utf8")).toBe("Crashed Primary Note");
+    } finally {
+      await rm(r6Dir, { recursive: true, force: true });
     }
   });
 });
