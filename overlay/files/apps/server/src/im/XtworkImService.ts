@@ -923,7 +923,7 @@ export const reconcileAndBootstrapLeaderRoles = Effect.fnUntraced(function* (inp
       if (!defaultLeader.role) {
         if (soulExists || roleExists) {
           const canonical = soulExists ? (soulContent ?? "") : (roleContent ?? "");
-          if (canonical.length > 0 && Buffer.byteLength(canonical, "utf8") <= MAX_COMPANION_FILE_BYTES) {
+          if (canonical.length > 0) {
             yield* tryWork(() =>
               syncLeaderSoulFilesAndDb({
                 home,
@@ -931,20 +931,9 @@ export const reconcileAndBootstrapLeaderRoles = Effect.fnUntraced(function* (inp
                 leaderId: defaultLeader.id,
                 content: canonical,
                 mode: "import",
+                allowOversized: true,
               }),
             ).pipe(Effect.ignore);
-          } else if (canonical.length > 0) {
-            const mirrored = yield* tryWork(() =>
-              home.restoreSoulFiles(defaultLeader.id, {
-                soulExists: true,
-                soulContent: canonical,
-                roleExists: true,
-                roleContent: canonical,
-              }),
-            ).pipe(Effect.result);
-            if (mirrored._tag === "Success") {
-              yield* leaders.updateLeader(defaultLeader.id, { role: canonical }).pipe(Effect.ignore);
-            }
           } else if (!soulExists || !roleExists || soulContent !== "" || roleContent !== "") {
             yield* tryWork(() =>
               home.restoreSoulFiles(defaultLeader.id, {

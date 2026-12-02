@@ -5020,7 +5020,25 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
           });
           expect(renameAllowed.linkedPullRequest?.number).toBe(8);
 
-          const toolSearchLayer = Layer.mergeAll(XtworkImMcp.layer, McpHttpServer.layerToolSearch).pipe(
+          const toolSearchLayer = Layer.mergeAll(
+            XtworkImMcp.layer,
+            McpHttpServer.layerToolSearch,
+            McpServer.visibility(
+              Effect.succeed(({ method, target }: McpServer.MiddlewareOptions) =>
+                Effect.gen(function* () {
+                  if (!method.startsWith("tools/")) return true;
+                  const invocation = Option.getOrUndefined(
+                    yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+                  );
+                  const threadId = invocation?.thread?.threadId;
+                  const isProtected =
+                    invocation?.imExecution !== undefined || threadId === "im-protected-r10";
+                  return XtworkImMcp.imToolAllowed(threadId, target, method === "tools/list", isProtected);
+                }),
+              ),
+              { global: true },
+            ),
+          ).pipe(
             Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
             Layer.provide(Layer.succeed(XtworkIm, { dispatch: {} } as never)),
             Layer.provide(

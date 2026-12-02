@@ -218,15 +218,50 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
   return buf.subarray(0, end).toString("utf8");
 }
 
-export function normalizeMemoryGuardPathKey(relativePath: string): string {
-  const normalized = relativePath.replace(/\\/gu, "/").normalize("NFC");
-  return process.platform === "darwin" || process.platform === "win32"
-    ? normalized.toLowerCase()
-    : normalized;
+function simpleUnicodeCaseFold(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const up = ch.toUpperCase();
+    out += Array.from(up).length === 1 ? up.toLowerCase() : ch.toLowerCase();
+  }
+  return out;
+}
+
+export function normalizeMemoryGuardPathKey(
+  relativePath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const normalized = relativePath.replace(/\\/gu, "/");
+  if (platform === "darwin") {
+    return simpleUnicodeCaseFold(normalized.normalize("NFC"));
+  }
+  if (platform === "win32") {
+    return simpleUnicodeCaseFold(normalized);
+  }
+  return normalized;
+}
+
+export function normalizeMemoryGuardInquiryKey(
+  idempotencyKey: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "darwin") {
+    return simpleUnicodeCaseFold(idempotencyKey.normalize("NFC"));
+  }
+  if (platform === "win32") {
+    return simpleUnicodeCaseFold(idempotencyKey);
+  }
+  return idempotencyKey;
 }
 
 function normalizeLockKey(key: string): string {
-  return process.platform === "darwin" || process.platform === "win32" ? key.toLowerCase() : key;
+  if (process.platform === "darwin") {
+    return simpleUnicodeCaseFold(key.normalize("NFC"));
+  }
+  if (process.platform === "win32") {
+    return simpleUnicodeCaseFold(key);
+  }
+  return key;
 }
 
 const MAX_ROLE_SYNC_JOURNAL_BYTES = 64 * 1024 * 1024;
@@ -315,7 +350,11 @@ async function atomicWriteUtf8(path: string, content: string): Promise<void> {
 }
 
 function validateMarkdownName(name: string): string {
-  if (!/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(name)) {
+  if (
+    name.length > 255 ||
+    !/^[\p{L}\p{N}\p{M}_-]{1,250}\.md$/u.test(name) ||
+    !/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(name.normalize("NFC"))
+  ) {
     throw new Error("Expected a valid Markdown filename.");
   }
   return name;
@@ -1269,6 +1308,72 @@ export class XtworkNavigatorHome {
   }
 }
 
+interface ValidatedRoleSyncJournal {
+  readonly leaderId: string;
+  readonly nextRole: string;
+  readonly mode?: "update" | "import" | undefined;
+  readonly prevSoulExists: boolean;
+  readonly prevSoulContent: string | null;
+  readonly prevRoleExists: boolean;
+  readonly prevRoleContent: string | null;
+}
+
+function parseValidRoleSyncJournal(
+  raw: string,
+  expectedLeaderId: string,
+): ValidatedRoleSyncJournal | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (rec.leaderId !== expectedLeaderId || typeof rec.nextRole !== "string") {
+    return null;
+  }
+  if (rec.mode !== undefined && rec.mode !== "update" && rec.mode !== "import") {
+    return null;
+  }
+  if (typeof rec.prevSoulExists !== "boolean" || typeof rec.prevRoleExists !== "boolean") {
+    return null;
+  }
+  const prevSoulValid = rec.prevSoulExists
+    ? typeof rec.prevSoulContent === "string"
+    : rec.prevSoulContent === null;
+  const prevRoleValid = rec.prevRoleExists
+    ? typeof rec.prevRoleContent === "string"
+    : rec.prevRoleContent === null;
+  if (!prevSoulValid || !prevRoleValid) {
+    return null;
+  }
+  return {
+    leaderId: rec.leaderId,
+    nextRole: rec.nextRole,
+    ...(rec.mode !== undefined ? { mode: rec.mode } : {}),
+    prevSoulExists: rec.prevSoulExists,
+    prevSoulContent: rec.prevSoulExists ? (rec.prevSoulContent as string) : null,
+    prevRoleExists: rec.prevRoleExists,
+    prevRoleContent: rec.prevRoleExists ? (rec.prevRoleContent as string) : null,
+  };
+}
+
+function isLegacyImportRoleSyncJournal(
+  parsed: ValidatedRoleSyncJournal,
+  dbRole: string,
+): boolean {
+  if (parsed.mode !== undefined || dbRole !== "" || parsed.nextRole.length === 0) {
+    return false;
+  }
+  if (parsed.prevSoulExists) {
+    return parsed.prevSoulContent === parsed.nextRole;
+  }
+  return parsed.prevRoleExists && parsed.prevRoleContent === parsed.nextRole;
+}
+
 export async function syncLeaderSoulFilesAndDb(input: {
   readonly home: XtworkNavigatorHome;
   readonly leaders?: (Pick<LeaderStore, "updateLeader"> & Partial<Pick<LeaderStore, "getLeader">>) | undefined;
@@ -1276,6 +1381,7 @@ export async function syncLeaderSoulFilesAndDb(input: {
   readonly content: string;
   readonly extraPatch?: Omit<Parameters<LeaderStore["updateLeader"]>[1], "role"> | undefined;
   readonly mode?: "update" | "import" | undefined;
+  readonly allowOversized?: boolean | undefined;
 }): Promise<
   | {
       readonly ok: true;
@@ -1290,7 +1396,7 @@ export async function syncLeaderSoulFilesAndDb(input: {
       readonly message: string;
     }
 > {
-  if (Buffer.byteLength(input.content, "utf8") > MAX_COMPANION_FILE_BYTES) {
+  if (!input.allowOversized && Buffer.byteLength(input.content, "utf8") > MAX_COMPANION_FILE_BYTES) {
     return {
       ok: false,
       reason: "error",
@@ -1317,42 +1423,19 @@ export async function syncLeaderSoulFilesAndDb(input: {
       }
       let journalMode: "update" | "import" = input.mode ?? "update";
       if (existingRaw !== undefined) {
-        let existingParsed:
-          | {
-              readonly leaderId?: unknown;
-              readonly nextRole?: unknown;
-              readonly mode?: unknown;
-              readonly prevSoulExists?: unknown;
-              readonly prevSoulContent?: unknown;
-              readonly prevRoleExists?: unknown;
-              readonly prevRoleContent?: unknown;
-            }
-          | undefined;
-        try {
-          existingParsed = JSON.parse(existingRaw) as typeof existingParsed;
-        } catch {
+        const existingParsed = parseValidRoleSyncJournal(existingRaw, input.leaderId);
+        if (!existingParsed) {
           return {
             ok: false,
             reason: "error",
             message: "Pending role sync journal is corrupted and must be recovered before saving.",
           };
         }
-        if (!existingParsed || existingParsed.leaderId !== input.leaderId) {
-          return {
-            ok: false,
-            reason: "error",
-            message: "Pending role sync journal is invalid for this leader.",
-          };
-        }
         const existingDbLeader =
           input.leaders && typeof input.leaders.getLeader === "function"
             ? await Effect.runPromise(input.leaders.getLeader(input.leaderId))
             : undefined;
-        if (
-          existingDbLeader &&
-          typeof existingParsed.nextRole === "string" &&
-          existingDbLeader.role === existingParsed.nextRole
-        ) {
+        if (existingDbLeader && existingDbLeader.role === existingParsed.nextRole) {
           prev = {
             soulExists: true,
             soulContent: existingDbLeader.role,
@@ -1360,14 +1443,17 @@ export async function syncLeaderSoulFilesAndDb(input: {
             roleContent: existingDbLeader.role,
           };
         } else {
-          if (existingParsed.mode === "import") {
+          if (
+            existingParsed.mode === "import" ||
+            isLegacyImportRoleSyncJournal(existingParsed, existingDbLeader?.role ?? "")
+          ) {
             journalMode = "import";
           }
           prev = {
-            soulExists: existingParsed.prevSoulExists === true,
-            soulContent: typeof existingParsed.prevSoulContent === "string" ? existingParsed.prevSoulContent : null,
-            roleExists: existingParsed.prevRoleExists === true,
-            roleContent: typeof existingParsed.prevRoleContent === "string" ? existingParsed.prevRoleContent : null,
+            soulExists: existingParsed.prevSoulExists,
+            soulContent: existingParsed.prevSoulContent,
+            roleExists: existingParsed.prevRoleExists,
+            roleContent: existingParsed.prevRoleContent,
           };
         }
       }
@@ -1389,14 +1475,31 @@ export async function syncLeaderSoulFilesAndDb(input: {
       }
       await atomicWriteRawUtf8(journalPath, serializedJournal);
     }
-    let written;
+    let written: { readonly sha256: string; readonly relativePath: string };
     try {
-      written = await input.home.writeStaticFile({
-        leaderId: input.leaderId,
-        kind: "soul",
-        content: input.content,
-        skipLock: true,
-      });
+      if (input.allowOversized) {
+        await input.home.restoreSoulFiles(
+          input.leaderId,
+          {
+            soulExists: true,
+            soulContent: input.content,
+            roleExists: true,
+            roleContent: input.content,
+          },
+          { skipLock: true },
+        );
+        written = {
+          sha256: sha256Hex(input.content),
+          relativePath: "SOUL.md",
+        };
+      } else {
+        written = await input.home.writeStaticFile({
+          leaderId: input.leaderId,
+          kind: "soul",
+          content: input.content,
+          skipLock: true,
+        });
+      }
     } catch (writeError) {
       try {
         await input.home.restoreSoulFiles(input.leaderId, prev, { skipLock: true });
@@ -1486,23 +1589,8 @@ export async function reconcilePendingRoleSync(input: {
     if (raw === undefined) {
       return { reconciled: false };
     }
-    let parsed:
-      | {
-          readonly leaderId?: unknown;
-          readonly nextRole?: unknown;
-          readonly mode?: unknown;
-          readonly prevSoulExists?: unknown;
-          readonly prevSoulContent?: unknown;
-          readonly prevRoleExists?: unknown;
-          readonly prevRoleContent?: unknown;
-        }
-      | undefined;
-    try {
-      parsed = JSON.parse(raw) as typeof parsed;
-    } catch {
-      throw new Error("Role sync journal is malformed and cannot be automatically recovered.");
-    }
-    if (!parsed || parsed.leaderId !== input.leaderId || typeof parsed.nextRole !== "string") {
+    const parsed = parseValidRoleSyncJournal(raw, input.leaderId);
+    if (!parsed) {
       throw new Error("Role sync journal is invalid for this leader and cannot be automatically recovered.");
     }
     const dbLeader = await Effect.runPromise(input.leaders.getLeader(input.leaderId));
@@ -1512,10 +1600,10 @@ export async function reconcilePendingRoleSync(input: {
       await input.home.restoreSoulFiles(
         input.leaderId,
         {
-          soulExists: parsed.prevSoulExists === true,
-          soulContent: typeof parsed.prevSoulContent === "string" ? parsed.prevSoulContent : null,
-          roleExists: parsed.prevRoleExists === true,
-          roleContent: typeof parsed.prevRoleContent === "string" ? parsed.prevRoleContent : null,
+          soulExists: parsed.prevSoulExists,
+          soulContent: parsed.prevSoulContent,
+          roleExists: parsed.prevRoleExists,
+          roleContent: parsed.prevRoleContent,
         },
         { skipLock: true },
       );
@@ -1526,20 +1614,20 @@ export async function reconcilePendingRoleSync(input: {
       await atomicWriteRawUtf8(soulTarget, dbLeader.role);
       await atomicWriteRawUtf8(roleTarget, dbLeader.role);
     } else {
-      const prevSoul = typeof parsed.prevSoulContent === "string" ? parsed.prevSoulContent : null;
-      const prevRole = typeof parsed.prevRoleContent === "string" ? parsed.prevRoleContent : null;
-      const restorePrevImportOnEmptyDb = parsed.mode === "import" && dbLeader.role === "";
+      const restorePrevImportOnEmptyDb =
+        dbLeader.role === "" &&
+        (parsed.mode === "import" || isLegacyImportRoleSyncJournal(parsed, dbLeader.role));
       const bothPrevMatchDb =
-        (parsed.prevSoulExists === true ? prevSoul === dbLeader.role : dbLeader.role === "") &&
-        (parsed.prevRoleExists === true ? prevRole === dbLeader.role : dbLeader.role === "");
+        (parsed.prevSoulExists ? parsed.prevSoulContent === dbLeader.role : dbLeader.role === "") &&
+        (parsed.prevRoleExists ? parsed.prevRoleContent === dbLeader.role : dbLeader.role === "");
       if (restorePrevImportOnEmptyDb || bothPrevMatchDb) {
         await input.home.restoreSoulFiles(
           input.leaderId,
           {
-            soulExists: parsed.prevSoulExists === true,
-            soulContent: prevSoul,
-            roleExists: parsed.prevRoleExists === true,
-            roleContent: prevRole,
+            soulExists: parsed.prevSoulExists,
+            soulContent: parsed.prevSoulContent,
+            roleExists: parsed.prevRoleExists,
+            roleContent: parsed.prevRoleContent,
           },
           { skipLock: true },
         );

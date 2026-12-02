@@ -3891,5 +3891,209 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       await rm(r10Dir, { recursive: true, force: true });
     }
   });
+
+  it("closes Round-11 Slice 2 gaps: real startup first-import crash writes mode=import and recovers, legacy mode-less import journal recovers on empty DB, structurally corrupt journal on default leader blocks backfill, >64KiB first import uses journal, NFD markdown names validate, darwin folds Greek sigma aliases, and linux keeps NFC/NFD distinct", async () => {
+    const r11Dir = await mkdtemp(join(tmpdir(), "xtwork-r11-s2-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const home = new XtworkNavigatorHome(r11Dir);
+
+          const defLeader = yield* leaders.ensureDefaultLeader();
+          const defDir = yield* Effect.promise(() =>
+            home.ensureLeaderHome(defLeader.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+          );
+          const realImportSoul = "# Real Startup Import Soul";
+          const realImportOldRole = "# Real Startup Old Role Mirror";
+          yield* Effect.promise(() => writeFile(join(defDir, "SOUL.md"), realImportSoul, "utf8"));
+          yield* Effect.promise(() => writeFile(join(defDir, "ROLE.md"), realImportOldRole, "utf8"));
+
+          const crashingStartupLeaders: typeof leaders = {
+            ...leaders,
+            updateLeader: () =>
+              Effect.promise(() => chmod(defDir, 0o500)).pipe(
+                Effect.flatMap(() => Effect.fail(imError("simulated startup crash before db commit"))),
+              ) as unknown as ReturnType<typeof leaders.updateLeader>,
+          };
+          yield* reconcileAndBootstrapLeaderRoles({ home, leaders: crashingStartupLeaders });
+          yield* Effect.promise(() => chmod(defDir, 0o700));
+          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(true);
+          const writtenJournalRaw = yield* Effect.promise(() =>
+            readFile(join(defDir, ".xtwork-role-sync.json"), "utf8"),
+          );
+          expect((JSON.parse(writtenJournalRaw) as { readonly mode?: string }).mode).toBe("import");
+          expect((yield* leaders.getLeader(defLeader.id))?.role).toBe("");
+
+          yield* reconcileAndBootstrapLeaderRoles({ home, leaders });
+          expect(yield* Effect.promise(() => home.hasPendingRoleSyncJournal(defLeader.id))).toBe(false);
+          expect((yield* leaders.getLeader(defLeader.id))?.role).toBe(realImportSoul);
+          expect(yield* Effect.promise(() => readFile(join(defDir, "SOUL.md"), "utf8"))).toBe(realImportSoul);
+          expect(yield* Effect.promise(() => readFile(join(defDir, "ROLE.md"), "utf8"))).toBe(realImportSoul);
+
+          const r11LegacyDir = yield* Effect.promise(() => mkdtemp(join(tmpdir(), "xtwork-r11-s2-legacy-")));
+          try {
+            const legacyHome = new XtworkNavigatorHome(r11LegacyDir);
+            const legacyLeaders = yield* makeLeaderStore();
+            const legacyDef = yield* legacyLeaders.ensureDefaultLeader();
+            yield* legacyLeaders.updateLeader(legacyDef.id, { role: "" });
+            const legacyDefDir = yield* Effect.promise(() =>
+              legacyHome.ensureLeaderHome(legacyDef.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+            );
+            const legacyText = "# Upgraded 7a8d8d0 Import Soul";
+            yield* Effect.promise(() => writeFile(join(legacyDefDir, "SOUL.md"), legacyText, "utf8"));
+            yield* Effect.promise(() => writeFile(join(legacyDefDir, "ROLE.md"), legacyText, "utf8"));
+            yield* Effect.promise(() =>
+              writeFile(
+                join(legacyDefDir, ".xtwork-role-sync.json"),
+                JSON.stringify({
+                  leaderId: legacyDef.id,
+                  nextRole: legacyText,
+                  prevSoulExists: true,
+                  prevSoulContent: legacyText,
+                  prevRoleExists: true,
+                  prevRoleContent: "# Old Mirror",
+                }),
+                "utf8",
+              ),
+            );
+            yield* reconcileAndBootstrapLeaderRoles({ home: legacyHome, leaders: legacyLeaders });
+            expect((yield* legacyLeaders.getLeader(legacyDef.id))?.role).toBe(legacyText);
+            expect(yield* Effect.promise(() => readFile(join(legacyDefDir, "SOUL.md"), "utf8"))).toBe(legacyText);
+            expect(yield* Effect.promise(() => readFile(join(legacyDefDir, "ROLE.md"), "utf8"))).toBe(legacyText);
+          } finally {
+            yield* Effect.promise(() => rm(r11LegacyDir, { recursive: true, force: true }));
+          }
+
+          const r11CorruptDir = yield* Effect.promise(() => mkdtemp(join(tmpdir(), "xtwork-r11-s2-corrupt-")));
+          try {
+            const corruptHome = new XtworkNavigatorHome(r11CorruptDir);
+            yield* leaders.updateLeader(defLeader.id, { role: "" });
+            const corruptDefDir = yield* Effect.promise(() =>
+              corruptHome.ensureLeaderHome(defLeader.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+            );
+            yield* Effect.promise(() => writeFile(join(corruptDefDir, "SOUL.md"), "# Keep Untouched Soul", "utf8"));
+            yield* Effect.promise(() => writeFile(join(corruptDefDir, "ROLE.md"), "# Keep Untouched Role", "utf8"));
+            yield* Effect.promise(() =>
+              writeFile(
+                join(corruptDefDir, ".xtwork-role-sync.json"),
+                JSON.stringify({
+                  leaderId: defLeader.id,
+                  nextRole: "# Keep Untouched Soul",
+                  mode: "import",
+                  prevSoulExists: true,
+                  prevSoulContent: null,
+                  prevRoleExists: true,
+                  prevRoleContent: null,
+                }),
+                "utf8",
+              ),
+            );
+            const structErr = yield* Effect.tryPromise(() =>
+              reconcilePendingRoleSync({ home: corruptHome, leaders, leaderId: defLeader.id }),
+            ).pipe(Effect.result);
+            expect(structErr._tag).toBe("Failure");
+            expect(yield* Effect.promise(() => corruptHome.hasPendingRoleSyncJournal(defLeader.id))).toBe(true);
+            yield* reconcileAndBootstrapLeaderRoles({ home: corruptHome, leaders });
+            expect((yield* leaders.getLeader(defLeader.id))?.role).toBe("");
+            expect(yield* Effect.promise(() => readFile(join(corruptDefDir, "SOUL.md"), "utf8"))).toBe("# Keep Untouched Soul");
+            expect(yield* Effect.promise(() => readFile(join(corruptDefDir, "ROLE.md"), "utf8"))).toBe("# Keep Untouched Role");
+            expect(yield* Effect.promise(() => corruptHome.hasPendingRoleSyncJournal(defLeader.id))).toBe(true);
+          } finally {
+            yield* Effect.promise(() => rm(r11CorruptDir, { recursive: true, force: true }));
+          }
+
+          const r11BigDir = yield* Effect.promise(() => mkdtemp(join(tmpdir(), "xtwork-r11-s2-big-")));
+          try {
+            const bigHome = new XtworkNavigatorHome(r11BigDir);
+            yield* leaders.updateLeader(defLeader.id, { role: "" });
+            const bigDefDir = yield* Effect.promise(() =>
+              bigHome.ensureLeaderHome(defLeader.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+            );
+            const oversizedSoul = `# Big\n${"x".repeat(65_537)}`;
+            const oldMirrorRole = "# Previous Mirror Before Big Import";
+            yield* Effect.promise(() => writeFile(join(bigDefDir, "SOUL.md"), oversizedSoul, "utf8"));
+            yield* Effect.promise(() => writeFile(join(bigDefDir, "ROLE.md"), oldMirrorRole, "utf8"));
+            const failBigLeaders: typeof leaders = {
+              ...leaders,
+              updateLeader: () =>
+                Effect.fail(imError("db fail on oversized import")) as unknown as ReturnType<
+                  typeof leaders.updateLeader
+                >,
+            };
+            yield* reconcileAndBootstrapLeaderRoles({ home: bigHome, leaders: failBigLeaders });
+            expect((yield* leaders.getLeader(defLeader.id))?.role).toBe("");
+            expect(yield* Effect.promise(() => readFile(join(bigDefDir, "ROLE.md"), "utf8"))).toBe(oldMirrorRole);
+            yield* reconcileAndBootstrapLeaderRoles({ home: bigHome, leaders });
+            expect((yield* leaders.getLeader(defLeader.id))?.role).toBe(oversizedSoul);
+            expect(yield* Effect.promise(() => readFile(join(bigDefDir, "ROLE.md"), "utf8"))).toBe(oversizedSoul);
+          } finally {
+            yield* Effect.promise(() => rm(r11BigDir, { recursive: true, force: true }));
+          }
+
+          const nfdWriteRes = yield* Effect.promise(() =>
+            home.writeMemoryChecked({
+              leaderId: defLeader.id,
+              scope: "private",
+              note: "re\u0301sume\u0301.md",
+              nextText: "# NFD Note\nLine 1\n",
+            }),
+          );
+          expect(nfdWriteRes.status).toBe("written");
+          if (nfdWriteRes.status === "written") {
+            expect(nfdWriteRes.relativePath).toContain(".md");
+          }
+
+          expect(normalizeMemoryGuardPathKey("private/가.md", "linux")).not.toBe(
+            normalizeMemoryGuardPathKey("private/가.md", "linux"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/Σ.md", "darwin")).toBe(
+            normalizeMemoryGuardPathKey("private/ς.md", "darwin"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/ß.md", "darwin")).toBe(
+            normalizeMemoryGuardPathKey("private/ẞ.md", "darwin"),
+          );
+          expect(normalizeMemoryGuardPathKey("private/ß.md", "darwin")).not.toBe(
+            normalizeMemoryGuardPathKey("private/ss.md", "darwin"),
+          );
+
+          if (process.platform === "darwin") {
+            const sig1 = yield* inquiries.createInquiry({
+              leaderId: defLeader.id,
+              threadId: "xtwork-leader-r11-sig",
+              kind: "memory_guard",
+              title: "Confirm memory rewrite: private/Σ.md",
+              summary: "Sigma upper",
+              payload: {
+                relativePath: "private/Σ.md",
+                previousSha256: "sigA",
+                nextSha256: "sigB",
+                proposedText: "s",
+              },
+              idempotencyKey: `memory_guard:${defLeader.id}:private/Σ.md:sigA:sigB`,
+            });
+            const sig2 = yield* inquiries.createInquiry({
+              leaderId: defLeader.id,
+              threadId: "xtwork-leader-r11-sig",
+              kind: "memory_guard",
+              title: "Confirm memory rewrite: private/ς.md",
+              summary: "Sigma final",
+              payload: {
+                relativePath: "private/ς.md",
+                previousSha256: "sigA",
+                nextSha256: "sigB",
+                proposedText: "s",
+              },
+              idempotencyKey: `memory_guard:${defLeader.id}:private/ς.md:sigA:sigB`,
+            });
+            expect(sig2.id).toBe(sig1.id);
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(r11Dir, { recursive: true, force: true });
+    }
+  });
 });
 

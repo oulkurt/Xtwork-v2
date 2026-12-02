@@ -4681,4 +4681,111 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("closes Round-11 Slice 3 gaps: custom_digest deduplicates items updated between page queries and paused-leader early return preserves concurrent patrol disable atomically", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const items = yield* makeNavigatorItemsStore();
+        const sql = yield* SqlClient.SqlClient;
+
+        const lDedup = yield* leaders.createLeader({
+          id: "leader-r11-dedup",
+          name: "R11 Dedup Leader",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r11-a"] },
+          dispatchProjectIds: ["proj-r11-a"],
+          capabilityTier: "scoped_dispatch",
+        });
+        yield* leaders.updateLeader(lDedup.id, { pinnedThreadId: "xtwork-leader-r11-dedup" });
+
+        const beforeTs = (yield* Clock.currentTimeMillis) - 5_000;
+        let firstItemId = "";
+        for (let idx = 1; idx <= 205; idx++) {
+          const created = yield* items.createItem({
+            leaderId: lDedup.id,
+            title: `R11 Item ${idx}`,
+            doneMeans: "Done",
+          });
+          if (idx === 1) firstItemId = created.item.id;
+        }
+
+        let pageCalls = 0;
+        const wrappedItems: typeof items = {
+          ...items,
+          listItems: (input) =>
+            Effect.gen(function* () {
+              pageCalls += 1;
+              const rows = yield* items.listItems(input);
+              if (pageCalls === 1 && firstItemId) {
+                yield* sql`
+                  UPDATE xtwork_items
+                  SET updated_at = updated_at + 60000
+                  WHERE id = ${firstItemId}
+                `;
+              }
+              return rows;
+            }),
+        };
+
+        const patrolSvc = yield* makeNavigatorPatrolService({
+          leaders,
+          items: wrappedItems,
+        });
+        const pDedup = yield* patrolSvc.createPatrol({
+          leaderId: lDedup.id,
+          name: "Dedup Cross Page Patrol",
+          kind: "custom_digest",
+          projectIds: ["proj-r11-a"],
+        });
+        yield* sql`UPDATE xtwork_navigator_patrols SET last_run_at = ${beforeTs} WHERE id = ${pDedup.id}`;
+        const dedupRun = yield* patrolSvc.runPatrolNow(pDedup.id, lDedup.id, {
+          nowMs: (yield* Clock.currentTimeMillis) + 120_000,
+        });
+        expect(pageCalls).toBeGreaterThanOrEqual(2);
+        expect(dedupRun.outcome).toBe("flagged");
+        expect(dedupRun.summary).toContain("205 项事项变动");
+
+        const lPaused = yield* leaders.createLeader({
+          id: "leader-r11-paused",
+          name: "R11 Paused Leader",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r11-a"] },
+          capabilityTier: "propose",
+        });
+        yield* leaders.updateLeader(lPaused.id, { status: "paused" });
+
+        let disableDuringGetLeader: (() => Effect.Effect<void>) | null = null;
+        const racingLeaders: typeof leaders = {
+          ...leaders,
+          getLeader: (id) =>
+            Effect.gen(function* () {
+              const rec = yield* leaders.getLeader(id);
+              if (disableDuringGetLeader && id === lPaused.id) {
+                const fn = disableDuringGetLeader;
+                disableDuringGetLeader = null;
+                yield* fn();
+              }
+              return rec;
+            }),
+        };
+        const pausedPatrolSvc = yield* makeNavigatorPatrolService({
+          leaders: racingLeaders,
+          items,
+        });
+        const pPaused = yield* pausedPatrolSvc.createPatrol({
+          leaderId: lPaused.id,
+          name: "Paused Concurrent Disable",
+          kind: "items_due",
+          intervalMinutes: 30,
+        });
+        disableDuringGetLeader = () =>
+          pausedPatrolSvc.updatePatrol(pPaused.id, lPaused.id, { enabled: false }).pipe(Effect.asVoid, Effect.ignore);
+
+        const skippedRun = yield* pausedPatrolSvc.runPatrolNow(pPaused.id, lPaused.id);
+        expect(skippedRun.outcome).toBe("skipped_paused");
+        const afterPaused = yield* pausedPatrolSvc.getPatrol(pPaused.id);
+        expect(afterPaused?.enabled).toBe(false);
+        expect(afterPaused?.nextRunAt).toBeNull();
+      }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
 });

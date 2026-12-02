@@ -8,8 +8,10 @@ describe("XtworkImMcp policy exposure", () => {
     expect(imToolAllowed("local-thread", "im__reply", true)).toBe(false);
   });
 
-  it("keeps todo tools and app__current_time available in IM threads", () => {
+  it("keeps todo tools, tool_search, and app__current_time available in IM threads", () => {
     expect(imToolAllowed("xtwork-im-group-thread", "todo__list", true)).toBe(true);
+    expect(imToolAllowed("xtwork-im-group-thread", "tool_search", true)).toBe(true);
+    expect(imToolAllowed("xtwork-im-group-thread", "tool_search", false)).toBe(true);
     expect(imToolAllowed("xtwork-im-group-thread", "app__current_time", true)).toBe(true);
     expect(imToolAllowed("xtwork-im-group-thread", "app__current_time", false)).toBe(true);
     expect(imToolAllowed("local-thread", "app__current_time", true)).toBe(true);

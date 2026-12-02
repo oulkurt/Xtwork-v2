@@ -14,7 +14,7 @@ import {
   type CompanionScope,
   type NavigatorPluginToolPolicy,
 } from "./XtworkImSecurity.ts";
-import type { XtworkNavigatorHome } from "./XtworkNavigatorHome.ts";
+import { normalizeMemoryGuardInquiryKey, type XtworkNavigatorHome } from "./XtworkNavigatorHome.ts";
 import { getNavigatorTemplate } from "./XtworkNavigatorTemplates.ts";
 
 export type InquiryKind = "ask" | "offer" | "peer_create" | "crew_dispatch" | "memory_guard" | "squad_handoff";
@@ -570,11 +570,11 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
                 AND status = 'pending'
                 AND idempotency_key IS NOT NULL
             `;
-            const targetKey = idempotencyKey.normalize("NFC").toLowerCase();
+            const targetKey = normalizeMemoryGuardInquiryKey(idempotencyKey);
             existing = pendingGuards.find(
               (row) =>
                 row.idempotencyKey !== null &&
-                row.idempotencyKey.normalize("NFC").toLowerCase() === targetKey,
+                normalizeMemoryGuardInquiryKey(row.idempotencyKey) === targetKey,
             );
           } else {
             const [exact] = yield* sql<InquiryRow>`

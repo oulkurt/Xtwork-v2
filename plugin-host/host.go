@@ -668,21 +668,31 @@ func computeToolDescriptorHash(plugin *pluginEntry, tool plugins.Tool, qname str
 	slices.SortFunc(files, func(a, b fileDigest) int {
 		return cmp.Compare(a.Path, b.Path)
 	})
+	manifestCaps := slices.Clone(plugin.manifest.Capabilities)
+	slices.Sort(manifestCaps)
+	grantedCaps := slices.Clone(plugin.grantedCapabilities)
+	slices.Sort(grantedCaps)
 	var canonicalSchema any
 	_ = json.Unmarshal(tool.InputSchema, &canonicalSchema)
 	payload, _ := json.Marshal(map[string]any{
-		"pluginId":    plugin.manifest.ID,
-		"revision":    plugin.revision,
-		"version":     plugin.manifest.Version,
-		"qname":       qname,
-		"workerName":  tool.Name,
-		"title":       tool.Title,
-		"description": tool.Description,
-		"confirm":     tool.Confirm,
-		"readOnly":    tool.ReadOnly,
-		"surface":     tool.Surface,
-		"inputSchema": canonicalSchema,
-		"files":       files,
+		"pluginId":            plugin.manifest.ID,
+		"revision":            plugin.revision,
+		"version":             plugin.manifest.Version,
+		"api":                 plugin.manifest.API,
+		"worker":              plugin.manifest.Worker,
+		"entry":               plugin.load.Entry,
+		"capabilities":        manifestCaps,
+		"grantedCapabilities": grantedCaps,
+		"folderPath":          plugin.folderPath,
+		"qname":               qname,
+		"workerName":          tool.Name,
+		"title":               tool.Title,
+		"description":         tool.Description,
+		"confirm":             tool.Confirm,
+		"readOnly":            tool.ReadOnly,
+		"surface":             tool.Surface,
+		"inputSchema":         canonicalSchema,
+		"files":               files,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
@@ -1157,12 +1167,20 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		prevEnabled := p.enabled
 		prevCrashes := p.crashes
 		prevSnapshot := p.snapshot
+		prevLoadCaps := slices.Clone(p.load.Capabilities)
+		prevLoadSchedule := p.load.Schedule
+		prevLoadContext := p.load.Context
+		prevLoadView := p.load.View
 		p.enabled = false
 		p.crashes = nil
 		h.syncEntrySnapshotLocked(p, "stopped", "")
 		if err := h.saveRegistryLocked(); err != nil {
 			p.enabled = prevEnabled
 			p.crashes = prevCrashes
+			p.load.Capabilities = prevLoadCaps
+			p.load.Schedule = prevLoadSchedule
+			p.load.Context = prevLoadContext
+			p.load.View = prevLoadView
 			p.snapshot = prevSnapshot
 			h.rebuildCatalogLocked()
 			h.mu.Unlock()
@@ -1187,6 +1205,10 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 	prevCrashes := p.crashes
 	prevGranted := slices.Clone(p.grantedCapabilities)
 	prevSnapshot := p.snapshot
+	prevLoadCaps := slices.Clone(p.load.Capabilities)
+	prevLoadSchedule := p.load.Schedule
+	prevLoadContext := p.load.Context
+	prevLoadView := p.load.View
 
 	pendingAll := computePendingCapabilities(p.manifest.Capabilities, p.grantedCapabilities)
 	pendingNonFolder := make([]string, 0, len(pendingAll))
@@ -1216,6 +1238,10 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		h.syncEntrySnapshotLocked(p, p.snapshot.State, p.snapshot.Error)
 		if err := h.saveRegistryLocked(); err != nil {
 			p.grantedCapabilities = prevGranted
+			p.load.Capabilities = prevLoadCaps
+			p.load.Schedule = prevLoadSchedule
+			p.load.Context = prevLoadContext
+			p.load.View = prevLoadView
 			p.snapshot = prevSnapshot
 			h.mu.Unlock()
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
@@ -1235,6 +1261,10 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		p.enabled = prevEnabled
 		p.crashes = prevCrashes
 		p.grantedCapabilities = prevGranted
+		p.load.Capabilities = prevLoadCaps
+		p.load.Schedule = prevLoadSchedule
+		p.load.Context = prevLoadContext
+		p.load.View = prevLoadView
 		p.snapshot = prevSnapshot
 		h.rebuildCatalogLocked()
 		h.mu.Unlock()
@@ -1294,6 +1324,10 @@ func (h *host) setFolder(params setFolderParams) (any, *protocol.Error) {
 	prevGranted := slices.Clone(p.grantedCapabilities)
 	prevEnabled := p.enabled
 	prevSnapshot := p.snapshot
+	prevLoadCaps := slices.Clone(p.load.Capabilities)
+	prevLoadSchedule := p.load.Schedule
+	prevLoadContext := p.load.Context
+	prevLoadView := p.load.View
 	p.folderPath = cleanedPath
 	if p.folder != nil {
 		p.folder.setPath(cleanedPath)
@@ -1315,6 +1349,10 @@ func (h *host) setFolder(params setFolderParams) (any, *protocol.Error) {
 		}
 		p.grantedCapabilities = prevGranted
 		p.enabled = prevEnabled
+		p.load.Capabilities = prevLoadCaps
+		p.load.Schedule = prevLoadSchedule
+		p.load.Context = prevLoadContext
+		p.load.View = prevLoadView
 		p.snapshot = prevSnapshot
 		h.rebuildCatalogLocked()
 		h.mu.Unlock()
@@ -1492,7 +1530,8 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	}
 
 	if app != nil {
-		if err := swapDirectoryAtomic(stagingDir, installDir, h.installedDir); err != nil {
+		swap, err := beginDirectorySwap(stagingDir, installDir, h.installedDir)
+		if err != nil {
 			return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
 		}
 		cleanupStaging = false
@@ -1500,6 +1539,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		h.mu.Lock()
 		if h.findAppearanceLocked(params.PluginID) != app {
 			h.mu.Unlock()
+			swap.rollback()
 			return nil, wireError(protocol.CodePathUnresolved)
 		}
 		prevApp := *app
@@ -1513,12 +1553,14 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		if err := h.saveRegistryLocked(); err != nil {
 			*app = prevApp
 			h.mu.Unlock()
+			swap.rollback()
 			return nil, failure(protocol.CodeInternalError, "registry_save_failed")
 		}
 		snap := app.snapshot
 		snapshots := h.snapshotsLocked()
 		h.mu.Unlock()
 
+		swap.commit()
 		h.emitSnapshotChanged(snapshots)
 		return snap, nil
 	}
@@ -1536,19 +1578,36 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 		h.mu.Unlock()
 		return nil, wireError(protocol.CodePathUnresolved)
 	}
-	toClose := p.worker
-	p.worker = nil
 	h.mu.Unlock()
-	if toClose != nil {
-		toClose.close()
-	}
 
-	if err := swapDirectoryAtomic(stagingDir, installDir, h.installedDir); err != nil {
+	swap, err := beginDirectorySwap(stagingDir, installDir, h.installedDir)
+	if err != nil {
 		return nil, failure(protocol.CodeInternalError, "reload_swap_failed")
 	}
 	cleanupStaging = false
 
 	h.mu.Lock()
+	if p.uninstalled || h.findFunctionalLocked(params.PluginID) != p {
+		h.mu.Unlock()
+		swap.rollback()
+		return nil, wireError(protocol.CodePathUnresolved)
+	}
+	prevRevision := p.revision
+	prevManifest := p.manifest
+	prevSourceDir := p.sourceDir
+	prevGranted := slices.Clone(p.grantedCapabilities)
+	prevEnabled := p.enabled
+	prevStorage := p.storage
+	prevSchedule := p.schedule
+	prevNotify := p.notify
+	prevFolder := p.folder
+	prevLoad := p.load
+	prevLoad.Capabilities = slices.Clone(p.load.Capabilities)
+	prevLoad.Tools = slices.Clone(p.load.Tools)
+	prevLoad.Files = slices.Clone(p.load.Files)
+	prevCrashes := slices.Clone(p.crashes)
+	prevSnapshot := p.snapshot
+
 	p.revision++
 	p.manifest = manifest
 	if params.SourceDir != "" {
@@ -1583,16 +1642,35 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	}
 	p.crashes = nil
 	h.syncEntrySnapshotLocked(p, "stopped", "")
+	if err := h.saveRegistryLocked(); err != nil {
+		p.revision = prevRevision
+		p.manifest = prevManifest
+		p.sourceDir = prevSourceDir
+		p.grantedCapabilities = prevGranted
+		p.enabled = prevEnabled
+		p.storage = prevStorage
+		p.schedule = prevSchedule
+		p.notify = prevNotify
+		p.folder = prevFolder
+		p.load = prevLoad
+		p.crashes = prevCrashes
+		p.snapshot = prevSnapshot
+		h.mu.Unlock()
+		swap.rollback()
+		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+	}
+	toClose := p.worker
+	p.worker = nil
 	snap := p.snapshot
 	h.rebuildCatalogLocked()
-	saveErr := h.saveRegistryLocked()
 	snapshots := h.snapshotsLocked()
 	h.mu.Unlock()
 
-	h.emitSnapshotChanged(snapshots)
-	if saveErr != nil {
-		return nil, failure(protocol.CodeInternalError, "registry_save_failed")
+	swap.commit()
+	if toClose != nil {
+		toClose.close()
 	}
+	h.emitSnapshotChanged(snapshots)
 	return snap, nil
 }
 

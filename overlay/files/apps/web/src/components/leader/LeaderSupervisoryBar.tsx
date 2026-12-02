@@ -374,6 +374,7 @@ export function LeaderSupervisoryBar({
         }
       };
       inFlight = true;
+      const reqSeq = ++overviewReqSeqRef.current;
       try {
         if (!forceRefreshList && resolvedLeaderId !== null) {
           const detail = await leaderRequest<LeaderOverview>(
@@ -381,12 +382,11 @@ export function LeaderSupervisoryBar({
             undefined,
             controller.signal,
           );
-          if (controller.signal.aborted) {
+          if (controller.signal.aborted || overviewReqSeqRef.current !== reqSeq) {
             finishSync();
             return;
           }
           if (detail.leader.pinnedThreadId === threadId) {
-            overviewReqSeqRef.current += 1;
             setOverview(detail);
             setLoadedThreadId(threadId);
             setLoadError("");
@@ -401,7 +401,7 @@ export function LeaderSupervisoryBar({
           resolvedLeaderId = null;
         }
         const listRes = await leaderRequest<{ leaders?: LeaderListItem[] }>("leaders", undefined, controller.signal);
-        if (controller.signal.aborted) {
+        if (controller.signal.aborted || overviewReqSeqRef.current !== reqSeq) {
           finishSync();
           return;
         }
@@ -424,8 +424,7 @@ export function LeaderSupervisoryBar({
           undefined,
           controller.signal,
         );
-        if (!controller.signal.aborted) {
-          overviewReqSeqRef.current += 1;
+        if (!controller.signal.aborted && overviewReqSeqRef.current === reqSeq) {
           setOverview(detail);
           setLoadedThreadId(threadId);
           setLoadError("");
@@ -436,7 +435,7 @@ export function LeaderSupervisoryBar({
           }
         }
       } catch (cause) {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && overviewReqSeqRef.current === reqSeq) {
           setLoadError(
             cause instanceof Error
               ? cause.message

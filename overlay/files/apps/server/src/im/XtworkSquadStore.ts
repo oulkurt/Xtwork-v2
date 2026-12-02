@@ -1434,6 +1434,11 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
         plannedTarget?.targetThreadId ??
         toLeader.pinnedThreadId ??
         `xtwork-leader-${toLeader.id}-${hashArgs(`squad:${handoff.handoffId}`).slice(0, 8)}`;
+      const expectedPinnedForNullProject: string | null | undefined = !handoff.projectId
+        ? useExistingPinned
+          ? targetThreadId
+          : null
+        : undefined;
       const resolvedProjectIdString =
         plannedTarget?.effectiveProjectId ??
         handoff.effectiveProjectId ??
@@ -1548,6 +1553,16 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
               cancelReason: "派发前相关领航员已停用或归档，交接已取消",
             };
           }
+          if (
+            expectedPinnedForNullProject !== undefined &&
+            (preToLeader.pinnedThreadId ?? null) !== expectedPinnedForNullProject
+          ) {
+            return {
+              proceed: false as const,
+              kind: "requeue_pinned_changed" as const,
+              cancelReason: null as string | null,
+            };
+          }
           const scopeCheck = evaluateHandoffScopeValidity({
             topology: squad.topology,
             handoff,
@@ -1566,7 +1581,16 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
 
       const preDispatchCheck = yield* sql.withTransaction(checkHandoffAuthorizedInTxn());
       if (!preDispatchCheck.proceed) {
-        if (preDispatchCheck.cancelReason) {
+        if (preDispatchCheck.kind === "requeue_pinned_changed") {
+          yield* sql`
+            UPDATE xtwork_squad_handoffs
+            SET state = 'queued',
+              effective_project_id = NULL,
+              lease_expires_at = NULL,
+              updated_at = ${Date.now()}
+            WHERE handoff_id = ${handoff.handoffId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+          `;
+        } else if (preDispatchCheck.cancelReason) {
           yield* sql`
             UPDATE xtwork_squad_handoffs
             SET state = 'cancelled',
@@ -1581,7 +1605,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
       }
 
       let commitGuardRejection:
-        | { readonly kind: "cancelled_already" | "revoked"; readonly reason: string }
+        | { readonly kind: "cancelled_already" | "revoked" | "requeue_pinned_changed"; readonly reason: string }
         | null = null;
       let guardCommittedRunning = false;
       registerLaunchCommitGuard(commandId, ({ threadId: committedThreadId, runId: committedRunId }) =>
@@ -1590,7 +1614,10 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           if (!check.proceed) {
             commitGuardRejection = {
               kind: check.kind,
-              reason: check.cancelReason ?? "Squad handoff cancelled or superseded before commit.",
+              reason:
+                check.kind === "requeue_pinned_changed"
+                  ? "Target Navigator pinned thread changed before commit."
+                  : (check.cancelReason ?? "Squad handoff cancelled or superseded before commit."),
             };
             return yield* imError(commitGuardRejection.reason);
           }
@@ -1663,9 +1690,18 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
 
       if (dispatched._tag === "Failure") {
         const rejection = commitGuardRejection as
-          | { readonly kind: "cancelled_already" | "revoked"; readonly reason: string }
+          | { readonly kind: "cancelled_already" | "revoked" | "requeue_pinned_changed"; readonly reason: string }
           | null;
-        if (rejection?.kind === "revoked") {
+        if (rejection?.kind === "requeue_pinned_changed") {
+          yield* sql`
+            UPDATE xtwork_squad_handoffs
+            SET state = 'queued',
+              effective_project_id = NULL,
+              lease_expires_at = NULL,
+              updated_at = ${Date.now()}
+            WHERE handoff_id = ${handoff.handoffId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+          `;
+        } else if (rejection?.kind === "revoked") {
           yield* sql`
             UPDATE xtwork_squad_handoffs
             SET state = 'cancelled',
@@ -2034,25 +2070,6 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
                 }
                 continue;
               }
-              const hasAttributedRuns = runs.some(
-                (r) => typeof r.userMessageId === "string" && r.userMessageId.length > 0,
-              );
-              if (!hasAttributedRuns && !isLeaderDesktopThread(runningThreadId)) {
-                const hasLive = runs.some((r) => ACTIVE_ORCHESTRATOR_RUN_STATUSES.has(r.status));
-                const lastRun = runs.at(-1);
-                if (!hasLive && lastRun && handoff.updatedAt <= snapshotFetchedAt) {
-                  const mapped = mapTerminalOrchestratorRunStatus(lastRun.status);
-                  yield* sql`
-                    UPDATE xtwork_squad_handoffs
-                    SET state = ${mapped},
-                      outcome = ${mapped === "completed" ? "已完成" : mapped === "cancelled" ? "已取消" : "执行失败"},
-                      last_error = ${mapped === "failed" ? "Squad handoff failed." : null},
-                      updated_at = ${nowMs}
-                    WHERE handoff_id = ${handoff.handoffId} AND state = 'running'
-                  `;
-                  continue;
-                }
-              }
               if (handoff.updatedAt <= snapshotFetchedAt && nowMs - handoff.updatedAt >= 90_000) {
                 yield* sql`
                   UPDATE xtwork_squad_handoffs
@@ -2081,6 +2098,9 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           }
 
           if (handoff.updatedAt > snapshotFetchedAt) {
+            continue;
+          }
+          if (!runningRunId) {
             continue;
           }
           const snapThread = runningThreadId ? snapshotByThread.get(runningThreadId) : undefined;

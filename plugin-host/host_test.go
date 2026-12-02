@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -927,5 +928,222 @@ func TestRound10PluginDescriptorHashUninstallAndRegistryRollback(t *testing.T) {
 	entry.opMu.Unlock()
 	if restarted {
 		t.Fatal("expected uninstalled plugin entry not to restart worker")
+	}
+}
+
+func TestRound11PluginReloadRollbackEntryHashAndFolderCaps(t *testing.T) {
+	pluginsDir, err := filepath.Abs("../plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	h, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+
+	funcSrc := t.TempDir()
+	funcManifestV1 := `{
+		"api": 2,
+		"id": "r11func",
+		"name": "R11 Func",
+		"version": "1.0.0",
+		"kind": "functional",
+		"description": "Round 11 functional test plugin",
+		"icon": "book-open",
+		"worker": "a.js",
+		"capabilities": ["agent.tools", "fs.folder"],
+		"contributes": {
+			"tools": [
+				{
+					"name": "act",
+					"title": "Act",
+					"description": "Act",
+					"readOnly": false,
+					"confirm": true,
+					"inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+				}
+			]
+		}
+	}`
+	workerA := `export const tools = { act: async () => ({ from: "a", files: await xtwork.folder.list("") }) };`
+	workerB := `export const tools = { act: async () => ({ from: "b" }) };`
+	if err := os.WriteFile(filepath.Join(funcSrc, "plugin.json"), []byte(funcManifestV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(funcSrc, "a.js"), []byte(workerA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(funcSrc, "b.js"), []byte(workerB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boundFolder := t.TempDir()
+	if err := os.WriteFile(filepath.Join(boundFolder, "hello.txt"), []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installFuncParams, _ := json.Marshal(map[string]any{"sourceDir": funcSrc, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installFuncParams}); resp.Error != nil {
+		t.Fatalf("install func failed: %+v", resp.Error)
+	}
+	setFolderParams, _ := json.Marshal(map[string]any{"pluginId": "r11func", "folderPath": boundFolder})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.setFolder", Params: setFolderParams}); resp.Error != nil {
+		t.Fatalf("setFolder failed: %+v", resp.Error)
+	}
+	enableFuncParams, _ := json.Marshal(map[string]any{"pluginId": "r11func", "enabled": true, "approveCapabilities": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: enableFuncParams}); resp.Error != nil {
+		t.Fatalf("enable func failed: %+v", resp.Error)
+	}
+
+	invokeV1Params, _ := json.Marshal(map[string]any{
+		"name":     "r11func__act",
+		"input":    map[string]any{},
+		"context":  map[string]any{},
+		"approved": true,
+	})
+	invokeV1Resp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: invokeV1Params})
+	if invokeV1Resp.Error != nil {
+		t.Fatalf("initial invoke failed: %+v", invokeV1Resp.Error)
+	}
+
+	if err := os.Chmod(dataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	clearFolderParams, _ := json.Marshal(map[string]any{"pluginId": "r11func", "folderPath": ""})
+	clearFail := h.dispatch(t.Context(), request{Method: "plugins.setFolder", Params: clearFolderParams})
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if clearFail.Error == nil {
+		t.Fatalf("expected setFolder clear to fail on read-only dataDir, got %+v", clearFail)
+	}
+	h.mu.Lock()
+	funcEntry := h.findFunctionalLocked("r11func")
+	hasLoadFolderCap := funcEntry != nil && slices.Contains(funcEntry.load.Capabilities, "fs.folder")
+	h.mu.Unlock()
+	if !hasLoadFolderCap {
+		t.Fatal("expected failed setFolder rollback to restore p.load.Capabilities including fs.folder")
+	}
+	postFolderRollbackInvoke := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: invokeV1Params})
+	if postFolderRollbackInvoke.Error != nil {
+		t.Fatalf("expected worker fs.folder call to succeed after failed setFolder rollback, got %+v", postFolderRollbackInvoke.Error)
+	}
+
+	workerAV2 := `export const tools = { act: async () => ({ from: "a-v2" }) };`
+	if err := os.WriteFile(filepath.Join(funcSrc, "a.js"), []byte(workerAV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	reloadFuncParams, _ := json.Marshal(map[string]any{"pluginId": "r11func", "sourceDir": funcSrc})
+	reloadFuncFail := h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadFuncParams})
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if reloadFuncFail.Error == nil {
+		t.Fatalf("expected functional reload to fail on read-only dataDir, got %+v", reloadFuncFail)
+	}
+	installedWorkerBytes, err := os.ReadFile(filepath.Join(h.installedDir, "r11func", "a.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(installedWorkerBytes) != workerA {
+		t.Fatalf("expected failed functional reload to restore installed a.js, got %q", string(installedWorkerBytes))
+	}
+	h.mu.Lock()
+	revAfterFailedReload := funcEntry.revision
+	h.mu.Unlock()
+	if revAfterFailedReload != 1 {
+		t.Fatalf("expected revision to stay 1 after failed reload, got %d", revAfterFailedReload)
+	}
+
+	if err := os.WriteFile(filepath.Join(funcSrc, "a.js"), []byte(workerA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	catalogBeforeEntrySwap := h.dispatch(t.Context(), request{Method: "tools.list"}).Result.([]toolDescriptor)
+	var hashEntryA string
+	for _, item := range catalogBeforeEntrySwap {
+		if item.Name == "r11func__act" {
+			hashEntryA = item.DescriptorHash
+		}
+	}
+	if hashEntryA == "" {
+		t.Fatal("expected non-empty descriptorHash for entry a.js")
+	}
+
+	uninstallFuncParams, _ := json.Marshal(map[string]any{"pluginId": "r11func", "deleteData": true})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.uninstall", Params: uninstallFuncParams}); resp.Error != nil {
+		t.Fatalf("uninstall func failed: %+v", resp.Error)
+	}
+	funcManifestEntryB := strings.Replace(funcManifestV1, `"worker": "a.js"`, `"worker": "b.js"`, 1)
+	if err := os.WriteFile(filepath.Join(funcSrc, "plugin.json"), []byte(funcManifestEntryB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installFuncParams}); resp.Error != nil {
+		t.Fatalf("reinstall func with worker b.js failed: %+v", resp.Error)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.setFolder", Params: setFolderParams}); resp.Error != nil {
+		t.Fatalf("re-setFolder failed: %+v", resp.Error)
+	}
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.setEnabled", Params: enableFuncParams}); resp.Error != nil {
+		t.Fatalf("re-enable func failed: %+v", resp.Error)
+	}
+	staleEntryInvoke, _ := json.Marshal(map[string]any{
+		"name":                   "r11func__act",
+		"input":                  map[string]any{},
+		"context":                map[string]any{},
+		"approved":               true,
+		"expectedDescriptorHash": hashEntryA,
+	})
+	staleEntryResp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: staleEntryInvoke})
+	if staleEntryResp.Error == nil || staleEntryResp.Error.Code != "capabilities_changed" {
+		t.Fatalf("expected capabilities_changed when manifest worker changed from a.js to b.js, got %+v", staleEntryResp)
+	}
+
+	appSrc := t.TempDir()
+	appManifestV1 := `{
+		"api": 2,
+		"id": "r11app",
+		"name": "R11 App V1",
+		"version": "1.0.0",
+		"kind": "appearance",
+		"description": "Round 11 appearance test plugin",
+		"icon": "palette",
+		"contributes": {
+			"theme": {
+				"id": "r11-theme",
+				"tokens": { "background": "#101010", "foreground": "#f7f7f7" }
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(appSrc, "plugin.json"), []byte(appManifestV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installAppParams, _ := json.Marshal(map[string]any{"sourceDir": appSrc})
+	if resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installAppParams}); resp.Error != nil {
+		t.Fatalf("install appearance failed: %+v", resp.Error)
+	}
+	appManifestV2 := strings.Replace(appManifestV1, "R11 App V1", "R11 App V2", 1)
+	if err := os.WriteFile(filepath.Join(appSrc, "plugin.json"), []byte(appManifestV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	reloadAppParams, _ := json.Marshal(map[string]any{"pluginId": "r11app", "sourceDir": appSrc})
+	reloadAppFail := h.dispatch(t.Context(), request{Method: "plugins.reload", Params: reloadAppParams})
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if reloadAppFail.Error == nil {
+		t.Fatalf("expected appearance reload to fail on read-only dataDir, got %+v", reloadAppFail)
+	}
+	installedAppManifest, err := os.ReadFile(filepath.Join(h.installedDir, "r11app", "plugin.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(installedAppManifest), "R11 App V1") {
+		t.Fatalf("expected failed appearance reload to restore installed plugin.json, got %q", string(installedAppManifest))
 	}
 }

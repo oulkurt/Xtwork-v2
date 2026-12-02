@@ -518,9 +518,9 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
             (snap?.projectId ? String(snap.projectId) : undefined);
           if (!resolvedProjectId) {
             hasUnresolvedLegacyProject = true;
+          } else {
+            activeByProject[resolvedProjectId] = (activeByProject[resolvedProjectId] ?? 0) + 1;
           }
-          const effectiveProjectId = resolvedProjectId ?? "proj-scratch";
-          activeByProject[effectiveProjectId] = (activeByProject[effectiveProjectId] ?? 0) + 1;
         }
       }
     }

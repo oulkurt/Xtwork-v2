@@ -119,6 +119,8 @@ export function NavigatorWorkbenchDrawer({
   const mountedRef = useRef(true);
   const activeLeaderIdRef = useRef(leaderId);
   activeLeaderIdRef.current = leaderId;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -166,15 +168,19 @@ export function NavigatorWorkbenchDrawer({
     setNewItemPriority("normal");
     setCrews([]);
     setCrewBudget(null);
+    setDispatchProjectId(projectsRef.current[0]?.id ?? "");
     setDispatchTitle("");
     setDispatchPrompt("");
     setPatrols([]);
     setRunsByPatrolId({});
     setPatrolSummary(null);
     setNewPatrolName("");
+    setNewPatrolKind("items_due");
+    setNewPatrolInterval(30);
     setSquads([]);
     setSquadBudget(null);
     setNewSquadName("");
+    setNewSquadTopology("hub_only");
     setNewSquadMembers([]);
     setFreezeInputBySquad({});
     setHandoffDraftBySquad({});

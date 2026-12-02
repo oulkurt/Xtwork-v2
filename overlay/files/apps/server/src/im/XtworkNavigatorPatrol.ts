@@ -946,7 +946,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
     }
 
     const since = patrol.lastRunAt ?? 0;
-    const trackedItems: NavigatorItemRecord[] = [];
+    const trackedItemsById = new Map<string, NavigatorItemRecord>();
     let itemCursor: { readonly updatedAt: number; readonly id: string } | undefined;
     while (true) {
       const trackedRes = yield* deps.items
@@ -975,7 +975,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       const page = trackedRes.success;
       for (const item of page) {
         if (item.sourceOrigin !== "patrol") {
-          trackedItems.push(item);
+          trackedItemsById.set(item.id, item);
         }
       }
       if (page.length < 200) {
@@ -994,6 +994,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       }
       itemCursor = { updatedAt: last.updatedAt, id: last.id };
     }
+    const trackedItems = Array.from(trackedItemsById.values());
     const changedItems: typeof trackedItems = [];
     const digestErrors: Array<{ readonly projectId?: string; readonly message: string }> = [];
     for (const item of trackedItems) {
@@ -1124,37 +1125,76 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         if (options?.requireEnabled && !patrol.enabled) {
           const finishedAt = nextOutcomeTimestamp(Date.now());
           const runId = `prun-${randomUUID().slice(0, 10)}`;
-          yield* sql`
-            UPDATE xtwork_navigator_patrols
-            SET next_run_at = NULL, last_status = 'skipped_paused', last_outcome_at = ${finishedAt}, updated_at = ${finishedAt}
-            WHERE id = ${patrol.id}
-          `;
-          yield* sql`
-            INSERT INTO xtwork_navigator_patrol_runs (
-              run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
-            ) VALUES (
-              ${runId}, ${patrol.id}, ${leaderId}, ${startedAt}, ${finishedAt}, 'skipped_paused', 1, ${patrol.lastFingerprint}, '巡检已停用，跳过定时执行。', ${null}
-            )
-          `;
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const [freshSchedule] = yield* sql<{
+                readonly enabled: number;
+                readonly intervalMinutes: number;
+                readonly lastFingerprint: string | null;
+              }>`
+                SELECT enabled, interval_minutes AS "intervalMinutes", last_fingerprint AS "lastFingerprint"
+                FROM xtwork_navigator_patrols
+                WHERE id = ${patrol.id}
+                LIMIT 1
+              `;
+              if (freshSchedule) {
+                const effectiveNextRunAt =
+                  Number(freshSchedule.enabled) === 1
+                    ? startedAt + Math.max(1, Number(freshSchedule.intervalMinutes)) * 60_000
+                    : null;
+                yield* sql`
+                  UPDATE xtwork_navigator_patrols
+                  SET next_run_at = ${effectiveNextRunAt}, last_status = 'skipped_paused', last_outcome_at = ${finishedAt}, updated_at = ${finishedAt}
+                  WHERE id = ${patrol.id}
+                `;
+              }
+              yield* sql`
+                INSERT INTO xtwork_navigator_patrol_runs (
+                  run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+                ) VALUES (
+                  ${runId}, ${patrol.id}, ${leaderId}, ${startedAt}, ${finishedAt}, 'skipped_paused', 1, ${freshSchedule?.lastFingerprint ?? patrol.lastFingerprint}, '巡检已停用，跳过定时执行。', ${null}
+                )
+              `;
+            }),
+          );
           return yield* getPatrolRun(runId);
         }
         const leader = yield* deps.leaders.getLeader(leaderId);
         if (!leader || leader.status !== "active") {
           const finishedAt = nextOutcomeTimestamp(Date.now());
           const runId = `prun-${randomUUID().slice(0, 10)}`;
-          const nextRunAt = patrol.enabled ? startedAt + patrol.intervalMinutes * 60_000 : null;
-          yield* sql`
-            UPDATE xtwork_navigator_patrols
-            SET next_run_at = ${nextRunAt}, last_status = 'skipped_paused', last_outcome_at = ${finishedAt}, updated_at = ${finishedAt}
-            WHERE id = ${patrol.id}
-          `;
-          yield* sql`
-            INSERT INTO xtwork_navigator_patrol_runs (
-              run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
-            ) VALUES (
-              ${runId}, ${patrol.id}, ${leaderId}, ${startedAt}, ${finishedAt}, 'skipped_paused', 1, ${patrol.lastFingerprint}, '领航员未激活，跳过巡检。', ${null}
-            )
-          `;
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const [freshSchedule] = yield* sql<{
+                readonly enabled: number;
+                readonly intervalMinutes: number;
+                readonly lastFingerprint: string | null;
+              }>`
+                SELECT enabled, interval_minutes AS "intervalMinutes", last_fingerprint AS "lastFingerprint"
+                FROM xtwork_navigator_patrols
+                WHERE id = ${patrol.id}
+                LIMIT 1
+              `;
+              if (freshSchedule) {
+                const effectiveNextRunAt =
+                  Number(freshSchedule.enabled) === 1
+                    ? startedAt + Math.max(1, Number(freshSchedule.intervalMinutes)) * 60_000
+                    : null;
+                yield* sql`
+                  UPDATE xtwork_navigator_patrols
+                  SET next_run_at = ${effectiveNextRunAt}, last_status = 'skipped_paused', last_outcome_at = ${finishedAt}, updated_at = ${finishedAt}
+                  WHERE id = ${patrol.id}
+                `;
+              }
+              yield* sql`
+                INSERT INTO xtwork_navigator_patrol_runs (
+                  run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+                ) VALUES (
+                  ${runId}, ${patrol.id}, ${leaderId}, ${startedAt}, ${finishedAt}, 'skipped_paused', 1, ${freshSchedule?.lastFingerprint ?? patrol.lastFingerprint}, '领航员未激活，跳过巡检。', ${null}
+                )
+              `;
+            }),
+          );
           return yield* getPatrolRun(runId);
         }
 

@@ -4474,4 +4474,221 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });
+
+  it("closes Round-11 Slice 4 gaps: commit guard requeues handoff when pinnedThreadId drifts mid-launch, legacy null-run handoff does not settle from unattributed runs or snapshot-only status, and Crew budget & Squad usage views agree on unknown-project handoff", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const items = yield* makeNavigatorItemsStore();
+        const inquiries = yield* makeNavigatorInquiriesStore();
+        const sql = yield* SqlClient.SqlClient;
+        const now = Date.now();
+
+        const hub = yield* leaders.createLeader({
+          id: "leader-r11-hub",
+          name: "R11 Hub",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r11-a", "proj-r11-b"] },
+          dispatchProjectIds: ["proj-r11-a", "proj-r11-b"],
+          capabilityTier: "scoped_dispatch",
+        });
+        const peer = yield* leaders.createLeader({
+          id: "leader-r11-peer",
+          name: "R11 Peer",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r11-a", "proj-r11-b"] },
+          dispatchProjectIds: ["proj-r11-a", "proj-r11-b"],
+          capabilityTier: "scoped_dispatch",
+        });
+        yield* leaders.updateLeader(hub.id, { pinnedThreadId: "xtwork-leader-r11-hub" });
+        yield* leaders.updateLeader(peer.id, { pinnedThreadId: "xtwork-leader-r11-peer-a" });
+
+        const shellByThread = new Map<string, { readonly id: ThreadId; readonly projectId: ProjectId }>([
+          ["xtwork-leader-r11-peer-a", { id: ThreadId.make("xtwork-leader-r11-peer-a"), projectId: ProjectId.make("proj-r11-a") }],
+          ["xtwork-leader-r11-peer-b", { id: ThreadId.make("xtwork-leader-r11-peer-b"), projectId: ProjectId.make("proj-r11-b") }],
+          ["thread-r11-ordinary", { id: ThreadId.make("thread-r11-ordinary"), projectId: ProjectId.make("proj-r11-a") }],
+        ]);
+        const runsByThread = new Map<
+          string,
+          Array<{ readonly id: string; status: string; readonly userMessageId?: string }>
+        >();
+        const dispatchedTargets: string[] = [];
+        let flipPinnedOnNextDispatch = true;
+
+        const projection = {
+          getAgentAwarenessSnapshot: () =>
+            Effect.succeed({
+              snapshotSequence: 1,
+              threads: [
+                makeThreadSnapshot({
+                  id: "thread-r11-ordinary",
+                  projectId: "proj-r11-a",
+                  title: "Ordinary Completed Thread",
+                  status: "idle",
+                  activityRunStatus: null,
+                }),
+              ],
+            }),
+          getThreadShell: (tid: ThreadId) => Effect.succeed(shellByThread.get(tid as string) ?? null),
+        } as unknown as ProjectionStoreV2["Service"];
+
+        const orchestrator = {
+          dispatch: (cmd: {
+            readonly type: string;
+            readonly threadId: string;
+            readonly commandId?: string;
+            readonly messageId?: string;
+          }) =>
+            Effect.gen(function* () {
+              if (cmd.type === "message.dispatch" || cmd.type === "thread.create") {
+                if (flipPinnedOnNextDispatch) {
+                  flipPinnedOnNextDispatch = false;
+                  yield* leaders.updateLeader(peer.id, { pinnedThreadId: "xtwork-leader-r11-peer-b" });
+                }
+                const runId = `run-r11-${dispatchedTargets.length + 1}`;
+                if (cmd.commandId && hasActiveLaunchCommitGuard(cmd.commandId)) {
+                  yield* bindXtworkRunPolicyInTxn(cmd.commandId, cmd.threadId, runId);
+                }
+                dispatchedTargets.push(cmd.threadId);
+                const list = runsByThread.get(cmd.threadId) ?? [];
+                list.push({ id: runId, status: "running", ...(cmd.messageId ? { userMessageId: cmd.messageId } : {}) });
+                runsByThread.set(cmd.threadId, list);
+                return {
+                  sequence: dispatchedTargets.length,
+                  storedEvents: [{ event: { type: "run.created" as const, payload: { id: RunId.make(runId) } } }],
+                };
+              }
+              return { sequence: 1, storedEvents: [] };
+            }),
+          getThreadRecords: (tid: ThreadId) =>
+            Effect.succeed({
+              runs: (runsByThread.get(tid as string) ?? []).map((r) => ({
+                id: RunId.make(r.id),
+                status: r.status,
+                userMessageId: r.userMessageId,
+              })),
+            }),
+          getThreadShell: (tid: ThreadId) => Effect.succeed(shellByThread.get(tid as string) ?? null),
+        } as unknown as OrchestratorV2["Service"];
+
+        setActiveXtworkPolicyHook({
+          isProtectedThread: () => false,
+          getProtectedContext: () => undefined,
+          resolveProviderPolicy: () => ({
+            protected: false,
+            policyDigest: null,
+            failClosed: false,
+            policyChanged: false,
+          }),
+          hasPersistedRunPolicy: () => false,
+          bindRunPolicyInTxn: (cmdId, tid, rid) =>
+            leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+          publishBoundRunPolicySync: () => {},
+          recordNativeThreadPolicy: () => Effect.void,
+          findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+          findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+          getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+          resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+        });
+
+        try {
+          const crewScheduler = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            projection,
+            orchestrator,
+          });
+          const squads = yield* makeSquadStore({
+            leaders,
+            items,
+            inquiries,
+            crewScheduler,
+            projection,
+            orchestrator,
+          });
+          const sq = yield* squads.createSquad({
+            id: "squad-r11-main",
+            name: "R11 Squad",
+            hubLeaderId: hub.id,
+            memberLeaderIds: [peer.id],
+          });
+
+          const driftedRes = yield* squads.requestHandoff({
+            squadId: sq.id,
+            fromLeaderId: hub.id,
+            toLeaderId: peer.id,
+            title: "Mid-Launch Pinned Drift",
+            message: "Must requeue on commit guard drift",
+            callerOrigin: "desktop_user",
+          });
+          expect(driftedRes.handoff.state).toBe("queued");
+          expect(driftedRes.handoff.effectiveProjectId).toBeNull();
+          expect(dispatchedTargets).toEqual([]);
+
+          yield* squads.reconcileHandoffs();
+          const relaunched = yield* squads.getHandoff(driftedRes.handoff.handoffId);
+          expect(relaunched?.state).toBe("running");
+          expect(relaunched?.targetThreadId).toBe("xtwork-leader-r11-peer-b");
+          expect(relaunched?.effectiveProjectId).toBe("proj-r11-b");
+          expect(dispatchedTargets).toEqual(["xtwork-leader-r11-peer-b"]);
+          yield* sql`UPDATE xtwork_squad_handoffs SET state = 'completed' WHERE handoff_id = ${driftedRes.handoff.handoffId}`;
+
+          runsByThread.set("thread-r11-ordinary", [
+            { id: "run-unattributed-1", status: "completed" },
+          ]);
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+              title, message, requested_action, escalation_reasons_json, inquiry_id,
+              approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+              lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+            ) VALUES (
+              'sqh-r11-unattr', ${sq.id}, 2, ${hub.id}, ${peer.id},
+              NULL, 1, NULL, 'proj-r11-a', 'proj-r11-a',
+              'Legacy Null Run Ordinary Thread', 'Body', 'consult', '[]', NULL,
+              'attenuated', NULL, 'running', 'thread-r11-ordinary', NULL,
+              1, NULL, NULL, NULL, ${now - 10_000}, ${now - 10_000}
+            )
+          `;
+          yield* squads.reconcileHandoffs();
+          expect((yield* squads.getHandoff("sqh-r11-unattr"))?.state).toBe("running");
+
+          const snapshotOnlySquads = yield* makeSquadStore({
+            leaders,
+            items,
+            inquiries,
+            crewScheduler,
+            projection,
+          });
+          yield* snapshotOnlySquads.reconcileHandoffs();
+          expect((yield* snapshotOnlySquads.getHandoff("sqh-r11-unattr"))?.state).toBe("running");
+          yield* sql`DELETE FROM xtwork_squad_handoffs WHERE handoff_id = 'sqh-r11-unattr'`;
+
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+              title, message, requested_action, escalation_reasons_json, inquiry_id,
+              approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+              lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+            ) VALUES (
+              'sqh-r11-unknown-proj', ${sq.id}, 3, ${hub.id}, ${peer.id},
+              NULL, 1, NULL, NULL, NULL,
+              'Unknown Legacy Project', 'Body', 'consult', '[]', NULL,
+              'attenuated', NULL, 'running', NULL, NULL,
+              1, NULL, NULL, NULL, ${now}, ${now}
+            )
+          `;
+          const crewBudget = yield* crewScheduler.getSlotBudget();
+          const squadUsage = yield* squads.getActiveSlotUsage();
+          expect(crewBudget.activeGlobal).toBe(1);
+          expect(squadUsage.activeCount).toBe(1);
+          expect(crewBudget.activeByProject).toEqual({});
+          expect(squadUsage.activeByProject).toEqual({});
+        } finally {
+          setActiveXtworkPolicyHook(undefined);
+        }
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
 });

@@ -219,24 +219,56 @@ func copyRegularFile(srcPath, dstPath string, maxSize int64) error {
 	return nil
 }
 
-func swapDirectoryAtomic(stagingDir, targetDir, installedDir string) error {
+type directorySwap struct {
+	targetDir string
+	backupDir string
+	hadTarget bool
+}
+
+func beginDirectorySwap(stagingDir, targetDir, installedDir string) (*directorySwap, error) {
 	backupDir := filepath.Join(installedDir, ".backup-"+filepath.Base(stagingDir))
 	_ = os.RemoveAll(backupDir)
 	hadTarget := false
 	if _, err := os.Lstat(targetDir); err == nil {
 		hadTarget = true
 		if err := os.Rename(targetDir, backupDir); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := os.Rename(stagingDir, targetDir); err != nil {
 		if hadTarget {
 			_ = os.Rename(backupDir, targetDir)
 		}
+		return nil, err
+	}
+	return &directorySwap{
+		targetDir: targetDir,
+		backupDir: backupDir,
+		hadTarget: hadTarget,
+	}, nil
+}
+
+func (s *directorySwap) commit() {
+	if s != nil && s.hadTarget {
+		_ = os.RemoveAll(s.backupDir)
+	}
+}
+
+func (s *directorySwap) rollback() {
+	if s == nil {
+		return
+	}
+	_ = os.RemoveAll(s.targetDir)
+	if s.hadTarget {
+		_ = os.Rename(s.backupDir, s.targetDir)
+	}
+}
+
+func swapDirectoryAtomic(stagingDir, targetDir, installedDir string) error {
+	swap, err := beginDirectorySwap(stagingDir, targetDir, installedDir)
+	if err != nil {
 		return err
 	}
-	if hadTarget {
-		_ = os.RemoveAll(backupDir)
-	}
+	swap.commit()
 	return nil
 }

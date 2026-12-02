@@ -2283,7 +2283,7 @@ index be816dbd..59bff256 100644
          );
          return { snapshotSequence: sequenceRows[0]?.snapshot_sequence ?? 0, threads };
 diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
-index dc7db499..29320d5e 100644
+index dc7db499..490f9198 100644
 --- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 +++ b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 @@ -1,8 +1,16 @@
@@ -2305,15 +2305,16 @@ index dc7db499..29320d5e 100644
  import {
    isOrchestrationV2WorkActive,
    ModelSelection,
-@@ -303,6 +311,7 @@ interface LiveSessionEntry {
+@@ -303,6 +311,8 @@ interface LiveSessionEntry {
    /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
    readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
    readonly policyDigestByThread: ReadonlyMap<ThreadId, string | null>;
 +  readonly triggerOriginByThread: ReadonlyMap<ThreadId, string | null>;
++  readonly navigatorScopedByThread: ReadonlyMap<ThreadId, boolean>;
    readonly supportsMultipleProviderThreads: boolean;
    readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
    readonly exposedRuntime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
-@@ -444,6 +453,20 @@ export const layerWithOptions = (
+@@ -444,6 +454,20 @@ export const layerWithOptions = (
        const idAllocator = yield* IdAllocator.IdAllocatorV2;
        const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -2334,7 +2335,7 @@ index dc7db499..29320d5e 100644
        const agentScope = yield* AgentScope;
        const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
        // Labs flag, read live: Codex per turn (its shared session outlives a toggle), Claude per query.
-@@ -581,6 +604,13 @@ export const layerWithOptions = (
+@@ -581,6 +605,13 @@ export const layerWithOptions = (
                    Effect.orElseSucceed(() => false),
                  );
                  const xtworkProtectedPolicy = resolveXtworkProviderPolicy(threadId, runId);
@@ -2348,7 +2349,7 @@ index dc7db499..29320d5e 100644
                  const existing = yield* mcpSessions.read(threadId);
                  if (existing !== undefined) {
                    // Reserve before async validation so release cannot revoke between validation and reservation.
-@@ -604,10 +634,12 @@ export const layerWithOptions = (
+@@ -604,10 +635,12 @@ export const layerWithOptions = (
                      resolved.capabilities.has("device") === deviceToolsAvailable &&
                      // A credential issued while the lineage read failed is replaced once it works.
                      (resolved.thread.subagent === true) === subagent &&
@@ -2363,7 +2364,7 @@ index dc7db499..29320d5e 100644
                    ) {
                      return { mcpCredentialId: existing.providerSessionId, issued: false };
                    }
-@@ -625,6 +657,8 @@ export const layerWithOptions = (
+@@ -625,6 +658,8 @@ export const layerWithOptions = (
                  yield* mcpSessions.set({
                    ...credential.config,
                    xtworkProtectedPolicy,
@@ -2372,12 +2373,25 @@ index dc7db499..29320d5e 100644
                    hasPendingWake: projectionStore
                      .getThreadRecords(threadId, ["runs", "subagents"])
                      .pipe(
-@@ -2499,7 +2533,27 @@ export const layerWithOptions = (
+@@ -2499,7 +2534,40 @@ export const layerWithOptions = (
                    cause: "Execution policy changed; a fresh provider session is required.",
                  });
                }
 -              if (currentPolicy.protected && mcpSessionRegistry !== undefined) {
 +              const scopedNavigatorThread = yield* isScopedNavigatorThreadForSession(input.threadId);
++              const openedNavigatorScoped = sessionEntry?.navigatorScopedByThread.get(input.threadId);
++              if (
++                openedNavigatorScoped !== undefined &&
++                openedNavigatorScoped !== scopedNavigatorThread
++              ) {
++                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
++                  driver: runtime.driver,
++                  threadId: input.threadId,
++                  providerThreadId: input.providerThread.id,
++                  runId: input.runId,
++                  cause: "Navigator scope changed; a fresh provider session is required.",
++                });
++              }
 +              const rawTriggerOrigin = resolveXtworkRunTriggerOrigin(input.threadId, input.runId);
 +              const nextTriggerOrigin =
 +                scopedNavigatorThread && !currentPolicy.protected
@@ -2385,7 +2399,7 @@ index dc7db499..29320d5e 100644
 +                  : rawTriggerOrigin;
 +              const openedTriggerOrigin = sessionEntry?.triggerOriginByThread.get(input.threadId);
 +              if (
-+                (scopedNavigatorThread || currentPolicy.protected) &&
++                (scopedNavigatorThread || currentPolicy.protected || openedNavigatorScoped === true) &&
 +                openedTriggerOrigin !== undefined &&
 +                openedTriggerOrigin !== nextTriggerOrigin
 +              ) {
@@ -2401,7 +2415,7 @@ index dc7db499..29320d5e 100644
                  if (mcpSessionRegistry.bindRun) yield* mcpSessionRegistry.bindRun(input.threadId, input.runId);
                }
              }).pipe(
-@@ -3049,14 +3103,25 @@ export const layerWithOptions = (
+@@ -3049,14 +3117,29 @@ export const layerWithOptions = (
                    cause: "Protected session refused: missing verified execution policy for this run.",
                  });
                }
@@ -2414,21 +2428,25 @@ index dc7db499..29320d5e 100644
                const live = (yield* Ref.get(sessions)).get(key);
                const openedDigest = live?.policyDigestByThread.get(input.threadId);
 +              const openedTriggerOrigin = live?.triggerOriginByThread.get(input.threadId);
++              const openedNavigatorScoped = live?.navigatorScopedByThread.get(input.threadId);
                const policyChanged =
                  nextPolicy.policyChanged ||
                  (openedDigest !== undefined &&
                    !canReuseProviderSession(openedDigest, nextPolicy.policyDigest));
++              const navigatorScopeChanged =
++                openedNavigatorScoped !== undefined &&
++                openedNavigatorScoped !== scopedNavigatorThread;
 +              const triggerOriginChanged =
-+                (scopedNavigatorThread || nextPolicy.protected) &&
++                (scopedNavigatorThread || nextPolicy.protected || openedNavigatorScoped === true) &&
 +                openedTriggerOrigin !== undefined &&
 +                openedTriggerOrigin !== nextTriggerOrigin;
                if (live !== undefined) {
 -                if (policyChanged) {
-+                if (policyChanged || triggerOriginChanged) {
++                if (policyChanged || triggerOriginChanged || navigatorScopeChanged) {
                    yield* releaseEntry({
                      providerSessionId: live.runtime.providerSessionId,
                      reason: "idle_timeout",
-@@ -3077,7 +3142,11 @@ export const layerWithOptions = (
+@@ -3077,7 +3160,11 @@ export const layerWithOptions = (
                    });
                  }
                  if (!attached) yield* agentScope.clear(input.threadId);
@@ -2441,12 +2459,15 @@ index dc7db499..29320d5e 100644
                    if (mcpSessionRegistry.bindRun) yield* mcpSessionRegistry.bindRun(input.threadId, input.runId);
                  }
                  yield* ensureThreadAttached({
-@@ -3186,6 +3255,9 @@ export const layerWithOptions = (
+@@ -3186,6 +3273,12 @@ export const layerWithOptions = (
                  policyDigestByThread: new Map([
                    [input.threadId, nextPolicy.policyDigest],
                  ]),
 +                triggerOriginByThread: new Map([
 +                  [input.threadId, nextTriggerOrigin],
++                ]),
++                navigatorScopedByThread: new Map([
++                  [input.threadId, scopedNavigatorThread],
 +                ]),
                  supportsMultipleProviderThreads:
                    runtime.providerSession.capabilities.sessions
@@ -2755,7 +2776,7 @@ index 963e641c..855a47ab 100644
  
  export function withAgentDeviceEnvironment(
 diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
-index 9e7e5dd0..755df885 100644
+index 9e7e5dd0..1c7d4310 100644
 --- a/packages/provider-pi/src/server/adapter.ts
 +++ b/packages/provider-pi/src/server/adapter.ts
 @@ -508,7 +508,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
@@ -2791,7 +2812,30 @@ index 9e7e5dd0..755df885 100644
            yield* connection.send({
              type: "extension_ui_response",
              id: nativeRequestId,
-@@ -3939,7 +3948,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -1958,6 +1967,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+           method === "select" && turn !== null
+             ? piAskUserSingleSelectQuestion(nativeRequestId, rawTitle, event, turn.toolArgs)
+             : undefined;
++        const approvalOptions =
++          imSession || isAutoTurn || isNavigatorDesktop
++            ? [
++                { decision: "cancel" as const, label: "Cancel" },
++                { decision: "decline" as const, label: "Decline" },
++                { decision: "accept" as const, label: "Approve" },
++              ]
++            : undefined;
+         const turnItem: OrchestrationV2TurnItem =
+           method === "confirm"
+             ? {
+@@ -1966,6 +1983,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+                 requestId,
+                 requestKind: piApprovalRequestKind(rawTitle),
+                 prompt: recordString(event, "message") ?? title,
++                ...(approvalOptions !== undefined ? { options: approvalOptions } : {}),
+               }
+             : {
+                 ...itemBase,
+@@ -3939,7 +3957,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
              });
              pendingPrompts.delete(String(requestInput.requestId));
              if (pending.expirationFiber !== null) yield* Fiber.interrupt(pending.expirationFiber);

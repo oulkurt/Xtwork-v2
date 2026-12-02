@@ -3226,3 +3226,274 @@ it("closes Round-10 UI drawer & supervisory bar races: 4s quiet poll does not ca
     await barScreen.unmount();
   }
 }, 25_000);
+
+it("closes Round-11 UI races: switching leader resets Crew project, Patrol kind/interval, and Squad topology selects, and slow background poll does not overwrite newer manual overview refresh on same thread", async () => {
+  stubDesktopBridge();
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const fullUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const urlObj = new URL(fullUrl, "http://localhost");
+      const path = urlObj.pathname.replace(/^\/api\/xtwork\/im\//, "");
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+      if (path === "leaders") return json({ leaders: [] });
+      if (path.endsWith("/items")) {
+        return json({
+          items: [],
+          summary: {
+            openCount: 0,
+            inProgressCount: 0,
+            waitingUserCount: 0,
+            snoozedCount: 0,
+            doneCount: 0,
+            cancelledCount: 0,
+            owedMailCount: 0,
+          },
+        });
+      }
+      if (path.endsWith("/crews")) return json({ crews: [] });
+      if (path.endsWith("/patrols")) return json({ patrols: [], runsByPatrolId: {} });
+      if (path === "squads") return json({ squads: [] });
+      if (path.endsWith("/home")) {
+        return json({
+          home: {
+            leaderId: "leader-x",
+            rootDir: "/tmp/x",
+            navigatorManifest: "# X",
+            soul: "# SOUL",
+            soulSha256: "s-1",
+            crew: "# CREW",
+            crewSha256: "c-1",
+            privateMemory: "# MEM",
+            privateMemorySha256: "m-1",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      return json({});
+    }),
+  );
+
+  await page.viewport(900, 640);
+  const drawerScreen = await render(
+    <NavigatorWorkbenchDrawer
+      open={true}
+      leaderId="leader-a"
+      leaderName="Leader A"
+      projects={[
+        { id: "proj-1", title: "Project One" },
+        { id: "proj-2", title: "Project Two" },
+      ]}
+      isEn={true}
+      onClose={() => {}}
+    />,
+    { router: "/" },
+  );
+  try {
+    await page.getByTestId("workbench-tab-crew-patrols").click();
+    await page.getByTestId("workbench-crew-project").selectOptions("proj-2");
+    await page.getByTestId("workbench-patrol-kind-select").selectOptions("git_repo_health");
+    await page.getByRole("spinbutton").fill("90");
+    await expect.element(page.getByTestId("workbench-crew-project")).toHaveValue("proj-2");
+    await expect.element(page.getByTestId("workbench-patrol-kind-select")).toHaveValue("git_repo_health");
+    await expect.element(page.getByRole("spinbutton")).toHaveValue(90);
+
+    await page.getByTestId("workbench-tab-squads").click();
+    await page.getByTestId("workbench-squad-topology-select").selectOptions("bounded_handoff");
+    await expect.element(page.getByTestId("workbench-squad-topology-select")).toHaveValue("bounded_handoff");
+
+    await drawerScreen.rerender(
+      <NavigatorWorkbenchDrawer
+        open={true}
+        leaderId="leader-b"
+        leaderName="Leader B"
+        projects={[
+          { id: "proj-1", title: "Project One" },
+          { id: "proj-2", title: "Project Two" },
+        ]}
+        isEn={true}
+        onClose={() => {}}
+      />,
+    );
+    await expect.element(page.getByTestId("workbench-squad-topology-select")).toHaveValue("hub_only");
+    await page.getByTestId("workbench-tab-crew-patrols").click();
+    await expect.element(page.getByTestId("workbench-crew-project")).toHaveValue("proj-1");
+    await expect.element(page.getByTestId("workbench-patrol-kind-select")).toHaveValue("items_due");
+    await expect.element(page.getByRole("spinbutton")).toHaveValue(30);
+  } finally {
+    await drawerScreen.unmount();
+  }
+
+  const threadSame = "xtwork-leader-r11-same";
+  const sameLeader: LeaderOverview["leader"] = {
+    id: "leader-r11-same",
+    name: "Same Thread Leader",
+    role: "# Same",
+    avatar: "bot:v1:prism:#2563eb",
+    status: "active",
+    pinnedThreadId: threadSame,
+    awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+    dispatchProjectIds: ["proj-1"],
+    capabilityTier: "scoped_dispatch",
+    imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+    pluginToolPolicy: { mode: "none" },
+    isDefault: true,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  let overviewCalls = 0;
+  let releaseSlowPoll: (() => void) | null = null;
+  let slowPollEnteredResolve: (() => void) | null = null;
+  const slowPollEntered = new Promise<void>((resolve) => {
+    slowPollEnteredResolve = resolve;
+  });
+
+  const makeOverview = (needsCount: number) => ({
+    leader: sameLeader,
+    bindings: [],
+    connections: [],
+    pausedPending: [],
+    needsYou: {
+      snapshotSequence: needsCount + 1,
+      needsYouCount: needsCount,
+      runningCount: 0,
+      completedCount: 0,
+      failedCount: 0,
+      pendingApprovalCount: 0,
+      threads: [],
+    },
+    approvals: [],
+    pluginApprovals: [],
+    inquiries: [],
+    itemsSummary: {
+      openCount: needsCount,
+      inProgressCount: 0,
+      waitingUserCount: 0,
+      snoozedCount: 0,
+      doneCount: 0,
+      cancelledCount: 0,
+      owedMailCount: needsCount,
+    },
+    crewBudget: {
+      activeGlobal: 0,
+      maxGlobal: 2,
+      maxPerProject: 1,
+      activeByProject: {},
+      activeCrewIds: [],
+      queuedCount: 0,
+    },
+    patrolsSummary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 },
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const fullUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const urlObj = new URL(fullUrl, "http://localhost");
+      const path = urlObj.pathname.replace(/^\/api\/xtwork\/im\//, "");
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+      if (path === "navigator/catalog") return json(sampleCatalog);
+      if (path === "leaders") {
+        return json({
+          leaders: [
+            {
+              leader: sameLeader,
+              bindings: [],
+              connections: [],
+              needsYouCount: 0,
+              runningCount: 0,
+              pendingApprovalCount: 0,
+              pausedPendingCount: 0,
+              pendingInquiryCount: 0,
+            },
+          ],
+        });
+      }
+      if (path === "leaders/leader-r11-same/overview") {
+        overviewCalls += 1;
+        if (overviewCalls === 1) {
+          return json(makeOverview(0));
+        }
+        if (overviewCalls === 2) {
+          slowPollEnteredResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseSlowPoll = resolve;
+          });
+          return json(makeOverview(0));
+        }
+        return json(makeOverview(3));
+      }
+      if (path.endsWith("/items")) {
+        return json({
+          items: [],
+          summary: {
+            openCount: 0,
+            inProgressCount: 0,
+            waitingUserCount: 0,
+            snoozedCount: 0,
+            doneCount: 0,
+            cancelledCount: 0,
+            owedMailCount: 0,
+          },
+        });
+      }
+      if (path.endsWith("/crews")) return json({ crews: [] });
+      if (path.endsWith("/patrols")) return json({ patrols: [], runsByPatrolId: {} });
+      if (path === "squads") return json({ squads: [] });
+      if (path === "leaders/leader-r11-same/home") {
+        return json({
+          home: {
+            leaderId: "leader-r11-same",
+            rootDir: "/tmp/same",
+            navigatorManifest: "# Same",
+            soul: "# Same SOUL",
+            soulSha256: "same-1",
+            crew: "# Same CREW",
+            crewSha256: "same-c1",
+            privateMemory: "# Same MEM",
+            privateMemorySha256: "same-m1",
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      if (path === "leaders/leader-r11-same/home/write") {
+        return json({ status: "written", sha256: "same-2" });
+      }
+      return json({});
+    }),
+  );
+
+  const barScreen = await render(
+    <LeaderSupervisoryBar
+      threadId={threadSame}
+      environmentId={EnvironmentId.make("local")}
+      availableProjects={[{ id: "proj-1", title: "Core App" }]}
+    />,
+    { router: "/" },
+  );
+  try {
+    await expect.element(page.getByText("Same Thread Leader")).toBeVisible();
+    await page.getByTestId("leader-workbench-button").click();
+    await page.getByTestId("workbench-tab-home").click();
+    await slowPollEntered;
+
+    await page.getByTestId("workbench-home-soul-input").fill("# Updated Soul Triggers Refresh");
+    await page.getByTestId("workbench-home-save-soul").click();
+    await expect.element(page.getByRole("button", { name: "Needs You (3)" })).toBeVisible();
+
+    releaseSlowPoll?.();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await expect.element(page.getByRole("button", { name: "Needs You (3)" })).toBeVisible();
+  } finally {
+    await barScreen.unmount();
+  }
+}, 25_000);

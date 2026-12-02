@@ -73,6 +73,7 @@ export const imToolAllowed = (
 ) =>
   (isProtected ?? (threadId !== undefined && isImThread(threadId)))
     ? (Object.hasOwn(schemas, tool) && (!listing || tool !== "im__native_policy")) ||
+      tool === "tool_search" ||
       tool === "app__current_time" ||
       /^todo__[a-z]+$/u.test(tool)
     : !tool.startsWith("im__");
