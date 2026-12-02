@@ -799,3 +799,96 @@ it("keeps board scrollable on compact 768x500 viewport and supports keyboard Ent
   await userEvent.keyboard("{Enter}");
   await expect.element(page.getByTestId("feedback-detail-dialog")).toBeVisible();
 });
+
+it("formats internal provider IDs in the recent-thread selector without leaking xtworkPi", async () => {
+  const bootstrap = makeBootstrap({
+    recentThreads: [
+      {
+        threadId: "thread-pi",
+        title: "默认对话排查",
+        provider: "xtworkPi",
+        updatedAt: "2026-12-02T09:40:00.000Z",
+        hasError: true,
+      },
+      {
+        threadId: "thread-claude",
+        title: "Claude 调试",
+        provider: "claudeAgent",
+        updatedAt: "2026-12-02T09:30:00.000Z",
+        hasError: false,
+      },
+      {
+        threadId: "thread-codex",
+        title: "Codex 重构",
+        provider: "codex",
+        updatedAt: "2026-12-02T09:20:00.000Z",
+        hasError: false,
+      },
+      {
+        threadId: "thread-kimi",
+        title: "Kimi 任务",
+        provider: "xtworkKimiCode",
+        updatedAt: "2026-12-02T09:10:00.000Z",
+        hasError: false,
+      },
+      {
+        threadId: "thread-qoder",
+        title: "Qoder 任务",
+        provider: "xtworkQoder",
+        updatedAt: "2026-12-02T09:05:00.000Z",
+        hasError: false,
+      },
+      {
+        threadId: "thread-codebuddy",
+        title: "Codebuddy 任务",
+        provider: "xtworkCodebuddyCode",
+        updatedAt: "2026-12-02T09:02:00.000Z",
+        hasError: false,
+      },
+      {
+        threadId: "thread-deepseek",
+        title: "DeepSeek 任务",
+        provider: "xtworkDeepseekHarness",
+        updatedAt: "2026-12-02T09:01:00.000Z",
+        hasError: false,
+      },
+      {
+        threadId: "thread-custom",
+        title: "自定义引擎",
+        provider: "customEngine",
+        updatedAt: "2026-12-02T09:00:00.000Z",
+        hasError: false,
+      },
+    ],
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const { pathname } = parseFeedbackPath(input);
+      if (pathname === "bootstrap") return jsonResponse(bootstrap);
+      return jsonResponse({ error: "not found" }, 404);
+    }),
+  );
+
+  await page.viewport(1440, 960);
+  await using _screen = await render(<XtworkFeedbackBoard />, {
+    router: "/settings/feedback",
+  });
+
+  await page.getByTestId("feedback-compose-btn").click();
+  await expect.element(page.getByTestId("feedback-composer-dialog")).toBeVisible();
+  await page.getByTestId("feedback-attach-session-switch").click();
+
+  const selectEl = page.getByTestId("feedback-thread-select").element() as HTMLSelectElement;
+  const optionTexts = Array.from(selectEl.options).map((option) => option.textContent ?? "");
+  expect(optionTexts[0]).toContain("小瞳");
+  expect(optionTexts[0]).not.toContain("xtworkPi");
+  expect(optionTexts[1]).toContain("Claude Code");
+  expect(optionTexts[2]).toContain("Codex");
+  expect(optionTexts[3]).toContain("Kimi Code");
+  expect(optionTexts[4]).toContain("Qoder");
+  expect(optionTexts[5]).toContain("Codebuddy Code");
+  expect(optionTexts[6]).toContain("DeepSeek Harness");
+  expect(optionTexts[7]).toContain("customEngine");
+});

@@ -8,11 +8,17 @@ import {
   formatReplyComment,
   formatSignoffComment,
   hasGithubAuth,
+  readKvSignoff,
   resolveRepositoryConfig,
   syncBoardFromGithub,
   writeKvSignoff,
 } from "./github.ts";
-import { enforceRateLimit, extractClientIp, rateLimitHeaders } from "./rateLimit.ts";
+import {
+  CoordinatorUnavailableError,
+  enforceRateLimit,
+  extractClientIp,
+  rateLimitHeaders,
+} from "./rateLimit.ts";
 
 export { FeedbackCoordinator };
 import {
@@ -224,6 +230,42 @@ function boardCacheKey(repository: string): string {
   return `board:v1:${repository}`;
 }
 
+async function tryKvWrite(
+  kv: KVNamespace,
+  key: string,
+  value: string,
+  options?: KVNamespacePutOptions,
+): Promise<boolean> {
+  try {
+    if (options) {
+      await kv.put(key, value, options);
+    } else {
+      await kv.put(key, value);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function tryKvDelete(kv: KVNamespace, key: string): Promise<boolean> {
+  try {
+    await kv.delete(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function tryWriteKvSignoff(kv: KVNamespace, signoff: FeedbackSignoff): Promise<boolean> {
+  try {
+    await writeKvSignoff(kv, signoff);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveBoardCacheTtl(env: Env): number {
   const parsed = Number.parseInt(env.BOARD_CACHE_TTL_SECONDS ?? "", 10);
   if (Number.isFinite(parsed) && parsed > 0) {
@@ -304,7 +346,12 @@ async function handleGetBoard(
 
   let cachedPayload: CachedBoardPayload | null = null;
   if (!wantsRefresh) {
-    const cachedRaw = await env.FEEDBACK_KV.get(cacheKey);
+    let cachedRaw: string | null = null;
+    try {
+      cachedRaw = await env.FEEDBACK_KV.get(cacheKey);
+    } catch {
+      cachedRaw = null;
+    }
     if (cachedRaw) {
       try {
         cachedPayload = JSON.parse(cachedRaw) as CachedBoardPayload;
@@ -316,7 +363,7 @@ async function handleGetBoard(
 
   if (!cachedPayload) {
     cachedPayload = await syncBoardFromGithub(env);
-    await env.FEEDBACK_KV.put(cacheKey, JSON.stringify(cachedPayload), {
+    await tryKvWrite(env.FEEDBACK_KV, cacheKey, JSON.stringify(cachedPayload), {
       expirationTtl: resolveBoardCacheTtl(env),
     });
   }
@@ -518,7 +565,7 @@ async function handleCreateFeedback(
     metadata,
   });
 
-  await env.FEEDBACK_KV.delete(boardCacheKey(repository));
+  await tryKvDelete(env.FEEDBACK_KV, boardCacheKey(repository));
 
   return jsonResponse(
     { item: personalizeRecord(created, callerInstallIdHash) },
@@ -582,7 +629,7 @@ async function handleCreateReply(
 
   const createdComment = await createIssueCommentOnGithub(env, issueNumber, formattedComment);
   const { repository } = resolveRepositoryConfig(env);
-  await env.FEEDBACK_KV.delete(boardCacheKey(repository));
+  await tryKvDelete(env.FEEDBACK_KV, boardCacheKey(repository));
 
   const reply: FeedbackReply = {
     id: String(createdComment.id),
@@ -602,6 +649,42 @@ async function handleCreateReply(
   };
 
   return jsonResponse({ reply, item: updatedItem }, 201, corsHeaders, rateHeaders);
+}
+
+const DEFAULT_SIGNOFF_LOCK_TTL_MS = 45_000;
+const DEFAULT_SIGNOFF_DEADLINE_MS = 15_000;
+
+class SignoffDeadlineError extends Error {
+  constructor() {
+    super("Signoff deadline exceeded");
+    this.name = "SignoffDeadlineError";
+  }
+}
+
+type SignoffLockContext = {
+  readonly signal: AbortSignal;
+  readonly ensureLeaseActive: () => Promise<boolean>;
+};
+
+function resolveSignoffTiming(env: Env): {
+  readonly leaseMs: number;
+  readonly deadlineMs: number;
+  readonly waitMs: number;
+} {
+  const parsedLease = Number.parseInt(env.SIGNOFF_LOCK_TTL_MS ?? "", 10);
+  const leaseMs =
+    Number.isFinite(parsedLease) && parsedLease >= 100 && parsedLease <= 60_000
+      ? parsedLease
+      : DEFAULT_SIGNOFF_LOCK_TTL_MS;
+  const maxSafeDeadlineMs = Math.max(20, Math.floor(leaseMs / 2) - 1);
+  const parsedDeadline = Number.parseInt(env.SIGNOFF_DEADLINE_MS ?? "", 10);
+  const requestedDeadline =
+    Number.isFinite(parsedDeadline) && parsedDeadline >= 20
+      ? parsedDeadline
+      : DEFAULT_SIGNOFF_DEADLINE_MS;
+  const deadlineMs = Math.min(requestedDeadline, maxSafeDeadlineMs);
+  const waitMs = Math.min(15_000, leaseMs);
+  return { leaseMs, deadlineMs, waitMs };
 }
 
 const signoffIsolateLocks = new Map<string, Promise<unknown>>();
@@ -631,50 +714,127 @@ async function withSignoffLock(
   repository: string,
   issueNumber: number,
   onLockUnavailable: () => Response,
-  fn: () => Promise<Response>,
+  onTimeout: () => Response,
+  fn: (lockContext: SignoffLockContext) => Promise<Response>,
 ): Promise<Response> {
   const lockKey = `${repository}:${issueNumber}`;
-  return runWithIsolateSignoffLock(lockKey, async () => {
-    if (!env.FEEDBACK_COORDINATOR) {
-      return fn();
-    }
-    const stubId = env.FEEDBACK_COORDINATOR.idFromName(`signoff:${lockKey}`);
-    const stub = env.FEEDBACK_COORDINATOR.get(stubId);
-    let token: string | null = null;
-    try {
-      const acquireResponse = await stub.fetch("https://coordinator.internal/signoff-lock", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: lockKey, ttlMs: 30_000, waitMs: 15_000 }),
-      });
-      if (!acquireResponse.ok) {
-        return onLockUnavailable();
+  const timing = resolveSignoffTiming(env);
+
+  const executeWithDeadline = async (
+    stub: DurableObjectStub | null,
+    leaseToken: string | null,
+    leaseExpiresAtMs: number | null,
+  ): Promise<Response> => {
+    const abortController = new AbortController();
+    const deadlineTimer = setTimeout(() => {
+      abortController.abort(new SignoffDeadlineError());
+    }, timing.deadlineMs);
+
+    const leaseSafetyMarginMs = Math.min(1000, Math.floor(timing.leaseMs / 4));
+
+    const ensureLeaseActive = async (): Promise<boolean> => {
+      if (abortController.signal.aborted) {
+        return false;
       }
-      const acquireBody = (await acquireResponse.json()) as {
-        acquired?: boolean;
-        token?: string;
-      };
-      if (!acquireBody.acquired || typeof acquireBody.token !== "string" || !acquireBody.token) {
-        return onLockUnavailable();
+      if (leaseExpiresAtMs !== null && Date.now() >= leaseExpiresAtMs - leaseSafetyMarginMs) {
+        return false;
       }
-      token = acquireBody.token;
-    } catch {
-      return onLockUnavailable();
-    }
+      if (!stub || !leaseToken) {
+        return true;
+      }
+      try {
+        const verifyResponse = await stub.fetch("https://coordinator.internal/signoff-lock/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: lockKey, leaseToken }),
+          signal: abortController.signal,
+        });
+        if (!verifyResponse.ok) {
+          return false;
+        }
+        const verifyBody = (await verifyResponse.json()) as {
+          valid?: boolean;
+          expiresAtMs?: number;
+        };
+        if (!verifyBody.valid) {
+          return false;
+        }
+        if (
+          typeof verifyBody.expiresAtMs === "number" &&
+          Date.now() >= verifyBody.expiresAtMs - leaseSafetyMarginMs
+        ) {
+          return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
 
     try {
-      return await fn();
+      return await fn({ signal: abortController.signal, ensureLeaseActive });
+    } catch (error) {
+      if (error instanceof SignoffDeadlineError || abortController.signal.aborted) {
+        return onTimeout();
+      }
+      throw error;
     } finally {
-      try {
-        await stub.fetch("https://coordinator.internal/signoff-lock", {
-          method: "DELETE",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ key: lockKey, token }),
-        });
-      } catch {
+      clearTimeout(deadlineTimer);
+      if (stub && leaseToken) {
+        try {
+          await stub.fetch("https://coordinator.internal/signoff-lock", {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ key: lockKey, leaseToken, token: leaseToken }),
+          });
+        } catch {
+        }
       }
     }
-  });
+  };
+
+  if (!env.FEEDBACK_COORDINATOR) {
+    return runWithIsolateSignoffLock(lockKey, () => executeWithDeadline(null, null, null));
+  }
+
+  const stubId = env.FEEDBACK_COORDINATOR.idFromName(`signoff:${lockKey}`);
+  const stub = env.FEEDBACK_COORDINATOR.get(stubId);
+  let leaseToken: string | null = null;
+  let leaseExpiresAtMs: number | null = null;
+  try {
+    const acquireResponse = await stub.fetch("https://coordinator.internal/signoff-lock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: lockKey, ttlMs: timing.leaseMs, waitMs: timing.waitMs }),
+    });
+    if (!acquireResponse.ok) {
+      return onLockUnavailable();
+    }
+    const acquireBody = (await acquireResponse.json()) as {
+      acquired?: boolean;
+      leaseToken?: string;
+      token?: string;
+      expiresAtMs?: number;
+    };
+    const resolvedToken =
+      typeof acquireBody.leaseToken === "string" && acquireBody.leaseToken
+        ? acquireBody.leaseToken
+        : typeof acquireBody.token === "string" && acquireBody.token
+          ? acquireBody.token
+          : null;
+    if (!acquireBody.acquired || !resolvedToken) {
+      return onLockUnavailable();
+    }
+    leaseToken = resolvedToken;
+    leaseExpiresAtMs =
+      typeof acquireBody.expiresAtMs === "number" && Number.isFinite(acquireBody.expiresAtMs)
+        ? acquireBody.expiresAtMs
+        : Date.now() + timing.leaseMs;
+  } catch {
+    return onLockUnavailable();
+  }
+
+  return executeWithDeadline(stub, leaseToken, leaseExpiresAtMs);
 }
 
 async function handleSignoff(
@@ -708,19 +868,34 @@ async function handleSignoff(
   const rawBodyText = await request.text();
   const { repository } = resolveRepositoryConfig(env);
 
+  const lockBusyResponse = () =>
+    jsonResponse(
+      { error: "Signoff is temporarily busy, please retry" },
+      503,
+      corsHeaders,
+      { ...rateHeaders, "Retry-After": "1" },
+    );
+
+  const signoffTimeoutResponse = () =>
+    jsonResponse(
+      { error: "Signoff timed out, please retry" },
+      504,
+      corsHeaders,
+      { ...rateHeaders, "Retry-After": "1" },
+    );
+
   return withSignoffLock(
     env,
     repository,
     issueNumber,
-    () =>
-      jsonResponse(
-        { error: "Signoff is temporarily busy, please retry" },
-        503,
-        corsHeaders,
-        { ...rateHeaders, "Retry-After": "1" },
-      ),
-    async () => {
-      const existing = await fetchIssueDetailFromGithub(env, issueNumber);
+    lockBusyResponse,
+    signoffTimeoutResponse,
+    async (lockContext) => {
+      const kvSignoff = await readKvSignoff(env.FEEDBACK_KV, issueNumber);
+      const existing = await fetchIssueDetailFromGithub(env, issueNumber, {
+        signal: lockContext.signal,
+        kvSignoff: kvSignoff ?? null,
+      });
       if (!existing) {
         return jsonResponse({ error: "Feedback item not found" }, 404, corsHeaders, rateHeaders);
       }
@@ -748,6 +923,10 @@ async function handleSignoff(
       }
 
       if (existing.item.signoff) {
+        if (!kvSignoff) {
+          await tryWriteKvSignoff(env.FEEDBACK_KV, existing.item.signoff);
+          await tryKvDelete(env.FEEDBACK_KV, boardCacheKey(repository));
+        }
         const personalized = personalizeRecord(existing, callerInstallIdHash);
         return jsonResponse(
           {
@@ -787,9 +966,14 @@ async function handleSignoff(
       };
 
       const sig = await computeSignoffSignature(signoff, signoffSecret);
-      await createIssueCommentOnGithub(env, issueNumber, formatSignoffComment(signoff, sig));
-      await writeKvSignoff(env.FEEDBACK_KV, signoff);
-      await env.FEEDBACK_KV.delete(boardCacheKey(repository));
+      if (!(await lockContext.ensureLeaseActive())) {
+        return lockContext.signal.aborted ? signoffTimeoutResponse() : lockBusyResponse();
+      }
+      await createIssueCommentOnGithub(env, issueNumber, formatSignoffComment(signoff, sig), {
+        signal: lockContext.signal,
+      });
+      await tryWriteKvSignoff(env.FEEDBACK_KV, signoff);
+      await tryKvDelete(env.FEEDBACK_KV, boardCacheKey(repository));
 
       const personalized = personalizeRecord(existing, callerInstallIdHash);
       return jsonResponse(
@@ -984,8 +1168,8 @@ async function handleGithubWebhook(
   }
 
   const { repository } = resolveRepositoryConfig(env);
-  await env.FEEDBACK_KV.delete(boardCacheKey(repository));
-  return jsonResponse({ invalidated: true }, 200, corsHeaders);
+  const invalidated = await tryKvDelete(env.FEEDBACK_KV, boardCacheKey(repository));
+  return jsonResponse({ invalidated }, 200, corsHeaders);
 }
 
 const worker: ExportedHandler<Env> = {
@@ -1064,6 +1248,9 @@ const worker: ExportedHandler<Env> = {
 
       return jsonResponse({ error: "Not found" }, 404, corsHeaders);
     } catch (error) {
+      if (error instanceof CoordinatorUnavailableError) {
+        return jsonResponse({ error: error.message }, 503, corsHeaders);
+      }
       if (error instanceof GithubApiError) {
         const status =
           error.status === 404 || error.status === 503

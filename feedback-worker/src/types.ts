@@ -163,6 +163,8 @@ export interface Env {
   ALLOWED_ORIGINS?: string;
   BOARD_CACHE_TTL_SECONDS?: string;
   REQUIRE_PUBLIC_LABEL?: string;
+  SIGNOFF_LOCK_TTL_MS?: string;
+  SIGNOFF_DEADLINE_MS?: string;
 }
 
 export type RateLimitAction = "feedback" | "replies" | "signoff" | "diagnostics" | "refresh";

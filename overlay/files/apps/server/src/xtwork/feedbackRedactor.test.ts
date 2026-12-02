@@ -210,4 +210,31 @@ describe("feedbackRedactor", () => {
     });
     expect(result.redactedCount).toBe(2);
   });
+
+  it("reserializes duplicate-key JSON, preserves multi-line prefixed JSON, and redacts JSON property names", () => {
+    const duplicateKeyJson = '{"cookie":"secret_old","cookie":"[REDACTED]"}';
+    const duplicateResult = redactSensitiveText(duplicateKeyJson);
+    expect(duplicateResult.text).not.toContain("secret_old");
+    expect(JSON.parse(duplicateResult.text)).toEqual({ cookie: "[REDACTED]" });
+
+    const multilinePrefixed =
+      'LOG payload={\n  "msg": "Cookie: a=\\"1\\"; b=secret123",\n  "ok": true\n}';
+    const multilineResult = redactSensitiveText(multilinePrefixed);
+    expect(multilineResult.text.startsWith("LOG payload=")).toBe(true);
+    expect(multilineResult.text).not.toContain("secret123");
+    const parsedMultiline = JSON.parse(multilineResult.text.slice("LOG payload=".length)) as {
+      msg: string;
+      ok: boolean;
+    };
+    expect(parsedMultiline).toEqual({ msg: "Cookie: [REDACTED]", ok: true });
+
+    const keyWithHomePathText = '{"/Users/alice/notes.md": "hello"}';
+    const keyTextResult = redactSensitiveText(keyWithHomePathText);
+    expect(keyTextResult.text).not.toContain("/Users/alice");
+    expect(JSON.parse(keyTextResult.text)).toEqual({ "~/notes.md": "hello" });
+
+    const keyObjectResult = redactJsonValue({ "/Users/alice/notes.md": "hello" });
+    expect(keyObjectResult.value).toEqual({ "~/notes.md": "hello" });
+    expect(keyObjectResult.redactedCount).toBe(1);
+  });
 });

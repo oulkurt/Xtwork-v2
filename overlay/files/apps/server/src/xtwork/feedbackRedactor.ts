@@ -13,6 +13,10 @@ export type RedactJsonResult = {
   readonly redactedCount: number;
 };
 
+type InternalRedactJsonResult = RedactJsonResult & {
+  readonly hadSecretKey: boolean;
+};
+
 const PEM_PRIVATE_KEY_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
@@ -90,6 +94,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function assignOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 function tryParseJsonContainer(raw: string): Record<string, unknown> | unknown[] | null {
   if (raw.length < 2 || !raw.includes('"')) return null;
   const first = raw[0];
@@ -106,6 +119,84 @@ function tryParseJsonContainer(raw: string): Record<string, unknown> | unknown[]
   } catch {
     return null;
   }
+}
+
+function hasDuplicateJsonKeys(raw: string): boolean {
+  type ContainerFrame =
+    | { readonly kind: "array" }
+    | { readonly kind: "object"; readonly keys: Set<string>; expectKey: boolean };
+  const stack: ContainerFrame[] = [];
+  for (let index = 0; index < raw.length; ) {
+    const ch = raw[index];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      index += 1;
+      continue;
+    }
+    if (ch === "{") {
+      stack.push({ kind: "object", keys: new Set<string>(), expectKey: true });
+      index += 1;
+      continue;
+    }
+    if (ch === "[") {
+      stack.push({ kind: "array" });
+      index += 1;
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      stack.pop();
+      index += 1;
+      continue;
+    }
+    if (ch === ",") {
+      const top = stack[stack.length - 1];
+      if (top && top.kind === "object") {
+        top.expectKey = true;
+      }
+      index += 1;
+      continue;
+    }
+    if (ch === ":") {
+      const top = stack[stack.length - 1];
+      if (top && top.kind === "object") {
+        top.expectKey = false;
+      }
+      index += 1;
+      continue;
+    }
+    if (ch === '"') {
+      let endIndex = index + 1;
+      let escaped = false;
+      while (endIndex < raw.length) {
+        const strCh = raw[endIndex];
+        if (escaped) {
+          escaped = false;
+        } else if (strCh === "\\") {
+          escaped = true;
+        } else if (strCh === '"') {
+          break;
+        }
+        endIndex += 1;
+      }
+      const top = stack[stack.length - 1];
+      if (top && top.kind === "object" && top.expectKey) {
+        let decodedKey: string;
+        try {
+          decodedKey = JSON.parse(raw.slice(index, endIndex + 1)) as string;
+        } catch {
+          return true;
+        }
+        if (top.keys.has(decodedKey)) {
+          return true;
+        }
+        top.keys.add(decodedKey);
+        top.expectKey = false;
+      }
+      index = endIndex + 1;
+      continue;
+    }
+    index += 1;
+  }
+  return false;
 }
 
 function findBalancedJsonEnd(text: string, startIndex: number): number {
@@ -236,38 +327,61 @@ function redactPlainTextSegment(input: string): RedactTextResult {
   return { text, redactedCount };
 }
 
+function redactPlainTextByLines(segment: string): RedactTextResult {
+  if (segment.length === 0) {
+    return { text: segment, redactedCount: 0 };
+  }
+  const parts = segment.split(/(\r?\n)/);
+  let output = "";
+  let redactedCount = 0;
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index] ?? "";
+    if (index % 2 === 1) {
+      output += part;
+      continue;
+    }
+    const lineResult = redactPlainTextSegment(part);
+    output += lineResult.text;
+    redactedCount += lineResult.redactedCount;
+  }
+  return { text: output, redactedCount };
+}
+
 function tryRedactWholeJsonString(input: string, depth: number): RedactTextResult | null {
   if (depth >= MAX_JSON_REDACT_DEPTH) return null;
   const trimmed = input.trim();
   const parsed = tryParseJsonContainer(trimmed);
   if (!parsed) return null;
   const redacted = redactJsonValueInternal(parsed, undefined, depth + 1);
-  if (redacted.redactedCount === 0) {
+  const hasDuplicates = hasDuplicateJsonKeys(trimmed);
+  if (redacted.redactedCount === 0 && !redacted.hadSecretKey && !hasDuplicates) {
     return { text: input, redactedCount: 0 };
   }
   const leadingEnd = input.indexOf(trimmed);
   const leading = leadingEnd > 0 ? input.slice(0, leadingEnd) : "";
   const trailing = input.slice(leadingEnd + trimmed.length);
+  const effectiveRedactedCount =
+    redacted.redactedCount > 0 ? redacted.redactedCount : hasDuplicates ? 1 : 0;
   return {
     text: `${leading}${JSON.stringify(redacted.value)}${trailing}`,
-    redactedCount: redacted.redactedCount,
+    redactedCount: effectiveRedactedCount,
   };
 }
 
-function redactLineWithEmbeddedJson(line: string, depth: number): RedactTextResult {
-  if (line.length === 0) {
-    return { text: line, redactedCount: 0 };
+function redactTextWithEmbeddedJson(text: string, depth: number): RedactTextResult {
+  if (text.length === 0) {
+    return { text, redactedCount: 0 };
   }
 
-  const wholeJsonResult = tryRedactWholeJsonString(line, depth);
+  const wholeJsonResult = tryRedactWholeJsonString(text, depth);
   if (wholeJsonResult) {
     return wholeJsonResult;
   }
 
   if (
     depth < MAX_JSON_REDACT_DEPTH &&
-    line.length <= MAX_EMBEDDED_JSON_SCAN_LENGTH &&
-    (line.includes("{") || line.includes("["))
+    text.length <= MAX_EMBEDDED_JSON_SCAN_LENGTH &&
+    (text.includes("{") || text.includes("["))
   ) {
     let output = "";
     let redactedCount = 0;
@@ -275,15 +389,19 @@ function redactLineWithEmbeddedJson(line: string, depth: number): RedactTextResu
     let candidatesChecked = 0;
     let matchedAny = false;
 
-    for (let index = 0; index < line.length; ) {
-      const ch = line[index];
+    for (let index = 0; index < text.length; ) {
+      const ch = text[index];
       if (ch !== "{" && ch !== "[") {
         index += 1;
         continue;
       }
 
-      if (HEADER_KEYWORD_PREFIX_PATTERN.test(line.slice(segmentStart, index))) {
-        break;
+      const lastNewline = text.lastIndexOf("\n", index - 1);
+      const lineStart = Math.max(segmentStart, lastNewline + 1);
+      if (HEADER_KEYWORD_PREFIX_PATTERN.test(text.slice(lineStart, index))) {
+        const nextNewline = text.indexOf("\n", index);
+        index = nextNewline === -1 ? text.length : nextNewline + 1;
+        continue;
       }
 
       candidatesChecked += 1;
@@ -291,16 +409,21 @@ function redactLineWithEmbeddedJson(line: string, depth: number): RedactTextResu
         break;
       }
 
-      const endIndex = findBalancedJsonEnd(line, index);
+      const endIndex = findBalancedJsonEnd(text, index);
       if (endIndex !== -1) {
-        const candidate = line.slice(index, endIndex + 1);
+        const candidate = text.slice(index, endIndex + 1);
         const parsed = tryParseJsonContainer(candidate);
         if (parsed !== null) {
-          const prefixResult = redactPlainTextSegment(line.slice(segmentStart, index));
+          const prefixResult = redactPlainTextByLines(text.slice(segmentStart, index));
           const jsonResult = redactJsonValueInternal(parsed, undefined, depth + 1);
+          const hasDuplicates = hasDuplicateJsonKeys(candidate);
+          const shouldReserialize =
+            jsonResult.redactedCount > 0 || jsonResult.hadSecretKey || hasDuplicates;
+          const jsonRedactedCount =
+            jsonResult.redactedCount > 0 ? jsonResult.redactedCount : hasDuplicates ? 1 : 0;
           output += prefixResult.text;
-          output += jsonResult.redactedCount > 0 ? JSON.stringify(jsonResult.value) : candidate;
-          redactedCount += prefixResult.redactedCount + jsonResult.redactedCount;
+          output += shouldReserialize ? JSON.stringify(jsonResult.value) : candidate;
+          redactedCount += prefixResult.redactedCount + jsonRedactedCount;
           segmentStart = endIndex + 1;
           index = endIndex + 1;
           matchedAny = true;
@@ -312,14 +435,14 @@ function redactLineWithEmbeddedJson(line: string, depth: number): RedactTextResu
     }
 
     if (matchedAny) {
-      const tailResult = redactPlainTextSegment(line.slice(segmentStart));
+      const tailResult = redactPlainTextByLines(text.slice(segmentStart));
       output += tailResult.text;
       redactedCount += tailResult.redactedCount;
       return { text: output, redactedCount };
     }
   }
 
-  return redactPlainTextSegment(line);
+  return redactPlainTextByLines(text);
 }
 
 function redactSensitiveTextInternal(input: string, depth: number): RedactTextResult {
@@ -338,6 +461,14 @@ function redactSensitiveTextInternal(input: string, depth: number): RedactTextRe
     return REDACTED_MARKER;
   });
 
+  if (afterPem.length <= MAX_EMBEDDED_JSON_SCAN_LENGTH) {
+    const scanned = redactTextWithEmbeddedJson(afterPem, depth);
+    return {
+      text: scanned.text,
+      redactedCount: redactedCount + scanned.redactedCount,
+    };
+  }
+
   const parts = afterPem.split(/(\r?\n)/);
   let output = "";
   for (let index = 0; index < parts.length; index += 1) {
@@ -346,7 +477,7 @@ function redactSensitiveTextInternal(input: string, depth: number): RedactTextRe
       output += part;
       continue;
     }
-    const lineResult = redactLineWithEmbeddedJson(part, depth);
+    const lineResult = redactTextWithEmbeddedJson(part, depth);
     output += lineResult.text;
     redactedCount += lineResult.redactedCount;
   }
@@ -431,10 +562,11 @@ function redactJsonValueInternal(
   value: unknown,
   options: RedactJsonOptions | undefined,
   depth: number,
-): RedactJsonResult {
+): InternalRedactJsonResult {
   const includeConversationText = options?.includeConversationText !== false;
   const secretKeys = buildSecretKeySet(options?.redactKeys);
   let redactedCount = 0;
+  let hadSecretKey = false;
   const activeStack = new WeakSet<object>();
 
   const walk = (current: unknown, inMessageContext: boolean): unknown => {
@@ -459,15 +591,21 @@ function redactJsonValueInternal(
       const out: Record<string, unknown> = {};
 
       for (const [key, entryValue] of Object.entries(current)) {
+        const redactedKey = redactSensitiveTextInternal(key, depth);
+        const outputKey = redactedKey.text;
+        redactedCount += redactedKey.redactedCount;
+
         const lowerKey = key.toLowerCase();
-        if (secretKeys.has(lowerKey)) {
+        const lowerOutputKey = outputKey.toLowerCase();
+        if (secretKeys.has(lowerKey) || secretKeys.has(lowerOutputKey)) {
+          hadSecretKey = true;
           if (entryValue === null || entryValue === undefined) {
-            out[key] = entryValue;
+            assignOwnProperty(out, outputKey, entryValue);
           } else if (typeof entryValue === "string" && isAlreadyRedacted(entryValue)) {
-            out[key] = entryValue;
+            assignOwnProperty(out, outputKey, entryValue);
           } else {
             redactedCount += 1;
-            out[key] = REDACTED_MARKER;
+            assignOwnProperty(out, outputKey, REDACTED_MARKER);
           }
           continue;
         }
@@ -480,12 +618,12 @@ function redactJsonValueInternal(
           entryValue !== undefined
         ) {
           const omittedLength = measureOmittedTextChars(entryValue, new WeakSet<object>());
-          out[key] = `[conversation-text-omitted: ${omittedLength} chars]`;
+          assignOwnProperty(out, outputKey, `[conversation-text-omitted: ${omittedLength} chars]`);
           continue;
         }
 
         const childMessageContext = nextMessageContext || MESSAGE_CONTAINER_KEYS.has(lowerKey);
-        out[key] = walk(entryValue, childMessageContext);
+        assignOwnProperty(out, outputKey, walk(entryValue, childMessageContext));
       }
 
       activeStack.delete(current);
@@ -498,9 +636,14 @@ function redactJsonValueInternal(
   return {
     value: walk(value, false),
     redactedCount,
+    hadSecretKey,
   };
 }
 
 export function redactJsonValue(value: unknown, options?: RedactJsonOptions): RedactJsonResult {
-  return redactJsonValueInternal(value, options, 0);
+  const result = redactJsonValueInternal(value, options, 0);
+  return {
+    value: result.value,
+    redactedCount: result.redactedCount,
+  };
 }

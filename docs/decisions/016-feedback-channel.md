@@ -34,9 +34,9 @@
 
 ### 1. 公开真值源与 Cloudflare Workers 中转层（`feedback-worker/`）
 
-- **公开数据真值源**：专用仓库 `oulkurt/Xtwork-v2-feedback`（由 `overlay/brand/brand.json` 的 `feedbackRepository` 与 `XTWORK_FEEDBACK_REPOSITORY` 配置）的 GitHub Issues 与 Releases 保存公开反馈、回复、维护者说明、带规范 JSON HMAC-SHA256 签名校验的签收标记（`<!-- xtwork-signoff:... -->`）与版本更新日志。所有用户提交的标题、正文与回复在入站时递归剥离 `<!-- xtwork-... -->` 标记，回复评论绝不参与签收解析，公开匿名请求强制写入 `isCompanyMember: false`；签收功能强制要求配置 `INSTALL_ID_SALT`（缺失时 `POST /signoff` 返回 `503` 且解析层 fail-closed 忽略一切无签名/无效签名标记），并在单议题锁保护下先写 GitHub 评论成功后再写 KV 与清缓存，重复或并发签收均保持幂等。
+- **公开数据真值源**：专用仓库 `oulkurt/Xtwork-v2-feedback`（由 `overlay/brand/brand.json` 的 `feedbackRepository` 与 `XTWORK_FEEDBACK_REPOSITORY` 配置）的 GitHub Issues 与 Releases 保存公开反馈、回复、维护者说明、带规范 JSON HMAC-SHA256 签名校验的签收标记（`<!-- xtwork-signoff:... -->`）与版本更新日志。所有用户提交的标题、正文与回复在入站时递归剥离 `<!-- xtwork-... -->` 标记，回复评论绝不参与签收解析，公开匿名请求强制写入 `isCompanyMember: false`；签收功能强制要求配置 `INSTALL_ID_SALT`（缺失时 `POST /signoff` 返回 `503` 且解析层 fail-closed 忽略一切无签名/无效签名标记），并在单议题分布式锁（45 秒租约、严格单调 `leaseToken` 校验与 15 秒请求超时上限，写 GitHub 前二次确认租约有效）保护下先写 GitHub 评论成功后再以 best-effort 方式写 KV 与清缓存；若首次写 KV 短暂失败，重试读到 GitHub 已验签标记时自动补写 KV 并清理看板缓存，重复或并发签收均保持幂等。
 - **Workers 代理与缓存**：`feedback-worker/` 提供 `/v1/health`、`/v1/feedback`（支持 `?refresh=1` 强制刷新）、`/v1/feedback/:number`、`/v1/feedback/:number/replies`、`/v1/feedback/:number/signoff`、`/v1/diagnostics`、`/media/:key` 与 `/v1/webhooks/github`；默认端点 `https://feedback.skykale.cn`（可经 `XTWORK_FEEDBACK_API_URL` 覆盖）。
-- **Durable Object 与 KV 职责**：`FEEDBACK_COORDINATOR` Durable Object 提供单线程原子多桶限流（同时校验独立 IP 桶与加盐哈希设备桶，提交 8 次/小时、回复 20 次/小时、签收 20 次/小时、诊断包 10 次/小时，彻底规避 KV 每键每秒 1 次写入限制）及按议题粒度的分布式签收互斥锁；未绑定 DO 时限流自动回退到 isolate 串行锁与 KV 容错路径。`FEEDBACK_KV` 缓存看板快照、GitHub App 安装令牌以及签收即时态。
+- **Durable Object 与 KV 职责**：`FEEDBACK_COORDINATOR` Durable Object 提供单线程原子多桶限流（客户端 IP 与设备 ID 均经加盐 SHA-256 哈希后落键，绝不持久化原始 IP，过期计数在后续检查中同步清理出 DO 持久化存储；提交 8 次/小时、回复 20 次/小时、签收 20 次/小时、诊断包 10 次/小时；已绑定 DO 时 RPC 短暂异常重试一次后 fail-closed 返回 `503`，不降级为未共享的 isolate 计数）及按议题粒度的分布式签收互斥锁；未绑定 DO 时限流回退到 isolate 串行锁与 KV 容错路径。`FEEDBACK_KV` 缓存看板快照、GitHub App 安装令牌以及签收即时态，且所有看板缓存写入与删除均做 best-effort 容错以抵御 KV 每键每秒 1 次写入限流。
 - **R2 物理前缀隔离与 30 天 TTL**：
   - 公开截图存储在 `media/<key>`，经 `GET /media/:key` 严格正则校验并附带 `nosniff` 与不可变缓存头返回；
   - 私有会话诊断包（`<= 8 MiB` gzip）存储在 `private-diagnostics/<diagnosticId>.json.gz`，**不暴露任何 HTTP 读取端点**，仅通过 R2 生命周期规则在 30 天后自动销毁；
@@ -44,7 +44,7 @@
 
 ### 2. 本地脱敏导出、身份解析与服务端边界（`overlay/files/apps/server/src/xtwork/`）
 
-- **本地脱敏器（`feedbackRedactor.ts`）与会话导出器（`feedbackSessionExporter.ts`）**：所有诊断包（含线程元数据、事件摘要、可选对话文本、Pi 会话片段与近端错误日志）均在离开本机前完成密钥、Bearer Token、含转义引号的 JSON 凭据、多段 Cookie 头、私钥、环境变量值及本机用户目录路径脱敏；提交弹窗中“附带会话诊断包”与“包含完整对话文本”均严格默认关闭，需用户按次手动勾选并可在发送前实时展开预览脱敏后的每个文件与脱敏计数。
+- **本地脱敏器（`feedbackRedactor.ts`）与会话导出器（`feedbackSessionExporter.ts`）**：所有诊断包（含线程元数据、事件摘要、可选对话文本、Pi 会话片段与近端错误日志）均在离开本机前完成密钥、Bearer Token、含转义引号或重复键/跨行前缀的 JSON 凭据、JSON 对象属性名中的敏感路径、多段 Cookie 头、私钥、环境变量值及本机用户目录路径脱敏；提交弹窗中“附带会话诊断包”与“包含完整对话文本”均严格默认关闭，关联会话下拉框将内部引擎标识映射为可读品牌名，需用户按次手动勾选并可在发送前实时展开预览脱敏后的每个文件与脱敏计数。
 - **身份解析与离线兜底（`feedbackService.ts`、`feedbackRoutes.ts`）**：
   - 每台设备在 `<数据目录>/feedback-profile.json` 持久化 32 位十六进制 `installId`、用户自定义 `nickname` 与最近本地提交记录；
   - 已登录企业微信公司渠道（读取 `XtworkModelChannels` 的 `companyAuth` 状态）时本机优先显示企业成员实名，未登录时使用本地昵称或默认名「小瞳用户」；

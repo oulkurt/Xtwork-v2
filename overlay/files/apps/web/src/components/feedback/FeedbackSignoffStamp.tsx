@@ -109,7 +109,7 @@ export function FeedbackSignoffStamp({
           className="w-px shrink-0 self-stretch border-l border-dashed border-emerald-600/25 dark:border-emerald-400/25"
         />
 
-        <div className="flex min-w-[74px] max-w-[118px] shrink-0 flex-col justify-between gap-1">
+        <div className="flex min-w-[60px] max-w-[104px] shrink-0 flex-col justify-between gap-1">
           <span className="text-[10px] leading-none font-medium text-emerald-700/75 dark:text-emerald-300/75">
             签收
           </span>

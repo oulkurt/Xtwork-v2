@@ -87,6 +87,21 @@ interface PendingImageAttachment extends FeedbackImageUploadInput {
   readonly bytes: number;
 }
 
+const FEEDBACK_THREAD_PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  xtworkPi: "小瞳",
+  claudeAgent: "Claude Code",
+  codex: "Codex",
+  xtworkKimiCode: "Kimi Code",
+  xtworkQoder: "Qoder",
+  xtworkCodebuddyCode: "Codebuddy Code",
+  xtworkDeepseekHarness: "DeepSeek Harness",
+};
+
+function formatFeedbackThreadProvider(provider: string): string {
+  const trimmed = provider.trim();
+  return FEEDBACK_THREAD_PROVIDER_LABELS[trimmed] ?? (trimmed || provider);
+}
+
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -679,7 +694,8 @@ function FeedbackComposerForm({
                     {recentThreads.map((thread) => (
                       <option key={thread.threadId} value={thread.threadId}>
                         {thread.hasError ? "● [异常] " : ""}
-                        {thread.title} · {thread.provider} · {formatRelativeTimeZh(thread.updatedAt)}
+                        {thread.title} · {formatFeedbackThreadProvider(thread.provider)} ·{" "}
+                        {formatRelativeTimeZh(thread.updatedAt)}
                       </option>
                     ))}
                   </select>

@@ -118,13 +118,34 @@ class MemoryDurableObjectStorage {
     }
   }
 
-  async delete(key: string): Promise<boolean> {
-    return this.entries.delete(key);
+  async delete(keyOrKeys: string | string[]): Promise<boolean | number> {
+    if (Array.isArray(keyOrKeys)) {
+      let deletedCount = 0;
+      for (const key of keyOrKeys) {
+        if (this.entries.delete(key)) {
+          deletedCount += 1;
+        }
+      }
+      return deletedCount;
+    }
+    return this.entries.delete(keyOrKeys);
+  }
+
+  async list<T = unknown>(options?: { readonly prefix?: string }): Promise<Map<string, T>> {
+    const prefix = options?.prefix ?? "";
+    const result = new Map<string, T>();
+    for (const [key, value] of this.entries) {
+      if (!prefix || key.startsWith(prefix)) {
+        result.set(key, value as T);
+      }
+    }
+    return result;
   }
 }
 
 class MemoryCoordinatorNamespace {
   private readonly instances = new Map<string, FeedbackCoordinator>();
+  readonly storages = new Map<string, MemoryDurableObjectStorage>();
 
   idFromName(name: string): DurableObjectId {
     return {
@@ -142,6 +163,7 @@ class MemoryCoordinatorNamespace {
       const state = { storage } as unknown as DurableObjectState;
       instance = new FeedbackCoordinator(state);
       this.instances.set(key, instance);
+      this.storages.set(key, storage);
     }
     const target = instance;
     return {
@@ -1942,5 +1964,550 @@ describe("feedback-worker", () => {
     expect(postedComments).toHaveLength(1);
     expect(kv.store.has("signoff:140")).toBe(true);
     expect(kv.store.has(cacheKey)).toBe(false);
+  });
+
+  it("fails closed with 503 after retry when bound FEEDBACK_COORDINATOR fails transiently instead of admitting a 9th request", async () => {
+    const backingCoordinator = new MemoryCoordinatorNamespace();
+    let failRemaining = 0;
+    let coordinatorAttempts = 0;
+
+    const flakyCoordinator = {
+      idFromName: (name: string) => backingCoordinator.idFromName(name),
+      get: (id: DurableObjectId) => {
+        const stub = backingCoordinator.get(id);
+        return {
+          id,
+          fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+            coordinatorAttempts += 1;
+            if (failRemaining > 0) {
+              failRemaining -= 1;
+              throw new Error("Transient DO RPC outage");
+            }
+            return stub.fetch(input, init);
+          },
+        } as unknown as DurableObjectStub;
+      },
+    } as unknown as DurableObjectNamespace;
+
+    const { env } = createTestEnv({ FEEDBACK_COORDINATOR: flakyCoordinator });
+    let githubCreateCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        githubCreateCalls += 1;
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { title: string; body: string };
+        return jsonFetchResponse(
+          {
+            number: 700 + githubCreateCalls,
+            title: payload.title,
+            body: payload.body,
+            state: "open",
+            labels: [{ name: "public-feedback" }, { name: "kind:bug" }],
+            comments: 0,
+            created_at: "2026-12-02T12:00:00.000Z",
+            updated_at: "2026-12-02T12:00:00.000Z",
+          },
+          201,
+        );
+      }),
+    );
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const res = await invokeWorker(
+        new Request("https://feedback.skykale.cn/v1/feedback", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Xtwork-Install-Id": `coord-user-${attempt}`,
+            "CF-Connecting-IP": "198.51.100.240",
+          },
+          body: JSON.stringify({
+            category: "bug",
+            title: `Coord item ${attempt}`,
+            body: "Details",
+          }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(201);
+    }
+    expect(githubCreateCalls).toBe(8);
+
+    coordinatorAttempts = 0;
+    failRemaining = 2;
+    const outageNinth = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": "coord-user-9",
+          "CF-Connecting-IP": "198.51.100.240",
+        },
+        body: JSON.stringify({
+          category: "bug",
+          title: "Ninth during DO outage",
+          body: "Must fail closed",
+        }),
+      }),
+      env,
+    );
+    expect(outageNinth.status).toBe(503);
+    expect(await outageNinth.json()).toEqual({
+      error: "Rate limit coordinator temporarily unavailable",
+    });
+    expect(coordinatorAttempts).toBe(2);
+    expect(githubCreateCalls).toBe(8);
+
+    coordinatorAttempts = 0;
+    failRemaining = 1;
+    const recoveredNinth = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": "coord-user-9",
+          "CF-Connecting-IP": "198.51.100.240",
+        },
+        body: JSON.stringify({
+          category: "bug",
+          title: "Ninth after single transient glitch",
+          body: "Retry succeeds and enforces 429",
+        }),
+      }),
+      env,
+    );
+    expect(recoveredNinth.status).toBe(429);
+    expect(coordinatorAttempts).toBe(2);
+    expect(githubCreateCalls).toBe(8);
+  });
+
+  it("handles concurrent GET /v1/feedback?refresh=1 KV cache 1-write/sec contention without returning 500", async () => {
+    const { env, kv } = createTestEnv();
+    const cacheKey = "board:v1:oulkurt/Xtwork-v2-feedback";
+    let boardPutCount = 0;
+    const originalPut = kv.put.bind(kv);
+    kv.put = async (key: string, value: string): Promise<void> => {
+      if (key === cacheKey) {
+        boardPutCount += 1;
+        if (boardPutCount === 2) {
+          throw new Error("KV PUT failed: 429 Too Many Requests");
+        }
+      }
+      return originalPut(key, value);
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/issues?")) {
+          return jsonFetchResponse([
+            {
+              number: 250,
+              title: "Concurrent refresh test",
+              body: "Check KV write contention",
+              state: "open",
+              labels: [{ name: "public-feedback" }, { name: "kind:improvement" }],
+              comments: 0,
+              created_at: "2026-12-02T11:00:00.000Z",
+              updated_at: "2026-12-02T11:00:00.000Z",
+            },
+          ]);
+        }
+        if (url.includes("/issues/comments")) return jsonFetchResponse([]);
+        if (url.includes("/releases?")) return jsonFetchResponse([]);
+        return jsonFetchResponse([], 200);
+      }),
+    );
+
+    const [first, second] = await Promise.all([
+      invokeWorker(
+        new Request("https://feedback.skykale.cn/v1/feedback?refresh=1", {
+          headers: { "CF-Connecting-IP": "198.51.100.241" },
+        }),
+        env,
+      ),
+      invokeWorker(
+        new Request("https://feedback.skykale.cn/v1/feedback?refresh=1", {
+          headers: { "CF-Connecting-IP": "198.51.100.242" },
+        }),
+        env,
+      ),
+    ]);
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(boardPutCount).toBe(2);
+    const firstBoard = (await first.json()) as FeedbackBoardSnapshot;
+    const secondBoard = (await second.json()) as FeedbackBoardSnapshot;
+    expect(firstBoard.items[0]?.number).toBe(250);
+    expect(secondBoard.items[0]?.number).toBe(250);
+  });
+
+  it("hashes client IPs before persisting rate-limit keys and prunes expired DO storage entries on subsequent checks", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-02T12:00:00.000Z"));
+
+    const rawClientIp = "203.0.113.77";
+    const coordinator = new MemoryCoordinatorNamespace();
+    const { env } = createTestEnv({
+      FEEDBACK_COORDINATOR: coordinator as unknown as DurableObjectNamespace,
+    });
+
+    let createdCounter = 800;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        createdCounter += 1;
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { title: string; body: string };
+        return jsonFetchResponse(
+          {
+            number: createdCounter,
+            title: payload.title,
+            body: payload.body,
+            state: "open",
+            labels: [{ name: "public-feedback" }, { name: "kind:bug" }],
+            comments: 0,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+          201,
+        );
+      }),
+    );
+
+    const firstRes = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": "prune-user-1",
+          "CF-Connecting-IP": rawClientIp,
+        },
+        body: JSON.stringify({ category: "bug", title: "Window 1", body: "Body 1" }),
+      }),
+      env,
+    );
+    expect(firstRes.status).toBe(201);
+
+    const feedbackStorage = coordinator.storages.get("rate-limit:feedback");
+    expect(feedbackStorage).toBeDefined();
+    const firstWindowKeys = Array.from(feedbackStorage!.entries.keys());
+    expect(firstWindowKeys.length).toBeGreaterThanOrEqual(2);
+    for (const storedKey of firstWindowKeys) {
+      expect(storedKey).not.toContain(rawClientIp);
+    }
+
+    vi.setSystemTime(new Date("2026-12-02T14:05:00.000Z"));
+    const secondRes = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": "prune-user-2",
+          "CF-Connecting-IP": "203.0.113.88",
+        },
+        body: JSON.stringify({ category: "bug", title: "Window 2", body: "Body 2" }),
+      }),
+      env,
+    );
+    expect(secondRes.status).toBe(201);
+
+    const secondWindowKeys = Array.from(feedbackStorage!.entries.keys());
+    for (const oldKey of firstWindowKeys) {
+      expect(feedbackStorage!.entries.has(oldKey)).toBe(false);
+    }
+    expect(secondWindowKeys.length).toBeGreaterThanOrEqual(2);
+    for (const storedKey of secondWindowKeys) {
+      expect(storedKey).not.toContain("203.0.113.88");
+      expect(storedKey).not.toContain(rawClientIp);
+    }
+  });
+
+  it("returns 200 when KV signoff write fails transiently after GitHub 201 and reconciles KV plus board cache on retry without duplicating comments", async () => {
+    const { env, kv } = createTestEnv();
+    const creatorInstallId = "kv-reconcile-creator";
+    const creatorHash = await hashInstallId(creatorInstallId, env.INSTALL_ID_SALT ?? "");
+    const cacheKey = "board:v1:oulkurt/Xtwork-v2-feedback";
+    await kv.put(cacheKey, JSON.stringify({ stale: true }));
+
+    let failKvSignoffPutOnce = true;
+    let failBoardDeleteOnce = true;
+    const originalPut = kv.put.bind(kv);
+    const originalDelete = kv.delete.bind(kv);
+    kv.put = async (key: string, value: string): Promise<void> => {
+      if (key === "signoff:145" && failKvSignoffPutOnce) {
+        failKvSignoffPutOnce = false;
+        throw new Error("KV PUT transient failure");
+      }
+      return originalPut(key, value);
+    };
+    kv.delete = async (key: string): Promise<void> => {
+      if (key === cacheKey && failBoardDeleteOnce) {
+        failBoardDeleteOnce = false;
+        throw new Error("KV DELETE transient failure");
+      }
+      return originalDelete(key);
+    };
+
+    const resolvedIssue: GithubIssue = {
+      number: 145,
+      title: "Signoff KV reconciliation",
+      body: formatIssueBody("Test KV write hiccup after GitHub 201.", {
+        v: 1,
+        authorName: "Alice",
+        installIdHash: creatorHash,
+        isCompanyMember: false,
+        images: [],
+      }),
+      state: "closed",
+      state_reason: "completed",
+      labels: [
+        { name: "public-feedback" },
+        { name: "kind:bug" },
+        { name: "status:resolved" },
+        { name: "release:v1.0.25" },
+      ],
+      comments: 0,
+      created_at: "2026-12-01T10:00:00.000Z",
+      updated_at: "2026-12-02T10:00:00.000Z",
+      closed_at: "2026-12-02T10:00:00.000Z",
+    };
+
+    const postedComments: GithubComment[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (init?.method === "POST" && url.endsWith("/issues/145/comments")) {
+          const payload = JSON.parse(String(init.body ?? "{}")) as { body: string };
+          const comment: GithubComment = {
+            id: 7001 + postedComments.length,
+            body: payload.body,
+            user: { login: "oulkurt" },
+            created_at: "2026-12-02T12:30:00.000Z",
+          };
+          postedComments.push(comment);
+          return jsonFetchResponse(comment, 201);
+        }
+        if (url.includes("/issues/145/comments")) return jsonFetchResponse(postedComments.slice());
+        if (url.endsWith("/issues/145")) return jsonFetchResponse(resolvedIssue);
+        return jsonFetchResponse({ message: "Not Found" }, 404);
+      }),
+    );
+
+    const first = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback/145/signoff", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": creatorInstallId,
+          "CF-Connecting-IP": "198.51.100.245",
+        },
+        body: JSON.stringify({ signedBy: "Alice" }),
+      }),
+      env,
+    );
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as {
+      signoff: { signedBy: string; signedAt: string; version: string; ticketNumber: number };
+    };
+    expect(postedComments).toHaveLength(1);
+    expect(kv.store.has("signoff:145")).toBe(false);
+    expect(kv.store.has(cacheKey)).toBe(true);
+
+    const retry = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback/145/signoff", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": creatorInstallId,
+          "CF-Connecting-IP": "198.51.100.245",
+        },
+        body: JSON.stringify({ signedBy: "Alice Retry" }),
+      }),
+      env,
+    );
+    expect(retry.status).toBe(200);
+    const retryBody = (await retry.json()) as {
+      signoff: { signedBy: string; signedAt: string; version: string; ticketNumber: number };
+    };
+    expect(retryBody.signoff).toEqual(firstBody.signoff);
+    expect(postedComments).toHaveLength(1);
+    expect(kv.store.has("signoff:145")).toBe(true);
+    expect(kv.store.has(cacheKey)).toBe(false);
+  });
+
+  it("aborts slow first signoff isolate before DO lease expiry so second isolate succeeds with only 1 GitHub comment and stale tokens cannot release newer locks", async () => {
+    const sharedCoordinator = new MemoryCoordinatorNamespace();
+    const isolateA = createTestEnv({
+      FEEDBACK_COORDINATOR: sharedCoordinator as unknown as DurableObjectNamespace,
+      SIGNOFF_LOCK_TTL_MS: "400",
+      SIGNOFF_DEADLINE_MS: "80",
+    });
+    const isolateB = createTestEnv({
+      FEEDBACK_COORDINATOR: sharedCoordinator as unknown as DurableObjectNamespace,
+      SIGNOFF_LOCK_TTL_MS: "400",
+      SIGNOFF_DEADLINE_MS: "80",
+    });
+
+    const creatorInstallId = "slow-isolate-creator";
+    const creatorHash = await hashInstallId(creatorInstallId, isolateA.env.INSTALL_ID_SALT ?? "");
+
+    const resolvedIssue: GithubIssue = {
+      number: 150,
+      title: "Cross-isolate signoff deadline safety",
+      body: formatIssueBody("Ensure slow isolate aborts cleanly.", {
+        v: 1,
+        authorName: "Alice",
+        installIdHash: creatorHash,
+        isCompanyMember: false,
+        images: [],
+      }),
+      state: "closed",
+      state_reason: "completed",
+      labels: [
+        { name: "public-feedback" },
+        { name: "kind:bug" },
+        { name: "status:resolved" },
+        { name: "release:v1.0.26" },
+      ],
+      comments: 0,
+      created_at: "2026-12-01T10:00:00.000Z",
+      updated_at: "2026-12-02T10:00:00.000Z",
+      closed_at: "2026-12-02T10:00:00.000Z",
+    };
+
+    const postedComments: GithubComment[] = [];
+    let detailFetchAttempt = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (init?.method === "POST" && url.endsWith("/issues/150/comments")) {
+          const payload = JSON.parse(String(init.body ?? "{}")) as { body: string };
+          const comment: GithubComment = {
+            id: 8001 + postedComments.length,
+            body: payload.body,
+            user: { login: "oulkurt" },
+            created_at: "2026-12-02T12:35:00.000Z",
+          };
+          postedComments.push(comment);
+          return jsonFetchResponse(comment, 201);
+        }
+        if (url.endsWith("/issues/150")) {
+          detailFetchAttempt += 1;
+          if (detailFetchAttempt === 1) {
+            return new Promise<Response>((resolve, reject) => {
+              const signal = init?.signal;
+              if (signal?.aborted) {
+                reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+                return;
+              }
+              const timer = setTimeout(() => {
+                resolve(jsonFetchResponse(resolvedIssue));
+              }, 1000);
+              signal?.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(timer);
+                  reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+                },
+                { once: true },
+              );
+            });
+          }
+          return jsonFetchResponse(resolvedIssue);
+        }
+        if (url.includes("/issues/150/comments")) return jsonFetchResponse(postedComments.slice());
+        return jsonFetchResponse({ message: "Not Found" }, 404);
+      }),
+    );
+
+    const reqA = invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback/150/signoff", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": creatorInstallId,
+          "CF-Connecting-IP": "198.51.100.250",
+        },
+        body: JSON.stringify({ signedBy: "Slow Isolate" }),
+      }),
+      isolateA.env,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const reqB = invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback/150/signoff", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": creatorInstallId,
+          "CF-Connecting-IP": "198.51.100.251",
+        },
+        body: JSON.stringify({ signedBy: "Fast Isolate" }),
+      }),
+      isolateB.env,
+    );
+
+    const [resA, resB] = await Promise.all([reqA, reqB]);
+    expect(resA.status).toBe(504);
+    expect(resB.status).toBe(200);
+    const bodyB = (await resB.json()) as { signoff: { signedBy: string } };
+    expect(bodyB.signoff.signedBy).toBe("Fast Isolate");
+    expect(postedComments).toHaveLength(1);
+
+    const lockStub = sharedCoordinator.get(sharedCoordinator.idFromName("signoff:monotonic-test"));
+    const acquire1 = await lockStub.fetch("https://coordinator.internal/signoff-lock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "monotonic-test", ttlMs: 100, waitMs: 0 }),
+    });
+    expect(acquire1.status).toBe(200);
+    const lock1 = (await acquire1.json()) as { leaseToken: string; sequence: number };
+    expect(lock1.sequence).toBe(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    const acquire2 = await lockStub.fetch("https://coordinator.internal/signoff-lock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "monotonic-test", ttlMs: 5000, waitMs: 0 }),
+    });
+    expect(acquire2.status).toBe(200);
+    const lock2 = (await acquire2.json()) as { leaseToken: string; sequence: number };
+    expect(lock2.sequence).toBe(2);
+    expect(lock2.leaseToken).not.toBe(lock1.leaseToken);
+
+    const staleRenew = await lockStub.fetch("https://coordinator.internal/signoff-lock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        key: "monotonic-test",
+        leaseToken: lock1.leaseToken,
+        ttlMs: 5000,
+      }),
+    });
+    expect(staleRenew.status).toBe(409);
+
+    const staleDelete = await lockStub.fetch("https://coordinator.internal/signoff-lock", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "monotonic-test", leaseToken: lock1.leaseToken }),
+    });
+    expect(staleDelete.status).toBe(200);
+    expect(await staleDelete.json()).toEqual({ released: false });
+
+    const verify2 = await lockStub.fetch("https://coordinator.internal/signoff-lock/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "monotonic-test", leaseToken: lock2.leaseToken }),
+    });
+    expect(verify2.status).toBe(200);
+    const verify2Body = (await verify2.json()) as { valid: boolean };
+    expect(verify2Body.valid).toBe(true);
   });
 });

@@ -197,14 +197,23 @@ export async function mintGithubAppJwt(
   return `${signingInput}.${bytesToBase64Url(new Uint8Array(signature))}`;
 }
 
-async function resolveGithubToken(env: Env, nowMs: number = Date.now()): Promise<string | null> {
+async function resolveGithubToken(
+  env: Env,
+  nowMs: number = Date.now(),
+  signal?: AbortSignal,
+): Promise<string | null> {
   const appId = env.GITHUB_APP_ID?.trim();
   const installationId = env.GITHUB_APP_INSTALLATION_ID?.trim();
   const privateKey = env.GITHUB_APP_PRIVATE_KEY?.trim();
 
   if (appId && installationId && privateKey) {
     const cacheKey = `github:installation-token:${appId}:${installationId}`;
-    const cachedRaw = await env.FEEDBACK_KV.get(cacheKey);
+    let cachedRaw: string | null = null;
+    try {
+      cachedRaw = await env.FEEDBACK_KV.get(cacheKey);
+    } catch {
+      cachedRaw = null;
+    }
     if (cachedRaw) {
       try {
         const cached = JSON.parse(cachedRaw) as { token?: string; expiresAtMs?: number };
@@ -231,6 +240,7 @@ async function resolveGithubToken(env: Env, nowMs: number = Date.now()): Promise
           "User-Agent": "xtwork-feedback-worker",
           "X-GitHub-Api-Version": "2022-11-28",
         },
+        ...(signal ? { signal } : {}),
       },
     );
     if (!response.ok) {
@@ -247,11 +257,14 @@ async function resolveGithubToken(env: Env, nowMs: number = Date.now()): Promise
       ? Date.parse(tokenPayload.expires_at)
       : nowMs + 50 * 60 * 1000;
     const ttlSeconds = Math.max(60, Math.floor((expiresAtMs - nowMs) / 1000) - 120);
-    await env.FEEDBACK_KV.put(
-      cacheKey,
-      JSON.stringify({ token: tokenPayload.token, expiresAtMs }),
-      { expirationTtl: ttlSeconds },
-    );
+    try {
+      await env.FEEDBACK_KV.put(
+        cacheKey,
+        JSON.stringify({ token: tokenPayload.token, expiresAtMs }),
+        { expirationTtl: ttlSeconds },
+      );
+    } catch {
+    }
     return tokenPayload.token;
   }
 
@@ -266,9 +279,10 @@ async function githubRequest<T>(
     readonly method?: "GET" | "POST" | "PATCH";
     readonly body?: unknown;
     readonly requireAuth?: boolean;
+    readonly signal?: AbortSignal;
   } = {},
 ): Promise<T> {
-  const token = await resolveGithubToken(env);
+  const token = await resolveGithubToken(env, Date.now(), options.signal);
   if (options.requireAuth && !token) {
     throw new GithubApiError(503, "GitHub authentication is not configured");
   }
@@ -288,6 +302,7 @@ async function githubRequest<T>(
     method: options.method ?? "GET",
     headers,
     ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
   });
 
   if (!response.ok) {
@@ -967,7 +982,12 @@ export async function readKvSignoff(
   kv: KVNamespace,
   ticketNumber: number,
 ): Promise<FeedbackSignoff | undefined> {
-  const raw = await kv.get(`signoff:${ticketNumber}`);
+  let raw: string | null = null;
+  try {
+    raw = await kv.get(`signoff:${ticketNumber}`);
+  } catch {
+    return undefined;
+  }
   if (!raw) return undefined;
   try {
     return parseSignoffObject(JSON.parse(raw)) ?? undefined;
@@ -1059,6 +1079,10 @@ export async function syncBoardFromGithub(
 export async function fetchIssueDetailFromGithub(
   env: Env,
   issueNumber: number,
+  options: {
+    readonly signal?: AbortSignal;
+    readonly kvSignoff?: FeedbackSignoff | null;
+  } = {},
 ): Promise<InternalFeedbackRecord | null> {
   const { owner, repo } = resolveRepositoryConfig(env);
   const maintainerLogins = parseMaintainerLogins(env);
@@ -1068,6 +1092,7 @@ export async function fetchIssueDetailFromGithub(
     issue = await githubRequest<GithubIssue>(
       env,
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}`,
+      options.signal ? { signal: options.signal } : {},
     );
   } catch (error) {
     if (error instanceof GithubApiError && error.status === 404) {
@@ -1084,8 +1109,11 @@ export async function fetchIssueDetailFromGithub(
     githubRequest<ReadonlyArray<GithubComment>>(
       env,
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/comments?per_page=100`,
+      options.signal ? { signal: options.signal } : {},
     ),
-    readKvSignoff(env.FEEDBACK_KV, issueNumber),
+    options.kvSignoff !== undefined
+      ? Promise.resolve(options.kvSignoff ?? undefined)
+      : readKvSignoff(env.FEEDBACK_KV, issueNumber),
   ]);
 
   return mapGithubIssueToRecord({
@@ -1135,6 +1163,7 @@ export async function createIssueCommentOnGithub(
   env: Env,
   issueNumber: number,
   body: string,
+  options: { readonly signal?: AbortSignal } = {},
 ): Promise<GithubComment> {
   const { owner, repo } = resolveRepositoryConfig(env);
   return githubRequest<GithubComment>(
@@ -1144,6 +1173,7 @@ export async function createIssueCommentOnGithub(
       method: "POST",
       requireAuth: true,
       body: { body },
+      ...(options.signal ? { signal: options.signal } : {}),
     },
   );
 }
