@@ -39,6 +39,129 @@ export function containsLeaderArchivedError(error: unknown): boolean {
 export type CompanionScope = "private" | `group:${string}`;
 export type MemoryScope = CompanionScope | "role";
 export type ReplyAudience = "local_only" | "owner_dm" | "group";
+export type TriggerOrigin = "desktop_user" | "im_inbound" | "auto";
+export type CapabilityTier = "observe" | "propose" | "scoped_dispatch" | "full_crew";
+
+export const CAPABILITY_TIER_RANK: Readonly<Record<CapabilityTier, number>> = Object.freeze({
+  observe: 0,
+  propose: 1,
+  scoped_dispatch: 2,
+  full_crew: 3,
+});
+
+export function sanitizeCapabilityTier(
+  raw: unknown,
+  fallback: CapabilityTier = "propose",
+): CapabilityTier {
+  if (raw === "observe" || raw === "propose" || raw === "scoped_dispatch" || raw === "full_crew") {
+    return raw;
+  }
+  return fallback;
+}
+
+export function parseCapabilityTierStrict(
+  raw: unknown,
+): { readonly ok: true; readonly value: CapabilityTier } | { readonly ok: false; readonly error: string } {
+  if (raw === "observe" || raw === "propose" || raw === "scoped_dispatch" || raw === "full_crew") {
+    return { ok: true, value: raw };
+  }
+  return { ok: false, error: "不支持的领航员能力档位。" };
+}
+
+export function attenuateCapabilityTier(tier: CapabilityTier, cap: CapabilityTier): CapabilityTier {
+  return CAPABILITY_TIER_RANK[tier] <= CAPABILITY_TIER_RANK[cap] ? tier : cap;
+}
+
+export function effectiveCapabilityTierForOrigin(
+  tier: CapabilityTier,
+  triggerOrigin: TriggerOrigin,
+): CapabilityTier {
+  if (triggerOrigin === "auto") return "observe";
+  if (triggerOrigin === "im_inbound") return attenuateCapabilityTier(tier, "propose");
+  return tier;
+}
+
+export type NavigatorPluginToolPolicy =
+  | { readonly mode: "inherit" }
+  | { readonly mode: "none" }
+  | { readonly mode: "allowlist"; readonly tools: readonly string[] };
+
+export const DEFAULT_PLUGIN_TOOL_POLICY: NavigatorPluginToolPolicy = Object.freeze({
+  mode: "inherit",
+});
+
+const PLUGIN_TOOL_PATTERN = /^[a-z][a-z0-9_]*__(?:[a-z][a-z0-9_]*|\*)$/u;
+
+function sanitizePluginToolList(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (PLUGIN_TOOL_PATTERN.test(trimmed)) {
+        unique.add(trimmed);
+      }
+    }
+  }
+  return [...unique];
+}
+
+export function sanitizePluginToolPolicy(raw: unknown): NavigatorPluginToolPolicy {
+  if (!isRecord(raw)) return DEFAULT_PLUGIN_TOOL_POLICY;
+  if (raw.mode === "none") return { mode: "none" };
+  if (raw.mode === "allowlist") {
+    return { mode: "allowlist", tools: sanitizePluginToolList(raw.tools) };
+  }
+  return DEFAULT_PLUGIN_TOOL_POLICY;
+}
+
+export function parsePluginToolPolicyStrict(
+  raw: unknown,
+): { readonly ok: true; readonly value: NavigatorPluginToolPolicy } | { readonly ok: false; readonly error: string } {
+  if (!isRecord(raw)) {
+    return { ok: false, error: "无效的领航员插件工具授权配置。" };
+  }
+  if (raw.mode === "inherit" || raw.mode === "none") {
+    return { ok: true, value: { mode: raw.mode } };
+  }
+  if (raw.mode === "allowlist") {
+    if (
+      !Array.isArray(raw.tools) ||
+      raw.tools.some((item) => typeof item !== "string" || !PLUGIN_TOOL_PATTERN.test(item.trim()))
+    ) {
+      return { ok: false, error: "插件工具白名单格式无效。" };
+    }
+    return { ok: true, value: { mode: "allowlist", tools: sanitizePluginToolList(raw.tools) } };
+  }
+  return { ok: false, error: "不支持的插件工具授权模式。" };
+}
+
+export function isNavigatorPluginToolAllowed(input: {
+  readonly policy: NavigatorPluginToolPolicy;
+  readonly capabilityTier: CapabilityTier;
+  readonly triggerOrigin: TriggerOrigin;
+  readonly toolName: string;
+  readonly readOnly: boolean;
+}): boolean {
+  const effectiveTier = effectiveCapabilityTierForOrigin(input.capabilityTier, input.triggerOrigin);
+  if (effectiveTier === "observe" && !input.readOnly) {
+    return false;
+  }
+  if (input.policy.mode === "none") {
+    return false;
+  }
+  if (input.policy.mode === "inherit") {
+    return true;
+  }
+  for (const entry of input.policy.tools) {
+    if (entry === input.toolName) return true;
+    if (entry.endsWith("__*")) {
+      const prefix = entry.slice(0, -1);
+      if (input.toolName.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
 
 export interface AwarenessScope {
   readonly kind: "none" | "all_local" | "projects";
@@ -89,6 +212,42 @@ function sanitizeProjectIds(value: unknown): readonly string[] {
     }
   }
   return [...unique];
+}
+
+export function sanitizeDispatchProjectIds(value: unknown): readonly string[] {
+  return sanitizeProjectIds(value);
+}
+
+export function parseAwarenessScopeStrict(
+  raw: unknown,
+): { readonly ok: true; readonly value: AwarenessScope } | { readonly ok: false; readonly error: string } {
+  if (!isRecord(raw)) {
+    return { ok: false, error: "无效的状态感知范围配置。" };
+  }
+  if (raw.kind !== "none" && raw.kind !== "projects" && raw.kind !== "all_local") {
+    return { ok: false, error: "不支持的状态感知范围类型。" };
+  }
+  if (
+    raw.projectIds !== undefined &&
+    (!Array.isArray(raw.projectIds) ||
+      raw.projectIds.some((item) => typeof item !== "string" || item.trim().length === 0))
+  ) {
+    return { ok: false, error: "状态感知文件夹列表格式无效。" };
+  }
+  if (raw.kind !== "projects" && Array.isArray(raw.projectIds) && raw.projectIds.length > 0) {
+    return { ok: false, error: "非指定文件夹模式不可携带文件夹列表。" };
+  }
+  const projectIds = raw.kind === "projects" ? sanitizeProjectIds(raw.projectIds) : [];
+  return { ok: true, value: { kind: raw.kind, projectIds } };
+}
+
+export function parseDispatchProjectIdsStrict(
+  raw: unknown,
+): { readonly ok: true; readonly value: readonly string[] } | { readonly ok: false; readonly error: string } {
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+    return { ok: false, error: "项目派单白名单必须为字符串数组。" };
+  }
+  return { ok: true, value: sanitizeProjectIds(raw) };
 }
 
 export function sanitizeImDelegationPolicy(raw: unknown): ImDelegationPolicy {
@@ -164,14 +323,18 @@ export interface ThreadAccessTarget {
   readonly threadId: string;
   readonly projectId?: string | null;
   readonly isProtected: boolean;
+  readonly isLeaderDesktop?: boolean;
   readonly replyAudience: ReplyAudience;
   readonly leaderId?: string | null;
   readonly connectionId?: string | null;
   readonly chatId?: string | null;
+  readonly parentThreadId?: string | null;
+  readonly rootThreadId?: string | null;
 }
 
 export interface TurnExecutionContext {
   readonly source: "desktop" | "im";
+  readonly triggerOrigin?: TriggerOrigin;
   readonly leaderId?: string;
   readonly bindingId?: string | null;
   readonly bindingEpoch?: number | null;
@@ -200,6 +363,16 @@ export const hashArgs = (value: unknown): string => {
   return createHash("sha256").update(JSON.stringify(sort(value)) ?? "null").digest("hex");
 };
 
+export function resolveTriggerOrigin(
+  raw: unknown,
+  source: "desktop" | "im",
+): TriggerOrigin {
+  if (raw === "desktop_user" || raw === "im_inbound" || raw === "auto") {
+    return raw;
+  }
+  return source === "im" ? "im_inbound" : "desktop_user";
+}
+
 export function computePolicyDigest(context: Omit<TurnExecutionContext, "policyDigest">): string {
   return hashArgs({
     source: context.source,
@@ -219,6 +392,7 @@ export function computePolicyDigest(context: Omit<TurnExecutionContext, "policyD
 export function normalizeExecutionContext(
   context: Omit<TurnExecutionContext, "policyDigest"> & { readonly policyDigest?: string },
 ): TurnExecutionContext {
+  const triggerOrigin = resolveTriggerOrigin(context.triggerOrigin, context.source);
   const base = {
     source: context.source,
     leaderId: context.leaderId ?? DEFAULT_LEADER_ID,
@@ -234,12 +408,14 @@ export function normalizeExecutionContext(
   };
   return Object.freeze({
     ...base,
+    triggerOrigin,
     policyDigest: computePolicyDigest(base),
   });
 }
 
 export const desktopContext: TurnExecutionContext = normalizeExecutionContext({
   source: "desktop",
+  triggerOrigin: "desktop_user",
   leaderId: DEFAULT_LEADER_ID,
   bindingId: null,
   bindingEpoch: null,
@@ -261,10 +437,12 @@ const AUDIENCE_RANK: Readonly<Record<ReplyAudience, number>> = {
   local_only: 2,
 };
 
-/**
- * Delegated tasks and scheduled triggers may only inherit or narrow parent policy
- * (ADR-013 §2). They can never widen audience, source, workspace, or companion scope.
- */
+const TRIGGER_ORIGIN_RANK: Readonly<Record<TriggerOrigin, number>> = {
+  im_inbound: 0,
+  auto: 1,
+  desktop_user: 2,
+};
+
 export function narrowDelegatedPolicy(
   parent: TurnExecutionContext,
   requested?: Partial<TurnExecutionContext>,
@@ -276,6 +454,16 @@ export function narrowDelegatedPolicy(
       ? reqAudience
       : normalizedParent.replyAudience;
   const source = normalizedParent.source === "im" ? "im" : (requested?.source ?? normalizedParent.source);
+  const parentOrigin = resolveTriggerOrigin(normalizedParent.triggerOrigin, normalizedParent.source);
+  const reqOrigin = requested?.triggerOrigin ?? parentOrigin;
+  const triggerOrigin: TriggerOrigin =
+    parentOrigin === "auto" || reqOrigin === "auto"
+      ? "auto"
+      : source === "im"
+        ? "im_inbound"
+        : TRIGGER_ORIGIN_RANK[reqOrigin] <= TRIGGER_ORIGIN_RANK[parentOrigin]
+          ? reqOrigin
+          : parentOrigin;
   const senderRole =
     normalizedParent.senderRole !== "owner"
       ? normalizedParent.senderRole
@@ -295,6 +483,7 @@ export function narrowDelegatedPolicy(
     : (requestedWorkspace ?? normalizedParent.isolatedWorkspaceRoot);
   return normalizeExecutionContext({
     source,
+    triggerOrigin,
     leaderId: normalizedParent.leaderId ?? DEFAULT_LEADER_ID,
     bindingId: normalizedParent.bindingId ?? null,
     bindingEpoch: normalizedParent.bindingEpoch ?? null,
@@ -311,9 +500,6 @@ export function narrowDelegatedPolicy(
   });
 }
 
-/**
- * Forces a fresh Pi session whenever policy digests differ across runs on the same thread.
- */
 export function canReuseProviderSession(
   sessionPolicyDigest: string | null | undefined,
   nextPolicyDigest: string | null | undefined,
@@ -323,20 +509,17 @@ export function canReuseProviderSession(
   return a === b;
 }
 
-/**
- * Unified server access policy (ADR-013 §3): runs BEFORE querying, counting, paging,
- * or returning titles/blockers/snippets. Prevents guessed-ID and cross-group leaks.
- */
 export function evaluateThreadAccess(input: {
   readonly caller: TurnExecutionContext;
   readonly callerLeaderId?: string;
+  readonly callerThreadId?: string | null;
   readonly awarenessScope: AwarenessScope;
   readonly ownerDmDesktopGrants?: ReadonlySet<string>;
   readonly imPolicy?: ImDelegationPolicy;
   readonly target: ThreadAccessTarget;
   readonly action: ThreadAccessAction;
 }): { readonly allowed: boolean; readonly reason?: string } {
-  const { caller, awarenessScope, ownerDmDesktopGrants, imPolicy, target, action } = input;
+  const { caller, callerThreadId, awarenessScope, ownerDmDesktopGrants, imPolicy, target, action } = input;
   const callerLeaderId = input.callerLeaderId ?? caller.leaderId ?? DEFAULT_LEADER_ID;
   const targetLeaderId = target.leaderId ?? DEFAULT_LEADER_ID;
 
@@ -368,6 +551,9 @@ export function evaluateThreadAccess(input: {
       }
       return { allowed: true };
     }
+    if (target.isLeaderDesktop && targetLeaderId !== callerLeaderId) {
+      return { allowed: false, reason: "Owner DM cannot access another Leader's or unresolved desktop thread." };
+    }
     const sanitizedPolicy = imPolicy ? sanitizeImDelegationPolicy(imPolicy) : undefined;
     if (sanitizedPolicy?.ownerDm.delegationMode === "deny") {
       return { allowed: false, reason: "Owner DM cross-thread access is disabled by this Navigator's policy." };
@@ -387,12 +573,27 @@ export function evaluateThreadAccess(input: {
     return { allowed: true };
   }
 
-  // 3. Desktop local_only Owner: own Leader remote threads + authorized local awareness scope.
   if (caller.source === "desktop" && caller.senderRole === "owner") {
+    if (callerThreadId && target.threadId === callerThreadId) {
+      return { allowed: true };
+    }
     if (target.isProtected) {
       if (targetLeaderId !== callerLeaderId) {
         return { allowed: false, reason: "Thread belongs to a different Leader." };
       }
+      return { allowed: true };
+    }
+    if (target.isLeaderDesktop === true || isLeaderDesktopThread(target.threadId)) {
+      const desktopOwnerId = target.leaderId ?? extractLeaderIdFromDesktopThread(target.threadId);
+      if (desktopOwnerId !== callerLeaderId) {
+        return { allowed: false, reason: "Thread belongs to a different Navigator." };
+      }
+      return { allowed: true };
+    }
+    if (
+      callerThreadId &&
+      (target.parentThreadId === callerThreadId || target.rootThreadId === callerThreadId)
+    ) {
       return { allowed: true };
     }
     if (awarenessScope.kind === "all_local") return { allowed: true };
@@ -429,6 +630,20 @@ export const imError = (cause: unknown) => {
 
 export const localForkThreadId = (commandId: string) => "xtwork-local-" + hashArgs(commandId).slice(0, 32);
 export const isImThread = (threadId: string) => threadId.startsWith("xtwork-im-");
+export const isLeaderDesktopThread = (threadId: string | undefined): boolean =>
+  typeof threadId === "string" && threadId.startsWith("xtwork-leader-");
+export const isCrewThreadId = (threadId: string | undefined): boolean =>
+  typeof threadId === "string" && threadId.startsWith("xtwork-crew-");
+export const isNavigatorScopedThread = (threadId: string | undefined): boolean =>
+  isLeaderDesktopThread(threadId) || isCrewThreadId(threadId);
+
+const LEADER_DESKTOP_THREAD_PATTERN = /^xtwork-leader-(.+)-[0-9a-f]{8}$/iu;
+
+export function extractLeaderIdFromDesktopThread(threadId: string | undefined): string | null {
+  if (!threadId) return null;
+  const match = LEADER_DESKTOP_THREAD_PATTERN.exec(threadId);
+  return match?.[1] ?? null;
+}
 
 export function untrustedEnvelope(value: unknown, context: TurnExecutionContext) {
   const data = JSON.stringify(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -463,6 +678,50 @@ export async function scopedPath(root: string, input: string): Promise<string> {
   const [canonicalRoot, canonicalTarget] = await Promise.all([realpath(root), realLocation(target)]);
   if (!inside(canonicalRoot, canonicalTarget)) throw new Error("Path is outside the allowed directory.");
   return canonicalTarget;
+}
+
+export async function scopedNoSymlinkPath(root: string, input: string): Promise<string> {
+  const absRoot = resolve(root);
+  const absTarget = resolve(absRoot, input);
+  if (!inside(absRoot, absTarget)) throw new Error("Path is outside the allowed directory.");
+  let canonicalRoot = absRoot;
+  try {
+    const rootStat = await lstat(absRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error("Path is outside the allowed directory.");
+    }
+    canonicalRoot = await realpath(absRoot);
+  } catch (error) {
+    if (!isRecord(error) || error.code !== "ENOENT") throw error;
+    canonicalRoot = await realLocation(absRoot);
+  }
+  const rel = relative(absRoot, absTarget);
+  const segments = rel ? rel.split(sep).filter((seg) => seg.length > 0 && seg !== ".") : [];
+  let currentRaw = absRoot;
+  for (const seg of segments) {
+    if (seg === "..") throw new Error("Path is outside the allowed directory.");
+    currentRaw = resolve(currentRaw, seg);
+    try {
+      const stat = await lstat(currentRaw);
+      if (stat.isSymbolicLink()) {
+        throw new Error("Path is outside the allowed directory.");
+      }
+      const realCurrent = await realpath(currentRaw);
+      if (!inside(canonicalRoot, realCurrent)) {
+        throw new Error("Path is outside the allowed directory.");
+      }
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") {
+        break;
+      }
+      throw error;
+    }
+  }
+  const finalTarget = resolve(canonicalRoot, ...segments);
+  if (!inside(canonicalRoot, finalTarget)) {
+    throw new Error("Path is outside the allowed directory.");
+  }
+  return finalTarget;
 }
 
 export async function nativeNeedsApproval(context: TurnExecutionContext, name: string, args: unknown) {
@@ -505,7 +764,6 @@ export interface ApprovalRequest {
   readonly targetScope?: CompanionScope;
   readonly targetChatId?: string;
   readonly targetChatName?: string;
-  /** Complete immutable snapshot content for snapshot-bound approvals (S9: never truncated). */
   readonly contentSnapshot?: string;
   readonly contentPreview?: string;
 }
@@ -528,7 +786,6 @@ export class ImApprovals {
     readonly finish: (approved: boolean) => void;
   }>();
 
-  /** Full approval payloads including raw tool args — strictly for verified desktop Owner views. */
   list(): ApprovalRequest[] {
     return [...this.pending.values()].map(({ request }) => request);
   }
@@ -544,10 +801,6 @@ export class ImApprovals {
     return false;
   }
 
-  /**
-   * Scoped status-only summary for `status_read` callers (ADR-013 §3):
-   * exposes ONLY counts per authorized thread — NEVER raw tool `details` or previews.
-   */
   listStatusSummary(allowedThreadIds?: ReadonlySet<string>): ApprovalStatusSummary {
     const counts: Record<string, number> = {};
     let totalCount = 0;
@@ -566,7 +819,6 @@ export class ImApprovals {
   decide(id: string, approved: boolean, verify: ApprovalDecisionVerify): boolean {
     const entry = this.pending.get(id);
     if (!entry) return false;
-    // S8: Verification is strictly mandatory at the decision boundary.
     if (!verify || !verify.desktopOwnerVerified) return false;
     if (!verify.expectedRunId || entry.request.turnId !== verify.expectedRunId) return false;
     if (!verify.expectedAudience || entry.request.replyAudience !== verify.expectedAudience) return false;

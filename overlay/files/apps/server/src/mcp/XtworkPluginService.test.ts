@@ -554,3 +554,93 @@ it.effect("streams plugin events over SSE", () =>
     expect(collected).toContain("event: plugin.snapshotChanged");
   }).pipe(Effect.scoped),
 );
+
+it.effect("enforces desktop-bootstrap on approvals GET, rejects threadId mismatch with 409, and strips plugin.approvalChanged for non-desktop SSE clients", () =>
+  Effect.gen(function* () {
+    const approvals = new XtworkPluginApprovals();
+    const events = new XtworkPluginEvents();
+    const pendingPromise = approvals.require({
+      pluginId: "obsidian",
+      threadId: "thread-target-1",
+      runId: "run-1",
+      toolName: "obsidian__write",
+      input: { path: "note.md" },
+    });
+    const [pending] = approvals.list();
+    expect(pending).toBeDefined();
+
+    const mobileHandler = yield* makeHandler({
+      host: {},
+      approvals,
+      events,
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      subject: "mobile-device-1",
+    });
+
+    const mobileApprovals = yield* Effect.promise(() =>
+      mobileHandler.handler(
+        new Request("http://t3.test/api/xtwork/plugins/approvals", {
+          headers: { authorization: "Bearer token" },
+        }),
+      ),
+    );
+    expect(mobileApprovals.status).toBe(403);
+
+    const sseRes = yield* Effect.promise(() =>
+      mobileHandler.handler(
+        new Request("http://t3.test/api/xtwork/plugins/events", {
+          headers: { authorization: "Bearer token" },
+        }),
+      ),
+    );
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    yield* Effect.promise(() => reader.read());
+    events.emit({
+      event: "plugin.approvalChanged",
+      data: { approvals: [pending] },
+    });
+    events.emit({
+      event: "plugin.notify",
+      data: { pluginId: "todo", id: "n2", title: "Visible", body: "Safe" },
+    });
+    let sseBody = "";
+    for (let i = 0; i < 6 && !sseBody.includes("plugin.notify"); i += 1) {
+      const chunk = yield* Effect.promise(() => reader.read());
+      if (chunk.done) break;
+      sseBody += decoder.decode(chunk.value, { stream: true });
+    }
+    yield* Effect.promise(() => reader.cancel());
+    expect(sseBody).not.toContain("plugin.approvalChanged");
+    expect(sseBody).toContain("plugin.notify");
+
+    const desktopHandler = yield* makeHandler({
+      host: {},
+      approvals,
+      events,
+    });
+    const wrongThreadRes = yield* Effect.promise(() =>
+      desktopHandler.handler(
+        new Request(`http://t3.test/api/xtwork/plugins/approvals/${pending!.id}/decide`, {
+          method: "POST",
+          headers: { authorization: "Bearer token", "content-type": "application/json" },
+          body: JSON.stringify({ approved: true, threadId: "thread-wrong-2" }),
+        }),
+      ),
+    );
+    expect(wrongThreadRes.status).toBe(409);
+
+    const rightThreadRes = yield* Effect.promise(() =>
+      desktopHandler.handler(
+        new Request(`http://t3.test/api/xtwork/plugins/approvals/${pending!.id}/decide`, {
+          method: "POST",
+          headers: { authorization: "Bearer token", "content-type": "application/json" },
+          body: JSON.stringify({ approved: true, threadId: "thread-target-1" }),
+        }),
+      ),
+    );
+    expect(rightThreadRes.status).toBe(200);
+    yield* Effect.promise(() => pendingPromise);
+  }).pipe(Effect.scoped),
+);

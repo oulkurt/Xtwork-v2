@@ -5,14 +5,29 @@ import { randomUUID } from "node:crypto";
 import {
   DEFAULT_IM_DELEGATION_POLICY,
   DEFAULT_LEADER_ID,
+  DEFAULT_PLUGIN_TOOL_POLICY,
   LEADER_ARCHIVED_ERROR,
   LEADER_PAUSED_ERROR,
+  desktopContext,
+  extractLeaderIdFromDesktopThread,
   imError,
+  isCrewThreadId,
   isImThread,
+  isLeaderDesktopThread,
+  isNavigatorScopedThread,
   normalizeExecutionContext,
+  parseAwarenessScopeStrict,
+  protectedExecution,
+  resolveTriggerOrigin,
+  sanitizeCapabilityTier,
+  sanitizeDispatchProjectIds,
   sanitizeImDelegationPolicy,
+  sanitizePluginToolPolicy,
   type AwarenessScope,
+  type CapabilityTier,
   type ImDelegationPolicy,
+  type NavigatorPluginToolPolicy,
+  type TriggerOrigin,
   type TurnExecutionContext,
 } from "./XtworkImSecurity.ts";
 import { validateLeaderId } from "./XtworkImMemory.ts";
@@ -29,6 +44,10 @@ export interface LeaderRecord {
   readonly pauseVersion: number;
   readonly pinnedThreadId: string | null;
   readonly awarenessScope: AwarenessScope;
+  readonly dispatchProjectIds: readonly string[];
+  readonly capabilityTier: CapabilityTier;
+  readonly pluginToolPolicy: NavigatorPluginToolPolicy;
+  readonly templateId: string | null;
   readonly ownerDmDesktopGrants: readonly string[];
   readonly imPolicy: ImDelegationPolicy;
   readonly createdAt: number;
@@ -54,6 +73,7 @@ export interface PersistedRunPolicy {
   readonly commandId: string;
   readonly threadId: string;
   readonly policyDigest: string;
+  readonly triggerOrigin: TriggerOrigin;
   readonly context: TurnExecutionContext;
   readonly createdAt: number;
 }
@@ -62,7 +82,6 @@ export interface ProviderPolicyState {
   readonly protected: boolean;
   readonly policyDigest: string | null;
   readonly failClosed: boolean;
-  /** True when this exact run's policy digest differs from the immediately prior bound run on the same thread (S2). */
   readonly policyChanged: boolean;
 }
 
@@ -76,6 +95,10 @@ type LeaderRow = {
   readonly pauseVersion: number;
   readonly pinnedThreadId: string | null;
   readonly awarenessScopeJson: string;
+  readonly dispatchProjectIdsJson?: string | null;
+  readonly capabilityTier?: string | null;
+  readonly pluginToolPolicyJson?: string | null;
+  readonly templateId?: string | null;
   readonly ownerDmGrantsJson: string;
   readonly imPolicyJson?: string | null;
   readonly createdAt: number;
@@ -102,6 +125,7 @@ type PolicyRow = {
   readonly threadId: string;
   readonly policyDigest: string;
   readonly policyJson: string;
+  readonly triggerOrigin?: string | null;
   readonly pauseGeneration?: number | null;
   readonly createdAt: number;
 };
@@ -133,25 +157,41 @@ export function sanitizeBindingPlatform(raw: unknown): string | null {
   return null;
 }
 
-const DEFAULT_AWARENESS_SCOPE: AwarenessScope = Object.freeze({
+const DEFAULT_NEW_LEADER_AWARENESS_SCOPE: AwarenessScope = Object.freeze({
+  kind: "none",
+  projectIds: [],
+});
+
+const DEFAULT_CHIEF_OF_STAFF_AWARENESS_SCOPE: AwarenessScope = Object.freeze({
   kind: "all_local",
   projectIds: [],
 });
 
 function parseAwarenessScope(raw: string | undefined): AwarenessScope {
-  if (!raw) return DEFAULT_AWARENESS_SCOPE;
+  if (!raw) return DEFAULT_NEW_LEADER_AWARENESS_SCOPE;
   try {
-    const parsed = JSON.parse(raw) as { kind?: unknown; projectIds?: unknown };
-    const kind =
-      parsed.kind === "none" || parsed.kind === "projects" || parsed.kind === "all_local"
-        ? parsed.kind
-        : "all_local";
-    const projectIds = Array.isArray(parsed.projectIds)
-      ? parsed.projectIds.filter((item): item is string => typeof item === "string" && item.length > 0)
-      : [];
-    return { kind, projectIds };
+    const strict = parseAwarenessScopeStrict(JSON.parse(raw));
+    return strict.ok ? strict.value : DEFAULT_NEW_LEADER_AWARENESS_SCOPE;
   } catch {
-    return DEFAULT_AWARENESS_SCOPE;
+    return DEFAULT_NEW_LEADER_AWARENESS_SCOPE;
+  }
+}
+
+function parseDispatchProjectIds(raw: string | null | undefined): readonly string[] {
+  if (!raw) return [];
+  try {
+    return sanitizeDispatchProjectIds(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+function parsePluginToolPolicy(raw: string | null | undefined): NavigatorPluginToolPolicy {
+  if (!raw) return DEFAULT_PLUGIN_TOOL_POLICY;
+  try {
+    return sanitizePluginToolPolicy(JSON.parse(raw));
+  } catch {
+    return DEFAULT_PLUGIN_TOOL_POLICY;
   }
 }
 
@@ -177,6 +217,7 @@ function parseImPolicy(raw: string | null | undefined): ImDelegationPolicy {
 function rowToLeader(row: LeaderRow): LeaderRecord {
   const status: LeaderStatus =
     row.status === "paused" || row.status === "archived" ? row.status : "active";
+  const defaultTier: CapabilityTier = row.id === DEFAULT_LEADER_ID ? "scoped_dispatch" : "propose";
   return {
     id: row.id,
     name: row.name,
@@ -187,6 +228,10 @@ function rowToLeader(row: LeaderRow): LeaderRecord {
     pauseVersion: Number(row.pauseVersion ?? 0),
     pinnedThreadId: row.pinnedThreadId,
     awarenessScope: parseAwarenessScope(row.awarenessScopeJson),
+    dispatchProjectIds: parseDispatchProjectIds(row.dispatchProjectIdsJson),
+    capabilityTier: sanitizeCapabilityTier(row.capabilityTier, defaultTier),
+    pluginToolPolicy: parsePluginToolPolicy(row.pluginToolPolicyJson),
+    templateId: typeof row.templateId === "string" && row.templateId.length > 0 ? row.templateId : null,
     ownerDmDesktopGrants: parseGrants(row.ownerDmGrantsJson),
     imPolicy: parseImPolicy(row.imPolicyJson),
     createdAt: Number(row.createdAt),
@@ -210,20 +255,63 @@ function rowToBinding(row: BindingRow): LeaderBindingRecord {
 }
 
 function rowToPolicy(row: PolicyRow): PersistedRunPolicy {
+  const parsed = JSON.parse(row.policyJson) as TurnExecutionContext;
+  const triggerOrigin = resolveTriggerOrigin(row.triggerOrigin ?? parsed.triggerOrigin, parsed.source);
+  const context = normalizeExecutionContext({ ...parsed, triggerOrigin });
   return {
     policyId: row.policyId,
     runId: row.runId,
     commandId: row.commandId,
     threadId: row.threadId,
     policyDigest: row.policyDigest,
-    context: normalizeExecutionContext(JSON.parse(row.policyJson) as TurnExecutionContext),
+    triggerOrigin,
+    context,
     createdAt: Number(row.createdAt),
   };
 }
 
 function parseProtectedContextSafe(json: string): TurnExecutionContext | undefined {
   try {
-    return normalizeExecutionContext(JSON.parse(json) as TurnExecutionContext);
+    const raw: unknown = JSON.parse(json);
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      return undefined;
+    }
+    const record = raw as Record<string, unknown>;
+    if (record.source !== "desktop" && record.source !== "im") {
+      return undefined;
+    }
+    if (
+      record.replyAudience !== "local_only" &&
+      record.replyAudience !== "owner_dm" &&
+      record.replyAudience !== "group"
+    ) {
+      return undefined;
+    }
+    if (record.chatKind !== "dm" && record.chatKind !== "group" && record.chatKind !== "thread") {
+      return undefined;
+    }
+    if (record.senderRole !== "owner" && record.senderRole !== "member" && record.senderRole !== "bot") {
+      return undefined;
+    }
+    if (
+      typeof record.companionScope !== "string" ||
+      (record.companionScope !== "private" && !record.companionScope.startsWith("group:"))
+    ) {
+      return undefined;
+    }
+    if (record.connectionId !== null && typeof record.connectionId !== "string") {
+      return undefined;
+    }
+    if (record.chatId !== null && typeof record.chatId !== "string") {
+      return undefined;
+    }
+    if (record.isolatedWorkspaceRoot !== null && typeof record.isolatedWorkspaceRoot !== "string") {
+      return undefined;
+    }
+    if (typeof record.leaderId !== "string" || record.leaderId.trim().length === 0) {
+      return undefined;
+    }
+    return normalizeExecutionContext(record as unknown as TurnExecutionContext);
   } catch {
     return undefined;
   }
@@ -241,6 +329,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   const defaultImPolicyJson = JSON.stringify(DEFAULT_IM_DELEGATION_POLICY);
+  const defaultPluginPolicyJson = JSON.stringify(DEFAULT_PLUGIN_TOOL_POLICY);
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leaders (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -250,7 +339,11 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     pause_generation INTEGER NOT NULL DEFAULT 0,
     pause_version INTEGER NOT NULL DEFAULT 0,
     pinned_thread_id TEXT,
-    awareness_scope_json TEXT NOT NULL DEFAULT '{"kind":"all_local","projectIds":[]}',
+    awareness_scope_json TEXT NOT NULL DEFAULT '{"kind":"none","projectIds":[]}',
+    dispatch_project_ids_json TEXT NOT NULL DEFAULT '[]',
+    capability_tier TEXT NOT NULL DEFAULT 'propose',
+    plugin_tool_policy_json TEXT NOT NULL DEFAULT '{"mode":"inherit"}',
+    template_id TEXT,
     owner_dm_grants_json TEXT NOT NULL DEFAULT '[]',
     im_policy_json TEXT NOT NULL DEFAULT '{"ownerDm":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]},"group":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]}}',
     created_at INTEGER NOT NULL,
@@ -271,6 +364,19 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   }
   if (!leaderCols.some((c) => c.name === "im_policy_json")) {
     yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN im_policy_json TEXT NOT NULL DEFAULT '{"ownerDm":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]},"group":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]}}'`;
+  }
+  if (!leaderCols.some((c) => c.name === "dispatch_project_ids_json")) {
+    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN dispatch_project_ids_json TEXT NOT NULL DEFAULT '[]'`;
+  }
+  if (!leaderCols.some((c) => c.name === "capability_tier")) {
+    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN capability_tier TEXT NOT NULL DEFAULT 'propose'`;
+    yield* sql`UPDATE xtwork_leaders SET capability_tier = 'scoped_dispatch' WHERE id = ${DEFAULT_LEADER_ID}`;
+  }
+  if (!leaderCols.some((c) => c.name === "plugin_tool_policy_json")) {
+    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN plugin_tool_policy_json TEXT NOT NULL DEFAULT '{"mode":"inherit"}'`;
+  }
+  if (!leaderCols.some((c) => c.name === "template_id")) {
+    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN template_id TEXT`;
   }
 
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_bindings (
@@ -297,8 +403,6 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   }
   yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_bindings_conn
     ON xtwork_leader_bindings(connection_id, active)`;
-  // Ensure at most one active binding and unique (connection_id, epoch) exist before creating unique indexes
-  // (deduplicates any pre-fix race rows so store initialization never fails on upgrade).
   yield* sql`UPDATE xtwork_leader_bindings
     SET active = 0, unbound_at = COALESCE(unbound_at, ${Date.now()})
     WHERE active = 1
@@ -337,12 +441,22 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     thread_id TEXT NOT NULL,
     policy_digest TEXT NOT NULL,
     policy_json TEXT NOT NULL,
+    trigger_origin TEXT NOT NULL DEFAULT 'auto',
     pause_generation INTEGER,
     created_at INTEGER NOT NULL
   )`;
   const policyCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_run_policies)`;
   if (!policyCols.some((c) => c.name === "pause_generation")) {
     yield* sql`ALTER TABLE xtwork_run_policies ADD COLUMN pause_generation INTEGER`;
+  }
+  if (!policyCols.some((c) => c.name === "trigger_origin")) {
+    yield* sql`ALTER TABLE xtwork_run_policies ADD COLUMN trigger_origin TEXT NOT NULL DEFAULT 'auto'`;
+    yield* sql`UPDATE xtwork_run_policies
+      SET trigger_origin = CASE
+        WHEN json_extract(policy_json, '$.source') = 'im' THEN 'im_inbound'
+        WHEN json_extract(policy_json, '$.source') = 'desktop' THEN 'desktop_user'
+        ELSE 'auto'
+      END`;
   }
   yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_run_policies_thread
     ON xtwork_run_policies(thread_id, created_at DESC)`;
@@ -357,8 +471,6 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     created_at INTEGER NOT NULL
   )`;
 
-  // S2: Track the exact policy digest recorded for each native provider conversation
-  // so cancelled/queued intermediate runs can never mask a digest mismatch on resume!
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_native_session_policies (
     thread_id TEXT NOT NULL,
     native_thread_id TEXT NOT NULL,
@@ -367,7 +479,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     PRIMARY KEY (thread_id, native_thread_id)
   )`;
 
-  // Synchronous mirrors kept in lockstep with SQLite for fail-closed policy hooks.
+  const protectedThreadIds = new Set<string>();
   const protectedThreads = new Map<string, TurnExecutionContext>();
   const latestPolicyByThread = new Map<string, PersistedRunPolicy>();
   const policyByRunId = new Map<string, PersistedRunPolicy>();
@@ -385,6 +497,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     FROM xtwork_protected_threads
   `;
   for (const row of existingProtected) {
+    protectedThreadIds.add(row.threadId);
     const parsed = parseProtectedContextSafe(row.policyJson);
     if (parsed !== undefined) {
       protectedThreads.set(row.threadId, parsed);
@@ -394,7 +507,8 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   const existingPolicies = yield* sql<PolicyRow>`
     SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
       thread_id AS "threadId", policy_digest AS "policyDigest",
-      policy_json AS "policyJson", pause_generation AS "pauseGeneration", created_at AS "createdAt"
+      policy_json AS "policyJson", trigger_origin AS "triggerOrigin",
+      pause_generation AS "pauseGeneration", created_at AS "createdAt"
     FROM xtwork_run_policies
     ORDER BY created_at ASC
   `;
@@ -426,7 +540,12 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       SELECT id, name, avatar, role, status, pause_generation AS "pauseGeneration",
         pause_version AS "pauseVersion",
         pinned_thread_id AS "pinnedThreadId",
-        awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
+        awareness_scope_json AS "awarenessScopeJson",
+        dispatch_project_ids_json AS "dispatchProjectIdsJson",
+        capability_tier AS "capabilityTier",
+        plugin_tool_policy_json AS "pluginToolPolicyJson",
+        template_id AS "templateId",
+        owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
       FROM xtwork_leaders WHERE id = ${id}
@@ -437,13 +556,14 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     if (existing) return existing;
     const now = Date.now();
     yield* sql`INSERT OR IGNORE INTO xtwork_leaders (
-      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, dispatch_project_ids_json, capability_tier, plugin_tool_policy_json, template_id, owner_dm_grants_json, im_policy_json, created_at, updated_at
     ) VALUES (
       ${DEFAULT_LEADER_ID}, ${"小瞳"}, ${"瞳"}, ${""}, ${"active"}, ${null},
-      ${JSON.stringify(DEFAULT_AWARENESS_SCOPE)}, ${"[]"}, ${defaultImPolicyJson}, ${now}, ${now}
+      ${JSON.stringify(DEFAULT_CHIEF_OF_STAFF_AWARENESS_SCOPE)}, ${"[]"}, ${"scoped_dispatch"}, ${defaultPluginPolicyJson}, ${"chief_of_staff"}, ${"[]"}, ${defaultImPolicyJson}, ${now}, ${now}
     )`;
     const created = (yield* getLeader(DEFAULT_LEADER_ID))!;
     imPolicyByLeader.set(created.id, created.imPolicy);
+    leaderCacheById.set(created.id, created);
     return created;
   });
 
@@ -452,7 +572,12 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     SELECT id, name, avatar, role, status, pause_generation AS "pauseGeneration",
       pause_version AS "pauseVersion",
       pinned_thread_id AS "pinnedThreadId",
-      awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
+      awareness_scope_json AS "awarenessScopeJson",
+      dispatch_project_ids_json AS "dispatchProjectIdsJson",
+      capability_tier AS "capabilityTier",
+      plugin_tool_policy_json AS "pluginToolPolicyJson",
+      template_id AS "templateId",
+      owner_dm_grants_json AS "ownerDmGrantsJson",
       im_policy_json AS "imPolicyJson",
       created_at AS "createdAt", updated_at AS "updatedAt"
     FROM xtwork_leaders
@@ -467,13 +592,39 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   const getImPolicySync = (leaderId: string): ImDelegationPolicy =>
     imPolicyByLeader.get(leaderId) ?? DEFAULT_IM_DELEGATION_POLICY;
   const getLeaderSync = (leaderId: string): LeaderRecord | undefined => leaderCacheById.get(leaderId);
+  const findLeaderByIdSync = (leaderId: string): LeaderRecord | undefined => leaderCacheById.get(leaderId);
+  const findLeaderByDesktopThreadSync = (threadId: string): LeaderRecord | undefined => {
+    for (const leader of leaderCacheById.values()) {
+      if (leader.pinnedThreadId !== null && leader.pinnedThreadId === threadId) {
+        return leader;
+      }
+    }
+    return undefined;
+  };
+  const findActivePinnedLeaderByDesktopThreadSync = (threadId: string): LeaderRecord | undefined => {
+    for (const leader of leaderCacheById.values()) {
+      if (
+        leader.status === "active" &&
+        leader.pinnedThreadId !== null &&
+        leader.pinnedThreadId === threadId
+      ) {
+        return leader;
+      }
+    }
+    return undefined;
+  };
 
   const listLeaders = () =>
     sql<LeaderRow>`
       SELECT id, name, avatar, role, status, pause_generation AS "pauseGeneration",
         pause_version AS "pauseVersion",
         pinned_thread_id AS "pinnedThreadId",
-        awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
+        awareness_scope_json AS "awarenessScopeJson",
+        dispatch_project_ids_json AS "dispatchProjectIdsJson",
+        capability_tier AS "capabilityTier",
+        plugin_tool_policy_json AS "pluginToolPolicyJson",
+        template_id AS "templateId",
+        owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
       FROM xtwork_leaders
@@ -481,32 +632,48 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       ORDER BY CASE WHEN id = ${DEFAULT_LEADER_ID} THEN 0 ELSE 1 END, created_at ASC
     `.pipe(Effect.map((rows) => rows.map(rowToLeader)));
 
-  const createLeader = Effect.fnUntraced(function* (input: {
-    readonly id?: string;
-    readonly name: string;
-    readonly avatar?: string;
-    readonly role?: string;
-    readonly awarenessScope?: AwarenessScope;
-    readonly imPolicy?: unknown;
-  }) {
+  const createLeader = Effect.fnUntraced(function* (
+    input: {
+      readonly id?: string;
+      readonly name: string;
+      readonly avatar?: string;
+      readonly role?: string;
+      readonly awarenessScope?: AwarenessScope;
+      readonly dispatchProjectIds?: readonly string[];
+      readonly capabilityTier?: CapabilityTier;
+      readonly pluginToolPolicy?: NavigatorPluginToolPolicy;
+      readonly templateId?: string | null;
+      readonly imPolicy?: unknown;
+    },
+    options?: { readonly skipCacheUpdate?: boolean },
+  ) {
     const id = validateLeaderId(input.id ?? `leader-${randomUUID().slice(0, 8)}`);
     const name = input.name.trim() || "新领航员";
     const sanitizedAvatar = input.avatar !== undefined ? sanitizeLeaderAvatar(input.avatar) : "";
     const avatar = sanitizedAvatar || sanitizeLeaderAvatar(Array.from(name)[0] || "航");
     const role = input.role ?? "";
-    const scope = input.awarenessScope ?? DEFAULT_AWARENESS_SCOPE;
+    const scope = input.awarenessScope ?? DEFAULT_NEW_LEADER_AWARENESS_SCOPE;
+    const dispatchProjectIds = sanitizeDispatchProjectIds(input.dispatchProjectIds);
+    const capabilityTier = sanitizeCapabilityTier(input.capabilityTier, "propose");
+    const pluginToolPolicy = sanitizePluginToolPolicy(input.pluginToolPolicy);
+    const templateId =
+      typeof input.templateId === "string" && input.templateId.trim().length > 0
+        ? input.templateId.trim()
+        : null;
     const imPolicy = sanitizeImDelegationPolicy(input.imPolicy);
     const now = Date.now();
     yield* sql`INSERT INTO xtwork_leaders (
-      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, dispatch_project_ids_json, capability_tier, plugin_tool_policy_json, template_id, owner_dm_grants_json, im_policy_json, created_at, updated_at
     ) VALUES (
       ${id}, ${name}, ${avatar}, ${role}, ${"active"}, ${null},
-      ${JSON.stringify(scope)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
+      ${JSON.stringify(scope)}, ${JSON.stringify(dispatchProjectIds)}, ${capabilityTier}, ${JSON.stringify(pluginToolPolicy)}, ${templateId}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
     )`;
-    pauseGenerationByLeader.set(id, 0);
-    imPolicyByLeader.set(id, imPolicy);
     const created = (yield* getLeader(id))!;
-    leaderCacheById.set(created.id, created);
+    if (!options?.skipCacheUpdate) {
+      pauseGenerationByLeader.set(id, 0);
+      imPolicyByLeader.set(id, imPolicy);
+      leaderCacheById.set(created.id, created);
+    }
     return created;
   });
 
@@ -519,9 +686,14 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       readonly status: LeaderStatus;
       readonly pinnedThreadId: string | null;
       readonly awarenessScope: AwarenessScope;
+      readonly dispatchProjectIds: readonly string[];
+      readonly capabilityTier: CapabilityTier;
+      readonly pluginToolPolicy: NavigatorPluginToolPolicy;
+      readonly templateId: string | null;
       readonly ownerDmDesktopGrants: readonly string[];
       readonly imPolicy: ImDelegationPolicy;
     }>,
+    options?: { readonly skipCacheUpdate?: boolean },
   ) {
     const trimmedName = patch.name !== undefined ? patch.name.trim() : "";
     const updateName = trimmedName.length > 0 ? 1 : 0;
@@ -535,6 +707,20 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const advancePauseVersion = patch.status === "paused" || patch.status === "active" ? 1 : 0;
     const updatePinned = patch.pinnedThreadId !== undefined ? 1 : 0;
     const updateScope = patch.awarenessScope !== undefined ? 1 : 0;
+    const updateDispatchProjects = patch.dispatchProjectIds !== undefined ? 1 : 0;
+    const sanitizedDispatchProjectsJson =
+      updateDispatchProjects === 1 ? JSON.stringify(sanitizeDispatchProjectIds(patch.dispatchProjectIds)) : "[]";
+    const updateCapabilityTier = patch.capabilityTier !== undefined ? 1 : 0;
+    const sanitizedCapabilityTier =
+      updateCapabilityTier === 1 ? sanitizeCapabilityTier(patch.capabilityTier, "propose") : "propose";
+    const updatePluginToolPolicy = patch.pluginToolPolicy !== undefined ? 1 : 0;
+    const sanitizedPluginToolPolicyJson =
+      updatePluginToolPolicy === 1 ? JSON.stringify(sanitizePluginToolPolicy(patch.pluginToolPolicy)) : defaultPluginPolicyJson;
+    const updateTemplateId = patch.templateId !== undefined ? 1 : 0;
+    const sanitizedTemplateId =
+      updateTemplateId === 1 && typeof patch.templateId === "string" && patch.templateId.trim().length > 0
+        ? patch.templateId.trim()
+        : null;
     const updateGrants = patch.ownerDmDesktopGrants !== undefined ? 1 : 0;
     const updateImPolicy = patch.imPolicy !== undefined ? 1 : 0;
     const sanitizedImPolicyJson =
@@ -556,7 +742,11 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         pause_generation = pause_generation + ${advancePauseGeneration},
         pause_version = pause_version + ${advancePauseVersion},
         pinned_thread_id = CASE WHEN ${updatePinned} = 1 THEN ${patch.pinnedThreadId ?? null} ELSE pinned_thread_id END,
-        awareness_scope_json = CASE WHEN ${updateScope} = 1 THEN ${JSON.stringify(patch.awarenessScope ?? DEFAULT_AWARENESS_SCOPE)} ELSE awareness_scope_json END,
+        awareness_scope_json = CASE WHEN ${updateScope} = 1 THEN ${JSON.stringify(patch.awarenessScope ?? DEFAULT_NEW_LEADER_AWARENESS_SCOPE)} ELSE awareness_scope_json END,
+        dispatch_project_ids_json = CASE WHEN ${updateDispatchProjects} = 1 THEN ${sanitizedDispatchProjectsJson} ELSE dispatch_project_ids_json END,
+        capability_tier = CASE WHEN ${updateCapabilityTier} = 1 THEN ${sanitizedCapabilityTier} ELSE capability_tier END,
+        plugin_tool_policy_json = CASE WHEN ${updatePluginToolPolicy} = 1 THEN ${sanitizedPluginToolPolicyJson} ELSE plugin_tool_policy_json END,
+        template_id = CASE WHEN ${updateTemplateId} = 1 THEN ${sanitizedTemplateId} ELSE template_id END,
         owner_dm_grants_json = CASE WHEN ${updateGrants} = 1 THEN ${JSON.stringify(patch.ownerDmDesktopGrants ?? [])} ELSE owner_dm_grants_json END,
         im_policy_json = CASE WHEN ${updateImPolicy} = 1 THEN ${sanitizedImPolicyJson} ELSE im_policy_json END,
         updated_at = ${now}
@@ -564,12 +754,17 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       RETURNING id, name, avatar, role, status, pause_generation AS "pauseGeneration",
         pause_version AS "pauseVersion",
         pinned_thread_id AS "pinnedThreadId",
-        awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
+        awareness_scope_json AS "awarenessScopeJson",
+        dispatch_project_ids_json AS "dispatchProjectIdsJson",
+        capability_tier AS "capabilityTier",
+        plugin_tool_policy_json AS "pluginToolPolicyJson",
+        template_id AS "templateId",
+        owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
     `;
     const updated = row ? rowToLeader(row) : undefined;
-    if (updated) {
+    if (updated && !options?.skipCacheUpdate) {
       pauseGenerationByLeader.set(
         updated.id,
         Math.max(pauseGenerationByLeader.get(updated.id) ?? 0, updated.pauseGeneration),
@@ -578,6 +773,23 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       leaderCacheById.set(updated.id, updated);
     }
     return updated;
+  });
+
+  const refreshLeaderCache = Effect.fnUntraced(function* (leaderId: string) {
+    const refreshed = yield* getLeader(leaderId);
+    if (!refreshed) {
+      pauseGenerationByLeader.delete(leaderId);
+      imPolicyByLeader.delete(leaderId);
+      leaderCacheById.delete(leaderId);
+      return undefined;
+    }
+    pauseGenerationByLeader.set(
+      refreshed.id,
+      Math.max(pauseGenerationByLeader.get(refreshed.id) ?? 0, refreshed.pauseGeneration),
+    );
+    imPolicyByLeader.set(refreshed.id, refreshed.imPolicy);
+    leaderCacheById.set(refreshed.id, refreshed);
+    return refreshed;
   });
 
   const activeBindingForConnection = (connectionId: string) =>
@@ -877,7 +1089,12 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
           RETURNING id, name, avatar, role, status, pause_generation AS "pauseGeneration",
             pause_version AS "pauseVersion",
             pinned_thread_id AS "pinnedThreadId",
-            awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
+            awareness_scope_json AS "awarenessScopeJson",
+            dispatch_project_ids_json AS "dispatchProjectIdsJson",
+            capability_tier AS "capabilityTier",
+            plugin_tool_policy_json AS "pluginToolPolicyJson",
+            template_id AS "templateId",
+            owner_dm_grants_json AS "ownerDmGrantsJson",
             im_policy_json AS "imPolicyJson",
             created_at AS "createdAt", updated_at AS "updatedAt"
         `;
@@ -989,10 +1206,27 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       ),
     );
 
-  /**
-   * Persist execution policy BEFORE Orchestrator dispatches / Pi launches (ADR-013 §2).
-   * Works for both `xtwork-im-*` and prefixless protected/derived threads.
-   */
+  const listAllBoundPlatformsByLeader = () =>
+    sql<{ readonly leaderId: string; readonly platform: string | null }>`
+      SELECT DISTINCT leader_id AS "leaderId", platform
+      FROM xtwork_leader_bindings
+      WHERE platform IS NOT NULL
+        AND claimed = 1
+        AND (active = 1 OR disconnected_at IS NOT NULL)
+    `.pipe(
+      Effect.map((rows) => {
+        const grouped = new Map<string, string[]>();
+        for (const row of rows) {
+          const platform = sanitizeBindingPlatform(row.platform);
+          if (!platform) continue;
+          const bucket = grouped.get(row.leaderId) ?? [];
+          if (!bucket.includes(platform)) bucket.push(platform);
+          grouped.set(row.leaderId, bucket);
+        }
+        return grouped;
+      }),
+    );
+
   const persistPolicyBeforeLaunch = Effect.fnUntraced(function* (input: {
     readonly commandId: string;
     readonly threadId: string;
@@ -1001,59 +1235,121 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     readonly expectedPauseGeneration?: number;
   }) {
     const normalized = normalizeExecutionContext(input.context);
+    const isProtectedContext = protectedExecution(normalized);
+    if ((protectedThreadIds.has(input.threadId) || isImThread(input.threadId)) && !isProtectedContext) {
+      return yield* imError("Protected thread cannot be downgraded to an unprotected execution context.");
+    }
+    const triggerOrigin = resolveTriggerOrigin(normalized.triggerOrigin, normalized.source);
     const digest = normalized.policyDigest!;
     const policyJson = JSON.stringify(normalized);
     const now = Date.now();
     const policyId = `pol-${randomUUID().slice(0, 12)}`;
     const pauseGen = input.expectedPauseGeneration ?? null;
 
-    yield* sql`INSERT INTO xtwork_run_policies (
-      policy_id, run_id, command_id, thread_id, policy_digest, policy_json, pause_generation, created_at
-    ) VALUES (
-      ${policyId}, ${input.runId ?? null}, ${input.commandId}, ${input.threadId}, ${digest}, ${policyJson}, ${pauseGen}, ${now}
-    ) ON CONFLICT(command_id) DO UPDATE SET
-      run_id = COALESCE(excluded.run_id, xtwork_run_policies.run_id),
-      policy_digest = excluded.policy_digest,
-      policy_json = excluded.policy_json,
-      pause_generation = excluded.pause_generation`;
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const [existingRow] = yield* sql<PolicyRow>`
+          SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
+            thread_id AS "threadId", policy_digest AS "policyDigest",
+            policy_json AS "policyJson", trigger_origin AS "triggerOrigin",
+            pause_generation AS "pauseGeneration", created_at AS "createdAt"
+          FROM xtwork_run_policies WHERE command_id = ${input.commandId} LIMIT 1
+        `;
+        if (existingRow) {
+          const existingRecord = rowToPolicy(existingRow);
+          if (
+            existingRecord.threadId !== input.threadId ||
+            existingRecord.policyDigest !== digest ||
+            existingRecord.triggerOrigin !== triggerOrigin ||
+            (existingRecord.runId !== null &&
+              ((input.runId !== undefined && existingRecord.runId !== input.runId) ||
+                (existingRow.pauseGeneration ?? null) !== pauseGen))
+          ) {
+            return yield* imError("Dispatch command policy is already bound and cannot be modified.");
+          }
+          let refreshedRecord = existingRecord;
+          if (
+            existingRecord.runId === null &&
+            (existingRow.pauseGeneration ?? null) !== pauseGen
+          ) {
+            yield* sql`UPDATE xtwork_run_policies
+              SET pause_generation = ${pauseGen}
+              WHERE command_id = ${input.commandId} AND run_id IS NULL`;
+            const [updatedRow] = yield* sql<PolicyRow>`
+              SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
+                thread_id AS "threadId", policy_digest AS "policyDigest",
+                policy_json AS "policyJson", trigger_origin AS "triggerOrigin",
+                pause_generation AS "pauseGeneration", created_at AS "createdAt"
+              FROM xtwork_run_policies WHERE command_id = ${input.commandId} LIMIT 1
+            `;
+            if (updatedRow) {
+              refreshedRecord = rowToPolicy(updatedRow);
+            }
+          }
+          if (isProtectedContext) {
+            protectedThreadIds.add(input.threadId);
+            protectedThreads.set(input.threadId, normalized);
+          }
+          latestPolicyByThread.set(input.threadId, refreshedRecord);
+          policyByCommandId.set(refreshedRecord.commandId, refreshedRecord);
+          if (refreshedRecord.runId) {
+            policyByRunId.set(refreshedRecord.runId, refreshedRecord);
+          }
+          return refreshedRecord;
+        }
 
-    yield* sql`INSERT INTO xtwork_protected_threads (
-      thread_id, leader_id, binding_id, binding_epoch, policy_digest, policy_json, created_at
-    ) VALUES (
-      ${input.threadId}, ${normalized.leaderId ?? DEFAULT_LEADER_ID},
-      ${normalized.bindingId ?? null}, ${normalized.bindingEpoch ?? null},
-      ${digest}, ${policyJson}, ${now}
-    ) ON CONFLICT(thread_id) DO UPDATE SET
-      leader_id = excluded.leader_id,
-      binding_id = excluded.binding_id,
-      binding_epoch = excluded.binding_epoch,
-      policy_digest = excluded.policy_digest,
-      policy_json = excluded.policy_json`;
+        yield* sql`INSERT INTO xtwork_run_policies (
+          policy_id, run_id, command_id, thread_id, policy_digest, policy_json, trigger_origin, pause_generation, created_at
+        ) VALUES (
+          ${policyId}, ${input.runId ?? null}, ${input.commandId}, ${input.threadId}, ${digest}, ${policyJson}, ${triggerOrigin}, ${pauseGen}, ${now}
+        )`;
 
-    const [row] = yield* sql<PolicyRow>`
-      SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
-        thread_id AS "threadId", policy_digest AS "policyDigest",
-        policy_json AS "policyJson", created_at AS "createdAt"
-      FROM xtwork_run_policies WHERE command_id = ${input.commandId}
-    `;
-    const record = row
-      ? rowToPolicy(row)
-      : {
-          policyId,
-          runId: input.runId ?? null,
-          commandId: input.commandId,
-          threadId: input.threadId,
-          policyDigest: digest,
-          context: normalized,
-          createdAt: now,
-        };
-    protectedThreads.set(input.threadId, normalized);
-    latestPolicyByThread.set(input.threadId, record);
-    policyByCommandId.set(record.commandId, record);
-    if (record.runId) {
-      policyByRunId.set(record.runId, record);
-    }
-    return record;
+        if (isProtectedContext) {
+          yield* sql`INSERT INTO xtwork_protected_threads (
+            thread_id, leader_id, binding_id, binding_epoch, policy_digest, policy_json, created_at
+          ) VALUES (
+            ${input.threadId}, ${normalized.leaderId ?? DEFAULT_LEADER_ID},
+            ${normalized.bindingId ?? null}, ${normalized.bindingEpoch ?? null},
+            ${digest}, ${policyJson}, ${now}
+          ) ON CONFLICT(thread_id) DO UPDATE SET
+            leader_id = excluded.leader_id,
+            binding_id = excluded.binding_id,
+            binding_epoch = excluded.binding_epoch,
+            policy_digest = excluded.policy_digest,
+            policy_json = excluded.policy_json`;
+        }
+
+        const [row] = yield* sql<PolicyRow>`
+          SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
+            thread_id AS "threadId", policy_digest AS "policyDigest",
+            policy_json AS "policyJson", trigger_origin AS "triggerOrigin",
+            pause_generation AS "pauseGeneration", created_at AS "createdAt"
+          FROM xtwork_run_policies WHERE command_id = ${input.commandId}
+        `;
+        const record = row
+          ? rowToPolicy(row)
+          : {
+              policyId,
+              runId: input.runId ?? null,
+              commandId: input.commandId,
+              threadId: input.threadId,
+              policyDigest: digest,
+              triggerOrigin,
+              context: normalized,
+              createdAt: now,
+            };
+        if (isProtectedContext) {
+          protectedThreadIds.add(input.threadId);
+          protectedThreads.set(input.threadId, normalized);
+        }
+        latestPolicyByThread.set(input.threadId, record);
+        policyByCommandId.set(record.commandId, record);
+        if (record.runId) {
+          policyByRunId.set(record.runId, record);
+        }
+        return record;
+      }),
+    );
   });
 
   const registerLegacyProtectedThread = Effect.fnUntraced(function* (
@@ -1063,39 +1359,92 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const normalized = normalizeExecutionContext(context);
     const digest = normalized.policyDigest!;
     const now = Date.now();
-    yield* sql`INSERT OR IGNORE INTO xtwork_protected_threads (
-      thread_id, leader_id, binding_id, binding_epoch, policy_digest, policy_json, created_at
-    ) VALUES (
-      ${threadId}, ${normalized.leaderId ?? DEFAULT_LEADER_ID},
-      ${normalized.bindingId ?? null}, ${normalized.bindingEpoch ?? null},
-      ${digest}, ${JSON.stringify(normalized)}, ${now}
-    )`;
-    if (!protectedThreads.has(threadId)) {
+    const [inserted] = yield* sql<{ readonly policyJson: string }>`
+      INSERT INTO xtwork_protected_threads (
+        thread_id, leader_id, binding_id, binding_epoch, policy_digest, policy_json, created_at
+      ) VALUES (
+        ${threadId}, ${normalized.leaderId ?? DEFAULT_LEADER_ID},
+        ${normalized.bindingId ?? null}, ${normalized.bindingEpoch ?? null},
+        ${digest}, ${JSON.stringify(normalized)}, ${now}
+      )
+      ON CONFLICT(thread_id) DO NOTHING
+      RETURNING policy_json AS "policyJson"
+    `;
+    protectedThreadIds.add(threadId);
+    if (inserted) {
       protectedThreads.set(threadId, normalized);
+    } else if (!protectedThreads.has(threadId)) {
+      const [existingRow] = yield* sql<{ readonly policyJson: string }>`
+        SELECT policy_json AS "policyJson" FROM xtwork_protected_threads
+        WHERE thread_id = ${threadId} LIMIT 1
+      `;
+      const parsed = existingRow ? parseProtectedContextSafe(existingRow.policyJson) : undefined;
+      if (parsed !== undefined) {
+        protectedThreads.set(threadId, parsed);
+      }
     }
   });
 
-  /**
-   * S12: SQLite-only binding step executed INSIDE `EventSink.commitCommand`'s atomic transaction.
-   * Does NOT mutate in-memory caches until the transaction commits; rollback leaves zero stale state.
-   */
   const bindRunPolicySql = Effect.fnUntraced(function* (commandId: string, threadId: string, runId: string) {
     const [existing] = yield* sql<PolicyRow>`
       SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
         thread_id AS "threadId", policy_digest AS "policyDigest",
-        policy_json AS "policyJson", pause_generation AS "pauseGeneration", created_at AS "createdAt"
+        policy_json AS "policyJson", trigger_origin AS "triggerOrigin",
+        pause_generation AS "pauseGeneration", created_at AS "createdAt"
       FROM xtwork_run_policies WHERE command_id = ${commandId} AND thread_id = ${threadId} LIMIT 1
     `;
     if (!existing) {
+      if (!protectedThreadIds.has(threadId) && !isImThread(threadId) && isNavigatorScopedThread(threadId)) {
+        let leaderId = isLeaderDesktopThread(threadId)
+          ? (findLeaderByDesktopThreadSync(threadId)?.id ?? extractLeaderIdFromDesktopThread(threadId) ?? undefined)
+          : undefined;
+        if (!leaderId && isCrewThreadId(threadId)) {
+          const [hasCrewTable] = yield* sql<{ readonly name: string }>`
+            SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'xtwork_crew_runs' LIMIT 1
+          `;
+          if (hasCrewTable) {
+            const [crewRow] = yield* sql<{ readonly leaderId: string }>`
+              SELECT leader_id AS "leaderId" FROM xtwork_crew_runs
+              WHERE thread_id = ${threadId} ORDER BY created_at DESC LIMIT 1
+            `;
+            leaderId = crewRow?.leaderId;
+          }
+        }
+        const resolvedLeaderId = leaderId ?? DEFAULT_LEADER_ID;
+        const autoContext = normalizeExecutionContext({
+          ...desktopContext,
+          leaderId: resolvedLeaderId,
+          triggerOrigin: "auto",
+        });
+        const policyId = `pol-${randomUUID().slice(0, 12)}`;
+        const now = Date.now();
+        const digest = autoContext.policyDigest!;
+        const policyJson = JSON.stringify(autoContext);
+        yield* sql`INSERT INTO xtwork_run_policies (
+          policy_id, run_id, command_id, thread_id, policy_digest, policy_json, trigger_origin, pause_generation, created_at
+        ) VALUES (
+          ${policyId}, ${runId}, ${commandId}, ${threadId}, ${digest}, ${policyJson}, ${"auto"}, ${null}, ${now}
+        )`;
+        return {
+          policyId,
+          runId,
+          commandId,
+          threadId,
+          policyDigest: digest,
+          triggerOrigin: "auto",
+          context: autoContext,
+          createdAt: now,
+        } satisfies PersistedRunPolicy;
+      }
       return yield* imError("Protected run refused: no persisted execution policy for this dispatch command.");
     }
     if (existing.runId && existing.runId !== runId) {
       return yield* imError("Protected run refused: dispatch command policy is already bound to another run.");
     }
     const record = rowToPolicy(existing);
-    // S22/S23: Re-check persisted Leader status AND pause_generation INSIDE the atomic SQLite
-    // transaction that commits `run.created`. Even if a Leader was paused and resumed while an
-    // earlier dispatch was in flight, its advanced pause_generation rolls back `run.created`!
+    if ((protectedThreadIds.has(threadId) || isImThread(threadId)) && !protectedExecution(record.context)) {
+      return yield* imError("Protected run refused: unprotected execution policy cannot bind to a protected thread.");
+    }
     if (record.context.source === "im") {
       const leaderId = record.context.leaderId ?? DEFAULT_LEADER_ID;
       const [leaderRow] = yield* sql<{ readonly status: string; readonly pauseGeneration: number }>`
@@ -1118,10 +1467,6 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     return { ...record, runId } satisfies PersistedRunPolicy;
   });
 
-  /**
-   * S12: Post-commit synchronous cache update called right AFTER SQLite commits and BEFORE
-   * `EventSink` notifies `ProviderTurnStartService` or publishes events.
-   */
   const publishBoundRunPolicySync = (record: PersistedRunPolicy): void => {
     latestPolicyByThread.set(record.threadId, record);
     policyByCommandId.set(record.commandId, record);
@@ -1130,9 +1475,6 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     }
   };
 
-  /**
-   * Convenience wrapper for tests / direct callers composing SQL bind + cache publish.
-   */
   const bindRunPolicy = Effect.fnUntraced(function* (commandId: string, threadId: string, runId: string) {
     const record = yield* bindRunPolicySql(commandId, threadId, runId);
     publishBoundRunPolicySync(record);
@@ -1140,23 +1482,45 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   });
 
   const attachRunId = Effect.fnUntraced(function* (commandId: string, runId: string) {
-    yield* sql`UPDATE xtwork_run_policies SET run_id = ${runId} WHERE command_id = ${commandId}`;
-    const [row] = yield* sql<PolicyRow>`
-      SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
-        thread_id AS "threadId", policy_digest AS "policyDigest",
-        policy_json AS "policyJson", created_at AS "createdAt"
-      FROM xtwork_run_policies WHERE command_id = ${commandId}
-    `;
-    if (!row) return undefined;
-    const record = rowToPolicy(row);
+    const record = yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const [existing] = yield* sql<PolicyRow>`
+          SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
+            thread_id AS "threadId", policy_digest AS "policyDigest",
+            policy_json AS "policyJson", trigger_origin AS "triggerOrigin",
+            pause_generation AS "pauseGeneration", created_at AS "createdAt"
+          FROM xtwork_run_policies WHERE command_id = ${commandId} LIMIT 1
+        `;
+        if (!existing) return undefined;
+        if (existing.runId && existing.runId !== runId) {
+          return yield* imError(
+            "Protected run refused: dispatch command policy is already bound to another run.",
+          );
+        }
+        if (existing.runId === runId) {
+          return rowToPolicy(existing);
+        }
+        const [updated] = yield* sql<PolicyRow>`
+          UPDATE xtwork_run_policies SET run_id = ${runId}
+          WHERE command_id = ${commandId} AND (run_id IS NULL OR run_id = ${runId})
+          RETURNING policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
+            thread_id AS "threadId", policy_digest AS "policyDigest",
+            policy_json AS "policyJson", trigger_origin AS "triggerOrigin",
+            pause_generation AS "pauseGeneration", created_at AS "createdAt"
+        `;
+        if (!updated) {
+          return yield* imError(
+            "Protected run refused: dispatch command policy is already bound to another run.",
+          );
+        }
+        return rowToPolicy(updated);
+      }),
+    );
+    if (!record) return undefined;
     publishBoundRunPolicySync(record);
     return record;
   });
 
-  /**
-   * S2: Record the exact policy digest active for a concrete native provider conversation ID
-   * so future turns compare against THAT conversation's recorded policy regardless of cancelled/queued runs.
-   */
   const recordNativeThreadPolicy = Effect.fnUntraced(function* (
     threadId: string,
     nativeThreadId: string,
@@ -1184,7 +1548,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       const [row] = yield* sql<PolicyRow>`
         SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
           thread_id AS "threadId", policy_digest AS "policyDigest",
-          policy_json AS "policyJson", created_at AS "createdAt"
+          policy_json AS "policyJson", trigger_origin AS "triggerOrigin", created_at AS "createdAt"
         FROM xtwork_run_policies WHERE run_id = ${query.runId} LIMIT 1
       `;
       if (row) {
@@ -1192,15 +1556,13 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         policyByRunId.set(query.runId, record);
         return record;
       }
-      // If an explicit runId was requested on a protected thread and has no persisted policy row,
-      // return undefined so callers fail closed instead of falling back to another run's policy!
       return undefined;
     }
     if (query.commandId) {
       const [row] = yield* sql<PolicyRow>`
         SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
           thread_id AS "threadId", policy_digest AS "policyDigest",
-          policy_json AS "policyJson", created_at AS "createdAt"
+          policy_json AS "policyJson", trigger_origin AS "triggerOrigin", created_at AS "createdAt"
         FROM xtwork_run_policies WHERE command_id = ${query.commandId} LIMIT 1
       `;
       return row ? rowToPolicy(row) : undefined;
@@ -1211,7 +1573,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       const [row] = yield* sql<PolicyRow>`
         SELECT policy_id AS "policyId", run_id AS "runId", command_id AS "commandId",
           thread_id AS "threadId", policy_digest AS "policyDigest",
-          policy_json AS "policyJson", created_at AS "createdAt"
+          policy_json AS "policyJson", trigger_origin AS "triggerOrigin", created_at AS "createdAt"
         FROM xtwork_run_policies WHERE thread_id = ${query.threadId}
         ORDER BY created_at DESC LIMIT 1
       `;
@@ -1226,7 +1588,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
 
   const isProtectedThreadSync = (threadId: string | undefined): boolean => {
     if (!threadId) return false;
-    return protectedThreads.has(threadId) || isImThread(threadId);
+    return protectedThreadIds.has(threadId) || isImThread(threadId);
   };
 
   const getProtectedContextSync = (threadId: string | undefined): TurnExecutionContext | undefined => {
@@ -1234,13 +1596,21 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     return protectedThreads.get(threadId);
   };
 
-  /**
-   * Synchronous policy check used by ProviderSessionManager & ProviderTurnStartService before
-   * opening/reusing a Pi session or resuming a native conversation (S1/S2).
-   * - Requires an exact bound `(threadId, runId)` policy row — NEVER borrows unattached policies.
-   * - When `resumingNativeThreadId` is supplied, compares against the EXACT policy digest recorded
-   *   for THAT native conversation (fail-closed if unknown or mismatched, immune to cancelled intermediate runs).
-   */
+  const resolveRunTriggerOriginSync = (threadId: string, runId?: string | null): TriggerOrigin | null => {
+    if (runId) {
+      const exact = policyByRunId.get(runId);
+      if (exact && exact.threadId === threadId) {
+        return exact.triggerOrigin;
+      }
+      if (isProtectedThreadSync(threadId)) return "im_inbound";
+      if (isNavigatorScopedThread(threadId)) return "auto";
+      return null;
+    }
+    if (isProtectedThreadSync(threadId)) return "im_inbound";
+    const latest = latestPolicyByThread.get(threadId);
+    return latest ? latest.triggerOrigin : null;
+  };
+
   const resolveProviderPolicySync = (
     threadId: string,
     runId?: string | null,
@@ -1249,6 +1619,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const isProtected = isProtectedThreadSync(threadId);
     if (!isProtected) {
       return { protected: false, policyDigest: null, failClosed: false, policyChanged: false };
+    }
+    if (protectedThreadIds.has(threadId) && !protectedThreads.has(threadId)) {
+      return { protected: true, policyDigest: null, failClosed: true, policyChanged: false };
     }
     if (!runId) {
       return { protected: true, policyDigest: null, failClosed: true, policyChanged: false };
@@ -1275,15 +1648,21 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     return false;
   };
 
+  const getRunPolicySync = (runId: string): PersistedRunPolicy | undefined => policyByRunId.get(runId);
+
   return {
     ensureDefaultLeader,
     getLeader,
     getLeaderSync,
+    findLeaderByIdSync,
+    findLeaderByDesktopThreadSync,
+    findActivePinnedLeaderByDesktopThreadSync,
     getPauseGenerationSync,
     getImPolicySync,
     listLeaders,
     createLeader,
     updateLeader,
+    refreshLeaderCache,
     archiveLeader,
     activeBindingForConnection,
     getBindingById,
@@ -1296,6 +1675,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     listBindings,
     listActiveBindingsWithLeaderState,
     listBoundPlatforms,
+    listAllBoundPlatformsByLeader,
     persistPolicyBeforeLaunch,
     registerLegacyProtectedThread,
     bindRunPolicySql,
@@ -1306,8 +1686,10 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     resolvePolicy,
     isProtectedThreadSync,
     getProtectedContextSync,
+    resolveRunTriggerOriginSync,
     resolveProviderPolicySync,
     hasRunPolicySync,
+    getRunPolicySync,
   };
 });
 

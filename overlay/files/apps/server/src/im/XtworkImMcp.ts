@@ -19,8 +19,9 @@ import {
   scopedPath,
   untrustedEnvelope,
 } from "./XtworkImSecurity.ts";
-import { buildScopedAwareness } from "./XtworkLeaderAwareness.ts";
-import { XtworkIm } from "./XtworkImService.ts";
+import { buildCountsOnlyAwareness } from "./XtworkLeaderAwareness.ts";
+import { syncLeaderSoulFilesAndDb } from "./XtworkNavigatorHome.ts";
+import { getXtworkRunPolicy, XtworkIm } from "./XtworkImService.ts";
 
 const field = { type: "string" } as const;
 const inThreadField = { type: "object", properties: { title: field }, required: ["title"], additionalProperties: false } as const;
@@ -42,7 +43,7 @@ const schemas = {
 } as const;
 
 type ToolName = keyof typeof schemas;
-type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "leaders" | "projection" | "markReplySucceeded">;
+type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "home" | "inquiries" | "leaders" | "projection" | "projectStore" | "markReplySucceeded">;
 type ImExecution = NonNullable<Effect.Success<ReturnType<NonNullable<XtworkIm["Service"]["dispatch"]>["resolveExecution"]>>>;
 const readOnly = new Set<ToolName>(["im__read", "im__search", "im__contact_list", "im__memory_read", "im__workspace_status"]);
 const rpcMethods = {
@@ -55,6 +56,8 @@ const rpcMethods = {
   im__contact_note: "contacts.note",
   im__contact_link: "people.link",
 } as const;
+
+const READ_ONLY_NATIVE_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
 const textField = (input: BridgePayload, key: string) => {
   const value = input[key];
@@ -77,6 +80,21 @@ export const imToolAllowed = (
 export async function runImTool(service: ToolService, execution: ImExecution, name: ToolName, args: BridgePayload, signal: AbortSignal) {
   const { context, turnId, inbound } = execution;
   const leaderId = context.leaderId ?? DEFAULT_LEADER_ID;
+  const exactPolicy = turnId ? getXtworkRunPolicy(turnId) : undefined;
+  const exactOrigin =
+    exactPolicy && execution.threadId && exactPolicy.threadId === execution.threadId
+      ? exactPolicy.triggerOrigin
+      : undefined;
+  const effectiveOrigin = exactOrigin ?? context.triggerOrigin ?? "im_inbound";
+  if (effectiveOrigin === "auto" && !readOnly.has(name) && name !== "im__native_policy") {
+    throw new Error(`IM tool "${name}" is disabled during automated turns.`);
+  }
+  const effectiveContext =
+    effectiveOrigin !== context.triggerOrigin
+      ? { ...context, triggerOrigin: effectiveOrigin }
+      : context;
+  const effectiveExecution =
+    effectiveContext !== context ? { ...execution, context: effectiveContext } : execution;
   const approve = (
     details: BridgePayload = args,
     meta?: {
@@ -87,12 +105,24 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       readonly contentSnapshot?: string;
       readonly contentPreview?: string;
     },
-  ) => service.approvals.require(execution, name, details, signal, meta);
+    toolNameOverride: string = name,
+  ) => {
+    if (effectiveOrigin === "auto") {
+      throw new Error(`IM approval for "${toolNameOverride}" is disabled during automated turns.`);
+    }
+    return service.approvals.require(effectiveExecution, toolNameOverride, details, signal, meta);
+  };
 
   if (name === "im__native_policy") {
     const toolName = textField(args, "toolName");
-    if (await nativeNeedsApproval(context, toolName, args.args)) {
-      await service.approvals.require(execution, toolName, args.args, signal);
+    if (effectiveOrigin === "auto" && !READ_ONLY_NATIVE_TOOLS.has(toolName)) {
+      throw new Error(`Native tool "${toolName}" is disabled during automated turns.`);
+    }
+    if (await nativeNeedsApproval(effectiveContext, toolName, args.args)) {
+      if (effectiveOrigin === "auto") {
+        throw new Error(`Native tool "${toolName}" is disabled during automated turns.`);
+      }
+      await service.approvals.require(effectiveExecution, toolName, args.args, signal);
     }
     return { allowed: true };
   }
@@ -108,6 +138,14 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
     const snapshot = service.projection
       ? await Effect.runPromise(service.projection.getAgentAwarenessSnapshot())
       : { snapshotSequence: 0, threads: [] };
+    const projectTitleById = service.projectStore
+      ? await Effect.runPromise(
+          service.projectStore.listShells().pipe(
+            Effect.map((shells) => new Map<string, string>(shells.map((shell) => [shell.id, shell.title]))),
+            Effect.orElseSucceed(() => new Map<string, string>()),
+          ),
+        )
+      : undefined;
     const leader = service.leaders.getLeaderSync(leaderId);
     if (!leader || leader.status === "archived") {
       throw new Error("Navigator is unavailable.");
@@ -143,59 +181,77 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
               ownerDmDesktopGrants: [...freshLeader.ownerDmDesktopGrants, `project:${requestedProjectId}`],
             }
           : freshLeader;
-      const scoped = buildScopedAwareness({
+      const scoped = buildCountsOnlyAwareness({
         caller: context,
         leader: effectiveLeader,
         snapshotSequence: snapshot.snapshotSequence,
-        snapshotThreads: snapshot.threads,
+        snapshotThreads: requestedProjectId
+          ? snapshot.threads.filter((thread) => thread.projectId === requestedProjectId)
+          : snapshot.threads,
+        ...(projectTitleById ? { projectTitleById } : {}),
         leaderStore: service.leaders,
         approvals: service.approvals,
       });
-      const threads = requestedProjectId
-        ? scoped.threads.filter((thread) => thread.projectId === requestedProjectId)
-        : scoped.threads;
+      const {
+        latestCompletedKey: _latestCompletedKey,
+        latestCompletedAtMs: _latestCompletedAtMs,
+        ...safeScoped
+      } = scoped;
       return untrustedEnvelope(
         {
-          snapshotSequence: scoped.snapshotSequence,
+          ...safeScoped,
           projectId: requestedProjectId ?? null,
-          threads,
         },
         context,
       );
     }
-    const scoped = buildScopedAwareness({
+    const scoped = buildCountsOnlyAwareness({
       caller: context,
       leader,
       snapshotSequence: snapshot.snapshotSequence,
-      snapshotThreads: snapshot.threads,
+      snapshotThreads: requestedProjectId
+        ? snapshot.threads.filter((thread) => thread.projectId === requestedProjectId)
+        : snapshot.threads,
+      ...(projectTitleById ? { projectTitleById } : {}),
       leaderStore: service.leaders,
       approvals: service.approvals,
     });
-    const threads = requestedProjectId
-      ? scoped.threads.filter((thread) => thread.projectId === requestedProjectId)
-      : scoped.threads;
+    const {
+      latestCompletedKey: _latestCompletedKey,
+      latestCompletedAtMs: _latestCompletedAtMs,
+      ...safeScoped
+    } = scoped;
     return untrustedEnvelope(
       {
-        snapshotSequence: scoped.snapshotSequence,
+        ...safeScoped,
         projectId: requestedProjectId ?? null,
-        threads,
       },
       context,
     );
   }
 
-  // ADR-013 §4: Sharing private memory into a group MUST bind an exact content snapshot + hash
-  // and copy that snapshot into the group scope (never granting ongoing live read access to `private/`).
   if (
     name === "im__memory_share" ||
     (name === "im__memory_read" && context.replyAudience === "group" && memoryScope(args.scope ?? context.companionScope) === "private")
   ) {
+    if (effectiveOrigin === "auto") {
+      throw new Error(`IM tool "${name}" is disabled for private memory sharing during automated turns.`);
+    }
     if (!service.memory) throw new Error("Companion memory is unavailable.");
     if (!context.companionScope.startsWith("group:")) {
       throw new Error("Snapshot sharing is only applicable for group scopes.");
     }
     const note = args.note === undefined ? undefined : textField(args, "note");
-    const content = await service.memory.read("private", note, leaderId);
+    const content = service.home
+      ? (
+          await service.home.readFile({
+            leaderId,
+            kind: "memory",
+            scope: "private",
+            ...(note ? { name: note } : {}),
+          })
+        ).content
+      : await service.memory.read("private", note, leaderId);
     if (!content) {
       return { shared: false, message: "No private memory content found to share." };
     }
@@ -206,9 +262,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       targetScope: context.companionScope,
       content,
     });
-    await service.approvals.require(
-      execution,
-      "im__memory_share",
+    await approve(
       {
         sourceScope: "private",
         note: note ?? "MEMORY.md",
@@ -217,7 +271,6 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
         ...(inbound?.chatName ? { targetChatName: inbound.chatName } : {}),
         snapshotHash,
       },
-      signal,
       {
         snapshotHash,
         targetScope: context.companionScope,
@@ -226,6 +279,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
         contentSnapshot: content,
         contentPreview: content,
       },
+      "im__memory_share",
     );
     const sharedNote = await service.memory.writeSharedSnapshot(context.companionScope, snapshotHash, content, leaderId);
     return {
@@ -240,11 +294,92 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
     if (!service.memory) throw new Error("Companion memory is unavailable.");
     const scope = memoryScope(args.scope ?? context.companionScope);
     const note = args.note === undefined ? undefined : textField(args, "note");
+    if (name === "im__memory_write" && scope === "role" && note !== undefined && note.length > 0) {
+      throw new Error("Role memory does not support named notes.");
+    }
     if (memoryNeedsApproval(context, scope) && (name === "im__memory_write" || scope !== "role")) {
       await approve({ ...args, scope, leaderId });
     }
-    if (name === "im__memory_read") return untrustedEnvelope(await service.memory.read(scope, note, leaderId), context);
-    await service.memory.write(scope, textField(args, "text"), note, leaderId);
+    if (name === "im__memory_read") {
+      if (service.home && scope !== "role") {
+        const readRes = await service.home.readFile({
+          leaderId,
+          kind: "memory",
+          scope,
+          ...(note ? { name: note } : {}),
+        });
+        return untrustedEnvelope(readRes.content, context);
+      }
+      return untrustedEnvelope(await service.memory.read(scope, note, leaderId), context);
+    }
+    const nextText = textField(args, "text");
+    if (service.home && scope !== "role") {
+      const writeRes = await service.home.writeMemoryChecked({
+        leaderId,
+        scope,
+        ...(note ? { note } : {}),
+        nextText,
+      });
+      if (writeRes.status === "needs_approval") {
+        const inquiry = service.inquiries
+          ? await Effect.runPromise(
+              service.inquiries.createInquiry({
+                leaderId,
+                threadId: execution.threadId ?? `xtwork-leader-${leaderId}`,
+                runId: execution.turnId,
+                kind: "memory_guard",
+                title: `IM 记忆防误删确认 (${writeRes.relativePath})`,
+                summary: `删减比例 ${Math.round(writeRes.report.shrinkRatio * 100)}%，标题变化 ${writeRes.report.previousHeadings} -> ${writeRes.report.nextHeadings}`,
+                payload: {
+                  scope,
+                  ...(note ? { note } : {}),
+                  relativePath: writeRes.relativePath,
+                  previousSha256: writeRes.report.previousSha256,
+                  nextSha256: writeRes.report.nextSha256,
+                  proposedText: nextText,
+                  shrinkRatio: writeRes.report.shrinkRatio,
+                  previousChars: writeRes.report.previousChars,
+                  nextChars: writeRes.report.nextChars,
+                  previousHeadings: writeRes.report.previousHeadings,
+                  nextHeadings: writeRes.report.nextHeadings,
+                  diffPreview: writeRes.report.diffPreview,
+                },
+                idempotencyKey: `memory_guard:${leaderId}:${writeRes.relativePath}:${writeRes.report.previousSha256}:${writeRes.report.nextSha256}`,
+              }),
+            )
+          : undefined;
+        return {
+          saved: false,
+          needsApproval: true,
+          ...(inquiry ? { inquiryId: inquiry.id } : {}),
+          message: "Memory shrink exceeded degradation guard; waiting for Owner confirmation.",
+        };
+      }
+      return { saved: writeRes.status === "written" };
+    }
+    if (scope === "role") {
+      if (note !== undefined && note.length > 0) {
+        throw new Error("Role memory does not support named notes.");
+      }
+      if (service.home) {
+        const synced = await syncLeaderSoulFilesAndDb({
+          home: service.home,
+          ...(service.leaders ? { leaders: service.leaders } : {}),
+          leaderId,
+          content: nextText,
+        });
+        if (!synced.ok) {
+          throw new Error(synced.message);
+        }
+        return { saved: true };
+      }
+      await service.memory.write(scope, nextText, undefined, leaderId);
+      if (service.leaders) {
+        await Effect.runPromise(service.leaders.updateLeader(leaderId, { role: nextText }));
+      }
+      return { saved: true };
+    }
+    await service.memory.write(scope, nextText, note, leaderId);
     return { saved: true };
   }
 
@@ -344,8 +479,27 @@ export const layer = Layer.effectDiscard(Effect.gen(function* () {
         const scope = Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext));
         const execution = scope?.imExecution;
         if (!execution) return yield* imError("This tool requires an active IM turn.");
+        const runId = scope?.thread?.runId ?? execution.turnId;
+        const threadId = scope?.thread?.threadId ?? execution.threadId;
+        const exactPolicy = runId ? getXtworkRunPolicy(runId) : undefined;
+        const exactOrigin =
+          exactPolicy && threadId && exactPolicy.threadId === threadId ? exactPolicy.triggerOrigin : undefined;
+        const effectiveOrigin = exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound";
+        if (effectiveOrigin === "auto" && !readOnly.has(name) && name !== "im__native_policy") {
+          return yield* imError(`IM tool "${name}" is disabled during automated turns.`);
+        }
+        const effectiveExecution =
+          effectiveOrigin !== execution.context.triggerOrigin
+            ? {
+                ...execution,
+                context: {
+                  ...execution.context,
+                  triggerOrigin: effectiveOrigin,
+                },
+              }
+            : execution;
         return yield* Effect.tryPromise({
-          try: (signal) => runImTool(services, execution, name, isRecord(input) ? input : {}, signal),
+          try: (signal) => runImTool(services, effectiveExecution, name, isRecord(input) ? input : {}, signal),
           catch: imError,
         });
       }, Effect.match({

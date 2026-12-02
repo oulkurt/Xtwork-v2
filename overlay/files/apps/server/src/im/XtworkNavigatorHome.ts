@@ -1,0 +1,1427 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
+import * as Effect from "effect/Effect";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { MAX_COMPANION_FILE_BYTES, validateLeaderId } from "./XtworkImMemory.ts";
+import {
+  scopedNoSymlinkPath,
+  type CompanionScope,
+  type TriggerOrigin,
+} from "./XtworkImSecurity.ts";
+import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
+
+export const MEMORY_SHRINK_RATIO_THRESHOLD = 0.3;
+export const MEMORY_HEADING_DROP_THRESHOLD = 3;
+export const MAX_HOME_PROMPT_BYTES = 16_384;
+export const MAX_READ_SAFETY_BYTES = 4 * 1024 * 1024;
+
+export type HomeFileKind =
+  | "navigator_manifest"
+  | "soul"
+  | "crew"
+  | "memory"
+  | "skill";
+
+export interface MemoryDegradationReport {
+  readonly degraded: boolean;
+  readonly previousChars: number;
+  readonly nextChars: number;
+  readonly shrinkRatio: number;
+  readonly previousHeadings: number;
+  readonly nextHeadings: number;
+  readonly headingDrop: number;
+  readonly previousSha256: string;
+  readonly nextSha256: string;
+  readonly diffPreview: string;
+}
+
+export type CheckedMemoryWriteResult =
+  | { readonly status: "written"; readonly sha256: string; readonly relativePath: string }
+  | { readonly status: "needs_approval"; readonly relativePath: string; readonly report: MemoryDegradationReport }
+  | { readonly status: "conflict"; readonly code: "sha256_mismatch"; readonly actualSha256: string };
+
+export interface MemoryFilesSnapshot {
+  readonly primaryExists: boolean;
+  readonly primaryContent: string | null;
+  readonly primarySha256: string | null;
+  readonly fallbackExists: boolean;
+  readonly fallbackContent: string | null;
+  readonly fallbackSha256: string | null;
+  readonly effectiveContent: string;
+  readonly effectiveSha256: string;
+  readonly relativePath: string;
+}
+
+export interface NavigatorHomeSnapshot {
+  readonly leaderId: string;
+  readonly rootDir: string;
+  readonly navigatorManifest: string;
+  readonly soul: string;
+  readonly soulSha256: string;
+  readonly crew: string;
+  readonly crewSha256: string;
+  readonly privateMemory: string;
+  readonly privateMemorySha256: string;
+  readonly privateNotes: readonly string[];
+  readonly groupScopes: readonly string[];
+  readonly skills: readonly string[];
+}
+
+export interface NavigatorHomeContextHook {
+  readonly loadPromptContext: (input: {
+    readonly threadId: string;
+    readonly runId?: string | null | undefined;
+    readonly userMessageId?: string | null | undefined;
+  }) => Effect.Effect<string>;
+}
+
+let activeHomeContextHook: NavigatorHomeContextHook | undefined;
+
+export function setActiveNavigatorHomeContextHook(hook: NavigatorHomeContextHook | undefined): void {
+  activeHomeContextHook = hook;
+}
+
+export function loadNavigatorHomeContextHook(
+  threadId: string,
+  runId?: string | null,
+  userMessageId?: string | null,
+): Effect.Effect<string> {
+  if (!activeHomeContextHook) return Effect.succeed("");
+  return activeHomeContextHook
+    .loadPromptContext({ threadId, runId, userMessageId })
+    .pipe(Effect.orElseSucceed(() => ""));
+}
+
+export function escapePromptSectionXml(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+export function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function countMarkdownHeadings(text: string): number {
+  let count = 0;
+  for (const line of text.split(/\r?\n/u)) {
+    if (/^#{1,6}\s+\S/u.test(line.trimStart())) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function buildCompactDiffPreview(previousText: string, nextText: string): string {
+  const prevLines = previousText.split(/\r?\n/u);
+  const nextSet = new Set(nextText.split(/\r?\n/u));
+  const removed = prevLines
+    .filter((line) => line.trim().length > 0 && !nextSet.has(line))
+    .slice(0, 10)
+    .map((line) => `- ${line}`);
+  const nextLines = nextText.split(/\r?\n/u);
+  const prevSet = new Set(prevLines);
+  const added = nextLines
+    .filter((line) => line.trim().length > 0 && !prevSet.has(line))
+    .slice(0, 10)
+    .map((line) => `+ ${line}`);
+  const preview = truncateCodePoints([...removed, ...added].join("\n"), 1600);
+  return preview || "(content shrunk or reformatted)";
+}
+
+export function evaluateMemoryDegradation(
+  previousText: string,
+  nextText: string,
+): MemoryDegradationReport {
+  const previousChars = Array.from(previousText).length;
+  const nextChars = Array.from(nextText).length;
+  const previousHeadings = countMarkdownHeadings(previousText);
+  const nextHeadings = countMarkdownHeadings(nextText);
+  const shrinkRatio =
+    previousChars > 0 ? Math.max(0, (previousChars - nextChars) / previousChars) : 0;
+  const headingDrop = Math.max(0, previousHeadings - nextHeadings);
+  const degraded =
+    previousText.trim().length > 0 &&
+    (shrinkRatio > MEMORY_SHRINK_RATIO_THRESHOLD || headingDrop >= MEMORY_HEADING_DROP_THRESHOLD);
+  return {
+    degraded,
+    previousChars,
+    nextChars,
+    shrinkRatio: Number(shrinkRatio.toFixed(4)),
+    previousHeadings,
+    nextHeadings,
+    headingDrop,
+    previousSha256: sha256Hex(previousText),
+    nextSha256: sha256Hex(nextText),
+    diffPreview: buildCompactDiffPreview(previousText, nextText),
+  };
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function assertDirectoryNotSymlink(path: string): Promise<void> {
+  try {
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error("Path is outside the allowed directory.");
+    }
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw error;
+  }
+}
+
+async function copyMissingNotesDir(srcDir: string, dstDir: string): Promise<void> {
+  let entries;
+  try {
+    await assertDirectoryNotSymlink(srcDir);
+    entries = await readdir(srcDir, { withFileTypes: true });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw error;
+  }
+  await assertDirectoryNotSymlink(dstDir);
+  await mkdir(dstDir, { recursive: true, mode: 0o700 });
+  const safeDstDir = await scopedNoSymlinkPath(dirname(dstDir), basename(dstDir));
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".md")) continue;
+    const dstPath = await scopedNoSymlinkPath(safeDstDir, entry.name);
+    if (await fileExists(dstPath)) continue;
+    const content = await readOptionalUtf8OrMissing(join(srcDir, entry.name));
+    if (content === undefined) continue;
+    await atomicWriteRawUtf8(dstPath, content);
+  }
+}
+
+export function truncateCodePoints(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  const codePoints = Array.from(text);
+  if (codePoints.length <= maxChars) return text;
+  return codePoints.slice(0, maxChars).join("");
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function normalizeLockKey(key: string): string {
+  return process.platform === "darwin" || process.platform === "win32" ? key.toLowerCase() : key;
+}
+
+function mirrorSyncJournalPath(target: string): string {
+  return join(dirname(target), `.xtwork-sync-${sha256Hex(normalizeLockKey(target)).slice(0, 16)}.json`);
+}
+
+function roleSyncJournalPath(leaderDir: string): string {
+  return join(leaderDir, ".xtwork-role-sync.json");
+}
+
+function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
+  const resolvedRoot = normalizeLockKey(resolve(rootDir));
+  const resolvedCandidate = normalizeLockKey(resolve(candidatePath));
+  return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(`${resolvedRoot}/`) || resolvedCandidate.startsWith(`${resolvedRoot}\\`);
+}
+
+async function readOptionalUtf8OrMissing(path: string): Promise<string | undefined> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const stat = await handle.stat();
+    if (!stat.isFile()) return undefined;
+    if (stat.size > MAX_READ_SAFETY_BYTES) {
+      throw new Error("Navigator home file exceeds maximum readable size.");
+    }
+    return await handle.readFile({ encoding: "utf8" });
+  } catch (error) {
+    if (error instanceof Error && "code" in error) {
+      if (error.code === "ENOENT") return undefined;
+      if (error.code === "ELOOP") {
+        throw new Error("Path is outside the allowed directory.");
+      }
+    }
+    throw error;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+async function readOptionalUtf8(path: string): Promise<string> {
+  return (await readOptionalUtf8OrMissing(path)) ?? "";
+}
+
+async function atomicWriteRawUtf8(path: string, content: string): Promise<void> {
+  const dir = dirname(path);
+  await assertDirectoryNotSymlink(dir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const temp = join(dir, `.${randomUUID()}.tmp`);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(
+      temp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    await handle.writeFile(content, "utf8");
+    await handle.close();
+    handle = undefined;
+    try {
+      const targetStat = await lstat(path);
+      if (targetStat.isSymbolicLink()) {
+        throw new Error("Path is outside the allowed directory.");
+      }
+    } catch (statError) {
+      if (!(statError instanceof Error && "code" in statError && statError.code === "ENOENT")) {
+        throw statError;
+      }
+    }
+    await rename(temp, path);
+  } finally {
+    await handle?.close().catch(() => undefined);
+    await rm(temp, { force: true });
+  }
+}
+
+async function atomicWriteUtf8(path: string, content: string): Promise<void> {
+  if (Buffer.byteLength(content, "utf8") > MAX_COMPANION_FILE_BYTES) {
+    throw new Error("Navigator home file must fit within 64 KiB.");
+  }
+  await atomicWriteRawUtf8(path, content);
+}
+
+function validateMarkdownName(name: string): string {
+  if (!/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(name)) {
+    throw new Error("Expected a valid Markdown filename.");
+  }
+  return name;
+}
+
+function validateGroupKey(scope: CompanionScope): string | null {
+  if (scope === "private") return null;
+  if (!/^group:[a-zA-Z0-9_-]{1,160}$/u.test(scope)) {
+    throw new Error("Invalid companion group scope.");
+  }
+  return scope.slice(6);
+}
+
+export function renderNavigatorManifestMarkdown(
+  leader: LeaderRecord,
+  options?: {
+    readonly projectTitles?: ReadonlyMap<string, string>;
+    readonly enabledPatrolCount?: number;
+  },
+): string {
+  const scopeText =
+    leader.awarenessScope.kind === "all_local"
+      ? "all_local"
+      : leader.awarenessScope.kind === "none"
+        ? "none (isolated)"
+        : leader.awarenessScope.projectIds
+            .map((id) => options?.projectTitles?.get(id) ?? id)
+            .join(", ") || "projects (empty)";
+  const dispatchText =
+    leader.dispatchProjectIds.length > 0
+      ? leader.dispatchProjectIds.map((id) => options?.projectTitles?.get(id) ?? id).join(", ")
+      : "none (explicit confirmation required)";
+  const pluginToolsText =
+    leader.pluginToolPolicy.mode === "inherit"
+      ? "inherit (all enabled plugins)"
+      : leader.pluginToolPolicy.mode === "none"
+        ? "none (disabled)"
+        : `allowlist: ${leader.pluginToolPolicy.tools.join(", ") || "empty"}`;
+  return [
+    `# NAVIGATOR.md (Host-Managed Read-Only)`,
+    ``,
+    `- Navigator ID: \`${leader.id}\``,
+    `- Name: ${leader.name}`,
+    `- Status: ${leader.status}`,
+    `- Capability Tier: \`${leader.capabilityTier}\``,
+    `- Template: ${leader.templateId ?? "custom"}`,
+    `- Awareness Scope: ${scopeText}`,
+    `- Dispatch Whitelist: ${dispatchText}`,
+    `- Plugin Tools Policy: ${pluginToolsText}`,
+    `- Active Patrols: ${options?.enabledPatrolCount ?? 0}`,
+    ``,
+    `## Guardrails`,
+    `- \`auto\` turns are strictly read-only except \`navigator__item_flag\`.`,
+    `- IM turns never read \`CREW.md\` and never cross audience memory boundaries.`,
+    `- Memory rewrites shrinking > 30% or dropping >= 3 headings require Owner confirmation.`,
+    `- Global concurrent Crew limit: 2 slots (1 per project); max 1 auto coding delegation per Crew.`,
+  ].join("\n");
+}
+
+const activePathLocks = new AsyncLocalStorage<ReadonlySet<string>>();
+
+export class XtworkNavigatorHome {
+  private readonly root: string;
+  private readonly pathLocks = new Map<string, Promise<void>>();
+  private readonly migratedLeaders = new Set<string>();
+
+  constructor(root: string) {
+    this.root = root;
+  }
+
+  private async withPathLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const normalizedKey = normalizeLockKey(key);
+    const currentHeld = activePathLocks.getStore();
+    if (currentHeld?.has(normalizedKey)) {
+      return await work();
+    }
+    const previous = this.pathLocks.get(normalizedKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolveLock) => {
+      release = resolveLock;
+    });
+    const tail = previous.then(() => current, () => current);
+    this.pathLocks.set(normalizedKey, tail);
+    await previous.catch(() => undefined);
+    try {
+      const nextHeld = new Set(currentHeld ?? []);
+      nextHeld.add(normalizedKey);
+      return await activePathLocks.run(nextHeld, work);
+    } finally {
+      release();
+      if (this.pathLocks.get(normalizedKey) === tail) {
+        this.pathLocks.delete(normalizedKey);
+      }
+    }
+  }
+
+  async withLeaderRoleLock<T>(leaderId: string, work: () => Promise<T>): Promise<T> {
+    const safeLeader = validateLeaderId(leaderId);
+    return this.withPathLock(`role-sync:${safeLeader}`, work);
+  }
+
+  async withMemoryFileLock<T>(
+    input: {
+      readonly leaderId: string;
+      readonly scope: CompanionScope;
+      readonly note?: string;
+    },
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const { target } = await this.resolveMemoryTargets(
+      input.leaderId,
+      input.scope,
+      input.note,
+      false,
+    );
+    return this.withPathLock(target, work);
+  }
+
+  private async reconcileMirrorSyncsInMemoryDir(
+    leaderDir: string,
+    memDir: string,
+  ): Promise<void> {
+    let entries;
+    try {
+      await assertDirectoryNotSymlink(memDir);
+      entries = await readdir(memDir, { withFileTypes: true });
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (
+        entry.isSymbolicLink() ||
+        !entry.isFile() ||
+        !/^\.xtwork-sync-[a-f0-9]{16}\.json$/u.test(entry.name)
+      ) {
+        continue;
+      }
+      const syncFilePath = join(memDir, entry.name);
+      let parsed:
+        | {
+            readonly target?: unknown;
+            readonly fallbackTarget?: unknown;
+            readonly nextSha256?: unknown;
+            readonly nextText?: unknown;
+          }
+        | undefined;
+      try {
+        const raw = await readOptionalUtf8OrMissing(syncFilePath);
+        if (raw === undefined) continue;
+        parsed = JSON.parse(raw) as typeof parsed;
+      } catch {
+        await rm(syncFilePath, { force: true }).catch(() => undefined);
+        continue;
+      }
+      if (
+        !parsed ||
+        typeof parsed.target !== "string" ||
+        typeof parsed.fallbackTarget !== "string" ||
+        typeof parsed.nextSha256 !== "string" ||
+        !isPathInsideDir(leaderDir, parsed.target) ||
+        !isPathInsideDir(leaderDir, parsed.fallbackTarget)
+      ) {
+        await rm(syncFilePath, { force: true }).catch(() => undefined);
+        continue;
+      }
+      const syncTarget = parsed.target;
+      const syncFallbackTarget = parsed.fallbackTarget;
+      const syncNextSha = parsed.nextSha256;
+      const resolvedTarget = resolve(syncTarget);
+      const resolvedFallback = resolve(syncFallbackTarget);
+      const expectedMirror = resolve(join(dirname(memDir), "notes", basename(resolvedTarget)));
+      if (
+        normalizeLockKey(dirname(resolvedTarget)) !== normalizeLockKey(resolve(memDir)) ||
+        !basename(resolvedTarget).endsWith(".md") ||
+        normalizeLockKey(resolvedFallback) !== normalizeLockKey(expectedMirror)
+      ) {
+        await rm(syncFilePath, { force: true }).catch(() => undefined);
+        continue;
+      }
+      await this.withPathLock(syncTarget, async () => {
+        const currentPrimary = await readOptionalUtf8OrMissing(syncTarget);
+        if (currentPrimary !== undefined && sha256Hex(currentPrimary) === syncNextSha) {
+          try {
+            const fbStat = await lstat(syncFallbackTarget);
+            if (!fbStat.isSymbolicLink() && fbStat.isFile()) {
+              await atomicWriteRawUtf8(syncFallbackTarget, currentPrimary);
+            }
+          } catch (fbError) {
+            if (!(fbError instanceof Error && "code" in fbError && fbError.code === "ENOENT")) {
+              throw fbError;
+            }
+          }
+        }
+        await rm(syncFilePath, { force: true }).catch(() => undefined);
+      });
+    }
+  }
+
+  private async reconcileMirrorSyncsInDir(leaderDir: string): Promise<void> {
+    await this.reconcileMirrorSyncsInMemoryDir(leaderDir, join(leaderDir, "private", "memory"));
+    const groupsDir = join(leaderDir, "groups");
+    try {
+      await assertDirectoryNotSymlink(groupsDir);
+      const groups = await readdir(groupsDir, { withFileTypes: true });
+      for (const groupEntry of groups) {
+        if (groupEntry.isSymbolicLink() || !groupEntry.isDirectory()) continue;
+        await this.reconcileMirrorSyncsInMemoryDir(
+          leaderDir,
+          join(groupsDir, groupEntry.name, "memory"),
+        );
+      }
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+        throw error;
+      }
+    }
+  }
+
+  async reconcilePendingMirrorSyncs(leaderId: string): Promise<void> {
+    const leaderDir = await this.ensureLeaderHome(leaderId, { skipMirrorReconcile: true });
+    await this.reconcileMirrorSyncsInDir(leaderDir);
+  }
+
+  async ensureLeaderHome(
+    leaderId: string,
+    options?: {
+      readonly skipLegacyMigration?: boolean | undefined;
+      readonly skipMirrorReconcile?: boolean | undefined;
+    },
+  ): Promise<string> {
+    const safeLeader = validateLeaderId(leaderId);
+    await assertDirectoryNotSymlink(this.root);
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    const leadersDir = join(this.root, "leaders");
+    await assertDirectoryNotSymlink(leadersDir);
+    await mkdir(leadersDir, { recursive: true, mode: 0o700 });
+    const checkedLeadersDir = await scopedNoSymlinkPath(this.root, "leaders");
+    await assertDirectoryNotSymlink(join(checkedLeadersDir, safeLeader));
+    const leaderDir = await scopedNoSymlinkPath(checkedLeadersDir, safeLeader);
+    await mkdir(leaderDir, { recursive: true, mode: 0o700 });
+    await assertDirectoryNotSymlink(join(leaderDir, "private"));
+    await mkdir(join(leaderDir, "private"), { recursive: true, mode: 0o700 });
+    await assertDirectoryNotSymlink(join(leaderDir, "private", "memory"));
+    await mkdir(join(leaderDir, "private", "memory"), { recursive: true, mode: 0o700 });
+    await assertDirectoryNotSymlink(join(leaderDir, "skills"));
+    await mkdir(join(leaderDir, "skills"), { recursive: true, mode: 0o700 });
+    if (!this.migratedLeaders.has(safeLeader) && options?.skipLegacyMigration !== true) {
+      const legacyRolePath = join(leaderDir, "ROLE.md");
+      const soulPath = join(leaderDir, "SOUL.md");
+      if ((await fileExists(legacyRolePath)) && !(await fileExists(soulPath))) {
+        const legacyText = await readOptionalUtf8(legacyRolePath);
+        if (legacyText) {
+          await atomicWriteUtf8(soulPath, legacyText);
+        }
+      }
+      await copyMissingNotesDir(
+        join(leaderDir, "private", "notes"),
+        join(leaderDir, "private", "memory"),
+      );
+      try {
+        await assertDirectoryNotSymlink(join(leaderDir, "groups"));
+        const groups = await readdir(join(leaderDir, "groups"), { withFileTypes: true });
+        for (const groupEntry of groups) {
+          if (groupEntry.isSymbolicLink() || !groupEntry.isDirectory()) continue;
+          await copyMissingNotesDir(
+            join(leaderDir, "groups", groupEntry.name, "notes"),
+            join(leaderDir, "groups", groupEntry.name, "memory"),
+          );
+        }
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+          throw error;
+        }
+      }
+      this.migratedLeaders.add(safeLeader);
+    }
+    if (options?.skipMirrorReconcile !== true) {
+      await this.reconcileMirrorSyncsInDir(leaderDir);
+    }
+    return leaderDir;
+  }
+
+  private async resolveMemoryTargets(
+    leaderId: string,
+    scope: CompanionScope,
+    note?: string,
+    createDirs = false,
+    options?: {
+      readonly skipLegacyMigration?: boolean | undefined;
+      readonly includeFallbackIfMissing?: boolean | undefined;
+      readonly skipMirrorReconcile?: boolean | undefined;
+    },
+  ): Promise<{
+    readonly target: string;
+    readonly fallbackTarget?: string;
+    readonly shortRel: string;
+  }> {
+    const leaderDir = await this.ensureLeaderHome(leaderId, {
+      skipLegacyMigration: options?.skipLegacyMigration,
+      skipMirrorReconcile: options?.skipMirrorReconcile,
+    });
+    const groupKey = validateGroupKey(scope);
+    let audienceDir: string;
+    const scopeRel = groupKey === null ? "private" : join("groups", groupKey);
+    if (groupKey === null) {
+      await assertDirectoryNotSymlink(join(leaderDir, "private"));
+      audienceDir = await scopedNoSymlinkPath(leaderDir, "private");
+    } else {
+      await assertDirectoryNotSymlink(join(leaderDir, "groups"));
+      await assertDirectoryNotSymlink(join(leaderDir, "groups", groupKey));
+      if (createDirs) {
+        await mkdir(join(leaderDir, "groups", groupKey), { recursive: true, mode: 0o700 });
+      }
+      audienceDir = await scopedNoSymlinkPath(leaderDir, join("groups", groupKey));
+    }
+    if (note === undefined) {
+      return {
+        target: await scopedNoSymlinkPath(audienceDir, "MEMORY.md"),
+        shortRel: join(scopeRel, "MEMORY.md"),
+      };
+    }
+    const cleanNote = validateMarkdownName(note);
+    await assertDirectoryNotSymlink(join(audienceDir, "memory"));
+    if (createDirs) {
+      await mkdir(join(audienceDir, "memory"), { recursive: true, mode: 0o700 });
+    }
+    const target = await scopedNoSymlinkPath(audienceDir, join("memory", cleanNote));
+    const notesDirPath = join(audienceDir, "notes");
+    await assertDirectoryNotSymlink(notesDirPath);
+    let fallbackTarget: string | undefined;
+    if (options?.includeFallbackIfMissing === true || (await fileExists(notesDirPath))) {
+      if (createDirs && options?.includeFallbackIfMissing === true) {
+        await mkdir(notesDirPath, { recursive: true, mode: 0o700 });
+      }
+      fallbackTarget =
+        (await fileExists(notesDirPath))
+          ? await scopedNoSymlinkPath(audienceDir, join("notes", cleanNote))
+          : join(audienceDir, "notes", cleanNote);
+    }
+    return {
+      target,
+      ...(fallbackTarget ? { fallbackTarget } : {}),
+      shortRel: join(scopeRel, "memory", cleanNote),
+    };
+  }
+
+  private async resolveSkillTarget(
+    leaderId: string,
+    name: string,
+    createDirs = false,
+  ): Promise<{ readonly target: string; readonly shortRel: string }> {
+    const leaderDir = await this.ensureLeaderHome(leaderId);
+    const skillName = validateMarkdownName(name);
+    await assertDirectoryNotSymlink(join(leaderDir, "skills"));
+    if (createDirs) {
+      await mkdir(join(leaderDir, "skills"), { recursive: true, mode: 0o700 });
+    }
+    const target = await scopedNoSymlinkPath(leaderDir, join("skills", skillName));
+    return { target, shortRel: join("skills", skillName) };
+  }
+
+  async syncNavigatorManifest(
+    leader: LeaderRecord,
+    options?: {
+      readonly projectTitles?: ReadonlyMap<string, string>;
+      readonly enabledPatrolCount?: number;
+    },
+  ): Promise<string> {
+    const leaderDir = await this.ensureLeaderHome(leader.id);
+    const target = await scopedNoSymlinkPath(leaderDir, "NAVIGATOR.md");
+    const markdown = renderNavigatorManifestMarkdown(leader, options);
+    await this.withPathLock(target, async () => {
+      const existing = await readOptionalUtf8(target);
+      if (existing === markdown) return;
+      await atomicWriteUtf8(target, markdown);
+    });
+    return markdown;
+  }
+
+  async readFile(input: {
+    readonly leaderId: string;
+    readonly kind: HomeFileKind;
+    readonly scope?: CompanionScope;
+    readonly name?: string;
+    readonly triggerOrigin?: TriggerOrigin;
+  }): Promise<{ readonly content: string; readonly exists: boolean; readonly sha256: string; readonly relativePath: string }> {
+    if (input.kind === "crew" && input.triggerOrigin === "im_inbound") {
+      throw new Error("CREW.md is strictly restricted to desktop sessions.");
+    }
+    const leaderDir = await this.ensureLeaderHome(input.leaderId);
+    if (input.kind === "navigator_manifest") {
+      const target = await scopedNoSymlinkPath(leaderDir, "NAVIGATOR.md");
+      const raw = await readOptionalUtf8OrMissing(target);
+      const content = raw ?? "";
+      return { content, exists: raw !== undefined, sha256: sha256Hex(content), relativePath: "NAVIGATOR.md" };
+    }
+    if (input.kind === "soul") {
+      const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+      const primarySoul = await readOptionalUtf8OrMissing(soulTarget);
+      const legacyRole =
+        primarySoul === undefined
+          ? await readOptionalUtf8OrMissing(await scopedNoSymlinkPath(leaderDir, "ROLE.md"))
+          : undefined;
+      const content = primarySoul ?? legacyRole ?? "";
+      return {
+        content,
+        exists: primarySoul !== undefined || legacyRole !== undefined,
+        sha256: sha256Hex(content),
+        relativePath: "SOUL.md",
+      };
+    }
+    if (input.kind === "crew") {
+      const target = await scopedNoSymlinkPath(leaderDir, "CREW.md");
+      const raw = await readOptionalUtf8OrMissing(target);
+      const content = raw ?? "";
+      return { content, exists: raw !== undefined, sha256: sha256Hex(content), relativePath: "CREW.md" };
+    }
+    if (input.kind === "skill") {
+      const { target, shortRel } = await this.resolveSkillTarget(input.leaderId, input.name ?? "", false);
+      const raw = await readOptionalUtf8OrMissing(target);
+      const content = raw ?? "";
+      return { content, exists: raw !== undefined, sha256: sha256Hex(content), relativePath: shortRel };
+    }
+    const scope = input.scope ?? "private";
+    const { target, fallbackTarget, shortRel } = await this.resolveMemoryTargets(
+      input.leaderId,
+      scope,
+      input.name,
+    );
+    const primary = await readOptionalUtf8OrMissing(target);
+    const fallback =
+      primary === undefined && fallbackTarget ? await readOptionalUtf8OrMissing(fallbackTarget) : undefined;
+    const content = primary ?? fallback ?? "";
+    return {
+      content,
+      exists: primary !== undefined || fallback !== undefined,
+      sha256: sha256Hex(content),
+      relativePath: shortRel,
+    };
+  }
+
+  async writeStaticFile(input: {
+    readonly leaderId: string;
+    readonly kind: "soul" | "crew" | "skill" | "navigator_manifest";
+    readonly name?: string;
+    readonly content: string;
+    readonly skipLock?: boolean;
+  }): Promise<{ readonly sha256: string; readonly relativePath: string }> {
+    if (input.kind === "navigator_manifest") {
+      throw new Error("NAVIGATOR.md is host-managed read-only and cannot be overwritten.");
+    }
+    const leaderDir = await this.ensureLeaderHome(input.leaderId, {
+      skipMirrorReconcile: input.skipLock,
+    });
+    if (input.kind === "soul") {
+      const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+      const roleTarget = await scopedNoSymlinkPath(leaderDir, "ROLE.md");
+      const runSoulWrite = async () => {
+        const prevSoul = await readOptionalUtf8OrMissing(soulTarget);
+        await atomicWriteUtf8(soulTarget, input.content);
+        try {
+          await atomicWriteUtf8(roleTarget, input.content);
+        } catch (error) {
+          try {
+            if (prevSoul !== undefined) {
+              await atomicWriteUtf8(soulTarget, prevSoul);
+            } else {
+              await rm(soulTarget, { force: true });
+            }
+          } catch (rollbackError) {
+            const writeMsg = error instanceof Error ? error.message : String(error);
+            const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+            throw new Error(`Failed to update ROLE.md (${writeMsg}) and failed to rollback SOUL.md (${rollbackMsg}).`);
+          }
+          throw error;
+        }
+      };
+      if (input.skipLock) {
+        await runSoulWrite();
+      } else {
+        await this.withLeaderRoleLock(input.leaderId, runSoulWrite);
+      }
+      return { sha256: sha256Hex(input.content), relativePath: "SOUL.md" };
+    }
+    if (input.kind === "crew") {
+      const target = await scopedNoSymlinkPath(leaderDir, "CREW.md");
+      const runCrewWrite = async () => {
+        await atomicWriteUtf8(target, input.content);
+      };
+      if (input.skipLock) {
+        await runCrewWrite();
+      } else {
+        await this.withPathLock(target, runCrewWrite);
+      }
+      return { sha256: sha256Hex(input.content), relativePath: "CREW.md" };
+    }
+    const { target, shortRel } = await this.resolveSkillTarget(input.leaderId, input.name ?? "", true);
+    const runSkillWrite = async () => {
+      await atomicWriteUtf8(target, input.content);
+    };
+    if (input.skipLock) {
+      await runSkillWrite();
+    } else {
+      await this.withPathLock(target, runSkillWrite);
+    }
+    return { sha256: sha256Hex(input.content), relativePath: shortRel };
+  }
+
+  async writeMemoryChecked(input: {
+    readonly leaderId: string;
+    readonly scope: CompanionScope;
+    readonly note?: string;
+    readonly nextText: string;
+    readonly expectedSha256?: string;
+    readonly bypassDegradationCheck?: boolean;
+    readonly skipLock?: boolean;
+  }): Promise<CheckedMemoryWriteResult> {
+    if (Buffer.byteLength(input.nextText, "utf8") > MAX_COMPANION_FILE_BYTES) {
+      throw new Error("Memory file must fit within 64 KiB.");
+    }
+    const { target, fallbackTarget, shortRel } = await this.resolveMemoryTargets(
+      input.leaderId,
+      input.scope,
+      input.note,
+      true,
+      { skipMirrorReconcile: input.skipLock },
+    );
+
+    const runMemoryWrite = async () => {
+      const primary = await readOptionalUtf8OrMissing(target);
+      const currentText =
+        primary !== undefined
+          ? primary
+          : fallbackTarget
+            ? await readOptionalUtf8(fallbackTarget)
+            : "";
+      const currentSha256 = sha256Hex(currentText);
+      if (input.expectedSha256 !== undefined && input.expectedSha256 !== currentSha256) {
+        return {
+          status: "conflict" as const,
+          code: "sha256_mismatch" as const,
+          actualSha256: currentSha256,
+        };
+      }
+      const report = evaluateMemoryDegradation(currentText, input.nextText);
+      if (report.degraded && input.bypassDegradationCheck !== true) {
+        return {
+          status: "needs_approval" as const,
+          relativePath: shortRel,
+          report,
+        };
+      }
+      let hasRegularFallback = false;
+      if (fallbackTarget) {
+        try {
+          const stat = await lstat(fallbackTarget);
+          if (stat.isSymbolicLink()) {
+            throw new Error("Path is outside the allowed directory.");
+          }
+          hasRegularFallback = stat.isFile();
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+            throw error;
+          }
+        }
+      }
+      const syncPath = hasRegularFallback ? mirrorSyncJournalPath(target) : undefined;
+      if (syncPath && fallbackTarget) {
+        await atomicWriteRawUtf8(
+          syncPath,
+          JSON.stringify({
+            target,
+            fallbackTarget,
+            nextSha256: sha256Hex(input.nextText),
+            nextText: input.nextText,
+          }),
+        );
+      }
+      let keepSyncJournal = false;
+      try {
+        await atomicWriteUtf8(target, input.nextText);
+        if (hasRegularFallback && fallbackTarget) {
+          try {
+            const stat = await lstat(fallbackTarget);
+            if (stat.isSymbolicLink()) {
+              throw new Error("Path is outside the allowed directory.");
+            }
+            if (stat.isFile()) {
+              await atomicWriteUtf8(fallbackTarget, input.nextText);
+            }
+          } catch (error) {
+            if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+              try {
+                if (primary !== undefined) {
+                  await atomicWriteRawUtf8(target, primary);
+                } else {
+                  await rm(target, { force: true });
+                }
+              } catch (rollbackError) {
+                keepSyncJournal = true;
+                const writeMsg = error instanceof Error ? error.message : String(error);
+                const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+                throw new Error(`Failed to update legacy note mirror (${writeMsg}) and failed to rollback primary file (${rollbackMsg}).`);
+              }
+              throw error;
+            }
+          }
+        }
+      } catch (writeError) {
+        if (syncPath && !keepSyncJournal) {
+          await rm(syncPath, { force: true }).catch(() => undefined);
+        }
+        throw writeError;
+      }
+      if (syncPath) {
+        await rm(syncPath, { force: true }).catch(() => undefined);
+      }
+      return {
+        status: "written" as const,
+        sha256: sha256Hex(input.nextText),
+        relativePath: shortRel,
+      };
+    };
+
+    return input.skipLock ? runMemoryWrite() : this.withPathLock(target, runMemoryWrite);
+  }
+
+  async inspectMemoryFiles(input: {
+    readonly leaderId: string;
+    readonly scope: CompanionScope;
+    readonly note?: string;
+    readonly skipLock?: boolean;
+  }): Promise<MemoryFilesSnapshot> {
+    const { target, fallbackTarget, shortRel } = await this.resolveMemoryTargets(
+      input.leaderId,
+      input.scope,
+      input.note,
+      false,
+      { skipMirrorReconcile: input.skipLock },
+    );
+    const runInspect = async () => {
+      const primaryContent = await readOptionalUtf8OrMissing(target);
+      const fallbackContent = fallbackTarget
+        ? await readOptionalUtf8OrMissing(fallbackTarget)
+        : undefined;
+      const effectiveContent = primaryContent ?? fallbackContent ?? "";
+      return {
+        primaryExists: primaryContent !== undefined,
+        primaryContent: primaryContent ?? null,
+        primarySha256: primaryContent !== undefined ? sha256Hex(primaryContent) : null,
+        fallbackExists: fallbackContent !== undefined,
+        fallbackContent: fallbackContent ?? null,
+        fallbackSha256: fallbackContent !== undefined ? sha256Hex(fallbackContent) : null,
+        effectiveContent,
+        effectiveSha256: sha256Hex(effectiveContent),
+        relativePath: shortRel,
+      };
+    };
+    return input.skipLock ? runInspect() : this.withPathLock(target, runInspect);
+  }
+
+  async inspectSoulFiles(
+    leaderId: string,
+    options?: { readonly skipLock?: boolean },
+  ): Promise<{
+    readonly soulExists: boolean;
+    readonly soulContent: string | null;
+    readonly roleExists: boolean;
+    readonly roleContent: string | null;
+  }> {
+    const leaderDir = await this.ensureLeaderHome(leaderId, {
+      skipLegacyMigration: true,
+      skipMirrorReconcile: true,
+    });
+    const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+    const roleTarget = await scopedNoSymlinkPath(leaderDir, "ROLE.md");
+    const runInspectSoul = async () => {
+      const soulRaw = await readOptionalUtf8OrMissing(soulTarget);
+      const roleRaw = await readOptionalUtf8OrMissing(roleTarget);
+      return {
+        soulExists: soulRaw !== undefined,
+        soulContent: soulRaw ?? null,
+        roleExists: roleRaw !== undefined,
+        roleContent: roleRaw ?? null,
+      };
+    };
+    return options?.skipLock ? runInspectSoul() : this.withLeaderRoleLock(leaderId, runInspectSoul);
+  }
+
+  async restoreSoulFiles(
+    leaderId: string,
+    snapshot: {
+      readonly soulExists: boolean;
+      readonly soulContent: string | null;
+      readonly roleExists: boolean;
+      readonly roleContent: string | null;
+    },
+    options?: { readonly skipLock?: boolean },
+  ): Promise<void> {
+    const leaderDir = await this.ensureLeaderHome(leaderId, {
+      skipLegacyMigration: true,
+      skipMirrorReconcile: true,
+    });
+    const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+    const roleTarget = await scopedNoSymlinkPath(leaderDir, "ROLE.md");
+    const runRestoreSoul = async () => {
+      if (snapshot.soulExists) {
+        await atomicWriteRawUtf8(soulTarget, snapshot.soulContent ?? "");
+      } else {
+        await rm(soulTarget, { force: true });
+      }
+      if (snapshot.roleExists) {
+        await atomicWriteRawUtf8(roleTarget, snapshot.roleContent ?? "");
+      } else {
+        await rm(roleTarget, { force: true });
+      }
+    };
+    if (options?.skipLock) {
+      await runRestoreSoul();
+    } else {
+      await this.withLeaderRoleLock(leaderId, runRestoreSoul);
+    }
+  }
+
+  async restoreMemoryFiles(input: {
+    readonly leaderId: string;
+    readonly scope: CompanionScope;
+    readonly note?: string;
+    readonly expectedNextSha256: string;
+    readonly primaryExists: boolean;
+    readonly primaryContent: string | null;
+    readonly fallbackExists: boolean | null;
+    readonly fallbackContent: string | null;
+    readonly skipLock?: boolean;
+  }): Promise<{ readonly restored: boolean }> {
+    const { target, fallbackTarget } = await this.resolveMemoryTargets(
+      input.leaderId,
+      input.scope,
+      input.note,
+      input.primaryExists,
+      {
+        skipLegacyMigration: true,
+        includeFallbackIfMissing: input.fallbackExists === true,
+        skipMirrorReconcile: true,
+      },
+    );
+    const runRestoreMemory = async () => {
+      const syncPath = mirrorSyncJournalPath(target);
+      const syncRaw = await readOptionalUtf8OrMissing(syncPath).catch(() => undefined);
+      if (syncRaw !== undefined) {
+        try {
+          const parsedSync = JSON.parse(syncRaw) as { readonly nextSha256?: unknown };
+          if (parsedSync && parsedSync.nextSha256 === input.expectedNextSha256) {
+            await rm(syncPath, { force: true }).catch(() => undefined);
+          }
+        } catch {
+          await rm(syncPath, { force: true }).catch(() => undefined);
+        }
+      }
+      const currentPrimary = await readOptionalUtf8OrMissing(target);
+      const matchesNextPrimary =
+        currentPrimary !== undefined && sha256Hex(currentPrimary) === input.expectedNextSha256;
+      const strayMigratedPrimary =
+        !input.primaryExists &&
+        currentPrimary !== undefined &&
+        input.fallbackExists === true &&
+        currentPrimary === (input.fallbackContent ?? "");
+      if (matchesNextPrimary || strayMigratedPrimary) {
+        if (input.primaryExists) {
+          await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+          await atomicWriteRawUtf8(target, input.primaryContent ?? "");
+        } else {
+          await rm(target, { force: true });
+        }
+      }
+      if (fallbackTarget) {
+        const currentFallback = await readOptionalUtf8OrMissing(fallbackTarget);
+        if (
+          currentFallback !== undefined &&
+          sha256Hex(currentFallback) === input.expectedNextSha256
+        ) {
+          if (input.fallbackExists === true) {
+            await assertDirectoryNotSymlink(dirname(fallbackTarget));
+            await mkdir(dirname(fallbackTarget), { recursive: true, mode: 0o700 });
+            await atomicWriteRawUtf8(fallbackTarget, input.fallbackContent ?? "");
+          } else if (input.fallbackExists === null) {
+            await assertDirectoryNotSymlink(dirname(fallbackTarget));
+            await mkdir(dirname(fallbackTarget), { recursive: true, mode: 0o700 });
+            await atomicWriteRawUtf8(fallbackTarget, input.primaryContent ?? "");
+          } else {
+            await rm(fallbackTarget, { force: true });
+          }
+        }
+      }
+      const afterPrimary = await readOptionalUtf8OrMissing(target);
+      const afterFallback = fallbackTarget
+        ? await readOptionalUtf8OrMissing(fallbackTarget)
+        : undefined;
+      const primaryMatches = input.primaryExists
+        ? afterPrimary === (input.primaryContent ?? "")
+        : afterPrimary === undefined;
+      const fallbackMatches =
+        !fallbackTarget || input.fallbackExists === null
+          ? afterFallback === undefined || sha256Hex(afterFallback) !== input.expectedNextSha256
+          : input.fallbackExists
+            ? afterFallback === (input.fallbackContent ?? "")
+            : afterFallback === undefined;
+      return { restored: primaryMatches && fallbackMatches };
+    };
+    return input.skipLock ? runRestoreMemory() : this.withPathLock(target, runRestoreMemory);
+  }
+
+  async getHomeSnapshot(leader: LeaderRecord): Promise<NavigatorHomeSnapshot> {
+    const leaderDir = await this.ensureLeaderHome(leader.id);
+    const [manifest, soul, crew, privMem] = await Promise.all([
+      this.readFile({ leaderId: leader.id, kind: "navigator_manifest" }),
+      this.readFile({ leaderId: leader.id, kind: "soul" }),
+      this.readFile({ leaderId: leader.id, kind: "crew" }),
+      this.readFile({ leaderId: leader.id, kind: "memory", scope: "private" }),
+    ]);
+    const listMarkdown = async (dirPath: string) => {
+      try {
+        await assertDirectoryNotSymlink(dirPath);
+        const entries = await readdir(dirPath, { withFileTypes: true });
+        return entries
+          .filter((entry) => entry.isFile() && !entry.isSymbolicLink() && entry.name.endsWith(".md"))
+          .map((entry) => entry.name)
+          .sort();
+      } catch {
+        return [];
+      }
+    };
+    const [memoryNotes, legacyNotes, skills] = await Promise.all([
+      listMarkdown(join(leaderDir, "private", "memory")),
+      listMarkdown(join(leaderDir, "private", "notes")),
+      listMarkdown(join(leaderDir, "skills")),
+    ]);
+    const privateNotes = [...new Set([...memoryNotes, ...legacyNotes])].sort();
+    let groupScopes: string[] = [];
+    try {
+      const groupsDir = join(leaderDir, "groups");
+      await assertDirectoryNotSymlink(groupsDir);
+      const groupEntries = await readdir(groupsDir, { withFileTypes: true });
+      groupScopes = groupEntries
+        .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+        .map((entry) => `group:${entry.name}`)
+        .sort();
+    } catch {
+      groupScopes = [];
+    }
+    return {
+      leaderId: leader.id,
+      rootDir: leaderDir,
+      navigatorManifest: manifest.content,
+      soul: soul.content,
+      soulSha256: soul.sha256,
+      crew: crew.content,
+      crewSha256: crew.sha256,
+      privateMemory: privMem.content,
+      privateMemorySha256: privMem.sha256,
+      privateNotes,
+      groupScopes,
+      skills,
+    };
+  }
+
+  async buildDesktopPromptContext(input: {
+    readonly leader: LeaderRecord;
+    readonly triggerOrigin: TriggerOrigin;
+    readonly itemsSummaryText?: string;
+    readonly crewSummaryText?: string;
+    readonly squadsSummaryText?: string;
+    readonly pendingInquiriesCount?: number;
+  }): Promise<string> {
+    const [manifest, soul, crew, privMem] = await Promise.all([
+      this.readFile({ leaderId: input.leader.id, kind: "navigator_manifest" }).catch(() => ({ content: "" })),
+      this.readFile({ leaderId: input.leader.id, kind: "soul" }).catch(() => ({ content: "" })),
+      input.triggerOrigin === "im_inbound"
+        ? Promise.resolve({ content: "" })
+        : this.readFile({ leaderId: input.leader.id, kind: "crew", triggerOrigin: input.triggerOrigin }).catch(() => ({ content: "" })),
+      this.readFile({ leaderId: input.leader.id, kind: "memory", scope: "private" }).catch(() => ({ content: "" })),
+    ]);
+
+    const parts: string[] = [
+      `<navigator_home leaderId="${escapePromptSectionXml(input.leader.id)}" triggerOrigin="${input.triggerOrigin}">`,
+    ];
+    if (manifest.content) {
+      parts.push(`<navigator_manifest>\n${escapePromptSectionXml(truncateCodePoints(manifest.content, 3000))}\n</navigator_manifest>`);
+    }
+    if (soul.content) {
+      parts.push(`<navigator_soul>\n${escapePromptSectionXml(truncateCodePoints(soul.content, 3500))}\n</navigator_soul>`);
+    }
+    if (crew.content && input.triggerOrigin !== "im_inbound") {
+      parts.push(`<navigator_crew_manual>\n${escapePromptSectionXml(truncateCodePoints(crew.content, 3500))}\n</navigator_crew_manual>`);
+    }
+    if (privMem.content) {
+      parts.push(`<navigator_private_memory>\n${escapePromptSectionXml(truncateCodePoints(privMem.content, 3500))}\n</navigator_private_memory>`);
+    }
+    if (input.itemsSummaryText) {
+      parts.push(`<navigator_items>\n${escapePromptSectionXml(truncateCodePoints(input.itemsSummaryText, 2000))}\n</navigator_items>`);
+    }
+    if (input.crewSummaryText) {
+      parts.push(`<navigator_crew_slots>\n${escapePromptSectionXml(truncateCodePoints(input.crewSummaryText, 1000))}\n</navigator_crew_slots>`);
+    }
+    if (input.squadsSummaryText) {
+      parts.push(`<navigator_squads>\n${escapePromptSectionXml(truncateCodePoints(input.squadsSummaryText, 1500))}\n</navigator_squads>`);
+    }
+    if ((input.pendingInquiriesCount ?? 0) > 0) {
+      parts.push(`<navigator_pending_inquiries count="${input.pendingInquiriesCount}" />`);
+    }
+    parts.push("</navigator_home>");
+    const combined = parts.join("\n");
+    return truncateUtf8Bytes(combined, MAX_HOME_PROMPT_BYTES);
+  }
+}
+
+export async function syncLeaderSoulFilesAndDb(input: {
+  readonly home: XtworkNavigatorHome;
+  readonly leaders?: Pick<LeaderStore, "updateLeader"> | undefined;
+  readonly leaderId: string;
+  readonly content: string;
+  readonly extraPatch?: Omit<Parameters<LeaderStore["updateLeader"]>[1], "role"> | undefined;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly sha256: string;
+      readonly relativePath: string;
+      readonly leaderUpdated: boolean;
+      readonly leader?: LeaderRecord | undefined;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "not_found" | "error";
+      readonly message: string;
+    }
+> {
+  if (Buffer.byteLength(input.content, "utf8") > MAX_COMPANION_FILE_BYTES) {
+    return {
+      ok: false,
+      reason: "error",
+      message: "Navigator home files must fit within 64 KiB.",
+    };
+  }
+  return input.home.withLeaderRoleLock(input.leaderId, async () => {
+    const leaderDir = await input.home.ensureLeaderHome(input.leaderId, {
+      skipLegacyMigration: true,
+      skipMirrorReconcile: true,
+    });
+    const prev = await input.home.inspectSoulFiles(input.leaderId, { skipLock: true });
+    const journalPath = input.leaders ? roleSyncJournalPath(leaderDir) : undefined;
+    if (journalPath) {
+      await atomicWriteRawUtf8(
+        journalPath,
+        JSON.stringify({
+          leaderId: input.leaderId,
+          nextRole: input.content,
+          prevSoulExists: prev.soulExists,
+          prevSoulContent: prev.soulContent,
+          prevRoleExists: prev.roleExists,
+          prevRoleContent: prev.roleContent,
+        }),
+      );
+    }
+    let written;
+    try {
+      written = await input.home.writeStaticFile({
+        leaderId: input.leaderId,
+        kind: "soul",
+        content: input.content,
+        skipLock: true,
+      });
+    } catch (writeError) {
+      if (journalPath) {
+        await rm(journalPath, { force: true }).catch(() => undefined);
+      }
+      throw writeError;
+    }
+    if (!input.leaders) {
+      return {
+        ok: true,
+        sha256: written.sha256,
+        relativePath: written.relativePath,
+        leaderUpdated: false,
+      };
+    }
+    try {
+      const updated = await Effect.runPromise(
+        input.leaders.updateLeader(input.leaderId, {
+          ...(input.extraPatch ?? {}),
+          role: input.content,
+        }),
+      );
+      if (!updated) {
+        await input.home.restoreSoulFiles(input.leaderId, prev, { skipLock: true }).catch(() => undefined);
+        if (journalPath) {
+          await rm(journalPath, { force: true }).catch(() => undefined);
+        }
+        return {
+          ok: false,
+          reason: "not_found",
+          message: "找不到对应的领航员。",
+        };
+      }
+      if (journalPath) {
+        await rm(journalPath, { force: true }).catch(() => undefined);
+      }
+      return {
+        ok: true,
+        sha256: written.sha256,
+        relativePath: written.relativePath,
+        leaderUpdated: true,
+        leader: updated,
+      };
+    } catch (error) {
+      try {
+        await input.home.restoreSoulFiles(input.leaderId, prev, { skipLock: true });
+        if (journalPath) {
+          await rm(journalPath, { force: true }).catch(() => undefined);
+        }
+      } catch (rollbackError) {
+        const updateMsg = error instanceof Error ? error.message : String(error);
+        const rollbackMsg =
+          rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+        return {
+          ok: false,
+          reason: "error",
+          message: `${updateMsg} (rollback failed: ${rollbackMsg})`,
+        };
+      }
+      return {
+        ok: false,
+        reason: "error",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+}
+
+export async function reconcilePendingRoleSync(input: {
+  readonly home: XtworkNavigatorHome;
+  readonly leaders: Pick<LeaderStore, "getLeader">;
+  readonly leaderId: string;
+}): Promise<{ readonly reconciled: boolean }> {
+  return input.home.withLeaderRoleLock(input.leaderId, async () => {
+    const leaderDir = await input.home.ensureLeaderHome(input.leaderId, {
+      skipLegacyMigration: true,
+      skipMirrorReconcile: true,
+    });
+    const journalPath = roleSyncJournalPath(leaderDir);
+    const raw = await readOptionalUtf8OrMissing(journalPath);
+    if (raw === undefined) {
+      return { reconciled: false };
+    }
+    let parsed:
+      | {
+          readonly leaderId?: unknown;
+          readonly nextRole?: unknown;
+          readonly prevSoulExists?: unknown;
+          readonly prevSoulContent?: unknown;
+          readonly prevRoleExists?: unknown;
+          readonly prevRoleContent?: unknown;
+        }
+      | undefined;
+    try {
+      parsed = JSON.parse(raw) as typeof parsed;
+    } catch {
+      await rm(journalPath, { force: true }).catch(() => undefined);
+      return { reconciled: false };
+    }
+    if (!parsed || parsed.leaderId !== input.leaderId || typeof parsed.nextRole !== "string") {
+      await rm(journalPath, { force: true }).catch(() => undefined);
+      return { reconciled: false };
+    }
+    const dbLeader = await Effect.runPromise(input.leaders.getLeader(input.leaderId));
+    const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+    const roleTarget = await scopedNoSymlinkPath(leaderDir, "ROLE.md");
+    if (!dbLeader) {
+      await input.home.restoreSoulFiles(
+        input.leaderId,
+        {
+          soulExists: parsed.prevSoulExists === true,
+          soulContent: typeof parsed.prevSoulContent === "string" ? parsed.prevSoulContent : null,
+          roleExists: parsed.prevRoleExists === true,
+          roleContent: typeof parsed.prevRoleContent === "string" ? parsed.prevRoleContent : null,
+        },
+        { skipLock: true },
+      );
+      await rm(journalPath, { force: true }).catch(() => undefined);
+      return { reconciled: true };
+    }
+    if (dbLeader.role === parsed.nextRole) {
+      await atomicWriteRawUtf8(soulTarget, dbLeader.role);
+      await atomicWriteRawUtf8(roleTarget, dbLeader.role);
+    } else {
+      const prevSoul = typeof parsed.prevSoulContent === "string" ? parsed.prevSoulContent : null;
+      const prevRole = typeof parsed.prevRoleContent === "string" ? parsed.prevRoleContent : null;
+      const prevMatchedDb =
+        (parsed.prevSoulExists === true && prevSoul === dbLeader.role) ||
+        (parsed.prevRoleExists === true && prevRole === dbLeader.role) ||
+        (parsed.prevSoulExists === false && parsed.prevRoleExists === false && dbLeader.role === "");
+      if (prevMatchedDb) {
+        await input.home.restoreSoulFiles(
+          input.leaderId,
+          {
+            soulExists: parsed.prevSoulExists === true,
+            soulContent: prevSoul,
+            roleExists: parsed.prevRoleExists === true,
+            roleContent: prevRole,
+          },
+          { skipLock: true },
+        );
+      } else {
+        await atomicWriteRawUtf8(soulTarget, dbLeader.role);
+        await atomicWriteRawUtf8(roleTarget, dbLeader.role);
+      }
+    }
+    await rm(journalPath, { force: true }).catch(() => undefined);
+    return { reconciled: true };
+  });
+}

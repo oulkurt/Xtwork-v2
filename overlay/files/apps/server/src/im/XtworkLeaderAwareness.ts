@@ -2,9 +2,9 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { projectThreadAwarenessV2, type AgentAwarenessPhase } from "@t3tools/shared/agentAwareness";
 import * as DateTime from "effect/DateTime";
+import type { PluginApprovalRequest, XtworkPluginApprovals } from "../mcp/XtworkPluginApprovals.ts";
 import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import {
-  DEFAULT_LEADER_ID,
   evaluateThreadAccess,
   type ApprovalRequest,
   type ImApprovals,
@@ -12,6 +12,11 @@ import {
   type TurnExecutionContext,
 } from "./XtworkImSecurity.ts";
 import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
+import {
+  classifyNavigatorTargetOwnership,
+  resolveSnapshotThreadAncestors,
+  type NavigatorTargetThread,
+} from "./XtworkNavigatorScope.ts";
 
 export interface ScopedThreadSummary {
   readonly threadId: string;
@@ -27,7 +32,7 @@ export interface ScopedThreadSummary {
   readonly pendingApprovalCount: number;
 }
 
-export interface ScopedAwarenessView {
+export interface CountsOnlyAwarenessView {
   readonly snapshotSequence: number;
   readonly needsYouCount: number;
   readonly startingCount: number;
@@ -38,27 +43,21 @@ export interface ScopedAwarenessView {
   readonly pendingApprovalCount: number;
   readonly latestCompletedKey: string | null;
   readonly latestCompletedAtMs: number | null;
+}
+
+export interface ScopedAwarenessView extends CountsOnlyAwarenessView {
   readonly threads: readonly ScopedThreadSummary[];
 }
 
 export interface OwnerNeedsYouView {
   readonly awareness: ScopedAwarenessView;
   readonly approvals: readonly ApprovalRequest[];
+  readonly pluginApprovals: readonly PluginApprovalRequest[];
 }
 
 const NEEDS_YOU_PHASES = new Set<AgentAwarenessPhase>(["waiting_for_input", "waiting_for_approval", "failed"]);
 
-/**
- * Build a strictly audience-filtered cross-session status view from T3's atomic
- * `getAgentAwarenessSnapshot()` plus scoped `ImApprovals` counts.
- *
- * Enforces ADR-013 §3:
- * - Pre-filters threads via `evaluateThreadAccess(..., action: "status_read")` BEFORE counting,
- *   paging, or returning titles/blockers.
- * - Never exposes raw `ImApprovals.details` or approval actions in `status_read` output.
- * - Produces zero "read / delivered" side effects (unlike `t3_thread_read`).
- */
-export function buildScopedAwareness(input: {
+export interface ScopedAwarenessInput {
   readonly caller: TurnExecutionContext;
   readonly leader: LeaderRecord;
   readonly snapshotSequence: number;
@@ -66,39 +65,61 @@ export function buildScopedAwareness(input: {
   readonly projectTitleById?: ReadonlyMap<string, string>;
   readonly leaderStore: Pick<LeaderStore, "isProtectedThreadSync" | "getProtectedContextSync">;
   readonly approvals: Pick<ImApprovals, "listStatusSummary">;
+  readonly pluginApprovals?: Pick<XtworkPluginApprovals, "list"> | undefined;
+  readonly unlistedPluginApprovalTargets?: ReadonlyMap<string, NavigatorTargetThread> | undefined;
   readonly environmentId?: EnvironmentId;
   readonly excludeThreadId?: string | null;
-}): ScopedAwarenessView {
-  const {
-    caller,
-    leader,
-    snapshotSequence,
-    snapshotThreads,
-    projectTitleById,
-    leaderStore,
-    approvals,
-    excludeThreadId,
-  } = input;
-  const environmentId = input.environmentId ?? EnvironmentId.make("local");
-  const ownerDmGrants = new Set(leader.ownerDmDesktopGrants);
+}
 
-  // Step 1: Pre-filter visible threads BEFORE counting, projecting, or querying approval counts.
+function isVerifiedDesktopOwnerCaller(caller: TurnExecutionContext): boolean {
+  return caller.source === "desktop" && caller.replyAudience === "local_only" && caller.senderRole === "owner";
+}
+
+function resolveAuthorizedThreadIds(input: ScopedAwarenessInput): {
+  readonly authorizedThreads: ReadonlyArray<{
+    readonly thread: AgentAwarenessThread;
+    readonly isProtected: boolean;
+    readonly replyAudience: ReplyAudience;
+  }>;
+  readonly allowedThreadIds: ReadonlySet<string>;
+  readonly snapshotThreadIds: ReadonlySet<string>;
+} {
+  const { caller, leader, snapshotThreads, excludeThreadId } = input;
+  const ownerDmGrants = new Set(leader.ownerDmDesktopGrants);
+  const threadsById = new Map<string, AgentAwarenessThread>();
+  for (const thread of snapshotThreads) {
+    threadsById.set(thread.id, thread);
+  }
   const authorizedThreads: Array<{
     readonly thread: AgentAwarenessThread;
     readonly isProtected: boolean;
     readonly replyAudience: ReplyAudience;
   }> = [];
   const allowedThreadIds = new Set<string>();
+  const snapshotThreadIds = new Set<string>();
 
   for (const thread of snapshotThreads) {
+    snapshotThreadIds.add(thread.id);
     if (excludeThreadId && thread.id === excludeThreadId) continue;
-    const isProtected = leaderStore.isProtectedThreadSync(thread.id);
-    const protectedCtx = isProtected ? leaderStore.getProtectedContextSync(thread.id) : undefined;
-    const replyAudience: ReplyAudience = protectedCtx?.replyAudience ?? (isProtected ? "group" : "local_only");
+    const resolvedAncestry = resolveSnapshotThreadAncestors(thread, threadsById);
+    const ownership = classifyNavigatorTargetOwnership(
+      {
+        threadId: thread.id,
+        projectId: thread.projectId,
+        forkedFromThreadId: resolvedAncestry.forkedFromThreadId,
+        parentThreadId: resolvedAncestry.parentThreadId,
+        rootThreadId: resolvedAncestry.rootThreadId,
+        ancestorThreadIds: resolvedAncestry.ancestorThreadIds,
+      },
+      input.leaderStore,
+    );
+    const isProtected = ownership.isProtected;
+    const replyAudience = ownership.replyAudience;
 
     const decision = evaluateThreadAccess({
       caller,
       callerLeaderId: leader.id,
+      callerThreadId: leader.pinnedThreadId,
       awarenessScope: leader.awarenessScope,
       ownerDmDesktopGrants: ownerDmGrants,
       imPolicy: leader.imPolicy,
@@ -107,10 +128,13 @@ export function buildScopedAwareness(input: {
         threadId: thread.id,
         projectId: thread.projectId,
         isProtected,
+        isLeaderDesktop: ownership.isLeaderDesktop,
         replyAudience,
-        leaderId: protectedCtx?.leaderId ?? (isProtected ? DEFAULT_LEADER_ID : null),
-        connectionId: protectedCtx?.connectionId ?? null,
-        chatId: protectedCtx?.chatId ?? null,
+        leaderId: ownership.ownerLeaderId,
+        connectionId: ownership.connectionId,
+        chatId: ownership.chatId,
+        parentThreadId: resolvedAncestry.parentThreadId ?? resolvedAncestry.forkedFromThreadId,
+        rootThreadId: resolvedAncestry.rootThreadId,
       },
     });
     if (!decision.allowed) continue;
@@ -119,10 +143,104 @@ export function buildScopedAwareness(input: {
     authorizedThreads.push({ thread, isProtected, replyAudience });
   }
 
-  // Step 2: Aggregate IM approval COUNTS strictly over authorized threads (zero raw `details`).
-  const approvalSummary = approvals.listStatusSummary(allowedThreadIds);
+  return { authorizedThreads, allowedThreadIds, snapshotThreadIds };
+}
 
-  // Step 3: Project phase via T3's `projectThreadAwarenessV2` and elevate threads with pending IM approvals.
+function filterScopedPluginApprovals(input: {
+  readonly caller: TurnExecutionContext;
+  readonly leader: LeaderRecord;
+  readonly allowedThreadIds: ReadonlySet<string>;
+  readonly snapshotThreadIds: ReadonlySet<string>;
+  readonly leaderStore: Pick<LeaderStore, "isProtectedThreadSync" | "getProtectedContextSync">;
+  readonly pluginApprovals?: Pick<XtworkPluginApprovals, "list"> | undefined;
+  readonly unlistedPluginApprovalTargets?: ReadonlyMap<string, NavigatorTargetThread> | undefined;
+}): readonly PluginApprovalRequest[] {
+  if (!isVerifiedDesktopOwnerCaller(input.caller) || !input.pluginApprovals) {
+    return [];
+  }
+  const all = input.pluginApprovals.list();
+  if (all.length === 0) return [];
+  const ownerDmGrants = new Set(input.leader.ownerDmDesktopGrants);
+  return all.filter((item) => {
+    if (input.leader.pinnedThreadId && item.threadId === input.leader.pinnedThreadId) {
+      return true;
+    }
+    if (input.allowedThreadIds.has(item.threadId)) {
+      return true;
+    }
+    if (input.snapshotThreadIds.has(item.threadId)) {
+      return false;
+    }
+    if (input.leaderStore.isProtectedThreadSync(item.threadId)) {
+      return false;
+    }
+    const target = input.unlistedPluginApprovalTargets?.get(item.threadId) ?? {
+      threadId: item.threadId,
+    };
+    const ownership = classifyNavigatorTargetOwnership(target, input.leaderStore);
+    if (ownership.isProtected) {
+      return false;
+    }
+    if (ownership.isLeaderDesktop || ownership.ownerLeaderId !== null) {
+      return ownership.ownerLeaderId === input.leader.id;
+    }
+    const decision = evaluateThreadAccess({
+      caller: input.caller,
+      callerLeaderId: input.leader.id,
+      callerThreadId: input.leader.pinnedThreadId,
+      awarenessScope: input.leader.awarenessScope,
+      ownerDmDesktopGrants: ownerDmGrants,
+      imPolicy: input.leader.imPolicy,
+      action: "status_read",
+      target: {
+        threadId: target.threadId,
+        projectId: target.projectId ?? null,
+        isProtected: ownership.isProtected,
+        isLeaderDesktop: ownership.isLeaderDesktop,
+        replyAudience: ownership.replyAudience,
+        leaderId: ownership.ownerLeaderId,
+        connectionId: ownership.connectionId,
+        chatId: ownership.chatId,
+        parentThreadId: target.parentThreadId ?? target.forkedFromThreadId ?? null,
+        rootThreadId: target.rootThreadId ?? null,
+      },
+    });
+    return decision.allowed;
+  });
+}
+
+export function buildScopedAwareness(input: ScopedAwarenessInput): ScopedAwarenessView {
+  const {
+    caller,
+    leader,
+    snapshotSequence,
+    projectTitleById,
+    leaderStore,
+    approvals,
+    pluginApprovals,
+  } = input;
+  const environmentId = input.environmentId ?? EnvironmentId.make("local");
+
+  const { authorizedThreads, allowedThreadIds, snapshotThreadIds } = resolveAuthorizedThreadIds(input);
+
+  const approvalSummary = approvals.listStatusSummary(allowedThreadIds);
+  const scopedPluginApprovals = filterScopedPluginApprovals({
+    caller,
+    leader,
+    allowedThreadIds,
+    snapshotThreadIds,
+    leaderStore,
+    pluginApprovals,
+    unlistedPluginApprovalTargets: input.unlistedPluginApprovalTargets,
+  });
+  const pluginCountByThread: Record<string, number> = {};
+  let pluginCountInThreads = 0;
+  for (const req of scopedPluginApprovals) {
+    if (!allowedThreadIds.has(req.threadId)) continue;
+    pluginCountByThread[req.threadId] = (pluginCountByThread[req.threadId] ?? 0) + 1;
+    pluginCountInThreads += 1;
+  }
+
   const summaries: ScopedThreadSummary[] = [];
   let needsYouCount = 0;
   let startingCount = 0;
@@ -141,7 +259,8 @@ export function buildScopedAwareness(input: {
       project: { title: projectTitle },
       thread,
     });
-    const pendingForThread = approvalSummary.countByThreadId[thread.id] ?? 0;
+    const pendingForThread =
+      (approvalSummary.countByThreadId[thread.id] ?? 0) + (pluginCountByThread[thread.id] ?? 0);
 
     if (!projected && pendingForThread === 0) continue;
 
@@ -220,17 +339,29 @@ export function buildScopedAwareness(input: {
     waitingCount,
     completedCount,
     failedCount,
-    pendingApprovalCount: approvalSummary.totalCount,
+    pendingApprovalCount: approvalSummary.totalCount + pluginCountInThreads,
     latestCompletedKey,
     latestCompletedAtMs,
     threads: summaries,
   };
 }
 
-/**
- * Full Needs You payload for verified desktop Owner only: includes scoped awareness plus
- * raw `ImApprovals` entries belonging to this Leader so Owner can inspect args & approve.
- */
+export function buildCountsOnlyAwareness(input: ScopedAwarenessInput): CountsOnlyAwarenessView {
+  const scoped = buildScopedAwareness(input);
+  return {
+    snapshotSequence: scoped.snapshotSequence,
+    needsYouCount: scoped.needsYouCount,
+    startingCount: scoped.startingCount,
+    runningCount: scoped.runningCount,
+    waitingCount: scoped.waitingCount,
+    completedCount: scoped.completedCount,
+    failedCount: scoped.failedCount,
+    pendingApprovalCount: scoped.pendingApprovalCount,
+    latestCompletedKey: scoped.latestCompletedKey,
+    latestCompletedAtMs: scoped.latestCompletedAtMs,
+  };
+}
+
 export function buildOwnerNeedsYou(input: {
   readonly caller: TurnExecutionContext;
   readonly leader: LeaderRecord;
@@ -239,25 +370,32 @@ export function buildOwnerNeedsYou(input: {
   readonly projectTitleById?: ReadonlyMap<string, string>;
   readonly leaderStore: Pick<LeaderStore, "isProtectedThreadSync" | "getProtectedContextSync">;
   readonly approvals: Pick<ImApprovals, "list" | "listStatusSummary">;
+  readonly pluginApprovals?: Pick<XtworkPluginApprovals, "list"> | undefined;
+  readonly unlistedPluginApprovalTargets?: ReadonlyMap<string, NavigatorTargetThread> | undefined;
   readonly environmentId?: EnvironmentId;
 }): OwnerNeedsYouView {
-  const awareness = buildScopedAwareness({
+  const scopedInput: ScopedAwarenessInput = {
     ...input,
     excludeThreadId: input.leader.pinnedThreadId,
-  });
-  const isVerifiedDesktopOwner =
-    input.caller.source === "desktop" &&
-    input.caller.replyAudience === "local_only" &&
-    input.caller.senderRole === "owner";
+  };
+  const { allowedThreadIds, snapshotThreadIds } = resolveAuthorizedThreadIds(scopedInput);
+  const awareness = buildScopedAwareness(scopedInput);
+  const isVerifiedDesktopOwner = isVerifiedDesktopOwnerCaller(input.caller);
   const approvals = isVerifiedDesktopOwner
     ? input.approvals.list().filter((item) => item.leaderId === input.leader.id)
     : [];
-  return { awareness, approvals };
+  const pluginApprovals = filterScopedPluginApprovals({
+    caller: input.caller,
+    leader: input.leader,
+    allowedThreadIds,
+    snapshotThreadIds,
+    leaderStore: input.leaderStore,
+    pluginApprovals: input.pluginApprovals,
+    unlistedPluginApprovalTargets: input.unlistedPluginApprovalTargets,
+  });
+  return { awareness, approvals, pluginApprovals };
 }
 
-/**
- * Redact tokens, secrets, and user home paths before exporting diagnostic snapshots (ADR-013 §4).
- */
 export function redactDiagnosticText(raw: string): string {
   return raw
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [REDACTED]")

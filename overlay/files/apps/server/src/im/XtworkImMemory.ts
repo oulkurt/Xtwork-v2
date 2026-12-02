@@ -1,10 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
-import { access, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
-import { DEFAULT_LEADER_ID, scopedPath, type CompanionScope, type MemoryScope } from "./XtworkImSecurity.ts";
+import { dirname, join, relative } from "node:path";
+import { DEFAULT_LEADER_ID, scopedNoSymlinkPath, type CompanionScope, type MemoryScope } from "./XtworkImSecurity.ts";
 
 export const MAX_COMPANION_FILE_BYTES = 65_536;
+const MAX_READ_COMPANION_BYTES = 4 * 1024 * 1024;
 
 export function memoryScope(value: unknown): MemoryScope {
   if (value === "role" || value === "private") return value;
@@ -30,11 +32,19 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-/**
- * Recursively copy individual missing files from `src` into `dst` without ever overwriting
- * existing files in `dst`. Safe to resume after partial/interrupted migrations (S10).
- */
-async function copyMissingEntries(src: string, dst: string): Promise<void> {
+async function assertDirectoryNotSymlink(path: string): Promise<void> {
+  try {
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error("Path is outside the allowed directory.");
+    }
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw error;
+  }
+}
+
+async function copyMissingEntries(src: string, dst: string, root: string): Promise<void> {
   let stat;
   try {
     stat = await lstat(src);
@@ -43,26 +53,39 @@ async function copyMissingEntries(src: string, dst: string): Promise<void> {
     throw error;
   }
   if (stat.isSymbolicLink()) return;
+  try {
+    const dstStat = await lstat(dst);
+    if (dstStat.isSymbolicLink()) {
+      throw new Error("Path is outside the allowed directory.");
+    }
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+      throw error;
+    }
+  }
+  const safeDst = await scopedNoSymlinkPath(root, relative(root, dst));
   if (stat.isFile()) {
-    if (await exists(dst)) return;
-    await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
+    if (await exists(safeDst)) return;
+    await assertDirectoryNotSymlink(dirname(safeDst));
+    await mkdir(dirname(safeDst), { recursive: true, mode: 0o700 });
     const data = await readFile(src);
-    const temp = join(dirname(dst), `.${randomUUID()}.migrate.tmp`);
+    const temp = join(dirname(safeDst), `.${randomUUID()}.migrate.tmp`);
     try {
       await writeFile(temp, data, { flag: "wx", mode: 0o600 });
-      if (await exists(dst)) return;
-      await rename(temp, dst);
+      if (await exists(safeDst)) return;
+      await rename(temp, safeDst);
     } finally {
       await rm(temp, { force: true });
     }
     return;
   }
   if (stat.isDirectory()) {
-    await mkdir(dst, { recursive: true, mode: 0o700 });
+    await mkdir(safeDst, { recursive: true, mode: 0o700 });
+    await assertDirectoryNotSymlink(safeDst);
     const entries = await readdir(src, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
-      await copyMissingEntries(join(src, entry.name), join(dst, entry.name));
+      await copyMissingEntries(join(src, entry.name), join(safeDst, entry.name), root);
     }
   }
 }
@@ -75,16 +98,12 @@ export class XtworkImMemory {
     this.root = root;
   }
 
-  /**
-   * Idempotently migrate legacy ADR-011 root companion files (`ROLE.md`, `private/`, `groups/`)
-   * into `leaders/<defaultLeaderId>/` per ADR-013 §5. Copies missing files individually so an
-   * interrupted migration finishes cleanly on restart without ever clobbering existing Leader files.
-   */
   async ensureMigrated(defaultLeaderId = DEFAULT_LEADER_ID): Promise<void> {
     if (this.migrated) return;
     const leaderId = validateLeaderId(defaultLeaderId);
+    await assertDirectoryNotSymlink(this.root);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
-    const leaderDir = await scopedPath(this.root, join("leaders", leaderId));
+    const leaderDir = await scopedNoSymlinkPath(this.root, join("leaders", leaderId));
     await mkdir(leaderDir, { recursive: true, mode: 0o700 });
 
     const legacyItems = ["ROLE.md", "private", "groups"] as const;
@@ -92,45 +111,93 @@ export class XtworkImMemory {
       const src = join(this.root, item);
       const dst = join(leaderDir, item);
       if (await exists(src)) {
-        await copyMissingEntries(src, dst);
+        await copyMissingEntries(src, dst, leaderDir);
       }
     }
     this.migrated = true;
   }
 
-  private async path(scope: MemoryScope, note?: string, leaderId = DEFAULT_LEADER_ID) {
+  private async resolvePaths(
+    scope: MemoryScope,
+    note?: string,
+    leaderId = DEFAULT_LEADER_ID,
+    createDirs = false,
+  ): Promise<{ readonly primary: string; readonly fallback?: string }> {
     await this.ensureMigrated();
     const safeLeader = validateLeaderId(leaderId);
     if (note !== undefined && (scope === "role" || !/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(note))) {
       throw new Error("Expected a Markdown note name.");
     }
-    const leaderRoot = join("leaders", safeLeader);
-    const folder =
-      scope === "role"
-        ? leaderRoot
-        : scope === "private"
-          ? join(leaderRoot, "private")
-          : join(leaderRoot, "groups", scope.slice(6));
+    await assertDirectoryNotSymlink(this.root);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
-    return scopedPath(
-      this.root,
-      join(folder, note === undefined ? (scope === "role" ? "ROLE.md" : "MEMORY.md") : join("notes", note)),
-    );
+    await assertDirectoryNotSymlink(join(this.root, "leaders"));
+    const leaderDir = await scopedNoSymlinkPath(this.root, join("leaders", safeLeader));
+    await assertDirectoryNotSymlink(leaderDir);
+    if (scope === "role") {
+      if (createDirs) {
+        await mkdir(leaderDir, { recursive: true, mode: 0o700 });
+      }
+      return {
+        primary: await scopedNoSymlinkPath(leaderDir, "ROLE.md"),
+      };
+    }
+    if (scope !== "private") {
+      const groupKey = scope.slice(6);
+      await assertDirectoryNotSymlink(join(leaderDir, "groups"));
+      await assertDirectoryNotSymlink(join(leaderDir, "groups", groupKey));
+    }
+    const audienceRel = scope === "private" ? "private" : join("groups", scope.slice(6));
+    const audienceDir = await scopedNoSymlinkPath(leaderDir, audienceRel);
+    await assertDirectoryNotSymlink(audienceDir);
+    if (note === undefined) {
+      if (createDirs) {
+        await mkdir(audienceDir, { recursive: true, mode: 0o700 });
+      }
+      return {
+        primary: await scopedNoSymlinkPath(audienceDir, "MEMORY.md"),
+      };
+    }
+    await assertDirectoryNotSymlink(join(audienceDir, "memory"));
+    if (createDirs) {
+      await mkdir(join(audienceDir, "memory"), { recursive: true, mode: 0o700 });
+    }
+    const primary = await scopedNoSymlinkPath(audienceDir, join("memory", note));
+    const notesDirPath = join(audienceDir, "notes");
+    await assertDirectoryNotSymlink(notesDirPath);
+    let fallback: string | undefined;
+    if (await exists(notesDirPath)) {
+      fallback = await scopedNoSymlinkPath(audienceDir, join("notes", note));
+    }
+    return {
+      primary,
+      ...(fallback ? { fallback } : {}),
+    };
   }
 
-  async read(scope: MemoryScope, note?: string, leaderId = DEFAULT_LEADER_ID) {
-    const path = await this.path(scope, note, leaderId);
+  private async readOptional(path: string): Promise<string | undefined> {
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      return (await readFile(path, "utf8")).slice(0, 65_536);
+      handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      const stat = await handle.stat();
+      if (!stat.isFile()) return undefined;
+      if (stat.size > MAX_READ_COMPANION_BYTES) {
+        throw new Error("Companion file exceeds maximum readable size.");
+      }
+      return await handle.readFile({ encoding: "utf8" });
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return "";
+      if (error instanceof Error && "code" in error) {
+        if (error.code === "ENOENT") return undefined;
+        if (error.code === "ELOOP") {
+          throw new Error("Path is outside the allowed directory.");
+        }
+      }
       throw error;
+    } finally {
+      await handle?.close().catch(() => undefined);
     }
   }
 
-  async write(scope: MemoryScope, text: string, note?: string, leaderId = DEFAULT_LEADER_ID) {
-    if (Buffer.byteLength(text) > MAX_COMPANION_FILE_BYTES) throw new Error("Companion files must fit within 64 KiB.");
-    const path = await this.path(scope, note, leaderId);
+  private async atomicWrite(path: string, text: string): Promise<void> {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     const temp = join(dirname(path), `.${randomUUID()}.tmp`);
     try {
@@ -141,10 +208,50 @@ export class XtworkImMemory {
     }
   }
 
-  /**
-   * Copy an Owner-approved private content snapshot into a specific group's notes directory
-   * (ADR-013 §4: snapshot-bound share, never grants live read access to `private/`).
-   */
+  async read(scope: MemoryScope, note?: string, leaderId = DEFAULT_LEADER_ID) {
+    const { primary, fallback } = await this.resolvePaths(scope, note, leaderId, false);
+    const content = await this.readOptional(primary);
+    if (content !== undefined) return content;
+    if (fallback) {
+      return (await this.readOptional(fallback)) ?? "";
+    }
+    return "";
+  }
+
+  async write(scope: MemoryScope, text: string, note?: string, leaderId = DEFAULT_LEADER_ID) {
+    if (Buffer.byteLength(text) > MAX_COMPANION_FILE_BYTES) throw new Error("Companion files must fit within 64 KiB.");
+    const { primary, fallback } = await this.resolvePaths(scope, note, leaderId, true);
+    const previousPrimary = await this.readOptional(primary);
+    await this.atomicWrite(primary, text);
+    if (fallback) {
+      try {
+        const stat = await lstat(fallback);
+        if (stat.isSymbolicLink()) {
+          throw new Error("Path is outside the allowed directory.");
+        }
+        if (stat.isFile()) {
+          await this.atomicWrite(fallback, text);
+        }
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+          return;
+        }
+        try {
+          if (previousPrimary !== undefined) {
+            await this.atomicWrite(primary, previousPrimary);
+          } else {
+            await rm(primary, { force: true });
+          }
+        } catch (rollbackError) {
+          const writeMsg = error instanceof Error ? error.message : String(error);
+          const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          throw new Error(`Failed to update legacy note mirror (${writeMsg}) and failed to rollback primary file (${rollbackMsg}).`);
+        }
+        throw error;
+      }
+    }
+  }
+
   async writeSharedSnapshot(
     targetScope: CompanionScope,
     snapshotHash: string,
@@ -154,9 +261,28 @@ export class XtworkImMemory {
     if (!targetScope.startsWith("group:")) {
       throw new Error("Shared snapshots must target a group scope.");
     }
+    if (Buffer.byteLength(content, "utf8") > MAX_READ_COMPANION_BYTES) {
+      throw new Error("Shared snapshot exceeds maximum size.");
+    }
     const shortHash = snapshotHash.replace(/[^a-f0-9]/giu, "").slice(0, 12) || "snapshot";
     const note = `shared-${shortHash}.md`;
-    await this.write(targetScope, content, note, leaderId);
+    const { primary, fallback } = await this.resolvePaths(targetScope, note, leaderId, true);
+    await this.atomicWrite(primary, content);
+    if (fallback) {
+      try {
+        const stat = await lstat(fallback);
+        if (stat.isSymbolicLink()) {
+          throw new Error("Path is outside the allowed directory.");
+        }
+        if (stat.isFile()) {
+          await this.atomicWrite(fallback, content);
+        }
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+          throw error;
+        }
+      }
+    }
     return note;
   }
 }

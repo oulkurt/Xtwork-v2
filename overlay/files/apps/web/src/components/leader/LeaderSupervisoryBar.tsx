@@ -16,10 +16,12 @@ import {
   Settings2Icon,
   ShieldAlertIcon,
   ShieldCheckIcon,
+  SlidersHorizontalIcon,
   XIcon,
 } from "lucide-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useProjects, useQuietThreadShells } from "../../state/entities";
+import { decidePluginApproval } from "../plugins/pluginClient";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import {
@@ -29,12 +31,19 @@ import {
   leaderRequest,
   navigatorChannelLabel,
   normalizeImPolicy,
+  normalizePluginToolPolicy,
   useNavigatorLang,
+  type CapabilityTier,
   type ImDelegationMode,
   type ImDelegationPolicy,
   type ImProgressReportMode,
   type LeaderListItem,
   type LeaderOverview,
+  type NavigatorCatalogResponse,
+  type NavigatorItemEventRecord,
+  type NavigatorPluginToolDescriptor,
+  type NavigatorPluginToolPolicy,
+  type NavigatorScenarioTemplate,
 } from "./leaderTypes";
 import {
   extractPinnedThreadSignal,
@@ -47,6 +56,8 @@ import {
 } from "./navigatorAvatarModel";
 import { NavigatorBotAvatar, useNavigatorAvatarPresentation } from "./NavigatorBotAvatar";
 import { NavigatorAvatarEditor } from "./NavigatorAvatarEditor";
+import { NavigatorNeedsYouCards } from "./NavigatorNeedsYouCards";
+import { NavigatorWorkbenchDrawer } from "./NavigatorWorkbenchDrawer";
 
 export interface LeaderSupervisoryBarProps {
   readonly threadId: string;
@@ -64,7 +75,34 @@ interface ConfigSnapshot {
   readonly role: string;
   readonly awarenessKind: "all_local" | "projects" | "none";
   readonly projectIds: readonly string[];
+  readonly dispatchProjectIds: readonly string[];
+  readonly capabilityTier: CapabilityTier;
+  readonly pluginToolPolicy: NavigatorPluginToolPolicy;
   readonly imPolicy: ImDelegationPolicy;
+}
+
+function parseAllowlistInput(text: string): readonly string[] {
+  return [
+    ...new Set(
+      text
+        .split(/[\s,]+/u)
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((item, idx) => b[idx] === item);
+}
+
+function samePluginPolicy(a: NavigatorPluginToolPolicy, b: NavigatorPluginToolPolicy): boolean {
+  const na = normalizePluginToolPolicy(a);
+  const nb = normalizePluginToolPolicy(b);
+  if (na.mode !== nb.mode) return false;
+  if (na.mode !== "allowlist") return true;
+  return sameStringList(na.tools ?? [], nb.tools ?? []);
 }
 
 function PausedMessageBody({
@@ -155,7 +193,7 @@ function NavigatorHeaderAvatar({
       startingCount: overview.needsYou.startingCount,
       waitingCount: overview.needsYou.waitingCount,
       failedCount: overview.needsYou.failedCount,
-      pendingApprovalCount: overview.approvals.length,
+      pendingApprovalCount: overview.approvals.length + (overview.pluginApprovals?.length ?? 0),
       pausedPendingCount: overview.pausedPending.length,
       needsYouCount: totalAttention,
       latestCompletedKey: overview.needsYou.latestCompletedKey,
@@ -211,6 +249,9 @@ export function LeaderSupervisoryBar({
   const [loadError, setLoadError] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
+  const [workbenchOpen, setWorkbenchOpen] = useState(false);
+  const [catalogPlugins, setCatalogPlugins] = useState<readonly NavigatorPluginToolDescriptor[]>([]);
+  const [catalogTemplates, setCatalogTemplates] = useState<readonly NavigatorScenarioTemplate[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -219,12 +260,17 @@ export function LeaderSupervisoryBar({
   const [expandedPausedIds, setExpandedPausedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [diagnosticsFallback, setDiagnosticsFallback] = useState("");
   const [drawerMaxHeight, setDrawerMaxHeight] = useState<number | null>(null);
+  const [owedMailEvents, setOwedMailEvents] = useState<readonly NavigatorItemEventRecord[]>([]);
 
   const [draftName, setDraftName] = useState("");
   const [draftAvatar, setDraftAvatar] = useState("");
   const [draftRole, setDraftRole] = useState("");
   const [draftAwarenessKind, setDraftAwarenessKind] = useState<"all_local" | "projects" | "none">("all_local");
   const [draftProjectIds, setDraftProjectIds] = useState<readonly string[]>([]);
+  const [draftDispatchProjectIds, setDraftDispatchProjectIds] = useState<readonly string[]>([]);
+  const [draftCapabilityTier, setDraftCapabilityTier] = useState<CapabilityTier>("propose");
+  const [draftPluginMode, setDraftPluginMode] = useState<NavigatorPluginToolPolicy["mode"]>("inherit");
+  const [draftPluginAllowlistText, setDraftPluginAllowlistText] = useState("");
   const [draftImPolicy, setDraftImPolicy] = useState<ImDelegationPolicy>(DEFAULT_IM_DELEGATION_POLICY);
 
   const openedSnapshotRef = useRef<ConfigSnapshot | null>(null);
@@ -270,6 +316,7 @@ export function LeaderSupervisoryBar({
     setLoadError("");
     setExpanded(false);
     setConfigOpen(false);
+    setWorkbenchOpen(false);
     setConfirmingArchive(false);
     setShowAllThreads(false);
     setExpandedPausedIds(new Set());
@@ -282,6 +329,8 @@ export function LeaderSupervisoryBar({
     let timer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
     let rerunRequested = false;
+    let rerunNeedsList = false;
+    let resolvedLeaderId: string | null = null;
 
     const isHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
 
@@ -290,14 +339,15 @@ export function LeaderSupervisoryBar({
       if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = undefined;
-        void runSync();
+        void runSync(false);
       }, 2500);
     };
 
-    const runSync = async () => {
+    const runSync = async (forceRefreshList: boolean) => {
       if (controller.signal.aborted) return;
       if (inFlight) {
         rerunRequested = true;
+        if (forceRefreshList) rerunNeedsList = true;
         return;
       }
       if (timer !== undefined) {
@@ -308,8 +358,10 @@ export function LeaderSupervisoryBar({
         inFlight = false;
         if (!controller.signal.aborted) {
           if (rerunRequested) {
+            const nextForce = rerunNeedsList;
             rerunRequested = false;
-            void runSync();
+            rerunNeedsList = false;
+            void runSync(nextForce);
           } else {
             scheduleNext();
           }
@@ -317,6 +369,30 @@ export function LeaderSupervisoryBar({
       };
       inFlight = true;
       try {
+        if (!forceRefreshList && resolvedLeaderId !== null) {
+          const detail = await leaderRequest<LeaderOverview>(
+            `leaders/${resolvedLeaderId}/overview`,
+            undefined,
+            controller.signal,
+          );
+          if (controller.signal.aborted) {
+            finishSync();
+            return;
+          }
+          if (detail.leader.pinnedThreadId === threadId) {
+            setOverview(detail);
+            setLoadedThreadId(threadId);
+            setLoadError("");
+            const pendingNotice = pendingNavigatorNoticeByLeaderId.get(detail.leader.id);
+            if (pendingNotice) {
+              pendingNavigatorNoticeByLeaderId.delete(detail.leader.id);
+              setNotice(pendingNotice);
+            }
+            finishSync();
+            return;
+          }
+          resolvedLeaderId = null;
+        }
         const listRes = await leaderRequest<{ leaders?: LeaderListItem[] }>("leaders", undefined, controller.signal);
         if (controller.signal.aborted) {
           finishSync();
@@ -326,6 +402,7 @@ export function LeaderSupervisoryBar({
         setAllLeaders(list);
         const match = list.find((item) => item.leader.pinnedThreadId === threadId);
         if (!match) {
+          resolvedLeaderId = null;
           setMatchedLeaderId(null);
           setOverview(null);
           setLoadedThreadId(null);
@@ -333,6 +410,7 @@ export function LeaderSupervisoryBar({
           finishSync();
           return;
         }
+        resolvedLeaderId = match.leader.id;
         setMatchedLeaderId(match.leader.id);
         const detail = await leaderRequest<LeaderOverview>(
           `leaders/${match.leader.id}/overview`,
@@ -364,7 +442,7 @@ export function LeaderSupervisoryBar({
     };
 
     const onChanged = () => {
-      void runSync();
+      void runSync(true);
     };
     const onVisibility = () => {
       if (isHidden()) {
@@ -373,15 +451,15 @@ export function LeaderSupervisoryBar({
           timer = undefined;
         }
       } else {
-        void runSync();
+        void runSync(false);
       }
     };
     syncNowRef.current = () => {
-      void runSync();
+      void runSync(true);
     };
     window.addEventListener("xtwork:leaders-changed", onChanged);
     document.addEventListener("visibilitychange", onVisibility);
-    void runSync();
+    void runSync(true);
     return () => {
       syncNowRef.current = null;
       window.removeEventListener("xtwork:leaders-changed", onChanged);
@@ -393,13 +471,56 @@ export function LeaderSupervisoryBar({
 
   useEffect(() => {
     if (!overview || configOpen) return;
+    const normalizedPlugin = normalizePluginToolPolicy(overview.leader.pluginToolPolicy);
     setDraftName(overview.leader.name);
     setDraftAvatar(overview.leader.avatar);
     setDraftRole(overview.leader.role);
     setDraftAwarenessKind(overview.leader.awarenessScope.kind);
     setDraftProjectIds(overview.leader.awarenessScope.projectIds);
+    setDraftDispatchProjectIds(overview.leader.dispatchProjectIds ?? []);
+    setDraftCapabilityTier(overview.leader.capabilityTier ?? "propose");
+    setDraftPluginMode(normalizedPlugin.mode);
+    setDraftPluginAllowlistText((normalizedPlugin.tools ?? []).join(", "));
     setDraftImPolicy(normalizeImPolicy(overview.leader.imPolicy));
   }, [overview, configOpen]);
+
+  useEffect(() => {
+    if ((!configOpen && !expanded) || !desktop) return;
+    const controller = new AbortController();
+    void leaderRequest<NavigatorCatalogResponse>("navigator/catalog", undefined, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          if (Array.isArray(res.pluginTools)) setCatalogPlugins(res.pluginTools);
+          if (Array.isArray(res.templates)) setCatalogTemplates(res.templates);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [configOpen, expanded, desktop]);
+
+  useEffect(() => {
+    if (!expanded || !desktop || !overview?.leader.id) {
+      setOwedMailEvents([]);
+      return;
+    }
+    const controller = new AbortController();
+    void leaderRequest<{ owedMailEvents?: NavigatorItemEventRecord[] }>(
+      `leaders/${overview.leader.id}/items?limit=20`,
+      undefined,
+      controller.signal,
+    )
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setOwedMailEvents(Array.isArray(res.owedMailEvents) ? res.owedMailEvents : []);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setOwedMailEvents([]);
+        }
+      });
+    return () => controller.abort();
+  }, [expanded, desktop, overview?.leader.id, overview?.itemsSummary?.owedMailCount]);
 
   useEffect(() => {
     if (!expanded && !configOpen) return;
@@ -468,6 +589,7 @@ export function LeaderSupervisoryBar({
     };
   }, [expanded, configOpen, notice, error, confirmingArchive, diagnosticsFallback]);
 
+  const pluginApprovals = overview?.pluginApprovals ?? [];
   const nonApprovalNeedsYou =
     overview?.needsYou.threads.filter(
       (t) =>
@@ -476,8 +598,11 @@ export function LeaderSupervisoryBar({
     ).length ?? 0;
   const totalAttention =
     (overview?.approvals.length ?? 0) +
+    pluginApprovals.length +
     (overview?.pausedPending.length ?? 0) +
-    nonApprovalNeedsYou;
+    nonApprovalNeedsYou +
+    (overview?.inquiries?.length ?? 0) +
+    (overview?.itemsSummary?.owedMailCount ?? 0);
 
   if (
     !desktop ||
@@ -553,13 +678,19 @@ export function LeaderSupervisoryBar({
 
   function openConfigPanel() {
     const normalizedPolicy = normalizeImPolicy(leader.imPolicy);
+    const normalizedPlugin = normalizePluginToolPolicy(leader.pluginToolPolicy);
     const projectIds = [...leader.awarenessScope.projectIds];
+    const dispatchIds = [...(leader.dispatchProjectIds ?? [])];
+    const capTier: CapabilityTier = leader.capabilityTier ?? "propose";
     openedSnapshotRef.current = {
       name: leader.name,
       avatar: leader.avatar,
       role: leader.role,
       awarenessKind: leader.awarenessScope.kind,
       projectIds,
+      dispatchProjectIds: dispatchIds,
+      capabilityTier: capTier,
+      pluginToolPolicy: normalizedPlugin,
       imPolicy: normalizedPolicy,
     };
     setDraftName(leader.name);
@@ -567,10 +698,15 @@ export function LeaderSupervisoryBar({
     setDraftRole(leader.role);
     setDraftAwarenessKind(leader.awarenessScope.kind);
     setDraftProjectIds(projectIds);
+    setDraftDispatchProjectIds(dispatchIds);
+    setDraftCapabilityTier(capTier);
+    setDraftPluginMode(normalizedPlugin.mode);
+    setDraftPluginAllowlistText((normalizedPlugin.tools ?? []).join(", "));
     setDraftImPolicy(normalizedPolicy);
     setConfirmingArchive(false);
     setDiagnosticsFallback("");
     setExpanded(false);
+    setWorkbenchOpen(false);
     setConfigOpen(true);
   }
 
@@ -647,16 +783,26 @@ export function LeaderSupervisoryBar({
       role: leader.role,
       awarenessKind: leader.awarenessScope.kind,
       projectIds: leader.awarenessScope.projectIds,
+      dispatchProjectIds: leader.dispatchProjectIds ?? [],
+      capabilityTier: leader.capabilityTier ?? "propose",
+      pluginToolPolicy: normalizePluginToolPolicy(leader.pluginToolPolicy),
       imPolicy: normalizeImPolicy(leader.imPolicy),
     };
     const normalizedProjects = draftAwarenessKind === "projects" ? [...new Set(draftProjectIds)] : [];
+    const normalizedDispatchProjects = [...new Set(draftDispatchProjectIds)];
+    const nextPluginPolicy: NavigatorPluginToolPolicy = normalizePluginToolPolicy(
+      draftPluginMode === "allowlist"
+        ? { mode: "allowlist", tools: parseAllowlistInput(draftPluginAllowlistText) }
+        : { mode: draftPluginMode },
+    );
     const nameChanged = trimmedName !== base.name.trim();
     const avatarChanged = draftAvatar !== base.avatar;
     const roleChanged = draftRole !== base.role;
     const scopeChanged =
-      draftAwarenessKind !== base.awarenessKind ||
-      normalizedProjects.length !== base.projectIds.length ||
-      normalizedProjects.some((id, idx) => base.projectIds[idx] !== id);
+      draftAwarenessKind !== base.awarenessKind || !sameStringList(normalizedProjects, base.projectIds);
+    const dispatchProjectsChanged = !sameStringList(normalizedDispatchProjects, base.dispatchProjectIds);
+    const capabilityTierChanged = draftCapabilityTier !== base.capabilityTier;
+    const pluginPolicyChanged = !samePluginPolicy(nextPluginPolicy, base.pluginToolPolicy);
     const nextPolicy = normalizeImPolicy(draftImPolicy);
     const ownerDmDelegationChanged = nextPolicy.ownerDm.delegationMode !== base.imPolicy.ownerDm.delegationMode;
     const ownerDmProjectsChanged =
@@ -687,6 +833,9 @@ export function LeaderSupervisoryBar({
       ...(avatarChanged ? { avatar: draftAvatar } : {}),
       ...(roleChanged ? { role: draftRole } : {}),
       ...(scopeChanged ? { awarenessScope: { kind: draftAwarenessKind, projectIds: normalizedProjects } } : {}),
+      ...(dispatchProjectsChanged ? { dispatchProjectIds: normalizedDispatchProjects } : {}),
+      ...(capabilityTierChanged ? { capabilityTier: draftCapabilityTier } : {}),
+      ...(pluginPolicyChanged ? { pluginToolPolicy: nextPluginPolicy } : {}),
       ...(policyChanged ? { imPolicy: imPolicyPatch } : {}),
     };
 
@@ -808,6 +957,14 @@ export function LeaderSupervisoryBar({
       .map((id) => ({ id, title: id })),
   ];
 
+  const parsedDraftPluginAllowlist = parseAllowlistInput(draftPluginAllowlistText);
+  const togglePluginToolInAllowlist = (toolName: string) => {
+    const next = parsedDraftPluginAllowlist.includes(toolName)
+      ? parsedDraftPluginAllowlist.filter((entry) => entry !== toolName)
+      : [...parsedDraftPluginAllowlist, toolName];
+    setDraftPluginAllowlistText(next.join(", "));
+  };
+
   const allOwnerDmPolicyProjects = [
     ...selectableProjects,
     ...draftImPolicy.ownerDm.allowedProjectIds
@@ -922,6 +1079,27 @@ export function LeaderSupervisoryBar({
         </Button>
         <Button
           size="sm"
+          variant={workbenchOpen ? "default" : "outline"}
+          data-testid="leader-workbench-button"
+          aria-label={isEn ? "Workbench" : "工作台"}
+          title={isEn ? "Items, Crew, Patrols & Home Workbench" : "事项、Crew 派单、巡检与档案工作台"}
+          className="h-7 min-h-7 px-2 text-xs @[470px]:px-2.5"
+          onClick={() => {
+            closeConfigPanel();
+            setExpanded(false);
+            setWorkbenchOpen((value) => !value);
+          }}
+        >
+          <SlidersHorizontalIcon className="size-3.5 @[470px]:mr-1" aria-hidden="true" />
+          <span className="hidden @[470px]:inline">
+            {isEn ? "Workbench" : "工作台"}
+            {overview.crewBudget && overview.crewBudget.activeGlobal > 0
+              ? ` (${overview.crewBudget.activeGlobal}/${overview.crewBudget.maxGlobal})`
+              : ""}
+          </span>
+        </Button>
+        <Button
+          size="sm"
           variant="outline"
           aria-label={isPaused ? (isEn ? "Resume" : "恢复") : isEn ? "Pause" : "暂停"}
           title={isPaused ? (isEn ? "Resume" : "恢复") : isEn ? "Pause" : "暂停"}
@@ -1004,6 +1182,61 @@ export function LeaderSupervisoryBar({
       style={drawerMaxHeight !== null ? { maxHeight: drawerMaxHeight } : undefined}
       className="max-h-[min(70vh,calc(100vh-220px))] overflow-y-auto space-y-3 rounded-2xl border border-border/80 bg-popover/95 p-4 shadow-lg backdrop-blur-md"
     >
+      <NavigatorNeedsYouCards
+        leaderId={leader.id}
+        inquiries={overview.inquiries ?? []}
+        templates={catalogTemplates}
+        busy={busy}
+        isEn={isEn}
+        onResolved={async (msg) => {
+          setNotice(msg);
+          await refreshOverview();
+        }}
+      />
+
+      {owedMailEvents.length > 0 || (overview.itemsSummary?.owedMailCount ?? 0) > 0 ? (
+        <div
+          data-testid="leader-owed-mail-events"
+          className="space-y-2 rounded-xl border border-blue-500/25 bg-blue-500/5 p-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-foreground">
+              {isEn
+                ? `Unread Item Updates (${owedMailEvents.length || (overview.itemsSummary?.owedMailCount ?? 0)})`
+                : `未读事项变更（${owedMailEvents.length || (overview.itemsSummary?.owedMailCount ?? 0)}）`}
+            </h3>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="leader-owed-mail-ack"
+              disabled={busy}
+              onClick={() =>
+                void runAction(async () => {
+                  await leaderRequest(`leaders/${leader.id}/items/ack-mail`, {
+                    ...(owedMailEvents.length > 0
+                      ? { eventIds: owedMailEvents.map((evt) => evt.eventId) }
+                      : { all: true }),
+                  });
+                  setOwedMailEvents([]);
+                }, isEn ? "Item updates acknowledged." : "已确认未读事项变更。")
+              }
+            >
+              {isEn ? "Acknowledge" : "确认已读"}
+            </Button>
+          </div>
+          {owedMailEvents.length > 0 ? (
+            <div className="space-y-1 text-[11px] text-muted-foreground">
+              {owedMailEvents.slice(0, 6).map((evt) => (
+                <div key={evt.eventId} className="truncate font-mono">
+                  [{evt.action}] {evt.itemId} ({evt.actorKind})
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {overview.approvals.length > 0 ? (
         <div className="space-y-2">
           <h3 className="text-xs font-semibold text-foreground">
@@ -1106,6 +1339,59 @@ export function LeaderSupervisoryBar({
         </div>
       ) : null}
 
+      {pluginApprovals.length > 0 ? (
+        <div data-testid="leader-plugin-approvals" className="space-y-2">
+          <h3 className="text-xs font-semibold text-foreground">
+            {isEn ? "Pending plugin approvals" : "待批准的插件操作"}
+          </h3>
+          {pluginApprovals.map((item) => (
+            <div
+              key={item.id}
+              data-testid={`leader-plugin-approval-${item.id}`}
+              className="flex flex-col gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <AlertCircleIcon className="size-3.5 text-amber-600" aria-hidden="true" />
+                  <span className="font-mono font-semibold text-foreground">{item.toolName}</span>
+                  <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                    {item.pluginId}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await decidePluginApproval(item.id, true, item.threadId);
+                      }, isEn ? "Plugin action approved once." : "已单次批准插件操作。")
+                    }
+                  >
+                    {isEn ? "Allow once" : "允许一次"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await decidePluginApproval(item.id, false, item.threadId);
+                      }, isEn ? "Plugin action declined." : "已拒绝插件操作。")
+                    }
+                  >
+                    {isEn ? "Decline" : "拒绝"}
+                  </Button>
+                </div>
+              </div>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted/60 p-2 font-mono text-[11px] text-foreground">
+                {item.inputSummary}
+              </pre>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
       {overview.pausedPending.length > 0 ? (
         <div className="space-y-2">
           <h3 className="text-xs font-semibold text-foreground">
@@ -1201,9 +1487,31 @@ export function LeaderSupervisoryBar({
             : `受权范围任务动态（${overview.needsYou.threads.length}）`}
         </h3>
         {overview.needsYou.threads.length === 0 ? (
-          <p className="text-xs text-muted-foreground">
-            {isEn ? "No active or blocked tasks need your attention right now." : "当前没有需要关注的进行中或待处理任务。"}
-          </p>
+          leader.awarenessScope.kind === "none" ? (
+            <div
+              data-testid="leader-needs-you-empty-none"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-border/80 bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+            >
+              <span>
+                {isEn
+                  ? "This Navigator is currently scoped to its own conversations only. Add local project folders to monitor workspace activity."
+                  : "当前领航员未绑定本机项目文件夹，仅查看自有远程与委派任务。"}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="leader-needs-you-configure-scope"
+                onClick={openConfigPanel}
+              >
+                {isEn ? "Configure scope" : "配置关注范围"}
+              </Button>
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {isEn ? "No active or blocked tasks need your attention right now." : "当前没有需要关注的进行中或待处理任务。"}
+            </p>
+          )
         ) : (
           <div className="grid gap-1.5">
             {visibleNeedsYouThreads.map((item) => (
@@ -1383,6 +1691,123 @@ export function LeaderSupervisoryBar({
               )}
             </div>
           ) : null}
+        </div>
+
+        <div
+          data-testid="leader-capability-section"
+          className="min-w-0 space-y-3 rounded-xl border border-border/70 bg-muted/25 px-3.5 py-3 text-xs"
+        >
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="font-medium text-foreground">
+                {isEn ? "Capability tier & plugin grants" : "桌面执行能力档位与插件授权"}
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                {isEn
+                  ? "Controls Crew auto-dispatch vs approval card and restricts which MCP plugin tools this Navigator may call."
+                  : "控制 Crew 派单是否需审批以及允许该领航员调用的 MCP 插件工具子集。"}
+              </p>
+            </div>
+            <select
+              data-testid="manage-capability-tier"
+              aria-label={isEn ? "Capability tier" : "执行能力档位"}
+              value={draftCapabilityTier}
+              onChange={(e) => setDraftCapabilityTier(e.target.value as CapabilityTier)}
+              className="w-full min-w-0 max-w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs text-foreground sm:w-auto"
+            >
+              <option value="observe">{isEn ? "observe (Read-only)" : "observe（只读观察）"}</option>
+              <option value="propose">{isEn ? "propose (Ask on Crew dispatch)" : "propose（派单需桌面确认）"}</option>
+              <option value="scoped_dispatch">{isEn ? "scoped_dispatch (Whitelist auto-dispatch)" : "scoped_dispatch（白名单目录免批）"}</option>
+              <option value="full_crew">{isEn ? "full_crew (Full authorized Crew)" : "full_crew（全部授权目录直派）"}</option>
+            </select>
+          </div>
+
+          {allSelectableProjects.length > 0 ? (
+            <div className="space-y-1.5 border-t border-border/60 pt-2">
+              <div className="text-[11px] text-muted-foreground">
+                {isEn ? "Crew auto-dispatch folder whitelist:" : "Crew 免审批自动派单目录白名单："}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {allSelectableProjects.map((project) => {
+                  const checked = draftDispatchProjectIds.includes(project.id);
+                  return (
+                    <label
+                      key={`dispatch-${project.id}`}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground"
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid={`manage-dispatch-project-${project.id}`}
+                        checked={checked}
+                        onChange={() =>
+                          setDraftDispatchProjectIds((prev) =>
+                            prev.includes(project.id)
+                              ? prev.filter((id) => id !== project.id)
+                              : [...prev, project.id],
+                          )
+                        }
+                      />
+                      <span>{project.title}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="space-y-2 border-t border-border/60 pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-foreground">
+                {isEn ? "Plugin MCP tool policy" : "MCP 插件工具授权策略"}
+              </span>
+              <select
+                data-testid="manage-plugin-policy-mode"
+                aria-label={isEn ? "Plugin tool policy" : "插件工具授权策略"}
+                value={draftPluginMode}
+                onChange={(e) =>
+                  setDraftPluginMode(e.target.value as NavigatorPluginToolPolicy["mode"])
+                }
+                className="rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground"
+              >
+                <option value="inherit">{isEn ? "inherit (All enabled plugins)" : "inherit（继承全部启用插件）"}</option>
+                <option value="none">{isEn ? "none (Disable plugins)" : "none（禁用插件工具）"}</option>
+                <option value="allowlist">{isEn ? "allowlist (Scoped tool list)" : "allowlist（仅允许指定工具/前缀）"}</option>
+              </select>
+            </div>
+            {draftPluginMode === "allowlist" ? (
+              <div className="space-y-1.5">
+                {catalogPlugins.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {catalogPlugins.map((tool) => {
+                      const checked = parsedDraftPluginAllowlist.includes(tool.name);
+                      return (
+                        <label
+                          key={tool.name}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 py-0.5 font-mono text-[10px] text-foreground"
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`manage-plugin-tool-${tool.name}`}
+                            checked={checked}
+                            onChange={() => togglePluginToolInAllowlist(tool.name)}
+                          />
+                          <span>{tool.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                <input
+                  type="text"
+                  data-testid="manage-plugin-policy-allowlist-input"
+                  value={draftPluginAllowlistText}
+                  onChange={(e) => setDraftPluginAllowlistText(e.target.value)}
+                  placeholder={isEn ? "e.g. todo__*, obsidian__read" : "例如 todo__*, obsidian__read（逗号分隔）"}
+                  className="h-7 w-full rounded-md border border-input bg-background px-2 font-mono text-[11px] text-foreground"
+                />
+              </div>
+            ) : null}
+          </div>
         </div>
 
         <div
@@ -1842,6 +2267,15 @@ export function LeaderSupervisoryBar({
       <>
         {renderHeader(headerRow)}
         {drawersContent}
+        <NavigatorWorkbenchDrawer
+          open={workbenchOpen}
+          leaderId={leader.id}
+          leaderName={leader.name}
+          projects={allSelectableProjects}
+          isEn={isEn}
+          onClose={() => setWorkbenchOpen(false)}
+          onChanged={refreshOverview}
+        />
       </>
     );
   }
@@ -1850,6 +2284,15 @@ export function LeaderSupervisoryBar({
     <section className="w-full px-3 py-1.5 sm:px-5">
       {headerRow}
       {drawersContent}
+      <NavigatorWorkbenchDrawer
+        open={workbenchOpen}
+        leaderId={leader.id}
+        leaderName={leader.name}
+        projects={allSelectableProjects}
+        isEn={isEn}
+        onClose={() => setWorkbenchOpen(false)}
+        onChanged={refreshOverview}
+      />
     </section>
   );
 }

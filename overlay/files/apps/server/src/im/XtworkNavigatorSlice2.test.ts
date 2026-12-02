@@ -353,8 +353,10 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
           ),
         );
         expect(approvals.list()).toHaveLength(0);
-        const parsedAuto = parseEnvelopeJson<{ threads: Array<{ threadId: string; projectId: string }> }>(autoAllowed);
-        expect(parsedAuto.threads.map((t) => t.threadId)).toEqual(["desktop-eng-1"]);
+        const parsedAuto = parseEnvelopeJson<{ projectId: string | null; runningCount: number; threads?: unknown }>(autoAllowed);
+        expect(parsedAuto.threads).toBeUndefined();
+        expect(parsedAuto.projectId).toBe("proj-eng");
+        expect(parsedAuto.runningCount).toBe(1);
 
         const pendingUnlistedPromise = runImTool(
           {
@@ -380,8 +382,10 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
           }),
         ).toBe(true);
         const afterApprove = yield* Effect.promise(() => pendingUnlistedPromise);
-        const parsedApproved = parseEnvelopeJson<{ threads: Array<{ threadId: string }> }>(afterApprove);
-        expect(parsedApproved.threads.map((t) => t.threadId)).toEqual(["desktop-secret-1"]);
+        const parsedApproved = parseEnvelopeJson<{ projectId: string | null; runningCount: number; threads?: unknown }>(afterApprove);
+        expect(parsedApproved.threads).toBeUndefined();
+        expect(parsedApproved.projectId).toBe("proj-secret");
+        expect(parsedApproved.runningCount).toBe(1);
 
         const groupExec: Execution & { readonly inbound: undefined } = {
           turnId: "run-grp-status",
@@ -420,8 +424,9 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
           expectedAudience: "group",
         });
         const grpRes = yield* Effect.promise(() => groupStatusPromise);
-        const parsedGrp = parseEnvelopeJson<{ threads: Array<{ threadId: string }> }>(grpRes);
-        expect(parsedGrp.threads).toEqual([]);
+        const parsedGrp = parseEnvelopeJson<{ projectId: string | null; runningCount: number; threads?: unknown }>(grpRes);
+        expect(parsedGrp.threads).toBeUndefined();
+        expect(parsedGrp.runningCount).toBe(0);
 
         const pendingStatusBeforeDeny = runImTool(
           {

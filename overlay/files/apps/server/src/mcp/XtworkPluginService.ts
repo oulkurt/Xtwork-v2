@@ -743,7 +743,7 @@ const contextSuggestHandler = Effect.fn("XtworkPlugins.contextSuggest")(function
 const listApprovalsHandler = Effect.fn("XtworkPlugins.listApprovals")(function* (
   plugins: XtworkPluginsValue,
 ) {
-  const authResult = yield* authorizeRequest(false);
+  const authResult = yield* authorizeRequest(true);
   if (!authResult.ok) return authResult.response;
   const url = requestUrl(authResult.request);
   if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
@@ -763,7 +763,19 @@ const decideApprovalHandler = Effect.fn("XtworkPlugins.decideApproval")(function
   if (Option.isNone(body) || typeof body.value.approved !== "boolean") {
     return errorResponse("Expected a JSON body with boolean approved.", 400);
   }
-  const decided = plugins.approvals.decide(id, body.value.approved);
+  let expectedThreadId: string | undefined;
+  if (body.value.threadId !== undefined) {
+    if (typeof body.value.threadId !== "string" || body.value.threadId.trim().length === 0) {
+      return errorResponse("Expected a non-empty string threadId.", 400);
+    }
+    expectedThreadId = body.value.threadId.trim();
+  }
+  const pending = plugins.approvals.get(id);
+  if (pending === undefined) return errorResponse("Approval request not found.", 404);
+  if (expectedThreadId !== undefined && pending.threadId !== expectedThreadId) {
+    return errorResponse("Approval request threadId mismatch.", 409);
+  }
+  const decided = plugins.approvals.decide(id, body.value.approved, expectedThreadId);
   if (!decided) return errorResponse("Approval request not found.", 404);
   return response({ decided: true }, 200);
 });
@@ -802,10 +814,16 @@ const eventsStreamHandler = Effect.fn("XtworkPlugins.eventsStream")(function* (
 ) {
   const authResult = yield* authorizeRequest(false);
   if (!authResult.ok) return authResult.response;
+  const canSeeApprovals =
+    authResult.session.subject === "desktop-bootstrap" &&
+    authResult.session.scopes.includes(AuthOrchestrationOperateScope);
   const eventStream = Stream.callback<string>((queue) =>
     Effect.acquireRelease(
       Effect.sync(() => {
         const unsubscribe = plugins.events.subscribe((event) => {
+          if (!canSeeApprovals && event.event === "plugin.approvalChanged") {
+            return;
+          }
           Queue.offerUnsafe(
             queue,
             `event: ${event.event}\ndata: ${JSON.stringify(event.data ?? {})}\n\n`,

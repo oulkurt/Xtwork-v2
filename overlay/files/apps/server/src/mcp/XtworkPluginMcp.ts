@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - hashes an MCP request identity for plugin storage.
 import * as NodeCrypto from "node:crypto";
+import { ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -11,11 +12,25 @@ import { McpSchema, McpServer, Tool } from "effect/ai";
 import { HttpServerRequest } from "effect/http";
 import {
   desktopContext,
-  isImThread,
+  isCrewThreadId,
+  isLeaderDesktopThread,
+  isNavigatorPluginToolAllowed,
   pluginNeedsApproval,
   type CompanionScope,
+  type TriggerOrigin,
 } from "../im/XtworkImSecurity.ts";
-import { XtworkIm } from "../im/XtworkImService.ts";
+import {
+  findXtworkLeaderByCrewThread,
+  findXtworkLeaderByDesktopThread,
+  findXtworkLeaderById,
+  getXtworkCrewRunByThread,
+  getXtworkRunPolicy,
+  isProtectedXtworkThread,
+  resolveXtworkRunTriggerOrigin,
+  XtworkIm,
+} from "../im/XtworkImService.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { isPluginToolName, isRecord, type PluginTool } from "./XtworkPluginHost.ts";
 import {
@@ -43,11 +58,331 @@ export const getActivePluginTools = (
 const toolError = (message: string) =>
   new McpSchema.CallToolResult({ isError: true, content: [{ type: "text", text: message }] });
 
-const isReadOnlyPluginTool = (tool: PluginTool): boolean =>
-  tool.readOnly === true ||
-  tool.name.endsWith("__list") ||
-  tool.name.endsWith("__search") ||
-  tool.name.endsWith("__read");
+const isReadOnlyPluginTool = (tool: PluginTool): boolean => tool.readOnly === true;
+
+const equalPluginValue = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true;
+  if (typeof left !== typeof right || left === null || right === null) return false;
+  if (typeof left !== "object") return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((item, index) => equalPluginValue(item, right[index]));
+  }
+  if (Array.isArray(right)) return false;
+  const leftObj = left as Record<string, unknown>;
+  const rightObj = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftObj).filter((key) => leftObj[key] !== undefined);
+  const rightKeys = Object.keys(rightObj).filter((key) => rightObj[key] !== undefined);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(
+    (key) => Object.hasOwn(rightObj, key) && equalPluginValue(leftObj[key], rightObj[key]),
+  );
+};
+
+type AncestorClassification =
+  | { readonly kind: "none" }
+  | { readonly kind: "unverified_subagent"; readonly reason: string }
+  | { readonly kind: "protected"; readonly ancestorId: string }
+  | { readonly kind: "desktop"; readonly ancestorId: string }
+  | { readonly kind: "crew"; readonly ancestorId: string };
+
+const classifyScopedThreadId = (
+  id: string,
+): Exclude<AncestorClassification, { readonly kind: "none" | "unverified_subagent" }> | undefined => {
+  if (isProtectedXtworkThread(id)) return { kind: "protected", ancestorId: id };
+  if (isLeaderDesktopThread(id)) return { kind: "desktop", ancestorId: id };
+  if (
+    isCrewThreadId(id) ||
+    getXtworkCrewRunByThread(id) !== undefined ||
+    findXtworkLeaderByCrewThread(id) !== undefined
+  ) {
+    return { kind: "crew", ancestorId: id };
+  }
+  return undefined;
+};
+
+type ThreadShellLookup = {
+  readonly getThreadShell: (
+    threadId: ThreadId,
+  ) => Effect.Effect<OrchestrationV2ThreadShell | null, { readonly _tag: "ShellLookupFailed" }>;
+};
+
+function wrapShellLookup<E>(
+  service:
+    | {
+        readonly getThreadShell: (
+          threadId: ThreadId,
+        ) => Effect.Effect<OrchestrationV2ThreadShell | null, E>;
+      }
+    | undefined,
+): ThreadShellLookup | undefined {
+  if (!service) return undefined;
+  return {
+    getThreadShell: (threadId: ThreadId) =>
+      service.getThreadShell(threadId).pipe(
+        Effect.mapError(() => ({ _tag: "ShellLookupFailed" as const })),
+      ),
+  };
+}
+
+const scopedClassRank = (
+  value: AncestorClassification | undefined,
+): number => {
+  if (!value) return 0;
+  if (value.kind === "protected") return 3;
+  if (value.kind === "desktop") return 2;
+  if (value.kind === "crew") return 1;
+  return 0;
+};
+
+function inspectAncestorChain(
+  projection: ThreadShellLookup | undefined,
+  threadId: string,
+  subagentClaim: boolean,
+): Effect.Effect<AncestorClassification> {
+  return Effect.gen(function* () {
+    if (projection === undefined) {
+      return subagentClaim
+        ? {
+            kind: "unverified_subagent",
+            reason: "Plugin tools require lineage verification for delegated child threads.",
+          }
+        : { kind: "none" };
+    }
+    const rootRes = yield* Effect.result(projection.getThreadShell(ThreadId.make(threadId)));
+    if (rootRes._tag === "Failure") {
+      return {
+        kind: "unverified_subagent",
+        reason: "Plugin tools are disabled because subagent lineage could not be verified.",
+      };
+    }
+    const rootShell = rootRes.success;
+    if (rootShell === null) {
+      return subagentClaim
+        ? {
+            kind: "unverified_subagent",
+            reason: "Plugin tools are disabled because delegated parent lineage is unavailable.",
+          }
+        : { kind: "none" };
+    }
+    if (rootShell.delegatedFrom != null) {
+      return {
+        kind: "unverified_subagent",
+        reason: "Plugin tools are disabled for cross-environment delegated threads.",
+      };
+    }
+    let isSubagentLineage =
+      subagentClaim || rootShell.lineage?.relationshipToParent === "subagent";
+    const visited = new Set<string>([threadId]);
+    const queue: Array<string> = [];
+    const rootForked =
+      rootShell.forkedFrom?.type === "run" ? rootShell.forkedFrom.threadId : undefined;
+    for (const parentId of [
+      rootForked,
+      rootShell.lineage?.parentThreadId,
+      rootShell.lineage?.rootThreadId,
+    ]) {
+      if (!parentId || parentId === threadId || visited.has(parentId)) continue;
+      visited.add(parentId);
+      queue.push(parentId);
+    }
+    let hops = 0;
+    let matched: AncestorClassification | undefined;
+    while (queue.length > 0 && hops < 16) {
+      const currentId = queue.shift()!;
+      hops += 1;
+      const directClass = classifyScopedThreadId(currentId);
+      if (directClass && scopedClassRank(directClass) > scopedClassRank(matched)) {
+        matched = directClass;
+      }
+      const shellRes = yield* Effect.result(projection.getThreadShell(ThreadId.make(currentId)));
+      if (shellRes._tag === "Failure") {
+        return {
+          kind: "unverified_subagent",
+          reason: "Plugin tools are disabled because subagent lineage could not be verified.",
+        };
+      }
+      const shell = shellRes.success;
+      if (shell === null) {
+        if (directClass !== undefined) {
+          continue;
+        }
+        return {
+          kind: "unverified_subagent",
+          reason: isSubagentLineage
+            ? "Plugin tools are disabled because delegated parent lineage is unavailable."
+            : "Plugin tools are disabled because thread parent lineage is unavailable.",
+        };
+      }
+      if (shell.delegatedFrom != null) {
+        return {
+          kind: "unverified_subagent",
+          reason: "Plugin tools are disabled for cross-environment delegated threads.",
+        };
+      }
+      if (shell.lineage?.relationshipToParent === "subagent") {
+        isSubagentLineage = true;
+      }
+      const forkedThreadId = shell.forkedFrom?.type === "run" ? shell.forkedFrom.threadId : undefined;
+      const parents = [forkedThreadId, shell.lineage?.parentThreadId, shell.lineage?.rootThreadId];
+      for (const parentId of parents) {
+        if (!parentId || parentId === currentId || visited.has(parentId)) continue;
+        visited.add(parentId);
+        queue.push(parentId);
+      }
+    }
+    if (queue.length > 0) {
+      return {
+        kind: "unverified_subagent",
+        reason: "Plugin tools are disabled because thread lineage depth exceeded limit.",
+      };
+    }
+    return matched ?? { kind: "none" };
+  });
+}
+
+function resolvePluginCallerPolicy(input: {
+  readonly threadId: string;
+  readonly runId?: string | undefined;
+  readonly subagent?: boolean | undefined;
+  readonly execution: McpInvocationContext.McpInvocationScope["imExecution"];
+  readonly projection: ThreadShellLookup | undefined;
+  readonly toolName: string;
+  readonly readOnly: boolean;
+}): Effect.Effect<
+  | { readonly allowed: false; readonly reason: string }
+  | { readonly allowed: true; readonly triggerOrigin: TriggerOrigin }
+> {
+  return Effect.gen(function* () {
+  const { threadId, runId, execution, projection, toolName, readOnly } = input;
+  const protectedDirect = isProtectedXtworkThread(threadId);
+  if (protectedDirect && !execution) {
+    return { allowed: false, reason: "No active IM turn was found." };
+  }
+  const leaderDesktopDirect = !protectedDirect && isLeaderDesktopThread(threadId);
+  const directCrewEntry =
+    !protectedDirect && !leaderDesktopDirect ? getXtworkCrewRunByThread(threadId) : undefined;
+  const directLegacyCrewLeader =
+    !protectedDirect && !leaderDesktopDirect && !directCrewEntry
+      ? findXtworkLeaderByCrewThread(threadId)
+      : undefined;
+  const isDirectCrew =
+    !protectedDirect &&
+    !leaderDesktopDirect &&
+    (isCrewThreadId(threadId) ||
+      directCrewEntry !== undefined ||
+      directLegacyCrewLeader !== undefined);
+
+  const ancestor =
+    !protectedDirect && !leaderDesktopDirect && !isDirectCrew
+      ? yield* inspectAncestorChain(projection, threadId, input.subagent === true)
+      : ({ kind: "none" } as const);
+
+  if (ancestor.kind === "protected" && !execution) {
+    return {
+      allowed: false,
+      reason: "Protected Navigator child threads require an active IM turn.",
+    };
+  }
+  if (ancestor.kind === "unverified_subagent" && !execution) {
+    return { allowed: false, reason: ancestor.reason };
+  }
+
+  const leaderDesktopThreadId = leaderDesktopDirect
+    ? threadId
+    : ancestor.kind === "desktop"
+      ? ancestor.ancestorId
+      : undefined;
+  const crewThreadId = isDirectCrew
+    ? threadId
+    : ancestor.kind === "crew"
+      ? ancestor.ancestorId
+      : undefined;
+  const crewEntry = crewThreadId
+    ? crewThreadId === threadId
+      ? directCrewEntry
+      : getXtworkCrewRunByThread(crewThreadId)
+    : undefined;
+  const legacyCrewLeader =
+    crewThreadId && !crewEntry
+      ? crewThreadId === threadId
+        ? directLegacyCrewLeader
+        : findXtworkLeaderByCrewThread(crewThreadId)
+      : undefined;
+  const crewLeader = crewEntry ? crewEntry.leader : legacyCrewLeader;
+
+  const leader = execution?.context.leaderId
+    ? findXtworkLeaderById(execution.context.leaderId)
+    : leaderDesktopThreadId
+      ? findXtworkLeaderByDesktopThread(leaderDesktopThreadId)
+      : crewLeader;
+
+  if (leaderDesktopThreadId) {
+    if (!leader || leader.status !== "active" || leader.pinnedThreadId !== leaderDesktopThreadId) {
+      return {
+        allowed: false,
+        reason: "Plugin tools are disabled for unpinned or archived Navigator threads.",
+      };
+    }
+  }
+  if (crewThreadId) {
+    if (crewEntry !== undefined) {
+      if (
+        (crewEntry.crew.state !== "launching" && crewEntry.crew.state !== "running") ||
+        !crewEntry.leader ||
+        crewEntry.leader.status !== "active"
+      ) {
+        return {
+          allowed: false,
+          reason: "Plugin tools are disabled because the Crew run or Navigator is unavailable.",
+        };
+      }
+    } else if (!legacyCrewLeader || legacyCrewLeader.status !== "active") {
+      return {
+        allowed: false,
+        reason: "Plugin tools are disabled because the owning Navigator is unavailable.",
+      };
+    }
+  }
+  if (leader?.status === "archived") {
+    return {
+      allowed: false,
+      reason: "Plugin tools are disabled because the Navigator is archived.",
+    };
+  }
+  const exactRunPolicy = runId ? getXtworkRunPolicy(runId) : undefined;
+  const exactOrigin =
+    exactRunPolicy && exactRunPolicy.threadId === threadId
+      ? exactRunPolicy.triggerOrigin
+      : undefined;
+  const triggerOrigin: TriggerOrigin = execution
+    ? (exactOrigin ?? execution.context.triggerOrigin ?? "im_inbound")
+    : crewThreadId || ancestor.kind !== "none"
+      ? (exactOrigin ?? "auto")
+      : leaderDesktopThreadId
+        ? runId !== undefined
+          ? (resolveXtworkRunTriggerOrigin(threadId, runId) ?? "auto")
+          : (resolveXtworkRunTriggerOrigin(threadId) ?? "desktop_user")
+        : (resolveXtworkRunTriggerOrigin(threadId, runId) ?? "desktop_user");
+  if (leader) {
+    if (
+      !isNavigatorPluginToolAllowed({
+        policy: leader.pluginToolPolicy,
+        capabilityTier: leader.capabilityTier,
+        triggerOrigin,
+        toolName,
+        readOnly,
+      })
+    ) {
+      return {
+        allowed: false,
+        reason: `Plugin tool "${toolName}" is not authorized for this Navigator.`,
+      };
+    }
+  }
+  return { allowed: true, triggerOrigin };
+  });
+}
 
 const buildCurrentTimeResult = (nowMs: number) => {
   const dt = DateTime.makeUnsafe(nowMs);
@@ -113,13 +448,38 @@ const requestOperationKey = (
 export const visibilityLayer = McpServer.visibility(
   Effect.gen(function* () {
     const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
+    const projection =
+      wrapShellLookup(Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2))) ??
+      wrapShellLookup(Option.getOrUndefined(yield* Effect.serviceOption(ThreadManagementService)));
     const activeTools = getActivePluginTools(plugins);
     return ({ target }: McpServer.MiddlewareOptions) =>
-      Effect.succeed(
-        isPluginToolName(target) && target !== "app__current_time" && !target.startsWith("im__")
-          ? activeTools.has(target)
-          : true,
-      );
+      Effect.gen(function* () {
+        if (
+          !isPluginToolName(target) ||
+          target === "app__current_time" ||
+          target.startsWith("im__") ||
+          target.startsWith("navigator__")
+        ) {
+          return true;
+        }
+        const tool = activeTools.get(target);
+        if (!tool) return false;
+        const invocation = Option.getOrUndefined(
+          yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+        );
+        const threadId = invocation?.thread?.threadId;
+        if (!threadId) return true;
+        const policy = yield* resolvePluginCallerPolicy({
+          threadId,
+          runId: invocation?.thread?.runId,
+          subagent: invocation?.thread?.subagent,
+          execution: invocation?.imExecution,
+          projection,
+          toolName: target,
+          readOnly: isReadOnlyPluginTool(tool),
+        });
+        return policy.allowed;
+      });
   }),
   { global: true },
 );
@@ -142,6 +502,9 @@ export const layer = Layer.effectDiscard(
 
     const im = Option.getOrUndefined(yield* Effect.serviceOption(XtworkIm));
     const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
+    const projection =
+      wrapShellLookup(Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2))) ??
+      wrapShellLookup(Option.getOrUndefined(yield* Effect.serviceOption(ThreadManagementService)));
     const host = plugins?.host;
     if (plugins === undefined || host === undefined) return;
 
@@ -208,6 +571,10 @@ export const layer = Layer.effectDiscard(
               if (currentTool === undefined) {
                 return Effect.succeed(toolError(`Plugin tool "${tool.name}" is disabled.`));
               }
+              const initialReadOnly = isReadOnlyPluginTool(currentTool);
+              const initialConfirm = currentTool.confirm === true;
+              const initialDescription = currentTool.description;
+              const initialInputSchema = currentTool.inputSchema;
               const invocation = Option.getOrUndefined(
                 Context.getOption(fiber.context, McpInvocationContext.McpInvocationContext),
               );
@@ -216,19 +583,6 @@ export const layer = Layer.effectDiscard(
                 return Effect.succeed(toolError("This plugin tool requires a local chat session."));
               }
               const execution = invocation?.imExecution;
-              if (isImThread(thread.threadId) && !execution) {
-                return Effect.succeed(toolError("No active IM turn was found."));
-              }
-              const context = execution?.context ?? desktopContext;
-              const inputObject = isRecord(input) ? input : {};
-              const { scope: requestedScope, ...toolArgs } = inputObject;
-              const scope: CompanionScope =
-                scoped && requestedScope !== "private" ? context.companionScope : "private";
-              const needsApproval = pluginNeedsApproval(
-                context,
-                scope,
-                currentTool.confirm === true,
-              );
               const request = Context.getOrUndefined(
                 fiber.context,
                 HttpServerRequest.HttpServerRequest,
@@ -237,60 +591,148 @@ export const layer = Layer.effectDiscard(
                 pluginIdByTool.get(currentTool.name) ??
                 currentTool.name.split("__")[0] ??
                 currentTool.name;
-              return requestOperationKey(request, thread, currentTool.name).pipe(
-                Effect.flatMap((operationKey) =>
-                  Effect.tryPromise({
-                    try: async (signal) => {
-                      if (needsApproval) {
-                        if (isImThread(thread.threadId) || execution !== undefined) {
-                          if (!im) throw new Error("Local approval is unavailable.");
-                          await im.approvals.require(
-                            execution ?? { turnId: thread.threadId, context },
-                            currentTool.name,
-                            { input, scope },
-                            signal,
-                          );
-                        } else {
-                          await plugins.approvals.require(
-                            {
-                              threadId: thread.threadId,
-                              ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
-                              pluginId,
-                              toolName: currentTool.name,
-                              input,
+              return resolvePluginCallerPolicy({
+                threadId: thread.threadId,
+                runId: thread.runId,
+                subagent: thread.subagent,
+                execution,
+                projection,
+                toolName: currentTool.name,
+                readOnly: initialReadOnly,
+              }).pipe(
+                Effect.flatMap((policy) => {
+                  if (!policy.allowed) {
+                    return Effect.succeed(toolError(policy.reason));
+                  }
+                  const context = execution?.context ?? desktopContext;
+                  const effectiveContext =
+                    context.triggerOrigin === policy.triggerOrigin
+                      ? context
+                      : { ...context, triggerOrigin: policy.triggerOrigin };
+                  const effectiveExecution =
+                    execution === undefined
+                      ? undefined
+                      : effectiveContext === context
+                        ? execution
+                        : { ...execution, context: effectiveContext };
+                  const inputObject = isRecord(input) ? input : {};
+                  const { scope: requestedScope, ...toolArgs } = inputObject;
+                  const scope: CompanionScope =
+                    scoped && requestedScope !== "private" ? effectiveContext.companionScope : "private";
+                  const needsApproval = pluginNeedsApproval(
+                    effectiveContext,
+                    scope,
+                    initialConfirm,
+                  );
+                  return Effect.context<never>().pipe(
+                    Effect.flatMap((effectContext) => {
+                      const runRecheck = Effect.runPromiseWith(effectContext);
+                      return requestOperationKey(request, thread, currentTool.name).pipe(
+                        Effect.flatMap((operationKey) =>
+                          Effect.tryPromise({
+                            try: async (signal) => {
+                              if (needsApproval) {
+                                if (policy.triggerOrigin === "auto") {
+                                  throw new Error(
+                                    `Plugin tool "${currentTool.name}" requires interactive approval and is disabled during automated turns.`,
+                                  );
+                                }
+                                if (isProtectedXtworkThread(thread.threadId) || effectiveExecution !== undefined) {
+                                  if (!im) throw new Error("Local approval is unavailable.");
+                                  await im.approvals.require(
+                                    effectiveExecution ?? { turnId: thread.threadId, context: effectiveContext },
+                                    currentTool.name,
+                                    { input, scope },
+                                    signal,
+                                  );
+                                } else {
+                                  await plugins.approvals.require(
+                                    {
+                                      threadId: thread.threadId,
+                                      ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
+                                      pluginId,
+                                      toolName: currentTool.name,
+                                      input,
+                                    },
+                                    signal,
+                                  );
+                                }
+                              }
+                              const cachedTool = activeTools.get(currentTool.name);
+                              if (cachedTool === undefined) {
+                                throw new Error(`Plugin tool "${currentTool.name}" is disabled.`);
+                              }
+                              const latestTool = needsApproval
+                                ? (await host.list(signal)).find((entry) => entry.name === currentTool.name)
+                                : cachedTool;
+                              if (latestTool === undefined) {
+                                throw new Error(`Plugin tool "${currentTool.name}" is disabled.`);
+                              }
+                              const latestReadOnly = isReadOnlyPluginTool(latestTool);
+                              const latestConfirm = latestTool.confirm === true;
+                              const latestDescription = latestTool.description;
+                              if (
+                                latestReadOnly !== initialReadOnly ||
+                                latestConfirm !== initialConfirm ||
+                                latestDescription !== initialDescription ||
+                                !equalPluginValue(latestTool.inputSchema, initialInputSchema)
+                              ) {
+                                throw new Error(
+                                  `Plugin tool "${currentTool.name}" changed while executing. Please re-run the tool.`,
+                                );
+                              }
+                              if (needsApproval) {
+                                const recheckedPolicy = await runRecheck(
+                                  resolvePluginCallerPolicy({
+                                    threadId: thread.threadId,
+                                    runId: thread.runId,
+                                    subagent: thread.subagent,
+                                    execution,
+                                    projection,
+                                    toolName: latestTool.name,
+                                    readOnly: latestReadOnly,
+                                  }),
+                                );
+                                if (!recheckedPolicy.allowed || recheckedPolicy.triggerOrigin === "auto") {
+                                  throw new Error(
+                                    !recheckedPolicy.allowed
+                                      ? recheckedPolicy.reason
+                                      : `Plugin tool "${latestTool.name}" requires interactive approval and is disabled during automated turns.`,
+                                  );
+                                }
+                              }
+                              return host.invoke(
+                                latestTool.name,
+                                (scoped ? toolArgs : input ?? {}) as typeof input & {},
+                                {
+                                  threadId: thread.threadId,
+                                  operationKey,
+                                  ...(scoped ? { scope } : {}),
+                                },
+                                signal,
+                                needsApproval,
+                              );
                             },
-                            signal,
-                          );
-                        }
-                      }
-                      return host.invoke(
-                        currentTool.name,
-                        (scoped ? toolArgs : input ?? {}) as typeof input & {},
-                        {
-                          threadId: thread.threadId,
-                          operationKey,
-                          ...(scoped ? { scope } : {}),
-                        },
-                        signal,
-                        needsApproval,
-                      );
-                    },
-                    catch: pluginHostError,
-                  }),
-                ),
-                Effect.match({
-                  onFailure: (error) => toolError(error.message),
-                  onSuccess: (value) =>
-                    new McpSchema.CallToolResult({
-                      isError: false,
-                      content: [
-                        {
-                          type: "text",
-                          text: typeof value === "string" ? value : JSON.stringify(value),
-                        },
-                      ],
-                      ...(isRecord(value) ? { structuredContent: value } : {}),
+                            catch: pluginHostError,
+                          }),
+                        ),
+                        Effect.match({
+                          onFailure: (error) => toolError(error.message),
+                          onSuccess: (value) =>
+                            new McpSchema.CallToolResult({
+                          isError: false,
+                          content: [
+                            {
+                              type: "text",
+                              text: typeof value === "string" ? value : JSON.stringify(value),
+                            },
+                          ],
+                          ...(isRecord(value) ? { structuredContent: value } : {}),
+                        }),
                     }),
+                  );
+                    }),
+                  );
                 }),
               );
             }),
