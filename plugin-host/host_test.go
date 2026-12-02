@@ -3991,5 +3991,105 @@ func TestRound20CrashQuarantineStorageCacheAndMultiReload(t *testing.T) {
 		if err != nil || string(rawU) != `{"keep":true}` {
 			t.Fatalf("expected r20unreadable data to recover intact once installedDir is readable, raw=%q err=%v", string(rawU), err)
 		}
+
+		walScanPlugins := t.TempDir()
+		walScanData := t.TempDir()
+		wh, err := newHost(walScanPlugins, walScanData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wSrcV1 := makeSrc("r22walscan", "1.0.0", []string{})
+		wInstall, _ := json.Marshal(map[string]any{"sourceDir": wSrcV1, "approveCapabilities": true})
+		if resp := wh.dispatch(t.Context(), request{Method: "plugins.install", Params: wInstall}); resp.Error != nil {
+			t.Fatalf("install r22walscan failed: %+v", resp.Error)
+		}
+		wTarget := filepath.Join(wh.installedDir, "r22walscan")
+		wBak := filepath.Join(wh.installedDir, ".backup-r22walscan.v1")
+		if err := os.Rename(wTarget, wBak); err != nil {
+			t.Fatal(err)
+		}
+		wSrcV2 := makeSrc("r22walscan", "2.0.0", []string{})
+		if err := os.Rename(wSrcV2, wTarget); err != nil {
+			t.Fatal(err)
+		}
+		wV2FP, err := hashDir(wTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wV2ID, err := dirIdentity(wTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeLifecycleTx(walScanData, lifecycleTx{
+			OpID:              newOpID(),
+			Kind:              "reload",
+			PluginID:          "r22walscan",
+			TargetDir:         wTarget,
+			StagedFingerprint: wV2FP,
+			StagedIdentity:    wV2ID,
+			BackupDir:         wBak,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wh.close()
+
+		if err := os.Chmod(walScanData, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(walScanData, 0o700)
+		})
+		wh2, err := newHost(walScanPlugins, walScanData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wh2.mu.Lock()
+		wLoadedWhileUnreadable := wh2.findFunctionalLocked("r22walscan") != nil
+		wh2.mu.Unlock()
+		if wLoadedWhileUnreadable {
+			wh2.close()
+			t.Fatal("expected local plugin NOT to load when dataDir WAL scan fails")
+		}
+		wh2.close()
+
+		if err := os.Chmod(walScanData, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wh3, err := newHost(walScanPlugins, walScanData, "", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wh3.close()
+		wh3.mu.Lock()
+		wRecovered := wh3.findFunctionalLocked("r22walscan")
+		wVer := ""
+		if wRecovered != nil {
+			wVer = wRecovered.manifest.Version
+		}
+		wh3.mu.Unlock()
+		if wVer != "1.0.0" {
+			t.Fatalf("expected r22walscan to roll back to v1.0.0 once dataDir is readable, got=%q", wVer)
+		}
+
+		qSyncParent := t.TempDir()
+		qSyncDir := filepath.Join(qSyncParent, ".quarantine")
+		if err := os.MkdirAll(qSyncDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(qSyncDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(qSyncDir, 0o700)
+		})
+		if quarantineLegacyEntry(qSyncParent, ".uninstall-gone.1") {
+			t.Fatal("expected quarantineLegacyEntry to return false when .quarantine sync fails even if source is missing")
+		}
+		if err := os.Chmod(qSyncDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if !quarantineLegacyEntry(qSyncParent, ".uninstall-gone.1") {
+			t.Fatal("expected quarantineLegacyEntry to succeed once .quarantine sync succeeds")
+		}
 	}
 }

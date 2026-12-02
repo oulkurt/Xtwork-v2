@@ -281,13 +281,13 @@ func loadRegistry(dataDir string) (registryFile, error) {
 	return reg, nil
 }
 
-func saveRegistry(dataDir string, reg registryFile) error {
+func saveRegistryWithSync(dataDir string, reg registryFile) (bool, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return err
+		return false, err
 	}
 	file, err := os.CreateTemp(dataDir, ".registry-*")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(file.Name())
 	enc := json.NewEncoder(file)
@@ -295,19 +295,24 @@ func saveRegistry(dataDir string, reg registryFile) error {
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(reg); err != nil {
 		_ = file.Close()
-		return err
+		return false, err
 	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()
-		return err
+		return false, err
 	}
 	if err := file.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(file.Name(), filepath.Join(dataDir, "registry.json")); err != nil {
-		return err
+		return false, err
 	}
-	return syncDir(dataDir)
+	return true, syncDir(dataDir)
+}
+
+func saveRegistry(dataDir string, reg registryFile) error {
+	_, err := saveRegistryWithSync(dataDir, reg)
+	return err
 }
 
 func dirIdentity(path string) (string, error) {
@@ -402,10 +407,10 @@ func restoreUncommittedReload(tx lifecycleTx) (bool, bool) {
 
 func quarantineLegacyEntry(parentDir, name string) bool {
 	src := filepath.Join(parentDir, name)
-	if _, err := os.Lstat(src); errors.Is(err, os.ErrNotExist) {
-		return true
-	}
 	quarantineDir := filepath.Join(parentDir, ".quarantine")
+	if _, err := os.Lstat(src); errors.Is(err, os.ErrNotExist) {
+		return syncDir(quarantineDir) == nil && syncDir(parentDir) == nil
+	}
 	if err := os.MkdirAll(quarantineDir, 0o700); err != nil {
 		return false
 	}
@@ -551,8 +556,11 @@ func reconcileUntrackedLegacyBackups(dataDir, installedDir string, reg *registry
 			}
 		}
 		if added {
-			if saveRegistry(dataDir, *reg) != nil {
-				reg.PendingQuarantines = prevQuarantines
+			renamed, syncErr := saveRegistryWithSync(dataDir, *reg)
+			if syncErr != nil {
+				if !renamed {
+					reg.PendingQuarantines = prevQuarantines
+				}
 				return false
 			}
 		}
@@ -754,7 +762,7 @@ type loadedLifecycleWal struct {
 	tx   lifecycleTx
 }
 
-func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFile) (map[string]bool, map[string]bool) {
+func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFile) (map[string]bool, map[string]bool, bool) {
 	skipLocalIDs := make(map[string]bool)
 	pendingRecoveryIDs := make(map[string]bool)
 	trackedPaths := make(map[string]bool)
@@ -818,15 +826,28 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 				prevCommitted := slices.Clone(reg.CommittedCleanups)
 				prevPending := slices.Clone(reg.PendingCleanups)
 				if promoteCommittedTrash(trash) {
-					if saveRegistry(dataDir, *reg) != nil {
-						reg.CommittedCleanups = prevCommitted
-						reg.PendingCleanups = prevPending
+					renamed, syncErr := saveRegistryWithSync(dataDir, *reg)
+					if syncErr != nil {
+						if !renamed {
+							reg.CommittedCleanups = prevCommitted
+							reg.PendingCleanups = prevPending
+						}
 						for _, tp := range trash {
 							trackedPaths[filepath.Clean(tp)] = true
 						}
 						continue
 					}
 					regDirty = false
+				}
+				if syncDir(dataDir) != nil || syncDir(installedDir) != nil {
+					if !slices.Contains(reg.CommittedOps, tx.OpID) {
+						reg.CommittedOps = append(reg.CommittedOps, tx.OpID)
+						regDirty = true
+					}
+					for _, tp := range trash {
+						trackedPaths[filepath.Clean(tp)] = true
+					}
+					continue
 				}
 				if rmErr := os.Remove(txPath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
 					if reg.LastCommittedOp == tx.OpID {
@@ -951,9 +972,12 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 				prevCommitted := slices.Clone(reg.CommittedCleanups)
 				prevPending := slices.Clone(reg.PendingCleanups)
 				if promoteCommittedTrash(tx.packageTrashPaths()) {
-					if saveRegistry(dataDir, *reg) != nil {
-						reg.CommittedCleanups = prevCommitted
-						reg.PendingCleanups = prevPending
+					renamed, syncErr := saveRegistryWithSync(dataDir, *reg)
+					if syncErr != nil {
+						if !renamed {
+							reg.CommittedCleanups = prevCommitted
+							reg.PendingCleanups = prevPending
+						}
 						pkgOK = false
 					} else {
 						regDirty = false
@@ -1094,20 +1118,28 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 	}
 
 	if len(reg.CommittedCleanups) > 0 {
-		remaining := make([]string, 0, len(reg.CommittedCleanups))
-		for _, p := range reg.CommittedCleanups {
-			if p == "" {
-				regDirty = true
-				continue
+		if syncDir(dataDir) == nil && syncDir(installedDir) == nil {
+			remaining := make([]string, 0, len(reg.CommittedCleanups))
+			for _, p := range reg.CommittedCleanups {
+				if p == "" {
+					regDirty = true
+					continue
+				}
+				if err := removeDirForce(p); err != nil {
+					remaining = append(remaining, p)
+					trackedPaths[filepath.Clean(p)] = true
+				} else {
+					regDirty = true
+				}
 			}
-			if err := removeDirForce(p); err != nil {
-				remaining = append(remaining, p)
-				trackedPaths[filepath.Clean(p)] = true
-			} else {
-				regDirty = true
+			reg.CommittedCleanups = remaining
+		} else {
+			for _, p := range reg.CommittedCleanups {
+				if p != "" {
+					trackedPaths[filepath.Clean(p)] = true
+				}
 			}
 		}
-		reg.CommittedCleanups = remaining
 	}
 
 	_, installedReadErr := os.ReadDir(installedDir)
@@ -1119,52 +1151,68 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 	}
 
 	if !walScanFailed && !installedScanFailed {
-		if len(reg.PendingCleanups) > 0 {
-			remaining := make([]string, 0, len(reg.PendingCleanups))
+		if syncDir(dataDir) != nil {
 			for _, p := range reg.PendingCleanups {
-				if p == "" {
-					regDirty = true
-					continue
+				if p != "" {
+					trackedPaths[filepath.Clean(p)] = true
 				}
-				base := filepath.Base(p)
-				if strings.HasPrefix(base, ".uninstall-") || strings.HasPrefix(base, ".backup-") {
-					if quarantineLegacyEntry(filepath.Dir(p), base) {
+			}
+			for _, p := range reg.PendingQuarantines {
+				if p != "" {
+					trackedPaths[filepath.Clean(p)] = true
+				}
+			}
+			for id := range reg.Plugins {
+				pendingRecoveryIDs[id] = true
+			}
+		} else {
+			if len(reg.PendingCleanups) > 0 {
+				remaining := make([]string, 0, len(reg.PendingCleanups))
+				for _, p := range reg.PendingCleanups {
+					if p == "" {
+						regDirty = true
+						continue
+					}
+					base := filepath.Base(p)
+					if strings.HasPrefix(base, ".uninstall-") || strings.HasPrefix(base, ".backup-") {
+						if quarantineLegacyEntry(filepath.Dir(p), base) {
+							regDirty = true
+						} else {
+							remaining = append(remaining, p)
+							trackedPaths[filepath.Clean(p)] = true
+						}
+						continue
+					}
+					if err := removeDirForce(p); err != nil {
+						remaining = append(remaining, p)
+						trackedPaths[filepath.Clean(p)] = true
+					} else {
+						regDirty = true
+					}
+				}
+				reg.PendingCleanups = remaining
+			}
+
+			if len(reg.PendingQuarantines) > 0 {
+				remaining := make([]string, 0, len(reg.PendingQuarantines))
+				for _, p := range reg.PendingQuarantines {
+					if p == "" {
+						regDirty = true
+						continue
+					}
+					if quarantineLegacyEntry(filepath.Dir(p), filepath.Base(p)) {
 						regDirty = true
 					} else {
 						remaining = append(remaining, p)
 						trackedPaths[filepath.Clean(p)] = true
 					}
-					continue
 				}
-				if err := removeDirForce(p); err != nil {
-					remaining = append(remaining, p)
-					trackedPaths[filepath.Clean(p)] = true
-				} else {
-					regDirty = true
-				}
+				reg.PendingQuarantines = remaining
 			}
-			reg.PendingCleanups = remaining
-		}
 
-		if len(reg.PendingQuarantines) > 0 {
-			remaining := make([]string, 0, len(reg.PendingQuarantines))
-			for _, p := range reg.PendingQuarantines {
-				if p == "" {
-					regDirty = true
-					continue
-				}
-				if quarantineLegacyEntry(filepath.Dir(p), filepath.Base(p)) {
-					regDirty = true
-				} else {
-					remaining = append(remaining, p)
-					trackedPaths[filepath.Clean(p)] = true
-				}
+			if reconcileUntrackedLegacyBackups(dataDir, installedDir, reg, trackedPaths, pendingRecoveryIDs) {
+				regDirty = true
 			}
-			reg.PendingQuarantines = remaining
-		}
-
-		if reconcileUntrackedLegacyBackups(dataDir, installedDir, reg, trackedPaths, pendingRecoveryIDs) {
-			regDirty = true
 		}
 	}
 	if regDirty {
@@ -1186,7 +1234,7 @@ func reconcileLifecycleAndCleanups(dataDir, installedDir string, reg *registryFi
 			}
 		}
 	}
-	return skipLocalIDs, pendingRecoveryIDs
+	return skipLocalIDs, pendingRecoveryIDs, walScanFailed
 }
 
 func removeDirForce(dir string) error {
