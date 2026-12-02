@@ -143,7 +143,17 @@ export const cancelOrInterruptOrchestratorRun = Effect.fnUntraced(function* (inp
         runId: rid,
       })
       .pipe(Effect.result);
-    return cancelled._tag === "Success";
+    if (cancelled._tag === "Success") return true;
+    const fallbackInterrupt = yield* input.orchestrator
+      .dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make(`${input.commandIdPrefix}:int:${input.runId}`),
+        threadId: tid,
+        runId: rid,
+        ...(input.reason ? { reason: input.reason } : {}),
+      })
+      .pipe(Effect.result);
+    return fallbackInterrupt._tag === "Success";
   }
   const interrupted = yield* input.orchestrator
     .dispatch({
@@ -155,18 +165,15 @@ export const cancelOrInterruptOrchestratorRun = Effect.fnUntraced(function* (inp
     })
     .pipe(Effect.result);
   if (interrupted._tag === "Success") return true;
-  if (input.runStatus === undefined || input.runStatus === null) {
-    const fallbackCancel = yield* input.orchestrator
-      .dispatch({
-        type: "queued-run.cancel",
-        commandId: CommandId.make(`${input.commandIdPrefix}:cancel:${input.runId}`),
-        threadId: tid,
-        runId: rid,
-      })
-      .pipe(Effect.result);
-    if (fallbackCancel._tag === "Success") return true;
-  }
-  return false;
+  const fallbackCancel = yield* input.orchestrator
+    .dispatch({
+      type: "queued-run.cancel",
+      commandId: CommandId.make(`${input.commandIdPrefix}:cancel:${input.runId}`),
+      threadId: tid,
+      runId: rid,
+    })
+    .pipe(Effect.result);
+  return fallbackCancel._tag === "Success";
 });
 
 type ArbiterCrewRow = {
@@ -175,6 +182,7 @@ type ArbiterCrewRow = {
   readonly projectId: string;
   readonly state: string;
   readonly leaseExpiresAt: number | null;
+  readonly interruptPending?: number;
 };
 
 type ArbiterHandoffRow = {
@@ -183,6 +191,7 @@ type ArbiterHandoffRow = {
   readonly projectId: string | null;
   readonly state: string;
   readonly leaseExpiresAt: number | null;
+  readonly interruptPending?: number;
 };
 
 const sharedArbiters = new WeakMap<object, SlotArbiter>();
@@ -212,14 +221,26 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
 
     const hasCrewTable = yield* tableExists("xtwork_crew_runs").pipe(Effect.orElseSucceed(() => false));
     if (hasCrewTable) {
-      const crewRows = yield* sql<ArbiterCrewRow>`
-        SELECT crew_id AS "crewId", thread_id AS "threadId", project_id AS "projectId",
-          state, lease_expires_at AS "leaseExpiresAt"
-        FROM xtwork_crew_runs
-        WHERE state IN ('launching', 'running', 'queued')
-      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterCrewRow>));
+      const crewCols = yield* sql<{ readonly name: string }>`
+        PRAGMA table_info(xtwork_crew_runs)
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly name: string }>));
+      const hasCrewInterruptPending = crewCols.some((c) => c.name === "interrupt_pending");
+      const crewRows = hasCrewInterruptPending
+        ? yield* sql<ArbiterCrewRow>`
+            SELECT crew_id AS "crewId", thread_id AS "threadId", project_id AS "projectId",
+              state, lease_expires_at AS "leaseExpiresAt", interrupt_pending AS "interruptPending"
+            FROM xtwork_crew_runs
+            WHERE state IN ('launching', 'running', 'queued') OR interrupt_pending = 1
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterCrewRow>))
+        : yield* sql<ArbiterCrewRow>`
+            SELECT crew_id AS "crewId", thread_id AS "threadId", project_id AS "projectId",
+              state, lease_expires_at AS "leaseExpiresAt", 0 AS "interruptPending"
+            FROM xtwork_crew_runs
+            WHERE state IN ('launching', 'running', 'queued')
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterCrewRow>));
       for (const row of crewRows) {
-        if (row.state === "queued") {
+        const interrupting = Number(row.interruptPending ?? 0) === 1;
+        if (!interrupting && row.state === "queued") {
           queuedCrewCount += 1;
           continue;
         }
@@ -229,7 +250,7 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
         const snap = input.snapshotByThread.get(row.threadId);
         const activeFromSnapshot = snap !== undefined && isSnapshotThreadActive(snap);
-        if (row.state === "running" || activeFromLease || activeFromSnapshot) {
+        if (interrupting || row.state === "running" || activeFromLease || activeFromSnapshot) {
           activeCrewIds.push(row.crewId);
           activeByProject[row.projectId] = (activeByProject[row.projectId] ?? 0) + 1;
         }
@@ -245,35 +266,79 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
       `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly name: string }>));
       const hasEffectiveProject = handoffCols.some((c) => c.name === "effective_project_id");
       const hasProjectId = handoffCols.some((c) => c.name === "project_id");
-      const handoffRows = hasEffectiveProject && hasProjectId
-        ? yield* sql<ArbiterHandoffRow>`
-            SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
-              COALESCE(effective_project_id, project_id) AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
-            FROM xtwork_squad_handoffs
-            WHERE state IN ('launching', 'running', 'queued')
-          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
-        : hasEffectiveProject
-          ? yield* sql<ArbiterHandoffRow>`
-              SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
-                effective_project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
-              FROM xtwork_squad_handoffs
-              WHERE state IN ('launching', 'running', 'queued')
-            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
-          : hasProjectId
+      const hasHandoffInterruptPending = handoffCols.some((c) => c.name === "interrupt_pending");
+      const hasHandoffInterruptThreadId = handoffCols.some((c) => c.name === "interrupt_thread_id");
+      const handoffRows =
+        hasHandoffInterruptPending
+          ? hasEffectiveProject && hasProjectId
+            ? yield* sql<ArbiterHandoffRow>`
+                SELECT handoff_id AS "handoffId",
+                  ${hasHandoffInterruptThreadId ? sql`COALESCE(target_thread_id, interrupt_thread_id)` : sql`target_thread_id`} AS "targetThreadId",
+                  COALESCE(effective_project_id, project_id) AS "projectId", state, lease_expires_at AS "leaseExpiresAt",
+                  interrupt_pending AS "interruptPending"
+                FROM xtwork_squad_handoffs
+                WHERE state IN ('launching', 'running', 'queued') OR interrupt_pending = 1
+              `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
+            : hasEffectiveProject
+              ? yield* sql<ArbiterHandoffRow>`
+                  SELECT handoff_id AS "handoffId",
+                    ${hasHandoffInterruptThreadId ? sql`COALESCE(target_thread_id, interrupt_thread_id)` : sql`target_thread_id`} AS "targetThreadId",
+                    effective_project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt",
+                    interrupt_pending AS "interruptPending"
+                  FROM xtwork_squad_handoffs
+                  WHERE state IN ('launching', 'running', 'queued') OR interrupt_pending = 1
+                `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
+              : hasProjectId
+                ? yield* sql<ArbiterHandoffRow>`
+                    SELECT handoff_id AS "handoffId",
+                      ${hasHandoffInterruptThreadId ? sql`COALESCE(target_thread_id, interrupt_thread_id)` : sql`target_thread_id`} AS "targetThreadId",
+                      project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt",
+                      interrupt_pending AS "interruptPending"
+                    FROM xtwork_squad_handoffs
+                    WHERE state IN ('launching', 'running', 'queued') OR interrupt_pending = 1
+                  `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
+                : yield* sql<ArbiterHandoffRow>`
+                    SELECT handoff_id AS "handoffId",
+                      ${hasHandoffInterruptThreadId ? sql`COALESCE(target_thread_id, interrupt_thread_id)` : sql`target_thread_id`} AS "targetThreadId",
+                      NULL AS "projectId", state, lease_expires_at AS "leaseExpiresAt",
+                      interrupt_pending AS "interruptPending"
+                    FROM xtwork_squad_handoffs
+                    WHERE state IN ('launching', 'running', 'queued') OR interrupt_pending = 1
+                  `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
+          : hasEffectiveProject && hasProjectId
             ? yield* sql<ArbiterHandoffRow>`
                 SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
-                  project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
+                  COALESCE(effective_project_id, project_id) AS "projectId", state, lease_expires_at AS "leaseExpiresAt",
+                  0 AS "interruptPending"
                 FROM xtwork_squad_handoffs
                 WHERE state IN ('launching', 'running', 'queued')
               `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
-            : yield* sql<ArbiterHandoffRow>`
-                SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
-                  NULL AS "projectId", state, lease_expires_at AS "leaseExpiresAt"
-                FROM xtwork_squad_handoffs
-                WHERE state IN ('launching', 'running', 'queued')
-              `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>));
+            : hasEffectiveProject
+              ? yield* sql<ArbiterHandoffRow>`
+                  SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
+                    effective_project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt",
+                    0 AS "interruptPending"
+                  FROM xtwork_squad_handoffs
+                  WHERE state IN ('launching', 'running', 'queued')
+                `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
+              : hasProjectId
+                ? yield* sql<ArbiterHandoffRow>`
+                    SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
+                      project_id AS "projectId", state, lease_expires_at AS "leaseExpiresAt",
+                      0 AS "interruptPending"
+                    FROM xtwork_squad_handoffs
+                    WHERE state IN ('launching', 'running', 'queued')
+                  `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>))
+                : yield* sql<ArbiterHandoffRow>`
+                    SELECT handoff_id AS "handoffId", target_thread_id AS "targetThreadId",
+                      NULL AS "projectId", state, lease_expires_at AS "leaseExpiresAt",
+                      0 AS "interruptPending"
+                    FROM xtwork_squad_handoffs
+                    WHERE state IN ('launching', 'running', 'queued')
+                  `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArbiterHandoffRow>));
       for (const row of handoffRows) {
-        if (row.state === "queued") {
+        const interrupting = Number(row.interruptPending ?? 0) === 1;
+        if (!interrupting && row.state === "queued") {
           queuedHandoffCount += 1;
           continue;
         }
@@ -283,9 +348,10 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           row.state === "launching" && leaseExpiresAt !== null && leaseExpiresAt > input.nowMs;
         const snap = row.targetThreadId ? input.snapshotByThread.get(row.targetThreadId) : undefined;
         const activeFromSnapshot = snap !== undefined && isSnapshotThreadActive(snap);
-        if (row.state === "running" || activeFromLease || activeFromSnapshot) {
+        if (interrupting || row.state === "running" || activeFromLease || activeFromSnapshot) {
           activeHandoffIds.push(row.handoffId);
-          const effectiveProjectId = row.projectId || "proj-scratch";
+          const effectiveProjectId =
+            row.projectId || (snap?.projectId ? String(snap.projectId) : "proj-scratch");
           activeByProject[effectiveProjectId] = (activeByProject[effectiveProjectId] ?? 0) + 1;
         }
       }

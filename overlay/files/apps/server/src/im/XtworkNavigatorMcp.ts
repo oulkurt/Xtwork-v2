@@ -429,10 +429,12 @@ function filterVisibleSquadHandoffs(squad: SquadRecord, callerLeaderId: string):
       (h) =>
         h.fromLeaderId === callerLeaderId ||
         (h.toLeaderId === callerLeaderId &&
+          h.targetThreadId !== null &&
+          h.approvalGrant !== "none" &&
           h.state !== "pending_approval" &&
           h.state !== "rejected" &&
-          (h.targetThreadId !== null ||
-            (h.state !== "cancelled" && h.state !== "launching" && h.approvalGrant !== "none"))),
+          h.state !== "queued" &&
+          h.state !== "launching"),
     ),
   };
 }
@@ -785,6 +787,27 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
     }
     case "navigator__offer": {
       const title = typeof args.title === "string" ? args.title : "提议操作";
+      const rawFields = isRecord(args.fields) ? { ...args.fields } : {};
+      let offerItemId = typeof args.itemId === "string" && args.itemId.trim() ? args.itemId.trim() : undefined;
+      if (args.actionType === "update_item") {
+        const targetItemId =
+          typeof rawFields.itemId === "string" && rawFields.itemId.trim()
+            ? rawFields.itemId.trim()
+            : offerItemId ?? "";
+        if (!targetItemId) {
+          return toolResult("update_item offer requires itemId.", true);
+        }
+        const item = yield* runtime.items.getItem(targetItemId);
+        if (!item || item.leaderId !== leader.id) {
+          return toolResult("Item not found.", true);
+        }
+        offerItemId = offerItemId ?? targetItemId;
+        rawFields.itemId = targetItemId;
+        rawFields.expectedVersion =
+          typeof rawFields.expectedVersion === "number" && Number.isFinite(rawFields.expectedVersion)
+            ? Math.round(rawFields.expectedVersion)
+            : item.version;
+      }
       const inquiry = yield* runtime.inquiries
         .createInquiry({
           leaderId: leader.id,
@@ -797,9 +820,9 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
             actionType: args.actionType ?? "custom",
             rationale: args.rationale,
             ...(typeof args.doneMeans === "string" ? { doneMeans: args.doneMeans } : {}),
-            fields: isRecord(args.fields) ? args.fields : {},
+            fields: rawFields,
           },
-          ...(typeof args.itemId === "string" ? { itemId: args.itemId } : {}),
+          ...(offerItemId !== undefined ? { itemId: offerItemId } : {}),
         })
         .pipe(Effect.result);
       return inquiry._tag === "Success"

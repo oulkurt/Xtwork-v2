@@ -40,9 +40,11 @@ import {
   setActiveCrewHookController,
   withCrewAutoDelegationHook,
 } from "./XtworkCrewScheduler.ts";
+import * as XtworkImMcp from "./XtworkImMcp.ts";
 import { XtworkImMemory } from "./XtworkImMemory.ts";
-import { isLeaderDesktopThread } from "./XtworkImSecurity.ts";
+import { imError, isLeaderDesktopThread } from "./XtworkImSecurity.ts";
 import {
+  XtworkIm,
   findXtworkLeaderByDesktopThread,
   isProtectedXtworkThread,
   layer as xtworkImLayer,
@@ -2373,10 +2375,11 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
             .pipe(Effect.result);
           expect(badScopeRes._tag).toBe("Failure");
 
+          let rolledBackThreadId = "";
           const offerDispatchRes = yield* sql
             .withTransaction(
               Effect.gen(function* () {
-                yield* crewScheduler.requestCrewDispatch({
+                const dispatchedOffer = yield* crewScheduler.requestCrewDispatch({
                   leaderId: l1.id,
                   projectId: "proj-1",
                   title: "Phantom Crew Should Rollback",
@@ -2387,11 +2390,13 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
                   deferLaunch: true,
                   skipCacheUpdate: true,
                 });
+                rolledBackThreadId = dispatchedOffer.crew.threadId;
                 return yield* Effect.fail(new Error("force-tx-rollback"));
               }),
             )
             .pipe(Effect.result);
           expect(offerDispatchRes._tag).toBe("Failure");
+          expect(rolledBackThreadId).not.toBe("");
           expect(
             (yield* crewScheduler.listCrews({ leaderId: l1.id })).some(
               (c) => c.clientRequestId === "cr-phantom-r4",
@@ -2401,9 +2406,387 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
             SELECT crew_id AS "crewId" FROM xtwork_crew_runs WHERE client_request_id = 'cr-phantom-r4'
           `;
           expect(allPhantomCached).toHaveLength(0);
-          expect(crewScheduler.getCrewByThreadIdSync(`xtwork-crew-${l1.id}-dummy`)).toBeUndefined();
+          expect(crewScheduler.getCrewByThreadIdSync(rolledBackThreadId)).toBeUndefined();
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
       );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-5 Slice 2 gaps: nullable v1 journal preserves legacy mirror, 409 pre-write conflict skips rollback, unverified restore preserves journal, update_item offer binds expectedVersion, IM guard dedup includes prevSha256, role scope syncs SOUL+ROLE+DB, home/write soul rolls back on 500, and code-point degradation ratio", async () => {
+    const emojiDegraded = evaluateMemoryDegradation("🎉".repeat(10), "🎉".repeat(6));
+    expect(emojiDegraded.previousChars).toBe(10);
+    expect(emojiDegraded.nextChars).toBe(6);
+    expect(emojiDegraded.degraded).toBe(true);
+
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-slice2-r5-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`DROP TABLE IF EXISTS xtwork_home_write_journal`;
+          yield* sql`
+            CREATE TABLE xtwork_home_write_journal (
+              inquiry_id TEXT PRIMARY KEY,
+              leader_id TEXT NOT NULL,
+              scope TEXT NOT NULL,
+              note TEXT,
+              prev_content TEXT NOT NULL,
+              prev_sha256 TEXT NOT NULL,
+              next_sha256 TEXT NOT NULL,
+              created_at INTEGER NOT NULL
+            )
+          `;
+          const v1Sha = sha256Hex("Shared V1 Content");
+          const v1NextSha = sha256Hex("New V1 Shrunk");
+          yield* sql`
+            INSERT INTO xtwork_home_write_journal (
+              inquiry_id, leader_id, scope, note, prev_content, prev_sha256, next_sha256, created_at
+            ) VALUES (
+              'inq-legacy-v1', 'leader-v1', 'private', 'v1note.md', 'Shared V1 Content', ${v1Sha}, ${v1NextSha}, ${Date.now()}
+            )
+          `;
+          const v1Inquiries = yield* makeNavigatorInquiriesStore();
+          const v1Home = new XtworkNavigatorHome(tempDir);
+          const v1NotesDir = join(tempDir, "leaders", "leader-v1", "private", "notes");
+          const v1MemDir = join(tempDir, "leaders", "leader-v1", "private", "memory");
+          yield* Effect.promise(() => mkdir(v1NotesDir, { recursive: true }));
+          yield* Effect.promise(() => mkdir(v1MemDir, { recursive: true }));
+          yield* Effect.promise(() => writeFile(join(v1MemDir, "v1note.md"), "New V1 Shrunk", "utf8"));
+          yield* Effect.promise(() => writeFile(join(v1NotesDir, "v1note.md"), "New V1 Shrunk", "utf8"));
+
+          const migratedCount = yield* v1Inquiries.reconcilePendingHomeWriteJournals(v1Home);
+          expect(migratedCount).toBe(1);
+          expect(yield* Effect.promise(() => readFile(join(v1MemDir, "v1note.md"), "utf8"))).toBe(
+            "Shared V1 Content",
+          );
+          expect(yield* Effect.promise(() => readFile(join(v1NotesDir, "v1note.md"), "utf8"))).toBe(
+            "Shared V1 Content",
+          );
+          const v1Remaining = yield* sql<{ readonly cnt: number }>`
+            SELECT COUNT(*) AS cnt FROM xtwork_home_write_journal WHERE inquiry_id = 'inq-legacy-v1'
+          `;
+          expect(v1Remaining[0]?.cnt).toBe(0);
+
+          const strayDir = join(tempDir, "leaders", "leader-stray", "private");
+          const strayNotes = join(strayDir, "notes");
+          const strayMem = join(strayDir, "memory");
+          yield* Effect.promise(() => mkdir(strayNotes, { recursive: true }));
+          yield* Effect.promise(() => mkdir(strayMem, { recursive: true }));
+          yield* Effect.promise(() => writeFile(join(strayNotes, "orphan.md"), "Orphan Mirror", "utf8"));
+          yield* Effect.promise(() => writeFile(join(strayMem, "orphan.md"), "Orphan Mirror", "utf8"));
+          const resStray = yield* Effect.promise(() =>
+            v1Home.restoreMemoryFiles({
+              leaderId: "leader-stray",
+              scope: "private",
+              note: "orphan.md",
+              expectedNextSha256: sha256Hex("shrunk"),
+              primaryExists: false,
+              primaryContent: null,
+              fallbackExists: true,
+              fallbackContent: "Orphan Mirror",
+            }),
+          );
+          expect(resStray.restored).toBe(true);
+          const strayMemCheck = yield* Effect.tryPromise(() =>
+            readFile(join(strayMem, "orphan.md"), "utf8"),
+          ).pipe(Effect.result);
+          expect(strayMemCheck._tag).toBe("Failure");
+
+          yield* Effect.promise(() => writeFile(join(v1MemDir, "mismatch.md"), "Concurrent External Edit", "utf8"));
+          yield* v1Inquiries.recordHomeWriteJournal({
+            inquiryId: "inq-mismatch",
+            leaderId: "leader-v1",
+            scope: "private",
+            note: "mismatch.md",
+            prevContent: "Expected Prev",
+            prevSha256: sha256Hex("Expected Prev"),
+            nextSha256: sha256Hex("Shrunk Text"),
+            prevPrimaryExists: true,
+            prevPrimaryContent: "Expected Prev",
+            prevFallbackExists: false,
+            prevFallbackContent: null,
+          });
+          const mismatchRecovered = yield* v1Inquiries.reconcilePendingHomeWriteJournals(v1Home);
+          expect(mismatchRecovered).toBe(0);
+          const mismatchJournalRows = yield* sql<{ readonly cnt: number }>`
+            SELECT COUNT(*) AS cnt FROM xtwork_home_write_journal WHERE inquiry_id = 'inq-mismatch'
+          `;
+          expect(mismatchJournalRows[0]?.cnt).toBe(1);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+
+      const httpDir = await mkdtemp(join(tmpdir(), "xtwork-slice2-r5-http-"));
+      try {
+        await Effect.runPromise(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            let forceConcurrentOverwrite = false;
+            const dbLayer = Layer.succeed(SqlClient.SqlClient, sql);
+            const fakeOrchestrator = {
+              getThreadShell: (id: ThreadId) =>
+                Effect.succeed(
+                  id === "xtwork-leader-leader-default-r5http"
+                    ? { id, deletedAt: null, archivedAt: null }
+                    : null,
+                ),
+              getThreadRecords: () => Effect.succeed({ runs: [] }),
+              dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+            };
+            const depsLayer = Layer.mergeAll(
+              dbLayer,
+              Layer.succeed(ServerConfig, { stateDir: httpDir } as never),
+              Layer.succeed(OrchestratorV2, fakeOrchestrator as never),
+              Layer.succeed(ProjectStoreV2, {
+                listShells: () => Effect.succeed([{ id: ProjectId.make("proj-1"), title: "App", workspaceRoot: httpDir }]),
+                getShell: (id: ProjectId) => Effect.succeed(Option.some({ id, title: "App", workspaceRoot: httpDir } as never)),
+              } as never),
+            );
+            const rawServiceLayer = xtworkImLayer.pipe(Layer.provide(depsLayer));
+            const appLayer = Layer.mergeAll(xtworkImRoute, HttpPlatform.layer, Etag.layerWeak).pipe(
+              Layer.provideMerge(rawServiceLayer),
+              Layer.provideMerge(makeDesktopAuthLayer()),
+              Layer.provideMerge(NodeServices.layer),
+            );
+            const { handler, dispose } = HttpRouter.toWebHandler(appLayer as never);
+            const api = async (method: "GET" | "POST", path: string, body?: unknown) => {
+              const res = await handler(
+                new Request(`http://localhost/api/xtwork/im/${path}`, {
+                  method,
+                  headers: {
+                    Authorization: "Bearer test-token",
+                    ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+                  },
+                  ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+                }),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            };
+
+            try {
+              expect((yield* Effect.promise(() => api("GET", "leaders"))).status).toBe(200);
+              const runtime = getActiveNavigatorControlPlaneRuntime()!;
+              const origWrite = runtime.home!.writeMemoryChecked.bind(runtime.home!);
+              runtime.home!.writeMemoryChecked = async (input) => {
+                if (forceConcurrentOverwrite) {
+                  forceConcurrentOverwrite = false;
+                  await origWrite({
+                    leaderId: input.leaderId,
+                    scope: input.scope,
+                    ...(input.note ? { note: input.note } : {}),
+                    nextText: "Concurrent Winner Content",
+                    bypassDegradationCheck: true,
+                  });
+                }
+                return origWrite(input);
+              };
+              yield* runtime.leaders.updateLeader("leader-default", {
+                pinnedThreadId: "xtwork-leader-leader-default-r5http",
+                capabilityTier: "scoped_dispatch",
+                awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+              });
+              const leader = (yield* runtime.leaders.getLeader("leader-default"))!;
+
+              const initialMem = "# Section 1\n# Section 2\n# Section 3\n# Section 4\nBody text long enough";
+              const wInit = yield* Effect.promise(() =>
+                runtime.home!.writeMemoryChecked({
+                  leaderId: leader.id,
+                  scope: "private",
+                  nextText: initialMem,
+                  bypassDegradationCheck: true,
+                }),
+              );
+              expect(wInit.status).toBe("written");
+              const proposedSmall = "Tiny";
+              const guardInq = yield* runtime.inquiries.createInquiry({
+                leaderId: leader.id,
+                threadId: leader.pinnedThreadId!,
+                runId: "run-r5-mg",
+                kind: "memory_guard",
+                title: "Confirm memory shrink",
+                payload: {
+                  scope: "private",
+                  relativePath: "private/MEMORY.md",
+                  previousSha256: sha256Hex(initialMem),
+                  nextSha256: sha256Hex(proposedSmall),
+                  proposedText: proposedSmall,
+                  shrinkRatio: 0.9,
+                  previousChars: initialMem.length,
+                  nextChars: proposedSmall.length,
+                  previousHeadings: 4,
+                  nextHeadings: 0,
+                  diffPreview: "- removed",
+                },
+              });
+
+              forceConcurrentOverwrite = true;
+              const conflictRes = yield* Effect.promise(() =>
+                api("POST", `leaders/${leader.id}/inquiries/${guardInq.id}/decide`, {
+                  expectedPayloadHash: guardInq.payloadHash,
+                  decision: "accepted",
+                }),
+              );
+              expect(conflictRes.status).toBe(409);
+              const afterMem = yield* Effect.promise(() =>
+                runtime.home!.readFile({ leaderId: leader.id, kind: "memory", scope: "private" }),
+              );
+              expect(afterMem.content).toBe("Concurrent Winner Content");
+              const conflictJournals = yield* sql<{ readonly cnt: number }>`
+                SELECT COUNT(*) AS cnt FROM xtwork_home_write_journal WHERE inquiry_id = ${guardInq.id}
+              `;
+              expect(conflictJournals[0]?.cnt).toBe(0);
+
+              const createdItem = yield* runtime.items.createItem({
+                leaderId: leader.id,
+                title: "Offer Item v1",
+                doneMeans: "Check OCC",
+              });
+              expect(createdItem.item.version).toBe(1);
+              const offerRes = yield* runNavigatorTool(
+                runtime,
+                { threadId: leader.pinnedThreadId!, triggerOrigin: "desktop_user", leaderId: leader.id },
+                "navigator__offer",
+                {
+                  actionType: "update_item",
+                  title: "Update Item Title",
+                  rationale: "Update title cleanly",
+                  itemId: createdItem.item.id,
+                  fields: { title: "Stale Title Proposal" },
+                },
+              );
+              const offerInquiry = (offerRes.structuredContent as { inquiry: { id: string; payloadHash: string; payload: { fields: { expectedVersion: number } } } }).inquiry;
+              expect(offerInquiry.payload.fields.expectedVersion).toBe(1);
+              yield* runtime.items.updateItem({
+                itemId: createdItem.item.id,
+                leaderId: leader.id,
+                expectedVersion: 1,
+                patch: { title: "Owner V2 Title" },
+                actorKind: "owner",
+              });
+              const staleDecide = yield* Effect.promise(() =>
+                api("POST", `leaders/${leader.id}/inquiries/${offerInquiry.id}/decide`, {
+                  expectedPayloadHash: offerInquiry.payloadHash,
+                  decision: "accepted",
+                }),
+              );
+              expect(staleDecide.status).toBe(409);
+              expect((yield* runtime.items.getItem(createdItem.item.id))?.title).toBe("Owner V2 Title");
+
+              const memA = "# A1\n# A2\n# A3\n# A4\nOriginal memory alpha";
+              const memB = "# B1\n# B2\n# B3\n# B4\nOriginal memory beta";
+              yield* Effect.promise(() =>
+                runtime.home!.writeMemoryChecked({
+                  leaderId: leader.id,
+                  scope: "private",
+                  note: "dedup.md",
+                  nextText: memA,
+                  bypassDegradationCheck: true,
+                }),
+              );
+              const imMemService = {
+                approvals: { require: async () => undefined },
+                host: undefined,
+                memory: new XtworkImMemory(join(httpDir, "companion")),
+                home: runtime.home,
+                inquiries: runtime.inquiries,
+                leaders: runtime.leaders,
+                markReplySucceeded: () => undefined,
+              } as unknown as Parameters<typeof XtworkImMcp.runImTool>[0];
+              const imExec = {
+                turnId: "turn-r5-im-1",
+                threadId: "xtwork-im-r5-1",
+                context: {
+                  source: "im" as const,
+                  triggerOrigin: "im_inbound" as const,
+                  replyAudience: "owner" as const,
+                  senderRole: "owner" as const,
+                  companionScope: "private" as const,
+                  leaderId: leader.id,
+                  connectionId: "conn-1",
+                  chatId: "chat-1",
+                },
+              } as unknown as Parameters<typeof XtworkImMcp.runImTool>[1];
+              const guard1 = (yield* Effect.promise(() =>
+                XtworkImMcp.runImTool(
+                  imMemService,
+                  imExec,
+                  "im__memory_write",
+                  { scope: "private", note: "dedup.md", text: "tiny" },
+                  new AbortController().signal,
+                ),
+              )) as { inquiryId?: string };
+              yield* Effect.promise(() =>
+                runtime.home!.writeMemoryChecked({
+                  leaderId: leader.id,
+                  scope: "private",
+                  note: "dedup.md",
+                  nextText: memB,
+                  bypassDegradationCheck: true,
+                }),
+              );
+              const guard2 = (yield* Effect.promise(() =>
+                XtworkImMcp.runImTool(
+                  imMemService,
+                  imExec,
+                  "im__memory_write",
+                  { scope: "private", note: "dedup.md", text: "tiny" },
+                  new AbortController().signal,
+                ),
+              )) as { inquiryId?: string };
+              expect(guard1.inquiryId).toBeDefined();
+              expect(guard2.inquiryId).toBeDefined();
+              expect(guard2.inquiryId).not.toBe(guard1.inquiryId);
+
+              yield* Effect.promise(() =>
+                XtworkImMcp.runImTool(
+                  imMemService,
+                  imExec,
+                  "im__memory_write",
+                  { scope: "role", text: "Synced Role V2" },
+                  new AbortController().signal,
+                ),
+              );
+              expect((yield* runtime.leaders.getLeader(leader.id))?.role).toBe("Synced Role V2");
+              const leaderRoot = join(httpDir, "companion", "leaders", leader.id);
+              expect(yield* Effect.promise(() => readFile(join(leaderRoot, "SOUL.md"), "utf8"))).toBe(
+                "Synced Role V2",
+              );
+              expect(yield* Effect.promise(() => readFile(join(leaderRoot, "ROLE.md"), "utf8"))).toBe(
+                "Synced Role V2",
+              );
+
+              yield* sql`
+                CREATE TRIGGER abort_leader_role_update
+                BEFORE UPDATE ON xtwork_leaders
+                WHEN NEW.role = 'Broken Role V3'
+                BEGIN
+                  SELECT RAISE(ABORT, 'leader update failed');
+                END;
+              `;
+              const soulFailHttp = yield* Effect.promise(() =>
+                api("POST", `leaders/${leader.id}/home/write`, {
+                  kind: "soul",
+                  content: "Broken Role V3",
+                }),
+              );
+              expect(soulFailHttp.status).toBe(500);
+              expect(yield* Effect.promise(() => readFile(join(leaderRoot, "SOUL.md"), "utf8"))).toBe(
+                "Synced Role V2",
+              );
+              expect(yield* Effect.promise(() => readFile(join(leaderRoot, "ROLE.md"), "utf8"))).toBe(
+                "Synced Role V2",
+              );
+            } finally {
+              yield* Effect.promise(() => dispose());
+              setActiveNavigatorControlPlaneRuntime(undefined);
+              setActiveXtworkPolicyHook(undefined);
+            }
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+        );
+      } finally {
+        await rm(httpDir, { recursive: true, force: true });
+      }
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }

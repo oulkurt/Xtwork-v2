@@ -42,14 +42,14 @@
 - `private/MEMORY.md`（及 `private/memory/*.md`）与 `groups/<groupKey>/MEMORY.md`：按受众隔离的长期记忆文件；桌面上下文组装受单文件 `MAX_HOME_PROMPT_BYTES`（`16_384`）预算约束。
 - `skills/`：领航员私有技能目录。
 
-私有记忆写入内置 `expectedSha256` 乐观校验与双阈值退化检测（`evaluateMemoryDegradation`）：单次写入删减比例超过 `MEMORY_SHRINK_RATIO_THRESHOLD`（`0.3`）或减少标题数达到 `MEMORY_HEADING_DROP_THRESHOLD`（`3`）时拦截直接落盘，转入 `memory_guard` 征询卡片等待桌面 Owner 批准后再提交覆盖；双写主文件与旧镜像前先通过 `xtwork_home_write_journal` 分别落盘双文件旧状态快照，任一步写入失败或进程中断重启均按快照精确回滚并在确认恢复后清理日志。
+私有记忆写入内置 `expectedSha256` 乐观校验与按 Unicode 码点计数的双阈值退化检测（`evaluateMemoryDegradation`）：单次写入删减比例超过 `MEMORY_SHRINK_RATIO_THRESHOLD`（`0.3`）或减少标题数达到 `MEMORY_HEADING_DROP_THRESHOLD`（`3`）时拦截直接落盘，转入 `memory_guard` 征询卡片（去重键同时包含 `previousSha256` 与 `nextSha256`）等待桌面 Owner 批准后再提交覆盖；`im__memory_write(scope = "role")` 与 `/home/write(kind = "soul")` 统一同步 `SOUL.md`、`ROLE.md` 与 `xtwork_leaders.role`，并在任一落盘失败时回滚磁盘档案；双写主文件与旧镜像前先通过可空升级兼容的 `xtwork_home_write_journal` 分别落盘双文件旧状态快照（旧版 `NULL` 镜像状态视作未知而不删旧镜像），提交前版本冲突 `409` 不触发回滚以免覆盖并发写者，崩溃重启恢复先确认主文件与镜像匹配快照再清理日志。
 
 ## 结构化人工征询闸门（Inquiries）
 
 [XtworkNavigatorInquiries.ts](../overlay/files/apps/server/src/im/XtworkNavigatorInquiries.ts) 在 `xtwork_navigator_inquiries` 中管理 6 类结构化人工决策卡片，统一聚合到前端 `Needs You` 中心：
 
 - `ask`：结构化多选或自定义答复问答。
-- `offer`：领航员提出的变更/执行提议，经 Owner 确认后落盘状态。
+- `offer`：领航员提出的变更/执行提议，经 Owner 确认后落盘状态；其中 `actionType === "update_item"` 强制绑定提案时刻的 `expectedVersion`，若 Owner 已先修改事项版本则返回 HTTP `409`。
 - `peer_create`：对话中触发新建同级领航员预填确认卡；通过 `run_id` 唯一约束保证单回合至多提出 1 张新建领航员请求，防止连环建员。
 - `crew_dispatch`：向未列入 `dispatchProjectIds` 的项目发起 Crew 派单前的一键放行卡（可选勾顺便加入白名单）。
 - `memory_guard`：记忆大幅删减拦截审批卡，携带删减比例、标题变化与差异预览。
@@ -61,9 +61,10 @@
 
 [XtworkCrewScheduler.ts](../overlay/files/apps/server/src/im/XtworkCrewScheduler.ts) 在 `xtwork_crew_runs` 表上实现 2 槽无死锁并发调度器（默认 `DEFAULT_CREW_BUDGET`）：
 
-- **并发上限**：全局同时最多 `2` 个运行中 Crew 工单，单项目最多 `1` 个（与 Squad 交接共享 `XtworkSlotArbiter` 2 槽名额）；优先从队列 FIFO 晋升满足项目与全局余量且当前仍具备授权的待办工单。
-- **启动租约与崩溃恢复**：每个新建或晋升的工单占用 `30s` 启动租约（`lease_expires_at`），未及时进入运行态或进程重启后在单事务内复核授权并原子撤销或回收槽位；待中断 run 持久化标记 `interrupt_pending`，在读错重试时区分 `queued-run.cancel` 与 `run.interrupt` 直至送达或线程消失。
-- **单工单自动编码委派上限与防呆**：借助 `RemoteLaunchDispatchTracker` 与编排层钩子 `052-navigator-v2-slice-2.patch`，在事务与 SQL 活跃状态校验下限制单工单内外部编码 Agent 自动委派最多 `1` 次（`maxAutoDelegationsPerCrew = 1`），第 2 次自动委派被拦截并要求人工干预（幂等重试同 `clientRequestId` 除外）；委派前执行异常或 Fiber 中断会自动回滚已预留次数与幂等记录。
+- **并发上限**：全局同时最多 `2` 个运行中 Crew 工单，单项目最多 `1` 个（与 Squad 交接共享 `XtworkSlotArbiter` 2 槽名额；任何 `interrupt_pending = 1` 的待中断工单或交接同样占槽直至确认中止）；优先从队列 FIFO 晋升满足项目与全局余量且当前仍具备授权的待办工单。
+- **启动租约与崩溃恢复**：每个新建或晋升的工单占用 `30s` 启动租约（`lease_expires_at`），派发前在单一 SQLite 事务内原子复核 `xtwork_crew_runs` 与 `xtwork_leaders` 授权（杜绝撤权或取消窗口泄露 `thread.create`）；租约过期或快照缺失时通过 `getThreadRecords` 核实真实 run 状态后再晋升、按终态结算或保活，并在 `cancelOrInterruptOrchestratorRun` 中做 `queued-run.cancel` 与 `run.interrupt` 双向回退。
+- **单工单自动编码委派上限与防呆**：借助 `RemoteLaunchDispatchTracker` 与编排层钩子 `052-navigator-v2-slice-2.patch`，通过 `Effect.uninterruptibleMask` 包裹事务预占与 `onExit` 回滚，严格限制单工单内外部编码 Agent 自动委派最多 `1` 次（`maxAutoDelegationsPerCrew = 1`），异常或 Fiber 中断不会残留未消费计数。
+- **请求返回值语义一致**：`requestCrewDispatch` 按工单当前实际状态返回 `pending_approval`、`queued`、`launching`、`failed`、`cancelled` 或 `launched`，派发失败不再误报为 `launched`。
 - **终态防抖消化回合**：多个 Crew 在 `4s` 防抖窗口内结束时，合并触发至多 1 次 `auto` 只读消化回合，汇总事项进展而不烧币连环唤醒。
 - **归档保护**：当领航员仍有 `running`、`launching` 或 `queued` 状态 Crew 时拒绝归档（HTTP `409`）；允许归档并在提交成功后清理挂起中的 `Inquiries` 与已授权解除的记录。
 
@@ -73,9 +74,9 @@
 
 [XtworkNavigatorPatrol.ts](../overlay/files/apps/server/src/im/XtworkNavigatorPatrol.ts) 在 `xtwork_navigator_patrols` 与 `xtwork_navigator_patrol_runs` 中提供 5 类巡检（`items_due`、`threads_attention`、`git_repo_health`、`pr_ci_watch`、`custom_digest`）：
 
-- 所有巡检优先在零 LLM 成本下执行确定性预检，校验领航员自身 `awarenessScope` 交集，禁止越权扫描未授权项目。
-- 仓库/事项无异常或状态指纹未变化时直接记为 `silent_clean` 并累计 `tokensAvoided`，不唤醒大模型。
-- 检测到真实异常或开启 `wakeLlmOnDelta` 且出现新变化（`items_due` 会忽略由 `patrol` 自身产生的事项以避免自激循环）时记录 `flagged` 或触发受 `auto` 限制的 `woke_llm` 回合。
+- 所有巡检优先在零 LLM 成本下执行确定性预检，校验领航员自身 `awarenessScope` 交集，禁止越权扫描未授权项目；`git_repo_health` 显式上报 `git rev-parse`/`git status` 探针错误而非伪报 `silent_clean`。
+- 仓库/事项无异常或状态指纹未变化时直接记为 `silent_clean` 并累计 `tokensAvoided`，不唤醒大模型；多仓巡检部分仓库失败且已有指纹未变化时同样跳过重复建项与唤醒，仅记录 `error`。
+- 检测到真实异常或开启 `wakeLlmOnDelta` 且出现新变化（`items_due` 会忽略由 `patrol` 自身产生的事项以避免自激循环）时记录 `flagged` 或触发受 `auto` 限制的 `woke_llm` 回合；若 `appendFlagEvent` 失败则保留旧 `last_run_at` 与旧指纹以便下次重试不漏报；`runDuePatrols` 仅调度活跃领航员，避免暂停巡检挤占 `LIMIT 20`；`summarizeAllLeaders` 按最近一次 `last_run_at` 返回真实最新状态。
 
 ### 7 套双语场景模板（Templates）
 
@@ -93,7 +94,7 @@
 
 ### 每领航员插件 MCP 独立授权（`pluginToolPolicy`）
 
-[XtworkImSecurity.ts](../overlay/files/apps/server/src/im/XtworkImSecurity.ts)（`isNavigatorPluginToolAllowed`）与 [XtworkPluginMcp.ts](../overlay/files/apps/server/src/mcp/XtworkPluginMcp.ts) 为每个领航员单独约束可列出、可调用的插件工具：
+[XtworkImSecurity.ts](../overlay/files/apps/server/src/im/XtworkImSecurity.ts)（`isNavigatorPluginToolAllowed`）、[XtworkNavigatorScope.ts](../overlay/files/apps/server/src/im/XtworkNavigatorScope.ts) 与 [XtworkPluginMcp.ts](../overlay/files/apps/server/src/mcp/XtworkPluginMcp.ts) 为每个领航员单独约束可列出、可调用的插件工具，并在工具/线程控制面统一校验 `forkedFrom` 多跳祖先链归属、`delegatedFrom` 跨环境禁止、项目感知范围（含 `scratch` 启动、`listScheduledTasks` 与 `ThreadSearch`）及审批等待后的二次授权复核：
 
 - `mode: "inherit"`：继承宿主已启用插件（受 `observe` 与 `auto` 只读上限单调约束）。
 - `mode: "none"`：禁用全部插件工具（仅保留核心 `app__current_time`）。
@@ -131,7 +132,7 @@
 - [LeaderSidebarSlot.tsx](../overlay/files/apps/web/src/components/leader/LeaderSidebarSlot.tsx)：侧栏新建表单支持 7 套模板一键套用、模板巡检按需勾选与项目授权多选。
 - [LeaderSupervisoryBar.tsx](../overlay/files/apps/web/src/components/leader/LeaderSupervisoryBar.tsx)：顶栏汇聚显示未决 `Needs You` 数量（含 T3 运行时请求、IM 审批、插件审批与结构化征询卡片），「管理」面板提供 4 档能力切换、派单项目白名单与 `pluginToolPolicy`（`inherit` / `none` / `allowlist` 工具勾选框）配置。
 - [NavigatorNeedsYouCards.tsx](../overlay/files/apps/web/src/components/leader/NavigatorNeedsYouCards.tsx)：渲染 `ask`、`offer`（含绑定目标、`apply_template` 有效档位与插件授权细节）、`peer_create`、`crew_dispatch`、`memory_guard` 与 `squad_handoff` 六类交互审批卡。
-- [NavigatorWorkbenchDrawer.tsx](../overlay/files/apps/web/src/components/leader/NavigatorWorkbenchDrawer.tsx)：四页签工作台抽屉（`Items` 事项追踪与 Snooze、`Crew & Patrols` 2 槽队列与零烧币巡检触发、`Squads` 正交小队创建/拓扑切换/成员止血/事项冻结/交接列表与状态总览、`Home` 查看 `NAVIGATOR.md` 并编辑 `SOUL.md` / `CREW.md` / `MEMORY.md`，并在 `MEMORY.md` SHA 冲突 `409` 时提供一键仅重载最新 `MEMORY` 快照而保留未保存的 `SOUL`/`CREW` 草稿）。
+- [NavigatorWorkbenchDrawer.tsx](../overlay/files/apps/web/src/components/leader/NavigatorWorkbenchDrawer.tsx)：四页签工作台抽屉（`Items` 事项追踪与 Snooze、`Crew & Patrols` 2 槽队列与零烧币巡检触发、`Squads` 正交小队创建/拓扑切换/成员止血/事项冻结/交接列表与状态总览、`Home` 查看 `NAVIGATOR.md` 并编辑 `SOUL.md` / `CREW.md` / `MEMORY.md`，在 `MEMORY.md` SHA 冲突 `409` 时即使保存 `SOUL`/`CREW` 仍保留未解决的 `MEMORY` 冲突横幅与重载按钮，点击重载时仅拉取最新 `MEMORY` 快照而保留未保存的 `SOUL`/`CREW` 草稿）。
 
 ## 正交 Squad 小队路由层（Slice 4）
 
@@ -139,9 +140,9 @@
 
 - **SQLite 持久化**：`xtwork_squads`、`xtwork_squad_members` 与 `xtwork_squad_handoffs` 随 `statev2.sqlite` 落盘，支持拓扑策略 `hub_only`（默认，仅 Hub 可发起交接）与 `bounded_handoff`（硬上限 `SQUAD_HARD_MAX_HOPS = 1`，第 2 跳直接拒绝返回 `MAX_HOPS_EXCEEDED`）。
 - **权限正交、绝不合并**：`evaluateSquadHandoffEscalation` 强制保留源与目标领航员独立边界；凡触发越权或越界条件（`capability_tier_upgrade`、`broader_awareness_scope`、`cross_project_awareness_gap`、`cross_project_dispatch_gap`、`project_outside_sender_awareness`、`project_outside_sender_dispatch`、`project_outside_target_awareness`、`project_outside_target_dispatch`、`cross_plugin_tool`），均拦截自动派发并生成 `squad_handoff` 人工征询卡（无桌面绕过标记）；Owner 拒绝后推进为 `rejected`（附拒绝原因与事件）。
-- **成员级独立止血与事项级冻结**：`stop` 通过递增成员独立水位标记 `stoppedThroughSequence` 仅挂起目标成员队列并保留兄弟成员连续性；`freeze-item` 经 `frozenItems` 撤销指定 `itemId` 的排队与启动租约并取消其 `pending_approval`、`queued`、`launching`、`running` 交接，不影响同小队其他事项。
-- **全机共享 2 槽与 30s 启动租约**：Crew 与 Squad 共用 [XtworkSlotArbiter.ts](../overlay/files/apps/server/src/im/XtworkSlotArbiter.ts) 同一互斥锁与 SQLite 事务内占位检查（全局 2 槽 / 单项目 1 槽），交接分配 `SQUAD_LAUNCH_LEASE_TTL_MS = 30_000` 启动租约；仅在派发成功后写入 `target_thread_id` 并升迁 `launched`（租约竞争未升迁前返回 `launching`），派发前撤销会清零 `approval_grant` 且不泄露正文；5 秒 `reconcileHandoffs` ticker 过期失效租约并按 `ProjectionStoreThreadNotFoundError` 与终态 `cancelled`/`interrupted` 精准结算并按 FIFO 提升 `queued` 交接。
-- **受控自动接力唤醒与提示词注入**：交接获得槽位并唤醒目标领航员前持久化 `triggerOrigin: "auto"` 策略并记录精确 `targetRunId`，通过 [XtworkNavigatorHome.ts](../overlay/files/apps/server/src/im/XtworkNavigatorHome.ts) 注入 `<navigator_squads>` 摘要。
+- **成员级独立止血与事项级冻结**：`stop` 通过递增成员独立水位标记 `stoppedThroughSequence` 仅挂起目标成员队列并保留兄弟成员连续性；`freeze-item` 在事务内重读最新 `frozen_items_json` 避免并发丢项，并撤销指定 `itemId` 的排队与启动租约且取消其 `pending_approval`、`queued`、`launching`、`running` 交接，不影响同小队其他事项。
+- **全机共享 2 槽与 30s 启动租约**：Crew 与 Squad 共用 [XtworkSlotArbiter.ts](../overlay/files/apps/server/src/im/XtworkSlotArbiter.ts) 同一互斥锁与 SQLite 事务内占位检查（全局 2 槽 / 单项目 1 槽，并将 `interrupt_pending = 1` 与遗留无列行按快照/后备项目计入活跃占槽）；交接预先解析模型并在单一事务内完成 `preDispatchCheck` 后零异步间隔派发（缺失 `orchestrator` 时直接标记 `failed` 释放槽位）；`cancelHandoff` 在单一事务内原子撤销未决征询并标记待中断状态，并发竞争未认领 running 时写入 `interrupt_pending = 1` + `interrupt_thread_id` + `target_run_id` 且保持 `target_thread_id` 为 `NULL`、`approval_grant = 'none'`（向接收方严格隐藏任何 `targetThreadId === null` 或 `approvalGrant === "none"` 的记录），再经 `flushPendingInterrupts` 与 5 秒 `reconcileHandoffs` ticker 执行 `queued-run.cancel <-> run.interrupt` 双向重试直至送达。
+- **受控自动接力唤醒与提示词注入**：交接获得槽位并唤醒目标领航员前持久化 `triggerOrigin: "auto"` 策略并记录精确 `targetRunId`，通过 [XtworkNavigatorHome.ts](../overlay/files/apps/server/src/im/XtworkNavigatorHome.ts) 注入 `<navigator_squads>` 摘要；启动时 `effective_project_id` 回填遇到临时查询异常跳过写入等待下次重试。
 - **领航员归档安全门禁**：领航员存在活跃 Squad 成员身份或任何非终态交接（`pending_approval` / `queued` / `launching` / `running`）时归档返回 HTTP `409`；移出或停止成员并清理非终态交接后方可完成归档。
 
 ## 相关文档

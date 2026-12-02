@@ -3199,6 +3199,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 return failure("记录记忆写入保护日志失败，已拒绝覆盖写入。", 500);
               }
               let writeAttempted = false;
+              let returnedPreWriteConflict = false;
               const txRes = yield* runInTx(
                 Effect.gen(function* () {
                   const decided = yield* inquiriesStore.decideInquiry({
@@ -3226,6 +3227,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                     }),
                   ).pipe(Effect.mapError((err) => routeFail(400, err.message)));
                   if (writeRes.status !== "written") {
+                    returnedPreWriteConflict = true;
                     return yield* Effect.fail(
                       routeFail(409, "记忆文件在等待确认期间已被修改，当前提案快照已失效。"),
                     );
@@ -3237,8 +3239,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 }),
               ).pipe(Effect.result);
               if (txRes._tag === "Failure") {
-                let rollbackSucceeded = !writeAttempted;
-                if (writeAttempted) {
+                const shouldRestoreFiles = writeAttempted && !returnedPreWriteConflict;
+                let rollbackSucceeded = !shouldRestoreFiles;
+                if (shouldRestoreFiles) {
                   const restored = yield* tryWork(() =>
                     service.home!.restoreMemoryFiles({
                       leaderId,
@@ -3515,10 +3518,15 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                     if (!currentItem || currentItem.leaderId !== leaderId) {
                       return yield* Effect.fail(routeFail(404, "找不到对应的事项。"));
                     }
-                    const expectedVersion =
-                      typeof fields.expectedVersion === "number" && Number.isFinite(fields.expectedVersion)
-                        ? Math.round(fields.expectedVersion)
-                        : currentItem.version;
+                    if (
+                      typeof fields.expectedVersion !== "number" ||
+                      !Number.isFinite(fields.expectedVersion)
+                    ) {
+                      return yield* Effect.fail(
+                        routeFail(409, "更新事项提案缺少绑定版本号 expectedVersion，拒绝覆盖当前事项。"),
+                      );
+                    }
+                    const expectedVersion = Math.round(fields.expectedVersion);
                     const outcome = yield* service.items
                       .updateItem({
                         itemId: targetItemId,
@@ -3920,6 +3928,13 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             service,
             leaderId,
             Effect.gen(function* () {
+              const prevSoulSnap =
+                kind === "soul"
+                  ? yield* tryWork(() => service.home!.inspectSoulFiles(leaderId)).pipe(Effect.result)
+                  : undefined;
+              if (prevSoulSnap && prevSoulSnap._tag === "Failure") {
+                return failure(prevSoulSnap.failure.message, 400);
+              }
               const writeRes = yield* tryWork(() =>
                 service.home!.writeStaticFile({
                   leaderId,
@@ -3938,6 +3953,11 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                   .updateLeader(leaderId, { role: content })
                   .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
                 if (updated._tag === "Failure") {
+                  if (prevSoulSnap && prevSoulSnap._tag === "Success") {
+                    yield* tryWork(() =>
+                      service.home!.restoreSoulFiles(leaderId, prevSoulSnap.success),
+                    ).pipe(Effect.ignore);
+                  }
                   return failure(updated.failure.message, 500);
                 }
               }

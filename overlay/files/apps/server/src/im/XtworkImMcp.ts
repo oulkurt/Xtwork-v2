@@ -331,7 +331,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
                   nextHeadings: writeRes.report.nextHeadings,
                   diffPreview: writeRes.report.diffPreview,
                 },
-                idempotencyKey: `memory_guard:${leaderId}:${scope}:${note ?? ""}:${writeRes.report.nextSha256}`,
+                idempotencyKey: `memory_guard:${leaderId}:${scope}:${note ?? ""}:${writeRes.report.previousSha256}:${writeRes.report.nextSha256}`,
               }),
             )
           : undefined;
@@ -343,6 +343,26 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
         };
       }
       return { saved: writeRes.status === "written" };
+    }
+    if (scope === "role") {
+      if (service.home) {
+        const prevSoul = await service.home.inspectSoulFiles(leaderId);
+        await service.home.writeStaticFile({ leaderId, kind: "soul", content: nextText });
+        if (service.leaders) {
+          try {
+            await Effect.runPromise(service.leaders.updateLeader(leaderId, { role: nextText }));
+          } catch (error) {
+            await service.home.restoreSoulFiles(leaderId, prevSoul).catch(() => {});
+            throw error;
+          }
+        }
+        return { saved: true };
+      }
+      await service.memory.write(scope, nextText, note, leaderId);
+      if (service.leaders) {
+        await Effect.runPromise(service.leaders.updateLeader(leaderId, { role: nextText }));
+      }
+      return { saved: true };
     }
     await service.memory.write(scope, nextText, note, leaderId);
     return { saved: true };

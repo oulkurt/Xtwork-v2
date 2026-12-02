@@ -451,21 +451,21 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
     prev_content TEXT NOT NULL,
     prev_sha256 TEXT NOT NULL,
     next_sha256 TEXT NOT NULL,
-    prev_primary_exists INTEGER NOT NULL DEFAULT 1,
+    prev_primary_exists INTEGER,
     prev_primary_content TEXT,
-    prev_fallback_exists INTEGER NOT NULL DEFAULT 0,
+    prev_fallback_exists INTEGER,
     prev_fallback_content TEXT,
     created_at INTEGER NOT NULL
   )`;
   const journalCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_home_write_journal)`;
   if (!journalCols.some((c) => c.name === "prev_primary_exists")) {
-    yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_primary_exists INTEGER NOT NULL DEFAULT 1`;
+    yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_primary_exists INTEGER`;
   }
   if (!journalCols.some((c) => c.name === "prev_primary_content")) {
     yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_primary_content TEXT`;
   }
   if (!journalCols.some((c) => c.name === "prev_fallback_exists")) {
-    yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_fallback_exists INTEGER NOT NULL DEFAULT 0`;
+    yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_fallback_exists INTEGER`;
   }
   if (!journalCols.some((c) => c.name === "prev_fallback_content")) {
     yield* sql`ALTER TABLE xtwork_home_write_journal ADD COLUMN prev_fallback_content TEXT`;
@@ -758,15 +758,26 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
         yield* deleteHomeWriteJournal(entry.inquiryId);
         continue;
       }
-      const primaryExists = Number(entry.prevPrimaryExists ?? 1) === 1;
+      const primaryExists =
+        entry.prevPrimaryExists === null || entry.prevPrimaryExists === undefined
+          ? true
+          : Number(entry.prevPrimaryExists) === 1;
       const primaryContent =
         entry.prevPrimaryContent !== null && entry.prevPrimaryContent !== undefined
           ? entry.prevPrimaryContent
           : primaryExists
             ? entry.prevContent
             : null;
-      const fallbackExists = Number(entry.prevFallbackExists ?? 0) === 1;
-      const fallbackContent = entry.prevFallbackContent ?? null;
+      const fallbackExists =
+        entry.prevFallbackExists === null || entry.prevFallbackExists === undefined
+          ? null
+          : Number(entry.prevFallbackExists) === 1;
+      const fallbackContent =
+        entry.prevFallbackContent !== null && entry.prevFallbackContent !== undefined
+          ? entry.prevFallbackContent
+          : fallbackExists === null
+            ? entry.prevContent
+            : null;
       const restoredRes = yield* Effect.tryPromise({
         try: () =>
           home.restoreMemoryFiles({
@@ -781,7 +792,7 @@ export const makeNavigatorInquiriesStore = Effect.fnUntraced(function* () {
           }),
         catch: (error) => imError(error instanceof Error ? error.message : String(error)),
       }).pipe(Effect.result);
-      if (restoredRes._tag === "Success" && restoredRes.success.restored) {
+      if (restoredRes._tag === "Success" && restoredRes.success.restored === true) {
         recovered += 1;
         yield* deleteHomeWriteJournal(entry.inquiryId);
       }

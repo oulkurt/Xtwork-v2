@@ -4,12 +4,14 @@ import {
   AuthOrchestrationReadScope,
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   ProjectId,
   ProviderInstanceId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -20,19 +22,45 @@ import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import { McpProtocol, McpSchema, McpServer } from "effect/ai";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import { layer as projectToolkitLayer } from "../mcp/toolkits/project/handlers.ts";
+import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { XtworkPluginApprovals } from "../mcp/XtworkPluginApprovals.ts";
 import type { PluginTool, XtworkPluginHost } from "../mcp/XtworkPluginHost.ts";
 import * as XtworkPluginMcp from "../mcp/XtworkPluginMcp.ts";
 import { makeXtworkPlugins, XtworkPluginEvents, XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as Repositories from "../sourceControl/SourceControlRepositoryService.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import { messageHitsQuery } from "../orchestration-v2/ThreadSearch.ts";
 import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
+import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
 import * as XtworkImMcp from "./XtworkImMcp.ts";
 import {
@@ -40,6 +68,7 @@ import {
   ImApprovals,
   computePolicyDigest,
   desktopContext,
+  imError,
   narrowDelegatedPolicy,
   normalizeExecutionContext,
   type Execution,
@@ -56,6 +85,9 @@ import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import {
   assertNavigatorProjectAccess,
   assertNavigatorThreadAccess,
+  buildNavigatorCallerLineage,
+  buildNavigatorTargetThread,
+  collectThreadAncestorIds,
   deriveDesktopNavigatorTriggerOrigin,
   evaluateNavigatorThreadAccess,
   isNavigatorProjectAllowed,
@@ -2361,5 +2393,826 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
     } finally {
       rmSync(isoRoot, { recursive: true, force: true });
     }
+  });
+
+  it("closes Round-5 Slice 1 gaps: forked-thread and multi-hop ownership, ThreadSearch fork filter, ThreadManagementService plugin fallback, delegatedFrom denial, post-approval policy recheck, listScheduledTasks scoping, scratch launch scope check, and Crew readThread ack skip", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const navA = yield* leaders.ensureDefaultLeader();
+        const navAPinned = "xtwork-leader-leader-default-r5a";
+        yield* leaders.updateLeader(navA.id, {
+          pinnedThreadId: navAPinned,
+          awarenessScope: { kind: "projects", projectIds: ["proj-shared"] },
+          capabilityTier: "scoped_dispatch",
+          dispatchProjectIds: ["proj-shared"],
+          pluginToolPolicy: { mode: "inherit" },
+        });
+        const navACreated = yield* leaders.getLeader(navA.id);
+        expect(navACreated).toBeDefined();
+
+        const navB = yield* leaders.createLeader({
+          id: "leader-r5b",
+          name: "Navigator B",
+          awarenessScope: { kind: "projects", projectIds: ["proj-shared", "proj-b-only"] },
+          capabilityTier: "scoped_dispatch",
+          dispatchProjectIds: ["proj-shared"],
+          pluginToolPolicy: { mode: "inherit" },
+        });
+        const navBPinned = "xtwork-leader-leader-r5b-p1";
+        yield* leaders.updateLeader(navB.id, { pinnedThreadId: navBPinned });
+        const navBUpdated = (yield* leaders.getLeader(navB.id))!;
+        const navAUpdated = (yield* leaders.getLeader(navA.id))!;
+
+        const crewBId = "xtwork-crew-leader-r5b-0001";
+        const forkOfNavB = "fork-navb-1";
+        const forkHop2 = "fork-navb-2";
+        const forkOfCrewB = "fork-crewb-1";
+        const forkOfNavA = "fork-nava-1";
+        const chainDeepHead = "fork-deep-18";
+
+        const makeShell = (id: string, projectId: string, forkedFromThreadId?: string) => ({
+          id: ThreadId.make(id),
+          projectId: ProjectId.make(projectId),
+          title: id,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            model: "xtwork/standard",
+          },
+          runtimeMode: "approval-required" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+          activeRunId: RunId.make(`run-${id}`),
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: null as ThreadId | null,
+            rootThreadId: ThreadId.make(id),
+            relationshipToParent: null as "subagent" | null,
+          },
+          forkedFrom: forkedFromThreadId
+            ? {
+                type: "run" as const,
+                threadId: ThreadId.make(forkedFromThreadId),
+                runId: RunId.make(`run-${forkedFromThreadId}`),
+              }
+            : null,
+          delegatedFrom: id === "delegated-remote-r5" ? { environmentId: EnvironmentId.make("remote-1"), threadId: ThreadId.make("rt-1"), runId: RunId.make("rr-1") } : undefined,
+          createdAt: DateTime.nowUnsafe(),
+          updatedAt: DateTime.nowUnsafe(),
+          deletedAt: null,
+          archivedAt: null,
+        });
+
+        const shells = new Map<string, ReturnType<typeof makeShell>>([
+          [navAPinned, makeShell(navAPinned, "proj-shared")],
+          [navBPinned, makeShell(navBPinned, "proj-shared")],
+          [crewBId, makeShell(crewBId, "proj-shared")],
+          [forkOfNavB, makeShell(forkOfNavB, "proj-shared", navBPinned)],
+          [forkHop2, makeShell(forkHop2, "proj-shared", forkOfNavB)],
+          [forkOfCrewB, makeShell(forkOfCrewB, "proj-shared", crewBId)],
+          [forkOfNavA, makeShell(forkOfNavA, "proj-shared", navAPinned)],
+          ["delegated-remote-r5", makeShell("delegated-remote-r5", "proj-shared")],
+        ]);
+        for (let i = 1; i <= 18; i += 1) {
+          const prev = i === 1 ? "plain-origin" : `fork-deep-${i - 1}`;
+          shells.set(`fork-deep-${i}`, makeShell(`fork-deep-${i}`, "proj-shared", prev));
+        }
+
+        const getShell = (tid: ThreadId) => Effect.succeed((shells.get(String(tid)) ?? null) as never);
+
+        setActiveXtworkPolicyHook({
+          ...makeHookFromStore(leaders),
+          isProtectedThread: () => false,
+          getProtectedContext: () => undefined,
+          resolveRunTriggerOrigin: (tid, rid) =>
+            tid === navAPinned && rid === "run-nav-a-live" ? "desktop_user" : null,
+          findLeaderByDesktopThread: (tid) =>
+            tid === navAPinned ? navAUpdated : tid === navBPinned ? navBUpdated : undefined,
+          findLeaderByCrewThread: (tid) => (tid === crewBId ? navBUpdated : undefined),
+          getCrewRunByThread: (tid) =>
+            tid === crewBId
+              ? {
+                  crew: {
+                    crewId: "crew-r5-b",
+                    threadId: crewBId,
+                    leaderId: navB.id,
+                    itemId: null,
+                    projectId: "proj-shared",
+                    parentThreadId: navBPinned,
+                    parentRunId: null,
+                    clientRequestId: "cr-r5-b",
+                    title: "Crew B",
+                    prompt: "Inspect",
+                    state: "running",
+                    approvalGrant: "whitelist",
+                    leaseEpoch: 1,
+                    leaseExpiresAt: null,
+                    autoCodingUsed: 0,
+                    terminalOutcome: null,
+                    digestState: "none",
+                    digestDueAt: null,
+                    lastError: null,
+                    createdAt: 1,
+                    updatedAt: 1,
+                  },
+                  leader: navBUpdated,
+                }
+              : undefined,
+        });
+
+        try {
+          const navACallerLineage = yield* buildNavigatorCallerLineage(
+            getShell,
+            navAPinned,
+            shells.get(navAPinned),
+          );
+          const fork1Target = yield* buildNavigatorTargetThread(getShell, shells.get(forkOfNavB)!);
+          const fork2Target = yield* buildNavigatorTargetThread(getShell, shells.get(forkHop2)!);
+          const forkCrewBTarget = yield* buildNavigatorTargetThread(getShell, shells.get(forkOfCrewB)!);
+          const forkOwnTarget = yield* buildNavigatorTargetThread(getShell, shells.get(forkOfNavA)!);
+          const deepTarget = yield* buildNavigatorTargetThread(getShell, shells.get(chainDeepHead)!);
+
+          expect(evaluateNavigatorThreadAccess(navAPinned, fork1Target, navACallerLineage).allowed).toBe(false);
+          expect(evaluateNavigatorThreadAccess(navAPinned, fork2Target, navACallerLineage).allowed).toBe(false);
+          expect(evaluateNavigatorThreadAccess(navAPinned, forkCrewBTarget, navACallerLineage).allowed).toBe(false);
+          expect(evaluateNavigatorThreadAccess(navAPinned, forkOwnTarget, navACallerLineage).allowed).toBe(true);
+          expect(evaluateNavigatorThreadAccess(navAPinned, deepTarget, navACallerLineage).allowed).toBe(false);
+
+          const forkCallerLineage = yield* buildNavigatorCallerLineage(
+            getShell,
+            forkOfNavA,
+            shells.get(forkOfNavA),
+          );
+          expect(isScopedXtworkNavigatorCaller(forkOfNavA, forkCallerLineage)).toBe(true);
+          expect(
+            evaluateNavigatorThreadAccess(forkOfNavA, fork1Target, forkCallerLineage).allowed,
+          ).toBe(false);
+          expect(
+            isNavigatorProjectAllowed(forkOfNavA, "proj-b-only", forkCallerLineage),
+          ).toBe(false);
+
+          const unresolvedCaller = yield* collectThreadAncestorIds(
+            () => Effect.fail(imError("db read error")),
+            "fork-broken",
+          );
+          expect(unresolvedCaller.ancestorThreadIds).toContain("__unresolved_ancestor__");
+          expect(
+            isScopedXtworkNavigatorCaller("fork-broken", {
+              ancestorThreadIds: unresolvedCaller.ancestorThreadIds,
+            }),
+          ).toBe(true);
+          expect(
+            evaluateNavigatorThreadAccess("fork-broken", forkOwnTarget, {
+              ancestorThreadIds: unresolvedCaller.ancestorThreadIds,
+            }).allowed,
+          ).toBe(false);
+
+          const searchEnvLayer = Layer.mergeAll(
+            ThreadSearch.layer,
+            ProjectionStore.layer,
+            ProjectStore.layer,
+          ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
+
+          yield* Effect.gen(function* () {
+            const projectsStore = yield* ProjectStore.ProjectStoreV2;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const threadSearch = yield* ThreadSearch.ThreadSearch;
+            const nowTs = DateTime.nowUnsafe();
+            const nowIso = DateTime.formatIso(nowTs);
+            for (const pid of ["proj-shared", "proj-b-only"]) {
+              yield* projectsStore.apply({
+                sequence: 0,
+                eventId: EventId.make(`ev-proj-${pid}`),
+                aggregateKind: "project",
+                aggregateId: ProjectId.make(pid),
+                occurredAt: nowIso,
+                commandId: null,
+                causationEventId: null,
+                correlationId: null,
+                metadata: {},
+                type: "project.created",
+                payload: {
+                  projectId: ProjectId.make(pid),
+                  title: pid,
+                  workspaceRoot: `/work/${pid}`,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              });
+            }
+            const seedSearchThread = (
+              tid: string,
+              pid: string,
+              title: string,
+              forkedFromId?: string,
+            ) =>
+              projectionStore.apply({
+                id: EventId.make(`ev-th-${tid}`),
+                type: "thread.created",
+                threadId: ThreadId.make(tid),
+                providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+                occurredAt: nowTs,
+                payload: {
+                  createdBy: "user",
+                  creationSource: "web",
+                  id: ThreadId.make(tid),
+                  projectId: ProjectId.make(pid),
+                  title,
+                  providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+                    model: "xtwork/standard",
+                  },
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                  branch: null,
+                  worktreePath: null,
+                  linkedPullRequest: null,
+                  branchPullRequest: null,
+                  activeProviderThreadId: null,
+                  lineage: {
+                    parentThreadId: null,
+                    rootThreadId: ThreadId.make(tid),
+                    relationshipToParent: null,
+                  },
+                  forkedFrom: forkedFromId
+                    ? {
+                        type: "run",
+                        threadId: ThreadId.make(forkedFromId),
+                        runId: RunId.make(`run-${forkedFromId}`),
+                      }
+                    : null,
+                  createdAt: nowTs,
+                  updatedAt: nowTs,
+                  archivedAt: null,
+                  settledOverride: null,
+                  settledAt: null,
+                  lastVisitedAt: null,
+                  deletedAt: null,
+                },
+              });
+
+            yield* seedSearchThread(navBPinned, "proj-b-only", "NavB Secret Root");
+            yield* seedSearchThread(forkOfNavB, "proj-shared", "Shared Fork Hop 1", navBPinned);
+            yield* seedSearchThread(forkHop2, "proj-shared", "Shared Fork Hop 2", forkOfNavB);
+            yield* seedSearchThread(forkOfNavA, "proj-shared", "Shared Own Fork", navAPinned);
+
+            const searchRes = yield* threadSearch.searchThreads({
+              query: "Shared",
+              projectId: ProjectId.make("proj-shared"),
+              limit: 20,
+              allowThread: (cand) =>
+                evaluateNavigatorThreadAccess(navAPinned, cand, navACallerLineage).allowed,
+            });
+            expect(searchRes.matches.map((m) => String(m.threadId))).toEqual([forkOfNavA]);
+          }).pipe(Effect.provide(searchEnvLayer));
+
+          let approvalMutatesLeader = false;
+          let approvalCalledCount = 0;
+          let pluginInvokeCount = 0;
+          let currentPlugThread: McpInvocationContext.McpInvocationScope["thread"] = {
+            threadId: ThreadId.make(forkOfNavB),
+            runId: RunId.make("run-fork-b"),
+            subagent: false,
+            providerSessionId: "sess-fork-b",
+            providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+          };
+          let navPolicyLive: "inherit" | "none" = "inherit";
+          const toolsR5: PluginTool[] = [
+            {
+              name: "obsidian__write",
+              title: "Write obsidian",
+              description: "Write obsidian",
+              confirm: true,
+              readOnly: false,
+              inputSchema: { type: "object", properties: {} },
+            },
+          ];
+          const pluginsR5 = makeXtworkPlugins({
+            approvals: {
+              require: async () => {
+                approvalCalledCount += 1;
+                if (approvalMutatesLeader) {
+                  navPolicyLive = "none";
+                  setActiveXtworkPolicyHook({
+                    ...makeHookFromStore(leaders),
+                    isProtectedThread: () => false,
+                    getProtectedContext: () => undefined,
+                    resolveRunTriggerOrigin: (tid, rid) =>
+                      tid === navAPinned && rid === "run-nav-a-live" ? "desktop_user" : null,
+                    findLeaderByDesktopThread: (tid) =>
+                      tid === navAPinned
+                        ? { ...navAUpdated, pluginToolPolicy: { mode: navPolicyLive } }
+                        : tid === navBPinned
+                          ? navBUpdated
+                          : undefined,
+                    findLeaderByCrewThread: (tid) => (tid === crewBId ? navBUpdated : undefined),
+                    getCrewRunByThread: () => undefined,
+                  });
+                }
+              },
+            } as never,
+            host: {
+              onEvent: () => () => undefined,
+              list: async () => toolsR5,
+              invoke: async (name: string) => {
+                pluginInvokeCount += 1;
+                return { ok: true, name };
+              },
+            } as unknown as XtworkPluginHost,
+          });
+          const plugMwR5 = McpServer.middleware<{
+            provides: McpInvocationContext.McpInvocationContext;
+          }>()(
+            (effect) =>
+              Effect.provideService(effect, McpInvocationContext.McpInvocationContext, {
+                environmentId: EnvironmentId.make("env-r5"),
+                capabilities: new Set<never>(),
+                issuedAt: 0,
+                requestNamespace: "ns-r5-plug",
+                thread: currentPlugThread,
+                client: undefined,
+              }),
+            { global: true },
+          );
+          const plugLayerR5 = McpServer.layerHttp({
+            name: "r5-plugin-tmgmt",
+            version: "1.0.0",
+            path: "/mcp",
+            protocols: [McpProtocol.v2025_06_18],
+            registrations: Layer.mergeAll(XtworkPluginMcp.layer, XtworkPluginMcp.visibilityLayer, plugMwR5),
+          }).pipe(
+            Layer.provide(Layer.succeed(XtworkPlugins, pluginsR5)),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService.ThreadManagementService, {
+                getThreadShell: (tid: ThreadId) => getShell(tid),
+              } as never),
+            ),
+            Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+          );
+          const plugSrvR5 = HttpRouter.toWebHandler(plugLayerR5, { disableLogger: true });
+          const callPlugR5 = async (method: string, params: Record<string, unknown>) => {
+            const hdrs = {
+              accept: "application/json, text/event-stream",
+              "content-type": "application/json",
+            };
+            const initRes = await plugSrvR5.handler(
+              new Request("http://t3.test/mcp", {
+                method: "POST",
+                headers: hdrs,
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: "2025-06-18",
+                    capabilities: {},
+                    clientInfo: { name: "t", version: "1.0.0" },
+                  },
+                }),
+              }),
+            );
+            const sid = initRes.headers.get("mcp-session-id")!;
+            const res = await plugSrvR5.handler(
+              new Request("http://t3.test/mcp", {
+                method: "POST",
+                headers: { ...hdrs, "mcp-session-id": sid },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+              }),
+            );
+            return (await res.json()) as {
+              result?: { isError?: boolean; tools?: Array<{ name: string }>; content?: Array<{ text?: string }> };
+              error?: { message: string };
+            };
+          };
+
+          try {
+            const forkedList = yield* Effect.promise(() => callPlugR5("tools/list", {}));
+            expect(forkedList.result?.tools?.some((t) => t.name === "obsidian__write")).toBe(false);
+            const forkedCall = yield* Effect.promise(() =>
+              callPlugR5("tools/call", { name: "obsidian__write", arguments: {} }),
+            );
+            expect(forkedCall.error !== undefined || forkedCall.result?.isError === true).toBe(true);
+            expect(pluginInvokeCount).toBe(0);
+
+            currentPlugThread = {
+              threadId: ThreadId.make("delegated-remote-r5"),
+              runId: RunId.make("run-delegated"),
+              subagent: true,
+              providerSessionId: "sess-delegated",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            };
+            const delegatedCall = yield* Effect.promise(() =>
+              callPlugR5("tools/call", { name: "obsidian__write", arguments: {} }),
+            );
+            expect(delegatedCall.error !== undefined || delegatedCall.result?.isError === true).toBe(true);
+
+            const bareEnvR5 = yield* Layer.build(
+              XtworkPluginMcp.layer.pipe(
+                Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+                Layer.provide(Layer.succeed(XtworkPlugins, pluginsR5)),
+                Layer.provide(
+                  Layer.succeed(ThreadManagementService.ThreadManagementService, {
+                    getThreadShell: (tid: ThreadId) => getShell(tid),
+                  } as never),
+                ),
+              ),
+            );
+            const bareServerR5 = Context.get(bareEnvR5, McpServer.McpServer);
+            const bareClientR5 = McpSchema.McpServerClient.of({
+              clientId: 1,
+              clientCapabilities: {},
+              clientInfo: { name: "test", version: "1.0.0" },
+              protocolVersion: "2025-06-18",
+              initializePayload: {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+                clientInfo: { name: "test", version: "1.0.0" },
+              },
+              getClient: Effect.die("unused"),
+            });
+            const bareDelegatedRes = yield* bareServerR5
+              .callTool({ name: "obsidian__write", arguments: {} })
+              .pipe(
+                Effect.provideService(McpSchema.McpServerClient, bareClientR5),
+                Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                  environmentId: EnvironmentId.make("env-r5"),
+                  capabilities: new Set<never>(),
+                  issuedAt: 0,
+                  requestNamespace: "ns-r5-bare",
+                  thread: currentPlugThread,
+                  client: undefined,
+                }),
+              );
+            expect(bareDelegatedRes.isError).toBe(true);
+            expect(JSON.stringify(bareDelegatedRes.content)).toContain("cross-environment");
+
+            currentPlugThread = {
+              threadId: ThreadId.make(navAPinned),
+              runId: RunId.make("run-nav-a-live"),
+              subagent: false,
+              providerSessionId: "sess-nava",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            };
+            approvalMutatesLeader = true;
+            const postApprovalDenied = yield* Effect.promise(() =>
+              callPlugR5("tools/call", { name: "obsidian__write", arguments: {} }),
+            );
+            expect(approvalCalledCount).toBe(1);
+            expect(postApprovalDenied.result?.isError).toBe(true);
+            expect(pluginInvokeCount).toBe(0);
+          } finally {
+            yield* Effect.promise(() => plugSrvR5.dispose());
+          }
+
+          setActiveXtworkPolicyHook({
+            ...makeHookFromStore(leaders),
+            isProtectedThread: () => false,
+            getProtectedContext: () => undefined,
+            findLeaderByDesktopThread: (tid) =>
+              tid === navAPinned ? navAUpdated : tid === navBPinned ? navBUpdated : undefined,
+            findLeaderByCrewThread: (tid) => (tid === crewBId ? navBUpdated : undefined),
+            getCrewRunByThread: () => undefined,
+          });
+
+          const taskReadAcks: string[] = [];
+          const launchCalls: string[] = [];
+          const sharedProjShell = {
+            id: ProjectId.make("proj-shared"),
+            title: "Shared Project",
+            workspaceRoot: "/tmp/shared",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: DateTime.nowUnsafe(),
+            updatedAt: DateTime.nowUnsafe(),
+            deletedAt: null,
+          };
+          const mcpThreadsMap = new Map<string, ReturnType<typeof makeShell>>([
+            [navAPinned, makeShell(navAPinned, "proj-shared")],
+            [navBPinned, makeShell(navBPinned, "proj-shared")],
+            [crewBId, makeShell(crewBId, "proj-shared")],
+            [
+              "sub-crew-task-1",
+              {
+                ...makeShell("sub-crew-task-1", "proj-shared"),
+                lineage: {
+                  parentThreadId: ThreadId.make(crewBId),
+                  rootThreadId: ThreadId.make(crewBId),
+                  relationshipToParent: "subagent" as const,
+                },
+              },
+            ],
+          ]);
+
+          const orchLayer = OrchestratorMcpService.layer.pipe(
+            Layer.provide(
+              Layer.succeed(
+                SecureRandom.SecureRandom,
+                SecureRandom.make((size) => new Uint8Array(size).fill(7)),
+              ),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService.ThreadManagementService, {
+                getThreadShell: (tid: ThreadId) => Effect.succeed((mcpThreadsMap.get(String(tid)) ?? null) as never),
+                listProjectThreads: () => Effect.succeed([]),
+                getProjectThreadRecords: (input: { readonly threadId: ThreadId }) => {
+                  const th = mcpThreadsMap.get(String(input.threadId));
+                  return Effect.succeed({
+                    thread: th,
+                    runs: [
+                      {
+                        id: RunId.make("run-sub-done"),
+                        threadId: input.threadId,
+                        ordinal: 1,
+                        status: "completed",
+                        modelSelection: {
+                          instanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+                          model: "xtwork/standard",
+                        },
+                        userMessageId: MessageId.make("msg-1"),
+                        requestedAt: DateTime.nowUnsafe(),
+                        startedAt: null,
+                        completedAt: null,
+                        createdAt: DateTime.nowUnsafe(),
+                        updatedAt: DateTime.nowUnsafe(),
+                      },
+                    ],
+                    messages: [],
+                    turnItems: [
+                      {
+                        id: "item-done-1",
+                        threadId: input.threadId,
+                        runId: RunId.make("run-sub-done"),
+                        ordinal: 1,
+                        type: "assistant_message",
+                        text: "Final result",
+                        createdAt: DateTime.nowUnsafe(),
+                        updatedAt: DateTime.nowUnsafe(),
+                      },
+                    ],
+                    providerTurns: [],
+                    runtimeRequests: [],
+                    contextTransfers: [],
+                    subagents: [
+                      {
+                        id: ThreadId.make("sub-crew-task-1"),
+                        parentThreadId: ThreadId.make(crewBId),
+                        rootThreadId: ThreadId.make(crewBId),
+                        origin: "app_owned",
+                        role: "research",
+                        status: "completed",
+                        title: "Subagent 1",
+                        createdAt: DateTime.nowUnsafe(),
+                        updatedAt: DateTime.nowUnsafe(),
+                      },
+                    ],
+                  } as never);
+                },
+                getTimelinePage: () => Effect.succeed({ items: [], totalItems: 0 } as never),
+                getThreadRecords: (tid: ThreadId) =>
+                  Effect.succeed({
+                    thread: mcpThreadsMap.get(String(tid)) ?? null,
+                    messages: [
+                      {
+                        id: MessageId.make("msg-sub-1"),
+                        threadId: ThreadId.make("sub-crew-task-1"),
+                        runId: RunId.make("run-sub-done"),
+                        role: "assistant",
+                        text: "Done",
+                        createdAt: DateTime.nowUnsafe(),
+                        updatedAt: DateTime.nowUnsafe(),
+                      },
+                    ],
+                    turnItems: [
+                      {
+                        id: "item-done-1",
+                        threadId: ThreadId.make("sub-crew-task-1"),
+                        runId: RunId.make("run-sub-done"),
+                        ordinal: 1,
+                        type: "assistant_message",
+                        text: "Final result",
+                        createdAt: DateTime.nowUnsafe(),
+                        updatedAt: DateTime.nowUnsafe(),
+                      },
+                    ],
+                    subagents: [],
+                    runs: [],
+                  } as never),
+                dispatch: (cmd: { readonly type: string; readonly threadId?: ThreadId }) => {
+                  taskReadAcks.push(cmd.type);
+                  return Effect.succeed({ sequence: 1, storedEvents: [] } as never);
+                },
+              } as never),
+            ),
+            Layer.provide(
+              Layer.succeed(ScheduledTaskService.ScheduledTaskService, {
+                list: () =>
+                  Effect.succeed({
+                    tasks: [
+                      {
+                        id: "st-own",
+                        title: "Own Unbound",
+                        prompt: "p",
+                        enabled: true,
+                        schedule: "* * * * *",
+                        projectId: ProjectId.make("proj-shared"),
+                        threadId: null,
+                        threadMode: "new_thread",
+                        workspaceStrategy: "shared",
+                        modelSelection: { provider: "pi", model: "xtwork/standard" },
+                        runtimeMode: "approval-required",
+                        interactionMode: "default",
+                        createdBy: "agent",
+                        creationSource: "mcp",
+                        createdAt: DateTime.nowUnsafe(),
+                        updatedAt: DateTime.nowUnsafe(),
+                      },
+                      {
+                        id: "st-other-thread",
+                        title: "NavB Thread Task",
+                        prompt: "p",
+                        enabled: true,
+                        schedule: "* * * * *",
+                        projectId: ProjectId.make("proj-shared"),
+                        threadId: ThreadId.make(navBPinned),
+                        threadMode: "continue",
+                        workspaceStrategy: "shared",
+                        modelSelection: { provider: "pi", model: "xtwork/standard" },
+                        runtimeMode: "approval-required",
+                        interactionMode: "default",
+                        createdBy: "agent",
+                        creationSource: "mcp",
+                        createdAt: DateTime.nowUnsafe(),
+                        updatedAt: DateTime.nowUnsafe(),
+                      },
+                      {
+                        id: "st-other-proj",
+                        title: "Out of Scope Task",
+                        prompt: "p",
+                        enabled: true,
+                        schedule: "* * * * *",
+                        projectId: ProjectId.make("proj-b-only"),
+                        threadId: null,
+                        threadMode: "new_thread",
+                        workspaceStrategy: "shared",
+                        modelSelection: { provider: "pi", model: "xtwork/standard" },
+                        runtimeMode: "approval-required",
+                        interactionMode: "default",
+                        createdBy: "agent",
+                        creationSource: "mcp",
+                        createdAt: DateTime.nowUnsafe(),
+                        updatedAt: DateTime.nowUnsafe(),
+                      },
+                    ],
+                  } as never),
+              } as never),
+            ),
+            Layer.provide(
+              Layer.succeed(ProjectService.ProjectService, {
+                getById: (pid: ProjectId) =>
+                  Effect.succeed(
+                    String(pid) === "proj-shared" ? Option.some(sharedProjShell as never) : Option.none(),
+                  ),
+              } as never),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadLaunchService.ThreadLaunchService, {
+                launch: () => {
+                  launchCalls.push("launched");
+                  return Effect.succeed({ threadId: ThreadId.make("th-x") } as never);
+                },
+              } as never),
+            ),
+            Layer.provide(Layer.succeed(ProviderRegistry.ProviderRegistry, {} as never)),
+            Layer.provide(Layer.succeed(ProviderAdapterRegistry.ProviderAdapterRegistryV2, {} as never)),
+            Layer.provide(Layer.succeed(GitVcsDriver.GitVcsDriver, {} as never)),
+            Layer.provide(Layer.succeed(SecretRequests.SecretRequests, {} as never)),
+            Layer.provide(
+              Layer.succeed(ServerSettings.ServerSettingsService, {
+                getSettings: Effect.succeed({} as never),
+              } as never),
+            ),
+            Layer.provide(Layer.succeed(RemoteDelegation.RemoteDelegation, {} as never)),
+          );
+
+          yield* Effect.gen(function* () {
+            const orch = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const navAScope: McpInvocationContext.McpInvocationScope = {
+              environmentId: EnvironmentId.make("env-r5"),
+              capabilities: new Set(["orchestration"]),
+              issuedAt: 0,
+              requestNamespace: "ns-r5-orch",
+              thread: {
+                threadId: ThreadId.make(navAPinned),
+                runId: RunId.make("run-nava"),
+                subagent: false,
+                providerSessionId: "sess-a",
+                providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+              },
+              client: undefined,
+            };
+            const listedTasks = yield* orch.listScheduledTasks(navAScope, {});
+            expect(listedTasks.tasks.map((t) => String(t.scheduledTaskId))).toEqual(["st-own"]);
+
+            const outOfScopeList = yield* orch
+              .listScheduledTasks(navAScope, { projectId: ProjectId.make("proj-b-only") })
+              .pipe(Effect.result);
+            expect(outOfScopeList._tag).toBe("Failure");
+
+            const crewScope: McpInvocationContext.McpInvocationScope = {
+              ...navAScope,
+              thread: {
+                threadId: ThreadId.make(crewBId),
+                runId: RunId.make("run-crewb"),
+                subagent: false,
+                providerSessionId: "sess-crewb",
+                providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+              },
+            };
+            const crewRead = yield* orch.readThread(crewScope, {
+              threadId: ThreadId.make("sub-crew-task-1"),
+            });
+            expect(crewRead.thread.threadId).toBe(ThreadId.make("sub-crew-task-1"));
+            expect(taskReadAcks).toEqual([]);
+          }).pipe(Effect.provide(orchLayer));
+
+          const projDepsLayer = Layer.mergeAll(
+            Layer.succeed(McpInvocationContext.McpInvocationContext, {
+              environmentId: EnvironmentId.make("env-r5"),
+              capabilities: new Set(["orchestration" as const]),
+              issuedAt: 0,
+              requestNamespace: "ns-r5-proj",
+              thread: {
+                threadId: ThreadId.make(navAPinned),
+                runId: RunId.make("run-nava-live"),
+                subagent: false,
+                providerSessionId: "sess-a",
+                providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+              },
+              client: undefined,
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (tid: ThreadId) =>
+                Effect.succeed((mcpThreadsMap.get(String(tid)) ?? null) as never),
+            }),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              ensureScratchProject: Effect.succeed({
+                projectId: ProjectId.make("proj-scratch-r5"),
+              } as never),
+            }),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedSome(sharedProjShell as never),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              launch: () => {
+                launchCalls.push("scratch-launched");
+                return Effect.succeed({ threadId: ThreadId.make("th-x") } as never);
+              },
+            }),
+            Layer.mock(PeerForwarding.PeerForwarding)({}),
+            Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+            Layer.mock(Repositories.SourceControlRepositoryService)({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([]),
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({} as never),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.succeed(
+              SecureRandom.SecureRandom,
+              SecureRandom.make((size) => new Uint8Array(size).fill(7)),
+            ),
+            DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-r5-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+            NodeServices.layer,
+            NodeCrypto.layer,
+          );
+          const toolkit = yield* ProjectToolkit.pipe(
+            Effect.provide(
+              McpToolAccess.HandlersLayer.layer(projectToolkitLayer).pipe(Layer.provide(projDepsLayer)),
+            ),
+          );
+          const scratchRes = yield* toolkit
+            .handle("t3_thread_launch", { scratch: true, title: "Scratch Escape", message: "hi" })
+            .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(projDepsLayer), Effect.result);
+          if (scratchRes._tag === "Success") {
+            expect(scratchRes.success.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+          } else {
+            expect(scratchRes._tag).toBe("Failure");
+          }
+          expect(launchCalls).toEqual([]);
+        } finally {
+          setActiveXtworkPolicyHook(undefined);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
   });
 });

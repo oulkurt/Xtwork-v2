@@ -390,7 +390,9 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       controller.signal,
     );
 
-    await new Promise((r) => setTimeout(r, 10));
+    for (let i = 0; i < 100 && approvals.list().length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     const pending = approvals.list();
     expect(pending).toHaveLength(1);
     const req = pending[0]!;

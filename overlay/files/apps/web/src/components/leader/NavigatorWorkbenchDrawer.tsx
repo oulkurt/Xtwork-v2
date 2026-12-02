@@ -404,7 +404,9 @@ export function NavigatorWorkbenchDrawer({
     setBusy(true);
     setError("");
     setNotice("");
-    setHomeConflict(false);
+    if (kind === "memory") {
+      setHomeConflict(false);
+    }
     try {
       await leaderRequest(`leaders/${leaderId}/home/write`, {
         kind,
@@ -417,7 +419,9 @@ export function NavigatorWorkbenchDrawer({
           : {}),
       });
       dirtyHomeRef.current = { ...dirtyHomeRef.current, [kind]: false };
-      setHomeConflict(false);
+      if (kind === "memory") {
+        setHomeConflict(false);
+      }
       setNotice(isEn ? `Saved ${kind} file.` : "档案已保存。");
       await loadAll();
       await onChanged?.();

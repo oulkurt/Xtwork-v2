@@ -607,13 +607,23 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
 
     if (patrol.kind === "git_repo_health") {
       const findings: Array<Record<string, unknown>> = [];
+      const errors: string[] = [];
       for (const proj of authorizedProjects) {
         if (!proj.workspaceRoot) continue;
         const repoInfo = yield* Effect.tryPromise(() =>
           inspectGitRepoContainment(proj.workspaceRoot),
         ).pipe(
-          Effect.orElseSucceed(() => ({ repoDetected: false, contained: false, isRepoRoot: false })),
+          Effect.orElseSucceed(() => ({
+            repoDetected: false,
+            contained: false,
+            isRepoRoot: false,
+            probeError: "git rev-parse failed",
+          })),
         );
+        if (repoInfo.probeError) {
+          errors.push(`${proj.title}: ${repoInfo.probeError}`);
+          continue;
+        }
         if (!repoInfo.contained) continue;
         const statusRes = yield* Effect.tryPromise(() =>
           runCommand({
@@ -622,8 +632,11 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
             cwd: proj.workspaceRoot,
             timeoutMs: 5_000,
           }),
-        ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "", ok: false })));
-        if (!statusRes.ok) continue;
+        ).pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "git status failed", ok: false })));
+        if (!statusRes.ok) {
+          errors.push(`${proj.title}: ${statusRes.stderr.trim() || "git status failed"}`);
+          continue;
+        }
         const dirtyLines = statusRes.stdout
           .split(/\r?\n/u)
           .map((line) => line.trim())
@@ -654,10 +667,15 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           });
         }
       }
+      const errorText = errors.length > 0 ? errors.join("; ") : undefined;
       return {
         findings,
-        headline:
-          findings.length > 0
+        ...(errorText ? { error: errorText } : {}),
+        headline: errorText
+          ? findings.length > 0
+            ? `检测到 ${findings.length} 个仓库存在未提交改动或分支同步差异，部分仓库检查失败：${errorText}`
+            : `仓库健康巡检失败：${errorText}`
+          : findings.length > 0
             ? `检测到 ${findings.length} 个仓库存在未提交改动或分支同步差异`
             : "授权仓库工作区干净且分支同步正常",
       };
@@ -858,6 +876,12 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         if (!leader || leader.status !== "active") {
           const finishedAt = Date.now();
           const runId = `prun-${randomUUID().slice(0, 10)}`;
+          const nextRunAt = patrol.enabled ? startedAt + patrol.intervalMinutes * 60_000 : null;
+          yield* sql`
+            UPDATE xtwork_navigator_patrols
+            SET next_run_at = ${nextRunAt}, last_status = 'skipped_paused', updated_at = ${finishedAt}
+            WHERE id = ${patrol.id}
+          `;
           yield* sql`
             INSERT INTO xtwork_navigator_patrol_runs (
               run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
@@ -890,6 +914,26 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           return yield* getPatrolRun(runId);
         }
         const fingerprint = hashArgs({ kind: patrol.kind, findings: precheck.findings });
+
+        if (precheck.findings.length > 0 && !options?.force && fingerprint === patrol.lastFingerprint && precheckError) {
+          const finishedAt = Date.now();
+          const runId = `prun-${randomUUID().slice(0, 10)}`;
+          const summary = `${precheck.headline}（已知告警指纹未变化，仅记录异常跳过重复唤醒）`;
+          yield* sql`
+            UPDATE xtwork_navigator_patrols
+            SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${fingerprint},
+              last_status = 'error', last_summary = ${summary}, updated_at = ${finishedAt}
+            WHERE id = ${patrol.id}
+          `;
+          yield* sql`
+            INSERT INTO xtwork_navigator_patrol_runs (
+              run_id, patrol_id, leader_id, started_at, finished_at, outcome, tokens_avoided, fingerprint, summary, item_id
+            ) VALUES (
+              ${runId}, ${patrol.id}, ${leader.id}, ${startedAt}, ${finishedAt}, 'error', 1, ${fingerprint}, ${summary}, ${null}
+            )
+          `;
+          return yield* getPatrolRun(runId);
+        }
 
         if (precheck.findings.length === 0 || (!precheckError && !options?.force && fingerprint === patrol.lastFingerprint)) {
           const finishedAt = Date.now();
@@ -931,7 +975,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
           const errSummary = `写入巡检事项失败，已保留旧指纹等待重试：${flagErr}`;
           yield* sql`
             UPDATE xtwork_navigator_patrols
-            SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt},
+            SET next_run_at = ${nextRunAt},
               last_status = 'error', last_summary = ${errSummary}, updated_at = ${finishedAt}
             WHERE id = ${patrol.id}
           `;
@@ -999,7 +1043,7 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
         const runId = `prun-${randomUUID().slice(0, 10)}`;
         const itemId = flagRes.success?.item.id ?? null;
         const recordedOutcome: PatrolOutcome = precheckError ? "error" : outcome;
-        const nextFingerprint = precheckError ? patrol.lastFingerprint : fingerprint;
+        const nextFingerprint = fingerprint;
         yield* sql`
           UPDATE xtwork_navigator_patrols
           SET last_run_at = ${startedAt}, next_run_at = ${nextRunAt}, last_fingerprint = ${nextFingerprint},
@@ -1019,14 +1063,15 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
 
   const runDuePatrols = Effect.fnUntraced(function* (nowMs = Date.now()) {
     const dueRows = yield* sql<PatrolRow>`
-      SELECT id, leader_id AS "leaderId", name, kind, enabled, interval_minutes AS "intervalMinutes",
-        project_ids_json AS "projectIdsJson", config_json AS "configJson",
-        last_run_at AS "lastRunAt", next_run_at AS "nextRunAt", last_fingerprint AS "lastFingerprint",
-        last_status AS "lastStatus", last_summary AS "lastSummary",
-        created_at AS "createdAt", updated_at AS "updatedAt"
-      FROM xtwork_navigator_patrols
-      WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ${nowMs})
-      ORDER BY COALESCE(next_run_at, 0) ASC
+      SELECT p.id, p.leader_id AS "leaderId", p.name, p.kind, p.enabled, p.interval_minutes AS "intervalMinutes",
+        p.project_ids_json AS "projectIdsJson", p.config_json AS "configJson",
+        p.last_run_at AS "lastRunAt", p.next_run_at AS "nextRunAt", p.last_fingerprint AS "lastFingerprint",
+        p.last_status AS "lastStatus", p.last_summary AS "lastSummary",
+        p.created_at AS "createdAt", p.updated_at AS "updatedAt"
+      FROM xtwork_navigator_patrols p
+      INNER JOIN xtwork_leaders l ON l.id = p.leader_id AND l.status = 'active'
+      WHERE p.enabled = 1 AND (p.next_run_at IS NULL OR p.next_run_at <= ${nowMs})
+      ORDER BY COALESCE(p.next_run_at, 0) ASC
       LIMIT 20
     `;
     const runs: PatrolRunRecord[] = [];
@@ -1047,12 +1092,19 @@ export const makeNavigatorPatrolService = Effect.fnUntraced(function* (deps: {
       readonly enabledCount: number;
       readonly lastOutcome: string | null;
     }>`
-      SELECT leader_id AS "leaderId",
+      SELECT outer_p.leader_id AS "leaderId",
         COUNT(*) AS "totalCount",
-        SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS "enabledCount",
-        MAX(CASE WHEN last_run_at IS NOT NULL THEN last_status ELSE NULL END) AS "lastOutcome"
-      FROM xtwork_navigator_patrols
-      GROUP BY leader_id
+        SUM(CASE WHEN outer_p.enabled = 1 THEN 1 ELSE 0 END) AS "enabledCount",
+        (
+          SELECT inner_p.last_status
+          FROM xtwork_navigator_patrols inner_p
+          WHERE inner_p.leader_id = outer_p.leader_id
+            AND inner_p.last_run_at IS NOT NULL
+          ORDER BY inner_p.last_run_at DESC, inner_p.updated_at DESC
+          LIMIT 1
+        ) AS "lastOutcome"
+      FROM xtwork_navigator_patrols outer_p
+      GROUP BY outer_p.leader_id
     `.pipe(
       Effect.flatMap((rows) =>
         sql<{ readonly leaderId: string; readonly tokensAvoidedTotal: number }>`

@@ -131,8 +131,8 @@ export function evaluateMemoryDegradation(
   previousText: string,
   nextText: string,
 ): MemoryDegradationReport {
-  const previousChars = previousText.length;
-  const nextChars = nextText.length;
+  const previousChars = Array.from(previousText).length;
+  const nextChars = Array.from(nextText).length;
   const previousHeadings = countMarkdownHeadings(previousText);
   const nextHeadings = countMarkdownHeadings(nextText);
   const shrinkRatio =
@@ -335,7 +335,10 @@ export class XtworkNavigatorHome {
     }
   }
 
-  async ensureLeaderHome(leaderId: string): Promise<string> {
+  async ensureLeaderHome(
+    leaderId: string,
+    options?: { readonly skipLegacyMigration?: boolean | undefined },
+  ): Promise<string> {
     const safeLeader = validateLeaderId(leaderId);
     await assertDirectoryNotSymlink(this.root);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
@@ -352,7 +355,7 @@ export class XtworkNavigatorHome {
     await mkdir(join(leaderDir, "private", "memory"), { recursive: true, mode: 0o700 });
     await assertDirectoryNotSymlink(join(leaderDir, "skills"));
     await mkdir(join(leaderDir, "skills"), { recursive: true, mode: 0o700 });
-    if (!this.migratedLeaders.has(safeLeader)) {
+    if (!this.migratedLeaders.has(safeLeader) && options?.skipLegacyMigration !== true) {
       const legacyRolePath = join(leaderDir, "ROLE.md");
       const soulPath = join(leaderDir, "SOUL.md");
       if ((await fileExists(legacyRolePath)) && !(await fileExists(soulPath))) {
@@ -390,12 +393,18 @@ export class XtworkNavigatorHome {
     scope: CompanionScope,
     note?: string,
     createDirs = false,
+    options?: {
+      readonly skipLegacyMigration?: boolean | undefined;
+      readonly includeFallbackIfMissing?: boolean | undefined;
+    },
   ): Promise<{
     readonly target: string;
     readonly fallbackTarget?: string;
     readonly shortRel: string;
   }> {
-    const leaderDir = await this.ensureLeaderHome(leaderId);
+    const leaderDir = await this.ensureLeaderHome(leaderId, {
+      skipLegacyMigration: options?.skipLegacyMigration,
+    });
     const groupKey = validateGroupKey(scope);
     let audienceDir: string;
     const scopeRel = groupKey === null ? "private" : join("groups", groupKey);
@@ -425,8 +434,14 @@ export class XtworkNavigatorHome {
     const notesDirPath = join(audienceDir, "notes");
     await assertDirectoryNotSymlink(notesDirPath);
     let fallbackTarget: string | undefined;
-    if (await fileExists(notesDirPath)) {
-      fallbackTarget = await scopedNoSymlinkPath(audienceDir, join("notes", cleanNote));
+    if (options?.includeFallbackIfMissing === true || (await fileExists(notesDirPath))) {
+      if (createDirs && options?.includeFallbackIfMissing === true) {
+        await mkdir(notesDirPath, { recursive: true, mode: 0o700 });
+      }
+      fallbackTarget =
+        (await fileExists(notesDirPath))
+          ? await scopedNoSymlinkPath(audienceDir, join("notes", cleanNote))
+          : join(audienceDir, "notes", cleanNote);
     }
     return {
       target,
@@ -687,6 +702,51 @@ export class XtworkNavigatorHome {
     });
   }
 
+  async inspectSoulFiles(leaderId: string): Promise<{
+    readonly soulExists: boolean;
+    readonly soulContent: string | null;
+    readonly roleExists: boolean;
+    readonly roleContent: string | null;
+  }> {
+    const leaderDir = await this.ensureLeaderHome(leaderId, { skipLegacyMigration: true });
+    const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+    const roleTarget = await scopedNoSymlinkPath(leaderDir, "ROLE.md");
+    const soulRaw = await readOptionalUtf8OrMissing(soulTarget);
+    const roleRaw = await readOptionalUtf8OrMissing(roleTarget);
+    return {
+      soulExists: soulRaw !== undefined,
+      soulContent: soulRaw ?? null,
+      roleExists: roleRaw !== undefined,
+      roleContent: roleRaw ?? null,
+    };
+  }
+
+  async restoreSoulFiles(
+    leaderId: string,
+    snapshot: {
+      readonly soulExists: boolean;
+      readonly soulContent: string | null;
+      readonly roleExists: boolean;
+      readonly roleContent: string | null;
+    },
+  ): Promise<void> {
+    const leaderDir = await this.ensureLeaderHome(leaderId, { skipLegacyMigration: true });
+    const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+    const roleTarget = await scopedNoSymlinkPath(leaderDir, "ROLE.md");
+    await this.withPathLock(soulTarget, async () => {
+      if (snapshot.soulExists) {
+        await atomicWriteUtf8(soulTarget, snapshot.soulContent ?? "");
+      } else {
+        await rm(soulTarget, { force: true });
+      }
+      if (snapshot.roleExists) {
+        await atomicWriteUtf8(roleTarget, snapshot.roleContent ?? "");
+      } else {
+        await rm(roleTarget, { force: true });
+      }
+    });
+  }
+
   async restoreMemoryFiles(input: {
     readonly leaderId: string;
     readonly scope: CompanionScope;
@@ -694,19 +754,31 @@ export class XtworkNavigatorHome {
     readonly expectedNextSha256: string;
     readonly primaryExists: boolean;
     readonly primaryContent: string | null;
-    readonly fallbackExists: boolean;
+    readonly fallbackExists: boolean | null;
     readonly fallbackContent: string | null;
-  }): Promise<{ readonly restored: true }> {
+  }): Promise<{ readonly restored: boolean }> {
     const { target, fallbackTarget } = await this.resolveMemoryTargets(
       input.leaderId,
       input.scope,
       input.note,
-      input.primaryExists || input.fallbackExists,
+      input.primaryExists,
+      {
+        skipLegacyMigration: true,
+        includeFallbackIfMissing: input.fallbackExists === true,
+      },
     );
     return this.withPathLock(target, async () => {
       const currentPrimary = await readOptionalUtf8OrMissing(target);
-      if (currentPrimary !== undefined && sha256Hex(currentPrimary) === input.expectedNextSha256) {
+      const matchesNextPrimary =
+        currentPrimary !== undefined && sha256Hex(currentPrimary) === input.expectedNextSha256;
+      const strayMigratedPrimary =
+        !input.primaryExists &&
+        currentPrimary !== undefined &&
+        input.fallbackExists === true &&
+        currentPrimary === (input.fallbackContent ?? "");
+      if (matchesNextPrimary || strayMigratedPrimary) {
         if (input.primaryExists) {
+          await mkdir(dirname(target), { recursive: true, mode: 0o700 });
           await atomicWriteUtf8(target, input.primaryContent ?? "");
         } else {
           await rm(target, { force: true });
@@ -714,15 +786,37 @@ export class XtworkNavigatorHome {
       }
       if (fallbackTarget) {
         const currentFallback = await readOptionalUtf8OrMissing(fallbackTarget);
-        if (currentFallback !== undefined && sha256Hex(currentFallback) === input.expectedNextSha256) {
-          if (input.fallbackExists) {
+        if (
+          currentFallback !== undefined &&
+          sha256Hex(currentFallback) === input.expectedNextSha256
+        ) {
+          if (input.fallbackExists === true) {
+            await assertDirectoryNotSymlink(dirname(fallbackTarget));
+            await mkdir(dirname(fallbackTarget), { recursive: true, mode: 0o700 });
             await atomicWriteUtf8(fallbackTarget, input.fallbackContent ?? "");
+          } else if (input.fallbackExists === null) {
+            await assertDirectoryNotSymlink(dirname(fallbackTarget));
+            await mkdir(dirname(fallbackTarget), { recursive: true, mode: 0o700 });
+            await atomicWriteUtf8(fallbackTarget, input.primaryContent ?? "");
           } else {
             await rm(fallbackTarget, { force: true });
           }
         }
       }
-      return { restored: true as const };
+      const afterPrimary = await readOptionalUtf8OrMissing(target);
+      const afterFallback = fallbackTarget
+        ? await readOptionalUtf8OrMissing(fallbackTarget)
+        : undefined;
+      const primaryMatches = input.primaryExists
+        ? afterPrimary === (input.primaryContent ?? "")
+        : afterPrimary === undefined;
+      const fallbackMatches =
+        !fallbackTarget || input.fallbackExists === null
+          ? afterFallback === undefined || sha256Hex(afterFallback) !== input.expectedNextSha256
+          : input.fallbackExists
+            ? afterFallback === (input.fallbackContent ?? "")
+            : afterFallback === undefined;
+      return { restored: primaryMatches && fallbackMatches };
     });
   }
 
