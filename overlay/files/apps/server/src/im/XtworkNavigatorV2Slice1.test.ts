@@ -34,6 +34,7 @@ import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import * as McpToolExposure from "../mcp/McpToolExposure.ts";
 import { layer as projectToolkitLayer } from "../mcp/toolkits/project/handlers.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { XtworkPluginApprovals } from "../mcp/XtworkPluginApprovals.ts";
@@ -4097,6 +4098,465 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
           } finally {
             yield* Effect.promise(() => livePlugSrv.dispose());
           }
+        } finally {
+          setActiveNavigatorControlPlaneRuntime(undefined);
+          setActiveXtworkPolicyHook(undefined);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("closes Round-8 Slice 1 gaps: unpersisted ordinary-ID fork writes fail closed, Linear cross-team key read/link denied, existing PR/Issue link list & unlink filter foreign repos, tool_search respects visibility, preview_snapshot hidden from readonly, duplicate repo checkout order independent, and no-approval plugin call runs live host.list + passes requireReadOnly", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const actLeader = yield* leaders.createLeader({
+          id: "leader-r8-act",
+          name: "R8 Scoped Leader",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r8-home"] },
+          dispatchProjectIds: ["proj-r8-home"],
+          capabilityTier: "scoped_dispatch",
+          pluginToolPolicy: { mode: "inherit" },
+        });
+        const obsLeader = yield* leaders.createLeader({
+          id: "leader-r8-obs",
+          name: "R8 Observe Leader",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r8-home"] },
+          capabilityTier: "observe",
+          pluginToolPolicy: { mode: "inherit" },
+        });
+        yield* leaders.updateLeader(actLeader.id, { pinnedThreadId: "xtwork-leader-r8-act" });
+        yield* leaders.updateLeader(obsLeader.id, { pinnedThreadId: "xtwork-leader-r8-obs" });
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-r8-fork-user",
+          runId: "run-r8-fork-user",
+          threadId: "thread-r8-fork-1",
+          context: { ...desktopContext, leaderId: actLeader.id, triggerOrigin: "desktop_user" },
+        });
+
+        setActiveXtworkPolicyHook({
+          isProtectedThread: () => false,
+          getProtectedContext: () => undefined,
+          resolveProviderPolicy: () => ({
+            protected: false,
+            policyDigest: null,
+            failClosed: false,
+            policyChanged: false,
+          }),
+          hasPersistedRunPolicy: () => false,
+          bindRunPolicyInTxn: (cmdId, tid, rid) =>
+            leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+          publishBoundRunPolicySync: () => {},
+          recordNativeThreadPolicy: () => Effect.void,
+          findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+          findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+          getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+          resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+        });
+
+        try {
+          const hop1Lineage = { forkedFromThreadId: "xtwork-leader-r8-act", ancestorThreadIds: ["xtwork-leader-r8-act"] };
+          const hop2Lineage = {
+            forkedFromThreadId: "thread-r8-fork-1",
+            ancestorThreadIds: ["thread-r8-fork-1", "xtwork-leader-r8-act"],
+          };
+          expect(evaluateNavigatorWriteAccess("thread-r8-fork-1", hop1Lineage, "run-r8-unpersisted").allowed).toBe(false);
+          expect(evaluateNavigatorWriteAccess("thread-r8-fork-2", hop2Lineage, "run-r8-unpersisted").allowed).toBe(false);
+          expect(evaluateNavigatorWriteAccess("thread-r8-fork-1", hop1Lineage, "run-r8-fork-user").allowed).toBe(true);
+
+          expect(
+            isNavigatorToolVisible({
+              threadId: "xtwork-leader-r8-obs",
+              runId: "run-r8-obs",
+              tool: "preview_snapshot",
+              isProtected: false,
+            }),
+          ).toBe(false);
+          expect(
+            isNavigatorToolVisible({
+              threadId: "thread-r8-fork-1",
+              runId: "run-r8-unpersisted",
+              tool: "t3_thread_send",
+              isProtected: false,
+              callerLineage: hop1Lineage,
+            }),
+          ).toBe(false);
+
+          const exposure = McpToolExposure.make(
+            () => [
+              { name: "t3_thread_launch", description: "Launch a thread" },
+              { name: "create_threads", description: "Create threads" },
+              { name: "t3_project_list", description: "List projects" },
+            ],
+            () => Effect.void,
+            (toolName) =>
+              Effect.succeed(
+                isNavigatorToolVisible({
+                  threadId: "thread-r8-fork-1",
+                  runId: "run-r8-fork-user",
+                  tool: toolName,
+                  isProtected: false,
+                  callerLineage: hop1Lineage,
+                }),
+              ),
+          );
+          const launchSearch = yield* exposure.search("sess-r8", "t3_thread_launch");
+          const createSearch = yield* exposure.search("sess-r8", "create_threads");
+          const listSearch = yield* exposure.search("sess-r8", "t3_project_list");
+          expect(launchSearch).toHaveLength(0);
+          expect(createSearch).toHaveLength(0);
+          expect(listSearch.map((t) => t.name)).toEqual(["t3_project_list"]);
+
+          const makePrShell = (id: string, projectId: string, forkedFromThreadId?: string) =>
+            ({
+              id: ThreadId.make(id),
+              projectId: ProjectId.make(projectId),
+              title: id,
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+              status: "running" as const,
+              activeRunId: RunId.make("run-r8-fork-user"),
+              deletedAt: null,
+              archivedAt: null,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              modelSelection: { instanceId: PI_INSTANCE_ID, model: "xtwork/standard" },
+              lineage: { parentThreadId: null, rootThreadId: ThreadId.make(id), relationshipToParent: null },
+              ...(forkedFromThreadId
+                ? {
+                    forkedFrom: {
+                      type: "run" as const,
+                      threadId: ThreadId.make(forkedFromThreadId),
+                      runId: RunId.make("run-fork-origin"),
+                    },
+                  }
+                : {}),
+              pullRequests: [
+                {
+                  host: "github.com",
+                  repository: "org/home-repo",
+                  number: 10,
+                  url: "https://github.com/org/home-repo/pull/10",
+                  source: "agent" as const,
+                  stack: null,
+                  linkedAt: DateTime.nowUnsafe(),
+                  snapshot: {
+                    state: "open" as const,
+                    title: "Allowed PR",
+                    draft: false,
+                    headBranch: "feat/home",
+                    baseBranch: "main",
+                    headSha: "aaa",
+                    updatedAt: DateTime.nowUnsafe(),
+                  },
+                },
+                {
+                  host: "github.com",
+                  repository: "example/legacy",
+                  number: 99,
+                  url: "https://github.com/example/legacy/pull/99",
+                  source: "agent" as const,
+                  stack: null,
+                  linkedAt: DateTime.nowUnsafe(),
+                  snapshot: {
+                    state: "open" as const,
+                    title: "Foreign Legacy PR",
+                    draft: false,
+                    headBranch: "feat/legacy",
+                    baseBranch: "main",
+                    headSha: "bbb",
+                    updatedAt: DateTime.nowUnsafe(),
+                  },
+                },
+              ],
+              issues: [
+                {
+                  projectId: ProjectId.make("proj-r8-home"),
+                  tracker: "linear" as const,
+                  host: "linear.app",
+                  scope: "ENG",
+                  key: "ENG-1",
+                  url: "https://linear.app/acme/issue/ENG-1",
+                  source: "agent" as const,
+                  displayKey: "ENG-1",
+                  title: "Allowed ENG Issue",
+                  linkedAt: DateTime.nowUnsafe(),
+                },
+                {
+                  projectId: ProjectId.make("proj-r8-home"),
+                  tracker: "github" as const,
+                  host: "github.com",
+                  scope: "example/legacy",
+                  key: "77",
+                  url: "https://github.com/example/legacy/issues/77",
+                  source: "agent" as const,
+                  displayKey: "#77",
+                  title: "Foreign Legacy Issue",
+                  linkedAt: DateTime.nowUnsafe(),
+                },
+              ],
+              createdAt: DateTime.nowUnsafe(),
+              updatedAt: DateTime.nowUnsafe(),
+            }) as never;
+
+          const r8Shells = new Map<string, ReturnType<typeof makePrShell>>([
+            ["xtwork-leader-r8-act", makePrShell("xtwork-leader-r8-act", "proj-r8-home")],
+            ["xtwork-leader-r8-obs", makePrShell("xtwork-leader-r8-obs", "proj-r8-home")],
+            ["thread-r8-fork-1", makePrShell("thread-r8-fork-1", "proj-r8-home", "xtwork-leader-r8-act")],
+          ]);
+          const dispatchedUnlinks: Array<{ readonly repository: string; readonly number: number }> = [];
+          let linearDetailCalls = 0;
+
+          const makeCheckout = (id: string) => ({
+            id: ProjectId.make(id),
+            title: id,
+            workspaceRoot: `/tmp/${id}`,
+            repositoryIdentity: {
+              canonicalKey: "github.com/org/home-repo",
+              locator: {
+                source: "git-remote",
+                remoteName: "origin",
+                remoteUrl: "https://github.com/org/home-repo.git",
+              },
+              provider: "github",
+              displayName: "org/home-repo",
+              owner: "org",
+              name: "home-repo",
+            },
+          });
+
+          const r8Deps = Layer.mergeAll(
+            Layer.succeed(ThreadManagementService.ThreadManagementService, {
+              getThreadShell: (tid: ThreadId) => Effect.succeed(r8Shells.get(tid as string) ?? null),
+            } as never),
+            Layer.succeed(OrchestratorV2, {
+              getThreadShell: (tid: ThreadId) => Effect.succeed(r8Shells.get(tid as string) ?? null),
+              dispatch: (cmd: { readonly type: string; readonly repository?: string; readonly number?: number }) => {
+                if (cmd.type === "thread.pull-request.unlink" && cmd.repository && cmd.number) {
+                  dispatchedUnlinks.push({ repository: cmd.repository, number: cmd.number });
+                }
+                return Effect.succeed({ storedEvents: [] });
+              },
+            } as never),
+            Layer.mock(ProjectService.ProjectService)({
+              listShells: () => Effect.succeed([makeCheckout("proj-r8-other"), makeCheckout("proj-r8-home")] as never),
+              getShell: (pid: ProjectId) => Effect.succeedSome(makeCheckout(pid as string) as never),
+            }),
+            Layer.succeed(IssueService.IssueService, {
+              projectScope: (pid: ProjectId) =>
+                Effect.succeed({
+                  projectId: pid,
+                  tracker: "linear" as const,
+                  host: "linear.app",
+                  scope: "ENG",
+                }),
+              detail: () => {
+                linearDetailCalls += 1;
+                return Effect.succeed({
+                  url: "https://linear.app/acme/issue/SEC-42",
+                  displayKey: "SEC-42",
+                  title: "Secret Team Issue",
+                  state: { category: "open", name: "Todo" },
+                  writable: true,
+                  capabilities: {},
+                  states: [],
+                  author: null,
+                  assignees: [],
+                  labels: [],
+                  createdAt: DateTime.nowUnsafe(),
+                  updatedAt: DateTime.nowUnsafe(),
+                  closedAt: null,
+                  body: "secret",
+                  comments: [],
+                  commentsCursor: null,
+                  linkedPullRequests: [],
+                } as never);
+              },
+            } as never),
+            Layer.succeed(ThreadIssueService.ThreadIssueService, {} as never),
+            Layer.succeed(PullRequestWatchService.PullRequestWatchService, {} as never),
+            Layer.succeed(PullRequestReviewGuideService.PullRequestReviewGuideService, {
+              get: () => Effect.succeed({ guide: null, run: null, currentHeadSha: null } as never),
+            } as never),
+            Layer.succeed(
+              SecureRandom.SecureRandom,
+              SecureRandom.make((size) => new Uint8Array(size).fill(3)),
+            ),
+            NodeServices.layer,
+          );
+
+          const obsScope: McpInvocationContext.McpInvocationScope = {
+            environmentId: EnvironmentId.make("local"),
+            capabilities: new Set(["orchestration", "issues", "pull-requests"]),
+            issuedAt: 0,
+            requestNamespace: "ns-r8-obs",
+            client: undefined,
+            thread: {
+              threadId: ThreadId.make("xtwork-leader-r8-obs"),
+              runId: RunId.make("run-r8-fork-user"),
+              providerSessionId: "sess-r8-obs",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            },
+          };
+          const forkScope: McpInvocationContext.McpInvocationScope = {
+            environmentId: EnvironmentId.make("local"),
+            capabilities: new Set(["orchestration", "issues", "pull-requests"]),
+            issuedAt: 0,
+            requestNamespace: "ns-r8-fork",
+            client: undefined,
+            thread: {
+              threadId: ThreadId.make("thread-r8-fork-1"),
+              runId: RunId.make("run-r8-fork-user"),
+              providerSessionId: "sess-r8-fork",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            },
+          };
+
+          const issueHandlers = yield* IssuesToolkit.pipe(
+            Effect.provide(McpToolAccess.HandlersLayer.layer(issuesToolkitLayer).pipe(Layer.provide(r8Deps))),
+          );
+          const crossTeamRead = yield* issueHandlers
+            .handle("read_issue", { key: "SEC-42" })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(r8Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, forkScope),
+              Effect.result,
+            );
+          expect(
+            crossTeamRead._tag === "Failure" || crossTeamRead.success.at(-1)?.isFailure === true,
+          ).toBe(true);
+          expect(linearDetailCalls).toBe(0);
+
+          const listedIssues = yield* issueHandlers
+            .handle("list_thread_issues", {})
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(r8Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, obsScope),
+            );
+          const issueEntries = (listedIssues.at(-1)?.result as { readonly issues: ReadonlyArray<{ readonly scope: string }> }).issues;
+          expect(issueEntries.map((i) => i.scope)).toEqual(["ENG"]);
+
+          const prHandlers = yield* PullRequestsToolkit.pipe(
+            Effect.provide(McpToolAccess.HandlersLayer.layer(pullRequestsToolkitLayer).pipe(Layer.provide(r8Deps))),
+          );
+          const listedPrs = yield* prHandlers
+            .handle("list_thread_pull_requests", {})
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(r8Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, obsScope),
+            );
+          const prEntries = (listedPrs.at(-1)?.result as { readonly pullRequests: ReadonlyArray<{ readonly repository: string }> }).pullRequests;
+          expect(prEntries.map((p) => p.repository)).toEqual(["org/home-repo"]);
+
+          const dupGuideRes = yield* prHandlers
+            .handle("read_pull_request_guide", { url: "https://github.com/org/home-repo/pull/10" })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(r8Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, obsScope),
+            );
+          expect(dupGuideRes.at(-1)?.isFailure).toBe(false);
+
+          const unlinkForeign = yield* prHandlers
+            .handle("unlink_pull_request", { url: "https://github.com/example/legacy/pull/99" })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(r8Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, forkScope),
+              Effect.result,
+            );
+          expect(
+            unlinkForeign._tag === "Failure" || unlinkForeign.success.at(-1)?.isFailure === true,
+          ).toBe(true);
+
+          yield* prHandlers
+            .handle("unlink_pull_requests", { states: ["open"] })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(r8Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, forkScope),
+            );
+          expect(dispatchedUnlinks).toEqual([{ repository: "org/home-repo", number: 10 }]);
+
+          let toolIsReadOnly = true;
+          let hostListCalls = 0;
+          const recordedInvokes: Array<{ readonly name: string; readonly requireReadOnly?: boolean }> = [];
+          const noApprovalHost = {
+            onEvent: () => () => {},
+            list: async (): Promise<PluginTool[]> => {
+              hostListCalls += 1;
+              return [
+                {
+                  name: "demo__check_ro",
+                  title: "Check RO",
+                  description: "Check RO",
+                  readOnly: toolIsReadOnly,
+                  confirm: false,
+                  inputSchema: { type: "object", properties: {} },
+                },
+              ];
+            },
+            invoke: async (
+              name: string,
+              _input: unknown,
+              _context: unknown,
+              _signal: AbortSignal,
+              _approved?: boolean,
+              requireReadOnly?: boolean,
+            ) => {
+              recordedInvokes.push(requireReadOnly !== undefined ? { name, requireReadOnly } : { name });
+              return { ok: true };
+            },
+          } as unknown as XtworkPluginHost;
+          const plugApprovals = new XtworkPluginApprovals();
+          const plugEvents = new XtworkPluginEvents();
+          const plugSvc = makeXtworkPlugins({ host: noApprovalHost, approvals: plugApprovals, events: plugEvents });
+          const plugLayer = Layer.mergeAll(XtworkPluginMcp.layer, XtworkPluginMcp.visibilityLayer).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(Layer.succeed(XtworkPlugins, plugSvc)),
+          );
+          const plugEnv = yield* Layer.build(plugLayer);
+          const plugServer = Context.get(plugEnv, McpServer.McpServer);
+          const mcpClient = McpSchema.McpServerClient.of({
+            clientId: 1,
+            clientCapabilities: {},
+            clientInfo: { name: "r8", version: "1.0.0" },
+            protocolVersion: "2025-06-18",
+            initializePayload: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "r8", version: "1.0.0" },
+            },
+            getClient: Effect.die("unused"),
+          });
+          const initialListCount = hostListCalls;
+          const okRes = yield* plugServer
+            .callTool({ name: "demo__check_ro", arguments: {} })
+            .pipe(
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, obsScope),
+            );
+          expect(okRes.isError).toBe(false);
+          expect(hostListCalls).toBeGreaterThan(initialListCount);
+          expect(recordedInvokes).toEqual([{ name: "demo__check_ro", requireReadOnly: true }]);
+
+          toolIsReadOnly = false;
+          const mutatedRes = yield* plugServer
+            .callTool({ name: "demo__check_ro", arguments: {} })
+            .pipe(
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, obsScope),
+            );
+          expect(mutatedRes.isError).toBe(true);
+          expect(recordedInvokes).toHaveLength(1);
         } finally {
           setActiveNavigatorControlPlaneRuntime(undefined);
           setActiveXtworkPolicyHook(undefined);

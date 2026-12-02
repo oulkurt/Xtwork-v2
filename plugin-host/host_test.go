@@ -669,4 +669,23 @@ func TestBuiltinTodoCalendarAndObsidianIntegration(t *testing.T) {
 	if err := json.Unmarshal(obsWriteConflict.Result.(json.RawMessage), &writeConflict); err != nil || writeConflict.Written || !writeConflict.Conflict || writeConflict.CurrentSHA256 != writeOK.SHA256 {
 		t.Fatalf("expected conflict with current sha256, got %s (%v)", string(obsWriteConflict.Result.(json.RawMessage)), err)
 	}
+
+	readOnlyCheckOK := h.dispatch(t.Context(), request{
+		Method: "tools.invoke",
+		Params: json.RawMessage(`{"name":"obsidian__read","input":{"path":"notes/plan.md"},"context":{},"requireReadOnly":true}`),
+	})
+	if readOnlyCheckOK.Error != nil {
+		t.Fatalf("expected readOnly tool to pass requireReadOnly, got %+v", readOnlyCheckOK.Error)
+	}
+
+	readOnlyWriteDenied, _ := json.Marshal(map[string]any{
+		"name":            "obsidian__write",
+		"input":           map[string]string{"path": "notes/plan.md", "content": "should not run", "expectedSha256": writeOK.SHA256},
+		"context":         map[string]string{"threadId": "t-obs"},
+		"approved":        true,
+		"requireReadOnly": true,
+	})
+	if resp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: readOnlyWriteDenied}); resp.Error == nil || resp.Error.Code != "capability_denied" {
+		t.Fatalf("expected capability_denied when requireReadOnly is set on writable tool, got %+v", resp)
+	}
 }

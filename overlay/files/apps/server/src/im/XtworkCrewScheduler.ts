@@ -561,13 +561,25 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     `.pipe(Effect.map((rows) => rows.map(rowToCrew)));
   };
 
-  const loadSnapshotMap = () =>
+  const loadSnapshotWithStatus = () =>
     deps.projection
       ? deps.projection.getAgentAwarenessSnapshot().pipe(
-          Effect.map((snap) => new Map(snap.threads.map((t) => [t.id as string, t]))),
-          Effect.orElseSucceed(() => new Map<string, AgentAwarenessThread>()),
+          Effect.map((snap) => ({
+            snapshotByThread: new Map(snap.threads.map((t) => [t.id as string, t])),
+            snapshotFailed: false,
+          })),
+          Effect.orElseSucceed(() => ({
+            snapshotByThread: new Map<string, AgentAwarenessThread>(),
+            snapshotFailed: true,
+          })),
         )
-      : Effect.succeed(new Map<string, AgentAwarenessThread>());
+      : Effect.succeed({
+          snapshotByThread: new Map<string, AgentAwarenessThread>(),
+          snapshotFailed: false,
+        });
+
+  const loadSnapshotMap = () =>
+    loadSnapshotWithStatus().pipe(Effect.map((res) => res.snapshotByThread));
 
   const getSlotBudget = Effect.fnUntraced(function* (nowMs = Date.now()) {
     const snapshotByThread = yield* loadSnapshotMap();
@@ -1038,7 +1050,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
           yield* flushPendingInterrupts();
           yield* slotArbiter.withReservationLock(
             Effect.gen(function* () {
-              const snapshotByThread = yield* loadSnapshotMap();
+              const { snapshotByThread, snapshotFailed } = yield* loadSnapshotWithStatus();
               const snapshotFetchedAt = Date.now();
               const activeRows = yield* sql<CrewRow>`
                 SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
@@ -1326,7 +1338,11 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
                   nowMs,
                   snapshotByThread,
                   hasProjection: deps.projection !== undefined,
+                  snapshotFailed,
                 });
+                if (usage.hasUnresolvedLegacyProject) {
+                  return;
+                }
                 let activeGlobal = usage.activeGlobal;
                 const activeByProject: Record<string, number> = { ...usage.activeByProject };
                 const queuedRows = yield* sql<CrewRow>`
@@ -1407,7 +1423,7 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
 
       yield* Effect.forEach(
         reservedToLaunch,
-        (entry) => launchReservedCrew(entry.crew, entry.leaseEpoch, nowMs),
+        (entry) => launchReservedCrew(entry.crew, entry.leaseEpoch, nowMs).pipe(Effect.result),
         { concurrency: "unbounded" },
       );
 

@@ -218,9 +218,18 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
   return buf.subarray(0, end).toString("utf8");
 }
 
+export function normalizeMemoryGuardPathKey(relativePath: string): string {
+  const normalized = relativePath.replace(/\\/gu, "/");
+  return process.platform === "darwin" || process.platform === "win32"
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
 function normalizeLockKey(key: string): string {
   return process.platform === "darwin" || process.platform === "win32" ? key.toLowerCase() : key;
 }
+
+const MAX_ROLE_SYNC_JOURNAL_BYTES = 16 * 1024 * 1024;
 
 function mirrorSyncJournalPath(target: string): string {
   return join(dirname(target), `.xtwork-sync-${sha256Hex(normalizeLockKey(target)).slice(0, 16)}.json`);
@@ -236,13 +245,16 @@ function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
   return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(`${resolvedRoot}/`) || resolvedCandidate.startsWith(`${resolvedRoot}\\`);
 }
 
-async function readOptionalUtf8OrMissing(path: string): Promise<string | undefined> {
+async function readOptionalUtf8OrMissing(
+  path: string,
+  maxBytes = MAX_READ_SAFETY_BYTES,
+): Promise<string | undefined> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const stat = await handle.stat();
     if (!stat.isFile()) return undefined;
-    if (stat.size > MAX_READ_SAFETY_BYTES) {
+    if (stat.size > maxBytes) {
       throw new Error("Navigator home file exceeds maximum readable size.");
     }
     return await handle.readFile({ encoding: "utf8" });
@@ -443,6 +455,13 @@ export class XtworkNavigatorHome {
         continue;
       }
       const syncFilePath = join(memDir, entry.name);
+      let raw: string | undefined;
+      try {
+        raw = await readOptionalUtf8OrMissing(syncFilePath);
+      } catch {
+        continue;
+      }
+      if (raw === undefined) continue;
       let parsed:
         | {
             readonly target?: unknown;
@@ -452,11 +471,8 @@ export class XtworkNavigatorHome {
           }
         | undefined;
       try {
-        const raw = await readOptionalUtf8OrMissing(syncFilePath);
-        if (raw === undefined) continue;
         parsed = JSON.parse(raw) as typeof parsed;
       } catch {
-        await rm(syncFilePath, { force: true }).catch(() => undefined);
         continue;
       }
       if (
@@ -470,31 +486,47 @@ export class XtworkNavigatorHome {
         await rm(syncFilePath, { force: true }).catch(() => undefined);
         continue;
       }
-      const syncTarget = parsed.target;
-      const syncFallbackTarget = parsed.fallbackTarget;
       const syncNextSha = parsed.nextSha256;
-      const resolvedTarget = resolve(syncTarget);
-      const resolvedFallback = resolve(syncFallbackTarget);
-      const expectedMirror = resolve(join(dirname(memDir), "notes", basename(resolvedTarget)));
+      const resolvedTarget = resolve(parsed.target);
+      const resolvedFallback = resolve(parsed.fallbackTarget);
+      const noteName = basename(resolvedTarget);
+      const audienceDir = dirname(memDir);
+      const expectedMirror = resolve(join(audienceDir, "notes", noteName));
       if (
         normalizeLockKey(dirname(resolvedTarget)) !== normalizeLockKey(resolve(memDir)) ||
-        !basename(resolvedTarget).endsWith(".md") ||
+        !/^[\p{L}\p{N}_-]{1,100}\.md$/u.test(noteName) ||
         normalizeLockKey(resolvedFallback) !== normalizeLockKey(expectedMirror)
       ) {
         await rm(syncFilePath, { force: true }).catch(() => undefined);
         continue;
       }
-      await this.withPathLock(syncTarget, async () => {
-        const currentPrimary = await readOptionalUtf8OrMissing(syncTarget);
+      let trustedPrimary: string;
+      let trustedFallback: string | undefined;
+      try {
+        await assertDirectoryNotSymlink(audienceDir);
+        await assertDirectoryNotSymlink(memDir);
+        trustedPrimary = await scopedNoSymlinkPath(memDir, noteName);
+        const trustedNotesDir = join(audienceDir, "notes");
+        await assertDirectoryNotSymlink(trustedNotesDir);
+        if (await fileExists(trustedNotesDir)) {
+          trustedFallback = await scopedNoSymlinkPath(trustedNotesDir, noteName);
+        }
+      } catch {
+        continue;
+      }
+      await this.withPathLock(trustedPrimary, async () => {
+        const currentPrimary = await readOptionalUtf8OrMissing(trustedPrimary);
         if (currentPrimary !== undefined && sha256Hex(currentPrimary) === syncNextSha) {
-          try {
-            const fbStat = await lstat(syncFallbackTarget);
-            if (!fbStat.isSymbolicLink() && fbStat.isFile()) {
-              await atomicWriteRawUtf8(syncFallbackTarget, currentPrimary);
-            }
-          } catch (fbError) {
-            if (!(fbError instanceof Error && "code" in fbError && fbError.code === "ENOENT")) {
-              throw fbError;
+          if (trustedFallback) {
+            try {
+              const fbStat = await lstat(trustedFallback);
+              if (!fbStat.isSymbolicLink() && fbStat.isFile()) {
+                await atomicWriteRawUtf8(trustedFallback, currentPrimary);
+              }
+            } catch (fbError) {
+              if (!(fbError instanceof Error && "code" in fbError && fbError.code === "ENOENT")) {
+                throw fbError;
+              }
             }
           }
         }
@@ -557,7 +589,7 @@ export class XtworkNavigatorHome {
       if ((await fileExists(legacyRolePath)) && !(await fileExists(soulPath))) {
         const legacyText = await readOptionalUtf8(legacyRolePath);
         if (legacyText) {
-          await atomicWriteUtf8(soulPath, legacyText);
+          await atomicWriteRawUtf8(soulPath, legacyText);
         }
       }
       await copyMissingNotesDir(
@@ -770,7 +802,7 @@ export class XtworkNavigatorHome {
         } catch (error) {
           try {
             if (prevSoul !== undefined) {
-              await atomicWriteUtf8(soulTarget, prevSoul);
+              await atomicWriteRawUtf8(soulTarget, prevSoul);
             } else {
               await rm(soulTarget, { force: true });
             }
@@ -1061,7 +1093,6 @@ export class XtworkNavigatorHome {
             await rm(syncPath, { force: true }).catch(() => undefined);
           }
         } catch {
-          await rm(syncPath, { force: true }).catch(() => undefined);
         }
       }
       const currentPrimary = await readOptionalUtf8OrMissing(target);
@@ -1277,8 +1308,12 @@ export async function syncLeaderSoulFilesAndDb(input: {
         skipLock: true,
       });
     } catch (writeError) {
-      if (journalPath) {
-        await rm(journalPath, { force: true }).catch(() => undefined);
+      try {
+        await input.home.restoreSoulFiles(input.leaderId, prev, { skipLock: true });
+        if (journalPath) {
+          await rm(journalPath, { force: true }).catch(() => undefined);
+        }
+      } catch {
       }
       throw writeError;
     }
@@ -1298,9 +1333,12 @@ export async function syncLeaderSoulFilesAndDb(input: {
         }),
       );
       if (!updated) {
-        await input.home.restoreSoulFiles(input.leaderId, prev, { skipLock: true }).catch(() => undefined);
-        if (journalPath) {
-          await rm(journalPath, { force: true }).catch(() => undefined);
+        try {
+          await input.home.restoreSoulFiles(input.leaderId, prev, { skipLock: true });
+          if (journalPath) {
+            await rm(journalPath, { force: true }).catch(() => undefined);
+          }
+        } catch {
         }
         return {
           ok: false,
@@ -1354,7 +1392,7 @@ export async function reconcilePendingRoleSync(input: {
       skipMirrorReconcile: true,
     });
     const journalPath = roleSyncJournalPath(leaderDir);
-    const raw = await readOptionalUtf8OrMissing(journalPath);
+    const raw = await readOptionalUtf8OrMissing(journalPath, MAX_ROLE_SYNC_JOURNAL_BYTES);
     if (raw === undefined) {
       return { reconciled: false };
     }
@@ -1401,11 +1439,10 @@ export async function reconcilePendingRoleSync(input: {
     } else {
       const prevSoul = typeof parsed.prevSoulContent === "string" ? parsed.prevSoulContent : null;
       const prevRole = typeof parsed.prevRoleContent === "string" ? parsed.prevRoleContent : null;
-      const prevMatchedDb =
-        (parsed.prevSoulExists === true && prevSoul === dbLeader.role) ||
-        (parsed.prevRoleExists === true && prevRole === dbLeader.role) ||
-        (parsed.prevSoulExists === false && parsed.prevRoleExists === false && dbLeader.role === "");
-      if (prevMatchedDb) {
+      const bothPrevMatchDb =
+        (parsed.prevSoulExists === true ? prevSoul === dbLeader.role : dbLeader.role === "") &&
+        (parsed.prevRoleExists === true ? prevRole === dbLeader.role : dbLeader.role === "");
+      if (bothPrevMatchDb) {
         await input.home.restoreSoulFiles(
           input.leaderId,
           {

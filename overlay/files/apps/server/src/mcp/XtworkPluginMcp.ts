@@ -662,9 +662,9 @@ export const layer = Layer.effectDiscard(
                               if (cachedTool === undefined) {
                                 throw new Error(`Plugin tool "${currentTool.name}" is disabled.`);
                               }
-                              const latestTool = needsApproval
-                                ? (await host.list(signal)).find((entry) => entry.name === currentTool.name)
-                                : cachedTool;
+                              const latestTool = (await host.list(signal)).find(
+                                (entry) => entry.name === currentTool.name,
+                              );
                               if (latestTool === undefined) {
                                 throw new Error(`Plugin tool "${currentTool.name}" is disabled.`);
                               }
@@ -681,25 +681,24 @@ export const layer = Layer.effectDiscard(
                                   `Plugin tool "${currentTool.name}" changed while executing. Please re-run the tool.`,
                                 );
                               }
-                              if (needsApproval) {
-                                const recheckedPolicy = await runRecheck(
-                                  resolvePluginCallerPolicy({
-                                    threadId: thread.threadId,
-                                    runId: thread.runId,
-                                    subagent: thread.subagent,
-                                    execution,
-                                    projection,
-                                    toolName: latestTool.name,
-                                    readOnly: latestReadOnly,
-                                  }),
+                              const recheckedPolicy = await runRecheck(
+                                resolvePluginCallerPolicy({
+                                  threadId: thread.threadId,
+                                  runId: thread.runId,
+                                  subagent: thread.subagent,
+                                  execution,
+                                  projection,
+                                  toolName: latestTool.name,
+                                  readOnly: latestReadOnly,
+                                }),
+                              );
+                              if (!recheckedPolicy.allowed) {
+                                throw new Error(recheckedPolicy.reason);
+                              }
+                              if (needsApproval && recheckedPolicy.triggerOrigin === "auto") {
+                                throw new Error(
+                                  `Plugin tool "${latestTool.name}" requires interactive approval and is disabled during automated turns.`,
                                 );
-                                if (!recheckedPolicy.allowed || recheckedPolicy.triggerOrigin === "auto") {
-                                  throw new Error(
-                                    !recheckedPolicy.allowed
-                                      ? recheckedPolicy.reason
-                                      : `Plugin tool "${latestTool.name}" requires interactive approval and is disabled during automated turns.`,
-                                  );
-                                }
                               }
                               return host.invoke(
                                 latestTool.name,
@@ -711,6 +710,7 @@ export const layer = Layer.effectDiscard(
                                 },
                                 signal,
                                 needsApproval,
+                                latestReadOnly,
                               );
                             },
                             catch: pluginHostError,

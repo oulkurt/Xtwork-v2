@@ -149,6 +149,7 @@ type toolEntry struct {
 	workerName string
 	schema     *jsonschema.Schema
 	confirm    bool
+	readOnly   bool
 	descriptor toolDescriptor
 }
 
@@ -170,10 +171,11 @@ type hostEvent struct {
 }
 
 type toolInvocation struct {
-	Name     string          `json:"name"`
-	Input    json.RawMessage `json:"input"`
-	Context  json.RawMessage `json:"context"`
-	Approved bool            `json:"approved"`
+	Name            string          `json:"name"`
+	Input           json.RawMessage `json:"input"`
+	Context         json.RawMessage `json:"context"`
+	Approved        bool            `json:"approved"`
+	RequireReadOnly bool            `json:"requireReadOnly,omitempty"`
 }
 
 type viewCallParams struct {
@@ -676,6 +678,7 @@ func (h *host) rebuildCatalogLocked() {
 				workerName: tool.Name,
 				schema:     schema,
 				confirm:    tool.Confirm,
+				readOnly:   tool.ReadOnly,
 				descriptor: desc,
 			}
 			if plugin.enabled && hasAgentTools && plugin.snapshot.State != "failed" {
@@ -1526,6 +1529,8 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 	enabled := tool.plugin.enabled
 	state := tool.plugin.snapshot.State
 	hasAgentTools := slices.Contains(tool.plugin.grantedCapabilities, "agent.tools")
+	confirm := tool.confirm
+	readOnly := tool.readOnly
 	h.mu.Unlock()
 
 	if !enabled {
@@ -1537,7 +1542,10 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 	if !hasAgentTools {
 		return nil, wireError(protocol.CodeCapabilityDenied)
 	}
-	if tool.confirm && !call.Approved {
+	if confirm && !call.Approved {
+		return nil, wireError(protocol.CodeCapabilityDenied)
+	}
+	if call.RequireReadOnly && !readOnly {
 		return nil, wireError(protocol.CodeCapabilityDenied)
 	}
 	input, err := jsonschema.UnmarshalJSON(bytes.NewReader(call.Input))

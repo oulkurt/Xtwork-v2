@@ -3479,4 +3479,340 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });
+
+  it("closes Round-8 Slice 4 gaps: cancels/stops/freezes legacy running & launching rows via xtwork_run_policies, boots cleanly when startup backfill hits transient shell error, fails closed on partial transient shell error & snapshot outage with legacy NULL project, and isolates sibling handoff launch failures", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        const items = yield* makeNavigatorItemsStore();
+        const inquiries = yield* makeNavigatorInquiriesStore();
+        const hub = yield* leaders.createLeader({
+          id: "leader-r8-sq-hub",
+          name: "R8 Hub",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r8-a", "proj-r8-b"] },
+          dispatchProjectIds: ["proj-r8-a", "proj-r8-b"],
+          capabilityTier: "scoped_dispatch",
+        });
+        const peerA = yield* leaders.createLeader({
+          id: "leader-r8-sq-pa",
+          name: "R8 Peer A",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r8-a"] },
+          dispatchProjectIds: ["proj-r8-a"],
+          capabilityTier: "scoped_dispatch",
+        });
+        const peerB = yield* leaders.createLeader({
+          id: "leader-r8-sq-pb",
+          name: "R8 Peer B",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r8-b"] },
+          dispatchProjectIds: ["proj-r8-b"],
+          capabilityTier: "scoped_dispatch",
+        });
+        yield* leaders.updateLeader(hub.id, { pinnedThreadId: "xtwork-leader-r8-sq-hub" });
+        yield* leaders.updateLeader(peerA.id, { pinnedThreadId: "xtwork-leader-r8-sq-pa" });
+        yield* leaders.updateLeader(peerB.id, { pinnedThreadId: "xtwork-leader-r8-sq-pb" });
+
+        setActiveXtworkPolicyHook({
+          isProtectedThread: () => false,
+          getProtectedContext: () => undefined,
+          resolveProviderPolicy: () => ({
+            protected: false,
+            policyDigest: null,
+            failClosed: false,
+            policyChanged: false,
+          }),
+          hasPersistedRunPolicy: () => false,
+          bindRunPolicyInTxn: (cmdId, tid, rid) =>
+            leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+          publishBoundRunPolicySync: () => {},
+          recordNativeThreadPolicy: () => Effect.void,
+          findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+          findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+          getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+          resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+        });
+
+        try {
+          const runsByThread = new Map<string, Array<{ readonly id: string; status: string; readonly userMessageId: string }>>();
+          const interruptedRuns: string[] = [];
+          let orchShellTransient = false;
+          let projShellReturnsNull = false;
+          let snapshotTransient = false;
+          let failPeerBPolicy = false;
+          let peerADispatchHold: Deferred.Deferred<void> | null = null;
+          let peerADispatchEntered: Deferred.Deferred<void> | null = null;
+
+          const orchMock = {
+            getThreadShell: (tid: ThreadId) =>
+              orchShellTransient
+                ? Effect.fail(imError("orch shell transient"))
+                : Effect.succeed({
+                    id: tid,
+                    projectId: (tid as string).includes("pb")
+                      ? ProjectId.make("proj-r8-b")
+                      : ProjectId.make("proj-r8-a"),
+                    deletedAt: null,
+                  }),
+            getThreadRecords: (tid: ThreadId) =>
+              Effect.succeed({ runs: runsByThread.get(tid as string) ?? [] }),
+            dispatch: (cmd: { readonly type: string; readonly commandId: string; readonly threadId: string; readonly runId?: string; readonly messageId?: string }) =>
+              Effect.gen(function* () {
+                if (cmd.type === "message.dispatch" || cmd.type === "thread.create") {
+                  const runId = `run-${cmd.commandId}`;
+                  if (hasActiveLaunchCommitGuard(cmd.commandId)) {
+                    yield* bindXtworkRunPolicyInTxn(cmd.commandId, cmd.threadId, runId);
+                  }
+                  const list = runsByThread.get(cmd.threadId) ?? [];
+                  list.push({ id: runId, status: "running", userMessageId: cmd.messageId ?? "" });
+                  runsByThread.set(cmd.threadId, list);
+                  if (cmd.threadId === "xtwork-leader-r8-sq-pa" && peerADispatchEntered && peerADispatchHold) {
+                    yield* Deferred.succeed(peerADispatchEntered, undefined);
+                    yield* Deferred.await(peerADispatchHold);
+                  }
+                  return {
+                    storedEvents: [
+                      {
+                        event: { type: "run.created" as const, threadId: cmd.threadId, payload: { id: runId } },
+                      },
+                    ],
+                  };
+                }
+                if (cmd.type === "run.interrupt") {
+                  if (cmd.runId) interruptedRuns.push(cmd.runId);
+                  const list = runsByThread.get(cmd.threadId) ?? [];
+                  runsByThread.set(
+                    cmd.threadId,
+                    list.map((r) => ({ ...r, status: "interrupted" })),
+                  );
+                }
+                return { storedEvents: [] };
+              }),
+          };
+
+          const projectionMock = {
+            getThreadShell: (tid: ThreadId) =>
+              projShellReturnsNull
+                ? Effect.succeed(null)
+                : Effect.succeed({
+                    id: tid,
+                    projectId: (tid as string).includes("pb")
+                      ? ProjectId.make("proj-r8-b")
+                      : ProjectId.make("proj-r8-a"),
+                    deletedAt: null,
+                  }),
+            getAgentAwarenessSnapshot: () =>
+              snapshotTransient
+                ? Effect.fail(imError("snapshot temporarily unavailable"))
+                : Effect.succeed({ snapshotSequence: 1, threads: [] }),
+          };
+
+          const leadersForSibling = {
+            ...leaders,
+            persistPolicyBeforeLaunch: (input: Parameters<typeof leaders.persistPolicyBeforeLaunch>[0]) =>
+              failPeerBPolicy && input.threadId === "xtwork-leader-r8-sq-pb"
+                ? Effect.fail(imError("injected sqlite write failure for B"))
+                : leaders.persistPolicyBeforeLaunch(input),
+          };
+
+          const crewScheduler = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            orchestrator: orchMock as never,
+            projection: projectionMock as never,
+          });
+          const squads = yield* makeSquadStore({
+            leaders: leadersForSibling,
+            items,
+            inquiries,
+            crewScheduler,
+            orchestrator: orchMock as never,
+            projection: projectionMock as never,
+          });
+          const squad = yield* squads.createSquad({
+            name: "R8 Squad",
+            topology: "hub_only",
+            hubLeaderId: hub.id,
+            memberLeaderIds: [hub.id, peerA.id, peerB.id],
+          });
+
+          const now = Date.now();
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+              title, message, requested_action, escalation_reasons_json, inquiry_id,
+              approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+              lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+            ) VALUES (
+              'sqh-r8-legacy-run', ${squad.id}, 10, ${hub.id}, ${peerA.id},
+              NULL, 1, NULL, 'proj-r8-a', 'proj-r8-a',
+              'Legacy Running Missing RunId', 'Secret', 'consult', '[]', NULL,
+              'attenuated', NULL, 'running', 'xtwork-leader-r8-sq-pa', NULL,
+              1, NULL, NULL, NULL, ${now}, ${now}
+            )
+          `;
+          yield* leaders.persistPolicyBeforeLaunch({
+            commandId: "squad-handoff:sqh-r8-legacy-run:e1",
+            threadId: "xtwork-leader-r8-sq-pa",
+            context: { ...desktopContext, leaderId: peerA.id, triggerOrigin: "auto" },
+          });
+          yield* leaders.bindRunPolicy(
+            "squad-handoff:sqh-r8-legacy-run:e1",
+            "xtwork-leader-r8-sq-pa",
+            "run-r8-legacy-live",
+          );
+          runsByThread.set("xtwork-leader-r8-sq-pa", [
+            { id: "run-r8-legacy-live", status: "running", userMessageId: "squad-msg:sqh-r8-legacy-run:e1" },
+          ]);
+          yield* squads.cancelHandoff("sqh-r8-legacy-run", "cancel legacy running");
+          expect(interruptedRuns).toContain("run-r8-legacy-live");
+          runsByThread.clear();
+
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+              title, message, requested_action, escalation_reasons_json, inquiry_id,
+              approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+              lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+            ) VALUES (
+              'sqh-r8-legacy-stop', ${squad.id}, 11, ${hub.id}, ${peerA.id},
+              NULL, 1, 'item-r8-freeze', 'proj-r8-a', 'proj-r8-a',
+              'Legacy Launching Stop', 'Secret', 'consult', '[]', NULL,
+              'attenuated', NULL, 'launching', NULL, NULL,
+              1, ${now + 30_000}, NULL, NULL, ${now}, ${now}
+            )
+          `;
+          yield* leaders.persistPolicyBeforeLaunch({
+            commandId: "squad-handoff:sqh-r8-legacy-stop:e1",
+            threadId: "xtwork-leader-r8-sq-pa",
+            context: { ...desktopContext, leaderId: peerA.id, triggerOrigin: "auto" },
+          });
+          yield* leaders.bindRunPolicy(
+            "squad-handoff:sqh-r8-legacy-stop:e1",
+            "xtwork-leader-r8-sq-pa",
+            "run-r8-legacy-stop",
+          );
+          runsByThread.set("xtwork-leader-r8-sq-pa", [
+            { id: "run-r8-legacy-stop", status: "running", userMessageId: "squad-msg:sqh-r8-legacy-stop:e1" },
+          ]);
+          yield* squads.setItemFrozen({ squadId: squad.id, itemId: "item-r8-freeze", frozen: true });
+          expect(interruptedRuns).toContain("run-r8-legacy-stop");
+          yield* squads.setItemFrozen({ squadId: squad.id, itemId: "item-r8-freeze", frozen: false });
+          runsByThread.clear();
+
+          orchShellTransient = true;
+          projShellReturnsNull = true;
+          const partialTransientRes = yield* squads
+            .requestHandoff({
+              squadId: squad.id,
+              fromLeaderId: hub.id,
+              toLeaderId: peerA.id,
+              title: "Partial Transient Fail Closed",
+              message: "Must fail instead of proj-scratch",
+              callerOrigin: "desktop_user",
+            })
+            .pipe(Effect.result);
+          expect(partialTransientRes._tag).toBe("Failure");
+
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+              title, message, requested_action, escalation_reasons_json, inquiry_id,
+              approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+              lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+            ) VALUES (
+              'sqh-r8-backfill-queued', ${squad.id}, 12, ${hub.id}, ${peerA.id},
+              NULL, 1, NULL, NULL, NULL,
+              'Startup Backfill Transient', 'Body', 'consult', '[]', NULL,
+              'attenuated', NULL, 'queued', NULL, NULL,
+              0, NULL, NULL, NULL, ${now}, ${now}
+            )
+          `;
+          const rebootedSquads = yield* makeSquadStore({
+            leaders,
+            items,
+            inquiries,
+            crewScheduler,
+            orchestrator: orchMock as never,
+            projection: projectionMock as never,
+          });
+          expect((yield* rebootedSquads.getHandoff("sqh-r8-backfill-queued"))?.effectiveProjectId).toBeNull();
+          yield* squads.cancelHandoff("sqh-r8-backfill-queued", "cleanup", { skipReconcile: true });
+          orchShellTransient = false;
+          projShellReturnsNull = false;
+
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+              title, message, requested_action, escalation_reasons_json, inquiry_id,
+              approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+              lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+            ) VALUES (
+              'sqh-r8-null-proj-running', ${squad.id}, 13, ${hub.id}, ${peerA.id},
+              NULL, 1, NULL, NULL, NULL,
+              'Legacy Running Null Project', 'Body', 'consult', '[]', NULL,
+              'attenuated', NULL, 'running', 'xtwork-leader-r8-sq-pa', 'run-null-proj',
+              1, NULL, NULL, NULL, ${now}, ${now}
+            )
+          `;
+          runsByThread.set("xtwork-leader-r8-sq-pa", [
+            { id: "run-null-proj", status: "running", userMessageId: "squad-msg:sqh-r8-null-proj-running:e1" },
+          ]);
+          const qBlocked = yield* squads.requestHandoff({
+            squadId: squad.id,
+            fromLeaderId: hub.id,
+            toLeaderId: peerA.id,
+            title: "Blocked Under Snapshot Outage",
+            message: "Must stay queued",
+            projectId: "proj-r8-a",
+            callerOrigin: "desktop_user",
+            deferLaunch: true,
+          });
+          snapshotTransient = true;
+          yield* squads.reconcileHandoffs(now + 1_000);
+          expect((yield* squads.getHandoff(qBlocked.handoff.handoffId))?.state).toBe("queued");
+          snapshotTransient = false;
+          yield* squads.cancelHandoff("sqh-r8-null-proj-running", "cleanup", { skipReconcile: true });
+          yield* squads.cancelHandoff(qBlocked.handoff.handoffId, "cleanup", { skipReconcile: true });
+          runsByThread.clear();
+
+          const sibA = yield* squads.requestHandoff({
+            squadId: squad.id,
+            fromLeaderId: hub.id,
+            toLeaderId: peerA.id,
+            title: "Sibling Healthy A",
+            message: "Must complete",
+            projectId: "proj-r8-a",
+            callerOrigin: "desktop_user",
+            deferLaunch: true,
+          });
+          const sibB = yield* squads.requestHandoff({
+            squadId: squad.id,
+            fromLeaderId: hub.id,
+            toLeaderId: peerB.id,
+            title: "Sibling Failing B",
+            message: "Fails policy write",
+            projectId: "proj-r8-b",
+            callerOrigin: "desktop_user",
+            deferLaunch: true,
+          });
+          failPeerBPolicy = true;
+          peerADispatchEntered = yield* Deferred.make<void>();
+          peerADispatchHold = yield* Deferred.make<void>();
+          const sibFiber = yield* Effect.forkChild(squads.reconcileHandoffs(now + 2_000));
+          yield* Deferred.await(peerADispatchEntered);
+          yield* Deferred.succeed(peerADispatchHold, undefined);
+          yield* Fiber.join(sibFiber);
+          expect((yield* squads.getHandoff(sibA.handoff.handoffId))?.state).toBe("running");
+          expect((yield* squads.getHandoff(sibB.handoff.handoffId))?.state).toBe("failed");
+        } finally {
+          setActiveXtworkPolicyHook(undefined);
+        }
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
 });

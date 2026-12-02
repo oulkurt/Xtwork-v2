@@ -26,6 +26,7 @@ import {
   getXtworkCrewRunByThread,
   getXtworkProtectedContext,
   getXtworkRunPolicy,
+  hasActiveXtworkPolicyHook,
   isProtectedXtworkThread,
   resolveXtworkRunTriggerOrigin,
 } from "./XtworkImService.ts";
@@ -623,7 +624,10 @@ export function evaluateNavigatorWriteAccess(
       : callerThreadId
         ? resolveXtworkRunTriggerOrigin(callerThreadId, callerRunId)
         : null;
-  if (triggerOrigin === "auto") {
+  if (
+    triggerOrigin === "auto" ||
+    (triggerOrigin === null && Boolean(callerRunId) && hasActiveXtworkPolicyHook())
+  ) {
     return {
       allowed: false,
       reason: "Autonomous Navigator turns are strictly read-only; mutating actions are disabled.",

@@ -301,8 +301,19 @@ export class XtworkPluginHost {
     },
     signal: AbortSignal,
     approved = false,
+    requireReadOnly = false,
   ) {
-    return this.request("tools.invoke", { name, input, context, approved }, signal);
+    return this.request(
+      "tools.invoke",
+      {
+        name,
+        input,
+        context,
+        approved,
+        ...(requireReadOnly ? { requireReadOnly: true } : {}),
+      },
+      signal,
+    );
   }
 
   callView(

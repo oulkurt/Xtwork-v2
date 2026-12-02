@@ -22,6 +22,7 @@ import {
 } from "./XtworkImService.ts";
 import type { LeaderStore } from "./XtworkLeaderStore.ts";
 import {
+  normalizeMemoryGuardPathKey,
   syncLeaderSoulFilesAndDb,
   type XtworkNavigatorHome,
 } from "./XtworkNavigatorHome.ts";
@@ -58,7 +59,6 @@ const READONLY_GENERAL_MCP_TOOLS: ReadonlySet<string> = new Set([
   "t3_worktree_list",
   "t3_preview_list",
   "preview_status",
-  "preview_snapshot",
   "preview_wait_for",
   "device_list",
   "device_screenshot",
@@ -850,7 +850,7 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
               nextHeadings: report.nextHeadings,
               diffPreview: report.diffPreview,
             },
-            idempotencyKey: `memory_guard:${leader.id}:${relativePath}:${report.previousSha256}:${report.nextSha256}`,
+            idempotencyKey: `memory_guard:${leader.id}:${normalizeMemoryGuardPathKey(relativePath)}:${report.previousSha256}:${report.nextSha256}`,
           });
           return toolResult({
             status: "pending_approval",

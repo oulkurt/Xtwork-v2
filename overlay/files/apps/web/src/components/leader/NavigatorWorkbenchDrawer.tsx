@@ -113,6 +113,8 @@ export function NavigatorWorkbenchDrawer({
     memory: "",
   });
   const homeLoadSeqRef = useRef(0);
+  const activeLeaderIdRef = useRef(leaderId);
+  activeLeaderIdRef.current = leaderId;
 
   const [squads, setSquads] = useState<readonly SquadRecord[]>([]);
   const [squadBudget, setSquadBudget] = useState<CrewSlotBudgetView | null>(null);
@@ -149,6 +151,7 @@ export function NavigatorWorkbenchDrawer({
   const loadAll = useCallback(
     async (silent = false, options?: { readonly syncMemoryBaseSha?: boolean }) => {
       if (!open) return;
+      const targetLeaderId = leaderId;
       const homeSeq = ++homeLoadSeqRef.current;
       if (!silent) {
         setLoading(true);
@@ -157,22 +160,25 @@ export function NavigatorWorkbenchDrawer({
       try {
         const [itemsRes, crewsRes, patrolsRes, homeRes, squadsRes, leadersRes] = await Promise.all([
           leaderRequest<{ items?: NavigatorItemRecord[]; summary?: NavigatorItemsSummary }>(
-            `leaders/${leaderId}/items?includeClosed=${includeClosed ? "true" : "false"}`,
+            `leaders/${targetLeaderId}/items?includeClosed=${includeClosed ? "true" : "false"}`,
           ),
           leaderRequest<{ crews?: CrewRunRecord[]; budget?: CrewSlotBudgetView }>(
-            `leaders/${leaderId}/crews`,
+            `leaders/${targetLeaderId}/crews`,
           ),
           leaderRequest<{
             patrols?: NavigatorPatrolRecord[];
             runsByPatrolId?: Record<string, NavigatorPatrolRunRecord[]>;
             summary?: NavigatorPatrolSummary;
-          }>(`leaders/${leaderId}/patrols`),
-          leaderRequest<{ home?: NavigatorHomeSnapshot }>(`leaders/${leaderId}/home`),
+          }>(`leaders/${targetLeaderId}/patrols`),
+          leaderRequest<{ home?: NavigatorHomeSnapshot }>(`leaders/${targetLeaderId}/home`),
           leaderRequest<{ squads?: SquadRecord[]; budget?: CrewSlotBudgetView }>(
-            `squads?leaderId=${encodeURIComponent(leaderId)}`,
+            `squads?leaderId=${encodeURIComponent(targetLeaderId)}`,
           ).catch(() => ({ squads: undefined, budget: undefined })),
           leaderRequest<{ leaders?: LeaderListItem[] }>("leaders").catch(() => ({ leaders: undefined })),
         ]);
+        if (activeLeaderIdRef.current !== targetLeaderId) {
+          return;
+        }
         setItems(Array.isArray(itemsRes.items) ? itemsRes.items : []);
         setItemsSummary(itemsRes.summary ?? null);
         setCrews(Array.isArray(crewsRes.crews) ? crewsRes.crews : []);
@@ -204,11 +210,11 @@ export function NavigatorWorkbenchDrawer({
           }
         }
       } catch (cause) {
-        if (!silent) {
+        if (!silent && activeLeaderIdRef.current === targetLeaderId) {
           setError(cause instanceof Error ? cause.message : isEn ? "Failed to load workbench." : "加载工作台失败。");
         }
       }
-      if (!silent) {
+      if (!silent && activeLeaderIdRef.current === targetLeaderId) {
         setLoading(false);
       }
     },
@@ -351,14 +357,18 @@ export function NavigatorWorkbenchDrawer({
   }
 
   async function handleReloadMemoryConflict() {
+    const targetLeaderId = leaderId;
     const reloadSeq = ++homeLoadSeqRef.current;
     const draftBeforeReload = draftValuesRef.current.memory;
     setBusy(true);
     setError("");
     try {
       const homeRes = await leaderRequest<{ home?: NavigatorHomeSnapshot }>(
-        `leaders/${leaderId}/home`,
+        `leaders/${targetLeaderId}/home`,
       );
+      if (activeLeaderIdRef.current !== targetLeaderId) {
+        return;
+      }
       if (!homeRes.home) {
         throw new Error(isEn ? "Failed to reload MEMORY.md." : "重新加载 MEMORY.md 失败。");
       }
@@ -427,6 +437,7 @@ export function NavigatorWorkbenchDrawer({
     content: string,
     expectedSha256?: string,
   ) {
+    const targetLeaderId = leaderId;
     homeLoadSeqRef.current += 1;
     setBusy(true);
     setError("");
@@ -436,7 +447,7 @@ export function NavigatorWorkbenchDrawer({
     }
     try {
       const savedRes = await leaderRequest<{ readonly sha256?: string }>(
-        `leaders/${leaderId}/home/write`,
+        `leaders/${targetLeaderId}/home/write`,
         {
           kind,
           content,
@@ -448,6 +459,9 @@ export function NavigatorWorkbenchDrawer({
             : {}),
         },
       );
+      if (activeLeaderIdRef.current !== targetLeaderId) {
+        return;
+      }
       homeLoadSeqRef.current += 1;
       if (draftValuesRef.current[kind] === content) {
         dirtyHomeRef.current = { ...dirtyHomeRef.current, [kind]: false };
@@ -463,8 +477,13 @@ export function NavigatorWorkbenchDrawer({
         syncMemoryBaseSha:
           kind === "memory" && !(typeof savedRes?.sha256 === "string" && savedRes.sha256.length > 0),
       });
-      await onChanged?.();
+      if (activeLeaderIdRef.current === targetLeaderId) {
+        await onChanged?.();
+      }
     } catch (cause) {
+      if (activeLeaderIdRef.current !== targetLeaderId) {
+        return;
+      }
       const errRec = cause as { status?: number; data?: { code?: string } } | null;
       if (errRec?.status === 409 && errRec?.data?.code === "memory_guard_required") {
         setNotice(
@@ -480,7 +499,9 @@ export function NavigatorWorkbenchDrawer({
         setError(cause instanceof Error ? cause.message : isEn ? "Operation failed." : "操作失败。");
       }
     }
-    setBusy(false);
+    if (activeLeaderIdRef.current === targetLeaderId) {
+      setBusy(false);
+    }
   }
 
   async function handleCreateSquad(e: FormEvent) {

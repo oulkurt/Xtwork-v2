@@ -20,7 +20,7 @@ import {
   untrustedEnvelope,
 } from "./XtworkImSecurity.ts";
 import { buildCountsOnlyAwareness } from "./XtworkLeaderAwareness.ts";
-import { syncLeaderSoulFilesAndDb } from "./XtworkNavigatorHome.ts";
+import { normalizeMemoryGuardPathKey, syncLeaderSoulFilesAndDb } from "./XtworkNavigatorHome.ts";
 import { getXtworkRunPolicy, XtworkIm } from "./XtworkImService.ts";
 
 const field = { type: "string" } as const;
@@ -344,7 +344,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
                   nextHeadings: writeRes.report.nextHeadings,
                   diffPreview: writeRes.report.diffPreview,
                 },
-                idempotencyKey: `memory_guard:${leaderId}:${writeRes.relativePath}:${writeRes.report.previousSha256}:${writeRes.report.nextSha256}`,
+                idempotencyKey: `memory_guard:${leaderId}:${normalizeMemoryGuardPathKey(writeRes.relativePath)}:${writeRes.report.previousSha256}:${writeRes.report.nextSha256}`,
               }),
             )
           : undefined;

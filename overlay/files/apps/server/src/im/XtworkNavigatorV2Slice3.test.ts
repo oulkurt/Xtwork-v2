@@ -3923,4 +3923,283 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("closes Round-8 Slice 3 gaps: filters revoked project errors from headline/item/LLM wake, aborts manual run when enabled patrol disabled mid-precheck, checks patrol projectIds & wakeLlmOnDelta in commit guard, fails items_due on listShells error & scopes snooze wake to own leader, fails custom_digest on getItemEvents error, fails closed on pre-wake snapshot error, and preserves lastOutcome across patrol renames", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-r8-s3-"));
+    const repoA = join(tempDir, "repo-a");
+    const repoB = join(tempDir, "repo-b");
+    try {
+      await mkdir(repoA, { recursive: true });
+      await mkdir(repoB, { recursive: true });
+      for (const repo of [repoA, repoB]) {
+        execFileSync("git", ["init", "-q"], { cwd: repo });
+        execFileSync("git", ["config", "user.email", "test@xtwork.local"], { cwd: repo });
+        execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+        await writeFile(join(repo, "init.txt"), "init\n", "utf8");
+        execFileSync("git", ["add", "."], { cwd: repo });
+        execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+      }
+      await writeFile(join(repoB, "dirty-b.txt"), "dirty-b\n", "utf8");
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const items = yield* makeNavigatorItemsStore();
+          const l1 = yield* leaders.createLeader({
+            id: "leader-r8-p1",
+            name: "R8 Patrol Leader 1",
+            awarenessScope: { kind: "projects", projectIds: ["proj-r8-a", "proj-r8-b"] },
+            dispatchProjectIds: ["proj-r8-a", "proj-r8-b"],
+            capabilityTier: "scoped_dispatch",
+          });
+          const l2 = yield* leaders.createLeader({
+            id: "leader-r8-p2",
+            name: "R8 Patrol Leader 2",
+            awarenessScope: { kind: "projects", projectIds: ["proj-r8-b"] },
+            capabilityTier: "observe",
+          });
+          yield* leaders.updateLeader(l1.id, { pinnedThreadId: "xtwork-leader-r8-p1" });
+
+          const runChild = Effect.runPromiseWith(yield* Effect.context<never>());
+          let failListShells = false;
+          let failSnap = false;
+          let failItemEvents = false;
+          let failRepoAStatus = true;
+          let onGitCmd: (() => Promise<void>) | null = null;
+          let onBeforeWakeCommit: (() => Promise<void>) | null = null;
+          const wakeTexts: string[] = [];
+
+          const wrappedItems: typeof items = {
+            ...items,
+            getItemEvents: (id, options) =>
+              failItemEvents
+                ? (Effect.fail(imError("item events read failed")) as unknown as ReturnType<typeof items.getItemEvents>)
+                : items.getItemEvents(id, options),
+          };
+
+          setActiveXtworkPolicyHook({
+            isProtectedThread: () => false,
+            getProtectedContext: () => undefined,
+            resolveProviderPolicy: () => ({
+              protected: false,
+              policyDigest: null,
+              failClosed: false,
+              policyChanged: false,
+            }),
+            hasPersistedRunPolicy: () => false,
+            bindRunPolicyInTxn: (cmdId, tid, rid) =>
+              leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+            publishBoundRunPolicySync: () => {},
+            recordNativeThreadPolicy: () => Effect.void,
+            findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+            findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+            getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+            resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+          });
+
+          try {
+            const patrolSvc = yield* makeNavigatorPatrolService({
+              leaders,
+              items: wrappedItems,
+              projectStore: {
+                listShells: () =>
+                  failListShells
+                    ? Effect.fail(imError("listShells failed"))
+                    : Effect.succeed([
+                        { id: ProjectId.make("proj-r8-a"), title: "SecretRepoA", workspaceRoot: repoA },
+                        { id: ProjectId.make("proj-r8-b"), title: "AllowedRepoB", workspaceRoot: repoB },
+                      ]),
+              } as never,
+              projection: {
+                getAgentAwarenessSnapshot: () =>
+                  failSnap
+                    ? Effect.fail(imError("snapshot unavailable"))
+                    : Effect.succeed({ snapshotSequence: 1, threads: [] }),
+              } as never,
+              orchestrator: {
+                dispatch: (cmd: { readonly commandId: string; readonly threadId: string; readonly text?: string }) =>
+                  Effect.gen(function* () {
+                    if (onBeforeWakeCommit) {
+                      const cb = onBeforeWakeCommit;
+                      onBeforeWakeCommit = null;
+                      yield* Effect.promise(cb);
+                    }
+                    if (hasActiveLaunchCommitGuard(cmd.commandId)) {
+                      yield* bindXtworkRunPolicyInTxn(cmd.commandId, cmd.threadId, `run-${cmd.commandId}`);
+                    }
+                    if (cmd.text) wakeTexts.push(cmd.text);
+                    return { storedEvents: [] };
+                  }),
+              } as never,
+              commandRunner: async (input) => {
+                if (failRepoAStatus && input.cwd === repoA && input.args[0] === "status") {
+                  if (onGitCmd) {
+                    const cb = onGitCmd;
+                    onGitCmd = null;
+                    await cb();
+                  }
+                  return { stdout: "", stderr: "SECRET-DIAG-A-TOKEN", ok: false };
+                }
+                if (onGitCmd && input.cwd === repoB && input.args[0] === "status") {
+                  const cb = onGitCmd;
+                  onGitCmd = null;
+                  await cb();
+                }
+                const stdout = execFileSync(input.command, [...input.args], {
+                  cwd: input.cwd,
+                  encoding: "utf8",
+                });
+                return { stdout, stderr: "", ok: true };
+              },
+            });
+
+            const pErrLeak = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Revoke A Error Filter",
+              kind: "git_repo_health",
+              projectIds: ["proj-r8-a", "proj-r8-b"],
+              config: { wakeLlmOnDelta: true },
+            });
+            onGitCmd = async () => {
+              await runChild(
+                leaders.updateLeader(l1.id, {
+                  awarenessScope: { kind: "projects", projectIds: ["proj-r8-b"] },
+                }),
+              );
+            };
+            const leakRun = yield* patrolSvc.runPatrolNow(pErrLeak.id, l1.id, { force: true });
+            expect(leakRun.outcome).toBe("woke_llm");
+            expect(leakRun.summary).not.toContain("SECRET-DIAG-A-TOKEN");
+            expect(leakRun.summary).not.toContain("SecretRepoA");
+            expect(wakeTexts.at(-1)).not.toContain("SECRET-DIAG-A-TOKEN");
+            expect(wakeTexts.at(-1)).not.toContain("SecretRepoA");
+            failRepoAStatus = false;
+
+            const pDisableMid = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Manual Disable Mid-Run",
+              kind: "git_repo_health",
+              projectIds: ["proj-r8-b"],
+              enabled: true,
+              config: { wakeLlmOnDelta: true },
+            });
+            const wakesBeforeDisable = wakeTexts.length;
+            const itemsBeforeDisable = (yield* items.listItems({ leaderId: l1.id })).length;
+            onGitCmd = async () => {
+              await runChild(patrolSvc.updatePatrol(pDisableMid.id, l1.id, { enabled: false }));
+            };
+            const disRun = yield* patrolSvc.runPatrolNow(pDisableMid.id, l1.id, { force: true });
+            expect(disRun.outcome).toBe("skipped_paused");
+            expect(wakeTexts.length).toBe(wakesBeforeDisable);
+            expect((yield* items.listItems({ leaderId: l1.id })).length).toBe(itemsBeforeDisable);
+
+            const pGuardWake = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Guard Wake Off",
+              kind: "git_repo_health",
+              projectIds: ["proj-r8-b"],
+              enabled: true,
+              config: { wakeLlmOnDelta: true },
+            });
+            const wakesBeforeGuard = wakeTexts.length;
+            onBeforeWakeCommit = async () => {
+              await runChild(patrolSvc.updatePatrol(pGuardWake.id, l1.id, { config: { wakeLlmOnDelta: false } }));
+            };
+            const guardRun = yield* patrolSvc.runPatrolNow(pGuardWake.id, l1.id, { force: true });
+            expect(guardRun.outcome).toBe("flagged");
+            expect(wakeTexts.length).toBe(wakesBeforeGuard);
+
+            const nowMs = yield* Clock.currentTimeMillis;
+            const otherSnoozed = yield* items.createItem({
+              leaderId: l2.id,
+              title: "L2 Snoozed Item",
+              doneMeans: "Stay snoozed",
+              status: "snoozed",
+              snoozedUntil: nowMs + 1_000,
+            });
+            const pItemsDue = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Items Due Scoped",
+              kind: "items_due",
+              enabled: true,
+            });
+            failListShells = true;
+            const listFailDue = yield* patrolSvc.runPatrolNow(pItemsDue.id, l1.id, {
+              nowMs: nowMs + 10_000,
+            });
+            expect(listFailDue.outcome).toBe("error");
+            failListShells = false;
+            yield* patrolSvc.runPatrolNow(pItemsDue.id, l1.id, { nowMs: nowMs + 10_000 });
+            expect((yield* items.getItem(otherSnoozed.item.id))?.status).toBe("snoozed");
+
+            const digestItem = yield* items.createItem({
+              leaderId: l1.id,
+              title: "Digest Item Events Fail",
+              doneMeans: "Done",
+            });
+            yield* items.updateItem({
+              itemId: digestItem.item.id,
+              leaderId: l1.id,
+              expectedVersion: digestItem.item.version,
+              patch: { title: "Digest Item Updated" },
+              actorKind: "owner",
+            });
+            const pDigest = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Digest Read Err",
+              kind: "custom_digest",
+              projectIds: [],
+            });
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE xtwork_items SET updated_at = ${digestItem.item.createdAt + 5_000} WHERE id = ${digestItem.item.id}`;
+            yield* sql`UPDATE xtwork_navigator_patrols SET last_run_at = ${digestItem.item.createdAt} WHERE id = ${pDigest.id}`;
+            failItemEvents = true;
+            const digestErrRun = yield* patrolSvc.runPatrolNow(pDigest.id, l1.id, {
+              nowMs: digestItem.item.createdAt + 50_000,
+            });
+            expect(digestErrRun.outcome).toBe("error");
+            expect((yield* patrolSvc.getPatrol(pDigest.id))?.lastRunAt).toBe(digestItem.item.createdAt);
+            failItemEvents = false;
+
+            const pSnapWake = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Pre-Wake Snap Err",
+              kind: "git_repo_health",
+              projectIds: ["proj-r8-b"],
+              config: { wakeLlmOnDelta: true },
+            });
+            const wakesBeforeSnapErr = wakeTexts.length;
+            failSnap = true;
+            const snapErrRun = yield* patrolSvc.runPatrolNow(pSnapWake.id, l1.id, { force: true });
+            expect(snapErrRun.outcome).toBe("error");
+            expect(wakeTexts.length).toBe(wakesBeforeSnapErr);
+            failSnap = false;
+
+            const pOldClean = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Older Clean Patrol",
+              kind: "items_due",
+            });
+            const pNewErr = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Newer Error Patrol",
+              kind: "git_repo_health",
+              projectIds: ["proj-r8-b"],
+            });
+            yield* patrolSvc.runPatrolNow(pOldClean.id, l1.id);
+            failListShells = true;
+            yield* patrolSvc.runPatrolNow(pNewErr.id, l1.id);
+            failListShells = false;
+            expect((yield* patrolSvc.summarizeLeader(l1.id)).lastOutcome).toBe("error");
+            yield* patrolSvc.updatePatrol(pOldClean.id, l1.id, { name: "Renamed Older Clean Patrol" });
+            expect((yield* patrolSvc.summarizeLeader(l1.id)).lastOutcome).toBe("error");
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+          }
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

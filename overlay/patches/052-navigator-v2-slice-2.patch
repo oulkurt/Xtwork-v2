@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
-index 1082b47e..2558978d 100644
+index 1082b47e..217e18ae 100644
 --- a/apps/server/src/mcp/McpHttpServer.ts
 +++ b/apps/server/src/mcp/McpHttpServer.ts
 @@ -32,6 +32,7 @@ import * as ServerSettings from "../serverSettings.ts";
@@ -10,7 +10,7 @@ index 1082b47e..2558978d 100644
  import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
  import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
  import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-@@ -94,7 +95,13 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
+@@ -94,7 +95,14 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
  import { MCP_HTTP_PATH } from "../httpCors.ts";
  import { requestUrl } from "../requestUrl.ts";
  import * as XtworkImMcp from "../im/XtworkImMcp.ts";
@@ -18,13 +18,57 @@ index 1082b47e..2558978d 100644
  import { isProtectedXtworkThread, XtworkIm } from "../im/XtworkImService.ts";
 +import * as XtworkNavigatorMcp from "../im/XtworkNavigatorMcp.ts";
 +import {
++  assertNavigatorWriteAllowed,
 +  buildNavigatorCallerLineage,
 +  type NavigatorCallerLineage,
 +} from "../im/XtworkNavigatorScope.ts";
  import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
  import { isPluginToolName } from "./XtworkPluginHost.ts";
  
-@@ -1405,17 +1412,46 @@ export const layerTools = Layer.mergeAll(
+@@ -680,10 +688,38 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
+           fiber.context,
+           McpInvocationContext.McpInvocationContext,
+         );
+-        return built.handle("preview_snapshot", payload).pipe(
+-          Stream.unwrap,
+-          Stream.run(Sink.last()),
+-          Effect.flatMap(Effect.fromOption),
++        const saveCheck =
++          payload?.save === true
++            ? Effect.gen(function* () {
++                const callerLineage: NavigatorCallerLineage | undefined =
++                  invocation.thread?.threadId &&
++                  !isProtectedXtworkThread(invocation.thread.threadId) &&
++                  !isLeaderDesktopThread(invocation.thread.threadId)
++                    ? yield* buildNavigatorCallerLineage(
++                        threads.getThreadShell,
++                        invocation.thread.threadId,
++                        undefined,
++                      ).pipe(
++                        Effect.orElseSucceed(() => ({
++                          ancestorThreadIds: ["__unresolved_ancestor__"],
++                        })),
++                      )
++                    : undefined;
++                yield* assertNavigatorWriteAllowed(
++                  invocation.thread?.threadId,
++                  callerLineage,
++                  invocation.thread?.runId,
++                );
++              })
++            : Effect.void;
++        return saveCheck.pipe(
++          Effect.andThen(
++            built.handle("preview_snapshot", payload).pipe(
++              Stream.unwrap,
++              Stream.run(Sink.last()),
++              Effect.flatMap(Effect.fromOption),
++            ),
++          ),
+           Effect.provideService(PreviewAutomationBroker.PreviewAutomationBroker, broker),
+           Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+           Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+@@ -1405,27 +1441,95 @@ export const layerTools = Layer.mergeAll(
    XtworkPluginMcp.layer,
    XtworkPluginMcp.visibilityLayer,
    XtworkImMcp.layer,
@@ -82,6 +126,81 @@ index 1082b47e..2558978d 100644
  );
  
  const layerToolExposure = Layer.effect(
+   McpToolExposure.McpToolExposure,
+   Effect.gen(function* () {
+     const server = yield* McpServer.McpServer;
++    const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
++    const threadManagement = Option.getOrUndefined(
++      yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
++    );
++    const getThreadShell = projection
++      ? (id: ThreadId) =>
++          projection.getThreadShell(id).pipe(
++            Effect.mapError(() => ({ _tag: "ShellLookupFailed" as const })),
++          )
++      : threadManagement
++        ? (id: ThreadId) =>
++            threadManagement.getThreadShell(id).pipe(
++              Effect.mapError(() => ({ _tag: "ShellLookupFailed" as const })),
++            )
++        : undefined;
+     return McpToolExposure.make(
+       () =>
+         server.tools.map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" })),
+       () => server.notifications["notifications/tools/list_changed"]({}),
++      (target) =>
++        Effect.gen(function* () {
++          const invocation = Option.getOrUndefined(
++            yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
++          );
++          const threadId = invocation?.thread?.threadId ?? invocation?.imExecution?.threadId;
++          const isProtected =
++            invocation?.imExecution !== undefined || isProtectedXtworkThread(threadId);
++          const callerLineage: NavigatorCallerLineage | undefined =
++            threadId && !isProtected && !isLeaderDesktopThread(threadId) && getThreadShell
++              ? yield* buildNavigatorCallerLineage(getThreadShell, threadId, undefined).pipe(
++                  Effect.orElseSucceed(() => ({
++                    ancestorThreadIds: ["__unresolved_ancestor__"],
++                  })),
++                )
++              : undefined;
++          return XtworkNavigatorMcp.isNavigatorToolVisible({
++            threadId,
++            runId: invocation?.thread?.runId,
++            tool: target,
++            isProtected,
++            callerLineage,
++          });
++        }),
+     );
+   }),
+ );
+diff --git a/apps/server/src/mcp/McpToolExposure.ts b/apps/server/src/mcp/McpToolExposure.ts
+index cb1ff850..9926c342 100644
+--- a/apps/server/src/mcp/McpToolExposure.ts
++++ b/apps/server/src/mcp/McpToolExposure.ts
+@@ -47,6 +47,7 @@ const score = (tool: ListedTool, terms: ReadonlyArray<string>) => {
+ export const make = (
+   tools: () => ReadonlyArray<ListedTool>,
+   announceListChanged: () => Effect.Effect<void>,
++  isToolVisible?: (toolName: string) => Effect.Effect<boolean>,
+ ) => {
+   const loaded = new Map<string, Set<string>>();
+   const load = (providerSessionId: string, names: ReadonlyArray<string>) => {
+@@ -65,8 +66,11 @@ export const make = (
+         .toLowerCase()
+         .split(/[^a-z0-9_]+/u)
+         .filter(Boolean);
+-      const found = tools()
+-        .filter((tool) => tool.name !== TOOL_SEARCH)
++      const candidates = tools().filter((tool) => tool.name !== TOOL_SEARCH);
++      const visible = isToolVisible
++        ? yield* Effect.filter(candidates, (tool) => isToolVisible(tool.name))
++        : candidates;
++      const found = visible
+         .map((tool) => ({ tool, score: score(tool, terms) }))
+         .filter((match) => match.score > 0)
+         .sort((a, b) => b.score - a.score)
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
 index decf57b5..c8cd834f 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts

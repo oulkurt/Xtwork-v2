@@ -960,6 +960,50 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     return (yield* getSquad(squadId))!;
   });
 
+  const cancelHandoffRowInTxn = Effect.fnUntraced(function* (
+    existing: SquadHandoffRecord,
+    cancelOutcome: string,
+    now: number,
+  ) {
+    const needsInterrupt = existing.state === "launching" || existing.state === "running";
+    let policyThreadId: string | null = null;
+    let policyRunId: string | null = null;
+    if (needsInterrupt && (!existing.targetThreadId || !existing.targetRunId)) {
+      const expectedCmdId = `squad-handoff:${existing.handoffId}:e${existing.leaseEpoch}`;
+      const [boundPolicy] = yield* sql<{
+        readonly threadId: string | null;
+        readonly runId: string | null;
+      }>`
+        SELECT thread_id AS "threadId", run_id AS "runId"
+        FROM xtwork_run_policies
+        WHERE command_id = ${expectedCmdId} AND run_id IS NOT NULL
+        LIMIT 1
+      `;
+      if (boundPolicy?.runId) {
+        policyThreadId = boundPolicy.threadId;
+        policyRunId = boundPolicy.runId;
+      }
+    }
+    const effectiveThreadId = existing.targetThreadId ?? policyThreadId;
+    const effectiveRunId = existing.targetRunId ?? policyRunId;
+    const hasDispatchedRun =
+      effectiveRunId !== null || (existing.state === "running" && effectiveThreadId !== null);
+    yield* sql`
+      UPDATE xtwork_squad_handoffs
+      SET state = 'cancelled',
+        approval_grant = CASE WHEN ${hasDispatchedRun ? 0 : 1} = 1 OR state IN ('pending_approval', 'queued', 'launching') THEN 'none' ELSE approval_grant END,
+        target_thread_id = CASE WHEN ${hasDispatchedRun ? 1 : 0} = 1 THEN COALESCE(target_thread_id, ${policyThreadId}) ELSE NULL END,
+        target_run_id = COALESCE(target_run_id, ${policyRunId}),
+        interrupt_thread_id = CASE WHEN ${needsInterrupt ? 1 : 0} = 1 THEN COALESCE(target_thread_id, interrupt_thread_id, ${policyThreadId}) ELSE interrupt_thread_id END,
+        lease_epoch = lease_epoch + 1,
+        lease_expires_at = NULL,
+        interrupt_pending = CASE WHEN ${needsInterrupt ? 1 : 0} = 1 AND COALESCE(target_thread_id, interrupt_thread_id, ${policyThreadId}) IS NOT NULL THEN 1 ELSE interrupt_pending END,
+        outcome = ${cancelOutcome},
+        updated_at = ${now}
+      WHERE handoff_id = ${existing.handoffId} AND state IN ('pending_approval', 'queued', 'launching', 'running')
+    `;
+  });
+
   const stopMember = Effect.fnUntraced(function* (input: {
     readonly squadId: string;
     readonly leaderId: string;
@@ -1018,20 +1062,9 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
             WHERE ${sql.in("id", inqIds)} AND status = 'pending'
           `;
         }
-        yield* sql`
-          UPDATE xtwork_squad_handoffs
-          SET state = 'cancelled',
-            approval_grant = CASE WHEN target_thread_id IS NULL OR target_run_id IS NULL THEN 'none' ELSE approval_grant END,
-            lease_epoch = lease_epoch + 1,
-            lease_expires_at = NULL,
-            interrupt_pending = CASE WHEN state IN ('launching', 'running') AND COALESCE(target_thread_id, interrupt_thread_id) IS NOT NULL THEN 1 ELSE interrupt_pending END,
-            outcome = ${cancelOutcome},
-            updated_at = ${now}
-          WHERE squad_id = ${input.squadId}
-            AND to_leader_id = ${input.leaderId}
-            AND squad_sequence <= ${nextSeq}
-            AND state IN ('pending_approval', 'queued', 'launching', 'running')
-        `;
+        for (const affected of affectedRows) {
+          yield* cancelHandoffRowInTxn(rowToHandoff(affected), cancelOutcome, now);
+        }
       }),
     );
 
@@ -1131,20 +1164,13 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
               WHERE ${sql.in("id", inqIds)} AND status = 'pending'
             `;
           }
-          yield* sql`
-            UPDATE xtwork_squad_handoffs
-            SET state = 'cancelled',
-              approval_grant = CASE WHEN target_thread_id IS NULL OR target_run_id IS NULL THEN 'none' ELSE approval_grant END,
-              lease_epoch = lease_epoch + 1,
-              lease_expires_at = NULL,
-              interrupt_pending = CASE WHEN state IN ('launching', 'running') AND COALESCE(target_thread_id, interrupt_thread_id) IS NOT NULL THEN 1 ELSE interrupt_pending END,
-              outcome = '关联事项已冻结，交接排队取消',
-              updated_at = ${now}
-            WHERE squad_id = ${input.squadId}
-              AND item_id = ${itemId}
-              ${input.leaderId ? sql`AND to_leader_id = ${input.leaderId}` : sql``}
-              AND state IN ('pending_approval', 'queued', 'launching', 'running')
-          `;
+          for (const affected of affectedRows) {
+            yield* cancelHandoffRowInTxn(
+              rowToHandoff(affected),
+              "关联事项已冻结，交接排队取消",
+              now,
+            );
+          }
         }
       }),
     );
@@ -1159,13 +1185,25 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     return squad.frozenItems.includes(itemId) || member.frozenItems.includes(itemId);
   };
 
-  const loadSnapshotMap = () =>
+  const loadSnapshotWithStatus = () =>
     deps.projection
       ? deps.projection.getAgentAwarenessSnapshot().pipe(
-          Effect.map((snap) => new Map(snap.threads.map((t) => [t.id as string, t]))),
-          Effect.orElseSucceed(() => new Map<string, AgentAwarenessThread>()),
+          Effect.map((snap) => ({
+            snapshotByThread: new Map(snap.threads.map((t) => [t.id as string, t])),
+            snapshotFailed: false,
+          })),
+          Effect.orElseSucceed(() => ({
+            snapshotByThread: new Map<string, AgentAwarenessThread>(),
+            snapshotFailed: true,
+          })),
         )
-      : Effect.succeed(new Map<string, AgentAwarenessThread>());
+      : Effect.succeed({
+          snapshotByThread: new Map<string, AgentAwarenessThread>(),
+          snapshotFailed: false,
+        });
+
+  const loadSnapshotMap = () =>
+    loadSnapshotWithStatus().pipe(Effect.map((res) => res.snapshotByThread));
 
   const resolveEffectiveHandoffProjectId = Effect.fnUntraced(function* (
     toLeader: LeaderRecord | undefined,
@@ -1176,7 +1214,6 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     }
     if (toLeader?.pinnedThreadId) {
       const pinnedId = ThreadId.make(toLeader.pinnedThreadId);
-      let resolvedNotFound = false;
       let transientError = false;
       if (typeof deps.orchestrator?.getThreadShell === "function") {
         const res = yield* deps.orchestrator.getThreadShell(pinnedId).pipe(Effect.result);
@@ -1184,10 +1221,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           if (res.success?.projectId) {
             return res.success.projectId as string;
           }
-          resolvedNotFound = true;
-        } else if (isThreadNotFoundError(res.failure)) {
-          resolvedNotFound = true;
-        } else {
+        } else if (!isThreadNotFoundError(res.failure)) {
           transientError = true;
         }
       }
@@ -1197,14 +1231,11 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
           if (res.success?.projectId) {
             return res.success.projectId as string;
           }
-          resolvedNotFound = true;
-        } else if (isThreadNotFoundError(res.failure)) {
-          resolvedNotFound = true;
-        } else {
+        } else if (!isThreadNotFoundError(res.failure)) {
           transientError = true;
         }
       }
-      if (transientError && !resolvedNotFound) {
+      if (transientError) {
         return yield* imError("暂时无法解析目标领航员主会话所属项目，请稍后重试。");
       }
     }
@@ -1621,7 +1652,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     return yield* Effect.gen(function* () {
       yield* slotArbiter.withReservationLock(
         Effect.gen(function* () {
-          const snapshotByThread = yield* loadSnapshotMap();
+          const { snapshotByThread, snapshotFailed } = yield* loadSnapshotWithStatus();
           const snapshotFetchedAt = Date.now();
           const activeRows = yield* sql<SquadHandoffRow>`
             SELECT handoff_id AS "handoffId", squad_id AS "squadId", squad_sequence AS "squadSequence",
@@ -1923,7 +1954,11 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
               nowMs,
               snapshotByThread,
               hasProjection: deps.projection !== undefined,
+              snapshotFailed,
             });
+            if (usage.hasUnresolvedLegacyProject) {
+              return;
+            }
             let activeGlobal = usage.activeGlobal;
             const activeByProject: Record<string, number> = { ...usage.activeByProject };
             const queuedRows = yield* sql<SquadHandoffRow>`
@@ -2034,7 +2069,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
 
       yield* Effect.forEach(
         reservedToLaunch,
-        (entry) => launchReservedHandoff(entry.handoff, entry.leaseEpoch, nowMs),
+        (entry) => launchReservedHandoff(entry.handoff, entry.leaseEpoch, nowMs).pipe(Effect.result),
         { concurrency: "unbounded" },
       );
 
@@ -2448,41 +2483,7 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
             WHERE id = ${existing.inquiryId} AND status = 'pending'
           `;
         }
-        const needsInterrupt = existing.state === "launching" || existing.state === "running";
-        let policyThreadId: string | null = null;
-        let policyRunId: string | null = null;
-        if (existing.state === "launching" && (!existing.targetThreadId || !existing.targetRunId)) {
-          const expectedCmdId = `squad-handoff:${existing.handoffId}:e${existing.leaseEpoch}`;
-          const [boundPolicy] = yield* sql<{
-            readonly threadId: string | null;
-            readonly runId: string | null;
-          }>`
-            SELECT thread_id AS "threadId", run_id AS "runId"
-            FROM xtwork_run_policies
-            WHERE command_id = ${expectedCmdId} AND run_id IS NOT NULL
-            LIMIT 1
-          `;
-          if (boundPolicy?.runId) {
-            policyThreadId = boundPolicy.threadId;
-            policyRunId = boundPolicy.runId;
-          }
-        }
-        const effectiveRunId = existing.targetRunId ?? policyRunId;
-        const hasDispatchedRun = effectiveRunId !== null;
-        yield* sql`
-          UPDATE xtwork_squad_handoffs
-          SET state = 'cancelled',
-            approval_grant = CASE WHEN ${hasDispatchedRun ? 0 : 1} = 1 OR state IN ('pending_approval', 'queued', 'launching') THEN 'none' ELSE approval_grant END,
-            target_thread_id = CASE WHEN ${hasDispatchedRun ? 1 : 0} = 1 THEN COALESCE(target_thread_id, ${policyThreadId}) ELSE NULL END,
-            target_run_id = COALESCE(target_run_id, ${policyRunId}),
-            interrupt_thread_id = CASE WHEN ${hasDispatchedRun ? 1 : 0} = 1 THEN COALESCE(target_thread_id, interrupt_thread_id, ${policyThreadId}) ELSE interrupt_thread_id END,
-            lease_epoch = lease_epoch + 1,
-            lease_expires_at = NULL,
-            interrupt_pending = CASE WHEN ${needsInterrupt ? 1 : 0} = 1 AND COALESCE(target_thread_id, interrupt_thread_id, ${policyThreadId}) IS NOT NULL THEN 1 ELSE interrupt_pending END,
-            outcome = ${msg},
-            updated_at = ${now}
-          WHERE handoff_id = ${existing.handoffId} AND state IN ('pending_approval', 'queued', 'launching', 'running')
-        `;
+        yield* cancelHandoffRowInTxn(existing, msg, now);
         return { found: true as const, alreadyTerminal: null };
       }),
     );
@@ -2501,47 +2502,53 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
 
   const archiveSquad = Effect.fnUntraced(function* (squadId: string) {
     yield* reconcileHandoffs(Date.now());
-    const squad = yield* getSquad(squadId);
-    if (!squad || squad.status === "archived") {
-      return yield* codedError("NOT_FOUND", "找不到对应的 Squad 小队。");
-    }
-    const active = yield* sql<{ readonly handoffId: string }>`
-      SELECT handoff_id AS "handoffId"
-      FROM xtwork_squad_handoffs
-      WHERE squad_id = ${squadId} AND (state IN ('launching', 'running') OR interrupt_pending = 1)
-    `;
-    if (active.length > 0) {
-      return yield* codedError(
-        "ACTIVE_HANDOFF",
-        `该 Squad 仍有 ${active.length} 个运行中交接任务，请先取消或等待完成后再归档。`,
-      );
-    }
     const now = Date.now();
-    const pendingInqRows = yield* sql<{ readonly inquiryId: string | null }>`
-      SELECT inquiry_id AS "inquiryId"
-      FROM xtwork_squad_handoffs
-      WHERE squad_id = ${squadId} AND state = 'pending_approval' AND inquiry_id IS NOT NULL
-    `;
-    const pendingInqIds = pendingInqRows
-      .map((row) => row.inquiryId)
-      .filter((id): id is string => Boolean(id));
-    if (pendingInqIds.length > 0) {
-      yield* sql`
-        UPDATE xtwork_navigator_inquiries
-        SET status = 'cancelled', updated_at = ${now}, decided_at = ${now}
-        WHERE ${sql.in("id", pendingInqIds)} AND status = 'pending'
-      `;
-    }
-    yield* sql`
-      UPDATE xtwork_squad_handoffs
-      SET state = 'cancelled',
-        approval_grant = CASE WHEN target_thread_id IS NULL OR target_run_id IS NULL THEN 'none' ELSE approval_grant END,
-        lease_expires_at = NULL,
-        outcome = 'Squad 归档自动取消排队交接',
-        updated_at = ${now}
-      WHERE squad_id = ${squadId} AND state IN ('pending_approval', 'queued')
-    `;
-    yield* sql`UPDATE xtwork_squads SET status = 'archived', updated_at = ${now} WHERE id = ${squadId}`;
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const [squadRow] = yield* sql<{ readonly id: string; readonly status: string }>`
+          SELECT id, status FROM xtwork_squads WHERE id = ${squadId} LIMIT 1
+        `;
+        if (!squadRow || squadRow.status === "archived") {
+          return yield* codedError("NOT_FOUND", "找不到对应的 Squad 小队。");
+        }
+        const active = yield* sql<{ readonly handoffId: string }>`
+          SELECT handoff_id AS "handoffId"
+          FROM xtwork_squad_handoffs
+          WHERE squad_id = ${squadId} AND (state IN ('launching', 'running') OR interrupt_pending = 1)
+        `;
+        if (active.length > 0) {
+          return yield* codedError(
+            "ACTIVE_HANDOFF",
+            `该 Squad 仍有 ${active.length} 个运行中交接任务，请先取消或等待完成后再归档。`,
+          );
+        }
+        const pendingInqRows = yield* sql<{ readonly inquiryId: string | null }>`
+          SELECT inquiry_id AS "inquiryId"
+          FROM xtwork_squad_handoffs
+          WHERE squad_id = ${squadId} AND state = 'pending_approval' AND inquiry_id IS NOT NULL
+        `;
+        const pendingInqIds = pendingInqRows
+          .map((row) => row.inquiryId)
+          .filter((id): id is string => Boolean(id));
+        if (pendingInqIds.length > 0) {
+          yield* sql`
+            UPDATE xtwork_navigator_inquiries
+            SET status = 'cancelled', updated_at = ${now}, decided_at = ${now}
+            WHERE ${sql.in("id", pendingInqIds)} AND status = 'pending'
+          `;
+        }
+        yield* sql`
+          UPDATE xtwork_squad_handoffs
+          SET state = 'cancelled',
+            approval_grant = CASE WHEN target_thread_id IS NULL OR target_run_id IS NULL THEN 'none' ELSE approval_grant END,
+            lease_expires_at = NULL,
+            outcome = 'Squad 归档自动取消排队交接',
+            updated_at = ${now}
+          WHERE squad_id = ${squadId} AND state IN ('pending_approval', 'queued')
+        `;
+        yield* sql`UPDATE xtwork_squads SET status = 'archived', updated_at = ${now} WHERE id = ${squadId}`;
+      }),
+    );
     return (yield* getSquad(squadId))!;
   });
 
@@ -2665,10 +2672,14 @@ export const makeSquadStore = Effect.fnUntraced(function* (deps: {
     }
     if (transientLookupFailed) continue;
     const toLdr = yield* deps.leaders.getLeader(missingRow.toLeaderId).pipe(Effect.orElseSucceed(() => undefined));
-    const backfilledProjectId =
-      missingRow.projectId ??
-      threadProjectId ??
-      (yield* resolveEffectiveHandoffProjectId(toLdr, null));
+    let backfilledProjectId: string | null = missingRow.projectId ?? threadProjectId;
+    if (!backfilledProjectId) {
+      const resolvedRes = yield* resolveEffectiveHandoffProjectId(toLdr, null).pipe(Effect.result);
+      if (resolvedRes._tag === "Failure") {
+        continue;
+      }
+      backfilledProjectId = resolvedRes.success;
+    }
     yield* sql`
       UPDATE xtwork_squad_handoffs
       SET effective_project_id = ${backfilledProjectId}

@@ -267,6 +267,7 @@ export class XtworkImMemory {
     const shortHash = snapshotHash.replace(/[^a-f0-9]/giu, "").slice(0, 12) || "snapshot";
     const note = `shared-${shortHash}.md`;
     const { primary, fallback } = await this.resolvePaths(targetScope, note, leaderId, true);
+    const prevPrimary = await this.readOptional(primary);
     await this.atomicWrite(primary, content);
     if (fallback) {
       try {
@@ -279,6 +280,17 @@ export class XtworkImMemory {
         }
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+          try {
+            if (prevPrimary !== undefined) {
+              await this.atomicWrite(primary, prevPrimary);
+            } else {
+              await rm(primary, { force: true });
+            }
+          } catch (rollbackError) {
+            const writeMsg = error instanceof Error ? error.message : String(error);
+            const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+            throw new Error(`Failed to update shared snapshot mirror (${writeMsg}) and failed to rollback primary (${rollbackMsg}).`);
+          }
           throw error;
         }
       }

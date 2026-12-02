@@ -72,6 +72,7 @@ import {
 import { buildOwnerNeedsYou, redactDiagnosticText } from "./XtworkLeaderAwareness.ts";
 import {
   XtworkNavigatorHome,
+  normalizeMemoryGuardPathKey,
   reconcilePendingRoleSync,
   setActiveNavigatorHomeContextHook,
   syncLeaderSoulFilesAndDb,
@@ -1066,11 +1067,13 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         home.readFile({ leaderId: defaultLeader.id, kind: "soul" }),
       ).pipe(Effect.orElseSucceed(() => ({ content: "", exists: true })));
       if (!existingSoul.exists) {
+        const seedSoul = defaultLeader.role || defaultTpl.soulMarkdown;
         yield* tryWork(() =>
-          home.writeStaticFile({
+          syncLeaderSoulFilesAndDb({
+            home,
+            leaders,
             leaderId: defaultLeader.id,
-            kind: "soul",
-            content: defaultLeader.role || defaultTpl.soulMarkdown,
+            content: seedSoul,
           }),
         ).pipe(Effect.ignore);
       }
@@ -2974,8 +2977,12 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           );
       }
       if (writing && itemId && itemAction === "update") {
-        if (typeof params.expectedVersion !== "number" || !Number.isFinite(params.expectedVersion)) {
-          return failure("更新事项必须提供有效的 expectedVersion。", 400);
+        if (
+          typeof params.expectedVersion !== "number" ||
+          !Number.isSafeInteger(params.expectedVersion) ||
+          params.expectedVersion < 1
+        ) {
+          return failure("更新事项必须提供有效的整数 expectedVersion。", 400);
         }
         const patchStatus =
           params.status !== undefined
@@ -3000,7 +3007,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         const outcome = yield* service.items.updateItem({
           itemId,
           leaderId,
-          expectedVersion: Math.round(params.expectedVersion),
+          expectedVersion: params.expectedVersion,
           patch: {
             ...(typeof params.title === "string" ? { title: params.title } : {}),
             ...(typeof params.description === "string" ? { description: params.description } : {}),
@@ -3023,7 +3030,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               : outcome.code === "version_conflict" ||
                   outcome.code === "owner_cancelled_locked" ||
                   outcome.code === "invalid_transition" ||
-                  outcome.code === "invalid_snooze"
+                  outcome.code === "invalid_snooze" ||
+                  outcome.code === "invalid_snooze_until"
                 ? 409
                 : 400;
           return failure(outcome.message, statusCode);
@@ -3033,16 +3041,17 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (writing && itemId && itemAction === "snooze") {
         if (
           typeof params.expectedVersion !== "number" ||
-          !Number.isFinite(params.expectedVersion) ||
+          !Number.isSafeInteger(params.expectedVersion) ||
+          params.expectedVersion < 1 ||
           typeof params.snoozedUntil !== "number" ||
           !Number.isFinite(params.snoozedUntil)
         ) {
-          return failure("延后事项需要提供 expectedVersion 与 snoozedUntil。", 400);
+          return failure("延后事项需要提供有效的整数 expectedVersion 与 snoozedUntil。", 400);
         }
         const outcome = yield* service.items.snoozeItem({
           itemId,
           leaderId,
-          expectedVersion: Math.round(params.expectedVersion),
+          expectedVersion: params.expectedVersion,
           snoozedUntil: Math.round(params.snoozedUntil),
           ...(typeof params.reason === "string"
             ? { reason: params.reason }
@@ -3058,7 +3067,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               : outcome.code === "version_conflict" ||
                   outcome.code === "owner_cancelled_locked" ||
                   outcome.code === "invalid_transition" ||
-                  outcome.code === "invalid_snooze"
+                  outcome.code === "invalid_snooze" ||
+                  outcome.code === "invalid_snooze_until"
                 ? 409
                 : 400;
           return failure(outcome.message, statusCode);
@@ -3673,13 +3683,14 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                     }
                     if (
                       typeof fields.expectedVersion !== "number" ||
-                      !Number.isFinite(fields.expectedVersion)
+                      !Number.isSafeInteger(fields.expectedVersion) ||
+                      fields.expectedVersion < 1
                     ) {
                       return yield* Effect.fail(
-                        routeFail(409, "更新事项提案缺少绑定版本号 expectedVersion，拒绝覆盖当前事项。"),
+                        routeFail(409, "更新事项提案缺少有效整数版本号 expectedVersion，拒绝覆盖当前事项。"),
                       );
                     }
-                    const expectedVersion = Math.round(fields.expectedVersion);
+                    const expectedVersion = fields.expectedVersion;
                     const outcome = yield* service.items
                       .updateItem({
                         itemId: targetItemId,
@@ -4054,7 +4065,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                       nextHeadings: writeRes.success.report.nextHeadings,
                       diffPreview: writeRes.success.report.diffPreview,
                     },
-                    idempotencyKey: `memory_guard:${leaderId}:${writeRes.success.relativePath}:${writeRes.success.report.previousSha256}:${writeRes.success.report.nextSha256}`,
+                    idempotencyKey: `memory_guard:${leaderId}:${normalizeMemoryGuardPathKey(writeRes.success.relativePath)}:${writeRes.success.report.previousSha256}:${writeRes.success.report.nextSha256}`,
                   })
                   .pipe(Effect.result);
                 if (inquiry._tag === "Failure") {

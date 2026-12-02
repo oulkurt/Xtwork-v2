@@ -559,7 +559,7 @@ index f387f481..66f9ad1b 100644
      .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
        turnItemTypes: ["user_input_request"],
 diff --git a/apps/server/src/mcp/toolkits/issues/handlers.ts b/apps/server/src/mcp/toolkits/issues/handlers.ts
-index 1b4235ec..0d58b3e1 100644
+index 1b4235ec..a7c6b96e 100644
 --- a/apps/server/src/mcp/toolkits/issues/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/issues/handlers.ts
 @@ -1,4 +1,5 @@
@@ -568,7 +568,7 @@ index 1b4235ec..0d58b3e1 100644
    threadIssueKeysEqual,
    type IssueDetail,
    type IssueRef,
-@@ -11,6 +12,13 @@ import * as Effect from "effect/Effect";
+@@ -11,6 +12,14 @@ import * as Effect from "effect/Effect";
  import * as Option from "effect/Option";
  
  import * as IssueService from "../../../issue/IssueService.ts";
@@ -577,12 +577,13 @@ index 1b4235ec..0d58b3e1 100644
 +  assertNavigatorThreadAccess,
 +  buildNavigatorCallerLineage,
 +  buildNavigatorTargetThread,
++  isNavigatorProjectAllowed,
 +  isScopedXtworkNavigatorCaller,
 +} from "../../../im/XtworkNavigatorScope.ts";
  import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
  import * as ThreadIssueService from "../../../orchestration-v2/ThreadIssueService.ts";
  import * as McpInvocationContext from "../../McpInvocationContext.ts";
-@@ -60,21 +68,27 @@ const make = Effect.gen(function* () {
+@@ -60,21 +69,27 @@ const make = Effect.gen(function* () {
    const issues = yield* IssueService.IssueService;
    const threadIssues = yield* ThreadIssueService.ThreadIssueService;
  
@@ -619,7 +620,7 @@ index 1b4235ec..0d58b3e1 100644
      const threadId = requested ?? scope.thread?.threadId;
      if (threadId === undefined) return yield* new IssueThreadRequiredError();
      const thread = yield* engine.getThreadShell(threadId).pipe(
-@@ -84,6 +98,11 @@ const make = Effect.gen(function* () {
+@@ -84,6 +99,11 @@ const make = Effect.gen(function* () {
      if (Option.isNone(thread) || thread.value.deletedAt !== null) {
        return yield* new IssueThreadNotFoundError({ threadId });
      }
@@ -631,7 +632,7 @@ index 1b4235ec..0d58b3e1 100644
      return thread.value;
    });
  
-@@ -91,10 +110,13 @@ const make = Effect.gen(function* () {
+@@ -91,10 +111,13 @@ const make = Effect.gen(function* () {
    const requireProjectScope = Effect.fn("IssuesToolkit.requireProjectScope")(function* (
      requested: ProjectId | undefined,
    ) {
@@ -648,7 +649,7 @@ index 1b4235ec..0d58b3e1 100644
      return yield* issues
        .projectScope(projectId)
        .pipe(Effect.mapError(() => new IssueProjectNotFoundError({ projectId })));
-@@ -108,16 +130,30 @@ const make = Effect.gen(function* () {
+@@ -108,16 +131,42 @@ const make = Effect.gen(function* () {
    const resolveTarget = Effect.fn("IssuesToolkit.resolveTarget")(function* (
      input: IssueTargetInput,
    ) {
@@ -677,12 +678,103 @@ index 1b4235ec..0d58b3e1 100644
      if (input.key === undefined) return yield* new IssueTargetIncompleteError();
 -    const scope = yield* requireProjectScope(input.projectId);
 +    const projectScope = yield* requireProjectScope(input.projectId);
++    if (
++      isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage) &&
++      projectScope.tracker === "linear"
++    ) {
++      const teamMatch = /^([A-Za-z][A-Za-z0-9_]*)-[1-9]\d*$/.exec(input.key.trim());
++      if (!teamMatch || teamMatch[1]!.toUpperCase() !== projectScope.scope.trim().toUpperCase()) {
++        return yield* new OrchestratorMcpFailure({
++          code: "capability_denied",
++          message: "Linear issue identifier is outside this Navigator's authorized team scope.",
++        });
++      }
++    }
      return {
 -      ...scope,
 +      ...projectScope,
        key: input.key,
        url: null,
        writable: true,
+@@ -143,7 +192,27 @@ const make = Effect.gen(function* () {
+   });
+ 
+-  const readIssue = (target: ResolvedTarget) =>
+-    target.issue === undefined ? issues.detail(refOf(target)) : Effect.succeed(target.issue);
++  const readIssue = Effect.fnUntraced(
++    function* (target: ResolvedTarget) {
++      const detail =
++        target.issue === undefined ? yield* issues.detail(refOf(target)) : target.issue;
++      const { scope, callerLineage } = yield* callerContext();
++      if (
++        isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage) &&
++        target.tracker === "linear"
++      ) {
++        const displayMatch = /^([A-Za-z][A-Za-z0-9_]*)-[1-9]\d*$/.exec(detail.displayKey.trim());
++        if (
++          displayMatch &&
++          displayMatch[1]!.toUpperCase() !== target.scope.trim().toUpperCase()
++        ) {
++          return yield* new OrchestratorMcpFailure({
++            code: "capability_denied",
++            message: "Linear issue belongs to a team outside this Navigator's authorized scope.",
++          });
++        }
++      }
++      return detail;
++    });
+ 
+   /** A link needs the issue's URL, which a key-only reference does not carry; one read fills it. */
+   const linkFailure = <E>(cause: Cause.Cause<E>) =>
+@@ -302,7 +371,47 @@ const make = Effect.gen(function* () {
+       }),
+     ),
+     list_thread_issues: McpToolAccess.reads((input) =>
+-      requireThread(input.threadId).pipe(Effect.map(listThreadIssues)),
++      Effect.gen(function* () {
++        const thread = yield* requireThread(input.threadId);
++        const { scope, callerLineage } = yield* callerContext();
++        if (!isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage)) {
++          return listThreadIssues(thread);
++        }
++        const scopeByProject = new Map<
++          string,
++          { readonly tracker: string; readonly host: string; readonly scope: string } | null
++        >();
++        const allowedLinks: Array<NonNullable<OrchestrationV2ThreadShell["issues"]>[number]> = [];
++        for (const link of thread.issues ?? []) {
++          if (!isNavigatorProjectAllowed(scope.thread?.threadId, link.projectId, callerLineage)) {
++            continue;
++          }
++          const cacheKey = link.projectId as string;
++          let bound = scopeByProject.get(cacheKey);
++          if (bound === undefined) {
++            const resolvedScope = yield* issues
++              .projectScope(link.projectId)
++              .pipe(Effect.orElseSucceed(() => null));
++            bound = resolvedScope
++              ? {
++                  tracker: resolvedScope.tracker,
++                  host: resolvedScope.host.toLowerCase(),
++                  scope: resolvedScope.scope.toLowerCase(),
++                }
++              : null;
++            scopeByProject.set(cacheKey, bound);
++          }
++          if (
++            bound !== null &&
++            bound.tracker === link.tracker &&
++            bound.host === link.host.toLowerCase() &&
++            bound.scope === link.scope.toLowerCase()
++          ) {
++            allowedLinks.push(link);
++          }
++        }
++        return listThreadIssues({ issues: allowedLinks });
++      }),
+     ),
+   } satisfies McpToolAccess.Handlers<typeof IssuesToolkit.tools>;
+ });
 diff --git a/apps/server/src/mcp/toolkits/project/handlers.ts b/apps/server/src/mcp/toolkits/project/handlers.ts
 index 86e3350b..6156ef72 100644
 --- a/apps/server/src/mcp/toolkits/project/handlers.ts
@@ -854,7 +946,7 @@ index 86e3350b..6156ef72 100644
          // Agents' MCP calls have their own long budget, and an aborted call interrupts git.
          return yield* repositories.cloneRepository(input, { timeoutMs: null }).pipe(
 diff --git a/apps/server/src/mcp/toolkits/pullRequests/handlers.ts b/apps/server/src/mcp/toolkits/pullRequests/handlers.ts
-index 884dd09a..1a0a9ab3 100644
+index 884dd09a..56f83040 100644
 --- a/apps/server/src/mcp/toolkits/pullRequests/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/pullRequests/handlers.ts
 @@ -1,5 +1,6 @@
@@ -980,7 +1072,7 @@ index 884dd09a..1a0a9ab3 100644
      return yield* watches.setWatching({ threadId, target: input, watching }).pipe(
        Effect.catchTags({
          PullRequestWatchThreadNotFoundError: (error) =>
-@@ -215,47 +291,81 @@ const make = Effect.gen(function* () {
+@@ -215,47 +291,79 @@ const make = Effect.gen(function* () {
  
    const locateAll = Effect.fn("PullRequestsToolkit.locateAll")(function* (
      targets: ReadonlyArray<Omit<PullRequestTargetInput, "threadId">>,
@@ -1041,9 +1133,9 @@ index 884dd09a..1a0a9ab3 100644
 -            failure: error.message,
 +        Effect.flatMap((target) =>
 +          Effect.gen(function* () {
-+            const rawMatchedProject = projectForPullRequest(known, target, fallbackProject);
 +            const allowedProject = projectForPullRequest(allowedKnown, target, fallbackProject);
-+            if (scoped) {
++            if (scoped && allowedProject === undefined) {
++              const rawMatchedProject = projectForPullRequest(known, target, fallbackProject);
 +              if (
 +                rawMatchedProject !== undefined &&
 +                !isNavigatorProjectAllowed(
@@ -1058,13 +1150,11 @@ index 884dd09a..1a0a9ab3 100644
 +                  callerLineage,
 +                );
 +              }
-+              if (allowedProject === undefined) {
-+                return yield* new OrchestratorMcpFailure({
-+                  code: "capability_denied",
-+                  message:
-+                    "Pull request repository is outside this Navigator's authorized local projects.",
-+                });
-+              }
++              return yield* new OrchestratorMcpFailure({
++                code: "capability_denied",
++                message:
++                  "Pull request repository is outside this Navigator's authorized local projects.",
++              });
 +            }
 +            return {
 +              input,
@@ -1089,7 +1179,7 @@ index 884dd09a..1a0a9ab3 100644
        ),
      );
    });
-@@ -287,6 +397,18 @@ const make = Effect.gen(function* () {
+@@ -287,6 +395,18 @@ const make = Effect.gen(function* () {
              : {};
          const project = yield* projectOf(thread, PullRequestLinkFailedError);
          const target = yield* resolveTarget(input, project);
@@ -1108,7 +1198,7 @@ index 884dd09a..1a0a9ab3 100644
          const existing = threadPullRequestsOf(thread).find((link) =>
            threadPullRequestKeysEqual(link, target),
          );
-@@ -322,6 +444,23 @@ const make = Effect.gen(function* () {
+@@ -322,6 +442,23 @@ const make = Effect.gen(function* () {
            else if (!targets.some((seen) => threadPullRequestKeysEqual(seen, target.value)))
              targets.push(target.value);
          }
@@ -1132,6 +1222,89 @@ index 884dd09a..1a0a9ab3 100644
          const links = threadPullRequestsOf(thread);
          const isLinked = (target: ResolvedTarget) =>
            links.some(
+@@ -365,6 +502,22 @@ const make = Effect.gen(function* () {
+         const thread = yield* requireThread(PullRequestUnlinkFailedError, input.threadId);
+         const project = yield* projectOf(thread, PullRequestUnlinkFailedError);
+         const target = yield* resolveTarget(input, project);
++        const { scope: unlinkScope, callerLineage: unlinkCallerLineage } = yield* callerContext();
++        if (
++          isScopedXtworkNavigatorCaller(unlinkScope.thread?.threadId, unlinkCallerLineage) &&
++          (hasActiveXtworkPolicyHook() ||
++            isExplicitlyScopedXtworkCaller(unlinkScope.thread?.threadId, unlinkCallerLineage))
++        ) {
++          const [located] = yield* locateAll([{ url: target.url }], thread.projectId);
++          if (located === undefined || located.target === null || located.project === undefined) {
++            return yield* new OrchestratorMcpFailure({
++              code: "capability_denied",
++              message:
++                located?.failure ??
++                "Pull request repository is outside this Navigator's authorized local projects.",
++            });
++          }
++        }
+         if (
+           !threadPullRequestsOf(thread).some(
+             (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, target),
+@@ -401,7 +554,23 @@ const make = Effect.gen(function* () {
+     unlink_pull_requests: writesThread((input) =>
+       Effect.gen(function* () {
+         const thread = yield* requireThread(PullRequestUnlinkFailedError, input.threadId);
+-        const visible = visibleThreadPullRequests(threadPullRequestsOf(thread));
++        const { scope: unlinkScope, callerLineage: unlinkCallerLineage } = yield* callerContext();
++        const scoped =
++          isScopedXtworkNavigatorCaller(unlinkScope.thread?.threadId, unlinkCallerLineage) &&
++          (hasActiveXtworkPolicyHook() ||
++            isExplicitlyScopedXtworkCaller(unlinkScope.thread?.threadId, unlinkCallerLineage));
++        let visible = visibleThreadPullRequests(threadPullRequestsOf(thread));
++        if (scoped) {
++          const known = yield* projects
++            .listShells()
++            .pipe(Effect.mapError((cause) => new PullRequestUnlinkFailedError({ cause })));
++          const allowedKnown = known.filter((proj) =>
++            isNavigatorProjectAllowed(unlinkScope.thread?.threadId, proj.id, unlinkCallerLineage),
++          );
++          visible = visible.filter(
++            (link) => projectForPullRequest(allowedKnown, link, undefined) !== undefined,
++          );
++        }
+         const matching = visible.flatMap((link) => {
+           const state = link.snapshot?.state;
+           return state !== undefined && input.states.includes(state)
+@@ -435,9 +604,31 @@ const make = Effect.gen(function* () {
+       }),
+     ),
+     list_thread_pull_requests: McpToolAccess.reads((input) =>
+-      requireThread(PullRequestListFailedError, input.threadId).pipe(
+-        Effect.map((thread) => listThreadPullRequests(thread, input.cursor, input.states)),
+-      ),
++      Effect.gen(function* () {
++        const thread = yield* requireThread(PullRequestListFailedError, input.threadId);
++        const { scope: listScope, callerLineage: listCallerLineage } = yield* callerContext();
++        const scoped =
++          isScopedXtworkNavigatorCaller(listScope.thread?.threadId, listCallerLineage) &&
++          (hasActiveXtworkPolicyHook() ||
++            isExplicitlyScopedXtworkCaller(listScope.thread?.threadId, listCallerLineage));
++        if (!scoped) {
++          return listThreadPullRequests(thread, input.cursor, input.states);
++        }
++        const known = yield* projects
++          .listShells()
++          .pipe(Effect.mapError((cause) => new PullRequestListFailedError({ cause })));
++        const allowedKnown = known.filter((proj) =>
++          isNavigatorProjectAllowed(listScope.thread?.threadId, proj.id, listCallerLineage),
++        );
++        const filteredLinks = threadPullRequestsOf(thread).filter(
++          (link) => projectForPullRequest(allowedKnown, link, undefined) !== undefined,
++        );
++        return listThreadPullRequests(
++          { ...thread, pullRequests: filteredLinks },
++          input.cursor,
++          input.states,
++        );
++      }),
+     ),
+     watch_pull_request: writesThread((input) => setWatching(input, true)),
+     unwatch_pull_request: writesThread((input) => setWatching(input, false)),
 diff --git a/apps/server/src/mcp/toolkits/thread/handlers.ts b/apps/server/src/mcp/toolkits/thread/handlers.ts
 index 97217463..f14e2c2e 100644
 --- a/apps/server/src/mcp/toolkits/thread/handlers.ts
@@ -1266,25 +1439,47 @@ index 69f59598..50e9710c 100644
                  input.commandId,
                  stored.event.threadId,
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index c5369faf..dce11dad 100644
+index c5369faf..7a3a0994 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
 @@ -1,5 +1,6 @@
 -import { ImDispatchAuthority, localForkThreadId } from "../im/XtworkImSecurity.ts";
 -import { hasPersistedXtworkRunPolicy, isProtectedXtworkThread } from "../im/XtworkImService.ts";
 +import { ImDispatchAuthority, isNavigatorScopedThread, localForkThreadId } from "../im/XtworkImSecurity.ts";
-+import { hasPersistedXtworkRunPolicy, isProtectedXtworkThread, persistXtworkDesktopRunPolicy, resolveXtworkRunTriggerOrigin } from "../im/XtworkImService.ts";
-+import { deriveDesktopNavigatorTriggerOrigin } from "../im/XtworkNavigatorScope.ts";
++import { hasActiveXtworkPolicyHook, hasPersistedXtworkRunPolicy, isProtectedXtworkThread, persistXtworkDesktopRunPolicy, resolveXtworkRunTriggerOrigin } from "../im/XtworkImService.ts";
++import { buildNavigatorCallerLineage, deriveDesktopNavigatorTriggerOrigin, isScopedXtworkNavigatorCaller } from "../im/XtworkNavigatorScope.ts";
  import type {
    OrchestrationV2ThreadLinkMetadata,
    GuestShareId,
-@@ -3968,6 +3969,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -1533,6 +1534,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+   const projects = yield* ProjectStore.ProjectStoreV2;
+   const projectionStore = yield* ProjectionStoreV2;
+   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
++  const isScopedNavigatorThreadForPolicy = Effect.fnUntraced(
++    function* (targetThreadId: ThreadId) {
++      if (isNavigatorScopedThread(targetThreadId)) return true;
++      if (!hasActiveXtworkPolicyHook()) return false;
++      const lineage = yield* buildNavigatorCallerLineage(
++        (id) => projectionStore.getThreadShell(id),
++        targetThreadId,
++        undefined,
++      ).pipe(
++        Effect.orElseSucceed(() => ({
++          ancestorThreadIds: ["__unresolved_ancestor__"],
++        })),
++      );
++      return isScopedXtworkNavigatorCaller(targetThreadId, lineage);
++    });
+   const nextTurnItemOrdinal = (
+     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
+       Partial<Pick<OrchestrationV2ThreadProjection, "turnItems">>,
+@@ -3968,6 +3984,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
            ? { section: sections[index] }
            : {}),
        }));
 +      if (
 +        !isProtectedXtworkThread(command.threadId) &&
-+        isNavigatorScopedThread(command.threadId)
++        (yield* isScopedNavigatorThreadForPolicy(command.threadId))
 +      ) {
 +        yield* persistXtworkDesktopRunPolicy({
 +          commandId: command.commandId,
@@ -1304,14 +1499,14 @@ index c5369faf..dce11dad 100644
        yield* dispatchMessage(
          {
            type: "message.dispatch",
-@@ -7478,6 +7498,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -7478,6 +7513,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              payload: { ...sourcePlan, status: "completed" },
            });
  
 +    if (
 +      !isProtectedXtworkThread(command.threadId) &&
-+      isNavigatorScopedThread(command.threadId) &&
-+      (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
++      (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") &&
++      (yield* isScopedNavigatorThreadForPolicy(command.threadId))
 +    ) {
 +      const incomingOrigin = deriveDesktopNavigatorTriggerOrigin(command) ?? "auto";
 +      const targetRunOrigin =
@@ -1323,11 +1518,14 @@ index c5369faf..dce11dad 100644
      let steerWhenReadyRunId: RunId | undefined;
      if (dispatchMode.type === "steer_active") {
        const targetRunId = dispatchMode.targetRunId;
-@@ -11428,6 +11460,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -11428,6 +11475,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          cause: "Automatic completion deliveries cannot be promoted to Steer.",
        });
      }
-+    if (isProtectedXtworkThread(command.threadId) || isNavigatorScopedThread(command.threadId)) {
++    if (
++      isProtectedXtworkThread(command.threadId) ||
++      (yield* isScopedNavigatorThreadForPolicy(command.threadId))
++    ) {
 +      const queuedOrigin = resolveXtworkRunTriggerOrigin(command.threadId, queuedRun.id) ?? "auto";
 +      const targetOrigin =
 +        resolveXtworkRunTriggerOrigin(command.threadId, command.targetRunId) ?? "auto";
@@ -1342,15 +1540,15 @@ index c5369faf..dce11dad 100644
  
      const now = yield* DateTime.now;
      const emitEvent = emit(events, command);
-@@ -15864,6 +15908,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15864,6 +15926,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        });
      }
      if (!isProtectedXtworkThread(threadId) || (yield* ImDispatchAuthority)) {
 +      if (
 +        !isProtectedXtworkThread(threadId) &&
 +        threadId !== undefined &&
-+        isNavigatorScopedThread(threadId) &&
-+        !hasPersistedXtworkRunPolicy({ commandId: command.commandId })
++        !hasPersistedXtworkRunPolicy({ commandId: command.commandId }) &&
++        (yield* isScopedNavigatorThreadForPolicy(threadId))
 +      ) {
 +        const existingReceipt = yield* commandReceipts
 +          .getByCommandId(command.commandId)
@@ -1991,6 +2189,34 @@ index 3ad48b26..6c487864 100644
        picks: false,
      });
      const messageHits = matches
+diff --git a/packages/issue-tracker-linear/src/server/LinearIssueTracker.ts b/packages/issue-tracker-linear/src/server/LinearIssueTracker.ts
+index 885b016b..60fc5636 100644
+--- a/packages/issue-tracker-linear/src/server/LinearIssueTracker.ts
++++ b/packages/issue-tracker-linear/src/server/LinearIssueTracker.ts
+@@ -498,6 +498,13 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
+         ]);
+         const viewer = me?.id ?? null;
+         if (issue === null) return yield* notFound("getIssue");
++        const expectedTeam = input.scope.trim().toUpperCase();
++        if (expectedTeam.length > 0 && issue.team.key.toUpperCase() !== expectedTeam) {
++          return yield* failed(
++            "getIssue",
++            `${issue.identifier} belongs to Linear team ${issue.team.key}, not ${expectedTeam}.`,
++          );
++        }
+         return {
+           ...toSummary(issue, issue.comments.nodes.length),
+           body: issue.description ?? "",
+@@ -515,6 +522,9 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
+       }),
+ 
+       getComments: Effect.fn("LinearIssueTracker.getComments")(function* (input) {
++        if (input.scope.trim().length > 0) {
++          yield* requireTeamIssue("getComments", input);
++        }
+         const identifier = yield* requireIdentifier("getComments", input.key);
+         const [page, viewer] = yield* Effect.all([
+           linear.getComments({ identifier, first: COMMENTS_PAGE, after: input.cursor }),
 diff --git a/packages/provider-core/src/server/mcpSession.ts b/packages/provider-core/src/server/mcpSession.ts
 index 963e641c..3ddf3148 100644
 --- a/packages/provider-core/src/server/mcpSession.ts

@@ -539,7 +539,11 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
           input.patch.status !== undefined ? sanitizeItemStatus(input.patch.status) : currentStatus;
         const nextSnoozedUntil =
           nextStatus === "snoozed"
-            ? (input.patch.snoozedUntil ?? (current.snoozedUntil !== null ? Number(current.snoozedUntil) : null))
+            ? input.patch.snoozedUntil !== undefined
+              ? input.patch.snoozedUntil
+              : current.snoozedUntil !== null
+                ? Number(current.snoozedUntil)
+                : null
             : null;
         const transition = validateItemTransition({
           currentStatus,
@@ -833,14 +837,22 @@ export const makeNavigatorItemsStore = Effect.fnUntraced(function* () {
     });
   });
 
-  const wakeDueSnoozedItems = Effect.fnUntraced(function* (nowMs = Date.now()) {
-    const dueRows = yield* sql<{ readonly id: string; readonly leaderId: string; readonly version: number }>`
-      SELECT id, leader_id AS "leaderId", version
-      FROM xtwork_items
-      WHERE status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ${nowMs}
-      ORDER BY snoozed_until ASC
-      LIMIT 50
-    `;
+  const wakeDueSnoozedItems = Effect.fnUntraced(function* (nowMs = Date.now(), leaderId?: string) {
+    const dueRows = yield* (leaderId
+      ? sql<{ readonly id: string; readonly leaderId: string; readonly version: number }>`
+          SELECT id, leader_id AS "leaderId", version
+          FROM xtwork_items
+          WHERE leader_id = ${leaderId} AND status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ${nowMs}
+          ORDER BY snoozed_until ASC
+          LIMIT 50
+        `
+      : sql<{ readonly id: string; readonly leaderId: string; readonly version: number }>`
+          SELECT id, leader_id AS "leaderId", version
+          FROM xtwork_items
+          WHERE status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ${nowMs}
+          ORDER BY snoozed_until ASC
+          LIMIT 50
+        `);
     const woken: NavigatorItemRecord[] = [];
     for (const row of dueRows) {
       const outcome = yield* updateItem({

@@ -57,6 +57,7 @@ import {
   XtworkNavigatorHome,
   evaluateMemoryDegradation,
   loadNavigatorHomeContextHook,
+  normalizeMemoryGuardPathKey,
   reconcilePendingRoleSync,
   setActiveNavigatorHomeContextHook,
   sha256Hex,
@@ -3285,6 +3286,280 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       );
     } finally {
       await rm(r7Dir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-8 Slice 2 gaps: >64 KiB legacy ROLE migration & rollback without losing journal, >4 MiB role sync journal recovery, dual-file DB convergence, preserving unreadable/unparseable mirror journals, writeSharedSnapshot mirror rollback, explicit null snoozedUntil rejection, strict integer HTTP expectedVersion, and case-normalized memory_guard keys", async () => {
+    const r8Dir = await mkdtemp(join(tmpdir(), "xtwork-r8-s2-"));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const home = new XtworkNavigatorHome(r8Dir);
+          const imMem = new XtworkImMemory(r8Dir);
+
+          const lBig = yield* leaders.createLeader({
+            id: "leader-r8-big",
+            name: "Big Role Leader",
+            awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+            capabilityTier: "propose",
+          });
+          const bigLeaderDir = join(r8Dir, "leaders", lBig.id);
+          yield* Effect.promise(() => mkdir(bigLeaderDir, { recursive: true }));
+          const role80k = "R".repeat(80_000);
+          yield* Effect.promise(() => writeFile(join(bigLeaderDir, "ROLE.md"), role80k, "utf8"));
+          yield* Effect.promise(() => writeFile(join(bigLeaderDir, "CREW.md"), "# Crew OK", "utf8"));
+          const crewRead = yield* Effect.promise(() => home.readFile({ leaderId: lBig.id, kind: "crew" }));
+          expect(crewRead.content).toBe("# Crew OK");
+          expect(yield* Effect.promise(() => readFile(join(bigLeaderDir, "SOUL.md"), "utf8"))).toBe(role80k);
+
+          const failingLeaders: Pick<typeof leaders, "updateLeader"> = {
+            updateLeader: () =>
+              Effect.fail(imError("simulated db failure")) as unknown as ReturnType<typeof leaders.updateLeader>,
+          };
+          const failedSync = yield* Effect.promise(() =>
+            syncLeaderSoulFilesAndDb({
+              home,
+              leaders: failingLeaders,
+              leaderId: lBig.id,
+              content: "# Smaller Next Role",
+            }),
+          );
+          expect(failedSync.ok).toBe(false);
+          expect(yield* Effect.promise(() => readFile(join(bigLeaderDir, "SOUL.md"), "utf8"))).toBe(role80k);
+          expect(yield* Effect.promise(() => readFile(join(bigLeaderDir, "ROLE.md"), "utf8"))).toBe(role80k);
+
+          const lockedDirLeaders: Pick<typeof leaders, "updateLeader"> = {
+            updateLeader: () =>
+              Effect.promise(() => chmod(bigLeaderDir, 0o500)).pipe(
+                Effect.flatMap(() => Effect.fail(imError("simulated db failure with locked rollback"))),
+              ) as unknown as ReturnType<typeof leaders.updateLeader>,
+          };
+          try {
+            const failedRollbackSync = yield* Effect.promise(() =>
+              syncLeaderSoulFilesAndDb({
+                home,
+                leaders: lockedDirLeaders,
+                leaderId: lBig.id,
+                content: "# Uncommitted While Locked",
+              }),
+            );
+            expect(failedRollbackSync.ok).toBe(false);
+            if (!failedRollbackSync.ok) {
+              expect(failedRollbackSync.message).toContain("rollback failed");
+            }
+            expect(
+              (yield* Effect.promise(() => lstat(join(bigLeaderDir, ".xtwork-role-sync.json")))).isFile(),
+            ).toBe(true);
+          } finally {
+            yield* Effect.promise(() => chmod(bigLeaderDir, 0o700));
+            yield* Effect.promise(() => rm(join(bigLeaderDir, ".xtwork-role-sync.json"), { force: true }));
+          }
+
+          const lJournal = yield* leaders.createLeader({
+            id: "leader-r8-journal",
+            name: "Large Journal Leader",
+            awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+            capabilityTier: "propose",
+          });
+          const largeOld = "A".repeat(2_200_000);
+          yield* leaders.updateLeader(lJournal.id, { role: largeOld });
+          const journalDir = yield* Effect.promise(() =>
+            home.ensureLeaderHome(lJournal.id, { skipLegacyMigration: true, skipMirrorReconcile: true }),
+          );
+          yield* Effect.promise(() => writeFile(join(journalDir, "SOUL.md"), "# Uncommitted", "utf8"));
+          yield* Effect.promise(() => writeFile(join(journalDir, "ROLE.md"), "# Uncommitted", "utf8"));
+          yield* Effect.promise(() =>
+            writeFile(
+              join(journalDir, ".xtwork-role-sync.json"),
+              JSON.stringify({
+                leaderId: lJournal.id,
+                nextRole: "# Uncommitted",
+                prevSoulExists: true,
+                prevSoulContent: largeOld,
+                prevRoleExists: true,
+                prevRoleContent: largeOld,
+              }),
+              "utf8",
+            ),
+          );
+          const recLarge = yield* Effect.promise(() =>
+            reconcilePendingRoleSync({ home, leaders, leaderId: lJournal.id }),
+          );
+          expect(recLarge.reconciled).toBe(true);
+          expect((yield* Effect.promise(() => readFile(join(journalDir, "SOUL.md"), "utf8"))).length).toBe(
+            2_200_000,
+          );
+
+          yield* leaders.updateLeader(lJournal.id, { role: "# Authoritative DB" });
+          yield* Effect.promise(() => writeFile(join(journalDir, "SOUL.md"), "# Stale Half", "utf8"));
+          yield* Effect.promise(() => writeFile(join(journalDir, "ROLE.md"), "# Authoritative DB", "utf8"));
+          yield* Effect.promise(() =>
+            writeFile(
+              join(journalDir, ".xtwork-role-sync.json"),
+              JSON.stringify({
+                leaderId: lJournal.id,
+                nextRole: "# Failed Next",
+                prevSoulExists: true,
+                prevSoulContent: "# Stale Half",
+                prevRoleExists: true,
+                prevRoleContent: "# Authoritative DB",
+              }),
+              "utf8",
+            ),
+          );
+          const recMismatch = yield* Effect.promise(() =>
+            reconcilePendingRoleSync({ home, leaders, leaderId: lJournal.id }),
+          );
+          expect(recMismatch.reconciled).toBe(true);
+          expect(yield* Effect.promise(() => readFile(join(journalDir, "SOUL.md"), "utf8"))).toBe(
+            "# Authoritative DB",
+          );
+          expect(yield* Effect.promise(() => readFile(join(journalDir, "ROLE.md"), "utf8"))).toBe(
+            "# Authoritative DB",
+          );
+
+          const privMemDir = join(journalDir, "private", "memory");
+          const privNotesDir = join(journalDir, "private", "notes");
+          yield* Effect.promise(() => mkdir(privMemDir, { recursive: true }));
+          yield* Effect.promise(() => mkdir(privNotesDir, { recursive: true }));
+          const primaryNote = join(privMemDir, "keep.md");
+          const mirrorNote = join(privNotesDir, "keep.md");
+          yield* Effect.promise(() => writeFile(primaryNote, "New Primary", "utf8"));
+          yield* Effect.promise(() => writeFile(mirrorNote, "Old Mirror", "utf8"));
+          const syncName = `.xtwork-sync-${sha256Hex(
+            process.platform === "darwin" || process.platform === "win32"
+              ? primaryNote.toLowerCase()
+              : primaryNote,
+          ).slice(0, 16)}.json`;
+          const syncFile = join(privMemDir, syncName);
+          yield* Effect.promise(() =>
+            writeFile(
+              syncFile,
+              JSON.stringify({
+                target: primaryNote,
+                fallbackTarget: mirrorNote,
+                nextSha256: sha256Hex("New Primary"),
+              }),
+              "utf8",
+            ),
+          );
+          yield* Effect.promise(() => chmod(syncFile, 0o000));
+          try {
+            yield* Effect.promise(() => home.reconcilePendingMirrorSyncs(lJournal.id));
+            const stillThere = yield* Effect.promise(() => lstat(syncFile));
+            expect(stillThere.isFile()).toBe(true);
+          } finally {
+            yield* Effect.promise(() => chmod(syncFile, 0o600));
+          }
+          yield* Effect.promise(() => home.reconcilePendingMirrorSyncs(lJournal.id));
+          expect(yield* Effect.promise(() => readFile(mirrorNote, "utf8"))).toBe("New Primary");
+
+          const corruptSync = join(privMemDir, syncName);
+          yield* Effect.promise(() => writeFile(corruptSync, "{broken-json", "utf8"));
+          yield* Effect.promise(() =>
+            home.restoreMemoryFiles({
+              leaderId: lJournal.id,
+              scope: "private",
+              note: "keep.md",
+              expectedNextSha256: sha256Hex("Other"),
+              primaryExists: true,
+              primaryContent: "Other",
+              fallbackExists: true,
+              fallbackContent: "Other",
+            }),
+          );
+          expect((yield* Effect.promise(() => lstat(corruptSync))).isFile()).toBe(true);
+          yield* Effect.promise(() => rm(corruptSync, { force: true }));
+
+          const grpNotesDir = join(r8Dir, "leaders", lJournal.id, "groups", "grp-r8-snap", "notes");
+          yield* Effect.promise(() => mkdir(grpNotesDir, { recursive: true }));
+          const snapHash = "abcdef1234567890";
+          const snapMirror = join(grpNotesDir, "shared-abcdef123456.md");
+          yield* Effect.promise(() => writeFile(snapMirror, "Old Mirror", "utf8"));
+          yield* Effect.promise(() => chmod(grpNotesDir, 0o500));
+          try {
+            const snapFail = yield* Effect.tryPromise(() =>
+              imMem.writeSharedSnapshot("group:grp-r8-snap", snapHash, "S".repeat(100_000), lJournal.id),
+            ).pipe(Effect.result);
+            expect(snapFail._tag).toBe("Failure");
+            const readAfterRollback = yield* Effect.promise(() =>
+              imMem.read("group:grp-r8-snap", "shared-abcdef123456.md", lJournal.id),
+            );
+            expect(readAfterRollback).toBe("Old Mirror");
+          } finally {
+            yield* Effect.promise(() => chmod(grpNotesDir, 0o700));
+          }
+
+          const createdItem = yield* items.createItem({
+            leaderId: lJournal.id,
+            title: "Snooze Null Check",
+            doneMeans: "Clear check",
+            status: "snoozed",
+            snoozedUntil: Date.now() + 60_000,
+          });
+          const clearNullRes = yield* items.updateItem({
+            itemId: createdItem.item.id,
+            leaderId: lJournal.id,
+            expectedVersion: createdItem.item.version,
+            patch: { snoozedUntil: null },
+            actorKind: "owner",
+          });
+          expect(clearNullRes.ok).toBe(false);
+          if (!clearNullRes.ok) {
+            expect(clearNullRes.code).toBe("invalid_snooze_until");
+          }
+
+          if (process.platform === "darwin" || process.platform === "win32") {
+            expect(normalizeMemoryGuardPathKey("private/memory/Work.md")).toBe(
+              normalizeMemoryGuardPathKey("private/memory/work.md"),
+            );
+          }
+
+          const imAppLayer = Layer.mergeAll(xtworkImRoute, HttpPlatform.layer, Etag.layerWeak).pipe(
+            Layer.provideMerge(
+              Layer.succeed(XtworkIm, {
+                leaders,
+                items,
+                inquiries,
+                home,
+                memory: imMem,
+              } as never),
+            ),
+            Layer.provideMerge(makeDesktopAuthLayer()),
+            Layer.provideMerge(NodeServices.layer),
+          );
+          const imHttpLayer = HttpRouter.toWebHandler(imAppLayer as never);
+          try {
+            const fracUpdate = yield* Effect.promise(() =>
+              imHttpLayer.handler(
+                new Request(`http://localhost/api/xtwork/im/leaders/${lJournal.id}/items/${createdItem.item.id}/update`, {
+                  method: "POST",
+                  headers: { Authorization: "Bearer test-token", "content-type": "application/json" },
+                  body: JSON.stringify({ expectedVersion: 1.2, title: "Fractional" }),
+                }),
+              ),
+            );
+            expect(fracUpdate.status).toBe(400);
+            const fracSnooze = yield* Effect.promise(() =>
+              imHttpLayer.handler(
+                new Request(`http://localhost/api/xtwork/im/leaders/${lJournal.id}/items/${createdItem.item.id}/snooze`, {
+                  method: "POST",
+                  headers: { Authorization: "Bearer test-token", "content-type": "application/json" },
+                  body: JSON.stringify({ expectedVersion: 1.6, snoozedUntil: Date.now() + 120_000 }),
+                }),
+              ),
+            );
+            expect(fracSnooze.status).toBe(400);
+          } finally {
+            yield* Effect.promise(() => imHttpLayer.dispose());
+          }
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(r8Dir, { recursive: true, force: true });
     }
   });
 });

@@ -48,6 +48,7 @@ export interface CombinedSlotUsage {
   readonly queuedCrewCount: number;
   readonly queuedHandoffCount: number;
   readonly queuedCount: number;
+  readonly hasUnresolvedLegacyProject?: boolean;
 }
 
 export const ACTIVE_SNAPSHOT_PHASES = new Set([
@@ -280,12 +281,14 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
     readonly nowMs: number;
     readonly snapshotByThread: ReadonlyMap<string, AgentAwarenessThread>;
     readonly hasProjection: boolean;
+    readonly snapshotFailed?: boolean;
   }): Effect.fn.Return<CombinedSlotUsage, never> {
     const activeByProject: Record<string, number> = {};
     const activeCrewIds: string[] = [];
     const activeHandoffIds: string[] = [];
     let queuedCrewCount = 0;
     let queuedHandoffCount = 0;
+    let hasUnresolvedLegacyProject = false;
 
     const hasCrewTable = yield* tableExists("xtwork_crew_runs").pipe(Effect.orElseSucceed(() => false));
     if (hasCrewTable) {
@@ -420,6 +423,9 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
           activeFromSnapshot
         ) {
           activeHandoffIds.push(row.handoffId);
+          if (!row.projectId && !snap?.projectId && input.snapshotFailed) {
+            hasUnresolvedLegacyProject = true;
+          }
           const effectiveProjectId =
             row.projectId || (snap?.projectId ? String(snap.projectId) : "proj-scratch");
           activeByProject[effectiveProjectId] = (activeByProject[effectiveProjectId] ?? 0) + 1;
@@ -437,6 +443,7 @@ export const makeSlotArbiter = Effect.fnUntraced(function* (options?: {
       queuedCrewCount,
       queuedHandoffCount,
       queuedCount: queuedCrewCount + queuedHandoffCount,
+      hasUnresolvedLegacyProject,
     };
   });
 
