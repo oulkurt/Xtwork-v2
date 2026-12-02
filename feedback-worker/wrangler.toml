@@ -1,0 +1,18 @@
+name = "xtwork-feedback-worker"
+main = "src/worker.ts"
+compatibility_date = "2025-11-01"
+
+[vars]
+GITHUB_OWNER = "oulkurt"
+GITHUB_REPO = "Xtwork-v2-feedback"
+PUBLIC_BASE_URL = "https://feedback.skykale.cn"
+MAINTAINER_LOGINS = "oulkurt"
+BOARD_CACHE_TTL_SECONDS = "60"
+
+[[kv_namespaces]]
+binding = "FEEDBACK_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[[r2_buckets]]
+binding = "FEEDBACK_R2"
+bucket_name = "xtwork-feedback"

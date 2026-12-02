@@ -1,0 +1,73 @@
+# Xtwork Feedback Worker
+
+Cloudflare Worker proxy for the Xtwork in-app feedback board. GitHub Issues stores public feedback tickets, KV caches board snapshots, rate-limit windows, and signoff state, and R2 stores public screenshots and private diagnostic bundles in separate prefixes.
+
+## Architecture and storage boundaries
+
+- GitHub Issues (`GITHUB_OWNER/GITHUB_REPO`) stores feedback tickets, replies, maintainer notes, signoff markers, and release changelogs.
+- KV (`FEEDBACK_KV`) caches board snapshots (`board:v1:<owner>/<repo>`), GitHub App installation tokens, sliding-window rate limits (`rl:v1:*`), and immediate signoff records (`signoff:<number>`).
+- R2 (`FEEDBACK_R2`) stores public screenshots under `media/<key>` and private session diagnostic bundles under `private-diagnostics/<diagnosticId>.json.gz`.
+- `GET /media/:key` accepts only keys matching `/^[a-zA-Z0-9_-]{8,64}\.(png|jpg|jpeg|webp|gif)$/` and reads only from `media/`. No HTTP endpoint reads `private-diagnostics/`.
+
+## Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/v1/health` | Service and binding readiness status |
+| `GET` | `/v1/feedback` | Cached board snapshot with per-caller `isMine` matching (`?refresh=1` forces sync) |
+| `GET` | `/v1/feedback/:number` | Single feedback item with full replies |
+| `POST` | `/v1/feedback` | Validate payload, upload images to `media/`, create GitHub Issue, invalidate cache |
+| `POST` | `/v1/feedback/:number/replies` | Post attributed reply comment on GitHub Issue and invalidate cache |
+| `POST` | `/v1/feedback/:number/signoff` | Verify ticket creator ownership and `resolved` status, persist KV + GitHub signoff |
+| `POST` | `/v1/diagnostics` | Validate gzip bundle (`<= 8 MiB`), store under `private-diagnostics/`, return `diagnosticId` |
+| `GET` | `/media/:key` | Serve validated image object from `media/` with `nosniff` and immutable caching |
+| `POST` | `/v1/webhooks/github` | Verify `X-Hub-Signature-256` HMAC and invalidate board cache |
+
+## Rate limits
+
+All write endpoints use per-hour sliding windows keyed by client IP and hashed `X-Xtwork-Install-Id`:
+
+- `POST /v1/feedback`: 8/hour
+- `POST /v1/feedback/:number/replies`: 20/hour
+- `POST /v1/feedback/:number/signoff`: 20/hour
+- `POST /v1/diagnostics`: 10/hour
+
+## Setup and deployment
+
+1. Create the KV namespace and R2 bucket, then update `wrangler.toml` with the KV namespace ID and bucket name.
+2. Add the 30-day R2 lifecycle expiration rule for private diagnostics:
+
+```bash
+wrangler r2 bucket lifecycle add xtwork-feedback \
+  --name expire-private-diagnostics \
+  --prefix private-diagnostics/ \
+  --expire-days 30
+```
+
+3. Configure secrets with `wrangler secret put`:
+
+- GitHub App auth (recommended): `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY` (PKCS#8 PEM)
+- Or PAT fallback: `GITHUB_TOKEN`
+- Webhook signature secret: `GITHUB_WEBHOOK_SECRET`
+- Install ID hash salt: `INSTALL_ID_SALT`
+
+4. Configure a GitHub repository webhook pointing to `https://feedback.skykale.cn/v1/webhooks/github` with content type `application/json`, secret matching `GITHUB_WEBHOOK_SECRET`, and events `issues`, `issue_comment`, and `release`.
+
+5. Run checks and deploy:
+
+```bash
+npm install
+npm run typecheck
+npm test
+npm run deploy
+```
+
+## Maintainer diagnostic download
+
+Download and inspect a private diagnostic bundle locally using the existing R2 credentials (`R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`):
+
+```bash
+node scripts/fetch-diag.mjs diag_0123456789abcdef01234567
+node scripts/fetch-diag.mjs diag_0123456789abcdef01234567 --out /tmp/diag-case
+node scripts/fetch-diag.mjs diag_0123456789abcdef01234567 --summary
+```
