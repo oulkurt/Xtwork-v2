@@ -2243,3 +2243,349 @@ it("preserves edits typed into MEMORY.md while a save is in flight, updates base
   expect(memoryWrites[1]?.expectedSha256).toBe("sha-v2");
   expect(memoryWrites[1]?.content).toBe("# Memory V3 Typed While Saving");
 }, 20_000);
+
+it("closes Round-7 UI gaps: ignores stale delayed /home read after SOUL save, preserves MEMORY typed during Reload Latest, and displays empty-string clears & dispatch_crew prompt in offer cards", async () => {
+  stubDesktopBridge();
+  const threadId = "xtwork-leader-r7-ui";
+  let serverSoul = "# Old SOUL";
+  let serverSoulSha = "soul-old";
+  let serverMemory = "# Memory Remote V2";
+  let serverMemorySha = "mem-sha-v2";
+  let homeCallCount = 0;
+  let releaseDelayedHome: (() => void) | undefined;
+  let releaseReloadHome: (() => void) | undefined;
+  let delayedHomeEnteredResolve: (() => void) | undefined;
+  const delayedHomeEntered = new Promise<void>((resolve) => {
+    delayedHomeEnteredResolve = resolve;
+  });
+  let reloadHomeEnteredResolve: (() => void) | undefined;
+  const reloadHomeEntered = new Promise<void>((resolve) => {
+    reloadHomeEnteredResolve = resolve;
+  });
+  let delayNextHomeRead = false;
+  let delayReloadRead = false;
+  const soulWrites: string[] = [];
+  const memoryWrites: Array<{ readonly content: string; readonly expectedSha256?: string }> = [];
+
+  const r7Leader: LeaderOverview["leader"] = {
+    id: "leader-r7",
+    name: "R7 Navigator",
+    avatar: "航",
+    role: serverSoul,
+    status: "active",
+    pinnedThreadId: threadId,
+    awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+    dispatchProjectIds: ["proj-1"],
+    capabilityTier: "scoped_dispatch",
+    pluginToolPolicy: { mode: "inherit" },
+    ownerDmDesktopGrants: [],
+    imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  const inquiriesList: NavigatorInquiryRecord[] = [
+    {
+      id: "inq-r7-clear",
+      leaderId: "leader-r7",
+      threadId,
+      runId: null,
+      kind: "offer",
+      title: "Clear description offer",
+      summary: "Clear description",
+      status: "pending",
+      payloadHash: "hash-r7-clear",
+      itemId: "item-r7-1",
+      payload: {
+        actionType: "update_item",
+        rationale: "Clear stale description",
+        fields: {
+          itemId: "item-r7-1",
+          description: "",
+          expectedVersion: 2,
+        },
+      },
+      result: null,
+      idempotencyKey: null,
+      createdAt: 1,
+      updatedAt: 1,
+      decidedAt: null,
+    },
+    {
+      id: "inq-r7-crew-prompt",
+      leaderId: "leader-r7",
+      threadId,
+      runId: null,
+      kind: "offer",
+      title: "Dispatch crew prompt offer",
+      summary: "Run migration",
+      status: "pending",
+      payloadHash: "hash-r7-crew",
+      itemId: null,
+      payload: {
+        actionType: "dispatch_crew",
+        rationale: "Execute carefully",
+        fields: {
+          projectId: "proj-1",
+          title: "Fix pipeline",
+          prompt: "Inspect CI logs and patch failing step",
+        },
+      },
+      result: null,
+      idempotencyKey: null,
+      createdAt: 2,
+      updatedAt: 2,
+      decidedAt: null,
+    },
+  ];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const fullUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(fullUrl, "http://localhost");
+      const path = url.pathname.replace(/^\/api\/xtwork\/im\//, "");
+      const body =
+        typeof init?.body === "string" && init.body.length > 0
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+      if (path === "navigator/catalog") return json(sampleCatalog);
+      if (path === "leaders") {
+        return json({
+          leaders: [
+            {
+              leader: { ...r7Leader, role: serverSoul },
+              bindings: [],
+              connections: [],
+              needsYouCount: inquiriesList.length,
+              runningCount: 0,
+              pendingApprovalCount: 0,
+              pausedPendingCount: 0,
+              pendingInquiryCount: inquiriesList.length,
+            },
+          ],
+        });
+      }
+      if (path === "leaders/leader-r7/overview") {
+        return json({
+          leader: { ...r7Leader, role: serverSoul },
+          bindings: [],
+          connections: [],
+          pausedPending: [],
+          needsYou: {
+            snapshotSequence: 1,
+            needsYouCount: inquiriesList.length,
+            runningCount: 0,
+            completedCount: 0,
+            failedCount: 0,
+            pendingApprovalCount: 0,
+            threads: [],
+          },
+          approvals: [],
+          pluginApprovals: [],
+          inquiries: inquiriesList,
+          crewBudget: {
+            activeGlobal: 0,
+            maxGlobal: 2,
+            maxPerProject: 1,
+            activeByProject: {},
+            activeCrewIds: [],
+            queuedCount: 0,
+          },
+          patrolsSummary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 },
+        });
+      }
+      if (path.startsWith("leaders/leader-r7/inquiries")) {
+        return json({ inquiries: inquiriesList });
+      }
+      if (path.startsWith("leaders/leader-r7/items")) {
+        return json({
+          items: [],
+          summary: {
+            openCount: 0,
+            inProgressCount: 0,
+            waitingUserCount: 0,
+            snoozedCount: 0,
+            doneCount: 0,
+            cancelledCount: 0,
+            owedMailCount: 0,
+          },
+        });
+      }
+      if (path === "leaders/leader-r7/crews") {
+        return json({
+          crews: [],
+          budget: {
+            activeGlobal: 0,
+            maxGlobal: 2,
+            maxPerProject: 1,
+            activeByProject: {},
+            activeCrewIds: [],
+            queuedCount: 0,
+          },
+        });
+      }
+      if (path === "leaders/leader-r7/patrols") {
+        return json({
+          patrols: [],
+          runsByPatrolId: {},
+          summary: { totalCount: 0, enabledCount: 0, lastOutcome: null, tokensAvoidedTotal: 0 },
+        });
+      }
+      if (path.startsWith("squads")) {
+        return json({
+          squads: [],
+          budget: {
+            activeGlobal: 0,
+            maxGlobal: 2,
+            maxPerProject: 1,
+            activeByProject: {},
+            activeCrewIds: [],
+            queuedCount: 0,
+          },
+        });
+      }
+      if (path === "leaders/leader-r7/home") {
+        homeCallCount += 1;
+        if (delayNextHomeRead) {
+          delayNextHomeRead = false;
+          const staleSoul = serverSoul;
+          const staleSoulSha = serverSoulSha;
+          delayedHomeEnteredResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseDelayedHome = resolve;
+          });
+          return json({
+            home: {
+              leaderId: "leader-r7",
+              rootDir: "/tmp/leaders/leader-r7",
+              navigatorManifest: "# NAV",
+              soul: staleSoul,
+              soulSha256: staleSoulSha,
+              crew: "# CREW",
+              crewSha256: "crew-1",
+              privateMemory: serverMemory,
+              privateMemorySha256: serverMemorySha,
+              privateNotes: [],
+              groupScopes: [],
+              skills: [],
+            },
+          });
+        }
+        if (delayReloadRead) {
+          delayReloadRead = false;
+          reloadHomeEnteredResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseReloadHome = resolve;
+          });
+        }
+        return json({
+          home: {
+            leaderId: "leader-r7",
+            rootDir: "/tmp/leaders/leader-r7",
+            navigatorManifest: "# NAV",
+            soul: serverSoul,
+            soulSha256: serverSoulSha,
+            crew: "# CREW",
+            crewSha256: "crew-1",
+            privateMemory: serverMemory,
+            privateMemorySha256: serverMemorySha,
+            privateNotes: [],
+            groupScopes: [],
+            skills: [],
+          },
+        });
+      }
+      if (path === "leaders/leader-r7/home/write") {
+        if (body?.kind === "soul") {
+          serverSoul = String(body.content ?? "");
+          serverSoulSha = `soul-${soulWrites.length + 1}`;
+          soulWrites.push(serverSoul);
+          return json({ status: "written", sha256: serverSoulSha });
+        }
+        if (body?.kind === "memory") {
+          const content = String(body.content ?? "");
+          const expectedSha256 = typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined;
+          memoryWrites.push({ content, expectedSha256 });
+          if (expectedSha256 !== serverMemorySha) {
+            return json({ error: "409 conflict" }, 409);
+          }
+          serverMemory = content;
+          serverMemorySha = "mem-sha-v3";
+          return json({ status: "written", sha256: serverMemorySha });
+        }
+      }
+      return json({});
+    }),
+  );
+
+  await page.viewport(900, 640);
+  await using _screen = await render(
+    <LeaderSupervisoryBar
+      threadId={threadId}
+      environmentId={EnvironmentId.make("local")}
+      availableProjects={[{ id: "proj-1", title: "Core App" }]}
+    />,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByRole("button", { name: "Needs You (2)" })).toBeVisible();
+  await page.getByRole("button", { name: "Needs You (2)" }).click();
+  await expect
+    .element(page.getByTestId("navigator-offer-details-inq-r7-clear"))
+    .toHaveTextContent("action=update_item · item=item-r7-1 · description=(清空) · expectedVersion=2");
+  await expect
+    .element(page.getByTestId("navigator-offer-details-inq-r7-crew-prompt"))
+    .toHaveTextContent(
+      "action=dispatch_crew · project=proj-1 · title=Fix pipeline · prompt=Inspect CI logs and patch failing step",
+    );
+  await page.getByRole("button", { name: "Needs You (2)" }).click();
+
+  await page.getByTestId("leader-workbench-button").click();
+  await page.getByTestId("workbench-tab-home").click();
+  const soulInput = page.getByTestId("workbench-home-soul-input");
+  await expect.element(soulInput).toHaveValue("# Old SOUL");
+
+  await page.getByTestId("workbench-tab-items").click();
+  delayNextHomeRead = true;
+  await page.getByRole("checkbox", { name: "显示已完结" }).click();
+  await delayedHomeEntered;
+
+  await page.getByTestId("workbench-tab-home").click();
+  await soulInput.fill("# Fresh Saved SOUL");
+  await page.getByTestId("workbench-home-save-soul").click();
+  await vi.waitFor(() => {
+    expect(soulWrites).toEqual(["# Fresh Saved SOUL"]);
+  });
+
+  releaseDelayedHome?.();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await expect.element(soulInput).toHaveValue("# Fresh Saved SOUL");
+
+  const memInput = page.getByTestId("workbench-home-memory-input");
+  await expect.element(memInput).toHaveValue("# Memory Remote V2");
+  serverMemory = "# Remote V2 Changed On Server";
+  serverMemorySha = "mem-sha-v2-server";
+  await memInput.fill("# Local Conflicting Memory");
+  await page.getByTestId("workbench-home-save-memory").click();
+  await expect.element(page.getByTestId("workbench-home-conflict-banner")).toBeVisible();
+
+  delayReloadRead = true;
+  await page.getByTestId("workbench-home-reload-btn").click();
+  await reloadHomeEntered;
+  await memInput.fill("# Typed While Reloading");
+  releaseReloadHome?.();
+
+  await expect.element(page.getByTestId("workbench-home-conflict-banner")).not.toBeInTheDocument();
+  await expect.element(memInput).toHaveValue("# Typed While Reloading");
+  await page.getByTestId("workbench-home-save-memory").click();
+  await vi.waitFor(() => {
+    expect(memoryWrites.length).toBe(2);
+  });
+  expect(memoryWrites[1]?.expectedSha256).toBe("mem-sha-v2-server");
+  expect(memoryWrites[1]?.content).toBe("# Typed While Reloading");
+  expect(homeCallCount).toBeGreaterThanOrEqual(3);
+}, 20_000);

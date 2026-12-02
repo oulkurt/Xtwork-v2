@@ -1,10 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
-import { access, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { DEFAULT_LEADER_ID, scopedNoSymlinkPath, type CompanionScope, type MemoryScope } from "./XtworkImSecurity.ts";
 
 export const MAX_COMPANION_FILE_BYTES = 65_536;
+const MAX_READ_COMPANION_BYTES = 4 * 1024 * 1024;
 
 export function memoryScope(value: unknown): MemoryScope {
   if (value === "role" || value === "private") return value;
@@ -173,16 +175,25 @@ export class XtworkImMemory {
   }
 
   private async readOptional(path: string): Promise<string | undefined> {
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      const stat = await lstat(path);
-      if (stat.isSymbolicLink()) {
-        throw new Error("Path is outside the allowed directory.");
-      }
+      handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      const stat = await handle.stat();
       if (!stat.isFile()) return undefined;
-      return (await readFile(path, "utf8")).slice(0, MAX_COMPANION_FILE_BYTES);
+      if (stat.size > MAX_READ_COMPANION_BYTES) {
+        throw new Error("Companion file exceeds maximum readable size.");
+      }
+      return await handle.readFile({ encoding: "utf8" });
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+      if (error instanceof Error && "code" in error) {
+        if (error.code === "ENOENT") return undefined;
+        if (error.code === "ELOOP") {
+          throw new Error("Path is outside the allowed directory.");
+        }
+      }
       throw error;
+    } finally {
+      await handle?.close().catch(() => undefined);
     }
   }
 
@@ -250,9 +261,28 @@ export class XtworkImMemory {
     if (!targetScope.startsWith("group:")) {
       throw new Error("Shared snapshots must target a group scope.");
     }
+    if (Buffer.byteLength(content, "utf8") > MAX_READ_COMPANION_BYTES) {
+      throw new Error("Shared snapshot exceeds maximum size.");
+    }
     const shortHash = snapshotHash.replace(/[^a-f0-9]/giu, "").slice(0, 12) || "snapshot";
     const note = `shared-${shortHash}.md`;
-    await this.write(targetScope, content, note, leaderId);
+    const { primary, fallback } = await this.resolvePaths(targetScope, note, leaderId, true);
+    await this.atomicWrite(primary, content);
+    if (fallback) {
+      try {
+        const stat = await lstat(fallback);
+        if (stat.isSymbolicLink()) {
+          throw new Error("Path is outside the allowed directory.");
+        }
+        if (stat.isFile()) {
+          await this.atomicWrite(fallback, content);
+        }
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+          throw error;
+        }
+      }
+    }
     return note;
   }
 }

@@ -551,6 +551,9 @@ export function evaluateThreadAccess(input: {
       }
       return { allowed: true };
     }
+    if (target.isLeaderDesktop && targetLeaderId !== callerLeaderId) {
+      return { allowed: false, reason: "Owner DM cannot access another Leader's or unresolved desktop thread." };
+    }
     const sanitizedPolicy = imPolicy ? sanitizeImDelegationPolicy(imPolicy) : undefined;
     if (sanitizedPolicy?.ownerDm.delegationMode === "deny") {
       return { allowed: false, reason: "Owner DM cross-thread access is disabled by this Navigator's policy." };

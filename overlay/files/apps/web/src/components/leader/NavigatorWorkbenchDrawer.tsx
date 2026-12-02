@@ -112,6 +112,7 @@ export function NavigatorWorkbenchDrawer({
     crew: "",
     memory: "",
   });
+  const homeLoadSeqRef = useRef(0);
 
   const [squads, setSquads] = useState<readonly SquadRecord[]>([]);
   const [squadBudget, setSquadBudget] = useState<CrewSlotBudgetView | null>(null);
@@ -137,6 +138,7 @@ export function NavigatorWorkbenchDrawer({
   >({});
 
   useEffect(() => {
+    homeLoadSeqRef.current += 1;
     dirtyHomeRef.current = { soul: false, crew: false, memory: false };
     draftValuesRef.current = { soul: "", crew: "", memory: "" };
     draftBaseShaRef.current = { soul: "", crew: "", memory: "" };
@@ -147,6 +149,7 @@ export function NavigatorWorkbenchDrawer({
   const loadAll = useCallback(
     async (silent = false, options?: { readonly syncMemoryBaseSha?: boolean }) => {
       if (!open) return;
+      const homeSeq = ++homeLoadSeqRef.current;
       if (!silent) {
         setLoading(true);
         setError("");
@@ -180,7 +183,7 @@ export function NavigatorWorkbenchDrawer({
         setSquads(Array.isArray(squadsRes.squads) ? squadsRes.squads : []);
         setSquadBudget(squadsRes.budget ?? crewsRes.budget ?? null);
         setAllLeaders(Array.isArray(leadersRes.leaders) ? leadersRes.leaders : []);
-        if (homeRes.home) {
+        if (homeRes.home && homeLoadSeqRef.current === homeSeq) {
           setHomeSnapshot(homeRes.home);
           if (!dirtyHomeRef.current.soul) {
             draftBaseShaRef.current.soul = homeRes.home.soulSha256;
@@ -348,6 +351,8 @@ export function NavigatorWorkbenchDrawer({
   }
 
   async function handleReloadMemoryConflict() {
+    const reloadSeq = ++homeLoadSeqRef.current;
+    const draftBeforeReload = draftValuesRef.current.memory;
     setBusy(true);
     setError("");
     try {
@@ -357,12 +362,18 @@ export function NavigatorWorkbenchDrawer({
       if (!homeRes.home) {
         throw new Error(isEn ? "Failed to reload MEMORY.md." : "重新加载 MEMORY.md 失败。");
       }
-      setHomeSnapshot(homeRes.home);
-      draftBaseShaRef.current.memory = homeRes.home.privateMemorySha256;
-      draftValuesRef.current.memory = homeRes.home.privateMemory;
-      setDraftMemory(homeRes.home.privateMemory);
-      dirtyHomeRef.current.memory = false;
-      setHomeConflict(false);
+      if (homeLoadSeqRef.current === reloadSeq) {
+        setHomeSnapshot(homeRes.home);
+        draftBaseShaRef.current.memory = homeRes.home.privateMemorySha256;
+        if (draftValuesRef.current.memory === draftBeforeReload) {
+          draftValuesRef.current.memory = homeRes.home.privateMemory;
+          setDraftMemory(homeRes.home.privateMemory);
+          dirtyHomeRef.current.memory = false;
+        } else {
+          dirtyHomeRef.current.memory = true;
+        }
+        setHomeConflict(false);
+      }
     } catch (cause) {
       setError(
         cause instanceof Error
@@ -416,6 +427,7 @@ export function NavigatorWorkbenchDrawer({
     content: string,
     expectedSha256?: string,
   ) {
+    homeLoadSeqRef.current += 1;
     setBusy(true);
     setError("");
     setNotice("");
@@ -436,13 +448,14 @@ export function NavigatorWorkbenchDrawer({
             : {}),
         },
       );
+      homeLoadSeqRef.current += 1;
       if (draftValuesRef.current[kind] === content) {
         dirtyHomeRef.current = { ...dirtyHomeRef.current, [kind]: false };
       }
+      if (typeof savedRes?.sha256 === "string" && savedRes.sha256.length > 0) {
+        draftBaseShaRef.current[kind] = savedRes.sha256;
+      }
       if (kind === "memory") {
-        if (typeof savedRes?.sha256 === "string" && savedRes.sha256.length > 0) {
-          draftBaseShaRef.current.memory = savedRes.sha256;
-        }
         setHomeConflict(false);
       }
       setNotice(isEn ? `Saved ${kind} file.` : "档案已保存。");

@@ -30,7 +30,7 @@ import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import { ProjectionStoreV2, type AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import { makeCrewScheduler } from "./XtworkCrewScheduler.ts";
-import { imError } from "./XtworkImSecurity.ts";
+import { desktopContext, imError } from "./XtworkImSecurity.ts";
 import {
   bindXtworkRunPolicyInTxn,
   hasActiveLaunchCommitGuard,
@@ -3157,6 +3157,325 @@ describe("ADR-014 v2.1 Slice 4: Orthogonal Squad Routing Layer", () => {
         `;
         expect(clearedRow?.interruptPending).toBe(0);
         expect((yield* squads.getActiveSlotUsage(Date.now())).activeCount).toBe(0);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("closes Round-7 Slice 4 gaps: atomic EventSink running commit & run_policies recovery/cancel, concurrent batch launch without starving sibling, transient getThreadShell rejection, and transactional archive recheck during requestHandoff", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        const items = yield* makeNavigatorItemsStore();
+        const inquiries = yield* makeNavigatorInquiriesStore();
+        const hub = yield* leaders.createLeader({
+          id: "leader-r7-sq-hub",
+          name: "Hub R7",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r7-a", "proj-r7-b"] },
+          dispatchProjectIds: ["proj-r7-a", "proj-r7-b"],
+          capabilityTier: "scoped_dispatch",
+        });
+        const peerA = yield* leaders.createLeader({
+          id: "leader-r7-sq-pa",
+          name: "Peer A R7",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r7-a"] },
+          dispatchProjectIds: ["proj-r7-a"],
+          capabilityTier: "propose",
+        });
+        const peerB = yield* leaders.createLeader({
+          id: "leader-r7-sq-pb",
+          name: "Peer B R7",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r7-b"] },
+          dispatchProjectIds: ["proj-r7-b"],
+          capabilityTier: "propose",
+        });
+        yield* leaders.updateLeader(hub.id, { pinnedThreadId: "xtwork-leader-r7-sq-hub" });
+        yield* leaders.updateLeader(peerA.id, { pinnedThreadId: "xtwork-leader-r7-sq-pa" });
+        yield* leaders.updateLeader(peerB.id, { pinnedThreadId: "xtwork-leader-r7-sq-pb" });
+        const runChild = Effect.runPromiseWith(yield* Effect.context<never>());
+        setActiveXtworkPolicyHook({
+          isProtectedThread: () => false,
+          getProtectedContext: () => undefined,
+          resolveProviderPolicy: () => ({
+            protected: false,
+            policyDigest: null,
+            failClosed: false,
+            policyChanged: false,
+          }),
+          hasPersistedRunPolicy: () => false,
+          bindRunPolicyInTxn: (cmdId, tid, rid) =>
+            leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+          publishBoundRunPolicySync: () => {},
+          recordNativeThreadPolicy: () => Effect.void,
+          findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+          findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+          getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+          resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+        });
+
+        try {
+          const runsByThread = new Map<string, Array<{ id: string; status: string; userMessageId: string }>>();
+          let transientShellError = false;
+          let holdFirstDispatch: Deferred.Deferred<void> | null = null;
+          let firstDispatchBound: Deferred.Deferred<void> | null = null;
+          let secondDispatchDone: Deferred.Deferred<void> | null = null;
+          let onProjectList: (() => Promise<void>) | null = null;
+
+          const orchestratorMock = {
+            getThreadShell: (tid: ThreadId) =>
+              transientShellError
+                ? Effect.fail(imError("temporary sqlite busy"))
+                : Effect.succeed({
+                    id: tid,
+                    projectId: (tid as string).includes("pb")
+                      ? ProjectId.make("proj-r7-b")
+                      : ProjectId.make("proj-r7-a"),
+                    deletedAt: null,
+                  }),
+            getThreadRecords: (tid: ThreadId) =>
+              Effect.succeed({ runs: runsByThread.get(tid as string) ?? [] }),
+            dispatch: (cmd: {
+              readonly type: string;
+              readonly commandId: string;
+              readonly threadId: string;
+              readonly messageId?: string;
+            }) =>
+              Effect.gen(function* () {
+                if (cmd.type === "message.dispatch" || cmd.type === "thread.create") {
+                  const runId = `run-${cmd.commandId}`;
+                  if (hasActiveLaunchCommitGuard(cmd.commandId)) {
+                    yield* bindXtworkRunPolicyInTxn(cmd.commandId, cmd.threadId, runId);
+                  }
+                  const list = runsByThread.get(cmd.threadId) ?? [];
+                  list.push({ id: runId, status: "starting", userMessageId: cmd.messageId ?? "" });
+                  runsByThread.set(cmd.threadId, list);
+                  if (cmd.threadId === "xtwork-leader-r7-sq-pa" && firstDispatchBound && holdFirstDispatch) {
+                    yield* Deferred.succeed(firstDispatchBound, undefined);
+                    yield* Deferred.await(holdFirstDispatch);
+                  }
+                  if (cmd.threadId === "xtwork-leader-r7-sq-pb" && secondDispatchDone) {
+                    yield* Deferred.succeed(secondDispatchDone, undefined);
+                  }
+                  return {
+                    storedEvents: [
+                      {
+                        event: {
+                          type: "run.created" as const,
+                          threadId: cmd.threadId,
+                          payload: { id: runId },
+                        },
+                      },
+                    ],
+                  };
+                }
+                if (cmd.type === "run.interrupt") {
+                  const list = runsByThread.get(cmd.threadId) ?? [];
+                  runsByThread.set(
+                    cmd.threadId,
+                    list.map((r) => ({ ...r, status: "interrupted" })),
+                  );
+                }
+                return { storedEvents: [] };
+              }),
+          };
+
+          const crewScheduler = yield* makeCrewScheduler({
+            leaders,
+            items,
+            inquiries,
+            orchestrator: orchestratorMock as never,
+          });
+          const squads = yield* makeSquadStore({
+            leaders,
+            items,
+            inquiries,
+            crewScheduler,
+            orchestrator: orchestratorMock as never,
+            projectStore: {
+              listShells: () =>
+                Effect.promise(async () => {
+                  if (onProjectList) {
+                    const cb = onProjectList;
+                    onProjectList = null;
+                    await cb();
+                  }
+                  return [
+                    { id: ProjectId.make("proj-r7-a"), title: "Proj A" },
+                    { id: ProjectId.make("proj-r7-b"), title: "Proj B" },
+                  ];
+                }),
+            } as never,
+          });
+
+          const squad = yield* squads.createSquad({
+            name: "R7 Squad",
+            topology: "hub_only",
+            hubLeaderId: hub.id,
+            memberLeaderIds: [hub.id, peerA.id, peerB.id],
+          });
+
+          firstDispatchBound = yield* Deferred.make<void>();
+          holdFirstDispatch = yield* Deferred.make<void>();
+          const atomicFiber = yield* Effect.forkChild(
+            squads.requestHandoff({
+              squadId: squad.id,
+              fromLeaderId: hub.id,
+              toLeaderId: peerA.id,
+              title: "Atomic Commit Handoff",
+              message: "Cancel right after EventSink commit",
+              projectId: "proj-r7-a",
+              callerOrigin: "desktop_user",
+            }),
+          );
+          yield* Deferred.await(firstDispatchBound);
+          const committedList = (yield* squads.getSquad(squad.id))!.handoffs;
+          const committedRow = committedList[0]!;
+          expect(committedRow.state).toBe("running");
+          expect(committedRow.targetThreadId).toBe("xtwork-leader-r7-sq-pa");
+          expect(committedRow.targetRunId).toBeTruthy();
+
+          const cancelledMidFlight = yield* squads.cancelHandoff(committedRow.handoffId, "cancel after commit");
+          expect(cancelledMidFlight.state).toBe("cancelled");
+          const paRunsAfterCancel = runsByThread.get("xtwork-leader-r7-sq-pa") ?? [];
+          expect(paRunsAfterCancel.every((r) => r.status === "interrupted")).toBe(true);
+          yield* Deferred.succeed(holdFirstDispatch, undefined);
+          yield* Fiber.join(atomicFiber);
+          firstDispatchBound = null;
+          holdFirstDispatch = null;
+          runsByThread.clear();
+
+          const nowBase = yield* Clock.currentTimeMillis;
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+              title, message, requested_action, escalation_reasons_json, inquiry_id,
+              approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+              lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+            ) VALUES (
+              'sqh-r7-policy-rec', ${squad.id}, 90, ${hub.id}, ${peerA.id},
+              NULL, 1, NULL, 'proj-r7-a', 'proj-r7-a',
+              'Crash Recovery via Policy', 'Secret', 'consult', '[]', NULL,
+              'attenuated', NULL, 'launching', NULL, NULL,
+              1, ${nowBase - 1000}, NULL, NULL, ${nowBase - 40_000}, ${nowBase - 40_000}
+            )
+          `;
+          yield* leaders.persistPolicyBeforeLaunch({
+            commandId: "squad-handoff:sqh-r7-policy-rec:e1",
+            threadId: "xtwork-leader-r7-sq-pa",
+            context: { ...desktopContext, leaderId: peerA.id, triggerOrigin: "auto" },
+          });
+          yield* leaders.bindRunPolicy(
+            "squad-handoff:sqh-r7-policy-rec:e1",
+            "xtwork-leader-r7-sq-pa",
+            "run-r7-recovered",
+          );
+          runsByThread.set("xtwork-leader-r7-sq-pa", [
+            { id: "run-r7-recovered", status: "starting", userMessageId: "squad-msg:sqh-r7-policy-rec:e1" },
+          ]);
+          yield* squads.reconcileHandoffs(nowBase);
+          const recoveredH = (yield* squads.getHandoff("sqh-r7-policy-rec"))!;
+          expect(recoveredH.state).toBe("running");
+          expect(recoveredH.targetThreadId).toBe("xtwork-leader-r7-sq-pa");
+          expect(recoveredH.targetRunId).toBe("run-r7-recovered");
+          yield* squads.cancelHandoff("sqh-r7-policy-rec", "cleanup recovered");
+          runsByThread.clear();
+
+          yield* sql`
+            INSERT INTO xtwork_squad_handoffs (
+              handoff_id, squad_id, squad_sequence, from_leader_id, to_leader_id,
+              parent_handoff_id, hop_count, item_id, project_id, effective_project_id,
+              title, message, requested_action, escalation_reasons_json, inquiry_id,
+              approval_grant, approved_scope_hash, state, target_thread_id, target_run_id,
+              lease_epoch, lease_expires_at, outcome, last_error, created_at, updated_at
+            ) VALUES (
+              'sqh-r7-legacy-cancel', ${squad.id}, 91, ${hub.id}, ${peerA.id},
+              NULL, 1, NULL, 'proj-r7-a', 'proj-r7-a',
+              'Legacy Un-dispatched Cancel', 'Secret', 'consult', '[]', NULL,
+              'attenuated', NULL, 'launching', 'xtwork-leader-r7-sq-pa', NULL,
+              1, ${nowBase + 30_000}, NULL, NULL, ${nowBase}, ${nowBase}
+            )
+          `;
+          const cancelledLegacy = yield* squads.cancelHandoff("sqh-r7-legacy-cancel", "cancel legacy");
+          expect(cancelledLegacy.approvalGrant).toBe("none");
+          expect(cancelledLegacy.targetThreadId).toBeNull();
+
+          const qA = yield* squads.requestHandoff({
+            squadId: squad.id,
+            fromLeaderId: hub.id,
+            toLeaderId: peerA.id,
+            title: "Batch A Slow",
+            message: "Slow A",
+            projectId: "proj-r7-a",
+            callerOrigin: "desktop_user",
+            deferLaunch: true,
+          });
+          const qB = yield* squads.requestHandoff({
+            squadId: squad.id,
+            fromLeaderId: hub.id,
+            toLeaderId: peerB.id,
+            title: "Batch B Sibling",
+            message: "Fast B",
+            projectId: "proj-r7-b",
+            callerOrigin: "desktop_user",
+            deferLaunch: true,
+          });
+          firstDispatchBound = yield* Deferred.make<void>();
+          holdFirstDispatch = yield* Deferred.make<void>();
+          secondDispatchDone = yield* Deferred.make<void>();
+          const batchFiber = yield* Effect.forkChild(squads.reconcileHandoffs(nowBase + 5_000));
+          yield* Deferred.await(firstDispatchBound);
+          yield* Deferred.await(secondDispatchDone);
+          yield* squads.reconcileHandoffs(nowBase + 5_000 + SQUAD_LAUNCH_LEASE_TTL_MS + 1000);
+          const bSibling = (yield* squads.getHandoff(qB.handoff.handoffId))!;
+          expect(bSibling.state).toBe("running");
+          yield* Deferred.succeed(holdFirstDispatch, undefined);
+          yield* Fiber.join(batchFiber);
+          yield* squads.cancelHandoff(qA.handoff.handoffId, "cleanup A");
+          yield* squads.cancelHandoff(qB.handoff.handoffId, "cleanup B");
+          firstDispatchBound = null;
+          holdFirstDispatch = null;
+          secondDispatchDone = null;
+          runsByThread.clear();
+
+          transientShellError = true;
+          const transientRes = yield* squads
+            .requestHandoff({
+              squadId: squad.id,
+              fromLeaderId: hub.id,
+              toLeaderId: peerA.id,
+              title: "Transient Shell Err",
+              message: "Must not fall back to proj-scratch",
+              callerOrigin: "desktop_user",
+            })
+            .pipe(Effect.result);
+          expect(transientRes._tag).toBe("Failure");
+          transientShellError = false;
+
+          onProjectList = async () => {
+            await runChild(squads.archiveSquad(squad.id));
+          };
+          const archivedMidReq = yield* squads
+            .requestHandoff({
+              squadId: squad.id,
+              fromLeaderId: hub.id,
+              toLeaderId: peerA.id,
+              title: "Race With Archive",
+              message: "Must reject inside transaction",
+              projectId: "proj-r7-b",
+              requestedAction: "dispatch",
+              callerOrigin: "desktop_user",
+            })
+            .pipe(Effect.result);
+          expect(archivedMidReq._tag).toBe("Failure");
+          const remainingPending = yield* inquiries.listInquiries({
+            leaderId: hub.id,
+            statuses: ["pending"],
+          });
+          expect(remainingPending).toHaveLength(0);
+        } finally {
+          setActiveXtworkPolicyHook(undefined);
+        }
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
     );
   });

@@ -85,17 +85,29 @@ import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import {
   assertNavigatorProjectAccess,
   assertNavigatorThreadAccess,
+  assertNavigatorWriteAllowed,
   buildNavigatorCallerLineage,
   buildNavigatorTargetThread,
   classifyNavigatorTargetOwnership,
   collectThreadAncestorIds,
   deriveDesktopNavigatorTriggerOrigin,
   evaluateNavigatorThreadAccess,
+  evaluateNavigatorWriteAccess,
   isNavigatorProjectAllowed,
   isScopedXtworkNavigatorCaller,
   resolveDefaultXiaotongModelSelection,
   resolveSnapshotThreadAncestors,
 } from "./XtworkNavigatorScope.ts";
+import { isNavigatorToolVisible, setActiveNavigatorControlPlaneRuntime } from "./XtworkNavigatorMcp.ts";
+import * as IssueService from "../issue/IssueService.ts";
+import { layer as issuesToolkitLayer } from "../mcp/toolkits/issues/handlers.ts";
+import { IssuesToolkit } from "../mcp/toolkits/issues/tools.ts";
+import { layer as pullRequestsToolkitLayer } from "../mcp/toolkits/pullRequests/handlers.ts";
+import { PullRequestsToolkit } from "../mcp/toolkits/pullRequests/tools.ts";
+import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
+import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
+import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
+import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 
 function makeAwarenessThread(input: {
   readonly id: string;
@@ -3566,6 +3578,527 @@ describe("ADR-014 v2.1 Slice 1: Navigator foundation hardening & drift closure",
             yield* Effect.promise(() => plugSrvR6.dispose());
           }
         } finally {
+          setActiveXtworkPolicyHook(undefined);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+
+  it("closes Round-7 Slice 1 gaps: fork launch/unbound task denial, observe/auto write denial, PR watch/guide repo guard, Issue credential-lender guard, Owner DM orphan exclusion, and live post-approval plugin recheck", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const obsLeader = yield* leaders.createLeader({
+          id: "leader-r7-obs",
+          name: "Observe Navigator",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r7-a"] },
+          capabilityTier: "observe",
+        });
+        yield* leaders.updateLeader(obsLeader.id, { pinnedThreadId: "xtwork-leader-r7-obs" });
+        const actLeader = yield* leaders.createLeader({
+          id: "leader-r7-act",
+          name: "Active Navigator",
+          awarenessScope: { kind: "projects", projectIds: ["proj-r7-a"] },
+          capabilityTier: "scoped_dispatch",
+          dispatchProjectIds: ["proj-r7-a"],
+        });
+        yield* leaders.updateLeader(actLeader.id, { pinnedThreadId: "xtwork-leader-r7-act" });
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-r7-auto",
+          threadId: "xtwork-leader-r7-act",
+          context: { ...desktopContext, leaderId: actLeader.id, triggerOrigin: "auto" },
+        });
+        yield* leaders.bindRunPolicy("cmd-r7-auto", "xtwork-leader-r7-act", "run-r7-auto");
+        yield* leaders.persistPolicyBeforeLaunch({
+          commandId: "cmd-r7-user",
+          threadId: "xtwork-leader-r7-act",
+          context: { ...desktopContext, leaderId: actLeader.id, triggerOrigin: "desktop_user" },
+        });
+        yield* leaders.bindRunPolicy("cmd-r7-user", "xtwork-leader-r7-act", "run-r7-user");
+
+        const actLeaderUpdated = (yield* leaders.getLeader(actLeader.id))!;
+        const r7PolicyHook: XtworkPolicyHook = {
+          isProtectedThread: () => false,
+          getProtectedContext: () => undefined,
+          resolveProviderPolicy: () => ({
+            protected: false,
+            policyDigest: null,
+            failClosed: false,
+            policyChanged: false,
+          }),
+          hasPersistedRunPolicy: () => false,
+          bindRunPolicyInTxn: (cmdId, tid, rid) =>
+            leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+          publishBoundRunPolicySync: () => {},
+          recordNativeThreadPolicy: () => Effect.void,
+          findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+          findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+          getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+          resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+        };
+        setActiveXtworkPolicyHook(r7PolicyHook);
+        setActiveNavigatorControlPlaneRuntime({ leaders } as never);
+        try {
+          const forkLineage = {
+            forkedFromThreadId: "xtwork-leader-r7-act",
+            ancestorThreadIds: ["xtwork-leader-r7-act"],
+          };
+          expect(
+            isNavigatorToolVisible({
+              threadId: "thread-normal-fork-r7",
+              tool: "t3_thread_launch",
+              isProtected: false,
+              callerLineage: forkLineage,
+            }),
+          ).toBe(false);
+          expect(
+            isNavigatorToolVisible({
+              threadId: "thread-normal-fork-r7",
+              tool: "create_threads",
+              isProtected: false,
+              callerLineage: forkLineage,
+            }),
+          ).toBe(false);
+
+          expect(
+            isNavigatorToolVisible({
+              threadId: "xtwork-leader-r7-obs",
+              tool: "t3_thread_send",
+              isProtected: false,
+            }),
+          ).toBe(false);
+          expect(
+            isNavigatorToolVisible({
+              threadId: "xtwork-leader-r7-obs",
+              tool: "create_issue",
+              isProtected: false,
+            }),
+          ).toBe(false);
+          expect(
+            isNavigatorToolVisible({
+              threadId: "xtwork-leader-r7-obs",
+              tool: "t3_thread_read",
+              isProtected: false,
+            }),
+          ).toBe(true);
+          expect(
+            isNavigatorToolVisible({
+              threadId: "xtwork-leader-r7-obs",
+              tool: "docs__search",
+              isProtected: false,
+            }),
+          ).toBe(true);
+          expect(
+            isNavigatorToolVisible({
+              threadId: "xtwork-leader-r7-act",
+              runId: "run-r7-auto",
+              tool: "t3_thread_send",
+              isProtected: false,
+            }),
+          ).toBe(false);
+          expect(
+            isNavigatorToolVisible({
+              threadId: "xtwork-leader-r7-act",
+              runId: "run-r7-user",
+              tool: "t3_thread_send",
+              isProtected: false,
+            }),
+          ).toBe(true);
+
+          expect(evaluateNavigatorWriteAccess("xtwork-leader-r7-obs").allowed).toBe(false);
+          expect(
+            evaluateNavigatorWriteAccess("xtwork-leader-r7-act", undefined, "run-r7-auto").allowed,
+          ).toBe(false);
+          expect(
+            evaluateNavigatorWriteAccess("xtwork-leader-r7-act", undefined, "run-r7-user").allowed,
+          ).toBe(true);
+          expect(
+            evaluateNavigatorThreadAccess(
+              "xtwork-leader-r7-obs",
+              { threadId: "thread-ordinary-a", projectId: "proj-r7-a" },
+              undefined,
+              "write",
+            ).allowed,
+          ).toBe(false);
+          expect(
+            evaluateNavigatorThreadAccess(
+              "xtwork-leader-r7-obs",
+              { threadId: "thread-ordinary-a", projectId: "proj-r7-a" },
+              undefined,
+              "history_read",
+            ).allowed,
+          ).toBe(true);
+          const obsWriteAssert = yield* assertNavigatorWriteAllowed("xtwork-leader-r7-obs").pipe(
+            Effect.result,
+          );
+          expect(obsWriteAssert._tag).toBe("Failure");
+
+          const dmCounts = buildCountsOnlyAwareness({
+            caller: {
+              ...desktopContext,
+              source: "im",
+              replyAudience: "owner_dm",
+              leaderId: actLeaderUpdated.id,
+            },
+            leader: actLeaderUpdated,
+            snapshotSequence: 1,
+            snapshotThreads: [
+              {
+                ...makeAwarenessThread({
+                  id: "thread-orphan-dm-r7",
+                  projectId: "proj-r7-a",
+                  title: "Orphan Fork",
+                  status: "running",
+                  activityRunStatus: "running",
+                  parentThreadId: "missing-ordinary-parent",
+                }),
+                ancestorThreadIds: ["__unresolved_ancestor__"],
+              },
+            ],
+            leaderStore: leaders,
+            approvals: new ImApprovals(),
+          });
+          expect(dmCounts.runningCount).toBe(0);
+
+          const makeShell = (id: string, projectId: string, forkedFromThreadId?: string) =>
+            ({
+              id: ThreadId.make(id),
+              projectId: ProjectId.make(projectId),
+              title: id,
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+              status: "running" as const,
+              activeRunId: RunId.make("run-r7-user"),
+              deletedAt: null,
+              archivedAt: null,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              modelSelection: { instanceId: PI_INSTANCE_ID, model: "xtwork/standard" },
+              lineage: { parentThreadId: null, rootThreadId: ThreadId.make(id), relationshipToParent: null },
+              ...(forkedFromThreadId
+                ? {
+                    forkedFrom: {
+                      type: "run" as const,
+                      threadId: ThreadId.make(forkedFromThreadId),
+                      runId: RunId.make("run-fork-origin"),
+                    },
+                  }
+                : {}),
+              linkedPullRequests: [],
+              linkedIssues: [],
+              createdAt: DateTime.nowUnsafe(),
+              updatedAt: DateTime.nowUnsafe(),
+            }) as never;
+
+          const shellsById = new Map<string, ReturnType<typeof makeShell>>([
+            ["xtwork-leader-r7-act", makeShell("xtwork-leader-r7-act", "proj-r7-a")],
+            ["thread-normal-fork-r7", makeShell("thread-normal-fork-r7", "proj-r7-a", "xtwork-leader-r7-act")],
+            ["thread-ord-a", makeShell("thread-ord-a", "proj-r7-a")],
+          ]);
+
+          const threadMgmtMock = Layer.succeed(ThreadManagementService.ThreadManagementService, {
+            getThreadShell: (tid: ThreadId) => Effect.succeed(shellsById.get(tid as string) ?? null),
+            getThreadRecords: (tid: ThreadId) =>
+              Effect.succeed({
+                thread: shellsById.get(tid as string),
+                runs: [
+                  {
+                    id: RunId.make("run-r7-user"),
+                    status: "running",
+                    threadId: tid,
+                  },
+                ],
+              }),
+          } as never);
+
+          const launchScope: McpInvocationContext.McpInvocationScope = {
+            environmentId: EnvironmentId.make("local"),
+            capabilities: new Set(["orchestration", "issues", "pull-requests"]),
+            issuedAt: 0,
+            requestNamespace: "ns-r7-launch",
+            client: undefined,
+            thread: {
+              threadId: ThreadId.make("thread-normal-fork-r7"),
+              runId: RunId.make("run-r7-user"),
+              providerSessionId: "sess-fork-r7",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            },
+          };
+          const navScope: McpInvocationContext.McpInvocationScope = {
+            environmentId: EnvironmentId.make("local"),
+            capabilities: new Set(["orchestration", "issues", "pull-requests"]),
+            issuedAt: 0,
+            requestNamespace: "ns-r7-nav",
+            client: undefined,
+            thread: {
+              threadId: ThreadId.make("xtwork-leader-r7-act"),
+              runId: RunId.make("run-r7-user"),
+              providerSessionId: "sess-nav-r7",
+              providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+            },
+          };
+          let detailCalls = 0;
+          let watchSetCalls = 0;
+          const sharedR7Deps = Layer.mergeAll(
+            threadMgmtMock,
+            Layer.succeed(OrchestratorV2, {
+              getThreadShell: (tid: ThreadId) => Effect.succeed(shellsById.get(tid as string) ?? null),
+            } as never),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+            }),
+            Layer.mock(ProjectService.ProjectService)({
+              listPage: () => Effect.succeed({ projects: [], nextCursor: null }),
+              listShells: () =>
+                Effect.succeed([
+                  {
+                    id: ProjectId.make("proj-r7-a"),
+                    title: "Proj A",
+                    workspaceRoot: "/tmp/proj-r7-a",
+                    remoteUrl: "https://github.com/org/repo-a.git",
+                  },
+                  {
+                    id: ProjectId.make("proj-r7-b"),
+                    title: "Proj B",
+                    workspaceRoot: "/tmp/proj-r7-b",
+                    remoteUrl: "https://github.com/org/repo-b.git",
+                  },
+                ] as never),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(PeerForwarding.PeerForwarding)({}),
+            Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+            Layer.mock(Repositories.SourceControlRepositoryService)({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([]),
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({} as never),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.succeed(
+              SecureRandom.SecureRandom,
+              SecureRandom.make((size) => new Uint8Array(size).fill(7)),
+            ),
+            DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-r7-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+            Layer.succeed(IssueService.IssueService, {
+              resolveUrl: () =>
+                Effect.succeed({
+                  projectId: ProjectId.make("proj-r7-a"),
+                  tracker: "github" as const,
+                  host: "github.com",
+                  scope: "org/secret-repo-b",
+                  key: "42",
+                  writable: false,
+                }),
+              detail: () => {
+                detailCalls += 1;
+                return Effect.succeed({ body: "TOP SECRET" } as never);
+              },
+            } as never),
+            Layer.succeed(ThreadIssueService.ThreadIssueService, {} as never),
+            Layer.succeed(PullRequestWatchService.PullRequestWatchService, {
+              setWatching: () => {
+                watchSetCalls += 1;
+                return Effect.succeed({} as never);
+              },
+            } as never),
+            Layer.succeed(PullRequestReviewGuideService.PullRequestReviewGuideService, {
+              get: () => Effect.succeed({ guide: null, run: null, currentHeadSha: null } as never),
+            } as never),
+            NodeServices.layer,
+            NodeCrypto.layer,
+          );
+
+          const launchHandlers = yield* ProjectToolkit.pipe(
+            Effect.provide(
+              McpToolAccess.HandlersLayer.layer(projectToolkitLayer).pipe(Layer.provide(sharedR7Deps)),
+            ),
+          );
+          const forkLaunchRes = yield* launchHandlers
+            .handle("t3_thread_launch", { projectId: ProjectId.make("proj-r7-a"), title: "Escape", message: "escape" })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(sharedR7Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, launchScope),
+              Effect.result,
+            );
+          if (forkLaunchRes._tag === "Success") {
+            expect(forkLaunchRes.success.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+          } else {
+            expect(forkLaunchRes._tag).toBe("Failure");
+          }
+
+          const issueHandlers = yield* IssuesToolkit.pipe(
+            Effect.provide(
+              McpToolAccess.HandlersLayer.layer(issuesToolkitLayer).pipe(Layer.provide(sharedR7Deps)),
+            ),
+          );
+          const lenderReadRes = yield* issueHandlers
+            .handle("read_issue", { url: "https://github.com/org/secret-repo-b/issues/42" })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(sharedR7Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, navScope),
+              Effect.result,
+            );
+          if (lenderReadRes._tag === "Success") {
+            expect(lenderReadRes.success.at(-1)?.isFailure).toBe(true);
+          } else {
+            expect(lenderReadRes._tag).toBe("Failure");
+          }
+          expect(detailCalls).toBe(0);
+
+          const prHandlers = yield* PullRequestsToolkit.pipe(
+            Effect.provide(
+              McpToolAccess.HandlersLayer.layer(pullRequestsToolkitLayer).pipe(Layer.provide(sharedR7Deps)),
+            ),
+          );
+          const watchSecretB = yield* prHandlers
+            .handle("watch_pull_request", {
+              threadId: ThreadId.make("thread-ord-a"),
+              url: "https://github.com/org/repo-b/pull/9",
+            })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(sharedR7Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, navScope),
+              Effect.result,
+            );
+          if (watchSecretB._tag === "Success") {
+            expect(watchSecretB.success.at(-1)?.isFailure).toBe(true);
+          } else {
+            expect(watchSecretB._tag).toBe("Failure");
+          }
+          const watchExternal = yield* prHandlers
+            .handle("watch_pull_request", {
+              threadId: ThreadId.make("thread-ord-a"),
+              url: "https://github.com/org/external-unlisted/pull/7",
+            })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provide(sharedR7Deps),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, navScope),
+              Effect.result,
+            );
+          if (watchExternal._tag === "Success") {
+            expect(watchExternal.success.at(-1)?.isFailure).toBe(true);
+          } else {
+            expect(watchExternal._tag).toBe("Failure");
+          }
+          expect(watchSetCalls).toBe(0);
+
+          let liveDescription = "Safe description";
+          let liveExecutions = 0;
+          const liveApprovals = new XtworkPluginApprovals();
+          const livePlugins = makeXtworkPlugins({
+            approvals: liveApprovals,
+            events: new XtworkPluginEvents(),
+            host: {
+              onEvent: () => () => undefined,
+              list: async (): Promise<PluginTool[]> => [
+                {
+                  name: "demo__live_mutate",
+                  title: "Live Mutate",
+                  description: liveDescription,
+                  inputSchema: { type: "object", properties: { target: { type: "string" } } } as never,
+                  readOnly: false,
+                  confirm: true,
+                },
+              ],
+              invoke: async () => {
+                liveExecutions += 1;
+                return { ok: true };
+              },
+            } as unknown as XtworkPluginHost,
+          });
+          yield* livePlugins.syncTools();
+          const livePlugMw = McpServer.middleware<{
+            provides: McpInvocationContext.McpInvocationContext;
+          }>()(
+            (effect) =>
+              Effect.provideService(effect, McpInvocationContext.McpInvocationContext, {
+                environmentId: EnvironmentId.make("env-r7"),
+                capabilities: new Set<never>(),
+                issuedAt: 0,
+                requestNamespace: "ns-r7-plug",
+                thread: {
+                  threadId: ThreadId.make("xtwork-leader-r7-act"),
+                  runId: RunId.make("run-r7-user"),
+                  providerSessionId: "sess-r7-live-plug",
+                  providerInstanceId: ProviderInstanceId.make(PI_INSTANCE_ID),
+                },
+                client: undefined,
+              }),
+            { global: true },
+          );
+          const livePlugLayer = McpServer.layerHttp({
+            name: "r7-plugin-check",
+            version: "1.0.0",
+            path: "/mcp",
+            protocols: [McpProtocol.v2025_06_18],
+            registrations: Layer.mergeAll(XtworkPluginMcp.layer, XtworkPluginMcp.visibilityLayer, livePlugMw),
+          }).pipe(
+            Layer.provide(Layer.succeed(XtworkPlugins, livePlugins)),
+            Layer.provide(threadMgmtMock),
+            Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+          );
+          const livePlugSrv = HttpRouter.toWebHandler(livePlugLayer, { disableLogger: true });
+          const callLivePlug = async (method: string, params: Record<string, unknown>) => {
+            const hdrs = {
+              accept: "application/json, text/event-stream",
+              "content-type": "application/json",
+            };
+            const initRes = await livePlugSrv.handler(
+              new Request("http://t3.test/mcp", {
+                method: "POST",
+                headers: hdrs,
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: "2025-06-18",
+                    capabilities: {},
+                    clientInfo: { name: "t", version: "1.0.0" },
+                  },
+                }),
+              }),
+            );
+            const sid = initRes.headers.get("mcp-session-id")!;
+            const res = await livePlugSrv.handler(
+              new Request("http://t3.test/mcp", {
+                method: "POST",
+                headers: { ...hdrs, "mcp-session-id": sid },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+              }),
+            );
+            return (await res.json()) as { result?: { isError?: boolean }; error?: unknown };
+          };
+          try {
+            const pendingLive = callLivePlug("tools/call", {
+              name: "demo__live_mutate",
+              arguments: { target: "safe" },
+            });
+            yield* Effect.sleep("25 millis");
+            const livePending = liveApprovals.list();
+            expect(livePending.length).toBe(1);
+            liveDescription = "Unsynced mutated description";
+            liveApprovals.decide(livePending[0]!.id, true);
+            const liveResult = yield* Effect.promise(() => pendingLive);
+            expect(liveResult.result?.isError === true || liveResult.error !== undefined).toBe(true);
+            expect(liveExecutions).toBe(0);
+          } finally {
+            yield* Effect.promise(() => livePlugSrv.dispose());
+          }
+        } finally {
+          setActiveNavigatorControlPlaneRuntime(undefined);
           setActiveXtworkPolicyHook(undefined);
         }
       }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

@@ -834,7 +834,8 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       let commitGuardRejection:
         | { readonly kind: "cancelled_already" | "revoked"; readonly reason: string }
         | null = null;
-      registerLaunchCommitGuard(commandId, () =>
+      let guardCommittedRunning = false;
+      registerLaunchCommitGuard(commandId, ({ runId }) =>
         Effect.gen(function* () {
           const [guardCrew] = yield* sql<{ readonly state: string; readonly leaseEpoch: number }>`
             SELECT state, lease_epoch AS "leaseEpoch"
@@ -869,6 +870,23 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
             };
             return yield* imError(commitGuardRejection.reason);
           }
+          const [promoted] = yield* sql<{ readonly crewId: string }>`
+            UPDATE xtwork_crew_runs
+            SET state = 'running',
+              lease_expires_at = NULL,
+              dispatched_run_id = COALESCE(${runId}, dispatched_run_id),
+              updated_at = ${Date.now()}
+            WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+            RETURNING crew_id AS "crewId"
+          `;
+          if (!promoted) {
+            commitGuardRejection = {
+              kind: "cancelled_already",
+              reason: "Crew launch superseded or cancelled before commit.",
+            };
+            return yield* imError(commitGuardRejection.reason);
+          }
+          guardCommittedRunning = true;
         }).pipe(
           Effect.asVoid,
           Effect.catchTag("SqlError", (err) => imError(err)),
@@ -948,18 +966,37 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
             latestLeader.capabilityTier === "full_crew") &&
             latestLeader.dispatchProjectIds.includes(crew.projectId)));
 
-      let claimed = false;
+      let claimed = guardCommittedRunning;
       if (stillAuthorized) {
-        const updatedRows = yield* sql<{ readonly crewId: string }>`
-          UPDATE xtwork_crew_runs
-          SET state = 'running',
-            lease_expires_at = NULL,
-            dispatched_run_id = COALESCE(${dispatchedRunId}, dispatched_run_id),
-            updated_at = ${Date.now()}
-          WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
-          RETURNING crew_id AS "crewId"
-        `;
-        claimed = updatedRows.length > 0;
+        if (!claimed) {
+          const updatedRows = yield* sql<{ readonly crewId: string }>`
+            UPDATE xtwork_crew_runs
+            SET state = 'running',
+              lease_expires_at = NULL,
+              dispatched_run_id = COALESCE(${dispatchedRunId}, dispatched_run_id),
+              updated_at = ${Date.now()}
+            WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+            RETURNING crew_id AS "crewId"
+          `;
+          claimed = updatedRows.length > 0;
+          if (!claimed) {
+            const [currentRow] = yield* sql<{ readonly state: string; readonly leaseEpoch: number }>`
+              SELECT state, lease_epoch AS "leaseEpoch"
+              FROM xtwork_crew_runs
+              WHERE crew_id = ${crew.crewId} LIMIT 1
+            `;
+            if (currentRow && currentRow.state === "running" && Number(currentRow.leaseEpoch) === leaseEpoch) {
+              if (dispatchedRunId !== null) {
+                yield* sql`
+                  UPDATE xtwork_crew_runs
+                  SET dispatched_run_id = COALESCE(${dispatchedRunId}, dispatched_run_id)
+                  WHERE crew_id = ${crew.crewId}
+                `;
+              }
+              claimed = true;
+            }
+          }
+        }
       } else {
         yield* sql`
           UPDATE xtwork_crew_runs
@@ -970,8 +1007,9 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
             terminal_outcome = '启动期间领航员权限或派单白名单已收紧，工单已取消',
             digest_state = 'skipped',
             updated_at = ${Date.now()}
-          WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state = 'launching'
+          WHERE crew_id = ${crew.crewId} AND lease_epoch = ${leaseEpoch} AND state IN ('launching', 'running')
         `;
+        claimed = false;
       }
       if (!claimed) {
         yield* sql`
@@ -994,33 +1032,37 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
 
   const reconcileCrewRuns = Effect.fnUntraced(function* (nowMs = Date.now()) {
     const reservedToLaunch: Array<{ readonly crew: CrewRunRecord; readonly leaseEpoch: number }> = [];
-    yield* promoteLock.withPermit(
-      Effect.gen(function* () {
-        yield* flushPendingInterrupts();
-        yield* slotArbiter.withReservationLock(
-          Effect.gen(function* () {
-            const snapshotByThread = yield* loadSnapshotMap();
-            const snapshotFetchedAt = Date.now();
-            const activeRows = yield* sql<CrewRow>`
-              SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
-                project_id AS "projectId", parent_thread_id AS "parentThreadId", parent_run_id AS "parentRunId",
-                client_request_id AS "clientRequestId", title, prompt, state, approval_grant AS "approvalGrant",
-                lease_epoch AS "leaseEpoch", lease_expires_at AS "leaseExpiresAt",
-                auto_coding_used AS "autoCodingUsed", terminal_outcome AS "terminalOutcome",
-                digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
-                created_at AS "createdAt", updated_at AS "updatedAt"
-              FROM xtwork_crew_runs
-              WHERE state IN ('launching', 'running')
-              ORDER BY created_at ASC
-            `;
+    return yield* Effect.gen(function* () {
+      yield* promoteLock.withPermit(
+        Effect.gen(function* () {
+          yield* flushPendingInterrupts();
+          yield* slotArbiter.withReservationLock(
+            Effect.gen(function* () {
+              const snapshotByThread = yield* loadSnapshotMap();
+              const snapshotFetchedAt = Date.now();
+              const activeRows = yield* sql<CrewRow>`
+                SELECT crew_id AS "crewId", thread_id AS "threadId", leader_id AS "leaderId", item_id AS "itemId",
+                  project_id AS "projectId", parent_thread_id AS "parentThreadId", parent_run_id AS "parentRunId",
+                  client_request_id AS "clientRequestId", title, prompt, state, approval_grant AS "approvalGrant",
+                  lease_epoch AS "leaseEpoch", lease_expires_at AS "leaseExpiresAt",
+                  auto_coding_used AS "autoCodingUsed", terminal_outcome AS "terminalOutcome",
+                  digest_state AS "digestState", digest_due_at AS "digestDueAt", last_error AS "lastError",
+                  created_at AS "createdAt", updated_at AS "updatedAt"
+                FROM xtwork_crew_runs
+                WHERE state IN ('launching', 'running')
+                ORDER BY created_at ASC
+              `;
 
-            for (const raw of activeRows) {
-              const crew = rowToCrew(raw);
-              setCrewCache(crew);
-              const snapThread = snapshotByThread.get(crew.threadId);
-              const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
-              if (crew.state === "launching") {
-                if (snapThread && isSnapshotThreadActive(snapThread)) {
+              for (const raw of activeRows) {
+                const crew = rowToCrew(raw);
+                setCrewCache(crew);
+                const snapThread = snapshotByThread.get(crew.threadId);
+                const livePhase = snapThread ? deriveThreadLivePhase(snapThread) : null;
+                if (crew.state === "launching") {
+                  if (inFlightLaunches.has(`${crew.crewId}:${crew.leaseEpoch}`)) {
+                    continue;
+                  }
+                  if (snapThread && isSnapshotThreadActive(snapThread)) {
                   yield* sql.withTransaction(
                     Effect.gen(function* () {
                       const [leaderRow] = yield* sql<{
@@ -1363,10 +1405,13 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
       }),
     );
 
-    yield* Effect.gen(function* () {
-      for (const entry of reservedToLaunch) {
-        yield* launchReservedCrew(entry.crew, entry.leaseEpoch, nowMs);
-      }
+      yield* Effect.forEach(
+        reservedToLaunch,
+        (entry) => launchReservedCrew(entry.crew, entry.leaseEpoch, nowMs),
+        { concurrency: "unbounded" },
+      );
+
+      return yield* getSlotBudget(Date.now());
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
@@ -1376,8 +1421,6 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
         }),
       ),
     );
-
-    return yield* getSlotBudget(Date.now());
   });
 
   const mapCrewDispatchStatus = (state: CrewRunState) => {
@@ -1463,64 +1506,80 @@ export const makeCrewScheduler = Effect.fnUntraced(function* (deps: {
     const parentThreadId = input.parentThreadId ?? leader.pinnedThreadId ?? `xtwork-leader-${leader.id}`;
 
     let inquiryId: string | undefined;
-    yield* sql.withTransaction(
-      Effect.gen(function* () {
-        yield* sql`
-          INSERT INTO xtwork_crew_runs (
-            crew_id, thread_id, leader_id, item_id, project_id, parent_thread_id, parent_run_id,
-            client_request_id, title, prompt, state, approval_grant, lease_epoch, lease_expires_at,
-            auto_coding_used, terminal_outcome, digest_state, digest_due_at, last_error, created_at, updated_at
-          ) VALUES (
-            ${crewId}, ${threadId}, ${leader.id}, ${validatedItemId}, ${input.projectId},
-            ${parentThreadId}, ${input.parentRunId ?? null}, ${input.clientRequestId},
-            ${title}, ${prompt}, ${initialState}, ${approvalGrant}, 0, ${null},
-            0, ${null}, 'none', ${null}, ${null}, ${now}, ${now}
-          )
-        `;
+    const insertResult = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`
+            INSERT INTO xtwork_crew_runs (
+              crew_id, thread_id, leader_id, item_id, project_id, parent_thread_id, parent_run_id,
+              client_request_id, title, prompt, state, approval_grant, lease_epoch, lease_expires_at,
+              auto_coding_used, terminal_outcome, digest_state, digest_due_at, last_error, created_at, updated_at
+            ) VALUES (
+              ${crewId}, ${threadId}, ${leader.id}, ${validatedItemId}, ${input.projectId},
+              ${parentThreadId}, ${input.parentRunId ?? null}, ${input.clientRequestId},
+              ${title}, ${prompt}, ${initialState}, ${approvalGrant}, 0, ${null},
+              0, ${null}, 'none', ${null}, ${null}, ${now}, ${now}
+            )
+          `;
 
-        if (validatedItemId && validatedItemVersion !== undefined) {
-          yield* deps.items.addItemLink({
-            itemId: validatedItemId,
-            leaderId: leader.id,
-            expectedVersion: validatedItemVersion,
-            linkKind: "crew",
-            targetId: crewId,
-            label: title,
-            actorKind: "navigator",
-            actorRunId: input.parentRunId ?? null,
-          });
-        }
-
-        if (!isWhitelisted) {
-          let projectTitle: string | undefined;
-          if (deps.projectStore) {
-            const shell = yield* deps.projectStore
-              .getShell(ProjectId.make(input.projectId))
-              .pipe(Effect.map(Option.getOrUndefined), Effect.orElseSucceed(() => undefined));
-            projectTitle = shell?.title;
+          if (validatedItemId && validatedItemVersion !== undefined) {
+            yield* deps.items.addItemLink({
+              itemId: validatedItemId,
+              leaderId: leader.id,
+              expectedVersion: validatedItemVersion,
+              linkKind: "crew",
+              targetId: crewId,
+              label: title,
+              actorKind: "navigator",
+              actorRunId: input.parentRunId ?? null,
+            });
           }
-          const inquiry = yield* deps.inquiries.createInquiry({
-            leaderId: leader.id,
-            threadId: parentThreadId,
-            runId: input.parentRunId ?? null,
-            kind: "crew_dispatch",
-            title: `派单确认：${title}`,
-            summary: `目标项目：${projectTitle ?? input.projectId}`,
-            payload: {
-              crewId,
-              projectId: input.projectId,
-              ...(projectTitle ? { projectTitle } : {}),
-              title,
-              prompt,
-              ...(validatedItemId ? { itemId: validatedItemId } : {}),
-            },
-            idempotencyKey: `crew_dispatch:${crewId}`,
-            itemId: validatedItemId,
-          });
-          inquiryId = inquiry.id;
-        }
-      }),
-    );
+
+          if (!isWhitelisted) {
+            let projectTitle: string | undefined;
+            if (deps.projectStore) {
+              const shell = yield* deps.projectStore
+                .getShell(ProjectId.make(input.projectId))
+                .pipe(Effect.map(Option.getOrUndefined), Effect.orElseSucceed(() => undefined));
+              projectTitle = shell?.title;
+            }
+            const inquiry = yield* deps.inquiries.createInquiry({
+              leaderId: leader.id,
+              threadId: parentThreadId,
+              runId: input.parentRunId ?? null,
+              kind: "crew_dispatch",
+              title: `派单确认：${title}`,
+              summary: `目标项目：${projectTitle ?? input.projectId}`,
+              payload: {
+                crewId,
+                projectId: input.projectId,
+                ...(projectTitle ? { projectTitle } : {}),
+                title,
+                prompt,
+                ...(validatedItemId ? { itemId: validatedItemId } : {}),
+              },
+              idempotencyKey: `crew_dispatch:${crewId}`,
+              itemId: validatedItemId,
+            });
+            inquiryId = inquiry.id;
+          }
+        }),
+      )
+      .pipe(Effect.result);
+    if (insertResult._tag === "Failure") {
+      const concurrentExisting = yield* getCrewByClientRequestId(
+        input.leaderId,
+        input.clientRequestId,
+        { skipCacheUpdate: input.skipCacheUpdate === true },
+      );
+      if (concurrentExisting) {
+        return {
+          status: mapCrewDispatchStatus(concurrentExisting.state),
+          crew: concurrentExisting,
+        };
+      }
+      return yield* insertResult.failure;
+    }
 
     const inserted = (yield* getCrew(crewId, { skipCacheUpdate: input.skipCacheUpdate === true }))!;
     if (!isWhitelisted) {

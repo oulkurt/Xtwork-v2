@@ -1,20 +1,47 @@
 diff --git a/apps/server/src/mcp/McpToolAccess.ts b/apps/server/src/mcp/McpToolAccess.ts
-index 20a9274..af1e05d 100644
+index 20a92747..e30d3c0e 100644
 --- a/apps/server/src/mcp/McpToolAccess.ts
 +++ b/apps/server/src/mcp/McpToolAccess.ts
-@@ -23,6 +23,11 @@ import {
+@@ -23,6 +23,12 @@ import {
    type DispatchModeRefusal,
  } from "../orchestration-v2/DispatchModeLimit.ts";
  import * as PeerForwarding from "../peer/PeerForwarding.ts";
 +import {
 +  assertNavigatorThreadAccess,
++  assertNavigatorWriteAllowed,
 +  buildNavigatorTargetThread,
 +  isScopedXtworkNavigatorCaller,
 +} from "../im/XtworkNavigatorScope.ts";
  import { assertNotLinked, assertSameLink, callerLinkOrigin } from "./linkOrigin.ts";
  import * as McpInvocationContext from "./McpInvocationContext.ts";
  import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
-@@ -204,6 +209,11 @@ export const writesThreads = <P, A, E, R>(
+@@ -130,11 +136,25 @@ const refuseReadOnlyClient = McpInvocationContext.McpInvocationContext.pipe(
+ const writingCaller = refuseReadOnlyClient.pipe(
+   Effect.andThen(loadCaller()),
+   Effect.tap(assertLiveCaller),
++  Effect.tap((caller) =>
++    assertNavigatorWriteAllowed(
++      caller.caller?.id ?? caller.scope.thread?.threadId,
++      caller.callerLineage ?? caller.caller?.lineage,
++      caller.scope.thread?.runId,
++    ),
++  ),
+ );
+ 
+ const orchestratingCaller = refuseReadOnlyClient.pipe(
+   Effect.andThen(readCaller()),
+   Effect.tap(assertLiveCaller),
++  Effect.tap((caller) =>
++    assertNavigatorWriteAllowed(
++      caller.caller?.id ?? caller.scope.thread?.threadId,
++      caller.callerLineage ?? caller.caller?.lineage,
++      caller.scope.thread?.runId,
++    ),
++  ),
+ );
+ 
+ const requireThreadCaller = McpInvocationContext.McpInvocationContext.pipe(
+@@ -204,6 +224,11 @@ export const writesThreads = <P, A, E, R>(
      (params: P) =>
        Effect.gen(function* () {
          const caller = yield* writingCaller;
@@ -26,7 +53,7 @@ index 20a9274..af1e05d 100644
          for (const threadId of threads(params)) {
            if (threadId === undefined || threadId === caller.scope.thread?.threadId) continue;
            const target = yield* caller.threads
-@@ -212,6 +222,27 @@ export const writesThreads = <P, A, E, R>(
+@@ -212,6 +237,31 @@ export const writesThreads = <P, A, E, R>(
            if (target !== null && target.deletedAt === null) {
              yield* assertTargetWithinLimits(caller.limits, target);
              yield* assertSameLink(caller, target);
@@ -39,6 +66,8 @@ index 20a9274..af1e05d 100644
 +                caller.caller?.id,
 +                navigatorTarget,
 +                effectiveLineage,
++                "write",
++                caller.scope.thread?.runId,
 +              );
 +            }
 +          } else if (scopedNavigatorCaller) {
@@ -50,11 +79,13 @@ index 20a9274..af1e05d 100644
 +              caller.caller?.id,
 +              navigatorTarget,
 +              effectiveLineage,
++              "write",
++              caller.scope.thread?.runId,
 +            );
            }
          }
          // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.
-@@ -449,6 +480,15 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
+@@ -449,6 +499,15 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
          const target = PeerForwarding.remoteTarget(scope, environmentId);
          if (target === undefined) return yield* here(params);
          if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
@@ -71,10 +102,10 @@ index 20a9274..af1e05d 100644
          if (Option.isNone(forwarding)) return yield* linksUnavailable;
          const result = yield* forwarding.value.call(scope, tool, target, {
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index bc0e600..124c45a 100644
+index bc0e6002..decf57b5 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
-@@ -90,6 +90,17 @@ import * as Ref from "effect/Ref";
+@@ -90,6 +90,18 @@ import * as Ref from "effect/Ref";
  import * as Schema from "effect/Schema";
  import * as Stream from "effect/Stream";
  
@@ -82,6 +113,7 @@ index bc0e600..124c45a 100644
 +import {
 +  assertNavigatorProjectAccess,
 +  assertNavigatorThreadAccess,
++  assertNavigatorWriteAllowed,
 +  buildNavigatorCallerLineage,
 +  buildNavigatorTargetThread,
 +  evaluateNavigatorThreadAccess,
@@ -92,7 +124,7 @@ index bc0e600..124c45a 100644
  import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
  import {
    subagentResultForRun,
-@@ -1435,6 +1446,16 @@ const make = Effect.gen(function* () {
+@@ -1435,6 +1447,16 @@ const make = Effect.gen(function* () {
        caller.parent !== undefined && threadId === caller.parent.thread.id
          ? caller.parent
          : yield* loadTargetThread(scope, threadId);
@@ -109,7 +141,7 @@ index bc0e600..124c45a 100644
      return { ...caller, target } as const;
    });
  
-@@ -1501,6 +1522,16 @@ const make = Effect.gen(function* () {
+@@ -1501,6 +1523,16 @@ const make = Effect.gen(function* () {
          `Thread ${threadId} is no longer available.`,
        );
      }
@@ -126,7 +158,7 @@ index bc0e600..124c45a 100644
      const input = { projectId: shell.projectId, threadId };
      // Acknowledging a caller's child-task result matches it against every run and transfer.
      if (
-@@ -2278,6 +2309,12 @@ const make = Effect.gen(function* () {
+@@ -2278,11 +2310,31 @@ const make = Effect.gen(function* () {
      scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
        const { parent, limits } = yield* loadCaller(scope, ["runs"]);
        const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -135,11 +167,30 @@ index bc0e600..124c45a 100644
 +        parent?.thread.id,
 +        parent?.thread,
 +      );
++      yield* assertNavigatorWriteAllowed(
++        parent?.thread.id ?? scope.thread?.threadId,
++        callerLineage,
++        scope.thread?.runId,
++      );
 +      yield* assertNavigatorProjectAccess(parent?.thread.id, projectId, callerLineage);
        yield* assertLiveCallerForOtherProject(scope, parent, projectId);
        const project = yield* requireProject(projectId);
        const bindToCurrentThread =
-@@ -2340,6 +2377,14 @@ const make = Effect.gen(function* () {
+         input.bindToCurrentThread ??
+         (parent !== undefined && parent.thread.projectId === projectId);
++      if (
++        isScopedXtworkNavigatorCaller(parent?.thread.id ?? scope.thread?.threadId, callerLineage) &&
++        !bindToCurrentThread
++      ) {
++        return yield* failure(
++          "capability_denied",
++          "Scheduling an unbound task that creates an unscoped root thread is disabled for scoped Navigator sessions.",
++        );
++      }
+       if (bindToCurrentThread && (parent === undefined || parent.thread.projectId !== projectId)) {
+         return yield* failure(
+           "invalid_request",
+@@ -2340,6 +2392,14 @@ const make = Effect.gen(function* () {
      listScheduledTasks: Effect.fn("OrchestratorMcpService.listScheduledTasks")(
        function* (scope, input) {
          const { parent } = yield* loadCaller(scope, []);
@@ -154,7 +205,7 @@ index bc0e600..124c45a 100644
          const projectId = input.projectId ?? parent?.thread.projectId;
          const { tasks } = yield* scheduledTasks
            .list()
-@@ -2348,21 +2393,56 @@ const make = Effect.gen(function* () {
+@@ -2348,21 +2408,67 @@ const make = Effect.gen(function* () {
                failure("orchestration_error", `Could not list scheduled tasks: ${error.message}`),
              ),
            );
@@ -207,26 +258,10 @@ index bc0e600..124c45a 100644
 +          parent?.thread.id,
 +          parent?.thread,
 +        );
-+        yield* assertNavigatorProjectAccess(parent?.thread.id, existing.projectId, callerLineage);
-+        if (existing.threadId !== null) {
-+          const taskTarget = yield* buildNavigatorTargetThread(threadManagement.getThreadShell, {
-+            id: existing.threadId,
-+            projectId: existing.projectId,
-+            checkAncestors: true,
-+          });
-+          yield* assertNavigatorThreadAccess(parent?.thread.id, taskTarget, callerLineage);
-+        }
-         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
-         if (
-           input.bindToCurrentThread === true &&
-@@ -2439,6 +2519,20 @@ const make = Effect.gen(function* () {
-       function* (scope, input) {
-         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
-         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
-+        const callerLineage = yield* buildNavigatorCallerLineage(
-+          threadManagement.getThreadShell,
-+          parent?.thread.id,
-+          parent?.thread,
++        yield* assertNavigatorWriteAllowed(
++          parent?.thread.id ?? scope.thread?.threadId,
++          callerLineage,
++          scope.thread?.runId,
 +        );
 +        yield* assertNavigatorProjectAccess(parent?.thread.id, existing.projectId, callerLineage);
 +        if (existing.threadId !== null) {
@@ -235,12 +270,66 @@ index bc0e600..124c45a 100644
 +            projectId: existing.projectId,
 +            checkAncestors: true,
 +          });
-+          yield* assertNavigatorThreadAccess(parent?.thread.id, taskTarget, callerLineage);
++          yield* assertNavigatorThreadAccess(
++            parent?.thread.id,
++            taskTarget,
++            callerLineage,
++            "write",
++            scope.thread?.runId,
++          );
++        }
+         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+         if (
+           input.bindToCurrentThread === true &&
+@@ -2393,6 +2499,15 @@ const make = Effect.gen(function* () {
+             : input.bindToCurrentThread && parent !== undefined
+               ? parent.thread.id
+               : null;
++        if (
++          isScopedXtworkNavigatorCaller(parent?.thread.id ?? scope.thread?.threadId, callerLineage) &&
++          threadId === null
++        ) {
++          return yield* failure(
++            "capability_denied",
++            "Unbinding a scheduled task to create unscoped root threads is disabled for scoped Navigator sessions.",
++          );
++        }
+         // Reset the workspace only when the binding flips, so unbinding cannot leave runs in the shared checkout.
+         const workspaceStrategy =
+           (threadId === null) === (existing.threadId === null)
+@@ -2439,6 +2554,31 @@ const make = Effect.gen(function* () {
+       function* (scope, input) {
+         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
+         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
++        const callerLineage = yield* buildNavigatorCallerLineage(
++          threadManagement.getThreadShell,
++          parent?.thread.id,
++          parent?.thread,
++        );
++        yield* assertNavigatorWriteAllowed(
++          parent?.thread.id ?? scope.thread?.threadId,
++          callerLineage,
++          scope.thread?.runId,
++        );
++        yield* assertNavigatorProjectAccess(parent?.thread.id, existing.projectId, callerLineage);
++        if (existing.threadId !== null) {
++          const taskTarget = yield* buildNavigatorTargetThread(threadManagement.getThreadShell, {
++            id: existing.threadId,
++            projectId: existing.projectId,
++            checkAncestors: true,
++          });
++          yield* assertNavigatorThreadAccess(
++            parent?.thread.id,
++            taskTarget,
++            callerLineage,
++            "write",
++            scope.thread?.runId,
++          );
 +        }
          yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
          yield* scheduledTasks
            .delete({ id: existing.id })
-@@ -3393,6 +3487,17 @@ const make = Effect.gen(function* () {
+@@ -3393,6 +3533,17 @@ const make = Effect.gen(function* () {
      createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
        function* (callerScope, input) {
          const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
@@ -258,7 +347,7 @@ index bc0e600..124c45a 100644
          const parentRun = ThreadManagementService.latestActiveRun(parent);
          if (
            parentRun === undefined ||
-@@ -3600,6 +3705,11 @@ const make = Effect.gen(function* () {
+@@ -3600,6 +3751,11 @@ const make = Effect.gen(function* () {
      ),
      listThreads: Effect.fn("OrchestratorMcpService.listThreads")(function* (scope, input) {
        const { parent } = yield* loadCaller(scope, []);
@@ -270,7 +359,7 @@ index bc0e600..124c45a 100644
        const projectId = input.allProjects
          ? null
          : yield* resolveProjectTarget(
-@@ -3608,11 +3718,12 @@ const make = Effect.gen(function* () {
+@@ -3608,11 +3764,12 @@ const make = Effect.gen(function* () {
              "Pass projectId, or allProjects: true for every project. This MCP client is not running inside a T3 thread.",
            );
        if (!input.allProjects && input.projectId !== undefined) {
@@ -284,7 +373,7 @@ index bc0e600..124c45a 100644
          .listProjectThreads({
            projectId: projectId ?? undefined,
            includeSubagents: input.includeSubagents !== false,
-@@ -3638,7 +3749,7 @@ const make = Effect.gen(function* () {
+@@ -3638,7 +3795,7 @@ const make = Effect.gen(function* () {
                ),
              )
            : null;
@@ -293,7 +382,7 @@ index bc0e600..124c45a 100644
          .filter((thread) => mayBeLiveIds === null || mayBeLiveIds.has(thread.id))
          .filter(
            (thread) =>
-@@ -3654,6 +3765,50 @@ const make = Effect.gen(function* () {
+@@ -3654,6 +3811,50 @@ const make = Effect.gen(function* () {
              input.snoozed !== true ||
              (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs),
          );
@@ -344,7 +433,7 @@ index bc0e600..124c45a 100644
        // Shells are the costly part, so build them only for the threads the page needs.
        const shellsOf = (threads: ReadonlyArray<{ readonly id: ThreadId }>) =>
          threads.length === 0
-@@ -3780,7 +3935,23 @@ const make = Effect.gen(function* () {
+@@ -3780,7 +3981,23 @@ const make = Effect.gen(function* () {
              );
        // A read past the end of an item's text shows the agent nothing to acknowledge.
        const readPastEnd = (input.textOffset ?? 0) > 0 && items.every((item) => !item.text);
@@ -370,7 +459,7 @@ index bc0e600..124c45a 100644
            const transfer = taskResultTransfer(parent.thread.id, target, task);
            const resultRunId = transfer?.sourcePoint.runId ?? delegatedTaskRun(target, task)?.id;
 diff --git a/apps/server/src/mcp/ThreadMetadataMcpService.ts b/apps/server/src/mcp/ThreadMetadataMcpService.ts
-index 355fba9..11866f8 100644
+index 355fba95..67726930 100644
 --- a/apps/server/src/mcp/ThreadMetadataMcpService.ts
 +++ b/apps/server/src/mcp/ThreadMetadataMcpService.ts
 @@ -14,6 +14,11 @@ import * as DateTime from "effect/DateTime";
@@ -385,7 +474,7 @@ index 355fba9..11866f8 100644
  import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
  import type { McpInvocationScope } from "./McpInvocationContext.ts";
  import { threadNotFound } from "./threadAccess.ts";
-@@ -149,6 +154,19 @@ const make = Effect.gen(function* () {
+@@ -149,6 +154,25 @@ const make = Effect.gen(function* () {
          `Thread ${threadId} was not found.`,
        );
      }
@@ -401,12 +490,18 @@ index 355fba9..11866f8 100644
 +      threadManagement.getThreadShell,
 +      shell,
 +    );
-+    yield* assertNavigatorThreadAccess(scope.thread?.threadId, navigatorTarget, callerLineage);
++    yield* assertNavigatorThreadAccess(
++      scope.thread?.threadId,
++      navigatorTarget,
++      callerLineage,
++      "write",
++      scope.thread?.runId,
++    );
      const requestKey =
        input.clientRequestId === undefined ? yield* random.uuidV4() : input.clientRequestId;
      const updateCommandId = commandId({
 diff --git a/apps/server/src/mcp/threadAccess.ts b/apps/server/src/mcp/threadAccess.ts
-index f387f48..66f9ad1 100644
+index f387f481..66f9ad1b 100644
 --- a/apps/server/src/mcp/threadAccess.ts
 +++ b/apps/server/src/mcp/threadAccess.ts
 @@ -22,6 +22,12 @@ import {
@@ -464,10 +559,16 @@ index f387f48..66f9ad1 100644
      .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
        turnItemTypes: ["user_input_request"],
 diff --git a/apps/server/src/mcp/toolkits/issues/handlers.ts b/apps/server/src/mcp/toolkits/issues/handlers.ts
-index 1b4235e..5656ed6 100644
+index 1b4235ec..0d58b3e1 100644
 --- a/apps/server/src/mcp/toolkits/issues/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/issues/handlers.ts
-@@ -11,6 +11,12 @@ import * as Effect from "effect/Effect";
+@@ -1,4 +1,5 @@
+ import {
++  OrchestratorMcpFailure,
+   threadIssueKeysEqual,
+   type IssueDetail,
+   type IssueRef,
+@@ -11,6 +12,13 @@ import * as Effect from "effect/Effect";
  import * as Option from "effect/Option";
  
  import * as IssueService from "../../../issue/IssueService.ts";
@@ -476,11 +577,12 @@ index 1b4235e..5656ed6 100644
 +  assertNavigatorThreadAccess,
 +  buildNavigatorCallerLineage,
 +  buildNavigatorTargetThread,
++  isScopedXtworkNavigatorCaller,
 +} from "../../../im/XtworkNavigatorScope.ts";
  import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
  import * as ThreadIssueService from "../../../orchestration-v2/ThreadIssueService.ts";
  import * as McpInvocationContext from "../../McpInvocationContext.ts";
-@@ -60,21 +66,27 @@ const make = Effect.gen(function* () {
+@@ -60,21 +68,27 @@ const make = Effect.gen(function* () {
    const issues = yield* IssueService.IssueService;
    const threadIssues = yield* ThreadIssueService.ThreadIssueService;
  
@@ -517,7 +619,7 @@ index 1b4235e..5656ed6 100644
      const threadId = requested ?? scope.thread?.threadId;
      if (threadId === undefined) return yield* new IssueThreadRequiredError();
      const thread = yield* engine.getThreadShell(threadId).pipe(
-@@ -84,6 +96,11 @@ const make = Effect.gen(function* () {
+@@ -84,6 +98,11 @@ const make = Effect.gen(function* () {
      if (Option.isNone(thread) || thread.value.deletedAt !== null) {
        return yield* new IssueThreadNotFoundError({ threadId });
      }
@@ -529,7 +631,7 @@ index 1b4235e..5656ed6 100644
      return thread.value;
    });
  
-@@ -91,10 +108,13 @@ const make = Effect.gen(function* () {
+@@ -91,10 +110,13 @@ const make = Effect.gen(function* () {
    const requireProjectScope = Effect.fn("IssuesToolkit.requireProjectScope")(function* (
      requested: ProjectId | undefined,
    ) {
@@ -546,7 +648,7 @@ index 1b4235e..5656ed6 100644
      return yield* issues
        .projectScope(projectId)
        .pipe(Effect.mapError(() => new IssueProjectNotFoundError({ projectId })));
-@@ -108,16 +128,20 @@ const make = Effect.gen(function* () {
+@@ -108,16 +130,30 @@ const make = Effect.gen(function* () {
    const resolveTarget = Effect.fn("IssuesToolkit.resolveTarget")(function* (
      input: IssueTargetInput,
    ) {
@@ -560,6 +662,16 @@ index 1b4235e..5656ed6 100644
 +      const preferred = input.projectId ?? caller?.projectId;
        const resolved = yield* issues.resolveUrl(input.url, preferred);
 +      yield* assertNavigatorProjectAccess(scope.thread?.threadId, resolved.projectId, callerLineage);
++      if (
++        isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage) &&
++        !resolved.writable
++      ) {
++        return yield* new OrchestratorMcpFailure({
++          code: "capability_denied",
++          message:
++            "Issue URL belongs to a repository outside this Navigator's authorized local projects.",
++        });
++      }
        return { ...resolved, url: input.url } satisfies ResolvedTarget;
      }
      if (input.key === undefined) return yield* new IssueTargetIncompleteError();
@@ -572,7 +684,7 @@ index 1b4235e..5656ed6 100644
        url: null,
        writable: true,
 diff --git a/apps/server/src/mcp/toolkits/project/handlers.ts b/apps/server/src/mcp/toolkits/project/handlers.ts
-index 86e3350..486a413 100644
+index 86e3350b..6156ef72 100644
 --- a/apps/server/src/mcp/toolkits/project/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/project/handlers.ts
 @@ -36,6 +36,11 @@ import { resolveRuntimeMode } from "../../delegatedTaskModes.ts";
@@ -598,20 +710,27 @@ index 86e3350..486a413 100644
  });
  export const layer = McpToolAccess.toLayer(ProjectToolkit, {
    t3_thread_launch: McpToolAccess.startsThreads(
-@@ -172,7 +177,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -172,7 +177,18 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
        Effect.gen(function* () {
          const scope = yield* McpInvocationContext.McpInvocationContext;
          const context = yield* readCaller();
 -        const { caller } = context;
 +        const { caller, callerLineage } = context;
 +        const effectiveLineage = callerLineage ?? caller?.lineage;
++        if (isScopedXtworkNavigatorCaller(caller?.id ?? scope.thread?.threadId, effectiveLineage)) {
++          return yield* new OrchestratorMcpFailure({
++            code: "capability_denied",
++            message:
++              "Launching bare root threads is disabled for scoped Navigator sessions; use navigator__dispatch_crew instead.",
++          });
++        }
 +        if (input.projectId !== undefined) {
 +          yield* assertNavigatorProjectAccess(caller?.id, input.projectId, effectiveLineage);
 +        }
          // A retry with the same key replays the first launch: the ids derive
          // from the caller and the key, and the launch service replays a
          // command it already accepted.
-@@ -210,6 +219,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -210,6 +226,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                  ),
                )).projectId
              : yield* resolveProjectId(context, input.projectId);
@@ -619,7 +738,7 @@ index 86e3350..486a413 100644
          // A retry of an accepted launch replays it: it keeps the model it started
          // with and skips the checks only a new launch needs, which the project
          // may no longer pass, such as a base branch deleted since.
-@@ -405,16 +415,44 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -405,16 +422,44 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
    ),
    t3_project_list: McpToolAccess.reads((input) =>
      Effect.gen(function* () {
@@ -670,7 +789,7 @@ index 86e3350..486a413 100644
        const result = yield* projects.getById(input.projectId).pipe(Effect.mapError(unavailable));
        if (Option.isNone(result))
          return yield* new OrchestratorMcpFailure({
-@@ -427,7 +465,13 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -427,7 +472,13 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
    t3_project_create: McpToolAccess.writesEnvironment(
      ({ workspaceRoot, ...input }) =>
        Effect.gen(function* () {
@@ -685,7 +804,7 @@ index 86e3350..486a413 100644
          if (workspaceRoot === undefined) {
            // Only updates record model defaults; reject defaults that creation would silently drop.
            if (
-@@ -474,7 +518,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -474,7 +525,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
    ),
    t3_project_update: McpToolAccess.writesEnvironment((input) =>
      Effect.gen(function* () {
@@ -699,7 +818,7 @@ index 86e3350..486a413 100644
        return yield* projects
          .update({ ...input, commandId: yield* newCommandId() })
          .pipe(Effect.mapError(projectFailure));
-@@ -482,6 +531,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -482,6 +538,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
    ),
    t3_project_delete: McpToolAccess.writesEnvironment((input) =>
      Effect.gen(function* () {
@@ -712,7 +831,7 @@ index 86e3350..486a413 100644
        const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
        if (yield* folders.isScratchProject(input.projectId))
          return yield* new OrchestratorMcpFailure({
-@@ -489,7 +544,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -489,7 +551,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
            message:
              '"No project" is the built-in scratch project and cannot be deleted through MCP. The user can remove it in Settings.',
          });
@@ -720,7 +839,7 @@ index 86e3350..486a413 100644
        const clones = yield* ProjectCloneTracker.ProjectCloneTracker;
        return yield* mutateProjectWithClone(projects, clones, {
          ...input,
-@@ -501,6 +555,13 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -501,6 +562,13 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
    t3_project_clone: McpToolAccess.writesEnvironment(
      (input) =>
        Effect.gen(function* () {
@@ -735,10 +854,17 @@ index 86e3350..486a413 100644
          // Agents' MCP calls have their own long budget, and an aborted call interrupts git.
          return yield* repositories.cloneRepository(input, { timeoutMs: null }).pipe(
 diff --git a/apps/server/src/mcp/toolkits/pullRequests/handlers.ts b/apps/server/src/mcp/toolkits/pullRequests/handlers.ts
-index 884dd09..636ccf1 100644
+index 884dd09a..1a0a9ab3 100644
 --- a/apps/server/src/mcp/toolkits/pullRequests/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/pullRequests/handlers.ts
-@@ -12,6 +12,16 @@ import * as Effect from "effect/Effect";
+@@ -1,5 +1,6 @@
+ import {
+   CommandId,
++  OrchestratorMcpFailure,
+   type OrchestrationProjectShell,
+   type PullRequestState,
+   type OrchestrationV2ThreadShell,
+@@ -12,6 +13,16 @@ import * as Effect from "effect/Effect";
  import * as Option from "effect/Option";
  
  import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
@@ -755,7 +881,7 @@ index 884dd09..636ccf1 100644
  import * as ProjectService from "../../../project/ProjectService.ts";
  import * as PullRequestWatchService from "../../../pullRequest/PullRequestWatchService.ts";
  import { resolveTarget, type ResolvedTarget } from "../../../pullRequest/pullRequestTarget.ts";
-@@ -157,6 +167,23 @@ const make = Effect.gen(function* () {
+@@ -157,6 +168,23 @@ const make = Effect.gen(function* () {
        Effect.map((uuid) => CommandId.make(`server:${tag}:${threadId}:${uuid}`)),
      );
  
@@ -779,7 +905,7 @@ index 884dd09..636ccf1 100644
    const requireThread = Effect.fn("PullRequestsToolkit.requireThread")(function* (
      Failure:
        | typeof PullRequestLinkFailedError
-@@ -164,7 +191,7 @@ const make = Effect.gen(function* () {
+@@ -164,7 +192,7 @@ const make = Effect.gen(function* () {
        | typeof PullRequestListFailedError,
      requested: ThreadId | undefined,
    ) {
@@ -788,7 +914,7 @@ index 884dd09..636ccf1 100644
      const threadId = requested ?? scope.thread?.threadId;
      if (threadId === undefined) {
        return yield* new PullRequestThreadRequiredError();
-@@ -176,6 +203,17 @@ const make = Effect.gen(function* () {
+@@ -176,6 +204,17 @@ const make = Effect.gen(function* () {
      if (Option.isNone(thread) || thread.value.deletedAt !== null) {
        return yield* threadNotFound(engine, scope, threadId, `Thread ${threadId} was not found.`);
      }
@@ -806,7 +932,7 @@ index 884dd09..636ccf1 100644
      return thread.value;
    });
  
-@@ -202,9 +240,21 @@ const make = Effect.gen(function* () {
+@@ -202,9 +241,46 @@ const make = Effect.gen(function* () {
      input: PullRequestTargetInput,
      watching: boolean,
    ) {
@@ -814,7 +940,7 @@ index 884dd09..636ccf1 100644
 +    const { scope, callerLineage } = yield* callerContext();
      const threadId = input.threadId ?? scope.thread?.threadId;
      if (threadId === undefined) return yield* new PullRequestThreadRequiredError();
-+    if (isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage)) {
++    if (isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage) && (hasActiveXtworkPolicyHook() || isExplicitlyScopedXtworkCaller(scope.thread?.threadId, callerLineage))) {
 +      const shell = yield* engine
 +        .getThreadShell(threadId)
 +        .pipe(Effect.mapError((cause) => new PullRequestLinkFailedError({ cause })));
@@ -824,14 +950,41 @@ index 884dd09..636ccf1 100644
 +          ? shell
 +          : { id: threadId, checkAncestors: true },
 +      );
-+      yield* assertNavigatorThreadAccess(scope.thread?.threadId, navigatorTarget, callerLineage);
++      yield* assertNavigatorThreadAccess(
++        scope.thread?.threadId,
++        navigatorTarget,
++        callerLineage,
++        "write",
++        scope.thread?.runId,
++      );
++      const [located] = yield* locateAll(
++        [
++          {
++            ...(input.url !== undefined ? { url: input.url } : {}),
++            ...(input.host !== undefined ? { host: input.host } : {}),
++            ...(input.repository !== undefined ? { repository: input.repository } : {}),
++            ...(input.number !== undefined ? { number: input.number } : {}),
++          },
++        ],
++        shell?.projectId,
++      );
++      if (located === undefined || located.target === null || located.project === undefined) {
++        return yield* new OrchestratorMcpFailure({
++          code: "capability_denied",
++          message:
++            located?.failure ??
++            "Pull request repository is outside this Navigator's authorized local projects.",
++        });
++      }
 +    }
      return yield* watches.setWatching({ threadId, target: input, watching }).pipe(
        Effect.catchTags({
          PullRequestWatchThreadNotFoundError: (error) =>
-@@ -216,46 +266,63 @@ const make = Effect.gen(function* () {
+@@ -215,47 +291,81 @@ const make = Effect.gen(function* () {
+ 
    const locateAll = Effect.fn("PullRequestsToolkit.locateAll")(function* (
      targets: ReadonlyArray<Omit<PullRequestTargetInput, "threadId">>,
++    fallbackProjectId?: OrchestrationProjectShell["id"],
    ) {
 -    const scope = yield* McpInvocationContext.requireMcpCapability("pull-requests");
 -    const callerThread =
@@ -842,7 +995,7 @@ index 884dd09..636ccf1 100644
 -            Effect.map((shell) => shell ?? undefined),
 -          );
 +    const { scope, caller: callerThread, callerLineage } = yield* callerContext();
-+    const scoped = isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage);
++    const scoped = isScopedXtworkNavigatorCaller(scope.thread?.threadId, callerLineage) && (hasActiveXtworkPolicyHook() || isExplicitlyScopedXtworkCaller(scope.thread?.threadId, callerLineage));
      const known = yield* projects
        .listShells()
        .pipe(Effect.mapError((cause) => new PullRequestListFailedError({ cause })));
@@ -853,6 +1006,9 @@ index 884dd09..636ccf1 100644
 +        )
 +      : known;
 +    const callerProject = allowedKnown.find((project) => project.id === callerThread?.projectId);
++    const fallbackProject = allowedKnown.find(
++      (project) => project.id === (fallbackProjectId ?? callerThread?.projectId),
++    );
      // A pull request named by host and repository builds its URL through the project that holds
      // it, which need not be the caller's.
      const urlProject = (input: PullRequestTargetInput) =>
@@ -861,9 +1017,12 @@ index 884dd09..636ccf1 100644
 -            known,
 +            allowedKnown,
              { host: input.host, repository: input.repository },
-             callerProject,
-           ) ?? callerProject)
-         : callerProject;
+-            callerProject,
+-          ) ?? callerProject)
+-        : callerProject;
++            fallbackProject,
++          ) ?? fallbackProject)
++        : fallbackProject;
      return yield* Effect.forEach(targets, (input) =>
        resolveTarget(input, urlProject(input)).pipe(
 -        Effect.map((target) => ({
@@ -882,22 +1041,35 @@ index 884dd09..636ccf1 100644
 -            failure: error.message,
 +        Effect.flatMap((target) =>
 +          Effect.gen(function* () {
-+            const rawMatchedProject = projectForPullRequest(known, target, callerProject);
-+            if (
-+              scoped &&
-+              rawMatchedProject !== undefined &&
-+              !isNavigatorProjectAllowed(scope.thread?.threadId, rawMatchedProject.id, callerLineage)
-+            ) {
-+              yield* assertNavigatorProjectAccess(
-+                scope.thread?.threadId,
-+                rawMatchedProject.id,
-+                callerLineage,
-+              );
++            const rawMatchedProject = projectForPullRequest(known, target, fallbackProject);
++            const allowedProject = projectForPullRequest(allowedKnown, target, fallbackProject);
++            if (scoped) {
++              if (
++                rawMatchedProject !== undefined &&
++                !isNavigatorProjectAllowed(
++                  scope.thread?.threadId,
++                  rawMatchedProject.id,
++                  callerLineage,
++                )
++              ) {
++                yield* assertNavigatorProjectAccess(
++                  scope.thread?.threadId,
++                  rawMatchedProject.id,
++                  callerLineage,
++                );
++              }
++              if (allowedProject === undefined) {
++                return yield* new OrchestratorMcpFailure({
++                  code: "capability_denied",
++                  message:
++                    "Pull request repository is outside this Navigator's authorized local projects.",
++                });
++              }
 +            }
 +            return {
 +              input,
 +              target,
-+              project: projectForPullRequest(allowedKnown, target, callerProject),
++              project: allowedProject,
 +              callerProject,
 +              failure: null,
 +            };
@@ -917,8 +1089,51 @@ index 884dd09..636ccf1 100644
        ),
      );
    });
+@@ -287,6 +397,18 @@ const make = Effect.gen(function* () {
+             : {};
+         const project = yield* projectOf(thread, PullRequestLinkFailedError);
+         const target = yield* resolveTarget(input, project);
++        const { scope: linkScope, callerLineage: linkCallerLineage } = yield* callerContext();
++        if (isScopedXtworkNavigatorCaller(linkScope.thread?.threadId, linkCallerLineage) && (hasActiveXtworkPolicyHook() || isExplicitlyScopedXtworkCaller(linkScope.thread?.threadId, linkCallerLineage))) {
++          const [located] = yield* locateAll([{ url: target.url }], thread.projectId);
++          if (located === undefined || located.target === null || located.project === undefined) {
++            return yield* new OrchestratorMcpFailure({
++              code: "capability_denied",
++              message:
++                located?.failure ??
++                "Pull request repository is outside this Navigator's authorized local projects.",
++            });
++          }
++        }
+         const existing = threadPullRequestsOf(thread).find((link) =>
+           threadPullRequestKeysEqual(link, target),
+         );
+@@ -322,6 +444,23 @@ const make = Effect.gen(function* () {
+           else if (!targets.some((seen) => threadPullRequestKeysEqual(seen, target.value)))
+             targets.push(target.value);
+         }
++        const { scope: linkScope, callerLineage: linkCallerLineage } = yield* callerContext();
++        if (
++          targets.length > 0 &&
++          isScopedXtworkNavigatorCaller(linkScope.thread?.threadId, linkCallerLineage) && (hasActiveXtworkPolicyHook() || isExplicitlyScopedXtworkCaller(linkScope.thread?.threadId, linkCallerLineage))
++        ) {
++          const located = yield* locateAll(
++            targets.map((target) => ({ url: target.url })),
++            thread.projectId,
++          );
++          if (located.some((entry) => entry.target === null || entry.project === undefined)) {
++            return yield* new OrchestratorMcpFailure({
++              code: "capability_denied",
++              message:
++                "One or more pull request repositories are outside this Navigator's authorized local projects.",
++            });
++          }
++        }
+         const links = threadPullRequestsOf(thread);
+         const isLinked = (target: ResolvedTarget) =>
+           links.some(
 diff --git a/apps/server/src/mcp/toolkits/thread/handlers.ts b/apps/server/src/mcp/toolkits/thread/handlers.ts
-index 9721746..5534010 100644
+index 97217463..f14e2c2e 100644
 --- a/apps/server/src/mcp/toolkits/thread/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/thread/handlers.ts
 @@ -20,6 +20,13 @@ import {
@@ -935,7 +1150,7 @@ index 9721746..5534010 100644
  import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
  import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
  import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
-@@ -111,11 +118,29 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
+@@ -111,11 +118,46 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
      Effect.gen(function* () {
        const scheduler = yield* ScheduledTasks.ScheduledTaskService;
        const { tasks } = yield* scheduler.list().pipe(Effect.mapError(unavailable));
@@ -946,9 +1161,20 @@ index 9721746..5534010 100644
            code: "invalid_request",
            message: "The scheduled task was not found.",
          });
++      const scope = yield* McpInvocationContext.McpInvocationContext;
 +      const { caller, callerLineage, threads } = yield* readCaller();
 +      const effectiveLineage = callerLineage ?? caller?.lineage;
 +      yield* assertNavigatorProjectAccess(caller?.id, matched.projectId, effectiveLineage);
++      if (
++        isScopedXtworkNavigatorCaller(caller?.id ?? scope.thread?.threadId, effectiveLineage) &&
++        matched.threadId === null
++      ) {
++        return yield* new OrchestratorMcpFailure({
++          code: "capability_denied",
++          message:
++            "Running an unbound scheduled task that creates an unscoped root thread is disabled for scoped Navigator sessions.",
++        });
++      }
 +      if (matched.threadId !== null) {
 +        const targetShell = yield* threads
 +          .getThreadShell(matched.threadId)
@@ -961,12 +1187,26 @@ index 9721746..5534010 100644
 +            checkAncestors: true,
 +          },
 +        );
-+        yield* assertNavigatorThreadAccess(caller?.id, taskTarget, effectiveLineage);
++        yield* assertNavigatorThreadAccess(
++          caller?.id,
++          taskTarget,
++          effectiveLineage,
++          "write",
++          scope.thread?.runId,
++        );
 +      }
        const { task, threadId } = yield* scheduler
          .runNow({ id: input.taskId })
          .pipe(
-@@ -142,11 +167,25 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
+@@ -124,7 +166,6 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
+               new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
+           ),
+         );
+-      const scope = yield* McpInvocationContext.McpInvocationContext;
+       return {
+         taskId: task.id,
+         threadId,
+@@ -142,11 +183,25 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
    ),
    t3_thread_search: McpToolAccess.reads((input) =>
      Effect.gen(function* () {
@@ -995,7 +1235,7 @@ index 9721746..5534010 100644
        return {
          currentThreadId: scope.thread?.threadId ?? null,
 diff --git a/apps/server/src/orchestration-v2/EventSink.ts b/apps/server/src/orchestration-v2/EventSink.ts
-index 69f5959..39ffa2f 100644
+index 69f59598..50e9710c 100644
 --- a/apps/server/src/orchestration-v2/EventSink.ts
 +++ b/apps/server/src/orchestration-v2/EventSink.ts
 @@ -38,8 +38,11 @@ import * as EventStore from "./EventStore.ts";
@@ -1026,7 +1266,7 @@ index 69f5959..39ffa2f 100644
                  input.commandId,
                  stored.event.threadId,
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index c5369fa..dce11da 100644
+index c5369faf..dce11dad 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
 @@ -1,5 +1,6 @@
@@ -1139,7 +1379,7 @@ index c5369fa..dce11da 100644
      }
      if (command.type === "message.dispatch" && command.guestMessageId === undefined &&
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index be816db..59bff25 100644
+index be816dbd..59bff256 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
 @@ -3,6 +3,7 @@ import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwarene
@@ -1367,7 +1607,7 @@ index be816db..59bff25 100644
          );
          return { snapshotSequence: sequenceRows[0]?.snapshot_sequence ?? 0, threads };
 diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
-index dc7db49..43440ef 100644
+index dc7db499..43440ef4 100644
 --- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 +++ b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 @@ -1,8 +1,8 @@
@@ -1490,7 +1730,7 @@ index dc7db49..43440ef 100644
                    runtime.providerSession.capabilities.sessions
                      .supportsMultipleProviderThreadsPerSession,
 diff --git a/apps/server/src/orchestration-v2/ThreadSearch.ts b/apps/server/src/orchestration-v2/ThreadSearch.ts
-index 3ad48b2..6c48786 100644
+index 3ad48b26..6c487864 100644
 --- a/apps/server/src/orchestration-v2/ThreadSearch.ts
 +++ b/apps/server/src/orchestration-v2/ThreadSearch.ts
 @@ -1,3 +1,4 @@
@@ -1752,7 +1992,7 @@ index 3ad48b2..6c48786 100644
      });
      const messageHits = matches
 diff --git a/packages/provider-core/src/server/mcpSession.ts b/packages/provider-core/src/server/mcpSession.ts
-index 963e641..3ddf314 100644
+index 963e641c..3ddf3148 100644
 --- a/packages/provider-core/src/server/mcpSession.ts
 +++ b/packages/provider-core/src/server/mcpSession.ts
 @@ -26,6 +26,7 @@ export interface McpProviderSessionConfig {
@@ -1764,7 +2004,7 @@ index 963e641..3ddf314 100644
  
  export function withAgentDeviceEnvironment(
 diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
-index 9e7e5dd..e06bfbd 100644
+index 9e7e5dd0..e06bfbd1 100644
 --- a/packages/provider-pi/src/server/adapter.ts
 +++ b/packages/provider-pi/src/server/adapter.ts
 @@ -508,7 +508,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
@@ -1805,7 +2045,7 @@ index 9e7e5dd..e06bfbd 100644
              }
              const resolvedAt = yield* DateTime.now;
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
-index 04f1fb6..b2b6454 100644
+index 04f1fb68..b2b64549 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
 @@ -393,9 +393,18 @@ export default async function t3McpExtension(pi: ExtensionAPI) {

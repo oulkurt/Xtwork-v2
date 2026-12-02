@@ -658,7 +658,13 @@ export const layer = Layer.effectDiscard(
                                   );
                                 }
                               }
-                              const latestTool = activeTools.get(currentTool.name);
+                              const cachedTool = activeTools.get(currentTool.name);
+                              if (cachedTool === undefined) {
+                                throw new Error(`Plugin tool "${currentTool.name}" is disabled.`);
+                              }
+                              const latestTool = needsApproval
+                                ? (await host.list(signal)).find((entry) => entry.name === currentTool.name)
+                                : cachedTool;
                               if (latestTool === undefined) {
                                 throw new Error(`Plugin tool "${currentTool.name}" is disabled.`);
                               }

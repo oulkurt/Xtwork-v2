@@ -3564,4 +3564,363 @@ describe("ADR-014 v2.1 Slice 3: Deterministic Zero-Burn Patrols, 7 Templates, an
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("closes Round-7 Slice 3 gaps: atomic EventSink Crew running commit without false reconcile interrupt, concurrent multi-project launch, interrupt cleanup of inFlightLaunches, idempotent concurrent clientRequestId, patrol mid-precheck revoke/pause abort, partial-error last_run_at preservation, read-error reporting, due-patrol disable check, and idle-patrol summary preservation", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "xtwork-r7-s3-"));
+    const repoA = join(tempDir, "repo-a");
+    const repoB = join(tempDir, "repo-b");
+    try {
+      await mkdir(repoA, { recursive: true });
+      await mkdir(repoB, { recursive: true });
+      for (const repo of [repoA, repoB]) {
+        execFileSync("git", ["init", "-q"], { cwd: repo });
+        execFileSync("git", ["config", "user.email", "test@xtwork.local"], { cwd: repo });
+        execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+        await writeFile(join(repo, "init.txt"), "init\n", "utf8");
+        execFileSync("git", ["add", "."], { cwd: repo });
+        execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+      }
+      await writeFile(join(repoA, "dirty-a.txt"), "secret-file-a\n", "utf8");
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const l1 = yield* leaders.createLeader({
+            id: "leader-r7-s3",
+            name: "R7 S3 Leader",
+            awarenessScope: { kind: "projects", projectIds: ["proj-r7-a", "proj-r7-b"] },
+            dispatchProjectIds: ["proj-r7-a", "proj-r7-b"],
+            capabilityTier: "scoped_dispatch",
+          });
+          yield* leaders.updateLeader(l1.id, { pinnedThreadId: "xtwork-leader-r7-s3" });
+          const runChild = Effect.runPromiseWith(yield* Effect.context<never>());
+          setActiveXtworkPolicyHook({
+            isProtectedThread: () => false,
+            getProtectedContext: () => undefined,
+            resolveProviderPolicy: () => ({
+              protected: false,
+              policyDigest: null,
+              failClosed: false,
+              policyChanged: false,
+            }),
+            hasPersistedRunPolicy: () => false,
+            bindRunPolicyInTxn: (cmdId, tid, rid) =>
+              leaders.bindRunPolicy(cmdId, tid, rid).pipe(Effect.mapError((err) => imError(err))),
+            publishBoundRunPolicySync: () => {},
+            recordNativeThreadPolicy: () => Effect.void,
+            findLeaderByDesktopThread: (tid) => leaders.findLeaderByDesktopThreadSync(tid),
+            findLeaderById: (id) => leaders.findLeaderByIdSync(id),
+            getRunPolicy: (rid) => leaders.getRunPolicySync(rid),
+            resolveRunTriggerOrigin: (tid, rid) => leaders.resolveRunTriggerOriginSync(tid, rid),
+          });
+
+          try {
+            const dispatchedCommands: Array<{ readonly type: string; readonly threadId: string }> = [];
+            const runsByThread = new Map<string, Array<{ readonly id: string; status: string }>>();
+            let releaseAfterBind: Deferred.Deferred<void> | null = null;
+            let bindEntered: Deferred.Deferred<void> | null = null;
+            let holdProjADispatch: Deferred.Deferred<void> | null = null;
+            let projADispatchStarted: Deferred.Deferred<void> | null = null;
+            let projBDispatched: Deferred.Deferred<void> | null = null;
+
+            const orchestratorMock = {
+              dispatch: (cmd: { readonly type: string; readonly commandId: string; readonly threadId: string; readonly projectId?: string }) =>
+                Effect.gen(function* () {
+                  dispatchedCommands.push({ type: cmd.type, threadId: cmd.threadId });
+                  if (cmd.type === "thread.create") {
+                    const runId = `run-${cmd.threadId}`;
+                    if (hasActiveLaunchCommitGuard(cmd.commandId)) {
+                      yield* bindXtworkRunPolicyInTxn(cmd.commandId, cmd.threadId, runId);
+                    }
+                    const list = runsByThread.get(cmd.threadId) ?? [];
+                    list.push({ id: runId, status: "running" });
+                    runsByThread.set(cmd.threadId, list);
+                    if (bindEntered && releaseAfterBind) {
+                      yield* Deferred.succeed(bindEntered, undefined);
+                      yield* Deferred.await(releaseAfterBind);
+                    }
+                    if (cmd.projectId === "proj-r7-a" && holdProjADispatch && projADispatchStarted) {
+                      yield* Deferred.succeed(projADispatchStarted, undefined);
+                      yield* Deferred.await(holdProjADispatch);
+                    }
+                    if (cmd.projectId === "proj-r7-b" && projBDispatched) {
+                      yield* Deferred.succeed(projBDispatched, undefined);
+                    }
+                    return {
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "run.created" as const,
+                            threadId: cmd.threadId,
+                            payload: { id: runId },
+                          },
+                        },
+                      ],
+                    };
+                  }
+                  if (cmd.type === "run.interrupt") {
+                    const list = runsByThread.get(cmd.threadId) ?? [];
+                    runsByThread.set(
+                      cmd.threadId,
+                      list.map((r) => ({ ...r, status: "interrupted" })),
+                    );
+                  }
+                  return { storedEvents: [] };
+                }),
+              getThreadRecords: (tid: ThreadId) =>
+                Effect.succeed({
+                  runs: runsByThread.get(tid as string) ?? [],
+                }),
+            };
+
+            const scheduler = yield* makeCrewScheduler({
+              leaders,
+              items,
+              inquiries,
+              orchestrator: orchestratorMock as never,
+            });
+
+            bindEntered = yield* Deferred.make<void>();
+            releaseAfterBind = yield* Deferred.make<void>();
+            const launchFiber = yield* Effect.forkChild(
+              scheduler.requestCrewDispatch({
+                leaderId: l1.id,
+                projectId: "proj-r7-a",
+                title: "Atomic Crew Launch",
+                prompt: "Work on A",
+                clientRequestId: "r7-atomic-a",
+                triggerOrigin: "desktop_user",
+              }),
+            );
+            yield* Deferred.await(bindEntered);
+            const now1 = yield* Clock.currentTimeMillis;
+            yield* scheduler.reconcileCrewRuns(now1);
+            yield* Deferred.succeed(releaseAfterBind, undefined);
+            const launchRes = yield* Fiber.join(launchFiber);
+            expect(launchRes.status).toBe("launched");
+            expect(launchRes.crew.state).toBe("running");
+            expect(dispatchedCommands.filter((c) => c.type === "run.interrupt")).toHaveLength(0);
+            bindEntered = null;
+            releaseAfterBind = null;
+
+            const dupCalls = yield* Effect.all(
+              [
+                scheduler.requestCrewDispatch({
+                  leaderId: l1.id,
+                  projectId: "proj-r7-a",
+                  title: "Concurrent Dup",
+                  prompt: "Dup",
+                  clientRequestId: "r7-dup-key",
+                  triggerOrigin: "desktop_user",
+                  deferLaunch: true,
+                }),
+                scheduler.requestCrewDispatch({
+                  leaderId: l1.id,
+                  projectId: "proj-r7-a",
+                  title: "Concurrent Dup",
+                  prompt: "Dup",
+                  clientRequestId: "r7-dup-key",
+                  triggerOrigin: "desktop_user",
+                  deferLaunch: true,
+                }),
+              ],
+              { concurrency: "unbounded" },
+            );
+            expect(dupCalls[0].crew.crewId).toBe(dupCalls[1].crew.crewId);
+
+            yield* scheduler.cancelCrew({ crewId: launchRes.crew.crewId, leaderId: l1.id, reason: "cleanup" });
+            yield* scheduler.cancelCrew({ crewId: dupCalls[0].crew.crewId, leaderId: l1.id, reason: "cleanup" });
+            const now2 = yield* Clock.currentTimeMillis;
+            yield* scheduler.reconcileCrewRuns(now2);
+
+            const qA = yield* scheduler.requestCrewDispatch({
+              leaderId: l1.id,
+              projectId: "proj-r7-a",
+              title: "Batch Slow A",
+              prompt: "Slow A",
+              clientRequestId: "r7-batch-a",
+              triggerOrigin: "desktop_user",
+              deferLaunch: true,
+            });
+            const qB = yield* scheduler.requestCrewDispatch({
+              leaderId: l1.id,
+              projectId: "proj-r7-b",
+              title: "Batch Fast B",
+              prompt: "Fast B",
+              clientRequestId: "r7-batch-b",
+              triggerOrigin: "desktop_user",
+              deferLaunch: true,
+            });
+            projADispatchStarted = yield* Deferred.make<void>();
+            holdProjADispatch = yield* Deferred.make<void>();
+            projBDispatched = yield* Deferred.make<void>();
+            const batchFiber = yield* Effect.forkChild(scheduler.reconcileCrewRuns(now2 + 1000));
+            yield* Deferred.await(projADispatchStarted);
+            yield* Deferred.await(projBDispatched);
+            const bDuringA = yield* scheduler.getCrew(qB.crew.crewId);
+            expect(bDuringA?.state).toBe("running");
+            yield* Deferred.succeed(holdProjADispatch, undefined);
+            yield* Fiber.join(batchFiber);
+            expect((yield* scheduler.getCrew(qA.crew.crewId))?.state).toBe("running");
+            holdProjADispatch = null;
+            projADispatchStarted = null;
+            projBDispatched = null;
+
+            let failProjectList = false;
+            let failProjectionRead = false;
+            let failRepoB = false;
+            let onGitCmdForRevoke: (() => Promise<void>) | null = null;
+            let patrolWakeCount = 0;
+            const patrolSvc = yield* makeNavigatorPatrolService({
+              leaders,
+              items,
+              orchestrator: {
+                dispatch: () => {
+                  patrolWakeCount += 1;
+                  return Effect.succeed({ storedEvents: [] });
+                },
+              } as never,
+              projectStore: {
+                listShells: () =>
+                  failProjectList
+                    ? Effect.fail(imError("project list unavailable"))
+                    : Effect.succeed([
+                        { id: ProjectId.make("proj-r7-a"), title: "Repo A", workspaceRoot: repoA },
+                        { id: ProjectId.make("proj-r7-b"), title: "Repo B", workspaceRoot: repoB },
+                      ]),
+              } as never,
+              projection: {
+                getAgentAwarenessSnapshot: () =>
+                  failProjectionRead
+                    ? Effect.fail(imError("projection unavailable"))
+                    : Effect.succeed({ snapshotSequence: 1, threads: [] }),
+              } as never,
+              commandRunner: async (input) => {
+                if (onGitCmdForRevoke) {
+                  const hook = onGitCmdForRevoke;
+                  onGitCmdForRevoke = null;
+                  await hook();
+                }
+                if (failRepoB && input.cwd === repoB && input.args[0] === "status") {
+                  return { stdout: "", stderr: "fatal: transient repo B error", ok: false };
+                }
+                const stdout = execFileSync(input.command, [...input.args], {
+                  cwd: input.cwd,
+                  encoding: "utf8",
+                });
+                return { stdout, stderr: "", ok: true };
+              },
+            });
+
+            const pListErr = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Read Error Patrol",
+              kind: "git_repo_health",
+              projectIds: ["proj-r7-a"],
+            });
+            failProjectList = true;
+            const listErrRun = yield* patrolSvc.runPatrolNow(pListErr.id, l1.id);
+            expect(listErrRun.outcome).toBe("error");
+            failProjectList = false;
+
+            const pSnapErr = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Snap Error Patrol",
+              kind: "threads_attention",
+              projectIds: ["proj-r7-a"],
+            });
+            failProjectionRead = true;
+            const snapErrRun = yield* patrolSvc.runPatrolNow(pSnapErr.id, l1.id);
+            expect(snapErrRun.outcome).toBe("error");
+            failProjectionRead = false;
+
+            yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Brand New Idle Patrol",
+              kind: "items_due",
+              enabled: false,
+            });
+            expect((yield* patrolSvc.summarizeLeader(l1.id)).lastOutcome).toBe("error");
+
+            const pPartial = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Partial Repo Fail Patrol",
+              kind: "git_repo_health",
+              projectIds: ["proj-r7-a", "proj-r7-b"],
+            });
+            failRepoB = true;
+            const partialRun = yield* patrolSvc.runPatrolNow(pPartial.id, l1.id, { nowMs: 5_000_000 });
+            expect(partialRun.outcome).toBe("error");
+            expect((yield* patrolSvc.getPatrol(pPartial.id))?.lastRunAt).toBeNull();
+            failRepoB = false;
+
+            const pRevoke = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Mid-Precheck Revoke Patrol",
+              kind: "git_repo_health",
+              projectIds: ["proj-r7-a"],
+              config: { wakeLlmOnDelta: true },
+            });
+            const itemsBeforeRevoke = (yield* items.listItems({ leaderId: l1.id })).length;
+            patrolWakeCount = 0;
+            onGitCmdForRevoke = async () => {
+              await runChild(
+                leaders.updateLeader(l1.id, {
+                  status: "paused",
+                  awarenessScope: { kind: "none", projectIds: [] },
+                }),
+              );
+            };
+            const revokedRun = yield* patrolSvc.runPatrolNow(pRevoke.id, l1.id, { force: true });
+            expect(revokedRun.outcome).toBe("skipped_paused");
+            expect(patrolWakeCount).toBe(0);
+            expect((yield* items.listItems({ leaderId: l1.id })).length).toBe(itemsBeforeRevoke);
+
+            yield* leaders.updateLeader(l1.id, {
+              status: "active",
+              awarenessScope: { kind: "projects", projectIds: ["proj-r7-a"] },
+            });
+            const due1 = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Due First",
+              kind: "git_repo_health",
+              projectIds: ["proj-r7-a"],
+              enabled: true,
+            });
+            const due2 = yield* patrolSvc.createPatrol({
+              leaderId: l1.id,
+              name: "Due Second Disabled Mid-Batch",
+              kind: "git_repo_health",
+              projectIds: ["proj-r7-a"],
+              enabled: true,
+              config: { wakeLlmOnDelta: true },
+            });
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE xtwork_navigator_patrols SET enabled = 0 WHERE id NOT IN (${due1.id}, ${due2.id})
+            `;
+            yield* sql`
+              UPDATE xtwork_navigator_patrols SET next_run_at = 100 WHERE id = ${due1.id}
+            `;
+            yield* sql`
+              UPDATE xtwork_navigator_patrols SET next_run_at = 200 WHERE id = ${due2.id}
+            `;
+            patrolWakeCount = 0;
+            onGitCmdForRevoke = async () => {
+              await runChild(patrolSvc.updatePatrol(due2.id, l1.id, { enabled: false }));
+            };
+            const dueRuns = yield* patrolSvc.runDuePatrols(10_000_000);
+            expect(dueRuns.some((r) => r.patrolId === due2.id)).toBe(false);
+            expect(patrolWakeCount).toBe(0);
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+          }
+        }).pipe(Effect.scoped, Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

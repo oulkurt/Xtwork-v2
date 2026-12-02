@@ -1,42 +1,89 @@
 diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
-index 1082b47..ae94dd5 100644
+index 1082b47e..2558978d 100644
 --- a/apps/server/src/mcp/McpHttpServer.ts
 +++ b/apps/server/src/mcp/McpHttpServer.ts
-@@ -95,6 +95,7 @@ import { MCP_HTTP_PATH } from "../httpCors.ts";
+@@ -32,6 +32,7 @@ import * as ServerSettings from "../serverSettings.ts";
+ import * as DeviceService from "../device/DeviceService.ts";
+ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
+ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
++import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+ import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
+ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+@@ -94,7 +95,13 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
+ import { MCP_HTTP_PATH } from "../httpCors.ts";
  import { requestUrl } from "../requestUrl.ts";
  import * as XtworkImMcp from "../im/XtworkImMcp.ts";
++import { isLeaderDesktopThread } from "../im/XtworkImSecurity.ts";
  import { isProtectedXtworkThread, XtworkIm } from "../im/XtworkImService.ts";
 +import * as XtworkNavigatorMcp from "../im/XtworkNavigatorMcp.ts";
++import {
++  buildNavigatorCallerLineage,
++  type NavigatorCallerLineage,
++} from "../im/XtworkNavigatorScope.ts";
  import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
  import { isPluginToolName } from "./XtworkPluginHost.ts";
  
-@@ -1405,13 +1406,23 @@ export const layerTools = Layer.mergeAll(
+@@ -1405,17 +1412,46 @@ export const layerTools = Layer.mergeAll(
    XtworkPluginMcp.layer,
    XtworkPluginMcp.visibilityLayer,
    XtworkImMcp.layer,
-+  XtworkNavigatorMcp.layer,
-   McpServer.visibility(({ method, target }) =>
-     Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
-       Effect.map((scope) => {
-         const invocation = Option.getOrUndefined(scope);
-         const threadId = invocation?.thread?.threadId;
-         const isProtected = isProtectedXtworkThread(threadId);
+-  McpServer.visibility(({ method, target }) =>
+-    Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+-      Effect.map((scope) => {
+-        const invocation = Option.getOrUndefined(scope);
+-        const threadId = invocation?.thread?.threadId;
+-        const isProtected = isProtectedXtworkThread(threadId);
 -        return method.startsWith("tools/") && !XtworkImMcp.imToolAllowed(threadId, target, method === "tools/list", isProtected)
-+        if (method.startsWith("tools/") && !XtworkImMcp.imToolAllowed(threadId, target, method === "tools/list", isProtected)) {
-+          return false;
-+        }
-+        const navigatorAllowed = XtworkNavigatorMcp.isNavigatorToolVisible({
-+          threadId,
-+          runId: invocation?.thread?.runId,
-+          tool: target,
-+          isProtected,
+-          ? false
+-          : true;
+-      }),
+-    ), { global: true }),
++  XtworkNavigatorMcp.layer,
++  McpServer.visibility(
++    Effect.gen(function* () {
++      const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
++      const threadManagement = Option.getOrUndefined(
++        yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
++      );
++      const getThreadShell = projection ? (id: ThreadId) => projection.getThreadShell(id).pipe(Effect.mapError(() => ({ _tag: "ShellLookupFailed" as const }))) : threadManagement ? (id: ThreadId) => threadManagement.getThreadShell(id).pipe(Effect.mapError(() => ({ _tag: "ShellLookupFailed" as const }))) : undefined;
++      return ({ method, target }: McpServer.MiddlewareOptions) =>
++        Effect.gen(function* () {
++          if (!method.startsWith("tools/")) {
++            return true;
++          }
++          const invocation = Option.getOrUndefined(
++            yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
++          );
++          const threadId = invocation?.thread?.threadId;
++          const isProtected = isProtectedXtworkThread(threadId);
++          if (!XtworkImMcp.imToolAllowed(threadId, target, method === "tools/list", isProtected)) {
++            return false;
++          }
++          const callerLineage: NavigatorCallerLineage | undefined =
++            threadId && !isProtected && !isLeaderDesktopThread(threadId) && getThreadShell
++              ? yield* buildNavigatorCallerLineage(getThreadShell, threadId, undefined).pipe(
++                  Effect.orElseSucceed(() => ({
++                    ancestorThreadIds: ["__unresolved_ancestor__"],
++                  })),
++                )
++              : undefined;
++          return XtworkNavigatorMcp.isNavigatorToolVisible({
++            threadId,
++            runId: invocation?.thread?.runId,
++            tool: target,
++            isProtected,
++            callerLineage,
++          });
 +        });
-+        return method.startsWith("tools/") && !navigatorAllowed
-           ? false
-           : true;
-       }),
++    }),
++    { global: true },
++  ),
+ );
+ 
+ const layerToolExposure = Layer.effect(
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 5f47d0c..1016506 100644
+index decf57b5..c8cd834f 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -90,6 +90,10 @@ import * as Ref from "effect/Ref";
@@ -50,7 +97,7 @@ index 5f47d0c..1016506 100644
  import { isLeaderDesktopThread } from "../im/XtworkImSecurity.ts";
  import {
    assertNavigatorProjectAccess,
-@@ -2747,10 +2751,33 @@ const make = Effect.gen(function* () {
+@@ -2868,10 +2872,33 @@ const make = Effect.gen(function* () {
            message: imDelegationBlock.message,
          });
        }
@@ -84,7 +131,7 @@ index 5f47d0c..1016506 100644
        const isRemoteEnvironmentTarget =
          input.target !== undefined && environmentId !== undefined;
  
-@@ -2894,10 +2921,22 @@ const make = Effect.gen(function* () {
+@@ -3015,10 +3042,22 @@ const make = Effect.gen(function* () {
          yield* requireCapability(callerScope);
          const scope = yield* requireThreadScope(callerScope, "delegate_task");
          // The task's child runs as an ordinary thread there; this thread keeps the task.
@@ -111,7 +158,7 @@ index 5f47d0c..1016506 100644
          return yield* input.mode === "wait"
            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
            : readTask(scope, taskId, false, true);
-@@ -2926,7 +2965,6 @@ const make = Effect.gen(function* () {
+@@ -3047,7 +3086,6 @@ const make = Effect.gen(function* () {
          );
        }
        const providers = yield* loadProviders;
@@ -119,7 +166,7 @@ index 5f47d0c..1016506 100644
        const commandId = stableCommandId({
          scope,
          requestKey: key,
-@@ -3128,7 +3166,7 @@ const make = Effect.gen(function* () {
+@@ -3249,7 +3287,7 @@ const make = Effect.gen(function* () {
        // ThreadManagementService.dispatch is the chokepoint for this command
        // type's own enablement check, using the same command id and its
        // receipt-replay exemption, so no separate assert runs here.
@@ -128,7 +175,7 @@ index 5f47d0c..1016506 100644
          .dispatch({
            type: "delegated_task.request",
            createdBy: "agent",
-@@ -3158,6 +3196,23 @@ const make = Effect.gen(function* () {
+@@ -3279,6 +3317,23 @@ const make = Effect.gen(function* () {
                  ),
            ),
          );
@@ -153,7 +200,7 @@ index 5f47d0c..1016506 100644
          (stored) =>
            stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
 diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
-index c7c4546..cde6691 100644
+index c7c45464..cde6691e 100644
 --- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 +++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 @@ -4,6 +4,7 @@ import {
@@ -198,7 +245,7 @@ index c7c4546..cde6691 100644
            ? session
            : makeDeliverySession(session, startWithHandoffs);
 diff --git a/apps/server/src/peer/PeerMcpClient.ts b/apps/server/src/peer/PeerMcpClient.ts
-index 8c438ad..a060fcc 100644
+index 8c438ad7..a060fcc0 100644
 --- a/apps/server/src/peer/PeerMcpClient.ts
 +++ b/apps/server/src/peer/PeerMcpClient.ts
 @@ -9,6 +9,7 @@ import {
@@ -231,7 +278,7 @@ index 8c438ad..a060fcc 100644
        if (response.status === 404) {
          const renewed = yield* openSession(resolved.url, resolved.token, limitHeader);
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
-index b2b6454..525c3f6 100644
+index b2b64549..525c3f6e 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
 @@ -396,6 +396,26 @@ export default async function t3McpExtension(pi: ExtensionAPI) {

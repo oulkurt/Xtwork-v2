@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { McpSchema, McpServer, Tool } from "effect/ai";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { isPluginToolName } from "../mcp/XtworkPluginHost.ts";
 import type { CrewScheduler } from "./XtworkCrewScheduler.ts";
 import { isRecord, type BridgePayload } from "./XtworkImBridgeHost.ts";
 import {
@@ -27,6 +28,11 @@ import {
 import type { InquiryStatus, NavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
 import { sanitizeItemPriority, sanitizeItemStatus, type NavigatorItemsStore } from "./XtworkNavigatorItems.ts";
 import type { NavigatorPatrolService } from "./XtworkNavigatorPatrol.ts";
+import {
+  evaluateNavigatorWriteAccess,
+  isScopedXtworkNavigatorCaller,
+  type NavigatorCallerLineage,
+} from "./XtworkNavigatorScope.ts";
 import { listNavigatorTemplates } from "./XtworkNavigatorTemplates.ts";
 import { sanitizeSquadHandoffAction, type SquadRecord, type SquadStore } from "./XtworkSquadStore.ts";
 
@@ -34,6 +40,52 @@ export const BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR: ReadonlySet<string> = new S
   "t3_thread_launch",
   "create_threads",
 ]);
+
+const READONLY_GENERAL_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "tool_search",
+  "orchestrator_capabilities",
+  "t3_project_list",
+  "t3_project_read",
+  "t3_thread_list",
+  "t3_thread_read",
+  "t3_thread_search",
+  "t3_thread_wait",
+  "list_scheduled_tasks",
+  "t3_environment_read",
+  "t3_environment_links",
+  "t3_theme_read",
+  "t3_worktree_status",
+  "t3_worktree_list",
+  "t3_preview_list",
+  "preview_status",
+  "preview_snapshot",
+  "preview_wait_for",
+  "device_list",
+  "device_screenshot",
+  "html_preview",
+  "list_issues",
+  "read_issue",
+  "list_thread_issues",
+  "list_thread_pull_requests",
+  "read_pull_request_guide",
+  "pull_request_read",
+  "pull_request_list",
+  "ci_logs",
+  "app__current_time",
+]);
+
+function isManagedPluginTool(tool: string): boolean {
+  return (
+    isPluginToolName(tool) &&
+    tool !== "app__current_time" &&
+    !tool.startsWith("im__") &&
+    !tool.startsWith("navigator__")
+  );
+}
+
+function isGeneralToolReadOnlyOrPlugin(tool: string): boolean {
+  return READONLY_GENERAL_MCP_TOOLS.has(tool) || isManagedPluginTool(tool);
+}
 
 export function isNavigatorToolName(tool: string): boolean {
   return tool.startsWith("navigator__");
@@ -369,7 +421,31 @@ function resolveNavigatorToolPolicy(input: {
   readonly runId?: string | null | undefined;
   readonly tool: string;
   readonly isProtected: boolean;
+  readonly callerLineage?: NavigatorCallerLineage | null | undefined;
 }): { readonly allowed: boolean; readonly leaderId?: string; readonly triggerOrigin?: TriggerOrigin; readonly reason?: string } {
+  const isScopedForkOrCrew =
+    !input.isProtected &&
+    !isLeaderDesktopThread(input.threadId) &&
+    isScopedXtworkNavigatorCaller(input.threadId, input.callerLineage);
+  if (isScopedForkOrCrew) {
+    if (isNavigatorToolName(input.tool)) {
+      return { allowed: false, reason: "Navigator tools are only available inside desktop Navigator threads." };
+    }
+    if (BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool)) {
+      return { allowed: false, reason: "Bare root thread launch tools are hidden for scoped Navigator sessions." };
+    }
+    if (!isGeneralToolReadOnlyOrPlugin(input.tool)) {
+      const writeDecision = evaluateNavigatorWriteAccess(
+        input.threadId,
+        input.callerLineage,
+        input.runId,
+      );
+      if (!writeDecision.allowed) {
+        return { allowed: false, ...(writeDecision.reason ? { reason: writeDecision.reason } : {}) };
+      }
+    }
+    return { allowed: true };
+  }
   if (input.isProtected || !isLeaderDesktopThread(input.threadId)) {
     return isNavigatorToolName(input.tool)
       ? { allowed: false, reason: "Navigator tools are only available inside desktop Navigator threads." }
@@ -377,9 +453,20 @@ function resolveNavigatorToolPolicy(input: {
   }
   const runtime = getActiveNavigatorControlPlaneRuntime();
   if (!runtime || !input.threadId) {
-    return !isNavigatorToolName(input.tool) && !BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool)
-      ? { allowed: true }
-      : { allowed: false, reason: "Navigator control plane is unavailable." };
+    if (isNavigatorToolName(input.tool) || BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool)) {
+      return { allowed: false, reason: "Navigator control plane is unavailable." };
+    }
+    if (!isGeneralToolReadOnlyOrPlugin(input.tool)) {
+      const writeDecision = evaluateNavigatorWriteAccess(
+        input.threadId,
+        input.callerLineage,
+        input.runId,
+      );
+      if (!writeDecision.allowed) {
+        return { allowed: false, ...(writeDecision.reason ? { reason: writeDecision.reason } : {}) };
+      }
+    }
+    return { allowed: true };
   }
   const leader =
     findXtworkLeaderByDesktopThread(input.threadId) ??
@@ -388,19 +475,38 @@ function resolveNavigatorToolPolicy(input: {
     leader && leader.status === "active" && leader.pinnedThreadId === input.threadId,
   );
   if (!activePinned || !leader) {
-    return !isNavigatorToolName(input.tool) && !BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool)
-      ? { allowed: true }
-      : { allowed: false, reason: "Navigator tools require an active pinned Navigator thread." };
-  }
-  if (!isNavigatorToolName(input.tool)) {
-    return { allowed: !BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool) };
-  }
-  if (!(input.tool in schemas)) {
-    return { allowed: false, reason: `Unknown Navigator tool: ${input.tool}` };
+    if (isNavigatorToolName(input.tool) || BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool)) {
+      return { allowed: false, reason: "Navigator tools require an active pinned Navigator thread." };
+    }
+    if (!isGeneralToolReadOnlyOrPlugin(input.tool)) {
+      return { allowed: false, reason: "Navigator thread is inactive or unpinned; mutating tools are disabled." };
+    }
+    return { allowed: true };
   }
   const triggerOrigin =
     resolveXtworkRunTriggerOrigin(input.threadId, input.runId) ??
     (input.runId !== undefined && input.runId !== null ? "auto" : "desktop_user");
+  if (!isNavigatorToolName(input.tool)) {
+    if (BARE_LAUNCH_TOOLS_HIDDEN_FOR_NAVIGATOR.has(input.tool)) {
+      return { allowed: false, reason: "Bare root thread launch tools are hidden for desktop Navigator threads." };
+    }
+    if (
+      (leader.capabilityTier === "observe" || triggerOrigin === "auto") &&
+      !isGeneralToolReadOnlyOrPlugin(input.tool)
+    ) {
+      return {
+        allowed: false,
+        reason:
+          leader.capabilityTier === "observe"
+            ? "Navigator is in read-only observe tier; mutating tools are disabled."
+            : "Autonomous Navigator turns are read-only; mutating tools are disabled.",
+      };
+    }
+    return { allowed: true, leaderId: leader.id, triggerOrigin };
+  }
+  if (!(input.tool in schemas)) {
+    return { allowed: false, reason: `Unknown Navigator tool: ${input.tool}` };
+  }
   if (triggerOrigin === "im_inbound") {
     return { allowed: false, reason: "Navigator control-plane tools are strictly forbidden during IM turns." };
   }
@@ -421,6 +527,7 @@ export function isNavigatorToolVisible(input: {
   readonly runId?: string | null | undefined;
   readonly tool: string;
   readonly isProtected: boolean;
+  readonly callerLineage?: NavigatorCallerLineage | null | undefined;
 }): boolean {
   return resolveNavigatorToolPolicy(input).allowed;
 }
@@ -535,7 +642,14 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
     }
     case "navigator__item_update": {
       const itemId = typeof args.itemId === "string" ? args.itemId : "";
-      const expectedVersion = typeof args.expectedVersion === "number" ? args.expectedVersion : -1;
+      if (
+        typeof args.expectedVersion !== "number" ||
+        !Number.isSafeInteger(args.expectedVersion) ||
+        args.expectedVersion < 1
+      ) {
+        return toolResult("expectedVersion must be a positive integer.", true);
+      }
+      const expectedVersion = args.expectedVersion;
       const outcome = yield* runtime.items.updateItem({
         itemId,
         leaderId: leader.id,
@@ -557,7 +671,14 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
     }
     case "navigator__item_snooze": {
       const itemId = typeof args.itemId === "string" ? args.itemId : "";
-      const expectedVersion = typeof args.expectedVersion === "number" ? args.expectedVersion : -1;
+      if (
+        typeof args.expectedVersion !== "number" ||
+        !Number.isSafeInteger(args.expectedVersion) ||
+        args.expectedVersion < 1
+      ) {
+        return toolResult("expectedVersion must be a positive integer.", true);
+      }
+      const expectedVersion = args.expectedVersion;
       const snoozedUntil = parseSnoozeUntilMs(args.until);
       const outcome = yield* runtime.items.snoozeItem({
         itemId,
@@ -682,7 +803,10 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
     }
     case "navigator__home_write": {
       const kind = args.kind;
-      const content = typeof args.content === "string" ? args.content : "";
+      if (typeof args.content !== "string") {
+        return toolResult("content must be a string.", true);
+      }
+      const content = args.content;
       if (kind !== "soul" && kind !== "crew" && kind !== "memory" && kind !== "skill") {
         return toolResult("Invalid or read-only home file kind.", true);
       }
@@ -726,7 +850,7 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
               nextHeadings: report.nextHeadings,
               diffPreview: report.diffPreview,
             },
-            idempotencyKey: `memory_guard:${leader.id}:private:${note ?? "MEMORY.md"}:${report.previousSha256}:${report.nextSha256}`,
+            idempotencyKey: `memory_guard:${leader.id}:${relativePath}:${report.previousSha256}:${report.nextSha256}`,
           });
           return toolResult({
             status: "pending_approval",
@@ -828,8 +952,8 @@ export const runNavigatorTool = Effect.fn("XtworkNavigatorMcp.runNavigatorTool")
         if (rawFields.expectedVersion !== undefined) {
           if (
             typeof rawFields.expectedVersion !== "number" ||
-            !Number.isFinite(rawFields.expectedVersion) ||
-            Math.round(rawFields.expectedVersion) !== item.version
+            !Number.isSafeInteger(rawFields.expectedVersion) ||
+            rawFields.expectedVersion !== item.version
           ) {
             return toolResult(
               `Item version conflict: expected version ${item.version}, got ${String(rawFields.expectedVersion)}.`,

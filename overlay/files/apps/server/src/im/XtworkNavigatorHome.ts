@@ -195,8 +195,9 @@ async function copyMissingNotesDir(srcDir: string, dstDir: string): Promise<void
     if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".md")) continue;
     const dstPath = await scopedNoSymlinkPath(safeDstDir, entry.name);
     if (await fileExists(dstPath)) continue;
-    const content = await readOptionalUtf8(join(srcDir, entry.name));
-    await atomicWriteUtf8(dstPath, content);
+    const content = await readOptionalUtf8OrMissing(join(srcDir, entry.name));
+    if (content === undefined) continue;
+    await atomicWriteRawUtf8(dstPath, content);
   }
 }
 
@@ -223,6 +224,10 @@ function normalizeLockKey(key: string): string {
 
 function mirrorSyncJournalPath(target: string): string {
   return join(dirname(target), `.xtwork-sync-${sha256Hex(normalizeLockKey(target)).slice(0, 16)}.json`);
+}
+
+function roleSyncJournalPath(leaderDir: string): string {
+  return join(leaderDir, ".xtwork-role-sync.json");
 }
 
 function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
@@ -459,7 +464,6 @@ export class XtworkNavigatorHome {
         typeof parsed.target !== "string" ||
         typeof parsed.fallbackTarget !== "string" ||
         typeof parsed.nextSha256 !== "string" ||
-        typeof parsed.nextText !== "string" ||
         !isPathInsideDir(leaderDir, parsed.target) ||
         !isPathInsideDir(leaderDir, parsed.fallbackTarget)
       ) {
@@ -469,14 +473,24 @@ export class XtworkNavigatorHome {
       const syncTarget = parsed.target;
       const syncFallbackTarget = parsed.fallbackTarget;
       const syncNextSha = parsed.nextSha256;
-      const syncNextText = parsed.nextText;
+      const resolvedTarget = resolve(syncTarget);
+      const resolvedFallback = resolve(syncFallbackTarget);
+      const expectedMirror = resolve(join(dirname(memDir), "notes", basename(resolvedTarget)));
+      if (
+        normalizeLockKey(dirname(resolvedTarget)) !== normalizeLockKey(resolve(memDir)) ||
+        !basename(resolvedTarget).endsWith(".md") ||
+        normalizeLockKey(resolvedFallback) !== normalizeLockKey(expectedMirror)
+      ) {
+        await rm(syncFilePath, { force: true }).catch(() => undefined);
+        continue;
+      }
       await this.withPathLock(syncTarget, async () => {
         const currentPrimary = await readOptionalUtf8OrMissing(syncTarget);
         if (currentPrimary !== undefined && sha256Hex(currentPrimary) === syncNextSha) {
           try {
             const fbStat = await lstat(syncFallbackTarget);
             if (!fbStat.isSymbolicLink() && fbStat.isFile()) {
-              await atomicWriteUtf8(syncFallbackTarget, syncNextText);
+              await atomicWriteRawUtf8(syncFallbackTarget, currentPrimary);
             }
           } catch (fbError) {
             if (!(fbError instanceof Error && "code" in fbError && fbError.code === "ENOENT")) {
@@ -869,6 +883,7 @@ export class XtworkNavigatorHome {
           }),
         );
       }
+      let keepSyncJournal = false;
       try {
         await atomicWriteUtf8(target, input.nextText);
         if (hasRegularFallback && fallbackTarget) {
@@ -884,11 +899,12 @@ export class XtworkNavigatorHome {
             if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
               try {
                 if (primary !== undefined) {
-                  await atomicWriteUtf8(target, primary);
+                  await atomicWriteRawUtf8(target, primary);
                 } else {
                   await rm(target, { force: true });
                 }
               } catch (rollbackError) {
+                keepSyncJournal = true;
                 const writeMsg = error instanceof Error ? error.message : String(error);
                 const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
                 throw new Error(`Failed to update legacy note mirror (${writeMsg}) and failed to rollback primary file (${rollbackMsg}).`);
@@ -898,7 +914,7 @@ export class XtworkNavigatorHome {
           }
         }
       } catch (writeError) {
-        if (syncPath) {
+        if (syncPath && !keepSyncJournal) {
           await rm(syncPath, { force: true }).catch(() => undefined);
         }
         throw writeError;
@@ -996,12 +1012,12 @@ export class XtworkNavigatorHome {
     const roleTarget = await scopedNoSymlinkPath(leaderDir, "ROLE.md");
     const runRestoreSoul = async () => {
       if (snapshot.soulExists) {
-        await atomicWriteUtf8(soulTarget, snapshot.soulContent ?? "");
+        await atomicWriteRawUtf8(soulTarget, snapshot.soulContent ?? "");
       } else {
         await rm(soulTarget, { force: true });
       }
       if (snapshot.roleExists) {
-        await atomicWriteUtf8(roleTarget, snapshot.roleContent ?? "");
+        await atomicWriteRawUtf8(roleTarget, snapshot.roleContent ?? "");
       } else {
         await rm(roleTarget, { force: true });
       }
@@ -1036,7 +1052,18 @@ export class XtworkNavigatorHome {
       },
     );
     const runRestoreMemory = async () => {
-      await rm(mirrorSyncJournalPath(target), { force: true }).catch(() => undefined);
+      const syncPath = mirrorSyncJournalPath(target);
+      const syncRaw = await readOptionalUtf8OrMissing(syncPath).catch(() => undefined);
+      if (syncRaw !== undefined) {
+        try {
+          const parsedSync = JSON.parse(syncRaw) as { readonly nextSha256?: unknown };
+          if (parsedSync && parsedSync.nextSha256 === input.expectedNextSha256) {
+            await rm(syncPath, { force: true }).catch(() => undefined);
+          }
+        } catch {
+          await rm(syncPath, { force: true }).catch(() => undefined);
+        }
+      }
       const currentPrimary = await readOptionalUtf8OrMissing(target);
       const matchesNextPrimary =
         currentPrimary !== undefined && sha256Hex(currentPrimary) === input.expectedNextSha256;
@@ -1048,7 +1075,7 @@ export class XtworkNavigatorHome {
       if (matchesNextPrimary || strayMigratedPrimary) {
         if (input.primaryExists) {
           await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-          await atomicWriteUtf8(target, input.primaryContent ?? "");
+          await atomicWriteRawUtf8(target, input.primaryContent ?? "");
         } else {
           await rm(target, { force: true });
         }
@@ -1062,11 +1089,11 @@ export class XtworkNavigatorHome {
           if (input.fallbackExists === true) {
             await assertDirectoryNotSymlink(dirname(fallbackTarget));
             await mkdir(dirname(fallbackTarget), { recursive: true, mode: 0o700 });
-            await atomicWriteUtf8(fallbackTarget, input.fallbackContent ?? "");
+            await atomicWriteRawUtf8(fallbackTarget, input.fallbackContent ?? "");
           } else if (input.fallbackExists === null) {
             await assertDirectoryNotSymlink(dirname(fallbackTarget));
             await mkdir(dirname(fallbackTarget), { recursive: true, mode: 0o700 });
-            await atomicWriteUtf8(fallbackTarget, input.primaryContent ?? "");
+            await atomicWriteRawUtf8(fallbackTarget, input.primaryContent ?? "");
           } else {
             await rm(fallbackTarget, { force: true });
           }
@@ -1199,12 +1226,14 @@ export async function syncLeaderSoulFilesAndDb(input: {
   readonly leaders?: Pick<LeaderStore, "updateLeader"> | undefined;
   readonly leaderId: string;
   readonly content: string;
+  readonly extraPatch?: Omit<Parameters<LeaderStore["updateLeader"]>[1], "role"> | undefined;
 }): Promise<
   | {
       readonly ok: true;
       readonly sha256: string;
       readonly relativePath: string;
       readonly leaderUpdated: boolean;
+      readonly leader?: LeaderRecord | undefined;
     }
   | {
       readonly ok: false;
@@ -1212,14 +1241,47 @@ export async function syncLeaderSoulFilesAndDb(input: {
       readonly message: string;
     }
 > {
+  if (Buffer.byteLength(input.content, "utf8") > MAX_COMPANION_FILE_BYTES) {
+    return {
+      ok: false,
+      reason: "error",
+      message: "Navigator home files must fit within 64 KiB.",
+    };
+  }
   return input.home.withLeaderRoleLock(input.leaderId, async () => {
-    const prev = await input.home.inspectSoulFiles(input.leaderId, { skipLock: true });
-    const written = await input.home.writeStaticFile({
-      leaderId: input.leaderId,
-      kind: "soul",
-      content: input.content,
-      skipLock: true,
+    const leaderDir = await input.home.ensureLeaderHome(input.leaderId, {
+      skipLegacyMigration: true,
+      skipMirrorReconcile: true,
     });
+    const prev = await input.home.inspectSoulFiles(input.leaderId, { skipLock: true });
+    const journalPath = input.leaders ? roleSyncJournalPath(leaderDir) : undefined;
+    if (journalPath) {
+      await atomicWriteRawUtf8(
+        journalPath,
+        JSON.stringify({
+          leaderId: input.leaderId,
+          nextRole: input.content,
+          prevSoulExists: prev.soulExists,
+          prevSoulContent: prev.soulContent,
+          prevRoleExists: prev.roleExists,
+          prevRoleContent: prev.roleContent,
+        }),
+      );
+    }
+    let written;
+    try {
+      written = await input.home.writeStaticFile({
+        leaderId: input.leaderId,
+        kind: "soul",
+        content: input.content,
+        skipLock: true,
+      });
+    } catch (writeError) {
+      if (journalPath) {
+        await rm(journalPath, { force: true }).catch(() => undefined);
+      }
+      throw writeError;
+    }
     if (!input.leaders) {
       return {
         ok: true,
@@ -1230,25 +1292,38 @@ export async function syncLeaderSoulFilesAndDb(input: {
     }
     try {
       const updated = await Effect.runPromise(
-        input.leaders.updateLeader(input.leaderId, { role: input.content }),
+        input.leaders.updateLeader(input.leaderId, {
+          ...(input.extraPatch ?? {}),
+          role: input.content,
+        }),
       );
       if (!updated) {
         await input.home.restoreSoulFiles(input.leaderId, prev, { skipLock: true }).catch(() => undefined);
+        if (journalPath) {
+          await rm(journalPath, { force: true }).catch(() => undefined);
+        }
         return {
           ok: false,
           reason: "not_found",
           message: "找不到对应的领航员。",
         };
       }
+      if (journalPath) {
+        await rm(journalPath, { force: true }).catch(() => undefined);
+      }
       return {
         ok: true,
         sha256: written.sha256,
         relativePath: written.relativePath,
         leaderUpdated: true,
+        leader: updated,
       };
     } catch (error) {
       try {
         await input.home.restoreSoulFiles(input.leaderId, prev, { skipLock: true });
+        if (journalPath) {
+          await rm(journalPath, { force: true }).catch(() => undefined);
+        }
       } catch (rollbackError) {
         const updateMsg = error instanceof Error ? error.message : String(error);
         const rollbackMsg =
@@ -1265,5 +1340,88 @@ export async function syncLeaderSoulFilesAndDb(input: {
         message: error instanceof Error ? error.message : String(error),
       };
     }
+  });
+}
+
+export async function reconcilePendingRoleSync(input: {
+  readonly home: XtworkNavigatorHome;
+  readonly leaders: Pick<LeaderStore, "getLeader">;
+  readonly leaderId: string;
+}): Promise<{ readonly reconciled: boolean }> {
+  return input.home.withLeaderRoleLock(input.leaderId, async () => {
+    const leaderDir = await input.home.ensureLeaderHome(input.leaderId, {
+      skipLegacyMigration: true,
+      skipMirrorReconcile: true,
+    });
+    const journalPath = roleSyncJournalPath(leaderDir);
+    const raw = await readOptionalUtf8OrMissing(journalPath);
+    if (raw === undefined) {
+      return { reconciled: false };
+    }
+    let parsed:
+      | {
+          readonly leaderId?: unknown;
+          readonly nextRole?: unknown;
+          readonly prevSoulExists?: unknown;
+          readonly prevSoulContent?: unknown;
+          readonly prevRoleExists?: unknown;
+          readonly prevRoleContent?: unknown;
+        }
+      | undefined;
+    try {
+      parsed = JSON.parse(raw) as typeof parsed;
+    } catch {
+      await rm(journalPath, { force: true }).catch(() => undefined);
+      return { reconciled: false };
+    }
+    if (!parsed || parsed.leaderId !== input.leaderId || typeof parsed.nextRole !== "string") {
+      await rm(journalPath, { force: true }).catch(() => undefined);
+      return { reconciled: false };
+    }
+    const dbLeader = await Effect.runPromise(input.leaders.getLeader(input.leaderId));
+    const soulTarget = await scopedNoSymlinkPath(leaderDir, "SOUL.md");
+    const roleTarget = await scopedNoSymlinkPath(leaderDir, "ROLE.md");
+    if (!dbLeader) {
+      await input.home.restoreSoulFiles(
+        input.leaderId,
+        {
+          soulExists: parsed.prevSoulExists === true,
+          soulContent: typeof parsed.prevSoulContent === "string" ? parsed.prevSoulContent : null,
+          roleExists: parsed.prevRoleExists === true,
+          roleContent: typeof parsed.prevRoleContent === "string" ? parsed.prevRoleContent : null,
+        },
+        { skipLock: true },
+      );
+      await rm(journalPath, { force: true }).catch(() => undefined);
+      return { reconciled: true };
+    }
+    if (dbLeader.role === parsed.nextRole) {
+      await atomicWriteRawUtf8(soulTarget, dbLeader.role);
+      await atomicWriteRawUtf8(roleTarget, dbLeader.role);
+    } else {
+      const prevSoul = typeof parsed.prevSoulContent === "string" ? parsed.prevSoulContent : null;
+      const prevRole = typeof parsed.prevRoleContent === "string" ? parsed.prevRoleContent : null;
+      const prevMatchedDb =
+        (parsed.prevSoulExists === true && prevSoul === dbLeader.role) ||
+        (parsed.prevRoleExists === true && prevRole === dbLeader.role) ||
+        (parsed.prevSoulExists === false && parsed.prevRoleExists === false && dbLeader.role === "");
+      if (prevMatchedDb) {
+        await input.home.restoreSoulFiles(
+          input.leaderId,
+          {
+            soulExists: parsed.prevSoulExists === true,
+            soulContent: prevSoul,
+            roleExists: parsed.prevRoleExists === true,
+            roleContent: prevRole,
+          },
+          { skipLock: true },
+        );
+      } else {
+        await atomicWriteRawUtf8(soulTarget, dbLeader.role);
+        await atomicWriteRawUtf8(roleTarget, dbLeader.role);
+      }
+    }
+    await rm(journalPath, { force: true }).catch(() => undefined);
+    return { reconciled: true };
   });
 }

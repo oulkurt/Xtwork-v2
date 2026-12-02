@@ -72,6 +72,7 @@ import {
 import { buildOwnerNeedsYou, redactDiagnosticText } from "./XtworkLeaderAwareness.ts";
 import {
   XtworkNavigatorHome,
+  reconcilePendingRoleSync,
   setActiveNavigatorHomeContextHook,
   syncLeaderSoulFilesAndDb,
   truncateCodePoints,
@@ -157,11 +158,14 @@ export interface XtworkPolicyHook {
 
 let activePolicyHook: XtworkPolicyHook | undefined;
 let policyStoreInitFailed = false;
-const activeLaunchCommitGuards = new Map<string, () => Effect.Effect<void, ImError>>();
+const activeLaunchCommitGuards = new Map<
+  string,
+  (info: { readonly threadId: string; readonly runId: string }) => Effect.Effect<void, ImError>
+>();
 
 export function registerLaunchCommitGuard(
   commandId: string,
-  guard: () => Effect.Effect<void, ImError>,
+  guard: (info: { readonly threadId: string; readonly runId: string }) => Effect.Effect<void, ImError>,
 ): void {
   activeLaunchCommitGuards.set(commandId, guard);
 }
@@ -259,7 +263,7 @@ export function bindXtworkRunPolicyInTxn(
   return Effect.gen(function* () {
     const launchGuard = activeLaunchCommitGuards.get(commandId);
     if (launchGuard) {
-      yield* launchGuard();
+      yield* launchGuard({ threadId, runId });
     }
     if (activePolicyHook) {
       return yield* activePolicyHook.bindRunPolicyInTxn(commandId, threadId, runId);
@@ -1042,6 +1046,9 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     const existingLeaders = yield* leaders.listLeaders().pipe(Effect.orElseSucceed(() => [] as LeaderRecord[]));
     for (const existingLeader of existingLeaders) {
       yield* tryWork(() => home.reconcilePendingMirrorSyncs(existingLeader.id)).pipe(Effect.ignore);
+      yield* tryWork(() =>
+        reconcilePendingRoleSync({ home, leaders, leaderId: existingLeader.id }),
+      ).pipe(Effect.ignore);
     }
     const defaultLeader = yield* leaders.ensureDefaultLeader();
     if (memory) {
@@ -2677,33 +2684,48 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                   : existing.imPolicy.group,
               })
             : undefined;
-          if (roleText !== undefined && service.memory) {
-            const writeRole = yield* tryWork(() => service.memory!.write("role", roleText, undefined, existing.id)).pipe(
-              Effect.result,
-            );
-            if (writeRole._tag === "Failure") {
-              return failure(writeRole.failure.message, 400);
-            }
-          }
-          if (roleText !== undefined && service.home) {
-            const writeSoul = yield* tryWork(() =>
-              service.home!.writeStaticFile({ leaderId: existing.id, kind: "soul", content: roleText }),
-            ).pipe(Effect.result);
-            if (writeSoul._tag === "Failure") {
-              return failure(writeSoul.failure.message, 400);
-            }
-          }
-          const updated = yield* leadersStore.updateLeader(leaderId, {
+          const basePatch = {
             ...(typeof params.name === "string" ? { name: params.name } : {}),
             ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
-            ...(roleText !== undefined ? { role: roleText } : {}),
             ...(parsedScope?.ok ? { awarenessScope: parsedScope.value } : {}),
             ...(parsedDispatchProjects?.ok ? { dispatchProjectIds: parsedDispatchProjects.value } : {}),
             ...(parsedTier?.ok ? { capabilityTier: parsedTier.value } : {}),
             ...(parsedPluginPolicy?.ok ? { pluginToolPolicy: parsedPluginPolicy.value } : {}),
             ...(nextTemplateId !== undefined ? { templateId: nextTemplateId } : {}),
             ...(imPolicy ? { imPolicy } : {}),
-          });
+          };
+          let updated: LeaderRecord | undefined;
+          if (roleText !== undefined && service.home) {
+            const synced = yield* tryWork(() =>
+              syncLeaderSoulFilesAndDb({
+                home: service.home!,
+                leaders: leadersStore,
+                leaderId,
+                content: roleText,
+                extraPatch: basePatch,
+              }),
+            ).pipe(Effect.result);
+            if (synced._tag === "Failure") {
+              return failure(synced.failure.message, 400);
+            }
+            if (!synced.success.ok) {
+              return failure(synced.success.message, synced.success.reason === "not_found" ? 404 : 500);
+            }
+            updated = synced.success.leader ?? (yield* leadersStore.getLeader(leaderId));
+          } else {
+            if (roleText !== undefined && service.memory) {
+              const writeRole = yield* tryWork(() =>
+                service.memory!.write("role", roleText, undefined, existing.id),
+              ).pipe(Effect.result);
+              if (writeRole._tag === "Failure") {
+                return failure(writeRole.failure.message, 400);
+              }
+            }
+            updated = yield* leadersStore.updateLeader(leaderId, {
+              ...basePatch,
+              ...(roleText !== undefined ? { role: roleText } : {}),
+            });
+          }
           if (!updated) return failure("找不到对应的领航员。", 404);
           if (service.home) {
             const projectTitles = yield* loadProjectTitleById(service.projectStore);

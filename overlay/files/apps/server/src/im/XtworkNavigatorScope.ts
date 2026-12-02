@@ -25,8 +25,11 @@ import {
   findXtworkLeaderByDesktopThread,
   getXtworkCrewRunByThread,
   getXtworkProtectedContext,
+  getXtworkRunPolicy,
   isProtectedXtworkThread,
+  resolveXtworkRunTriggerOrigin,
 } from "./XtworkImService.ts";
+import type { LeaderRecord } from "./XtworkLeaderStore.ts";
 
 const FALLBACK_MODEL_SELECTION: ModelSelection = {
   instanceId: PI_INSTANCE_ID,
@@ -412,6 +415,7 @@ function resolveDesktopNavigatorContext(
   callerLineage?: NavigatorCallerLineage | null,
 ): {
   readonly leaderId: string;
+  readonly leader: LeaderRecord | undefined;
   readonly awarenessScope: AwarenessScope;
   readonly resolvedThreadId: string;
 } {
@@ -425,6 +429,7 @@ function resolveDesktopNavigatorContext(
   if (candidates.includes("__unresolved_ancestor__")) {
     return {
       leaderId: "",
+      leader: undefined,
       awarenessScope: EMPTY_AWARENESS_SCOPE,
       resolvedThreadId: callerThreadId,
     };
@@ -436,12 +441,14 @@ function resolveDesktopNavigatorContext(
       if (leader && leader.status === "active" && leader.pinnedThreadId === candidate) {
         return {
           leaderId: leader.id,
+          leader,
           awarenessScope: leader.awarenessScope,
           resolvedThreadId: candidate,
         };
       }
       return {
         leaderId: "",
+        leader: undefined,
         awarenessScope: EMPTY_AWARENESS_SCOPE,
         resolvedThreadId: candidate,
       };
@@ -453,12 +460,14 @@ function resolveDesktopNavigatorContext(
       if (crewActive && leader && leader.status === "active") {
         return {
           leaderId: leader.id,
+          leader,
           awarenessScope: leader.awarenessScope,
           resolvedThreadId: leader.pinnedThreadId ?? candidate,
         };
       }
       return {
         leaderId: "",
+        leader: undefined,
         awarenessScope: EMPTY_AWARENESS_SCOPE,
         resolvedThreadId: candidate,
       };
@@ -467,6 +476,7 @@ function resolveDesktopNavigatorContext(
     if (crewOwner) {
       return {
         leaderId: crewOwner.status === "active" ? crewOwner.id : "",
+        leader: crewOwner.status === "active" ? crewOwner : undefined,
         awarenessScope: crewOwner.status === "active" ? crewOwner.awarenessScope : EMPTY_AWARENESS_SCOPE,
         resolvedThreadId: crewOwner.status === "active" ? (crewOwner.pinnedThreadId ?? candidate) : candidate,
       };
@@ -474,6 +484,7 @@ function resolveDesktopNavigatorContext(
     if (isCrewThreadId(candidate)) {
       return {
         leaderId: "",
+        leader: undefined,
         awarenessScope: EMPTY_AWARENESS_SCOPE,
         resolvedThreadId: candidate,
       };
@@ -481,6 +492,7 @@ function resolveDesktopNavigatorContext(
   }
   return {
     leaderId: "",
+    leader: undefined,
     awarenessScope: EMPTY_AWARENESS_SCOPE,
     resolvedThreadId: callerThreadId,
   };
@@ -579,13 +591,77 @@ export function classifyNavigatorTargetOwnership(
   };
 }
 
+export function evaluateNavigatorWriteAccess(
+  callerThreadId: string | undefined,
+  callerLineage?: NavigatorCallerLineage | null,
+  callerRunId?: string | null,
+): { readonly allowed: boolean; readonly reason?: string } {
+  if (!isScopedXtworkNavigatorCaller(callerThreadId, callerLineage)) {
+    return { allowed: true };
+  }
+  const desktopThreadId =
+    callerThreadId ??
+    callerLineage?.forkedFromThreadId ??
+    callerLineage?.parentThreadId ??
+    callerLineage?.rootThreadId ??
+    callerLineage?.ancestorThreadIds?.[0] ??
+    "";
+  const { leaderId, leader } = resolveDesktopNavigatorContext(desktopThreadId, callerLineage);
+  if (!leaderId || !leader) {
+    return { allowed: false, reason: "Navigator identity is inactive, unpinned, or unavailable." };
+  }
+  if (leader.capabilityTier === "observe") {
+    return {
+      allowed: false,
+      reason: "Navigator is in read-only observe tier; mutating actions are disabled.",
+    };
+  }
+  const exactPolicy = callerRunId ? getXtworkRunPolicy(callerRunId) : undefined;
+  const triggerOrigin: TriggerOrigin | null =
+    exactPolicy && (!callerThreadId || exactPolicy.threadId === callerThreadId)
+      ? exactPolicy.triggerOrigin
+      : callerThreadId
+        ? resolveXtworkRunTriggerOrigin(callerThreadId, callerRunId)
+        : null;
+  if (triggerOrigin === "auto") {
+    return {
+      allowed: false,
+      reason: "Autonomous Navigator turns are strictly read-only; mutating actions are disabled.",
+    };
+  }
+  return { allowed: true };
+}
+
+export function assertNavigatorWriteAllowed(
+  callerThreadId: string | undefined,
+  callerLineage?: NavigatorCallerLineage | null,
+  callerRunId?: string | null,
+): Effect.Effect<void, OrchestratorMcpFailure> {
+  const decision = evaluateNavigatorWriteAccess(callerThreadId, callerLineage, callerRunId);
+  if (decision.allowed) return Effect.void;
+  return Effect.fail(
+    new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: decision.reason ?? "Mutating MCP actions are disabled for this Navigator session.",
+    }),
+  );
+}
+
 export function evaluateNavigatorThreadAccess(
   callerThreadId: string | undefined,
   target: NavigatorTargetThread,
   callerLineage?: NavigatorCallerLineage | null,
+  action: "history_read" | "write" = "history_read",
+  callerRunId?: string | null,
 ): { readonly allowed: boolean; readonly reason?: string } {
   if (!isScopedXtworkNavigatorCaller(callerThreadId, callerLineage)) {
     return { allowed: true };
+  }
+  if (action === "write") {
+    const writeDecision = evaluateNavigatorWriteAccess(callerThreadId, callerLineage, callerRunId);
+    if (!writeDecision.allowed) {
+      return writeDecision;
+    }
   }
   const desktopThreadId =
     callerThreadId ??
@@ -625,8 +701,16 @@ export function assertNavigatorThreadAccess(
   callerThreadId: string | undefined,
   target: NavigatorTargetThread,
   callerLineage?: NavigatorCallerLineage | null,
+  action: "history_read" | "write" = "history_read",
+  callerRunId?: string | null,
 ): Effect.Effect<void, OrchestratorMcpFailure> {
-  const decision = evaluateNavigatorThreadAccess(callerThreadId, target, callerLineage);
+  const decision = evaluateNavigatorThreadAccess(
+    callerThreadId,
+    target,
+    callerLineage,
+    action,
+    callerRunId,
+  );
   if (decision.allowed) return Effect.void;
   return Effect.fail(
     new OrchestratorMcpFailure({

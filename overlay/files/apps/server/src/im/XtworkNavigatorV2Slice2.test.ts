@@ -57,8 +57,10 @@ import {
   XtworkNavigatorHome,
   evaluateMemoryDegradation,
   loadNavigatorHomeContextHook,
+  reconcilePendingRoleSync,
   setActiveNavigatorHomeContextHook,
   sha256Hex,
+  syncLeaderSoulFilesAndDb,
 } from "./XtworkNavigatorHome.ts";
 import { makeNavigatorInquiriesStore } from "./XtworkNavigatorInquiries.ts";
 import { makeNavigatorItemsStore } from "./XtworkNavigatorItems.ts";
@@ -2838,16 +2840,18 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       const symlinkNote = join(r6Dir, "leaders", leaderId, "private", "memory", "evil.md");
       await mkdir(join(r6Dir, "leaders", leaderId, "private", "memory"), { recursive: true });
       await symlink(outsideTarget, symlinkNote);
-      await expect(home.readFile({ leaderId, kind: "memory", scope: "private", name: "evil" })).rejects.toThrow();
+      await expect(home.readFile({ leaderId, kind: "memory", scope: "private", name: "evil.md" })).rejects.toThrow(
+        /outside the allowed directory/i,
+      );
       await expect(
         home.writeMemoryChecked({
           leaderId,
           scope: "private",
-          note: "evil",
+          note: "evil.md",
           nextText: "OVERWRITTEN",
           bypassDegradationCheck: true,
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(/outside the allowed directory/i);
       expect(await readFile(outsideTarget, "utf8")).toBe("ORIGINAL-OUTSIDE");
 
       const legacyNotesDir = join(r6Dir, "leaders", leaderId, "private", "notes");
@@ -2895,13 +2899,26 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
           const roleNoteRes = yield* Effect.tryPromise(() =>
             XtworkImMcp.runImTool(
               { memory: imMem, leaders, home } as never,
-              { leaderId: l1.id, threadId: `xtwork-leader-${l1.id}-main`, replyAudience: "local_only" } as never,
+              {
+                threadId: `xtwork-leader-${l1.id}-main`,
+                turnId: "turn-r6-role",
+                context: {
+                  source: "desktop",
+                  leaderId: l1.id,
+                  replyAudience: "local_only",
+                  companionScope: "private",
+                  triggerOrigin: "desktop_user",
+                },
+              } as never,
               "im__memory_write",
               { scope: "role", note: "forbidden-note", text: "Should fail" },
               new AbortController().signal,
             ),
           ).pipe(Effect.result);
           expect(roleNoteRes._tag).toBe("Failure");
+          if (roleNoteRes._tag === "Failure") {
+            expect(String(roleNoteRes.failure.cause)).toMatch(/Role memory does not support named notes/);
+          }
 
           const item = yield* items.createItem({
             leaderId: l1.id,
@@ -2933,13 +2950,14 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
               "navigator__offer",
               {
                 title: "Stale update offer",
-                summary: "Should fail on mismatched expectedVersion",
+                rationale: "Should fail on mismatched expectedVersion",
                 actionType: "update_item",
                 itemId: item.item.id,
-                actionPayload: { expectedVersion: 1, title: "Stale V1" },
+                fields: { expectedVersion: 1, title: "Stale V1" },
               },
             );
             expect(staleOffer.isError).toBe(true);
+            expect(JSON.stringify(staleOffer.content)).toMatch(/version conflict/i);
           } finally {
             setActiveNavigatorControlPlaneRuntime(undefined);
           }
@@ -2965,6 +2983,308 @@ describe("ADR-014 v2.1 Slice 2: Items, Unified Home, Inquiry Gates, Crew Schedul
       expect(await readFile(syncMirror, "utf8")).toBe("Crashed Primary Note");
     } finally {
       await rm(r6Dir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-7 Slice 2 gaps: rejects missing home_write content, restores >64KiB rollback/migration, serializes & recovers role sync, deduplicates memory_guard by relativePath, preserves newer mirror markers, copies verified primary, preserves >64KiB im__memory_share, and rejects fractional expectedVersion & whitespace role note", async () => {
+    const r7Dir = await realpath(await mkdtemp(join(tmpdir(), "xtwork-r7-s2-")));
+    try {
+      const home = new XtworkNavigatorHome(r7Dir);
+      const leaderId = "leader-r7-s2";
+      const legacyNotesDir = join(r7Dir, "leaders", leaderId, "private", "notes");
+      await mkdir(legacyNotesDir, { recursive: true });
+      const oversizedLegacy = "L".repeat(80_000);
+      await writeFile(join(legacyNotesDir, "huge-legacy.md"), oversizedLegacy, "utf8");
+      await home.ensureLeaderHome(leaderId);
+      const migratedHuge = await home.readFile({
+        leaderId,
+        kind: "memory",
+        scope: "private",
+        name: "huge-legacy.md",
+      });
+      expect(migratedHuge.content.length).toBe(oversizedLegacy.length);
+
+      const primaryMemDir = join(r7Dir, "leaders", leaderId, "private", "memory");
+      const bigPrimaryPath = join(primaryMemDir, "rollback-huge.md");
+      const bigMirrorPath = join(legacyNotesDir, "rollback-huge.md");
+      const big75k = "P".repeat(75_456);
+      await writeFile(bigPrimaryPath, big75k, "utf8");
+      await writeFile(bigMirrorPath, big75k, "utf8");
+      await chmod(bigMirrorPath, 0o444);
+      await chmod(legacyNotesDir, 0o555);
+      try {
+        await expect(
+          home.writeMemoryChecked({
+            leaderId,
+            scope: "private",
+            note: "rollback-huge.md",
+            nextText: "short",
+            bypassDegradationCheck: true,
+          }),
+        ).rejects.toThrow();
+      } finally {
+        await chmod(legacyNotesDir, 0o700);
+        await chmod(bigMirrorPath, 0o600);
+      }
+      expect((await readFile(bigPrimaryPath, "utf8")).length).toBe(75_456);
+
+      const mem128kPath = join(r7Dir, "leaders", leaderId, "private", "MEMORY.md");
+      const mem128k = "M".repeat(131_083);
+      await writeFile(mem128kPath, "tiny", "utf8");
+      const restoredBig = await home.restoreMemoryFiles({
+        leaderId,
+        scope: "private",
+        expectedNextSha256: sha256Hex("tiny"),
+        primaryExists: true,
+        primaryContent: mem128k,
+        fallbackExists: false,
+        fallbackContent: null,
+      });
+      expect(restoredBig.restored).toBe(true);
+      expect((await readFile(mem128kPath, "utf8")).length).toBe(131_083);
+
+      const preservePrimary = join(primaryMemDir, "preserve-sync.md");
+      const preserveMirror = join(legacyNotesDir, "preserve-sync.md");
+      await writeFile(preservePrimary, "Newer-V3", "utf8");
+      await writeFile(preserveMirror, "Older-V2", "utf8");
+      const preserveSyncFile = join(
+        primaryMemDir,
+        `.xtwork-sync-${sha256Hex(process.platform === "darwin" || process.platform === "win32" ? preservePrimary.toLowerCase() : preservePrimary).slice(0, 16)}.json`,
+      );
+      await writeFile(
+        preserveSyncFile,
+        JSON.stringify({
+          target: preservePrimary,
+          fallbackTarget: preserveMirror,
+          nextSha256: sha256Hex("Newer-V3"),
+          nextText: "CORRUPT-TEXT-MUST-BE-IGNORED",
+        }),
+        "utf8",
+      );
+      await home.restoreMemoryFiles({
+        leaderId,
+        scope: "private",
+        note: "preserve-sync.md",
+        expectedNextSha256: sha256Hex("Old-Conflicted-V1"),
+        primaryExists: true,
+        primaryContent: "V0",
+        fallbackExists: true,
+        fallbackContent: "V0",
+      });
+      await home.reconcilePendingMirrorSyncs(leaderId);
+      expect(await readFile(preserveMirror, "utf8")).toBe("Newer-V3");
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const items = yield* makeNavigatorItemsStore();
+          const inquiries = yield* makeNavigatorInquiriesStore();
+          const l1 = yield* leaders.createLeader({
+            id: leaderId,
+            name: "R7 S2 Leader",
+            role: "Original Role",
+            awarenessScope: { kind: "projects", projectIds: ["proj-1"] },
+            capabilityTier: "propose",
+          });
+          yield* leaders.updateLeader(l1.id, { pinnedThreadId: `xtwork-leader-${l1.id}-main` });
+          yield* Effect.promise(() =>
+            syncLeaderSoulFilesAndDb({
+              home,
+              leaders,
+              leaderId: l1.id,
+              content: "Original Role",
+            }),
+          );
+
+          const runtimeStub = { leaders, items, inquiries, home } as never;
+          setActiveNavigatorControlPlaneRuntime(runtimeStub);
+          try {
+            const missingContent = yield* runNavigatorTool(
+              runtimeStub,
+              {
+                threadId: `xtwork-leader-${l1.id}-main`,
+                triggerOrigin: "desktop_user",
+                leaderId: l1.id,
+              },
+              "navigator__home_write",
+              { kind: "soul" },
+            );
+            expect(missingContent.isError).toBe(true);
+            const afterMissing = yield* leaders.getLeader(l1.id);
+            expect(afterMissing?.role).toBe("Original Role");
+
+            const sharedBody = "# H1\n## H2\n### H3\n#### H4\n" + "Body line content ".repeat(10);
+            yield* Effect.promise(() =>
+              home.writeMemoryChecked({
+                leaderId: l1.id,
+                scope: "private",
+                nextText: sharedBody,
+                bypassDegradationCheck: true,
+              }),
+            );
+            yield* Effect.promise(() =>
+              home.writeMemoryChecked({
+                leaderId: l1.id,
+                scope: "private",
+                note: "MEMORY.md",
+                nextText: sharedBody,
+                bypassDegradationCheck: true,
+              }),
+            );
+            const g1 = yield* runNavigatorTool(
+              runtimeStub,
+              {
+                threadId: `xtwork-leader-${l1.id}-main`,
+                triggerOrigin: "desktop_user",
+                leaderId: l1.id,
+              },
+              "navigator__home_write",
+              { kind: "memory", content: "short" },
+            );
+            const g2 = yield* runNavigatorTool(
+              runtimeStub,
+              {
+                threadId: `xtwork-leader-${l1.id}-main`,
+                triggerOrigin: "desktop_user",
+                leaderId: l1.id,
+              },
+              "navigator__home_write",
+              { kind: "memory", name: "MEMORY.md", content: "short" },
+            );
+            const inq1 = (g1.structuredContent as { inquiryId?: string } | undefined)?.inquiryId;
+            const inq2 = (g2.structuredContent as { inquiryId?: string } | undefined)?.inquiryId;
+            expect(inq1).toBeTruthy();
+            expect(inq2).toBeTruthy();
+            expect(inq1).not.toBe(inq2);
+
+            const versionedItem = yield* items.createItem({
+              leaderId: l1.id,
+              title: "Frac Version",
+              doneMeans: "Done",
+            });
+            yield* items.updateItem({
+              leaderId: l1.id,
+              itemId: versionedItem.item.id,
+              expectedVersion: versionedItem.item.version,
+              patch: { title: "Frac V2" },
+              actorKind: "owner",
+            });
+            const fracOffer = yield* runNavigatorTool(
+              runtimeStub,
+              {
+                threadId: `xtwork-leader-${l1.id}-main`,
+                triggerOrigin: "desktop_user",
+                leaderId: l1.id,
+              },
+              "navigator__offer",
+              {
+                title: "Fractional version",
+                rationale: "Must reject 1.6",
+                actionType: "update_item",
+                itemId: versionedItem.item.id,
+                fields: { expectedVersion: 1.6, description: "" },
+              },
+            );
+            expect(fracOffer.isError).toBe(true);
+            expect(JSON.stringify(fracOffer.content)).toMatch(/version conflict/i);
+          } finally {
+            setActiveNavigatorControlPlaneRuntime(undefined);
+          }
+
+          const roleJournalPath = join(r7Dir, "leaders", l1.id, ".xtwork-role-sync.json");
+          yield* Effect.promise(() =>
+            writeFile(
+              roleJournalPath,
+              JSON.stringify({
+                leaderId: l1.id,
+                nextRole: "Crashed Uncommitted Role",
+                prevSoulExists: true,
+                prevSoulContent: "Original Role",
+                prevRoleExists: true,
+                prevRoleContent: "Original Role",
+              }),
+              "utf8",
+            ),
+          );
+          yield* Effect.promise(() =>
+            writeFile(join(r7Dir, "leaders", l1.id, "SOUL.md"), "Crashed Uncommitted Role", "utf8"),
+          );
+          yield* Effect.promise(() =>
+            writeFile(join(r7Dir, "leaders", l1.id, "ROLE.md"), "Crashed Uncommitted Role", "utf8"),
+          );
+          const recRole = yield* Effect.promise(() =>
+            reconcilePendingRoleSync({ home, leaders, leaderId: l1.id }),
+          );
+          expect(recRole.reconciled).toBe(true);
+          expect(yield* Effect.promise(() => readFile(join(r7Dir, "leaders", l1.id, "SOUL.md"), "utf8"))).toBe(
+            "Original Role",
+          );
+          expect(yield* Effect.promise(() => readFile(join(r7Dir, "leaders", l1.id, "ROLE.md"), "utf8"))).toBe(
+            "Original Role",
+          );
+
+          const imMem = new XtworkImMemory(r7Dir);
+          const wsRoleRes = yield* Effect.tryPromise(() =>
+            XtworkImMcp.runImTool(
+              { memory: imMem, leaders, home } as never,
+              {
+                threadId: `xtwork-leader-${l1.id}-main`,
+                turnId: "turn-r7-ws",
+                context: {
+                  source: "desktop",
+                  leaderId: l1.id,
+                  replyAudience: "local_only",
+                  companionScope: "private",
+                  triggerOrigin: "desktop_user",
+                },
+              } as never,
+              "im__memory_write",
+              { scope: "role", note: "   ", text: "Should fail" },
+              new AbortController().signal,
+            ),
+          ).pipe(Effect.result);
+          expect(wsRoleRes._tag).toBe("Failure");
+
+          yield* Effect.promise(() => writeFile(mem128kPath, mem128k, "utf8"));
+          let capturedSnapshotLen = 0;
+          const shareRes = yield* Effect.promise(() =>
+            XtworkImMcp.runImTool(
+              {
+                memory: imMem,
+                home,
+                approvals: {
+                  require: async (_exec: unknown, _tool: string, _details: unknown, _sig: AbortSignal, meta?: { readonly contentSnapshot?: string }) => {
+                    capturedSnapshotLen = meta?.contentSnapshot?.length ?? 0;
+                  },
+                },
+              } as never,
+              {
+                threadId: "xtwork-im-grp-r7",
+                turnId: "turn-r7-share",
+                context: {
+                  source: "im",
+                  leaderId: l1.id,
+                  replyAudience: "group",
+                  companionScope: "group:grp-r7",
+                  chatId: "grp-r7",
+                  triggerOrigin: "im_inbound",
+                },
+              } as never,
+              "im__memory_share",
+              {},
+              new AbortController().signal,
+            ),
+          );
+          expect(capturedSnapshotLen).toBe(131_083);
+          const sharedNoteName = (shareRes as { note?: string }).note!;
+          const sharedCopy = yield* Effect.promise(() =>
+            imMem.read("group:grp-r7", sharedNoteName, l1.id),
+          );
+          expect(sharedCopy.length).toBe(131_083);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      );
+    } finally {
+      await rm(r7Dir, { recursive: true, force: true });
     }
   });
 });

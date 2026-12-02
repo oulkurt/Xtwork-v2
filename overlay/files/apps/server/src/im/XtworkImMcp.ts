@@ -242,7 +242,16 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       throw new Error("Snapshot sharing is only applicable for group scopes.");
     }
     const note = args.note === undefined ? undefined : textField(args, "note");
-    const content = await service.memory.read("private", note, leaderId);
+    const content = service.home
+      ? (
+          await service.home.readFile({
+            leaderId,
+            kind: "memory",
+            scope: "private",
+            ...(note ? { name: note } : {}),
+          })
+        ).content
+      : await service.memory.read("private", note, leaderId);
     if (!content) {
       return { shared: false, message: "No private memory content found to share." };
     }
@@ -285,6 +294,9 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
     if (!service.memory) throw new Error("Companion memory is unavailable.");
     const scope = memoryScope(args.scope ?? context.companionScope);
     const note = args.note === undefined ? undefined : textField(args, "note");
+    if (name === "im__memory_write" && scope === "role" && note !== undefined && note.length > 0) {
+      throw new Error("Role memory does not support named notes.");
+    }
     if (memoryNeedsApproval(context, scope) && (name === "im__memory_write" || scope !== "role")) {
       await approve({ ...args, scope, leaderId });
     }
@@ -332,7 +344,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
                   nextHeadings: writeRes.report.nextHeadings,
                   diffPreview: writeRes.report.diffPreview,
                 },
-                idempotencyKey: `memory_guard:${leaderId}:${scope}:${note ?? ""}:${writeRes.report.previousSha256}:${writeRes.report.nextSha256}`,
+                idempotencyKey: `memory_guard:${leaderId}:${writeRes.relativePath}:${writeRes.report.previousSha256}:${writeRes.report.nextSha256}`,
               }),
             )
           : undefined;
@@ -346,7 +358,7 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
       return { saved: writeRes.status === "written" };
     }
     if (scope === "role") {
-      if (note !== undefined && note.trim().length > 0) {
+      if (note !== undefined && note.length > 0) {
         throw new Error("Role memory does not support named notes.");
       }
       if (service.home) {
