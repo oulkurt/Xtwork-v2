@@ -664,6 +664,7 @@ class SignoffDeadlineError extends Error {
 type SignoffLockContext = {
   readonly signal: AbortSignal;
   readonly ensureLeaseActive: () => Promise<boolean>;
+  readonly markWriteStarted: () => void;
 };
 
 function resolveSignoffTiming(env: Env): {
@@ -771,16 +772,25 @@ async function withSignoffLock(
       }
     };
 
+    let writeStarted = false;
+    let keepLeaseUntilExpiry = false;
+    const markWriteStarted = () => {
+      writeStarted = true;
+    };
+
     try {
-      return await fn({ signal: abortController.signal, ensureLeaseActive });
+      return await fn({ signal: abortController.signal, ensureLeaseActive, markWriteStarted });
     } catch (error) {
       if (error instanceof SignoffDeadlineError || abortController.signal.aborted) {
+        if (writeStarted) {
+          keepLeaseUntilExpiry = true;
+        }
         return onTimeout();
       }
       throw error;
     } finally {
       clearTimeout(deadlineTimer);
-      if (stub && leaseToken) {
+      if (stub && leaseToken && !keepLeaseUntilExpiry) {
         try {
           await stub.fetch("https://coordinator.internal/signoff-lock", {
             method: "DELETE",
@@ -925,8 +935,8 @@ async function handleSignoff(
       if (existing.item.signoff) {
         if (!kvSignoff) {
           await tryWriteKvSignoff(env.FEEDBACK_KV, existing.item.signoff);
-          await tryKvDelete(env.FEEDBACK_KV, boardCacheKey(repository));
         }
+        await tryKvDelete(env.FEEDBACK_KV, boardCacheKey(repository));
         const personalized = personalizeRecord(existing, callerInstallIdHash);
         return jsonResponse(
           {
@@ -969,6 +979,7 @@ async function handleSignoff(
       if (!(await lockContext.ensureLeaseActive())) {
         return lockContext.signal.aborted ? signoffTimeoutResponse() : lockBusyResponse();
       }
+      lockContext.markWriteStarted();
       await createIssueCommentOnGithub(env, issueNumber, formatSignoffComment(signoff, sig), {
         signal: lockContext.signal,
       });

@@ -2510,4 +2510,211 @@ describe("feedback-worker", () => {
     const verify2Body = (await verify2.json()) as { valid: boolean };
     expect(verify2Body.valid).toBe(true);
   });
+
+  it("evicts stale board cache on signoff retry even when KV signoff already succeeded", async () => {
+    const { env, kv } = createTestEnv();
+    const creatorInstallId = "cache-delete-only-retry-creator";
+    const creatorHash = await hashInstallId(creatorInstallId, env.INSTALL_ID_SALT ?? "");
+    const cacheKey = "board:v1:oulkurt/Xtwork-v2-feedback";
+    await kv.put(cacheKey, JSON.stringify({ stale: true }));
+
+    let failBoardDeleteOnce = true;
+    const originalDelete = kv.delete.bind(kv);
+    kv.delete = async (key: string): Promise<void> => {
+      if (key === cacheKey && failBoardDeleteOnce) {
+        failBoardDeleteOnce = false;
+        throw new Error("KV DELETE transient failure");
+      }
+      return originalDelete(key);
+    };
+
+    const resolvedIssue: GithubIssue = {
+      number: 151,
+      title: "Cache delete retry",
+      body: formatIssueBody("Ensure retry evicts board cache.", {
+        v: 1,
+        authorName: "Alice",
+        installIdHash: creatorHash,
+        isCompanyMember: false,
+        images: [],
+      }),
+      state: "closed",
+      state_reason: "completed",
+      labels: [
+        { name: "public-feedback" },
+        { name: "kind:bug" },
+        { name: "status:resolved" },
+        { name: "release:v1.0.27" },
+      ],
+      comments: 0,
+      created_at: "2026-12-01T10:00:00.000Z",
+      updated_at: "2026-12-02T10:00:00.000Z",
+      closed_at: "2026-12-02T10:00:00.000Z",
+    };
+
+    const postedComments: GithubComment[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (init?.method === "POST" && url.endsWith("/issues/151/comments")) {
+          const payload = JSON.parse(String(init.body ?? "{}")) as { body: string };
+          const comment: GithubComment = {
+            id: 8101 + postedComments.length,
+            body: payload.body,
+            user: { login: "oulkurt" },
+            created_at: "2026-12-02T12:40:00.000Z",
+          };
+          postedComments.push(comment);
+          return jsonFetchResponse(comment, 201);
+        }
+        if (url.includes("/issues/151/comments")) return jsonFetchResponse(postedComments.slice());
+        if (url.endsWith("/issues/151")) return jsonFetchResponse(resolvedIssue);
+        return jsonFetchResponse({ message: "Not Found" }, 404);
+      }),
+    );
+
+    const first = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback/151/signoff", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": creatorInstallId,
+          "CF-Connecting-IP": "198.51.100.251",
+        },
+        body: JSON.stringify({ signedBy: "Alice" }),
+      }),
+      env,
+    );
+    expect(first.status).toBe(200);
+    expect(kv.store.has("signoff:151")).toBe(true);
+    expect(kv.store.has(cacheKey)).toBe(true);
+
+    const retry = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback/151/signoff", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": creatorInstallId,
+          "CF-Connecting-IP": "198.51.100.251",
+        },
+        body: JSON.stringify({ signedBy: "Alice" }),
+      }),
+      env,
+    );
+    expect(retry.status).toBe(200);
+    expect(postedComments).toHaveLength(1);
+    expect(kv.store.has(cacheKey)).toBe(false);
+  });
+
+  it("holds DO signoff lease until expiry after uncertain POST timeout so immediate retry cannot double-post", async () => {
+    const sharedCoordinator = new MemoryCoordinatorNamespace();
+    const { env } = createTestEnv({
+      FEEDBACK_COORDINATOR: sharedCoordinator as unknown as DurableObjectNamespace,
+      SIGNOFF_LOCK_TTL_MS: "500",
+      SIGNOFF_DEADLINE_MS: "80",
+    });
+
+    const creatorInstallId = "uncertain-post-timeout-creator";
+    const creatorHash = await hashInstallId(creatorInstallId, env.INSTALL_ID_SALT ?? "");
+
+    const resolvedIssue: GithubIssue = {
+      number: 152,
+      title: "Uncertain POST timeout lease hold",
+      body: formatIssueBody("Hold lease on uncertain POST timeout.", {
+        v: 1,
+        authorName: "Alice",
+        installIdHash: creatorHash,
+        isCompanyMember: false,
+        images: [],
+      }),
+      state: "closed",
+      state_reason: "completed",
+      labels: [
+        { name: "public-feedback" },
+        { name: "kind:bug" },
+        { name: "status:resolved" },
+        { name: "release:v1.0.28" },
+      ],
+      comments: 0,
+      created_at: "2026-12-01T10:00:00.000Z",
+      updated_at: "2026-12-02T10:00:00.000Z",
+      closed_at: "2026-12-02T10:00:00.000Z",
+    };
+
+    const postedComments: GithubComment[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (init?.method === "POST" && url.endsWith("/issues/152/comments")) {
+          const payload = JSON.parse(String(init.body ?? "{}")) as { body: string };
+          return new Promise<Response>((resolve, reject) => {
+            const commitTimer = setTimeout(() => {
+              const comment: GithubComment = {
+                id: 8201 + postedComments.length,
+                body: payload.body,
+                user: { login: "oulkurt" },
+                created_at: "2026-12-02T12:45:00.000Z",
+              };
+              postedComments.push(comment);
+              resolve(jsonFetchResponse(comment, 201));
+            }, 140);
+            init.signal?.addEventListener("abort", () => {
+              reject(init.signal?.reason ?? new Error("aborted"));
+            });
+            void commitTimer;
+          });
+        }
+        if (url.includes("/issues/152/comments")) return jsonFetchResponse(postedComments.slice());
+        if (url.endsWith("/issues/152")) return jsonFetchResponse(resolvedIssue);
+        return jsonFetchResponse({ message: "Not Found" }, 404);
+      }),
+    );
+
+    const first = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback/152/signoff", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": creatorInstallId,
+          "CF-Connecting-IP": "198.51.100.252",
+        },
+        body: JSON.stringify({ signedBy: "Alice" }),
+      }),
+      env,
+    );
+    expect(first.status).toBe(504);
+    expect(postedComments).toHaveLength(0);
+
+    const lockStub = sharedCoordinator.get(
+      sharedCoordinator.idFromName("signoff:oulkurt/Xtwork-v2-feedback:152"),
+    );
+    const probeLock = await lockStub.fetch("https://coordinator.internal/signoff-lock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "oulkurt/Xtwork-v2-feedback:152", ttlMs: 500, waitMs: 0 }),
+    });
+    expect(probeLock.status).toBe(409);
+
+    const retryStart = Date.now();
+    const retry = await invokeWorker(
+      new Request("https://feedback.skykale.cn/v1/feedback/152/signoff", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Xtwork-Install-Id": creatorInstallId,
+          "CF-Connecting-IP": "198.51.100.252",
+        },
+        body: JSON.stringify({ signedBy: "Alice Retry" }),
+      }),
+      env,
+    );
+    const retryElapsedMs = Date.now() - retryStart;
+    expect(retryElapsedMs).toBeGreaterThanOrEqual(250);
+    expect(retry.status).toBe(200);
+    expect(postedComments).toHaveLength(1);
+    const finalBody = (await retry.json()) as { signoff: { signedBy: string } };
+    expect(finalBody.signoff.signedBy).toBe("Alice");
+  });
 });

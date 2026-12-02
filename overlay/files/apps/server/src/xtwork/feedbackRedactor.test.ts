@@ -237,4 +237,21 @@ describe("feedbackRedactor", () => {
     expect(keyObjectResult.value).toEqual({ "~/notes.md": "hello" });
     expect(keyObjectResult.redactedCount).toBe(1);
   });
+
+  it("redacts valid JSONL logs beyond 64 lines without falling back to plain text", () => {
+    const lines: string[] = [];
+    for (let i = 0; i < 70; i += 1) {
+      lines.push(JSON.stringify({ line: i, status: "ok" }));
+    }
+    lines.push('{"msg":"Cookie: a=\\"1\\"; b=tail_secret_71","ok":true}');
+    lines.push('{"cookie":"dup_secret_72","cookie":"[REDACTED]"}');
+
+    const result = redactSensitiveText(lines.join("\n"));
+    const outLines = result.text.split("\n");
+    expect(outLines).toHaveLength(72);
+    expect(result.text).not.toContain("tail_secret_71");
+    expect(result.text).not.toContain("dup_secret_72");
+    expect(JSON.parse(outLines[70] ?? "")).toEqual({ msg: "Cookie: [REDACTED]", ok: true });
+    expect(JSON.parse(outLines[71] ?? "")).toEqual({ cookie: "[REDACTED]" });
+  });
 });

@@ -82,8 +82,8 @@ const MESSAGE_CONTAINER_KEYS = new Set<string>([
 
 const REDACTED_MARKER = "[REDACTED]";
 const MAX_JSON_REDACT_DEPTH = 6;
-const MAX_EMBEDDED_JSON_SCAN_LENGTH = 262_144;
-const MAX_EMBEDDED_JSON_CANDIDATES = 64;
+const MAX_EMBEDDED_JSON_SCAN_LENGTH = 524_288;
+const MAX_FAILED_JSON_CANDIDATES = 64;
 
 const isAlreadyRedacted = (value: string): boolean => {
   const trimmed = value.trim();
@@ -386,7 +386,7 @@ function redactTextWithEmbeddedJson(text: string, depth: number): RedactTextResu
     let output = "";
     let redactedCount = 0;
     let segmentStart = 0;
-    let candidatesChecked = 0;
+    let failedCandidatesChecked = 0;
     let matchedAny = false;
 
     for (let index = 0; index < text.length; ) {
@@ -404,8 +404,7 @@ function redactTextWithEmbeddedJson(text: string, depth: number): RedactTextResu
         continue;
       }
 
-      candidatesChecked += 1;
-      if (candidatesChecked > MAX_EMBEDDED_JSON_CANDIDATES) {
+      if (failedCandidatesChecked >= MAX_FAILED_JSON_CANDIDATES) {
         break;
       }
 
@@ -431,6 +430,7 @@ function redactTextWithEmbeddedJson(text: string, depth: number): RedactTextResu
         }
       }
 
+      failedCandidatesChecked += 1;
       index += 1;
     }
 
