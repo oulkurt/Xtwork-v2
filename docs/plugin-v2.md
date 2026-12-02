@@ -70,3 +70,5 @@ go test ./...
 服务端与 Web 单元/浏览器测试位于 `overlay/files/apps/server/src/mcp/XtworkPlugin*.test.ts`、`overlay/files/apps/server/src/im/XtworkImMcp.test.ts` 与 `overlay/files/apps/web/src/components/plugins/*.test.ts(x)` / `XtworkPluginsSettings.browser.test.tsx`，由 `scripts/prepare.mjs` 叠加至 `.build/t3code/` 后运行。
 
 Web 单元项目的 `reactCompilerCoverage.test.ts` 会直接编译插件审批提示、侧栏槽位和设置页源码。修改这三处时，同时运行现有插件浏览器测试，核对审批提交、面板打开和设置请求结束后的界面状态。
+
+并发与权限边界形式化验证位于 [`.agents/skills/verify-plugin-host-formal/SKILL.md`](../.agents/skills/verify-plugin-host-formal/SKILL.md)（TLA+ 规约 [`.agents/skills/verify-plugin-host-formal/spec/PluginHostLifecycle.tla`](../.agents/skills/verify-plugin-host-formal/spec/PluginHostLifecycle.tla) 与脚本 [`.agents/skills/verify-plugin-host-formal/scripts/check-plugin-host.mjs`](../.agents/skills/verify-plugin-host-formal/scripts/check-plugin-host.mjs)）。在基线 `2c35238` 上，4 条性质成立，并定位出 3 条经真实 Go 并发 `h.dispatch()` 回放确认的 TOCTOU 并发缺陷（`NoInvokeAfterUninstall`、`NoReloadResurrectionAfterUninstall`、`NoUnconfirmedToolExecution`）。

@@ -107,6 +107,11 @@ node scripts/test-desktop-ui.mjs
 
 截图写入 `.build/desktop-ui/`。2026-11-24 验收通过 Apple Silicon 应用签名、前端类型检查、6,993 项 Web 单元与浏览器测试、Pi 设置测试及两组 Go 测试。签名发布、实际模型授权和干净机器安装按发布验收执行。
 
+仓库内另提供两套项目级验证技能（位于 `.agents/skills/`，并通过 `.claude/skills` 软链同步暴露）：
+
+- 应用驱动验证技能 [`.agents/skills/verify-xtwork/SKILL.md`](../.agents/skills/verify-xtwork/SKILL.md)、控制脚本 [`.agents/skills/verify-xtwork/scripts/control-xtwork.mjs`](../.agents/skills/verify-xtwork/scripts/control-xtwork.mjs) 与功能地图 [`.agents/skills/verify-xtwork/features/README.md`](../.agents/skills/verify-xtwork/features/README.md)：支持通过 `launch`、`doctor`、`browser`、`api`、`cleanup` 在隔离的临时数据目录与回环端口上驱动桌面产包并留存截图、无障碍快照、控制台错误与接口回读证据。
+- 形式化验证技能 [`.agents/skills/verify-plugin-host-formal/SKILL.md`](../.agents/skills/verify-plugin-host-formal/SKILL.md) 与检查脚本 [`.agents/skills/verify-plugin-host-formal/scripts/check-plugin-host.mjs`](../.agents/skills/verify-plugin-host-formal/scripts/check-plugin-host.mjs)：使用固定版本 TLA+/TLC（v1.7.4）对 `plugin-host/host.go` 双锁生命周期与能力隔离协议做有界全状态模型检验，并配合 `/statechart` 输出最短反例路径与状态图。
+
 - 2026-11-20 构建并验证 Apple Silicon `.app` 签名。在 `PATH=/usr/bin:/bin` 下使用包内 Node、Pi 和 Go 宿主运行冒烟。Pi 经 Magpie 的 DeepSeek 线路调用待办工具，重启后在同一对话读回，去重键有效。
 - 使用旧 Dim Alpha 冒烟数据副本升级。旧对话保持 Dim 归属，待办和自选模型仍可用，新对话使用 Pi。连续重启两次，迁移后的设置保持一致。
 - Pi RPC 实测流式文本增量、取消后上游断开、默认模型发现和 Bash 令牌过滤。锁定 T3 的 `provider-pi` 测试通过 244 项。待办面板的标题栏避开桌面右上角控制区，@ 待办引用会保存 todo-item 记录。桌面取消按钮、交互审批和正式发布仍按 [里程碑](plan/10-里程碑与验收.md) 验收。
