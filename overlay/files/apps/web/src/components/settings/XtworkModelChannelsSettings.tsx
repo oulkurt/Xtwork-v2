@@ -5,7 +5,6 @@ import {
   Building2Icon,
   CheckCircle2Icon,
   CopyIcon,
-  CpuIcon,
   ExternalLinkIcon,
   GaugeIcon,
   KeyRoundIcon,
@@ -19,7 +18,6 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
   Trash2Icon,
-  ZapIcon,
 } from "lucide-react";
 import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
 import {
@@ -45,7 +43,9 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { QRCodeSvg } from "../ui/qr-code";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
+import { ModelProviderIcon } from "./XtworkModelProviderIcon";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 
 // ============================================================================
@@ -1179,7 +1179,7 @@ export function XtworkModelChannelsSettings() {
               variant="outline"
               onClick={() => openOAuthDialog("openai-codex")}
             >
-              <ZapIcon className="size-3.5" />
+              <ModelProviderIcon provider="openai-codex" className="size-3.5" />
               ChatGPT Codex 订阅
             </Button>
             <Button
@@ -1187,11 +1187,11 @@ export function XtworkModelChannelsSettings() {
               variant="outline"
               onClick={() => openOAuthDialog("github-copilot")}
             >
-              <ZapIcon className="size-3.5" />
+              <ModelProviderIcon provider="github-copilot" className="size-3.5" />
               GitHub Copilot 订阅
             </Button>
             <Button size="sm" variant="outline" onClick={() => openOAuthDialog("xai")}>
-              <ZapIcon className="size-3.5" />
+              <ModelProviderIcon provider="xai" className="size-3.5" />
               xAI Grok 订阅
             </Button>
           </div>
@@ -1234,6 +1234,7 @@ export function XtworkModelChannelsSettings() {
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
+                        <ModelProviderIcon provider={channel.provider} className="size-4 shrink-0" />
                         <span className="text-sm font-semibold text-foreground">{channel.name}</span>
                         <Badge variant="secondary">{spec?.labelZh ?? channel.provider}</Badge>
                         {spec ? (
@@ -1479,24 +1480,35 @@ export function XtworkModelChannelsSettings() {
             <DialogPanel>
               <div className="space-y-4">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-foreground">供应商类型</span>
-                    <select
-                      aria-label="供应商类型"
+                  <div className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-foreground">供应商类型</span>
+                    <Select
                       disabled={draft.mode === "edit"}
                       value={draft.provider}
-                      onChange={(e) => handleDraftProviderChange(e.target.value)}
-                      className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                      onValueChange={(value) => {
+                        if (typeof value === "string") handleDraftProviderChange(value);
+                      }}
                     >
-                      {selectableProviders.map((spec) => (
-                        <option key={spec.type} value={spec.type}>
-                          {spec.labelZh}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="space-y-1.5 text-xs">
-                    <span className="font-medium text-foreground">渠道名称</span>
+                      <SelectTrigger aria-label="供应商类型" className="w-full min-w-0">
+                        <SelectValue className="flex min-w-0 items-center gap-2">
+                          <ModelProviderIcon provider={draft.provider} className="size-4 shrink-0" />
+                          <span className="truncate">{draftSpec?.labelZh ?? draft.provider}</span>
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup align="start" alignItemWithTrigger={false} className="max-h-72">
+                        {selectableProviders.map((spec) => (
+                          <SelectItem key={spec.type} value={spec.type}>
+                            <span className="flex min-w-0 items-center gap-2">
+                              <ModelProviderIcon provider={spec.type} className="size-4 shrink-0" />
+                              <span className="truncate">{spec.labelZh}</span>
+                            </span>
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                  </div>
+                  <label className="block space-y-1.5 text-xs">
+                    <span className="block font-medium text-foreground">渠道名称</span>
                     <Input
                       aria-label="渠道名称"
                       value={draft.name}
@@ -1723,7 +1735,7 @@ export function XtworkModelChannelsSettings() {
         <DialogPopup className="max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <CpuIcon className="size-4" />
+              <ModelProviderIcon provider={oauthProvider} className="size-4" />
               {oauthProvider === "openai-codex"
                 ? "ChatGPT Subscription (Codex) OAuth 登录"
                 : oauthProvider === "github-copilot"
@@ -1780,7 +1792,7 @@ export function XtworkModelChannelsSettings() {
                     {oauthStarting ? (
                       <Loader2Icon className="size-4 animate-spin" />
                     ) : (
-                      <ZapIcon className="size-4" />
+                      <ModelProviderIcon provider={oauthProvider} className="size-4" />
                     )}
                     开始授权登录
                   </Button>

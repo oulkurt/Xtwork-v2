@@ -13,6 +13,11 @@ import {
   type ProviderCapabilitySpecView,
   type RedactedChannelView,
 } from "./XtworkModelChannelsSettings";
+import {
+  MODEL_PROVIDER_BRAND_BY_TYPE,
+  resolveModelProviderBrand,
+  type ModelProviderBrand,
+} from "./XtworkModelProviderIcon";
 
 vi.mock("../../environments/primary/desktopAuth", () => ({
   readDesktopPrimaryBearerToken: async () => "test-desktop-bearer",
@@ -612,4 +617,209 @@ it("prevents an older slow loadState response from overwriting newer settings st
   releaseSlowInitialPoll();
   await new Promise((r) => setTimeout(r, 80));
   await expect.element(page.getByTestId("channel-card-newer-claude")).toBeVisible();
+});
+
+const FULL_PROVIDER_ICON_SPECS: ReadonlyArray<{
+  readonly type: string;
+  readonly labelZh: string;
+  readonly category: "company" | "api" | "oauth" | "custom";
+  readonly selectable: boolean;
+  readonly expectedBrand: ModelProviderBrand;
+}> = [
+  { type: "company-team", labelZh: "小瞳 Work 团队模型", category: "company", selectable: false, expectedBrand: "company-team" },
+  { type: "anthropic", labelZh: "Anthropic", category: "api", selectable: true, expectedBrand: "anthropic" },
+  { type: "anthropic-compatible", labelZh: "Anthropic 兼容格式", category: "custom", selectable: true, expectedBrand: "anthropic" },
+  { type: "openai", labelZh: "OpenAI", category: "api", selectable: true, expectedBrand: "openai" },
+  { type: "openai-responses", labelZh: "OpenAI Responses 格式", category: "api", selectable: true, expectedBrand: "openai" },
+  { type: "openai-codex", labelZh: "ChatGPT 订阅 (Codex)", category: "oauth", selectable: true, expectedBrand: "openai" },
+  { type: "github-copilot", labelZh: "GitHub Copilot 订阅", category: "oauth", selectable: true, expectedBrand: "github-copilot" },
+  { type: "xai", labelZh: "xAI 订阅 (Grok)", category: "oauth", selectable: true, expectedBrand: "xai" },
+  { type: "deepseek", labelZh: "DeepSeek", category: "api", selectable: true, expectedBrand: "deepseek" },
+  { type: "google", labelZh: "Google", category: "api", selectable: true, expectedBrand: "google" },
+  { type: "kimi-api", labelZh: "Kimi API", category: "api", selectable: true, expectedBrand: "kimi" },
+  { type: "kimi-coding", labelZh: "Kimi Coding Plan", category: "api", selectable: true, expectedBrand: "kimi" },
+  { type: "zhipu", labelZh: "智谱 AI", category: "api", selectable: true, expectedBrand: "zhipu" },
+  { type: "zhipu-coding", labelZh: "智谱 Coding Plan", category: "api", selectable: true, expectedBrand: "zhipu" },
+  { type: "zhipu-coding-team", labelZh: "智谱 Coding Plan 团队版", category: "api", selectable: true, expectedBrand: "zhipu" },
+  { type: "doubao-api", labelZh: "火山引擎 API", category: "api", selectable: true, expectedBrand: "volcengine" },
+  { type: "minimax", labelZh: "MiniMax (API&编程包)", category: "api", selectable: true, expectedBrand: "minimax" },
+  { type: "qwen", labelZh: "通义千问", category: "api", selectable: true, expectedBrand: "qwen" },
+  { type: "qwen-anthropic", labelZh: "通义千问 (Anthropic 协议·旧版)", category: "api", selectable: false, expectedBrand: "qwen" },
+  { type: "qwen-token-plan", labelZh: "通义千问 Token Plan", category: "api", selectable: true, expectedBrand: "qwen" },
+  { type: "xiaomi", labelZh: "小米 MiMo (API)", category: "api", selectable: true, expectedBrand: "xiaomi" },
+  { type: "xiaomi-token-plan", labelZh: "小米 MiMo Token Plan", category: "api", selectable: true, expectedBrand: "xiaomi" },
+  { type: "custom", labelZh: "OpenAI Chat Completions（自定义地址）", category: "custom", selectable: true, expectedBrand: "custom" },
+];
+
+const FULL_ICON_CATALOG: ProviderCapabilitySpecView[] = FULL_PROVIDER_ICON_SPECS.map((entry) => ({
+  type: entry.type,
+  labelZh: entry.labelZh,
+  labelEn: entry.type,
+  category: entry.category,
+  selectable: entry.selectable,
+  api: entry.category === "oauth" ? "openai-responses" : "anthropic-messages",
+  defaultBaseUrl: entry.category === "oauth" ? "" : `https://${entry.type}.example.com`,
+  urlMode: entry.category === "oauth" ? "oauth-managed" : "base",
+  authMode: entry.category === "oauth" ? "oauth-codex" : "bearer-only",
+  requiresCodingPlanUserAgent: false,
+  supportsFetchModels: true,
+  supportsPlanQuota: false,
+  ...(entry.type === "openai-codex" || entry.type === "github-copilot" || entry.type === "xai"
+    ? { oauthProvider: entry.type }
+    : {}),
+  verificationTier: "v2-verified",
+  verificationNote: entry.type,
+  presetModels: [],
+}));
+
+it("maps all catalog provider types to their brand icon and falls back to custom", () => {
+  for (const spec of FULL_PROVIDER_ICON_SPECS) {
+    expect(MODEL_PROVIDER_BRAND_BY_TYPE[spec.type]).toBe(spec.expectedBrand);
+    expect(resolveModelProviderBrand(spec.type)).toBe(spec.expectedBrand);
+  }
+  expect(resolveModelProviderBrand("unregistered-provider")).toBe("custom");
+  expect(resolveModelProviderBrand("toString")).toBe("custom");
+});
+
+it("renders official brand icons on OAuth subscription buttons, dialogs, and member channel cards", async () => {
+  stubDesktopBridge();
+  const state = makeBaseState({
+    catalog: FULL_ICON_CATALOG,
+    zeroChannelState: false,
+    enabledModelCount: 2,
+    channels: [
+      {
+        id: "minimax-1",
+        name: "MiniMax Channel",
+        provider: "minimax",
+        baseUrl: "https://api.minimaxi.com/anthropic",
+        enabled: true,
+        models: [{ id: "MiniMax-M3", name: "MiniMax-M3", enabled: true }],
+        hasCredentials: true,
+        isTeamChannel: false,
+        immutableFields: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "xiaomi-1",
+        name: "Xiaomi Channel",
+        provider: "xiaomi-token-plan",
+        baseUrl: "https://token-plan-cn.xiaomimimo.com/anthropic",
+        enabled: true,
+        models: [{ id: "mimo-v2.6-pro", name: "MiMo V2.6 Pro", enabled: true }],
+        hasCredentials: true,
+        isTeamChannel: false,
+        immutableFields: [],
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    ],
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      new Response(JSON.stringify(state), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    ),
+  );
+
+  await page.viewport(1280, 960);
+  await using _screen = await render(<XtworkModelChannelsSettings />, {
+    router: "/settings/channels",
+  });
+
+  const subscriptionCases = [
+    { buttonName: "ChatGPT Codex 订阅", brand: "openai", dialogTitle: "ChatGPT Subscription (Codex) OAuth 登录" },
+    { buttonName: "GitHub Copilot 订阅", brand: "github-copilot", dialogTitle: "GitHub Copilot 订阅登录" },
+    { buttonName: "xAI Grok 订阅", brand: "xai", dialogTitle: "xAI Subscription (Grok) 订阅登录" },
+  ] as const;
+
+  for (const item of subscriptionCases) {
+    const button = page.getByRole("button", { name: item.buttonName, exact: true });
+    await expect.element(button).toBeVisible();
+    const buttonSvg = button.element().querySelector(`svg[data-provider-icon="${item.brand}"]`);
+    expect(buttonSvg).not.toBeNull();
+    expect(buttonSvg?.getAttribute("aria-hidden")).toBe("true");
+    expect(buttonSvg?.querySelector("title")).toBeNull();
+
+    await button.click();
+    const heading = page.getByRole("heading", { name: item.dialogTitle, exact: true });
+    await expect.element(heading).toBeVisible();
+    const headingSvg = heading.element().querySelector(`svg[data-provider-icon="${item.brand}"]`);
+    expect(headingSvg).not.toBeNull();
+    expect(headingSvg?.getAttribute("aria-hidden")).toBe("true");
+
+    const startButton = page.getByRole("button", { name: "开始授权登录", exact: true });
+    await expect.element(startButton).toBeVisible();
+    const startSvg = startButton.element().querySelector(`svg[data-provider-icon="${item.brand}"]`);
+    expect(startSvg).not.toBeNull();
+    expect(startSvg?.getAttribute("aria-hidden")).toBe("true");
+
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    await expect.element(heading).not.toBeInTheDocument();
+  }
+
+  const minimaxCard = page.getByTestId("channel-card-minimax-1");
+  await expect.element(minimaxCard).toBeVisible();
+  expect(minimaxCard.element().querySelector('svg[data-provider-icon="minimax"]')).not.toBeNull();
+
+  const xiaomiCard = page.getByTestId("channel-card-xiaomi-1");
+  await expect.element(xiaomiCard).toBeVisible();
+  expect(xiaomiCard.element().querySelector('svg[data-provider-icon="xiaomi"]')).not.toBeNull();
+});
+
+it("renders official brand icons in the provider selector dropdown and updates form state on selection", async () => {
+  stubDesktopBridge();
+  const state = makeBaseState({ catalog: FULL_ICON_CATALOG });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      new Response(JSON.stringify(state), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    ),
+  );
+
+  await page.viewport(1280, 960);
+  await using _screen = await render(<XtworkModelChannelsSettings />, {
+    router: "/settings/channels",
+  });
+
+  await page.getByRole("button", { name: "添加 API 渠道", exact: true }).click();
+
+  const trigger = page.getByRole("combobox", { name: "供应商类型", exact: true });
+  await expect.element(trigger).toBeVisible();
+  expect(trigger.element().querySelector('svg[data-provider-icon="anthropic"]')).not.toBeNull();
+  expect(trigger.element().querySelector('svg[data-provider-icon="anthropic"]')?.getAttribute("aria-hidden")).toBe(
+    "true",
+  );
+
+  await trigger.click();
+
+  const selectableSpecs = FULL_PROVIDER_ICON_SPECS.filter((entry) => entry.selectable);
+  for (const spec of selectableSpecs) {
+    const option = page.getByRole("option", { name: spec.labelZh, exact: true });
+    await expect.element(option).toBeInTheDocument();
+    const icon = option.element().querySelector(`svg[data-provider-icon="${spec.expectedBrand}"]`);
+    expect(icon).not.toBeNull();
+    expect(icon?.getAttribute("aria-hidden")).toBe("true");
+    expect(icon?.querySelector("title")).toBeNull();
+  }
+
+  await page.getByRole("option", { name: "GitHub Copilot 订阅", exact: true }).click();
+  expect(trigger.element().querySelector('svg[data-provider-icon="github-copilot"]')).not.toBeNull();
+  await expect.element(page.getByLabelText("渠道名称")).toHaveValue("GitHub Copilot 订阅");
+  await expect.element(page.getByText(/该供应商使用 OAuth 订阅登录/)).toBeVisible();
+
+  await trigger.click();
+  await page.getByRole("option", { name: "DeepSeek", exact: true }).click();
+  expect(trigger.element().querySelector('svg[data-provider-icon="deepseek"]')).not.toBeNull();
+  await expect.element(page.getByLabelText("渠道名称")).toHaveValue("DeepSeek");
+  await expect.element(page.getByLabelText("API Key")).toBeVisible();
 });
