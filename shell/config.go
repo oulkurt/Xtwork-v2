@@ -134,7 +134,7 @@ func (cfg config) backendEnvironment() []string {
 	for _, pair := range os.Environ() {
 		key, value, _ := strings.Cut(pair, "=")
 		switch key {
-		case "XTWORK_IM_BRIDGE_ENTRY", "XTWORK_IM_DATA_DIR", "XTWORK_COMPANION_DIR", "XTWORK_BUNDLED_NODE_BIN":
+		case "XTWORK_IM_BRIDGE_ENTRY", "XTWORK_IM_DATA_DIR", "XTWORK_COMPANION_DIR", "XTWORK_BUNDLED_NODE_BIN", "T3CODE_TELEMETRY_ENABLED", "XTWORK_DATA_DIR", "XTWORK_BRAND_CONFIG":
 		case "PATH":
 			currentPath = value
 			hasPath = true

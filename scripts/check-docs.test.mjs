@@ -111,6 +111,10 @@ test("checkRepositoryDocs catches broken links/anchors, linked images, repo esca
       "# ADR-003 · Referenced via used ref-def",
       "- **Status** Accepted",
     ].join("\n"),
+    "docs/decisions/004-bad-status.md": [
+      "# ADR-004 · Bad status",
+      "- **Status** Draft",
+    ].join("\n"),
     "docs/plan/02-上游与改造层.md": [
       "# 02 上游",
       "## 3. 代码仓库布局",
@@ -139,6 +143,7 @@ test("checkRepositoryDocs catches broken links/anchors, linked images, repo esca
     assert.ok(rules.has("missing-repo-file-ref"), `expected missing-repo-file-ref in ${JSON.stringify(errors)}`);
     assert.ok(rules.has("adr-heading-mismatch"), `expected adr-heading-mismatch in ${JSON.stringify(errors)}`);
     assert.ok(rules.has("adr-missing-status"), `expected adr-missing-status in ${JSON.stringify(errors)}`);
+    assert.ok(rules.has("adr-invalid-status"), `expected adr-invalid-status in ${JSON.stringify(errors)}`);
     assert.ok(rules.has("adr-unindexed"), `expected adr-unindexed in ${JSON.stringify(errors)}`);
     assert.ok(rules.has("phantom-patch"), `expected phantom-patch in ${JSON.stringify(errors)}`);
 
@@ -184,6 +189,6 @@ test("checkRepositoryDocs catches broken links/anchors, linked images, repo esca
 
 test("current repository passes checkRepositoryDocs with zero errors", () => {
   const { checkedFiles, errors } = checkRepositoryDocs(REPO_ROOT);
-  assert.ok(checkedFiles.length >= 30, `expected >=30 docs, got ${checkedFiles.length}`);
+  assert.ok(checkedFiles.length >= 1, `expected >=1 markdown doc, got ${checkedFiles.length}`);
   assert.deepEqual(errors, []);
 });

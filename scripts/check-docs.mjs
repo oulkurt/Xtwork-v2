@@ -425,12 +425,20 @@ export function checkRepositoryDocs(rootDir) {
         });
       }
 
-      if (!/^-\s+\*\*Status\*\*\s+\S+/m.test(content)) {
+      const statusMatch = content.match(/^-\s+\*\*Status\*\*\s+(.+)$/m);
+      if (!statusMatch) {
         errors.push({
           rule: "adr-missing-status",
           file: fileRel,
           line: 1,
           message: 'Missing "- **Status**" metadata line',
+        });
+      } else if (!/^(?:Proposed|Accepted|Rejected|Superseded)\b/.test(statusMatch[1].trim())) {
+        errors.push({
+          rule: "adr-invalid-status",
+          file: fileRel,
+          line: 1,
+          message: `Invalid ADR status "${statusMatch[1].trim()}"`,
         });
       }
 

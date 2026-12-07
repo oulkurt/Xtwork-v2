@@ -2,6 +2,10 @@ package plugins
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"testing/fstest"
 )
@@ -205,5 +209,76 @@ func TestValidateV2RejectsInvalidContextKinds(t *testing.T) {
 	})
 	if !errors.As(err, &diag) || len(diag.Diagnostics) < 2 {
 		t.Fatalf("expected prefix and duplicate diagnostics, got %v", err)
+	}
+}
+
+func TestBundledPluginManifestsConformToV2Contract(t *testing.T) {
+	pluginsRoot := filepath.Join("..", "..", "..", "plugins")
+	entries, err := os.ReadDir(pluginsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenIDs := map[string]bool{}
+	validated := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		dir := filepath.Join(pluginsRoot, entry.Name())
+		manifest, err := Validate(os.DirFS(dir))
+		if err != nil {
+			t.Fatalf("bundled plugin %s failed v2 validation: %v", entry.Name(), err)
+		}
+		if manifest.API != 2 {
+			t.Fatalf("bundled plugin %s must declare api=2, got %d", entry.Name(), manifest.API)
+		}
+		if manifest.ID != entry.Name() {
+			t.Fatalf("bundled plugin dir %s must match manifest id %s", entry.Name(), manifest.ID)
+		}
+		if seenIDs[manifest.ID] {
+			t.Fatalf("duplicate bundled plugin id %s", manifest.ID)
+		}
+		seenIDs[manifest.ID] = true
+		if manifest.Kind == "functional" && len(manifest.Contributes.ContextKinds) > 0 && !slices.Contains(manifest.Capabilities, "context") {
+			t.Fatalf("bundled plugin %s contributes contextKinds without context capability", manifest.ID)
+		}
+		if manifest.ID == "todo" || manifest.ID == "calendar" {
+			foundCreate := false
+			for _, tool := range manifest.Contributes.Tools {
+				if tool.Name == "create" {
+					foundCreate = true
+					if tool.Confirm {
+						t.Fatalf("%s__create must keep confirm=false for direct chip receipt creation", manifest.ID)
+					}
+					if tool.Surface != "chip" {
+						t.Fatalf("%s__create must declare surface=chip", manifest.ID)
+					}
+				}
+			}
+			if !foundCreate {
+				t.Fatalf("%s plugin must define create tool", manifest.ID)
+			}
+		}
+		if manifest.ID == "obsidian" {
+			foundWrite := false
+			for _, tool := range manifest.Contributes.Tools {
+				if tool.Name == "write" {
+					foundWrite = true
+					if !tool.Confirm {
+						t.Fatal("obsidian__write must require confirm=true")
+					}
+					if !strings.Contains(string(tool.InputSchema), `"expectedSha256"`) {
+						t.Fatal("obsidian__write schema must require expectedSha256")
+					}
+				}
+			}
+			if !foundWrite {
+				t.Fatal("obsidian plugin must define write tool")
+			}
+		}
+		validated++
+	}
+	if validated < 3 {
+		t.Fatalf("expected at least 3 bundled plugins, validated %d", validated)
 	}
 }

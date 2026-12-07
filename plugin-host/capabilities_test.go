@@ -234,3 +234,142 @@ func TestScheduleTickerAndNotifyRateLimitAndEvents(t *testing.T) {
 		t.Fatalf("expected schema_invalid for empty title, got %+v", perr)
 	}
 }
+
+func TestWorkerSandboxDeniesRawAPIsAndDynamicCode(t *testing.T) {
+	pluginsDir := t.TempDir()
+	dataDir := t.TempDir()
+	pDir := filepath.Join(pluginsDir, "sandbox-probe")
+	if err := os.MkdirAll(pDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+		"id": "sandbox-probe",
+		"name": "Sandbox Probe",
+		"version": "1.0.0",
+		"api": 2,
+		"kind": "functional",
+		"description": "Probe sandbox boundaries",
+		"icon": "shield",
+		"worker": "worker.js",
+		"capabilities": ["agent.tools"],
+		"contributes": {
+			"tools": [{
+				"name": "probe",
+				"title": "Probe",
+				"description": "Check forbidden globals and dynamic code.",
+				"readOnly": true,
+				"inputSchema": {"type": "object", "additionalProperties": false}
+			}]
+		}
+	}`
+	worker := `export const tools = {
+		probe: () => {
+			let evalBlocked = false;
+			try { eval("1+1"); } catch { evalBlocked = true; }
+			let fnBlocked = false;
+			try { new Function("return 1")(); } catch { fnBlocked = true; }
+			return {
+				fetch: typeof globalThis.fetch,
+				require: typeof globalThis.require,
+				process: typeof globalThis.process,
+				fs: typeof globalThis.fs,
+				xmlHttpRequest: typeof globalThis.XMLHttpRequest,
+				webSocket: typeof globalThis.WebSocket,
+				evalBlocked,
+				fnBlocked
+			};
+		}
+	};`
+	if err := os.WriteFile(filepath.Join(pDir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "worker.js"), []byte(worker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+
+	resp := h.dispatch(t.Context(), request{
+		Method: "tools.invoke",
+		Params: json.RawMessage(`{"name":"sandbox_probe__probe","input":{},"context":{}}`),
+	})
+	if resp.Error != nil {
+		t.Fatalf("sandbox probe failed: %+v", resp.Error)
+	}
+	var result struct {
+		Fetch          string `json:"fetch"`
+		Require        string `json:"require"`
+		Process        string `json:"process"`
+		FS             string `json:"fs"`
+		XMLHttpRequest string `json:"xmlHttpRequest"`
+		WebSocket      string `json:"webSocket"`
+		EvalBlocked    bool   `json:"evalBlocked"`
+		FnBlocked      bool   `json:"fnBlocked"`
+	}
+	if err := json.Unmarshal(resp.Result.(json.RawMessage), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Fetch != "undefined" || result.Require != "undefined" || result.Process != "undefined" ||
+		result.FS != "undefined" || result.XMLHttpRequest != "undefined" || result.WebSocket != "undefined" {
+		t.Fatalf("worker exposed forbidden raw API: %+v", result)
+	}
+	if !result.EvalBlocked || !result.FnBlocked {
+		t.Fatalf("worker failed to block dynamic code execution: %+v", result)
+	}
+}
+
+func TestAppearancePluginNeverSpawnsWorker(t *testing.T) {
+	pluginsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sourceDir := filepath.Join(t.TempDir(), "theme-src")
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+		"id": "mist-theme",
+		"name": "Mist Theme",
+		"version": "1.0.0",
+		"api": 2,
+		"kind": "appearance",
+		"description": "Static appearance theme",
+		"icon": "palette",
+		"contributes": {
+			"theme": {
+				"id": "mist",
+				"tokens": {"background": "#f5f5f5", "foreground": "#111111"}
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(sourceDir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := newHost(pluginsDir, dataDir, "", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+
+	installParams, _ := json.Marshal(map[string]any{"sourceDir": sourceDir, "approveCapabilities": true})
+	resp := h.dispatch(t.Context(), request{Method: "plugins.install", Params: installParams})
+	if resp.Error != nil {
+		t.Fatalf("appearance install failed: %+v", resp.Error)
+	}
+	resp = h.dispatch(t.Context(), request{
+		Method: "plugins.setEnabled",
+		Params: json.RawMessage(`{"pluginId":"mist-theme","enabled":true,"approveCapabilities":true}`),
+	})
+	if resp.Error != nil {
+		t.Fatalf("appearance enable failed: %+v", resp.Error)
+	}
+	if len(h.plugins) != 0 {
+		t.Fatalf("appearance plugin must never create functional worker entries, got %d", len(h.plugins))
+	}
+	if len(h.appearances) != 1 || !h.appearances[0].enabled {
+		t.Fatalf("expected enabled appearance entry, got %+v", h.appearances)
+	}
+}

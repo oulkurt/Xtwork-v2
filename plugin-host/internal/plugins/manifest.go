@@ -30,15 +30,15 @@ type Manifest struct {
 	Kind         string        `json:"kind"`
 	Description  string        `json:"description"`
 	Icon         string        `json:"icon"`
-	Worker       string        `json:"worker"`
-	Capabilities []string      `json:"capabilities"`
+	Worker       string        `json:"worker,omitempty"`
+	Capabilities []string      `json:"capabilities,omitempty"`
 	Contributes  Contributions `json:"contributes"`
 }
 type Contributions struct {
-	Tools        []Tool        `json:"tools"`
-	Views        []View        `json:"views"`
-	ContextKinds []ContextKind `json:"contextKinds"`
-	Theme        *Theme        `json:"theme"`
+	Tools        []Tool        `json:"tools,omitempty"`
+	Views        []View        `json:"views,omitempty"`
+	ContextKinds []ContextKind `json:"contextKinds,omitempty"`
+	Theme        *Theme        `json:"theme,omitempty"`
 }
 
 type ContextKind struct {
@@ -56,9 +56,9 @@ type Tool struct {
 	Title       string          `json:"title"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
-	Confirm     bool            `json:"confirm"`
-	ReadOnly    bool            `json:"readOnly"`
-	Surface     string          `json:"surface"`
+	Confirm     bool            `json:"confirm,omitempty"`
+	ReadOnly    bool            `json:"readOnly,omitempty"`
+	Surface     string          `json:"surface,omitempty"`
 }
 type View struct {
 	ID        string `json:"id"`
