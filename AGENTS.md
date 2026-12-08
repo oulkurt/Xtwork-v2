@@ -8,4 +8,6 @@ Checks:
 - `cd shell && go vet ./... && go test ./...`
 - `node scripts/check-repo-invariants.mjs --diff HEAD`
 
-Rule: Do not add comments to newly written code.
+Rules:
+- Do not add comments to newly written code.
+- Attach screenshots in the PR description when opening a PR.

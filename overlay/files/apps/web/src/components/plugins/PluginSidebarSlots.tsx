@@ -1,7 +1,10 @@
 import { BookOpenIcon, CalendarIcon, ListTodoIcon, PuzzleIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CalendarWorkspace } from "../planning/CalendarWorkspace";
 import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { vaultQuoteToChatEvent } from "../vault/vaultClient";
+import { VaultView } from "../vault/VaultView";
 import {
   listPlugins,
   openPluginPanelEvent,
@@ -79,6 +82,25 @@ function toPanelEntries(plugins: ReadonlyArray<PluginSnapshot>): ReadonlyArray<P
     });
 }
 
+function insertQuoteIntoActiveComposer(noteRelativePath: string, text: string): void {
+  const snippet = `> 引用自 ${noteRelativePath}:\n> ${text.replace(/\r?\n/g, "\n> ")}\n\n`;
+  const composer = document.querySelector<HTMLElement>(".composer-tiptap[contenteditable='true']");
+  if (!composer) {
+    void navigator.clipboard?.writeText(snippet).catch(() => {});
+    return;
+  }
+  composer.focus();
+  const selection = window.getSelection();
+  if (selection) {
+    const range = document.createRange();
+    range.selectNodeContents(composer);
+    range.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+  document.execCommand("insertText", false, snippet);
+}
+
 export function PluginSidebarSlots() {
   const [entries, setEntries] = useState<ReadonlyArray<PanelPluginEntry>>([]);
   const entriesRef = useRef(entries);
@@ -143,12 +165,25 @@ export function PluginSidebarSlots() {
       }
     };
 
+    const onVaultQuote = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ noteRelativePath?: string; text?: string } | undefined>
+      ).detail;
+      if (!detail?.noteRelativePath || !detail.text) return;
+      setActivePanel(null);
+      window.setTimeout(() => {
+        insertQuoteIntoActiveComposer(detail.noteRelativePath!, detail.text!);
+      }, 60);
+    };
+
     window.addEventListener(pluginsChangedEvent, onChanged);
     window.addEventListener(openPluginPanelEvent, onOpenPanel);
+    window.addEventListener(vaultQuoteToChatEvent, onVaultQuote);
     return () => {
       controller.abort();
       window.removeEventListener(pluginsChangedEvent, onChanged);
       window.removeEventListener(openPluginPanelEvent, onOpenPanel);
+      window.removeEventListener(vaultQuoteToChatEvent, onVaultQuote);
     };
   }, [refresh]);
 
@@ -185,12 +220,18 @@ export function PluginSidebarSlots() {
         }}
       >
         {activePanel ? (
-          <PluginViewFrame
-            key={`${activePanel.pluginId}:${activePanel.viewId}`}
-            pluginId={activePanel.pluginId}
-            viewId={activePanel.viewId}
-            title={activePanel.title}
-          />
+          activePanel.pluginId === "calendar" ? (
+            <CalendarWorkspace />
+          ) : activePanel.pluginId === "obsidian" ? (
+            <VaultView />
+          ) : (
+            <PluginViewFrame
+              key={`${activePanel.pluginId}:${activePanel.viewId}`}
+              pluginId={activePanel.pluginId}
+              viewId={activePanel.viewId}
+              title={activePanel.title}
+            />
+          )
         ) : null}
       </PluginModalHost>
     </>

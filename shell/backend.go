@@ -112,7 +112,8 @@ func superviseBackend(ctx context.Context, cfg config, bootstrap desktopBootstra
 		cmd.Stdin = &data
 		cmd.Stdout, cmd.Stderr = log, log
 		cmd.Env = cfg.backendEnvironment()
-		err := runBackend(ctx, cmd, origin, func() {
+		releaseEventKitBootstrap := attachEventKitBootstrap(cmd, cfg)
+		err := runBackend(ctx, cmd, origin, releaseEventKitBootstrap, func() {
 			if !started {
 				started = true
 				ready <- nil
@@ -140,8 +141,12 @@ func superviseBackend(ctx context.Context, cfg config, bootstrap desktopBootstra
 	}
 }
 
-func runBackend(ctx context.Context, cmd *exec.Cmd, origin string, signalReady func()) error {
-	if err := cmd.Start(); err != nil {
+func runBackend(ctx context.Context, cmd *exec.Cmd, origin string, afterStart func(), signalReady func()) error {
+	err := cmd.Start()
+	if afterStart != nil {
+		afterStart()
+	}
+	if err != nil {
 		return err
 	}
 	exit := make(chan error, 1)
