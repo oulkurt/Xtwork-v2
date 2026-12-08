@@ -27,6 +27,11 @@ type Desktop struct {
 	notifyShow      func(mygo.NotificationOptions) error
 	notifySupported func() bool
 	notifyWg        sync.WaitGroup
+	voiceMuteSet    func(bool)
+	voiceEarconPlay func(string) error
+	micPermCheck    func() string
+	micPermRequest  func(context.Context) string
+	openSysSettings func(string) bool
 }
 
 func (d *Desktop) currentWindow() *mygo.Window {

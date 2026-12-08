@@ -177,6 +177,7 @@ const config = {
   macos: {
     minimumSystemVersion: "13.5",
     infoPlist: {
+      NSMicrophoneUsageDescription: `${brand.displayName}需要使用麦克风进行本地离线语音输入。`,
       NSCalendarsFullAccessUsageDescription: `${brand.displayName}需要访问系统日历以同步与展示您的日程。`,
       NSRemindersFullAccessUsageDescription: `${brand.displayName}需要访问提醒事项以同步与管理待办提醒。`,
     },
