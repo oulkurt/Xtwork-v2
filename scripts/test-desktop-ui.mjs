@@ -608,29 +608,19 @@ try {
   await page.getByTitle("待办").waitFor({ state: "hidden" });
 
   await button("日程").click();
-  await page.getByTitle("日程").waitFor({ state: "visible" });
-  const calendarPanel = page.frameLocator('iframe[title="日程"]');
-  await calendarPanel.locator("#new-btn").click();
-  await calendarPanel.locator("#event-title").fill("Desktop calendar check");
-  await calendarPanel.getByRole("button", { name: "保存", exact: true }).click();
-  await calendarPanel
+  await page.locator('[data-testid="calendar-workspace"]').waitFor({ state: "visible" });
+  await page.locator('[data-testid="calendar-week-grid"]').waitFor({ state: "visible" });
+  await page.locator('[data-testid="calendar-new-event-btn"]').click();
+  await page.locator('[data-testid="calendar-create-dialog"]').waitFor({ state: "visible" });
+  await page.getByLabel("日程标题").fill("Desktop calendar check");
+  await page.getByRole("button", { name: "创建", exact: true }).click();
+  await page
     .getByText("Desktop calendar check", { exact: true })
+    .first()
     .waitFor({ state: "visible" });
-  const calendarNoPurple = await calendarPanel.locator("body").evaluate((body) => {
-    const styleText = Array.from(body.ownerDocument.querySelectorAll("style"))
-      .map((s) => s.textContent ?? "")
-      .join("\n")
-      .toLowerCase();
-    return {
-      hasHardcodedPurple: styleText.includes("#6d58d9") || styleText.includes("109, 88, 217"),
-      hasAccentToken: body.ownerDocument.documentElement.style.getPropertyValue("--accent").trim().length > 0,
-    };
-  });
-  assert.equal(calendarNoPurple.hasHardcodedPurple, false);
-  assert.equal(calendarNoPurple.hasAccentToken, true);
   await page.screenshot({ path: join(testOutput, "calendar-panel-light.png") });
   await button("Close").click();
-  await page.getByTitle("日程").waitFor({ state: "hidden" });
+  await page.locator('[data-testid="calendar-workspace"]').waitFor({ state: "hidden" });
 
   const conversationPath = new URL(page.url()).hash.slice(1);
   await go("/settings/scheduled-tasks");
@@ -678,12 +668,14 @@ try {
     ]);
   }
   await page.getByRole("button", { name: "打开面板", exact: true }).nth(1).click();
-  await page.getByTitle("Obsidian 笔记").waitFor({ state: "visible" });
-  const obsidianPanel = page.frameLocator('iframe[title="Obsidian 笔记"]');
-  await obsidianPanel.locator("#search-input").waitFor({ state: "visible" });
+  await page.locator('[data-testid="vault-workspace"]').waitFor({ state: "visible" });
+  await page.locator('[data-testid="vault-new-note-btn"]').waitFor({ state: "visible" });
+  const obsidianText = await page.locator('[data-testid="vault-workspace"]').innerText();
+  assert.equal(obsidianText.includes("Pandoc"), false);
+  assert.equal(obsidianText.includes("导出 Word"), false);
   await page.screenshot({ path: join(testOutput, "obsidian-panel-light.png") });
   await page.keyboard.press("Escape");
-  await page.getByTitle("Obsidian 笔记").waitFor({ state: "hidden" });
+  await page.locator('[data-testid="vault-workspace"]').waitFor({ state: "hidden" });
 
   await settingsNav("remote-connections").click();
   await page.locator('[data-testid="holo-card-feishu"]').waitFor({ state: "visible" });

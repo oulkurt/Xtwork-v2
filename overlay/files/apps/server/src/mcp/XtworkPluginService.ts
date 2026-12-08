@@ -12,6 +12,12 @@ import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effe
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import { ServerConfig } from "../config.ts";
 import { requestUrl } from "../requestUrl.ts";
+import { getFirstPartyToolDetails } from "../xtwork/planningVaultMcp.ts";
+import { makePlanningVaultRoutes } from "../xtwork/planningVaultRoutes.ts";
+import {
+  createPlanningVaultRuntime,
+  type PlanningVaultRuntime,
+} from "../xtwork/planningVaultRuntime.ts";
 import { XtworkPluginApprovals } from "./XtworkPluginApprovals.ts";
 import {
   isRecord,
@@ -36,7 +42,10 @@ export interface XtworkPluginEvent {
     | "plugin.notify"
     | "plugin.viewsNotify"
     | "plugin.snapshotChanged"
-    | "plugin.approvalChanged";
+    | "plugin.approvalChanged"
+    | "planning.changed"
+    | "planning.reminderDue"
+    | "vault.changed";
   readonly data: unknown;
 }
 
@@ -63,6 +72,7 @@ export interface XtworkPluginsValue {
   readonly host: XtworkPluginHost | undefined;
   readonly approvals: XtworkPluginApprovals;
   readonly events: XtworkPluginEvents;
+  readonly planningVault?: PlanningVaultRuntime | undefined;
   readonly syncTools: () => Effect.Effect<void>;
 }
 
@@ -79,6 +89,7 @@ export const makeXtworkPlugins = (options?: {
   readonly host?: XtworkPluginHost | undefined;
   readonly approvals?: XtworkPluginApprovals | undefined;
   readonly events?: XtworkPluginEvents | undefined;
+  readonly planningVault?: PlanningVaultRuntime | undefined;
   readonly syncTools?: (() => Effect.Effect<void>) | undefined;
 }): XtworkPluginsValue => {
   const approvals = options?.approvals ?? new XtworkPluginApprovals();
@@ -87,6 +98,7 @@ export const makeXtworkPlugins = (options?: {
     host: options?.host,
     approvals,
     events,
+    planningVault: options?.planningVault,
     syncTools: () => {
       if (options?.syncTools !== undefined) return options.syncTools();
       const handler = syncHandlers.get(service);
@@ -100,11 +112,32 @@ export class XtworkPlugins extends Context.Service<XtworkPlugins, XtworkPluginsV
   "t3/mcp/XtworkPluginService/XtworkPlugins",
 ) {}
 
+const syncPlanningVaultEnabledFromSnapshots = (
+  planningVault: PlanningVaultRuntime | undefined,
+  payload: unknown,
+) => {
+  if (planningVault === undefined || !isRecord(payload) || !Array.isArray(payload.plugins)) return;
+  let calendarEnabled: boolean | undefined;
+  let obsidianEnabled: boolean | undefined;
+  for (const snapshot of payload.plugins) {
+    if (!isRecord(snapshot) || typeof snapshot.pluginId !== "string") continue;
+    if (snapshot.pluginId === "calendar" && typeof snapshot.enabled === "boolean") {
+      calendarEnabled = snapshot.enabled;
+    } else if (snapshot.pluginId === "obsidian" && typeof snapshot.enabled === "boolean") {
+      obsidianEnabled = snapshot.enabled;
+    }
+  }
+  if (calendarEnabled !== undefined || obsidianEnabled !== undefined) {
+    planningVault.setEnabledState({ calendarEnabled, obsidianEnabled });
+  }
+};
+
 const wirePluginHostEvents = (
   host: XtworkPluginHost | undefined,
   approvals: XtworkPluginApprovals,
   events: XtworkPluginEvents,
   syncTools: () => Effect.Effect<void>,
+  planningVault?: PlanningVaultRuntime,
 ) => {
   const unsubApprovals = approvals.onChange(() => {
     events.emit({
@@ -121,6 +154,7 @@ const wirePluginHostEvents = (
           } else if (event === "server.viewsNotify") {
             events.emit({ event: "plugin.viewsNotify", data: payload });
           } else if (event === "server.snapshotChanged") {
+            syncPlanningVaultEnabledFromSnapshots(planningVault, payload);
             events.emit({ event: "plugin.snapshotChanged", data: payload });
             void Effect.runPromise(syncTools().pipe(Effect.ignore));
           }
@@ -137,6 +171,17 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig;
     const approvals = new XtworkPluginApprovals();
     const events = new XtworkPluginEvents();
+    const planningVault = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        createPlanningVaultRuntime({
+          stateDir: config.stateDir,
+          events,
+          calendarEnabled: false,
+          obsidianEnabled: false,
+        }),
+      ),
+      (instance) => Effect.sync(() => instance.close()),
+    );
     const options = yield* Effect.try({
       try: () => pluginHostOptions(config.stateDir),
       catch: pluginHostError,
@@ -144,9 +189,13 @@ export const layer = Layer.effect(
       Effect.catch((error) => Effect.logWarning("Invalid Xtwork plugin host configuration", error)),
     );
     if (options === undefined) {
-      const service = makeXtworkPlugins({ approvals, events });
+      planningVault.setEnabledState({ calendarEnabled: true, obsidianEnabled: true });
+      planningVault.start();
+      const service = makeXtworkPlugins({ approvals, events, planningVault });
       yield* Effect.acquireRelease(
-        Effect.sync(() => wirePluginHostEvents(undefined, approvals, events, service.syncTools)),
+        Effect.sync(() =>
+          wirePluginHostEvents(undefined, approvals, events, service.syncTools, planningVault),
+        ),
         (dispose) => Effect.sync(dispose),
       );
       return service;
@@ -155,10 +204,34 @@ export const layer = Layer.effect(
       Effect.sync(() => new XtworkPluginHost(options)),
       (instance) => Effect.promise(() => instance.close()),
     );
-    const service = makeXtworkPlugins({ host, approvals, events });
+    const service = makeXtworkPlugins({ host, approvals, events, planningVault });
     yield* Effect.acquireRelease(
-      Effect.sync(() => wirePluginHostEvents(host, approvals, events, service.syncTools)),
+      Effect.sync(() =>
+        wirePluginHostEvents(host, approvals, events, service.syncTools, planningVault),
+      ),
       (dispose) => Effect.sync(dispose),
+    );
+    yield* Effect.tryPromise({
+      try: (signal) => host.listPlugins(signal),
+      catch: pluginHostError,
+    }).pipe(
+      Effect.tap((snapshots) =>
+        Effect.sync(() => {
+          syncPlanningVaultEnabledFromSnapshots(planningVault, { plugins: snapshots });
+          const obs = snapshots.find((item) => item.pluginId === "obsidian");
+          if (obs?.folderPath && !planningVault.vaultService.getConfig()) {
+            try {
+              planningVault.vaultService.configureVault(obs.folderPath);
+            } catch {}
+          }
+          planningVault.start();
+        }),
+      ),
+      Effect.catch(() =>
+        Effect.sync(() => {
+          planningVault.start();
+        }),
+      ),
     );
     return service;
   }),
@@ -419,7 +492,33 @@ const listPluginsHandler = Effect.fn("XtworkPlugins.listPlugins")(function* (
   }).pipe(
     Effect.match({
       onFailure: pluginFailureResponse,
-      onSuccess: (items) => response({ plugins: items }, 200),
+      onSuccess: (items) => {
+        if (plugins.planningVault === undefined) {
+          return response({ plugins: items }, 200);
+        }
+        const vaultRoot = plugins.planningVault.vaultService.getConfig()?.rootPath;
+        const enriched = items.map((item) => {
+          if (item.pluginId === "calendar") {
+            const toolDetails = getFirstPartyToolDetails("calendar");
+            return {
+              ...item,
+              tools: toolDetails.map((detail) => detail.name),
+              toolDetails,
+            };
+          }
+          if (item.pluginId === "obsidian") {
+            const toolDetails = getFirstPartyToolDetails("obsidian");
+            return {
+              ...item,
+              folderPath: vaultRoot ?? item.folderPath,
+              tools: toolDetails.map((detail) => detail.name),
+              toolDetails,
+            };
+          }
+          return item;
+        });
+        return response({ plugins: enriched }, 200);
+      },
     }),
   );
 });
@@ -445,6 +544,13 @@ const enablePluginHandler = Effect.fn("XtworkPlugins.enablePlugin")(function* (
     catch: pluginHostError,
   }).pipe(Effect.result);
   if (result._tag === "Failure") return pluginFailureResponse(result.failure);
+  if (plugins.planningVault !== undefined) {
+    if (pluginId === "calendar") {
+      plugins.planningVault.setEnabledState({ calendarEnabled: enabled });
+    } else if (pluginId === "obsidian") {
+      plugins.planningVault.setEnabledState({ obsidianEnabled: enabled });
+    }
+  }
   yield* plugins.syncTools().pipe(Effect.ignore);
   return response({ plugin: result.success }, 200);
 });
@@ -463,6 +569,20 @@ const setFolderHandler = Effect.fn("XtworkPlugins.setFolder")(function* (
     return errorResponse("Expected a JSON body with string folderPath.", 400);
   }
   const folderPath = body.value.folderPath;
+  if (plugins.planningVault !== undefined && pluginId === "obsidian") {
+    if (folderPath.trim()) {
+      try {
+        plugins.planningVault.vaultService.configureVault(folderPath);
+      } catch (error) {
+        return errorResponse(
+          error instanceof Error ? error.message : "无法配置 Vault 目录",
+          400,
+        );
+      }
+    } else {
+      plugins.planningVault.vaultService.disconnectVault();
+    }
+  }
   const host = plugins.host;
   const result = yield* Effect.tryPromise({
     try: (signal) => host.setPluginFolder(pluginId, folderPath, signal),
@@ -615,7 +735,9 @@ const contextSearchHandler = Effect.fn("XtworkPlugins.contextSearch")(function* 
 ) {
   const authResult = yield* authorizeRequest(false);
   if (!authResult.ok) return authResult.response;
-  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  if (plugins.host === undefined && plugins.planningVault === undefined) {
+    return errorResponse("The plugin host is unavailable.", 503);
+  }
   const url = requestUrl(authResult.request);
   if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
   const query = url.value.searchParams.get("query") ?? "";
@@ -628,6 +750,19 @@ const contextSearchHandler = Effect.fn("XtworkPlugins.contextSearch")(function* 
     if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
       return errorResponse("Invalid context search limit.", 400);
     }
+  }
+  const firstPartyItems =
+    plugins.planningVault !== undefined
+      ? plugins.planningVault.searchContext({ pluginId, kind, query, limit })
+      : [];
+  if (
+    plugins.planningVault !== undefined &&
+    (pluginId === "calendar" || pluginId === "obsidian")
+  ) {
+    return response({ items: firstPartyItems }, 200);
+  }
+  if (plugins.host === undefined) {
+    return response({ items: firstPartyItems }, 200);
   }
   const host = plugins.host;
   return yield* Effect.tryPromise({
@@ -645,7 +780,16 @@ const contextSearchHandler = Effect.fn("XtworkPlugins.contextSearch")(function* 
   }).pipe(
     Effect.match({
       onFailure: pluginFailureResponse,
-      onSuccess: (items) => response({ items }, 200),
+      onSuccess: (items) => {
+        if (plugins.planningVault === undefined) {
+          return response({ items }, 200);
+        }
+        const hostOnly = items.filter(
+          (item) => item.pluginId !== "calendar" && item.pluginId !== "obsidian",
+        );
+        const merged = [...firstPartyItems, ...hostOnly];
+        return response({ items: limit !== undefined ? merged.slice(0, limit) : merged }, 200);
+      },
     }),
   );
 });
@@ -655,7 +799,9 @@ const contextResolveHandler = Effect.fn("XtworkPlugins.contextResolve")(function
 ) {
   const authResult = yield* authorizeRequest(true);
   if (!authResult.ok) return authResult.response;
-  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  if (plugins.host === undefined && plugins.planningVault === undefined) {
+    return errorResponse("The plugin host is unavailable.", 503);
+  }
   const body = yield* readJsonObject(authResult.request, 32);
   if (
     Option.isNone(body) ||
@@ -671,6 +817,23 @@ const contextResolveHandler = Effect.fn("XtworkPlugins.contextResolve")(function
   const pluginId = body.value.pluginId;
   const kind = body.value.kind;
   const id = body.value.id;
+  if (
+    plugins.planningVault !== undefined &&
+    (pluginId === "calendar" || pluginId === "obsidian")
+  ) {
+    const resolved = plugins.planningVault.resolveContext({ pluginId, kind, id });
+    if (!resolved) return errorResponse("未找到指定的日程或笔记上下文。", 404);
+    return response(
+      {
+        ...resolved,
+        payload: capContextPayload(resolved.kind || kind, resolved.payload),
+      },
+      200,
+    );
+  }
+  if (plugins.host === undefined) {
+    return errorResponse("The plugin host is unavailable.", 503);
+  }
   const host = plugins.host;
   return yield* Effect.tryPromise({
     try: (signal) => host.resolveContext({ pluginId, kind, id }, signal),
@@ -698,7 +861,9 @@ const contextSuggestHandler = Effect.fn("XtworkPlugins.contextSuggest")(function
 ) {
   const authResult = yield* authorizeRequest(true);
   if (!authResult.ok) return authResult.response;
-  if (plugins.host === undefined) return errorResponse("The plugin host is unavailable.", 503);
+  if (plugins.host === undefined && plugins.planningVault === undefined) {
+    return errorResponse("The plugin host is unavailable.", 503);
+  }
   const body = yield* readJsonObject(authResult.request, 32);
   if (Option.isNone(body) || typeof body.value.text !== "string") {
     return errorResponse("Expected a JSON body with string text.", 400);
@@ -720,6 +885,25 @@ const contextSuggestHandler = Effect.fn("XtworkPlugins.contextSuggest")(function
     }
     limit = body.value.limit;
   }
+  const firstPartyItems =
+    plugins.planningVault !== undefined
+      ? plugins.planningVault.suggestContext({ pluginId, text, limit })
+      : [];
+  if (
+    plugins.planningVault !== undefined &&
+    (pluginId === "calendar" || pluginId === "obsidian")
+  ) {
+    return response(
+      { items: limit !== undefined ? firstPartyItems.slice(0, limit) : firstPartyItems },
+      200,
+    );
+  }
+  if (plugins.host === undefined) {
+    return response(
+      { items: limit !== undefined ? firstPartyItems.slice(0, limit) : firstPartyItems },
+      200,
+    );
+  }
   const host = plugins.host;
   return yield* Effect.tryPromise({
     try: (signal) =>
@@ -734,8 +918,16 @@ const contextSuggestHandler = Effect.fn("XtworkPlugins.contextSuggest")(function
   }).pipe(
     Effect.match({
       onFailure: pluginFailureResponse,
-      onSuccess: (items) =>
-        response({ items: limit !== undefined ? items.slice(0, limit) : items }, 200),
+      onSuccess: (items) => {
+        if (plugins.planningVault === undefined) {
+          return response({ items: limit !== undefined ? items.slice(0, limit) : items }, 200);
+        }
+        const hostOnly = items.filter(
+          (item) => item.pluginId !== "calendar" && item.pluginId !== "obsidian",
+        );
+        const merged = [...firstPartyItems, ...hostOnly];
+        return response({ items: limit !== undefined ? merged.slice(0, limit) : merged }, 200);
+      },
     }),
   );
 });
@@ -831,8 +1023,8 @@ const eventsStreamHandler = Effect.fn("XtworkPlugins.eventsStream")(function* (
 });
 
 export const route = Layer.unwrap(
-  Effect.map(XtworkPlugins, (plugins) =>
-    Layer.mergeAll(
+  Effect.map(XtworkPlugins, (plugins) => {
+    const baseRoutes = Layer.mergeAll(
       HttpRouter.add("GET", routePath, serveTodo(plugins.host)),
       HttpRouter.add("POST", routePath, serveTodo(plugins.host)),
       HttpRouter.add("PATCH", routePath, serveTodo(plugins.host)),
@@ -856,6 +1048,9 @@ export const route = Layer.unwrap(
       HttpRouter.add("POST", "/api/xtwork/plugins/:id/view-call", viewCallHandler(plugins)),
       HttpRouter.add("GET", "/api/xtwork/plugins/:id/view/:viewId", viewAssetHandler(plugins)),
       HttpRouter.add("DELETE", "/api/xtwork/plugins/:id", uninstallPluginHandler(plugins)),
-    ),
-  ),
+    );
+    return plugins.planningVault !== undefined
+      ? Layer.mergeAll(baseRoutes, makePlanningVaultRoutes(plugins.planningVault))
+      : baseRoutes;
+  }),
 );

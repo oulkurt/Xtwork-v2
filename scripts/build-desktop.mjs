@@ -149,6 +149,23 @@ run("go", ["build", "-trimpath", "-o", join(pluginHost, "xtwork-plugin-host"), "
 cpSync(join(root, "plugin-host", "THIRD_PARTY_NOTICES"), join(pluginHost, "THIRD_PARTY_NOTICES"));
 cpSync(join(root, "plugins"), join(resources, "plugins"), { recursive: true });
 
+const eventKitDir = join(resources, "eventkit");
+mkdirSync(eventKitDir, { recursive: true });
+run("clang", [
+  "-dynamiclib",
+  "-fobjc-arc",
+  "-fmodules",
+  "-framework",
+  "Foundation",
+  "-framework",
+  "AppKit",
+  "-framework",
+  "EventKit",
+  "-o",
+  join(eventKitDir, "libxtwork-eventkit.dylib"),
+  join(root, "shell", "native", "eventkit_darwin.m"),
+]);
+
 const config = {
   name: brand.displayName,
   identifier: brand.identifier,
@@ -157,7 +174,13 @@ const config = {
   urlSchemes: [brand.scheme],
   icon: "resources/icon.png",
   resourcesExclude: ["server/dist/**/*.map"],
-  macos: { minimumSystemVersion: "13.5" },
+  macos: {
+    minimumSystemVersion: "13.5",
+    infoPlist: {
+      NSCalendarsFullAccessUsageDescription: `${brand.displayName}需要访问系统日历以同步与展示您的日程。`,
+      NSRemindersFullAccessUsageDescription: `${brand.displayName}需要访问提醒事项以同步与管理待办提醒。`,
+    },
+  },
 };
 if (publicKey) config.updates = { url: brand.updateUrl, publicKey, deltas: 0 };
 writeFileSync(join(desktop, "mygo.json"), `${JSON.stringify(config, null, 2)}\n`);

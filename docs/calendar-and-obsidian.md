@@ -1,0 +1,37 @@
+# 日程与 Obsidian 笔记第一方模块
+
+小瞳 Work v2 将内置的 **日程（Calendar）** 与 **Obsidian 笔记（Vault）** 升级为第一方内置模块，功能与 Electron 版小瞳 Work 保持一致，同时移除原版的 Pandoc Word/PDF 导出与 `.docx` 模板管理功能。原有 `plugins/todo` 待办插件与第三方 `api: 2` 插件沙箱保持严格隔离不变。
+
+## 架构分层
+
+1. **服务端存储与运行时（`overlay/files/apps/server/src/xtwork/`）**
+   - `planningStore.ts`：基于 Node 内置 `node:sqlite`（WAL + 外键约束）持久化 `<stateDir>/xtwork/planning.db`，兼容 Electron 版 Schema v9，包含日程事件、日程分组、标签、常驻提醒、macOS EventKit 受管同步配置、外部系统日历连接、事务性 Outbox、目标切换 Cleanup 队列与三路冲突账本。
+   - `planningReminderScheduler.ts`：每 30 秒扫描到期提醒，通过现有 `/api/xtwork/plugins/events` SSE 推送 `planning.reminderDue`、`planning.changed` 及桌面系统通知 `plugin.notify`。
+   - `planningSyncCoordinator.ts` 与 `planningNativeSyncClient.ts`：串行执行受管日历双向回流、外部日历有界时间窗导入、按 locator 精确删除检查与指数退避重试。
+   - `vaultService.ts`、`vaultFileKind.ts`、`vaultWatcher.ts`：管理 `<stateDir>/xtwork/vault-config.json` 与默认自建 Vault（`<stateDir>/xtwork/vault`），支持 Obsidian 注册表自动发现、独立配额（5000 笔记 / 2000 图片 / 1000 文件夹 / 最大深度 16）、逐段软链接拦截、SHA-256 乐观锁原子写入、图片魔数校验（粘贴上限 10 MB，拖拽导入上限 20 MB）、全文搜索、递归目录监听及防抖刷新。
+   - `electronImporter.ts`：提供手动按需检测与幂等导入 Electron 版 `planning.db`（日程、分组、标签与提醒）与 `vault.json`，只读访问旧版文件且不自动静默迁移。
+   - `planningVaultRoutes.ts` 与 `planningVaultMcp.ts`：暴露 Bearer 鉴权的 `/api/xtwork/calendar/*`、`/api/xtwork/vault/*` 路由（含原始二进制图片流与上传）以及 19 个日程 MCP 工具与 8 个 Obsidian MCP 工具。IM 线程继续保持 fail-closed，不暴露 `calendar__` 或 `obsidian__` 工具。
+
+2. **macOS 原生 EventKit 桥接（`shell/`）**
+   - `shell/native/eventkit_darwin.m` 由 `scripts/build-desktop.mjs` 编译为 `Contents/Resources/eventkit/libxtwork-eventkit.dylib`，并在打包 `Info.plist` 中声明 `NSCalendarsFullAccessUsageDescription` 与 `NSRemindersFullAccessUsageDescription`。
+   - `shell/eventkit_darwin.go` 通过 `purego` 在主 `.app` 进程内加载动态库，并经由 `shell/eventkit_bridge.go` 的本地回环 Bearer 鉴权 HTTP 桥接暴露给 Node 后端，同时转发 `EKEventStoreChangedNotification` 变更通知；桥接地址与随机令牌通过独立管道文件描述符（`XTWORK_SHELL_EVENTKIT_FD`）在启动时一次性移交并立即关闭，不写入后端子进程环境变量。非 macOS 平台通过 `shell/eventkit_other.go` 返回不支持状态，前端自动隐藏系统日历同步控件。
+
+3. **桌面端第一方视图（`overlay/files/apps/web/src/components/`）**
+   - `planning/CalendarWorkspace.tsx`：周 24 小时时间格与月视图切换、多栏并发日程排布、15 分钟粒度拖拽新建/移动/底部调时、右侧浮动详情面板（`expectedUpdatedAt` 并发冲突提示与重载、分组、标签、多提醒、备注、可选关联待办 ID）及 macOS EventKit 同步弹窗。
+   - `planning/PlanningReminderRail.tsx`：挂载在应用全局的常驻到期提醒条，支持确认关闭、推迟（5/10/30/60 分钟）与一键跳转对应日程。
+   - `vault/VaultView.tsx` 与 `vault/VaultLiveMarkdownEditor.tsx`：支持默认自建 Vault 与已发现 Obsidian Vault 切换、Vault 级 `allowAgentWrites` 开关（默认关闭）、折叠目录树、全文搜索、外部图片拖拽导入与侧栏图片拖入编辑区、基于 `@tiptap/react` 的实时 Markdown 编辑与源码视图切换、平铺 YAML 属性栏、可点击 `[[双链]]`、剪贴板粘贴图片、页内查找（`Cmd+F`）以及选中文本“引用到对话”。
+   - `plugins/PluginRuntimeSync.tsx`、`plugins/PluginSidebarSlots.tsx` 与 `settings/XtworkPluginsSettings.tsx`：拦截 `calendar` 与 `obsidian` 面板渲染至第一方组件，并在设置页提供 Vault 写入权限开关与“从 Electron 旧版手动导入”入口。
+
+## 界面预览
+
+![日程周视图与右侧详情面板](screenshots/calendar-obsidian/calendar-panel-light.png)
+
+![Obsidian 笔记工作区](screenshots/calendar-obsidian/obsidian-panel-light.png)
+
+![插件设置与旧版手动导入](screenshots/calendar-obsidian/plugins-settings-light.png)
+
+## 权限与安全边界
+
+- **Obsidian Agent 写入默认关闭**：`allowAgentWrites` 默认为 `false`，关闭状态下 Agent 可执行 `obsidian__list`、`obsidian__search`、`obsidian__read`，所有写删工具返回明确提示；开启后写入与重命名受 `expectedSha256` 保护，`obsidian__delete` 额外触发桌面端确认。
+- **日程删除分层策略**：遵循 Electron 版 `planning-permission-policy`，自动任务与协作子会话禁止删除或修改已连接系统项目；主会话中删除分组、标签、提醒及外部系统日历项需经桌面审批确认，只读系统日历一律拒绝写入或删除。
+- **插件沙箱不变**：`PluginViewFrame.tsx` 仍严格保持无 `allow-same-origin` / `allow-top-navigation`，`XtworkPluginService.ts` 保留严格 `VIEW_CSP`，`plugins/todo` 保持独立运行不受影响。

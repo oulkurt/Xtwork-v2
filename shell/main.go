@@ -43,11 +43,21 @@ func run() error {
 	}
 	shutdown, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	ekBridge, err := startEventKitBridge(shutdown, loadNativeEventKitDriver(cfg.resources))
+	if err != nil {
+		return err
+	}
+	if ekBridge != nil {
+		defer ekBridge.stop()
+		cfg.eventKitURL = ekBridge.origin
+		cfg.eventKitToken = ekBridge.token
+	}
 	server, err := startBackend(shutdown, cfg)
 	if err != nil {
 		return err
 	}
 	defer server.stop()
+	ekBridge.attachBackend(server)
 	desktop := &Desktop{server: server, dataDir: cfg.dataDir, brand: cfg.brand}
 	desktop.updates = initialUpdateState(cfg.brand.Version)
 	mygo.Bind(desktop)
@@ -56,6 +66,7 @@ func run() error {
 	defer stopNotifications()
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		stopNotifications()
+		ekBridge.stop()
 		server.stop()
 	})
 	mygo.App.OnSecondInstance(func([]string, string) { desktop.RevealWindow() })

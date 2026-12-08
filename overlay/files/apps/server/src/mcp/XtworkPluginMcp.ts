@@ -16,6 +16,11 @@ import {
   type CompanionScope,
 } from "../im/XtworkImSecurity.ts";
 import { XtworkIm } from "../im/XtworkImService.ts";
+import {
+  FIRST_PARTY_PLANNING_VAULT_TOOLS,
+  invokeFirstPartyPlanningVaultTool,
+  isFirstPartyPlanningVaultTool,
+} from "../xtwork/planningVaultMcp.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { isPluginToolName, isRecord, type PluginTool } from "./XtworkPluginHost.ts";
 import {
@@ -146,16 +151,100 @@ export const layer = Layer.effectDiscard(
     const im = Option.getOrUndefined(yield* Effect.serviceOption(XtworkIm));
     const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
     const host = plugins?.host;
-    if (plugins === undefined || host === undefined) return;
+    const planningVault = plugins?.planningVault;
+    if (plugins === undefined || (host === undefined && planningVault === undefined)) return;
 
     const activeTools = getActivePluginTools(plugins);
     const pluginIdByTool = new Map<string, string>();
     const syncLock = Semaphore.makeUnsafe(1);
 
+    if (planningVault !== undefined) {
+      for (const spec of FIRST_PARTY_PLANNING_VAULT_TOOLS) {
+        const annotations = {
+          ...(spec.readOnly ? { readOnlyHint: true } : {}),
+          ...(spec.destructiveHint ? { destructiveHint: true } : {}),
+          ...(spec.openWorldHint ? { openWorldHint: true } : {}),
+        };
+        yield* server.addTool({
+          tool: new McpSchema.Tool({
+            name: spec.name,
+            title: spec.title,
+            description: spec.description,
+            inputSchema: spec.inputSchema,
+            ...(Object.keys(annotations).length > 0 ? { annotations } : {}),
+          }),
+          annotations: spec.readOnly
+            ? Context.add(Context.empty(), Tool.Readonly, true)
+            : Context.empty(),
+          handle: (input) =>
+            Effect.withFiber((fiber) => {
+              if (!activeTools.has(spec.name)) {
+                return Effect.succeed(toolError(`Plugin tool "${spec.name}" is disabled.`));
+              }
+              const invocation = Option.getOrUndefined(
+                Context.getOption(fiber.context, McpInvocationContext.McpInvocationContext),
+              );
+              const thread = invocation?.thread;
+              if (thread === undefined) {
+                return Effect.succeed(toolError("This plugin tool requires a local chat session."));
+              }
+              const execution = invocation?.imExecution;
+              if (isImThread(thread.threadId) || execution !== undefined) {
+                return Effect.succeed(
+                  toolError("Calendar and Obsidian tools are unavailable on IM threads."),
+                );
+              }
+              return Effect.tryPromise({
+                try: (signal) =>
+                  invokeFirstPartyPlanningVaultTool(planningVault, spec.name, input, {
+                    threadId: thread.threadId,
+                    ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
+                    triggeredBy: thread.subagent === true ? "delegation" : "user",
+                    requestApproval: (pluginId, toolName, approvalInput) =>
+                      plugins.approvals.require(
+                        {
+                          threadId: thread.threadId,
+                          ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
+                          pluginId,
+                          toolName,
+                          input: approvalInput,
+                        },
+                        signal,
+                      ),
+                  }),
+                catch: pluginHostError,
+              }).pipe(
+                Effect.match({
+                  onFailure: (error) => toolError(error.message),
+                  onSuccess: (value) =>
+                    new McpSchema.CallToolResult({
+                      isError: false,
+                      content: [
+                        {
+                          type: "text",
+                          text: typeof value === "string" ? value : JSON.stringify(value),
+                        },
+                      ],
+                      ...(isRecord(value) ? { structuredContent: value } : {}),
+                    }),
+                }),
+              );
+            }),
+        });
+      }
+    }
+
     const recordSnapshotPluginIds = (payload: unknown) => {
       if (!isRecord(payload) || !Array.isArray(payload.plugins)) return;
       for (const snapshot of payload.plugins) {
         if (!isRecord(snapshot) || typeof snapshot.pluginId !== "string") continue;
+        if (planningVault !== undefined) {
+          if (snapshot.pluginId === "calendar" && typeof snapshot.enabled === "boolean") {
+            planningVault.setEnabledState({ calendarEnabled: snapshot.enabled });
+          } else if (snapshot.pluginId === "obsidian" && typeof snapshot.enabled === "boolean") {
+            planningVault.setEnabledState({ obsidianEnabled: snapshot.enabled });
+          }
+        }
         if (!Array.isArray(snapshot.tools)) continue;
         for (const toolName of snapshot.tools) {
           if (typeof toolName === "string") {
@@ -166,17 +255,38 @@ export const layer = Layer.effectDiscard(
     };
 
     const syncToolsOnce = Effect.gen(function* () {
-      const tools = yield* Effect.tryPromise({
-        try: (signal) => host.list(signal),
-        catch: pluginHostError,
-      });
-      const nextNames = new Set(tools.map((tool) => tool.name));
+      const hostToolsRaw =
+        host !== undefined
+          ? yield* Effect.tryPromise({
+              try: (signal) => host.list(signal),
+              catch: pluginHostError,
+            })
+          : [];
+      const hostTools =
+        planningVault !== undefined
+          ? hostToolsRaw.filter((tool) => !isFirstPartyPlanningVaultTool(tool.name))
+          : hostToolsRaw;
+      const enabledFirstPartyTools =
+        planningVault !== undefined
+          ? FIRST_PARTY_PLANNING_VAULT_TOOLS.filter((spec) =>
+              spec.pluginId === "calendar"
+                ? planningVault.isCalendarEnabled()
+                : planningVault.isObsidianEnabled(),
+            )
+          : [];
+      const nextNames = new Set([
+        ...hostTools.map((tool) => tool.name),
+        ...enabledFirstPartyTools.map((tool) => tool.name),
+      ]);
       for (const existingName of [...activeTools.keys()]) {
         if (!nextNames.has(existingName)) {
           activeTools.delete(existingName);
         }
       }
-      for (const tool of tools) {
+      for (const spec of enabledFirstPartyTools) {
+        activeTools.set(spec.name, spec);
+      }
+      for (const tool of hostTools) {
         activeTools.set(tool.name, tool);
         const readOnly = isReadOnlyPluginTool(tool);
         const scoped = tool.name.startsWith("todo__");
@@ -244,6 +354,9 @@ export const layer = Layer.effectDiscard(
                 Effect.flatMap((operationKey) =>
                   Effect.tryPromise({
                     try: async (signal) => {
+                      if (host === undefined) {
+                        throw new Error("The plugin host is unavailable.");
+                      }
                       if (needsApproval) {
                         if (isImThread(thread.threadId) || execution !== undefined) {
                           if (!im) throw new Error("Local approval is unavailable.");
@@ -319,12 +432,15 @@ export const layer = Layer.effectDiscard(
             void runSync(syncTools());
           }
         });
-        const unsubHost = host.onEvent((event, payload) => {
-          if (event === "server.snapshotChanged") {
-            recordSnapshotPluginIds(payload);
-            void runSync(syncTools());
-          }
-        });
+        const unsubHost =
+          host === undefined
+            ? () => undefined
+            : host.onEvent((event, payload) => {
+                if (event === "server.snapshotChanged") {
+                  recordSnapshotPluginIds(payload);
+                  void runSync(syncTools());
+                }
+              });
         return () => {
           unsubHost();
           unsubEvents();

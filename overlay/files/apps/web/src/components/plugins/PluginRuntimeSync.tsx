@@ -1,4 +1,11 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import {
+  dispatchPlanningChanged,
+  dispatchPlanningRemindersDue,
+  type ActivePlanningReminder,
+} from "../planning/calendarClient";
+import { PlanningReminderRail } from "../planning/PlanningReminderRail";
+import { dispatchVaultChanged } from "../vault/vaultClient";
 import { clearAppearancePluginTheme, syncAppearancePluginTheme } from "./appearanceSync";
 import {
   acquirePluginEventStream,
@@ -19,7 +26,11 @@ function extractPluginsPayload(data: unknown): ReadonlyArray<PluginSnapshot> | n
   ) {
     return (data as { plugins: ReadonlyArray<PluginSnapshot> }).plugins;
   }
-  return null;
+  if (typeof window === "undefined" || !window.desktopBridge) {
+    return null;
+  }
+
+  return <PlanningReminderRail enabled={calendarEnabled} />;
 }
 
 function registerKindsFromPlugins(plugins: ReadonlyArray<PluginSnapshot>): void {
@@ -32,6 +43,8 @@ function registerKindsFromPlugins(plugins: ReadonlyArray<PluginSnapshot>): void 
 }
 
 export function PluginRuntimeSync() {
+  const [calendarEnabled, setCalendarEnabled] = useState(false);
+
   useEffect(() => {
     if (typeof window === "undefined" || !window.desktopBridge) return;
     const controller = new AbortController();
@@ -39,6 +52,7 @@ export function PluginRuntimeSync() {
     const applyAndRegister = (plugins: ReadonlyArray<PluginSnapshot>) => {
       syncAppearancePluginTheme(plugins);
       registerKindsFromPlugins(plugins);
+      setCalendarEnabled(plugins.some((plugin) => plugin.pluginId === "calendar" && plugin.enabled));
     };
 
     const loadPlugins = async () => {
@@ -73,6 +87,32 @@ export function PluginRuntimeSync() {
             ? (event.data as { pluginId: string }).pluginId
             : undefined;
         dispatchPluginViewsNotify(pluginId);
+        return;
+      }
+      if (event.event === "planning.changed") {
+        const resources =
+          typeof event.data === "object" &&
+          event.data !== null &&
+          Array.isArray((event.data as { resources?: unknown }).resources)
+            ? (event.data as { resources: ReadonlyArray<string> }).resources
+            : ["calendar_events", "reminders"];
+        dispatchPlanningChanged(resources);
+        return;
+      }
+      if (event.event === "planning.reminderDue") {
+        const reminders =
+          typeof event.data === "object" &&
+          event.data !== null &&
+          Array.isArray((event.data as { reminders?: unknown }).reminders)
+            ? (event.data as { reminders: ReadonlyArray<ActivePlanningReminder> }).reminders
+            : [];
+        if (reminders.length > 0) {
+          dispatchPlanningRemindersDue(reminders);
+        }
+        return;
+      }
+      if (event.event === "vault.changed") {
+        dispatchVaultChanged();
       }
     });
 
@@ -95,5 +135,9 @@ export function PluginRuntimeSync() {
     };
   }, []);
 
-  return null;
+  if (typeof window === "undefined" || !window.desktopBridge) {
+    return null;
+  }
+
+  return <PlanningReminderRail enabled={calendarEnabled} />;
 }

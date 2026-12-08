@@ -19,12 +19,14 @@ type branding struct {
 }
 
 type config struct {
-	brand       branding
-	brandFile   string
-	resources   string
-	dataDir     string
-	node        string
-	serverEntry string
+	brand         branding
+	brandFile     string
+	resources     string
+	dataDir       string
+	node          string
+	serverEntry   string
+	eventKitURL   string
+	eventKitToken string
 }
 
 func loadConfig() (config, error) {
@@ -84,7 +86,14 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
-	return config{brand, brandFile, resources, dataDir, node, entry}, nil
+	return config{
+		brand:       brand,
+		brandFile:   brandFile,
+		resources:   resources,
+		dataDir:     dataDir,
+		node:        node,
+		serverEntry: entry,
+	}, nil
 }
 
 func environmentPath(key string, fallback ...string) string {
@@ -134,7 +143,7 @@ func (cfg config) backendEnvironment() []string {
 	for _, pair := range os.Environ() {
 		key, value, _ := strings.Cut(pair, "=")
 		switch key {
-		case "XTWORK_IM_BRIDGE_ENTRY", "XTWORK_IM_DATA_DIR", "XTWORK_COMPANION_DIR", "XTWORK_BUNDLED_NODE_BIN", "T3CODE_TELEMETRY_ENABLED", "XTWORK_DATA_DIR", "XTWORK_BRAND_CONFIG":
+		case "XTWORK_IM_BRIDGE_ENTRY", "XTWORK_IM_DATA_DIR", "XTWORK_COMPANION_DIR", "XTWORK_BUNDLED_NODE_BIN", "T3CODE_TELEMETRY_ENABLED", "XTWORK_DATA_DIR", "XTWORK_BRAND_CONFIG", "XTWORK_SHELL_EVENTKIT_URL", "XTWORK_SHELL_EVENTKIT_TOKEN", "XTWORK_SHELL_EVENTKIT_FD":
 		case "PATH":
 			currentPath = value
 			hasPath = true

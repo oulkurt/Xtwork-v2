@@ -243,7 +243,9 @@ it("manages functional, fs.folder, appearance plugins, and audit logs while hidi
         approveCapabilities: false,
       });
     });
-    expect(document.documentElement.style.getPropertyValue("--app-theme-canvas")).toBe("#112233");
+    await vi.waitFor(() => {
+      expect(document.documentElement.style.getPropertyValue("--app-theme-canvas")).toBe("#112233");
+    });
   } finally {
     window.removeEventListener(openPluginPanelEvent, onOpen);
   }
@@ -375,4 +377,120 @@ it("hides empty appearance plugins section in ordinary mode", async () => {
   await using screen = await render(<XtworkPluginsSettings />);
   await expect.element(screen.getByText("待办")).toBeVisible();
   expect(document.body.textContent).not.toContain("外观插件");
+});
+
+it("toggles obsidian allowAgentWrites and triggers manual Electron calendar and vault imports", async () => {
+  devState.enabled = false;
+  let allowAgentWrites = false;
+  const importedCalendarDirs: string[] = [];
+  const importedVaultDirs: string[] = [];
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    pickFolder: vi.fn(async () => "/Users/test/.xiaotong-work"),
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/xtwork/plugins") {
+        return Response.json({
+          plugins: basePlugins().filter((p) => p.kind !== "appearance"),
+        });
+      }
+      if (url.startsWith("/api/xtwork/plugins/audit")) {
+        return Response.json({ records: [] });
+      }
+      if (url === "/api/xtwork/vault/config" && (!init?.method || init.method === "GET")) {
+        return Response.json({
+          configured: true,
+          summary: {
+            vaultId: "vault-1",
+            displayName: "MyNotes",
+            inboxPath: "Inbox",
+            allowAgentWrites,
+            configuredAt: 1700000000000,
+          },
+        });
+      }
+      if (url === "/api/xtwork/vault/config" && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { allowAgentWrites?: boolean };
+        allowAgentWrites = body.allowAgentWrites === true;
+        return Response.json({
+          summary: {
+            vaultId: "vault-1",
+            displayName: "MyNotes",
+            inboxPath: "Inbox",
+            allowAgentWrites,
+            configuredAt: 1700000000000,
+          },
+        });
+      }
+      if (url.startsWith("/api/xtwork/calendar/import-electron/sources")) {
+        return Response.json({
+          sources: [
+            {
+              sourceDir: "/Users/test/.xiaotong-work",
+              label: "小瞳 Work (Electron)",
+              planningDbPath: "/Users/test/.xiaotong-work/planning.db",
+              calendarEventCount: 5,
+              calendarGroupCount: 2,
+              tagCount: 1,
+              calendarReminderCount: 3,
+              vaultConfigPath: "/Users/test/.xiaotong-work/vault.json",
+              vaultRootPath: "/Users/test/ObsidianVault",
+              vaultDisplayName: "ObsidianVault",
+            },
+          ],
+        });
+      }
+      if (url === "/api/xtwork/calendar/import-electron") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { sourceDir: string };
+        importedCalendarDirs.push(body.sourceDir);
+        return Response.json({
+          sourceDir: body.sourceDir,
+          groupsImported: 2,
+          tagsImported: 1,
+          eventsImported: 5,
+          remindersImported: 3,
+          skippedExisting: 0,
+        });
+      }
+      if (url === "/api/xtwork/vault/import-electron") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { sourceDir: string };
+        importedVaultDirs.push(body.sourceDir);
+        return Response.json({
+          sourceDir: body.sourceDir,
+          summary: {
+            vaultId: "vault-2",
+            displayName: "ObsidianVault",
+            inboxPath: "Inbox",
+            allowAgentWrites: false,
+            configuredAt: 1700000000000,
+          },
+        });
+      }
+      return Response.json({});
+    }),
+  );
+
+  await using screen = await render(<XtworkPluginsSettings />);
+  await expect.element(screen.getByText("允许智能体写入笔记库")).toBeVisible();
+  await expect.element(screen.getByText("从旧版小瞳 Work 手动导入")).toBeVisible();
+
+  await screen.getByRole("switch", { name: "允许智能体写入笔记库" }).click();
+  await vi.waitFor(() => {
+    expect(allowAgentWrites).toBe(true);
+  });
+
+  await screen.getByRole("button", { name: "导入日程" }).click();
+  await vi.waitFor(() => {
+    expect(importedCalendarDirs).toEqual(["/Users/test/.xiaotong-work"]);
+  });
+  await expect.element(screen.getByText(/5 条日程/)).toBeVisible();
+
+  await screen.getByRole("button", { name: "导入笔记库" }).click();
+  await vi.waitFor(() => {
+    expect(importedVaultDirs).toEqual(["/Users/test/.xiaotong-work"]);
+  });
+  await expect.element(screen.getByText(/已连接旧版笔记库/)).toBeVisible();
 });
