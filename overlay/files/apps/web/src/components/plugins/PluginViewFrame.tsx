@@ -28,6 +28,7 @@ export interface PluginHostThemeTokens {
   readonly border?: string;
   readonly primary?: string;
   readonly primaryForeground?: string;
+  readonly ring?: string;
   readonly accent?: string;
   readonly accentForeground?: string;
   readonly destructive?: string;
@@ -38,6 +39,13 @@ function currentTheme(): "dark" | "light" {
   return typeof document !== "undefined" && document.documentElement.classList.contains("dark")
     ? "dark"
     : "light";
+}
+
+function currentIconStyle(): "solid-tint" | "outline" {
+  return typeof document !== "undefined" &&
+    document.documentElement.dataset.xtworkIconStyle === "outline"
+    ? "outline"
+    : "solid-tint";
 }
 
 function readCssToken(style: CSSStyleDeclaration, name: string): string | undefined {
@@ -59,6 +67,7 @@ export function readHostThemeTokens(): PluginHostThemeTokens {
     ["border", "--border"],
     ["primary", "--primary"],
     ["primaryForeground", "--primary-foreground"],
+    ["ring", "--ring"],
     ["accent", "--accent"],
     ["accentForeground", "--accent-foreground"],
     ["destructive", "--destructive"],
@@ -75,6 +84,7 @@ export function readHostThemeTokens(): PluginHostThemeTokens {
 
 function withInitialHostTheme(rawHtml: string): string {
   const theme = currentTheme();
+  const iconStyle = currentIconStyle();
   const tokens = readHostThemeTokens();
   const vars: string[] = [`color-scheme:${theme}`];
   const isPlainColor = (v: string | undefined): v is string =>
@@ -86,11 +96,17 @@ function withInitialHostTheme(rawHtml: string): string {
   if (isPlainColor(tokens.border)) vars.push(`--line:${tokens.border}`);
   if (isPlainColor(tokens.primary)) vars.push(`--accent:${tokens.primary}`);
   if (isPlainColor(tokens.primaryForeground)) vars.push(`--accent-fg:${tokens.primaryForeground}`);
+  const iconAccent = isPlainColor(tokens.ring)
+    ? tokens.ring
+    : isPlainColor(tokens.primary)
+      ? tokens.primary
+      : undefined;
+  if (iconAccent) vars.push(`--icon-accent:${iconAccent}`);
   if (isPlainColor(tokens.destructive)) vars.push(`--danger:${tokens.destructive}`);
   if (tokens.radius) vars.push(`--radius:${tokens.radius}`);
   return rawHtml.replace(
     /<html\b(?![^>]*data-theme=)/i,
-    `<html data-theme="${theme}" style="${vars.join(";").replaceAll('"', "'")}"`,
+    `<html data-theme="${theme}" data-icon-style="${iconStyle}" style="${vars.join(";").replaceAll('"', "'")}"`,
   );
 }
 
@@ -123,6 +139,7 @@ export function PluginViewFrame({
   const postThemeSync = useCallback(() => {
     postToFrame({
       theme: currentTheme(),
+      iconStyle: currentIconStyle(),
       tokens: readHostThemeTokens(),
     });
   }, [postToFrame]);
@@ -170,8 +187,9 @@ export function PluginViewFrame({
 
       if (request.type === "hello") {
         const theme = currentTheme();
+        const iconStyle = currentIconStyle();
         const tokens = readHostThemeTokens();
-        reply({ theme, tokens, value: { pluginId, viewId, theme, tokens } });
+        reply({ theme, iconStyle, tokens, value: { pluginId, viewId, theme, iconStyle, tokens } });
         return;
       }
 
@@ -322,7 +340,13 @@ export function PluginViewFrame({
     if (observer && typeof document !== "undefined") {
       observer.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ["class", "style", "data-theme-id", "data-xtwork-theme-tokens"],
+        attributeFilter: [
+          "class",
+          "style",
+          "data-theme-id",
+          "data-xtwork-theme-tokens",
+          "data-xtwork-icon-style",
+        ],
       });
     }
 

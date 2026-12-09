@@ -58,6 +58,17 @@ if (existsSync(join(vaultEditorDir, "package.json"))) {
   cpSync(join(vaultEditorDir, "src", "cm6.d.ts"), join(vendorTarget, "cm6.d.ts"));
 }
 
+const kubaiKitDir = join(root, "kubai-icons-kit");
+if (existsSync(join(kubaiKitDir, "package.json"))) {
+  if (!existsSync(join(kubaiKitDir, "node_modules", "esbuild"))) {
+    run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: kubaiKitDir });
+  }
+  run(process.execPath, [join(kubaiKitDir, "build.mjs")], { cwd: kubaiKitDir });
+  const kubaiTarget = join(t3, "apps/web/src/vendor/kubai");
+  mkdirSync(kubaiTarget, { recursive: true });
+  cpSync(join(kubaiKitDir, "dist"), kubaiTarget, { recursive: true });
+}
+
 const runtimeDir = join(root, "runtime");
 if (existsSync(join(runtimeDir, "gateway.ts"))) {
   const target = join(t3, "apps/server/src/xtwork");
@@ -107,6 +118,11 @@ overlayFile("apps/web/src/branding.ts", [
   ],
 ]);
 overlayFile("apps/web/vite.config.ts", [
+  ['import * as NodeZlib from "node:zlib";', 'import * as NodeZlib from "node:zlib";\nimport { fileURLToPath as nodeFileURLToPath } from "node:url";'],
+  [
+    '    resolve: {\n      tsconfigPaths: true,\n      dedupe: ["react", "react-dom"],\n    },',
+    '    resolve: {\n      tsconfigPaths: true,\n      alias: [\n        {\n          find: /^lucide-react$/,\n          replacement: nodeFileURLToPath(new URL("./src/vendor/kubai/index.mjs", import.meta.url)),\n        },\n      ],\n      dedupe: ["react", "react-dom"],\n    },',
+  ],
   ['formatAppDisplayName({ baseName: "T3 Code", stageLabel })', quotedDisplayName],
   ['import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";\n', ""],
   [

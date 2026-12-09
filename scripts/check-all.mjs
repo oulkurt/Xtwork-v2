@@ -20,6 +20,7 @@ const steps = [
       "scripts/brandCatalog.test.mjs",
       "scripts/check-repo-invariants.test.mjs",
       "scripts/fetch-diag.test.mjs",
+      "kubai-icons-kit/kubai-icons-kit.test.mjs",
     ],
     cwd: repoRoot,
   },

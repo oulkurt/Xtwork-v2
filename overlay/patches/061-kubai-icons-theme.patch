@@ -1,0 +1,72 @@
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+index 9757df34..f9814a79 100644
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -2749,3 +2749,67 @@ code {
+ .messages-timeline-scroll:focus-visible {
+   outline: none;
+ }
++
++:root,
++html:is([data-xtwork-theme-tokens], [data-theme-id]):not([data-theme-id=""]),
++[data-app-sidebar],
++html[data-xtwork-wash] [data-slot="sidebar-inset"],
++html[data-xtwork-wash] [data-workspace-area="settings"] {
++  --kl-bg: var(--background);
++  --kl-fill: color-mix(in oklab, var(--ring, var(--primary)) 18%, transparent);
++  --kl-light: color-mix(in oklab, var(--ring, var(--primary)) 54%, currentColor);
++  --kd-b: color-mix(in oklab, var(--ring, var(--primary)) 34%, var(--background));
++}
++
++:is(
++  [data-slot="card"],
++  [data-slot="popover-content"],
++  [data-slot="menu-popup"],
++  [data-slot="dialog-popup"],
++  [data-slot="select-popup"]
++) {
++  --kl-bg: var(--popover, var(--card, var(--background)));
++}
++
++:is([data-slot="button"], [data-slot="badge"], button):is(.bg-primary, .bg-destructive) {
++  --kl-fill: color-mix(in srgb, currentColor 22%, transparent);
++  --kl-light: color-mix(in srgb, currentColor 62%, transparent);
++  --kd-b: color-mix(in srgb, currentColor 38%, transparent);
++}
++
++svg.kubai-line:is(
++  .text-destructive,
++  .text-destructive-foreground,
++  .text-error,
++  .text-warning,
++  .text-success,
++  .text-info,
++  [class*="text-red-"],
++  [class*="text-rose-"],
++  [class*="text-amber-"],
++  [class*="text-yellow-"],
++  [class*="text-emerald-"],
++  [class*="text-green-"],
++  [class*="text-blue-"],
++  [class*="text-sky-"],
++  [class*="text-cyan-"],
++  [class*="text-indigo-"],
++  [class*="text-violet-"],
++  [class*="text-purple-"],
++  [class*="text-orange-"],
++  [class*="text-pink-"]
++) {
++  --kl-fill: color-mix(in srgb, currentColor 20%, transparent);
++  --kl-light: color-mix(in srgb, currentColor 52%, var(--kl-bg));
++}
++
++svg.kubai-line.fill-current {
++  --kl-fill: currentColor;
++}
++
++@layer base {
++  :where(svg.kubai-icon) {
++    flex-shrink: 0;
++    overflow: visible;
++  }
++}

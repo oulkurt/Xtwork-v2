@@ -16,8 +16,12 @@
     --line-soft: color-mix(in srgb, var(--ink) 6%, transparent);
     --faint: color-mix(in srgb, var(--ink) 4.5%, transparent);
     --hover: color-mix(in srgb, var(--ink) 6.5%, transparent);
-    --accent: #3b82f6;
+    --accent: #466fbd;
     --accent-fg: #ffffff;
+    --icon-accent: var(--accent);
+    --kl-bg: var(--bg);
+    --kl-fill: color-mix(in oklab, var(--icon-accent, var(--accent)) 18%, transparent);
+    --kl-light: color-mix(in oklab, var(--icon-accent, var(--accent)) 54%, currentColor);
     --danger: #d1242f;
     --radius: 10px;
     --hour-h: 52px;
@@ -40,8 +44,8 @@
     --line-soft: color-mix(in srgb, var(--ink) 6%, transparent);
     --faint: color-mix(in srgb, var(--ink) 5.5%, transparent);
     --hover: color-mix(in srgb, var(--ink) 8%, transparent);
-    --accent: #82b1ff;
-    --accent-fg: #0b1324;
+    --accent: #7daafd;
+    --accent-fg: #141416;
     --danger: #f87171;
   }
   * { box-sizing: border-box; }
@@ -75,17 +79,33 @@
     background: var(--accent);
     color: var(--accent-fg);
     font-weight: 550;
+    --kl-fill: color-mix(in srgb, currentColor 22%, transparent);
+    --kl-light: color-mix(in srgb, currentColor 62%, transparent);
   }
   button.primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--accent); }
-  button.danger { color: var(--danger); }
+  button.danger {
+    color: var(--danger);
+    --kl-fill: color-mix(in srgb, currentColor 20%, transparent);
+    --kl-light: color-mix(in srgb, currentColor 52%, var(--kl-bg));
+  }
   button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 12%, transparent); }
   button.icon-btn { width: 28px; height: 28px; padding: 0; flex-shrink: 0; color: var(--muted); }
   button.icon-btn:hover:not(:disabled) { color: var(--ink); }
   button.icon-xs { width: 24px; height: 24px; padding: 0; border-radius: 6px; border-color: var(--line); color: var(--muted); background: var(--bg); }
   button.icon-xs:hover:not(:disabled) { color: var(--ink); background: var(--faint); }
   button.icon-xs.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
-  svg.ico { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  :root[data-icon-style="outline"],
+  :root[data-icon-style="outline"] button.primary,
+  :root[data-icon-style="outline"] button.danger {
+    --kl-fill: transparent;
+  }
+  svg.ico { width: 14px; height: 14px; fill: none; overflow: visible; flex-shrink: 0; }
   svg.ico-sm { width: 12.5px; height: 12.5px; }
+  @media (prefers-reduced-motion: no-preference) {
+    svg.ico { transition: transform 180ms cubic-bezier(.22, 1, .36, 1); }
+    button:not(:disabled):hover > svg.ico { transform: scale(1.08); }
+    button:not(:disabled):active > svg.ico { transform: scale(0.95); }
+  }
   input[type="text"], input[type="search"], input[type="date"], input[type="time"], input[type="datetime-local"], input[type="number"], textarea, select {
     min-width: 0;
     width: 100%;
@@ -1055,29 +1075,30 @@
   ];
   const DURATION_PRESETS = [15, 20, 30, 45, 60, 90, 120];
   const ICONS = {
-    check: '<svg class="ico" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>',
-    circleCheck: '<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>',
-    circle: '<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>',
-    archive: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>',
-    restore: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/></svg>',
-    queuePlus: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/></svg>',
-    calendar: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>',
-    expand: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>',
-    more: '<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>',
-    plus: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg>',
-    arrowRight: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>',
-    chevLeft: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>',
-    chevRight: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
-    chevsLeft: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg>',
-    chevsRight: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m6 17 5-5-5-5"/><path d="m13 17 5-5-5-5"/></svg>',
-    close: '<svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
-    inbox: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>',
-    select: '<svg class="ico" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 12 2 2 4-4"/></svg>',
-    panelRight: '<svg class="ico" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>',
-    layoutSplit: '<svg class="ico" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/></svg>',
-    quote: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 7v6"/><path d="M9 10h6"/></svg>',
-    navigator: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2 19 21l-7-4-7 4 7-19z"/></svg>',
-    trash: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>',
+    check: '<svg class="ico kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="check"><path d="M4 11.785L9.617 17.402L20 5.998" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    circleCheck: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="ring"><path d="M3 12A9 9 0 1 1 21 12A9 9 0 1 1 3 12Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="ring"><path d="M3 12A9 9 0 1 1 21 12A9 9 0 1 1 3 12Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="check"><path d="M7.652 12.385L10.705 15.438L16.348 9.24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    circle: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="shape"><path d="M3 12A9 9 0 1 1 21 12A9 9 0 1 1 3 12Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="shape"><path d="M3 12A9 9 0 1 1 21 12A9 9 0 1 1 3 12Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    archive: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="lid"><path d="M4 6C4 5.321 4 4.732 4.366 4.366C4.732 4 5.321 4 6 4L18 4C18.679 4 19.268 4 19.634 4.366C20 4.732 20 5.321 20 6L20 6C20 6.679 20 7.268 19.634 7.634C19.268 8 18.679 8 18 8L6 8C5.321 8 4.732 8 4.366 7.634C4 7.268 4 6.679 4 6Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="box"><path d="M5 12L19 12L19 15.5C19 17.357 19 18.536 18.268 19.268C17.536 20 16.357 20 14.5 20L9.5 20C7.643 20 6.464 20 5.732 19.268C5 18.536 5 17.357 5 15.5Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="box"><path d="M5 8V17.5A2.5 2.5 0 0 0 7.5 20H16.5A2.5 2.5 0 0 0 19 17.5V8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="slot"><path d="M10 13L14 13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="lid"><path d="M4 6C4 5.321 4 4.732 4.366 4.366C4.732 4 5.321 4 6 4L18 4C18.679 4 19.268 4 19.634 4.366C20 4.732 20 5.321 20 6L20 6C20 6.679 20 7.268 19.634 7.634C19.268 8 18.679 8 18 8L6 8C5.321 8 4.732 8 4.366 7.634C4 7.268 4 6.679 4 6Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    restore: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="tray"><path d="M3 10L21 10L21 15.05C21 17.093 21 18.389 20.195 19.195C19.389 20 18.093 20 16.05 20L7.95 20C5.907 20 4.611 20 3.805 19.195C3 18.389 3 17.093 3 15.05Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="tray"><path d="M3 10V17.25A2.75 2.75 0 0 0 5.75 20H18.25A2.75 2.75 0 0 0 21 17.25V10" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="slot"><path d="M3 13L7 13L9 16L15 16L17 13L21 13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="arrow"><path d="M12 11L12 3M8 7L12 3L16 7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    queuePlus: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="rows"><path d="M4 4L14 4M4 12L10 12M4 20L14 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="mark"><path d="M14 12L20 12M17 9L17 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    calendar: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><defs><mask id="kt_calendar-t0" maskUnits="userSpaceOnUse" x="-6" y="-6" width="36" height="36"><rect x="-6" y="-6" width="36" height="36" fill="#fff"/><g data-l="d0"><path d="M6.88 11.96A1.1199999999999999 1.1199999999999999 0 1 1 9.12 11.96A1.1199999999999999 1.1199999999999999 0 1 1 6.88 11.96Z" fill="#000"/></g><g data-l="d1"><path d="M10.88 11.96A1.1199999999999999 1.1199999999999999 0 1 1 13.12 11.96A1.1199999999999999 1.1199999999999999 0 1 1 10.88 11.96Z" fill="#000"/></g><g data-l="d2"><path d="M14.88 11.96A1.1199999999999999 1.1199999999999999 0 1 1 17.12 11.96A1.1199999999999999 1.1199999999999999 0 1 1 14.88 11.96Z" fill="#000"/></g><g data-l="d3"><path d="M6.88 16.04A1.1199999999999999 1.1199999999999999 0 1 1 9.12 16.04A1.1199999999999999 1.1199999999999999 0 1 1 6.88 16.04Z" fill="#000"/></g><g data-l="d4"><path d="M10.88 16.04A1.1199999999999999 1.1199999999999999 0 1 1 13.12 16.04A1.1199999999999999 1.1199999999999999 0 1 1 10.88 16.04Z" fill="#000"/></g><g data-l="d5"><path d="M14.88 16.04A1.1199999999999999 1.1199999999999999 0 1 1 17.12 16.04A1.1199999999999999 1.1199999999999999 0 1 1 14.88 16.04Z" fill="#000"/></g></mask></defs><g data-l="all"><g mask="url(#kt_calendar-t0)"><g data-l="box"><path d="M4 10.3C4 7.7 4 6.05 5.025 5.025C6.05 4 7.7 4 10.3 4L13.7 4C16.3 4 17.95 4 18.975 5.025C20 6.05 20 7.7 20 10.3L20 13.7C20 16.3 20 17.95 18.975 18.975C17.95 20 16.3 20 13.7 20L10.3 20C7.7 20 6.05 20 5.025 18.975C4 17.95 4 16.3 4 13.7Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g></g><g data-l="box"><path d="M4 10.3C4 7.7 4 6.05 5.025 5.025C6.05 4 7.7 4 10.3 4L13.7 4C16.3 4 17.95 4 18.975 5.025C20 6.05 20 7.7 20 10.3L20 13.7C20 16.3 20 17.95 18.975 18.975C17.95 20 16.3 20 13.7 20L10.3 20C7.7 20 6.05 20 5.025 18.975C4 17.95 4 16.3 4 13.7Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="band"><path d="M5 8L19 8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="d0" data-vc="0"><path d="M6.88 11.96A1.1199999999999999 1.1199999999999999 0 1 1 9.12 11.96A1.1199999999999999 1.1199999999999999 0 1 1 6.88 11.96Z" fill="currentColor"/></g><g data-l="d1" data-vc="1"><path d="M10.88 11.96A1.1199999999999999 1.1199999999999999 0 1 1 13.12 11.96A1.1199999999999999 1.1199999999999999 0 1 1 10.88 11.96Z" fill="currentColor"/></g><g data-l="d2" data-vc="2"><path d="M14.88 11.96A1.1199999999999999 1.1199999999999999 0 1 1 17.12 11.96A1.1199999999999999 1.1199999999999999 0 1 1 14.88 11.96Z" fill="currentColor"/></g><g data-l="d3" data-vc="3"><path d="M6.88 16.04A1.1199999999999999 1.1199999999999999 0 1 1 9.12 16.04A1.1199999999999999 1.1199999999999999 0 1 1 6.88 16.04Z" fill="currentColor"/></g><g data-l="d4" data-vc="4"><path d="M10.88 16.04A1.1199999999999999 1.1199999999999999 0 1 1 13.12 16.04A1.1199999999999999 1.1199999999999999 0 1 1 10.88 16.04Z" fill="currentColor"/></g><g data-l="d5" data-vc="5"><path d="M14.88 16.04A1.1199999999999999 1.1199999999999999 0 1 1 17.12 16.04A1.1199999999999999 1.1199999999999999 0 1 1 14.88 16.04Z" fill="currentColor"/></g></g></svg>',
+    expand: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="tl"><path d="M10 4L4 4L4 10M4 4L10.25 10.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="br"><path d="M14 20L20 20L20 14M20 20L13.75 13.75" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    more: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="d0" data-vc="0"><path d="M3 12A2 2 0 1 1 7 12A2 2 0 1 1 3 12Z" fill="currentColor"/></g><g data-l="d1" data-vc="1"><path d="M10 12A2 2 0 1 1 14 12A2 2 0 1 1 10 12Z" fill="currentColor"/></g><g data-l="d2" data-vc="2"><path d="M17 12A2 2 0 1 1 21 12A2 2 0 1 1 17 12Z" fill="currentColor"/></g></g></svg>',
+    plus: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="plus"><path d="M12 4L12 20M4 12L20 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    arrowRight: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="arrow"><path d="M3.3 12L19.3 12M14.3 7L19.3 12L14.3 17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    chevLeft: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="chev"><path d="M14.5 6L8.5 12L14.5 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    chevRight: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="chev"><path d="M9.5 18L15.5 12L9.5 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    chevsLeft: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="c1"><path d="M17.5 6L11.5 12L17.5 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="c2"><path d="M11.5 6L5.5 12L11.5 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    chevsRight: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="c1"><path d="M6.5 18L12.5 12L6.5 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="c2"><path d="M12.5 18L18.5 12L12.5 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    close: '<svg class="ico kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="x"><path d="M6 6L18 18M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    inbox: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="tray"><path d="M3 10.4C3 8.171 3 6.757 3.879 5.879C4.757 5 6.171 5 8.4 5L15.6 5C17.829 5 19.243 5 20.121 5.879C21 6.757 21 8.171 21 10.4L21 13.6C21 15.829 21 17.243 20.121 18.121C19.243 19 17.829 19 15.6 19L8.4 19C6.171 19 4.757 19 3.879 18.121C3 17.243 3 15.829 3 13.6Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="tray"><path d="M3 10.4C3 8.171 3 6.757 3.879 5.879C4.757 5 6.171 5 8.4 5L15.6 5C17.829 5 19.243 5 20.121 5.879C21 6.757 21 8.171 21 10.4L21 13.6C21 15.829 21 17.243 20.121 18.121C19.243 19 17.829 19 15.6 19L8.4 19C6.171 19 4.757 19 3.879 18.121C3 17.243 3 15.829 3 13.6Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="slot"><path d="M3 12L7 12L9 15L15 15L17 12L21 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    select: '<svg class="ico kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="box"><path d="M4 10.3C4 7.7 4 6.05 5.025 5.025C6.05 4 7.7 4 10.3 4L13.7 4C16.3 4 17.95 4 18.975 5.025C20 6.05 20 7.7 20 10.3L20 13.7C20 16.3 20 17.95 18.975 18.975C17.95 20 16.3 20 13.7 20L10.3 20C7.7 20 6.05 20 5.025 18.975C4 17.95 4 16.3 4 13.7Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="box"><path d="M4 10.3C4 7.7 4 6.05 5.025 5.025C6.05 4 7.7 4 10.3 4L13.7 4C16.3 4 17.95 4 18.975 5.025C20 6.05 20 7.7 20 10.3L20 13.7C20 16.3 20 17.95 18.975 18.975C17.95 20 16.3 20 13.7 20L10.3 20C7.7 20 6.05 20 5.025 18.975C4 17.95 4 16.3 4 13.7Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="check"><path d="M7.652 12.385L10.705 15.438L16.348 9.24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    panelRight: '<svg class="ico kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="frame"><path d="M3 10.4C3 8.171 3 6.757 3.879 5.879C4.757 5 6.171 5 8.4 5L15.6 5C17.829 5 19.243 5 20.121 5.879C21 6.757 21 8.171 21 10.4L21 13.6C21 15.829 21 17.243 20.121 18.121C19.243 19 17.829 19 15.6 19L8.4 19C6.171 19 4.757 19 3.879 18.121C3 17.243 3 15.829 3 13.6Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="frame"><path d="M3 10.4C3 8.171 3 6.757 3.879 5.879C4.757 5 6.171 5 8.4 5L15.6 5C17.829 5 19.243 5 20.121 5.879C21 6.757 21 8.171 21 10.4L21 13.6C21 15.829 21 17.243 20.121 18.121C19.243 19 17.829 19 15.6 19L8.4 19C6.171 19 4.757 19 3.879 18.121C3 17.243 3 15.829 3 13.6Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="v"><path d="M15 6L15 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    layoutSplit: '<svg class="ico kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="p0"><path d="M4 9.85C4 7.435 4 5.904 4.952 4.952C5.904 4 7.435 4 9.85 4L14.15 4C16.565 4 18.096 4 19.048 4.952C20 5.904 20 7.435 20 9.85L20 14.15C20 16.565 20 18.096 19.048 19.048C18.096 20 16.565 20 14.15 20L9.85 20C7.435 20 5.904 20 4.952 19.048C4 18.096 4 16.565 4 14.15Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="p0"><path d="M4 8L4 7.25A3.25 3.25 0 0 1 7.25 4L16.75 4A3.25 3.25 0 0 1 20 7.25L20 8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="p1"><path d="M4 16L4 16.75A3.25 3.25 0 0 0 7.25 20L16.75 20A3.25 3.25 0 0 0 20 16.75L20 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="split"><path d="M4 12L20 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    quote: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="bubble"><path d="M3 11.3C3 8.7 3 7.05 4.025 6.025C5.05 5 6.7 5 9.3 5L14.7 5C17.3 5 18.95 5 19.975 6.025C21 7.05 21 8.7 21 11.3L21 12.7C21 15.3 21 16.95 19.975 17.975C18.95 19 17.3 19 14.7 19L3 19Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="bubble"><path d="M3 11.3C3 8.7 3 7.05 4.025 6.025C5.05 5 6.7 5 9.3 5L14.7 5C17.3 5 18.95 5 19.975 6.025C21 7.05 21 8.7 21 11.3L21 12.7C21 15.3 21 16.95 19.975 17.975C18.95 19 17.3 19 14.7 19L3 19Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="plus"><path d="M12 9.5L12 14.5M9.5 12L14.5 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    navigator: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="arrow"><path d="M9.978 5.646C10.813 3.428 11.169 2.481 12 2.481C12.831 2.481 13.187 3.428 14.022 5.646L17.904 15.963C18.81 18.373 19.181 19.357 18.524 19.903C17.867 20.449 16.967 19.905 14.764 18.572L12.466 17.182C12.274 17.065 12.139 16.984 12 16.984C11.861 16.984 11.726 17.065 11.534 17.182L9.236 18.572C7.033 19.905 6.133 20.449 5.476 19.903C4.819 19.357 5.19 18.373 6.096 15.963Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="arrow"><path d="M9.978 5.646C10.813 3.428 11.169 2.481 12 2.481C12.831 2.481 13.187 3.428 14.022 5.646L17.904 15.963C18.81 18.373 19.181 19.357 18.524 19.903C17.867 20.449 16.967 19.905 14.764 18.572L12.466 17.182C12.274 17.065 12.139 16.984 12 16.984C11.861 16.984 11.726 17.065 11.534 17.182L9.236 18.572C7.033 19.905 6.133 20.449 5.476 19.903C4.819 19.357 5.19 18.373 6.096 15.963Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    trash: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="can"><path d="M6 10H18V18.75A2.25 2.25 0 0 1 15.75 21H8.25A2.25 2.25 0 0 1 6 18.75Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="can"><path d="M6 10V18.75A2.25 2.25 0 0 0 8.25 21H15.75A2.25 2.25 0 0 0 18 18.75V10" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="r1"><path d="M10 12.9L10 17.3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="r2"><path d="M14 12.9L14 17.3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="lid"><path d="M9 6V4A1 1 0 0 1 10 3H14A1 1 0 0 1 15 4V6M5 6L19 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
+    search: '<svg class="ico ico-sm kubai-icon kubai-line" viewBox="0 0 24 24" fill="none" overflow="visible" aria-hidden="true"><g data-l="all"><g data-l="lens"><path d="M4 10A6 6 0 1 1 16 10A6 6 0 1 1 4 10Z" fill="var(--kl-fill, color-mix(in srgb, currentColor 20%, var(--kl-bg, #FFFFFF)))"/></g><g data-l="lens"><path d="M4 10A6 6 0 1 1 16 10A6 6 0 1 1 4 10Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g><g data-l="handle"><path d="M14.243 14.243L20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></g></g></svg>',
   };
 
   const shell = document.querySelector("#shell");
@@ -1310,10 +1331,13 @@
     return true;
   }
 
-  function applyHostTokens(theme, tokens) {
+  function applyHostTokens(theme, tokens, iconStyle) {
     if (theme === "dark" || theme === "light") {
       document.documentElement.dataset.theme = theme;
       document.documentElement.style.colorScheme = theme;
+    }
+    if (iconStyle === "outline" || iconStyle === "solid-tint") {
+      document.documentElement.dataset.iconStyle = iconStyle;
     }
     if (!tokens || typeof tokens !== "object") return;
     const rootStyle = document.documentElement.style;
@@ -1325,6 +1349,8 @@
     if (isPlainColor(tokens.border)) rootStyle.setProperty("--line", tokens.border);
     if (isPlainColor(tokens.primary)) rootStyle.setProperty("--accent", tokens.primary);
     if (isPlainColor(tokens.primaryForeground)) rootStyle.setProperty("--accent-fg", tokens.primaryForeground);
+    const iconAccent = isPlainColor(tokens.ring) ? tokens.ring : isPlainColor(tokens.primary) ? tokens.primary : "";
+    if (iconAccent) rootStyle.setProperty("--icon-accent", iconAccent);
     if (isPlainColor(tokens.destructive)) rootStyle.setProperty("--danger", tokens.destructive);
     if (tokens.radius) rootStyle.setProperty("--radius", tokens.radius);
   }
@@ -1952,7 +1978,7 @@
     const icon = document.createElement("span");
     icon.className = "empty-icon";
     icon.innerHTML = state.searchQuery.trim()
-      ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>'
+      ? ICONS.search
       : ICONS.inbox;
     const title = document.createElement("div");
     title.className = "empty-title";
@@ -3901,8 +3927,8 @@
   window.addEventListener("message", (event) => {
     const payload = event.data;
     if (event.source !== parent || payload?.channel !== CHANNEL) return;
-    if (payload.theme || payload.tokens) {
-      applyHostTokens(payload.theme, payload.tokens);
+    if (payload.theme || payload.tokens || payload.iconStyle) {
+      applyHostTokens(payload.theme, payload.tokens, payload.iconStyle);
     }
     if (payload.type === "notify" || payload.event === "views.notify") {
       if (state.busy || hasActiveInlineEditor()) state.pendingRefresh = true;

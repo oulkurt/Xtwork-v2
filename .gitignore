@@ -10,3 +10,5 @@ feedback-worker/node_modules/
 feedback-worker/.wrangler/
 vault-editor/node_modules/
 vault-editor/dist/
+kubai-icons-kit/node_modules/
+kubai-icons-kit/dist/
