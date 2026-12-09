@@ -534,6 +534,13 @@ export function XtworkTeamView({
   const [composerText, setComposerText] = useState("");
   const composerTextRef = useRef("");
   composerTextRef.current = composerText;
+  const composerEditEpochRef = useRef(0);
+  const draftMutationEpochRef = useRef(0);
+  const pendingUndoDraftRef = useRef<{
+    readonly channelId: string;
+    readonly text: string;
+    readonly epoch: number;
+  } | null>(null);
   const [askTeamAi, setAskTeamAi] = useState(false);
   const [replyTarget, setReplyTarget] = useState<PendingReplyTarget | null>(null);
   const [pendingImages, setPendingImages] = useState<ReadonlyArray<PendingUploadImage>>([]);
@@ -977,9 +984,24 @@ export function XtworkTeamView({
             );
           }
           break;
-        case "team_draft":
-          setStatus((prev) => (prev ? { ...prev, draft: event.data } : prev));
+        case "team_draft": {
+          const incomingDraft = event.data;
+          const pendingUndo = pendingUndoDraftRef.current;
+          if (
+            incomingDraft &&
+            pendingUndo &&
+            incomingDraft.channelId === pendingUndo.channelId &&
+            incomingDraft.text === pendingUndo.text
+          ) {
+            pendingUndoDraftRef.current = null;
+            if (draftMutationEpochRef.current !== pendingUndo.epoch) {
+              break;
+            }
+            appliedDraftKeyRef.current = `${incomingDraft.channelId}:${incomingDraft.createdAt}:${incomingDraft.text}`;
+          }
+          setStatus((prev) => (prev ? { ...prev, draft: incomingDraft } : prev));
           break;
+        }
       }
     },
     [loadWorkspaceData, syncHostRelayAndProfileFromStatus, syncPolicyForm],
@@ -1403,6 +1425,9 @@ export function XtworkTeamView({
       status: "sending",
     };
 
+    draftMutationEpochRef.current += 1;
+    composerEditEpochRef.current += 1;
+    pendingUndoDraftRef.current = null;
     stickToBottomRef.current = true;
     setShowScrollToBottom(false);
     setUnseenBottomCount(0);
@@ -1468,6 +1493,9 @@ export function XtworkTeamView({
     const draftSnapshot = activeDraft;
     const prevText = composerTextRef.current;
     const prevReply = replyTarget;
+    const mutationEpoch = ++draftMutationEpochRef.current;
+    const editEpochAtDiscard = composerEditEpochRef.current;
+    pendingUndoDraftRef.current = null;
     setStatus((prev) => (prev ? { ...prev, draft: null } : prev));
     setComposerText("");
     setReplyTarget(null);
@@ -1485,6 +1513,8 @@ export function XtworkTeamView({
               if (undone) return;
               undone = true;
               toastManager.close(toastId);
+              const saveEpoch = ++draftMutationEpochRef.current;
+              composerEditEpochRef.current += 1;
               const currentTyped = composerTextRef.current;
               const mergedText =
                 currentTyped.trim().length > 0 && restoredText.trim().length > 0
@@ -1495,11 +1525,17 @@ export function XtworkTeamView({
               setComposerText(mergedText);
               setReplyTarget(prevReply);
               if (mergedText.trim().length === 0) {
+                pendingUndoDraftRef.current = null;
                 appliedDraftKeyRef.current = null;
                 setStatus((prev) => (prev ? { ...prev, draft: null } : prev));
                 return;
               }
               const mergedDraft = { ...draftSnapshot, text: mergedText };
+              pendingUndoDraftRef.current = {
+                channelId: draftSnapshot.channelId,
+                text: mergedText,
+                epoch: saveEpoch,
+              };
               appliedDraftKeyRef.current = `${mergedDraft.channelId}:${mergedDraft.createdAt}:${mergedDraft.text}`;
               setStatus((prev) => (prev ? { ...prev, draft: mergedDraft } : prev));
               void saveTeamDraft({
@@ -1508,23 +1544,31 @@ export function XtworkTeamView({
                 ...(draftSnapshot.replyToId ? { replyToId: draftSnapshot.replyToId } : {}),
               })
                 .then((saved) => {
+                  if (pendingUndoDraftRef.current?.epoch === saveEpoch) {
+                    pendingUndoDraftRef.current = null;
+                  }
+                  if (draftMutationEpochRef.current !== saveEpoch) return;
                   const savedDraft = saved.draft;
                   if (savedDraft) {
                     appliedDraftKeyRef.current = `${savedDraft.channelId}:${savedDraft.createdAt}:${savedDraft.text}`;
                     setStatus((prev) => (prev ? { ...prev, draft: savedDraft } : prev));
                   }
                 })
-                .catch(() => undefined);
+                .catch(() => {
+                  if (pendingUndoDraftRef.current?.epoch === saveEpoch) {
+                    pendingUndoDraftRef.current = null;
+                  }
+                });
             },
           },
         });
       }
     } catch (error: unknown) {
-      if (draftSnapshot) {
+      if (draftSnapshot && draftMutationEpochRef.current === mutationEpoch) {
         appliedDraftKeyRef.current = `${draftSnapshot.channelId}:${draftSnapshot.createdAt}:${draftSnapshot.text}`;
         setStatus((prev) => (prev ? { ...prev, draft: draftSnapshot } : prev));
       }
-      if (composerTextRef.current === "") {
+      if (composerEditEpochRef.current === editEpochAtDiscard) {
         setComposerText(prevText);
         setReplyTarget(prevReply);
       }
@@ -2859,7 +2903,10 @@ export function XtworkTeamView({
             <div className="space-y-2">
               <Textarea
                 disabled={connectionSummary.readOnly || !activeChannelId}
-                onChange={(event) => setComposerText(event.target.value)}
+                onChange={(event) => {
+                  composerEditEpochRef.current += 1;
+                  setComposerText(event.target.value);
+                }}
                 onKeyDown={handleComposerKeyDown}
                 onPaste={handleComposerPaste}
                 placeholder={

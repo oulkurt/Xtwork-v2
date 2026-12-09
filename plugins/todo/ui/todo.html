@@ -1131,6 +1131,7 @@
     groups: [],
     leaderTaskByTodoId: new Map(),
     allLinkedTodoIds: new Set(),
+    leaderLinksLoaded: false,
     confirmedDoneById: new Map(),
     preferences: {
       weekViewMode: "queue",
@@ -1425,10 +1426,10 @@
         }, 1200);
         parent.postMessage({ channel: CHANNEL, id, type: "listLeaderTasks" }, "*");
       });
+      if (!value || !Array.isArray(value.tasks)) return;
       const next = new Map();
       const linkedIds = new Set();
-      const tasks = Array.isArray(value?.tasks) ? value.tasks : [];
-      for (const task of tasks) {
+      for (const task of value.tasks) {
         if (!task || typeof task.todoItemId !== "string" || !task.todoItemId) continue;
         linkedIds.add(task.todoItemId);
         if (task.status === "cancelled") continue;
@@ -1441,6 +1442,7 @@
       }
       state.leaderTaskByTodoId = next;
       state.allLinkedTodoIds = linkedIds;
+      state.leaderLinksLoaded = true;
     } catch {
       clearTimeout(timer);
     }
@@ -1493,8 +1495,16 @@
 
   function offerUndo(task, entries) {
     clearUndo();
-    if (state.allLinkedTodoIds.has(task.id) || state.leaderTaskByTodoId.has(task.id)) {
-      setStatus("已删除关联领航员的待办");
+    if (
+      !state.leaderLinksLoaded ||
+      state.allLinkedTodoIds.has(task.id) ||
+      state.leaderTaskByTodoId.has(task.id)
+    ) {
+      setStatus(
+        state.allLinkedTodoIds.has(task.id) || state.leaderTaskByTodoId.has(task.id)
+          ? "已删除关联领航员的待办"
+          : "已删除待办",
+      );
       return;
     }
     const snapshot = {
@@ -1925,6 +1935,7 @@
         item.done = confirmedDone;
         const rollbackLi = itemsEl.querySelector(`[data-task-id="${taskId}"]`);
         if (rollbackLi) applyRowDoneState(rollbackLi, item);
+        await loadSnapshot().catch(() => {});
         throw error;
       }
       await loadSnapshot();
