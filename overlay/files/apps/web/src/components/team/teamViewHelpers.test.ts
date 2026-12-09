@@ -1,0 +1,343 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type {
+  TeamMessage,
+  TeamStatusResponse,
+  TeamSubmitResult,
+} from "@t3tools/shared/xtworkTeam";
+import {
+  applyTeamMessageDelta,
+  buildQuoteSnippet,
+  calculateImageCompressionParams,
+  clearStreamingDeltasForChannel,
+  computeChannelUnreadCount,
+  deriveTeamAvatarColor,
+  deriveTeamConnectionSummary,
+  describeTeamSubmitNotice,
+  formatRelayHost,
+  formatTeamMessageTime,
+  formatTeamRelativeTime,
+  formatTopicsText,
+  getStreamingDeltasForChannel,
+  getTeamInitials,
+  isTeamClientRevoked,
+  mergeTeamMessages,
+  parseSseChunk,
+  parseTopicsText,
+  pruneStreamingDeltasForMessage,
+  resolveTeamAvatarUrl,
+  upsertTeamMessage,
+} from "./teamViewHelpers.ts";
+
+function makeMessage(overrides: Partial<TeamMessage> & { readonly id: string; readonly seq: number }): TeamMessage {
+  return {
+    channelId: "ch_general",
+    role: "user",
+    author: { memberId: "m_1", name: "林青", avatar: null },
+    text: `消息 ${overrides.seq}`,
+    attachments: [],
+    replyToId: null,
+    quote: null,
+    createdAt: `2026-12-08T08:0${overrides.seq % 10}:00.000Z`,
+    ...overrides,
+  };
+}
+
+test("mergeTeamMessages deduplicates by id and seq and orders by seq ascending", () => {
+  const m1 = makeMessage({ id: "msg_1", seq: 1, text: "旧版本" });
+  const m3 = makeMessage({ id: "msg_3", seq: 3, text: "第三条" });
+  const m2 = makeMessage({ id: "msg_2", seq: 2, text: "第二条" });
+  const m1Updated = makeMessage({ id: "msg_1", seq: 1, text: "更新版本" });
+  const m3Replaced = makeMessage({ id: "msg_3_canonical", seq: 3, text: "规范第三条" });
+
+  const merged = mergeTeamMessages([m3, m1], [m2, m1Updated, m3Replaced]);
+  assert.deepEqual(
+    merged.map((item) => [item.seq, item.id, item.text]),
+    [
+      [1, "msg_1", "更新版本"],
+      [2, "msg_2", "第二条"],
+      [3, "msg_3_canonical", "规范第三条"],
+    ],
+  );
+
+  const upserted = upsertTeamMessage(merged, makeMessage({ id: "msg_4", seq: 4, text: "第四条" }));
+  assert.equal(upserted.length, 4);
+  assert.equal(upserted[3]?.id, "msg_4");
+});
+
+test("applyTeamMessageDelta supports both incremental and cumulative streaming and prunes cleanly", () => {
+  let deltas = applyTeamMessageDelta(
+    {},
+    { channelId: "ch_1", messageId: "stream_1", text: "你好", done: false },
+    "2026-12-08T08:00:01.000Z",
+  );
+  deltas = applyTeamMessageDelta(
+    deltas,
+    { channelId: "ch_1", messageId: "stream_1", text: "你好，这是", done: false },
+    "2026-12-08T08:00:02.000Z",
+  );
+  deltas = applyTeamMessageDelta(
+    deltas,
+    { channelId: "ch_1", messageId: "stream_1", text: "增量片段", done: false },
+    "2026-12-08T08:00:03.000Z",
+  );
+  assert.equal(getStreamingDeltasForChannel(deltas, "ch_1")[0]?.text, "你好，这是增量片段");
+
+  const assistantFinal = makeMessage({
+    id: "msg_assistant_99",
+    seq: 99,
+    channelId: "ch_1",
+    role: "assistant",
+    text: "你好，这是增量片段",
+  });
+  const afterAssistant = pruneStreamingDeltasForMessage(deltas, assistantFinal);
+  assert.equal(getStreamingDeltasForChannel(afterAssistant, "ch_1").length, 0);
+
+  let deltas2 = applyTeamMessageDelta(
+    {},
+    { channelId: "ch_2", messageId: "stream_2", text: "正在分析", done: false },
+    "2026-12-08T08:00:04.000Z",
+  );
+  deltas2 = applyTeamMessageDelta(
+    deltas2,
+    { channelId: "ch_2", messageId: "stream_2", text: "正在分析", done: true },
+    "2026-12-08T08:00:05.000Z",
+  );
+  assert.equal(Object.keys(deltas2).length, 0);
+
+  const deltas3 = applyTeamMessageDelta(
+    {},
+    { channelId: "ch_3", messageId: "stream_3", text: "进行中", done: false },
+    "2026-12-08T08:00:06.000Z",
+  );
+  assert.equal(Object.keys(clearStreamingDeltasForChannel(deltas3, "ch_3")).length, 0);
+});
+
+test("deriveTeamConnectionSummary maps host and member states to expected labels and tones", () => {
+  const hostOnline: TeamStatusResponse = {
+    protocolVersion: 1,
+    mode: "host",
+    host: {
+      running: true,
+      port: 23111,
+      teamName: "设计组",
+      hostName: "林青",
+      hostAvatar: null,
+      lanUrls: ["http://192.168.1.5:23111"],
+      connectedMemberIds: ["m_1"],
+      memberCount: 2,
+      channelCount: 1,
+      relay: {
+        enabled: true,
+        serverUrl: "https://relay.skykale.cn",
+        publicUrl: "https://relay.skykale.cn/c/abc",
+        state: "connected",
+        lastError: null,
+        connectedAt: "2026-12-08T08:00:00.000Z",
+        hasToken: false,
+      },
+    },
+    client: null,
+    policy: null,
+    draft: null,
+  };
+  const hostOnlineSummary = deriveTeamConnectionSummary(hostOnline);
+  assert.equal(hostOnlineSummary.primary.label, "托管中 · 端口 23111");
+  assert.equal(hostOnlineSummary.primary.detail, "局域网直连");
+  assert.equal(hostOnlineSummary.primary.tone, "success");
+  assert.equal(hostOnlineSummary.secondary?.label, "经 relay.skykale.cn 在线");
+  assert.equal(hostOnlineSummary.secondary?.tone, "success");
+  assert.equal(hostOnlineSummary.readOnly, false);
+
+  const hostLanOnly: TeamStatusResponse = {
+    ...hostOnline,
+    host: {
+      ...hostOnline.host!,
+      relay: { ...hostOnline.host!.relay, enabled: false, state: "idle", publicUrl: null },
+    },
+  };
+  assert.equal(deriveTeamConnectionSummary(hostLanOnly).secondary?.label, "仅局域网");
+  assert.equal(deriveTeamConnectionSummary(hostLanOnly).secondary?.tone, "muted");
+
+  const hostRelayReconnecting: TeamStatusResponse = {
+    ...hostOnline,
+    host: {
+      ...hostOnline.host!,
+      relay: { ...hostOnline.host!.relay, state: "connecting", lastError: "socket closed" },
+    },
+  };
+  assert.equal(deriveTeamConnectionSummary(hostRelayReconnecting).secondary?.label, "中继重连中");
+  assert.equal(deriveTeamConnectionSummary(hostRelayReconnecting).secondary?.tone, "warning");
+
+  const memberLan: TeamStatusResponse = {
+    protocolVersion: 1,
+    mode: "member",
+    host: null,
+    client: {
+      joined: true,
+      teamName: "设计组",
+      memberId: "m_1",
+      name: "阿澈",
+      avatar: null,
+      activeUrl: "http://192.168.1.5:23111",
+      route: "lan",
+      candidateUrls: ["http://192.168.1.5:23111", "https://relay.skykale.cn/c/abc"],
+      state: "connected",
+      lastError: null,
+      offlineCacheReady: true,
+      hostProtocolVersion: 1,
+    },
+    policy: null,
+    draft: null,
+  };
+  assert.equal(deriveTeamConnectionSummary(memberLan).primary.label, "局域网直连");
+  assert.equal(deriveTeamConnectionSummary(memberLan).readOnly, false);
+
+  const memberRelay: TeamStatusResponse = {
+    ...memberLan,
+    client: {
+      ...memberLan.client!,
+      route: "relay",
+      activeUrl: "https://relay.skykale.cn/c/abc",
+    },
+  };
+  assert.equal(deriveTeamConnectionSummary(memberRelay).primary.label, "经中继在线");
+
+  const memberOffline: TeamStatusResponse = {
+    ...memberLan,
+    client: {
+      ...memberLan.client!,
+      state: "offline",
+      route: "none",
+      activeUrl: null,
+    },
+  };
+  const offlineSummary = deriveTeamConnectionSummary(memberOffline);
+  assert.equal(offlineSummary.primary.label, "宿主离线 · 本地缓存只读");
+  assert.equal(offlineSummary.readOnly, true);
+  assert.equal(offlineSummary.revoked, false);
+
+  const memberRevoked: TeamStatusResponse = {
+    ...memberLan,
+    client: {
+      ...memberLan.client!,
+      joined: false,
+      state: "error",
+      lastError: "Member token revoked (401)",
+    },
+  };
+  const revokedSummary = deriveTeamConnectionSummary(memberRevoked);
+  assert.equal(isTeamClientRevoked(memberRevoked.client), true);
+  assert.equal(revokedSummary.primary.label, "成员资格已撤销");
+  assert.equal(revokedSummary.primary.tone, "danger");
+  assert.equal(revokedSummary.readOnly, true);
+  assert.equal(revokedSummary.revoked, true);
+});
+
+test("formatTeamRelativeTime and formatTeamMessageTime handle recent and older timestamps", () => {
+  const nowMs = Date.parse("2026-12-08T10:30:00.000Z");
+  assert.equal(formatTeamRelativeTime("2026-12-08T10:29:40.000Z", nowMs), "刚刚");
+  assert.equal(formatTeamRelativeTime("2026-12-08T10:15:00.000Z", nowMs), "15 分钟前");
+  assert.equal(formatTeamRelativeTime("2026-12-08T07:30:00.000Z", nowMs), "3 小时前");
+  assert.equal(formatTeamRelativeTime("2026-12-06T10:30:00.000Z", nowMs), "2 天前");
+  assert.equal(formatTeamRelativeTime("2025-11-01T10:30:00.000Z", nowMs), "2025-11-01");
+  assert.equal(formatTeamRelativeTime("not-a-date", nowMs), "");
+
+  const todayLocal = new Date(2026, 11, 8, 14, 5, 0);
+  const sameDay = new Date(2026, 11, 8, 9, 7, 0);
+  const yesterday = new Date(2026, 11, 7, 18, 22, 0);
+  const earlierSameYear = new Date(2026, 4, 3, 8, 4, 0);
+  const previousYear = new Date(2025, 10, 12, 21, 30, 0);
+  assert.equal(formatTeamMessageTime(sameDay.toISOString(), todayLocal.getTime()), "09:07");
+  assert.equal(formatTeamMessageTime(yesterday.toISOString(), todayLocal.getTime()), "昨天 18:22");
+  assert.equal(formatTeamMessageTime(earlierSameYear.toISOString(), todayLocal.getTime()), "05-03 08:04");
+  assert.equal(formatTeamMessageTime(previousYear.toISOString(), todayLocal.getTime()), "2025-11-12 21:30");
+});
+
+test("calculateImageCompressionParams scales large Retina PNGs and preserves small images", () => {
+  const retinaPng = calculateImageCompressionParams({
+    width: 3200,
+    height: 1800,
+    byteSize: 4_200_000,
+    mimeType: "image/png",
+  });
+  assert.equal(retinaPng.shouldReencode, true);
+  assert.equal(retinaPng.outputMimeType, "image/jpeg");
+  assert.equal(retinaPng.targetWidth, 1600);
+  assert.equal(retinaPng.targetHeight, 900);
+  assert.equal(retinaPng.quality, 0.78);
+
+  const mediumPhoto = calculateImageCompressionParams({
+    width: 1400,
+    height: 1000,
+    byteSize: 1_500_000,
+    mimeType: "image/jpeg",
+  });
+  assert.equal(mediumPhoto.shouldReencode, true);
+  assert.equal(mediumPhoto.targetWidth, 1400);
+  assert.equal(mediumPhoto.targetHeight, 1000);
+  assert.equal(mediumPhoto.quality, 0.82);
+
+  const smallPng = calculateImageCompressionParams({
+    width: 800,
+    height: 600,
+    byteSize: 180_000,
+    mimeType: "image/png",
+  });
+  assert.equal(smallPng.shouldReencode, false);
+  assert.equal(smallPng.outputMimeType, "image/png");
+
+  const animatedGif = calculateImageCompressionParams({
+    width: 640,
+    height: 480,
+    byteSize: 900_000,
+    mimeType: "image/gif",
+  });
+  assert.equal(animatedGif.shouldReencode, false);
+  assert.equal(animatedGif.outputMimeType, "image/gif");
+});
+
+test("parseSseChunk handles chunked frames, CRLF, multi-line data, and comments", () => {
+  const chunk1 = ": heartbeat\r\n\r\nevent: team\r\nid: 42\r\ndata: {\"type\":\"team_draft\"}\r\n\r\nevent: team\ndata: {\"part\":";
+  const first = parseSseChunk(chunk1);
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0]?.event, "team");
+  assert.equal(first.events[0]?.id, "42");
+  assert.equal(first.events[0]?.data, "{\"type\":\"team_draft\"}");
+
+  const second = parseSseChunk(`${first.remainder}1}\ndata: line2\n\n`);
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0]?.data, "{\"part\":1}\nline2");
+  assert.equal(second.remainder, "");
+});
+
+test("formatting, topics, initials, avatar, unread count, and submit notice helpers work cleanly", () => {
+  assert.equal(formatRelayHost("https://relay.skykale.cn/c/abc"), "relay.skykale.cn");
+  assert.equal(buildQuoteSnippet("  第一行\n\n  第二行  ", 20), "第一行 第二行");
+  assert.equal(buildQuoteSnippet("a".repeat(30), 20), `${"a".repeat(19)}…`);
+  assert.equal(getTeamInitials("林青"), "林");
+  assert.equal(getTeamInitials("Alice Chen"), "AC");
+  assert.equal(getTeamInitials(""), "?");
+  assert.ok(deriveTeamAvatarColor("林青").startsWith("#"));
+  assert.equal(resolveTeamAvatarUrl("invalid"), null);
+  assert.ok(resolveTeamAvatarUrl("a".repeat(64), 48)?.includes("gravatar.com"));
+  assert.deepEqual(parseTopicsText("部署，告警, 线上故障\n部署；发布"), ["部署", "告警", "线上故障", "发布"]);
+  assert.equal(formatTopicsText(["部署", "告警"]), "部署，告警");
+  assert.equal(computeChannelUnreadCount({ lastMessageSeq: 12 }, 8), 4);
+  assert.equal(computeChannelUnreadCount({ lastMessageSeq: 5 }, 9), 0);
+
+  const silentResult: TeamSubmitResult = {
+    message: makeMessage({ id: "m1", seq: 1 }),
+    asked: true,
+    queued: false,
+    reason: "silent",
+  };
+  assert.ok(describeTeamSubmitNotice(silentResult)?.includes("静默"));
+  const queuedResult: TeamSubmitResult = {
+    message: makeMessage({ id: "m2", seq: 2 }),
+    asked: true,
+    queued: true,
+    reason: "asked",
+  };
+  assert.equal(describeTeamSubmitNotice(queuedResult), null);
+});

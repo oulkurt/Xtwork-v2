@@ -1,0 +1,15 @@
+name = "xtwork-relay-worker"
+main = "src/worker.ts"
+compatibility_date = "2025-11-01"
+
+routes = [
+  { pattern = "relay.skykale.cn", custom_domain = true }
+]
+
+[[durable_objects.bindings]]
+name = "TEAM_RELAY_ROOM"
+class_name = "TeamRelayRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TeamRelayRoom"]
