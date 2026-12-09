@@ -1,110 +1,411 @@
 .xtwork-remote-card {
+  --holo-lx: 34%;
+  --holo-ly: 22%;
+  --holo-on: 0;
+  --holo-px: -0.32;
+  --holo-py: -0.56;
+  --holo-seal-angle: 0deg;
   position: relative;
-  min-height: 280px;
+  perspective: 1400px;
   border-radius: 16px;
-  border: 1px solid color-mix(in oklab, var(--border) 82%, transparent);
-  background:
-    radial-gradient(62% 52% at 8% 0%, var(--remote-card-tint), transparent 72%),
-    var(--card);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.65),
-    0 1px 2px rgb(0 0 0 / 0.04);
-  transition:
-    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
-  overflow: hidden;
-}
-
-.xtwork-remote-card::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto 0;
-  height: 2px;
-  background: var(--remote-card-accent);
-  opacity: 0.72;
-  pointer-events: none;
-}
-
-.xtwork-remote-card[data-flipped="false"]:hover {
-  border-color: color-mix(in oklab, var(--border) 55%, var(--remote-card-accent) 45%);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.75),
-    0 6px 16px -6px rgb(0 0 0 / 0.08);
-}
-
-.dark .xtwork-remote-card {
-  border-color: rgb(255 255 255 / 0.11);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.08),
-    0 2px 10px -2px rgb(0 0 0 / 0.36);
-}
-
-.dark .xtwork-remote-card[data-flipped="false"]:hover {
-  border-color: color-mix(in oklab, rgb(255 255 255 / 0.18) 55%, var(--remote-card-accent) 45%);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.12),
-    0 10px 24px -8px rgb(0 0 0 / 0.5);
 }
 
 .xtwork-remote-card[data-channel="feishu"] {
   --remote-card-accent: #14b8a6;
-  --remote-card-tint: rgb(20 184 166 / 0.07);
+  --remote-art-glow: rgb(45 212 191 / 0.38);
+  --remote-art-glow-2: rgb(74 137 255 / 0.3);
+  --remote-art-base: linear-gradient(164deg, rgb(250 253 253), rgb(232 246 250));
+  --remote-aura: rgb(45 212 191 / 0.5);
+  --remote-edge: color-mix(in oklab, #14b8a6 38%, rgb(30 41 68));
 }
 
 .xtwork-remote-card[data-channel="wecom"] {
   --remote-card-accent: #2563eb;
-  --remote-card-tint: rgb(37 99 235 / 0.07);
+  --remote-art-glow: rgb(96 165 250 / 0.36);
+  --remote-art-glow-2: rgb(56 120 246 / 0.28);
+  --remote-art-base: linear-gradient(164deg, rgb(250 252 255), rgb(232 240 253));
+  --remote-aura: rgb(96 165 250 / 0.5);
+  --remote-edge: color-mix(in oklab, #2563eb 42%, rgb(24 32 64));
 }
 
 .xtwork-remote-card[data-channel="wechat"] {
   --remote-card-accent: #10b981;
-  --remote-card-tint: rgb(16 185 129 / 0.07);
+  --remote-art-glow: rgb(52 211 153 / 0.38);
+  --remote-art-glow-2: rgb(16 185 129 / 0.28);
+  --remote-art-base: linear-gradient(164deg, rgb(250 253 251), rgb(232 247 240));
+  --remote-aura: rgb(52 211 153 / 0.5);
+  --remote-edge: color-mix(in oklab, #10b981 40%, rgb(18 44 38));
 }
 
 .dark .xtwork-remote-card[data-channel="feishu"] {
   --remote-card-accent: #2dd4bf;
-  --remote-card-tint: rgb(45 212 191 / 0.1);
+  --remote-art-glow: rgb(45 212 191 / 0.2);
+  --remote-art-glow-2: rgb(59 130 246 / 0.26);
+  --remote-art-base: linear-gradient(166deg, rgb(9 68 84) 0%, rgb(10 44 92) 52%, rgb(14 24 82) 100%);
+  --remote-aura: rgb(45 212 191 / 0.55);
+  --remote-edge: rgb(8 44 56);
 }
 
 .dark .xtwork-remote-card[data-channel="wecom"] {
   --remote-card-accent: #60a5fa;
-  --remote-card-tint: rgb(96 165 250 / 0.1);
+  --remote-art-glow: rgb(96 165 250 / 0.2);
+  --remote-art-glow-2: rgb(56 120 246 / 0.24);
+  --remote-art-base: linear-gradient(166deg, rgb(18 76 158) 0%, rgb(15 45 118) 52%, rgb(16 28 96) 100%);
+  --remote-aura: rgb(96 165 250 / 0.55);
+  --remote-edge: rgb(12 34 84);
 }
 
 .dark .xtwork-remote-card[data-channel="wechat"] {
   --remote-card-accent: #34d399;
-  --remote-card-tint: rgb(52 211 153 / 0.1);
+  --remote-art-glow: rgb(52 211 153 / 0.2);
+  --remote-art-glow-2: rgb(16 185 129 / 0.22);
+  --remote-art-base: linear-gradient(166deg, rgb(7 102 62) 0%, rgb(7 78 56) 52%, rgb(8 52 48) 100%);
+  --remote-aura: rgb(52 211 153 / 0.55);
+  --remote-edge: rgb(7 56 42);
+}
+
+.xtwork-remote-shadow {
+  position: absolute;
+  left: 12%;
+  right: 12%;
+  bottom: -30px;
+  height: 46px;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 0.12);
+  filter: blur(24px);
+  pointer-events: none;
+  z-index: -1;
+}
+
+.dark .xtwork-remote-shadow {
+  background: rgb(0 0 0 / 0.4);
+}
+
+.xtwork-remote-tilt {
+  position: relative;
+  transform-style: preserve-3d;
+}
+
+.xtwork-remote-card-body {
+  position: relative;
+  display: grid;
+  transform-style: preserve-3d;
+  transform: rotateY(0deg);
+  transition: transform 320ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.xtwork-remote-card[data-flipped="true"] .xtwork-remote-card-body {
+  transform: rotateY(180deg);
+}
+
+.xtwork-remote-edge {
+  position: absolute;
+  pointer-events: none;
+  background: var(--remote-edge);
+  backface-visibility: hidden;
+  opacity: 0;
+  transition: opacity 90ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.xtwork-remote-card[data-flipping="true"] .xtwork-remote-edge {
+  opacity: 1;
+}
+
+.xtwork-remote-edge-left {
+  top: 3px;
+  bottom: 3px;
+  left: -2px;
+  width: 4px;
+  transform: rotateY(90deg);
+}
+
+.xtwork-remote-edge-right {
+  top: 3px;
+  bottom: 3px;
+  right: -2px;
+  width: 4px;
+  transform: rotateY(90deg);
+}
+
+.xtwork-remote-edge-top {
+  left: 3px;
+  right: 3px;
+  top: -2px;
+  height: 4px;
+  transform: rotateX(90deg);
+}
+
+.xtwork-remote-edge-bottom {
+  left: 3px;
+  right: 3px;
+  bottom: -2px;
+  height: 4px;
+  transform: rotateX(90deg);
 }
 
 .xtwork-remote-face {
   position: relative;
+  isolation: isolate;
+  grid-area: 1 / 1;
   display: flex;
   flex-direction: column;
-  min-height: 280px;
-  height: 100%;
+  min-height: 320px;
   padding: 18px;
-  transition:
-    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  border-radius: 16px;
+  border: 1px solid color-mix(in oklab, var(--border) 82%, transparent);
+  overflow: hidden;
+  backface-visibility: hidden;
+  background:
+    radial-gradient(92% 72% at 84% -8%, var(--remote-art-glow), transparent 68%),
+    radial-gradient(74% 58% at 6% 106%, var(--remote-art-glow-2), transparent 70%),
+    var(--remote-art-base);
+}
+
+.xtwork-remote-face-front {
+  transform: translateZ(2px);
+}
+
+.xtwork-remote-face-back {
+  transform: rotateY(180deg) translateZ(2px);
 }
 
 .xtwork-remote-face-hidden {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(4px);
+  visibility: hidden;
+  transition: visibility 0ms linear 160ms;
 }
 
 .xtwork-remote-face-visible {
-  opacity: 1;
-  pointer-events: auto;
-  transform: translateY(0);
+  visibility: visible;
+  transition: visibility 0ms linear 0ms;
+}
+
+.dark .xtwork-remote-face {
+  border-color: rgb(255 255 255 / 0.13);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.09),
+    inset 0 -1px 0 rgb(0 0 0 / 0.22);
+}
+
+.xtwork-remote-foil {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    repeating-linear-gradient(125deg, transparent 0 2px, rgb(0 0 0 / 0.05) 2px 3px),
+    repeating-linear-gradient(
+      118deg,
+      rgb(255 95 126) 0%,
+      rgb(255 184 107) 2.6%,
+      rgb(244 255 107) 5.2%,
+      rgb(107 255 181) 7.8%,
+      rgb(95 210 255) 10.4%,
+      rgb(139 123 255) 13%,
+      rgb(255 107 214) 15.6%,
+      rgb(255 95 126) 18%
+    );
+  background-size:
+    auto,
+    230% 230%;
+  background-position:
+    0 0,
+    calc(var(--holo-lx) * 1.35) calc(var(--holo-ly) * 1.35);
+  mix-blend-mode: multiply;
+  filter: saturate(1.15);
+  opacity: calc(0.07 + var(--holo-on) * 0.17);
+  -webkit-mask-image: radial-gradient(
+    farthest-corner at var(--holo-lx) var(--holo-ly),
+    rgb(0 0 0) 4%,
+    rgb(0 0 0 / 0.08) 58%
+  );
+  mask-image: radial-gradient(
+    farthest-corner at var(--holo-lx) var(--holo-ly),
+    rgb(0 0 0) 4%,
+    rgb(0 0 0 / 0.08) 58%
+  );
+}
+
+.dark .xtwork-remote-foil {
+  mix-blend-mode: color-dodge;
+  filter: brightness(0.72) saturate(1.25);
+  opacity: calc(0.08 + var(--holo-on) * 0.26);
+}
+
+.xtwork-remote-glare {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  border-radius: inherit;
+  background: radial-gradient(
+    circle at var(--holo-lx) var(--holo-ly),
+    rgb(255 255 255 / 0.52) 0%,
+    rgb(255 255 255 / 0.12) 28%,
+    rgb(0 0 0 / 0.12) 96%
+  );
+  mix-blend-mode: soft-light;
+  opacity: calc(0.32 + var(--holo-on) * 0.34);
+}
+
+.dark .xtwork-remote-glare {
+  mix-blend-mode: overlay;
+  opacity: calc(0.24 + var(--holo-on) * 0.4);
+}
+
+.xtwork-remote-rim {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  border-radius: inherit;
+  padding: 1.5px;
+  background:
+    radial-gradient(
+      80% 80% at var(--holo-lx) var(--holo-ly),
+      rgb(255 255 255 / 0.9),
+      rgb(255 255 255 / 0) 42%
+    ),
+    linear-gradient(rgb(255 255 255 / 0.14), rgb(255 255 255 / 0.14));
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  opacity: calc(0.5 + var(--holo-on) * 0.5);
+}
+
+.dark .xtwork-remote-rim {
+  background:
+    radial-gradient(
+      80% 80% at var(--holo-lx) var(--holo-ly),
+      rgb(255 255 255 / 0.95),
+      rgb(255 255 255 / 0) 42%
+    ),
+    linear-gradient(rgb(255 255 255 / 0.08), rgb(255 255 255 / 0.08));
+}
+
+.xtwork-remote-seal {
+  position: relative;
+  display: inline-block;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background:
+    repeating-radial-gradient(
+      circle at 50% 50%,
+      rgb(255 255 255 / 0.35) 0 1px,
+      transparent 1px 3.5px
+    ),
+    conic-gradient(
+      from var(--holo-seal-angle),
+      rgb(255 154 200),
+      rgb(255 224 138),
+      rgb(164 255 207),
+      rgb(143 220 255),
+      rgb(183 155 255),
+      rgb(255 154 200),
+      rgb(255 224 138),
+      rgb(164 255 207),
+      rgb(143 220 255),
+      rgb(183 155 255),
+      rgb(255 154 200)
+    );
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.6),
+    inset 0 0 6px rgb(255 255 255 / 0.3),
+    0 1px 3px rgb(0 0 0 / 0.2);
+  opacity: 0.92;
+}
+
+.xtwork-remote-aura {
+  position: absolute;
+  inset: -9px;
+  border-radius: 999px;
+  pointer-events: none;
+  background: radial-gradient(closest-side, var(--remote-aura), transparent);
+  filter: blur(9px);
+  opacity: calc(0.42 + var(--holo-on) * 0.3);
+  transform: translate3d(calc(var(--holo-px) * 5px), calc(var(--holo-py) * 5px), 0);
+}
+
+.xtwork-remote-icon-shift {
+  transform: translate3d(calc(var(--holo-px) * -6px), calc(var(--holo-py) * -6px), 0);
+}
+
+html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face {
+  backdrop-filter: blur(20px) saturate(1.6);
+  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.8),
+    inset 0 -1px 0 rgb(255 255 255 / 0.16),
+    inset 1px 0 0 rgb(255 255 255 / 0.1);
+}
+
+html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="feishu"] .xtwork-remote-face,
+html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wecom"] .xtwork-remote-face,
+html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wechat"] .xtwork-remote-face {
+  background-color: rgb(255 255 255 / 0.34);
+}
+
+html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="feishu"] {
+  --remote-art-base: linear-gradient(164deg, rgb(45 212 191 / 0.14), rgb(74 137 255 / 0.12));
+}
+
+html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wecom"] {
+  --remote-art-base: linear-gradient(164deg, rgb(96 165 250 / 0.15), rgb(56 120 246 / 0.12));
+}
+
+html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wechat"] {
+  --remote-art-base: linear-gradient(164deg, rgb(52 211 153 / 0.15), rgb(16 185 129 / 0.12));
+}
+
+html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.28),
+    inset 0 -1px 0 rgb(255 255 255 / 0.06),
+    inset 1px 0 0 rgb(255 255 255 / 0.05);
+}
+
+html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face {
+  background-color: rgb(12 18 30 / 0.36);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .xtwork-remote-card,
-  .xtwork-remote-face {
+  .xtwork-remote-tilt {
+    transform: none !important;
+  }
+
+  .xtwork-remote-card-body,
+  .xtwork-remote-card[data-flipped="true"] .xtwork-remote-card-body {
+    transform: none;
     transition: none;
+  }
+
+  .xtwork-remote-face-front,
+  .xtwork-remote-face-back {
+    transform: none;
+  }
+
+  .xtwork-remote-edge,
+  .xtwork-remote-shadow {
+    display: none;
+  }
+
+  .xtwork-remote-face-hidden {
+    opacity: 0;
+    transition:
+      opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0ms linear 160ms;
+  }
+
+  .xtwork-remote-face-visible {
+    opacity: 1;
+    transition:
+      opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0ms linear 0ms;
   }
 }
