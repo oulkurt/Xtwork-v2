@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import "../xtwork/xtworkMotion.css";
 
 type PluginModalHostProps = {
   open: boolean;
@@ -37,6 +38,7 @@ export function PluginModalHost({
                       size="icon-xs"
                       variant="ghost"
                       aria-label="停靠到右侧栏"
+                      className="xtwork-press"
                       data-testid="plugin-modal-dock-btn"
                       onClick={onDockToRightPanel}
                     >

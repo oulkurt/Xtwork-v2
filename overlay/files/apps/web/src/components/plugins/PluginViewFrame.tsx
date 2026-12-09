@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toKindScopedComposerContextId } from "@t3tools/shared/composerContextReferences";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
+import { useDelayedBusy } from "../xtwork/useDelayedBusy";
 import {
   callPluginView,
   dispatchPluginInsertContext,
@@ -112,6 +113,8 @@ export function PluginViewFrame({
   const [html, setHtml] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const loading = html === null && error === null;
+  const showSkeleton = useDelayedBusy(loading, { delayMs: 250, minVisibleMs: 400 });
 
   const postToFrame = useCallback((payload: Record<string, unknown>) => {
     iframeRef.current?.contentWindow?.postMessage({ channel: CHANNEL, ...payload }, "*");
@@ -350,8 +353,23 @@ export function PluginViewFrame({
 
   if (html === null) {
     return (
-      <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
-        正在加载插件界面…
+      <div className="flex flex-1 flex-col gap-3 p-4" role="status" aria-label="正在加载插件界面…">
+        <span className="sr-only">正在加载插件界面…</span>
+        {showSkeleton ? (
+          <>
+            <div className="flex items-center gap-2">
+              <div className="size-6 shrink-0 rounded-md bg-muted/70 motion-safe:animate-pulse" />
+              <div className="h-3 w-24 rounded-full bg-muted/70 motion-safe:animate-pulse" />
+              <div className="ml-auto h-3 w-10 rounded-full bg-muted/50 motion-safe:animate-pulse" />
+            </div>
+            <div className="h-8 rounded-lg bg-muted/50 motion-safe:animate-pulse" />
+            <div className="flex flex-col gap-2 pt-1">
+              <div className="h-16 rounded-xl bg-muted/40 motion-safe:animate-pulse" />
+              <div className="h-16 rounded-xl bg-muted/40 motion-safe:animate-pulse" />
+              <div className="h-16 rounded-xl bg-muted/40 motion-safe:animate-pulse" />
+            </div>
+          </>
+        ) : null}
       </div>
     );
   }

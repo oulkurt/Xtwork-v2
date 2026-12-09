@@ -15,6 +15,9 @@ import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { PanelTabCloseButton } from "../ui/panel-tab-close-button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import "../xtwork/xtworkMotion.css";
+import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
+import { useScrollEdgeFade } from "../xtwork/useScrollEdgeFade";
 import { dispatchToggleTodoDock } from "./pluginClient";
 import {
   isTodoDockShortcutEvent,
@@ -64,6 +67,8 @@ export function PluginDockHost({
 
   const [isResizing, setIsResizing] = useState(false);
   const hostRef = useRef<HTMLElement | null>(null);
+  const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const tabStripFade = useScrollEdgeFade<HTMLDivElement>();
 
   const activeTab =
     dockTabs.find((tab) => pluginPanelKey(tab.pluginId, tab.viewId) === activeDockKey) ??
@@ -71,6 +76,21 @@ export function PluginDockHost({
     null;
   const dockVisible = available && dockOpen && activeTab !== null;
   const modalKey = modalPanel ? pluginPanelKey(modalPanel.pluginId, modalPanel.viewId) : null;
+  const animatePanel = panelAnimationsActive && !prefersReducedMotion && !isResizing;
+  const [visualOpen, setVisualOpen] = useState(false);
+
+  useEffect(() => {
+    if (!animatePanel) {
+      setVisualOpen(dockVisible);
+      return;
+    }
+    if (dockVisible) {
+      const frame = requestAnimationFrame(() => setVisualOpen(true));
+      return () => cancelAnimationFrame(frame);
+    }
+    setVisualOpen(false);
+    return undefined;
+  }, [dockVisible, animatePanel]);
 
   const mountedTabs = dockTabs.filter((tab) => {
     const key = pluginPanelKey(tab.pluginId, tab.viewId);
@@ -178,40 +198,74 @@ export function PluginDockHost({
             : "pr-2",
         )}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [-webkit-app-region:no-drag]">
-          {dockTabs.map((tab) => {
-            const key = pluginPanelKey(tab.pluginId, tab.viewId);
-            const active = activeTab !== null && pluginPanelKey(activeTab.pluginId, activeTab.viewId) === key;
-            return (
-              <div
-                key={key}
-                role="tab"
-                aria-selected={active}
-                data-plugin-dock-tab={tab.pluginId}
-                data-active-tab={active ? "true" : "false"}
-                className={cn(
-                  "group/tab inline-flex h-7 max-w-44 shrink-0 cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-xs font-medium transition-colors",
-                  active
-                    ? "bg-accent text-foreground"
-                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                )}
-                onClick={() => activateDockTab(key)}
-                onAuxClick={(event) => {
-                  if (event.button !== 1) return;
-                  event.preventDefault();
-                  closeDockTab(key);
-                }}
-              >
-                <PanelTabCloseButton
-                  label={`关闭 ${tab.title}`}
-                  onClick={() => closeDockTab(key)}
+        <div className="flex min-w-0 flex-1 items-center gap-1 [-webkit-app-region:no-drag]">
+          <div
+            ref={tabStripFade.ref}
+            role="tablist"
+            aria-label="插件面板标签"
+            data-fade-start={tabStripFade.canScrollStart ? "true" : "false"}
+            data-fade-end={tabStripFade.canScrollEnd ? "true" : "false"}
+            className="xtwork-scroll-fade flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+          >
+            {dockTabs.map((tab) => {
+              const key = pluginPanelKey(tab.pluginId, tab.viewId);
+              const active = activeTab !== null && pluginPanelKey(activeTab.pluginId, activeTab.viewId) === key;
+              return (
+                <div
+                  key={key}
+                  role="tab"
+                  aria-selected={active}
+                  tabIndex={active ? 0 : -1}
+                  data-plugin-dock-tab={tab.pluginId}
+                  data-active-tab={active ? "true" : "false"}
+                  className={cn(
+                    "group/tab inline-flex h-7 max-w-44 shrink-0 cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-xs font-medium transition-colors",
+                    active
+                      ? "bg-accent text-foreground"
+                      : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                  )}
+                  onClick={() => activateDockTab(key)}
+                  onKeyDown={(event) => {
+                    const index = dockTabs.findIndex(
+                      (candidate) => pluginPanelKey(candidate.pluginId, candidate.viewId) === key,
+                    );
+                    if (
+                      handleRovingKeyDown(event, index, dockTabs.length, (nextIndex) => {
+                        const nextTab = dockTabs[nextIndex];
+                        if (nextTab) {
+                          activateDockTab(pluginPanelKey(nextTab.pluginId, nextTab.viewId));
+                        }
+                      })
+                    ) {
+                      return;
+                    }
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      activateDockTab(key);
+                      return;
+                    }
+                    if (event.key === "Delete" || event.key === "Backspace") {
+                      event.preventDefault();
+                      closeDockTab(key);
+                    }
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button !== 1) return;
+                    event.preventDefault();
+                    closeDockTab(key);
+                  }}
                 >
-                  <PluginIcon pluginId={tab.pluginId} iconKey={tab.iconKey} className="size-3 shrink-0" />
-                </PanelTabCloseButton>
-                <span className="min-w-0 truncate">{tab.title}</span>
-              </div>
-            );
-          })}
+                  <PanelTabCloseButton
+                    label={`关闭 ${tab.title}`}
+                    onClick={() => closeDockTab(key)}
+                  >
+                    <PluginIcon pluginId={tab.pluginId} iconKey={tab.iconKey} className="size-3 shrink-0" />
+                  </PanelTabCloseButton>
+                  <span className="min-w-0 truncate">{tab.title}</span>
+                </div>
+              );
+            })}
+          </div>
           {catalog.length > 0 ? (
             <Menu>
               <MenuTrigger
@@ -333,13 +387,18 @@ export function PluginDockHost({
       data-plugin-dock-open={dockVisible ? "true" : "false"}
       data-plugin-dock-resizing={isResizing ? "true" : "false"}
       className={cn(
-        "relative h-full min-h-0 min-w-0 max-w-full shrink-0 flex-col self-stretch border-l border-border bg-background",
-        dockVisible ? "flex" : "hidden",
+        "relative flex h-full min-h-0 min-w-0 max-w-full shrink-0 flex-col self-stretch border-l border-border bg-background",
       )}
       style={
         {
           [RESIZABLE_WIDTH_PROPERTY]: `${inlineSize.width}px`,
-          width: `var(${RESIZABLE_WIDTH_PROPERTY})`,
+          width: visualOpen ? `var(${RESIZABLE_WIDTH_PROPERTY})` : "0px",
+          opacity: visualOpen ? 1 : 0,
+          pointerEvents: visualOpen ? undefined : "none",
+          overflow: visualOpen ? undefined : "hidden",
+          transition: animatePanel
+            ? `width ${panelAnimationDurationMs}ms cubic-bezier(0.23, 1, 0.32, 1), opacity ${Math.max(120, panelAnimationDurationMs - 40)}ms cubic-bezier(0.4, 0, 0.2, 1)`
+            : "none",
         } as CSSProperties
       }
     >
