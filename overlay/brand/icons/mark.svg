@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <filter id="outer-sh" x="-20%" y="-20%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="14.34" stdDeviation="20.48" flood-color="#303030" flood-opacity="0.16"/>
+      <feDropShadow dx="0" dy="4.10" stdDeviation="6.14" flood-color="#303030" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+  <g filter="url(#outer-sh)">
+    <g transform="translate(100.00 100.00) scale(3.218750)">
+      <svg width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <clipPath id="sq-h1"><path d="M 128 0 C 227 0 256 29 256 128 C 256 227 227 256 128 256 C 29 256 0 227 0 128 C 0 29 29 0 128 0 Z"/></clipPath>
+    <clipPath id="chp-h1"><path d="M 18.2 44.6 C 21.8 22.8 38.4 10.6 60.0 10.6 C 81.6 10.6 98.2 22.8 101.8 44.6 C 108.4 45.2 112.4 49.6 112.4 56.8 L 112.4 67.8 C 112.4 74.6 107.8 78.6 100.8 78.6 C 98.4 78.6 97.4 77.2 97.4 74.6 L 97.4 52.8 C 97.4 49.8 96.8 46.8 95.8 44.2 C 91.2 26.8 77.6 17.6 60.0 17.6 C 42.4 17.6 28.8 26.8 24.2 44.2 C 23.2 46.8 22.6 49.8 22.6 52.8 L 22.6 74.6 C 22.6 77.2 21.6 78.6 19.2 78.6 C 12.2 78.6 7.6 74.6 7.6 67.8 L 7.6 56.8 C 7.6 49.6 11.6 45.2 18.2 44.6 Z"/></clipPath>
+    <clipPath id="cbob-h1"><path d="M 60.0 21.8 C 80.2 21.8 93.4 32.8 95.8 49.4 L 95.8 73.2 C 98.2 79.4 103.8 83.8 106.2 88.8 C 108.4 93.4 104.8 99.8 96.4 101.2 C 87.6 102.6 80.2 99.8 75.6 95.6 C 71.0 97.6 65.8 98.6 60.0 98.6 C 54.2 98.6 49.0 97.6 44.4 95.6 C 39.8 99.8 32.4 102.6 23.6 101.2 C 15.2 99.8 11.6 93.4 13.8 88.8 C 16.2 83.8 21.8 79.4 24.2 73.2 L 24.2 49.4 C 26.6 32.8 39.8 21.8 60.0 21.8 Z"/></clipPath>
+    <linearGradient id="bg-h1" x1="128" y1="0" x2="128" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="76%" stop-color="#FDFEFF"/>
+      <stop offset="100%" stop-color="#F2F4F7"/>
+    </linearGradient>
+    <linearGradient id="sqouter-h1" x1="128" y1="0" x2="128" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#909090" stop-opacity="0.16"/>
+      <stop offset="52%" stop-color="#909090" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#909090" stop-opacity="0.42"/>
+    </linearGradient>
+    <linearGradient id="sqrefract-h1" x1="18" y1="12" x2="238" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="32%" stop-color="#909090" stop-opacity="0.16"/>
+      <stop offset="56%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="82%" stop-color="#909090" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="body-h1" x1="60" y1="12" x2="60" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5AA5F4"/>
+      <stop offset="55%" stop-color="#60A8F0"/>
+      <stop offset="100%" stop-color="#54A0EE"/>
+    </linearGradient>
+    <linearGradient id="hp-h1" x1="60" y1="10" x2="60" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6BB5FA"/>
+      <stop offset="55%" stop-color="#60A8F0"/>
+      <stop offset="100%" stop-color="#529EEB"/>
+    </linearGradient>
+    <linearGradient id="xtwall-h1" x1="60" y1="12" x2="60" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4A9AEF" stop-opacity="0.9"/>
+      <stop offset="55%" stop-color="#4594EA" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#3987DF" stop-opacity="0.92"/>
+    </linearGradient>
+    <filter id="sqbevel-h1" x="-5%" y="-5%" width="110%" height="110%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="3.4" result="sb"/>
+      <feOffset in="sb" dx="-1.8" dy="-3.2" result="so"/>
+      <feComposite in="SourceAlpha" in2="so" operator="out" result="sedge"/>
+      <feFlood flood-color="#909090" flood-opacity="0.22" result="sf"/>
+      <feComposite in="sf" in2="sedge" operator="in" result="srim"/>
+      <feGaussianBlur in="SourceAlpha" stdDeviation="2.2" result="tb"/>
+      <feOffset in="tb" dx="1.5" dy="2.5" result="to"/>
+      <feComposite in="SourceAlpha" in2="to" operator="out" result="tedge"/>
+      <feFlood flood-color="#FFFFFF" flood-opacity="0.95" result="tf"/>
+      <feComposite in="tf" in2="tedge" operator="in" result="trim"/>
+      <feMerge>
+        <feMergeNode in="srim"/>
+        <feMergeNode in="trim"/>
+      </feMerge>
+    </filter>
+    <filter id="xtbevel-h1" x="-10%" y="-10%" width="120%" height="120%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="1.9" result="mb"/>
+      <feOffset in="mb" dx="0" dy="2.4" result="mo"/>
+      <feComposite in="SourceAlpha" in2="mo" operator="out" result="medge"/>
+      <feFlood flood-color="#78C0FF" flood-opacity="0.92" result="mf"/>
+      <feComposite in="mf" in2="medge" operator="in" result="mrim"/>
+      <feGaussianBlur in="SourceAlpha" stdDeviation="0.72" result="hb"/>
+      <feOffset in="hb" dx="0.35" dy="1.55" result="ho"/>
+      <feComposite in="SourceAlpha" in2="ho" operator="out" result="hedge"/>
+      <feFlood flood-color="#FFFFFF" flood-opacity="0.86" result="hf"/>
+      <feComposite in="hf" in2="hedge" operator="in" result="hrim"/>
+      <feGaussianBlur in="SourceAlpha" stdDeviation="1.25" result="bb"/>
+      <feOffset in="bb" dx="0" dy="-1.5" result="bo"/>
+      <feComposite in="SourceAlpha" in2="bo" operator="out" result="bedge"/>
+      <feFlood flood-color="#78C0FF" flood-opacity="0.72" result="bf"/>
+      <feComposite in="bf" in2="bedge" operator="in" result="brim"/>
+      <feGaussianBlur in="SourceAlpha" stdDeviation="1.15" result="lb"/>
+      <feOffset in="lb" dx="1.4" dy="0" result="lo"/>
+      <feComposite in="SourceAlpha" in2="lo" operator="out" result="ledge"/>
+      <feFlood flood-color="#78C0FF" flood-opacity="0.62" result="lf"/>
+      <feComposite in="lf" in2="ledge" operator="in" result="lrim"/>
+      <feGaussianBlur in="SourceAlpha" stdDeviation="1.15" result="rb"/>
+      <feOffset in="rb" dx="-1.4" dy="0" result="ro"/>
+      <feComposite in="SourceAlpha" in2="ro" operator="out" result="redge"/>
+      <feFlood flood-color="#78C0FF" flood-opacity="0.62" result="rf"/>
+      <feComposite in="rf" in2="redge" operator="in" result="rrim"/>
+      <feMerge>
+        <feMergeNode in="mrim"/>
+        <feMergeNode in="lrim"/>
+        <feMergeNode in="rrim"/>
+        <feMergeNode in="brim"/>
+        <feMergeNode in="hrim"/>
+      </feMerge>
+    </filter>
+    <filter id="dropsh-h1" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#60A8F0" flood-opacity="0.24"/>
+      <feDropShadow dx="0" dy="1.8" stdDeviation="1.8" flood-color="#303030" flood-opacity="0.06"/>
+    </filter>
+
+  </defs>
+  <g clip-path="url(#sq-h1)">
+    <rect width="256" height="256" fill="url(#bg-h1)"/>
+    <path d="M 128 0 C 227 0 256 29 256 128 C 256 227 227 256 128 256 C 29 256 0 227 0 128 C 0 29 29 0 128 0 Z" fill="#000000" filter="url(#sqbevel-h1)"/>
+    <g transform="translate(16 19) scale(1.867)" filter="url(#dropsh-h1)">
+      <path d="M 18.2 44.6 C 21.8 22.8 38.4 10.6 60.0 10.6 C 81.6 10.6 98.2 22.8 101.8 44.6 C 108.4 45.2 112.4 49.6 112.4 56.8 L 112.4 67.8 C 112.4 74.6 107.8 78.6 100.8 78.6 C 98.4 78.6 97.4 77.2 97.4 74.6 L 97.4 52.8 C 97.4 49.8 96.8 46.8 95.8 44.2 C 91.2 26.8 77.6 17.6 60.0 17.6 C 42.4 17.6 28.8 26.8 24.2 44.2 C 23.2 46.8 22.6 49.8 22.6 52.8 L 22.6 74.6 C 22.6 77.2 21.6 78.6 19.2 78.6 C 12.2 78.6 7.6 74.6 7.6 67.8 L 7.6 56.8 C 7.6 49.6 11.6 45.2 18.2 44.6 Z" fill="url(#hp-h1)"/>
+      <g clip-path="url(#chp-h1)">
+        <path d="M 18.2 44.6 C 21.8 22.8 38.4 10.6 60.0 10.6 C 81.6 10.6 98.2 22.8 101.8 44.6 C 108.4 45.2 112.4 49.6 112.4 56.8 L 112.4 67.8 C 112.4 74.6 107.8 78.6 100.8 78.6 C 98.4 78.6 97.4 77.2 97.4 74.6 L 97.4 52.8 C 97.4 49.8 96.8 46.8 95.8 44.2 C 91.2 26.8 77.6 17.6 60.0 17.6 C 42.4 17.6 28.8 26.8 24.2 44.2 C 23.2 46.8 22.6 49.8 22.6 52.8 L 22.6 74.6 C 22.6 77.2 21.6 78.6 19.2 78.6 C 12.2 78.6 7.6 74.6 7.6 67.8 L 7.6 56.8 C 7.6 49.6 11.6 45.2 18.2 44.6 Z" fill="#000000" filter="url(#xtbevel-h1)"/>
+      </g>
+      <path d="M 18.2 44.6 C 21.8 22.8 38.4 10.6 60.0 10.6 C 81.6 10.6 98.2 22.8 101.8 44.6 C 108.4 45.2 112.4 49.6 112.4 56.8 L 112.4 67.8 C 112.4 74.6 107.8 78.6 100.8 78.6 C 98.4 78.6 97.4 77.2 97.4 74.6 L 97.4 52.8 C 97.4 49.8 96.8 46.8 95.8 44.2 C 91.2 26.8 77.6 17.6 60.0 17.6 C 42.4 17.6 28.8 26.8 24.2 44.2 C 23.2 46.8 22.6 49.8 22.6 52.8 L 22.6 74.6 C 22.6 77.2 21.6 78.6 19.2 78.6 C 12.2 78.6 7.6 74.6 7.6 67.8 L 7.6 56.8 C 7.6 49.6 11.6 45.2 18.2 44.6 Z" fill="none" stroke="url(#xtwall-h1)" stroke-width="1.05"/>
+      <path d="M 60.0 21.8 C 80.2 21.8 93.4 32.8 95.8 49.4 L 95.8 73.2 C 98.2 79.4 103.8 83.8 106.2 88.8 C 108.4 93.4 104.8 99.8 96.4 101.2 C 87.6 102.6 80.2 99.8 75.6 95.6 C 71.0 97.6 65.8 98.6 60.0 98.6 C 54.2 98.6 49.0 97.6 44.4 95.6 C 39.8 99.8 32.4 102.6 23.6 101.2 C 15.2 99.8 11.6 93.4 13.8 88.8 C 16.2 83.8 21.8 79.4 24.2 73.2 L 24.2 49.4 C 26.6 32.8 39.8 21.8 60.0 21.8 Z" fill="url(#body-h1)"/>
+      <g clip-path="url(#cbob-h1)">
+        <path d="M 60.0 21.8 C 80.2 21.8 93.4 32.8 95.8 49.4 L 95.8 73.2 C 98.2 79.4 103.8 83.8 106.2 88.8 C 108.4 93.4 104.8 99.8 96.4 101.2 C 87.6 102.6 80.2 99.8 75.6 95.6 C 71.0 97.6 65.8 98.6 60.0 98.6 C 54.2 98.6 49.0 97.6 44.4 95.6 C 39.8 99.8 32.4 102.6 23.6 101.2 C 15.2 99.8 11.6 93.4 13.8 88.8 C 16.2 83.8 21.8 79.4 24.2 73.2 L 24.2 49.4 C 26.6 32.8 39.8 21.8 60.0 21.8 Z" fill="#000000" filter="url(#xtbevel-h1)"/>
+      </g>
+      <path d="M 60.0 21.8 C 80.2 21.8 93.4 32.8 95.8 49.4 L 95.8 73.2 C 98.2 79.4 103.8 83.8 106.2 88.8 C 108.4 93.4 104.8 99.8 96.4 101.2 C 87.6 102.6 80.2 99.8 75.6 95.6 C 71.0 97.6 65.8 98.6 60.0 98.6 C 54.2 98.6 49.0 97.6 44.4 95.6 C 39.8 99.8 32.4 102.6 23.6 101.2 C 15.2 99.8 11.6 93.4 13.8 88.8 C 16.2 83.8 21.8 79.4 24.2 73.2 L 24.2 49.4 C 26.6 32.8 39.8 21.8 60.0 21.8 Z" fill="none" stroke="url(#xtwall-h1)" stroke-width="1.05"/>
+      <rect x="36.4" y="37.4" width="12.2" height="4.4" rx="2.2" fill="#FFFFFF" opacity="0.96" transform="rotate(-22 42.5 39.6)"/>
+      <rect x="38.2" y="54.2" width="13.4" height="24.8" rx="6.7" fill="#FFFFFF"/>
+      <path d="M 82.8 57.6 Q 74.6 62.6 67.6 66.6 Q 75.0 70.8 83.2 75.2" fill="none" stroke="#FFFFFF" stroke-width="7.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <path d="M 128 5.2 C 223 5.2 250.8 33 250.8 128 C 250.8 223 223 250.8 128 250.8 C 33 250.8 5.2 223 5.2 128 C 5.2 33 33 5.2 128 5.2 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.82" stroke-width="1.8"/>
+    <path d="M 128 2.6 C 225 2.6 253.4 31 253.4 128 C 253.4 225 225 253.4 128 253.4 C 31 253.4 2.6 225 2.6 128 C 2.6 31 31 2.6 128 2.6 Z" fill="none" stroke="url(#sqrefract-h1)" stroke-width="2.6"/>
+    <path d="M 128 0 C 227 0 256 29 256 128 C 256 227 227 256 128 256 C 29 256 0 227 0 128 C 0 29 29 0 128 0 Z" fill="none" stroke="url(#sqouter-h1)" stroke-width="2.2"/>
+  </g>
+      </svg>
+    </g>
+  </g>
+</svg>
