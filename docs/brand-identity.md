@@ -30,7 +30,7 @@ All icon files live in [overlay/brand/icons/](../overlay/brand/icons/). [scripts
 | [mark.svg](../overlay/brand/icons/mark.svg) | `1024x1024` SVG | Pure graphic Liquid Glass | Standalone full-silhouette color mark |
 | [favicon-32x32.png](../overlay/brand/icons/favicon-32x32.png) | `32x32` RGBA PNG | Pure graphic Liquid Glass | Browser favicon, sidebar wordmark, and standalone page header |
 | [favicon-16x16.png](../overlay/brand/icons/favicon-16x16.png) | `16x16` RGBA PNG | Pure graphic Liquid Glass | Compact browser favicon |
-| [favicon.ico](../overlay/brand/icons/favicon.ico) | `16`, `32`, and `48` ICO | Pure graphic Liquid Glass | Multi-resolution favicon fallback |
+| [favicon.ico](../overlay/brand/icons/favicon.ico) | `16`, `24`, and `32` ICO | Pure graphic Liquid Glass | Multi-resolution favicon fallback |
 | [agent-mark.svg](../overlay/brand/icons/agent-mark.svg) | `24x24` SVG | Monochrome two-path glyph | Canonical vector matching `packages/provider-pi/src/client.ts` |
 
 ## Built-in agent patch wiring
