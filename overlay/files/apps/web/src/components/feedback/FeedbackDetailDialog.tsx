@@ -15,7 +15,7 @@ import {
   XCircleIcon,
   ZapIcon,
 } from "lucide-react";
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type MutableRefObject } from "react";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import {
@@ -75,6 +75,11 @@ function FeedbackDetailContent({
   item,
   justSigned,
   signingOff,
+  confirmDiscard,
+  dirtyRef,
+  submittingRef,
+  onClearConfirmDiscard,
+  onForceClose,
   onItemUpdated,
   onSignoff,
   onSignoffAnimationEnd,
@@ -83,6 +88,11 @@ function FeedbackDetailContent({
   readonly item: FeedbackItem;
   readonly justSigned: boolean;
   readonly signingOff: boolean;
+  readonly confirmDiscard: boolean;
+  readonly dirtyRef: MutableRefObject<boolean>;
+  readonly submittingRef: MutableRefObject<boolean>;
+  readonly onClearConfirmDiscard: () => void;
+  readonly onForceClose: () => void;
   readonly onItemUpdated: (item: FeedbackItem) => void;
   readonly onSignoff: (item: FeedbackItem) => void;
   readonly onSignoffAnimationEnd?: () => void;
@@ -97,6 +107,21 @@ function FeedbackDetailContent({
   const [replyDraft, setReplyDraft] = useState("");
   const [submittingReply, setSubmittingReply] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
+
+  useEffect(() => {
+    dirtyRef.current = replyDraft.trim().length > 0;
+  }, [dirtyRef, replyDraft]);
+
+  useEffect(() => {
+    submittingRef.current = submittingReply;
+  }, [submittingRef, submittingReply]);
+
+  useEffect(() => {
+    return () => {
+      dirtyRef.current = false;
+      submittingRef.current = false;
+    };
+  }, [dirtyRef, submittingRef]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -124,23 +149,32 @@ function FeedbackDetailContent({
   const authorColor = item.author.avatarColor || deriveAvatarColor(item.author.displayName);
 
   const handleSendReply = async () => {
-    const trimmed = replyDraft.trim();
+    const submittedText = replyDraft;
+    const trimmed = submittedText.trim();
     if (!trimmed || submittingReply) return;
     setSubmittingReply(true);
     setReplyError(null);
+    onClearConfirmDiscard();
     try {
       const result = await replyToFeedback({ number: item.number, body: trimmed });
-      setReplyDraft("");
+      setReplyDraft((prev) => (prev === submittedText ? "" : prev));
       onItemUpdated(result.item);
     } catch (error: unknown) {
-      setReplyError(getFeedbackErrorMessage(error, "发送回复失败，请重试。"));
+      setReplyError(
+        getFeedbackErrorMessage(error, "发送回复失败，请重试。", { draftPreserved: true }),
+      );
     } finally {
       setSubmittingReply(false);
     }
   };
 
   const handleReplyKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      event.key === "Enter" &&
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229
+    ) {
       event.preventDefault();
       void handleSendReply();
     }
@@ -150,7 +184,7 @@ function FeedbackDetailContent({
     <>
       <DialogHeader className="gap-2.5 border-b border-border/60 pb-4">
         <div className="flex flex-wrap items-center gap-2 pr-8">
-          <span className="font-mono text-xs font-semibold text-muted-foreground tabular-nums">
+          <span className="xtwork-tabular font-mono text-xs font-semibold text-muted-foreground tabular-nums">
             #{item.number}
           </span>
           <span
@@ -166,13 +200,13 @@ function FeedbackDetailContent({
             {FEEDBACK_STATUS_LABELS[item.status]}
           </span>
           {item.resolvedVersion ? (
-            <span className="rounded-md border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-0.5 font-mono text-[11px] leading-none font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
+            <span className="xtwork-tabular rounded-md border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-0.5 font-mono text-[11px] leading-none font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
               {item.resolvedVersion}
             </span>
           ) : null}
         </div>
 
-        <DialogTitle className="text-base leading-snug font-semibold text-foreground">
+        <DialogTitle className="xtwork-cjk-heading text-base leading-snug font-semibold text-foreground">
           {item.title}
         </DialogTitle>
 
@@ -192,7 +226,7 @@ function FeedbackDetailContent({
               </span>
             ) : null}
           </span>
-          <span className="tabular-nums">
+          <span className="xtwork-tabular tabular-nums">
             提交于 {formatCalendarDateZh(item.createdAt)}（{formatRelativeTimeZh(item.createdAt)}）
           </span>
         </DialogDescription>
@@ -200,7 +234,7 @@ function FeedbackDetailContent({
 
       <DialogPanel className="space-y-4 py-4">
         {item.body.trim() ? (
-          <div className="rounded-xl border border-border/65 bg-card p-3.5 text-sm leading-relaxed whitespace-pre-wrap text-foreground break-words">
+          <div className="xtwork-cjk-prose rounded-xl border border-border/65 bg-card p-3.5 text-sm leading-relaxed whitespace-pre-wrap text-foreground break-words">
             {item.body}
           </div>
         ) : (
@@ -209,7 +243,7 @@ function FeedbackDetailContent({
 
         {item.images.length > 0 ? (
           <div className="space-y-2">
-            <p className="text-xs font-medium text-muted-foreground">
+            <p className="xtwork-tabular text-xs font-medium text-muted-foreground tabular-nums">
               附带截图（{item.images.length}）
             </p>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -250,12 +284,12 @@ function FeedbackDetailContent({
                 </span>
               </div>
               {item.resolvedVersion ? (
-                <span className="rounded bg-background px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                <span className="xtwork-tabular rounded bg-background px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
                   修复版本 {item.resolvedVersion}
                 </span>
               ) : null}
             </div>
-            <p className="text-xs leading-relaxed whitespace-pre-wrap text-foreground/90 break-words">
+            <p className="xtwork-cjk-prose text-xs leading-relaxed whitespace-pre-wrap text-foreground/90 break-words">
               {item.maintainerNote}
             </p>
           </div>
@@ -277,7 +311,7 @@ function FeedbackDetailContent({
               {...(onSignoffAnimationEnd ? { onAnimationEnd: onSignoffAnimationEnd } : {})}
               signoff={item.signoff}
             />
-            <p className="text-right text-[11px] text-muted-foreground tabular-nums">
+            <p className="xtwork-tabular text-right text-[11px] text-muted-foreground tabular-nums">
               由 {item.signoff.signedBy} 签收于 {formatCalendarDateZh(item.signoff.signedAt)}
             </p>
           </div>
@@ -294,7 +328,7 @@ function FeedbackDetailContent({
               </p>
             </div>
             <Button
-              className="xtwork-feedback-press border-emerald-600/35 bg-background text-emerald-700 hover:bg-emerald-500/10 dark:border-emerald-400/35 dark:text-emerald-300"
+              className="xtwork-feedback-press min-w-[5.25rem] border-emerald-600/35 bg-background text-emerald-700 hover:bg-emerald-500/10 dark:border-emerald-400/35 dark:text-emerald-300"
               data-testid={`feedback-detail-signoff-btn-${item.number}`}
               disabled={signingOff}
               onClick={() => onSignoff(item)}
@@ -303,7 +337,7 @@ function FeedbackDetailContent({
             >
               {signingOff ? (
                 <>
-                  <Loader2Icon className="size-3.5 animate-spin" />
+                  <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                   签收中...
                 </>
               ) : (
@@ -315,30 +349,33 @@ function FeedbackDetailContent({
 
         <section aria-label="回复记录" className="space-y-2.5 pt-1">
           <div className="flex items-center justify-between">
-            <h4 className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+            <h4 className="xtwork-tabular inline-flex items-center gap-1.5 text-xs font-semibold text-foreground tabular-nums">
               <MessageSquareTextIcon className="size-3.5 text-muted-foreground" />
               回复（{replies.length}）
             </h4>
             {loadingDetail ? (
               <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                <Loader2Icon className="size-3 animate-spin" />
+                <Loader2Icon className="size-3 motion-safe:animate-spin" />
                 同步中
               </span>
             ) : null}
           </div>
 
           {detailError ? (
-            <div className="flex items-center gap-2 rounded-lg border border-destructive/25 bg-destructive/8 px-3 py-2 text-xs text-destructive">
+            <div
+              className="flex items-center gap-2 rounded-lg border border-destructive/25 bg-destructive/8 px-3 py-2 text-xs text-destructive"
+              role="alert"
+            >
               <AlertCircleIcon className="size-3.5 shrink-0" />
               <span>{detailError}</span>
             </div>
           ) : null}
 
-          {!loadingDetail && replies.length === 0 ? (
+          {!loadingDetail && !detailError && replies.length === 0 ? (
             <div className="rounded-xl border border-dashed border-border/70 px-3.5 py-5 text-center text-xs text-muted-foreground">
               还没有回复，欢迎补充更多复现细节或使用体验。
             </div>
-          ) : (
+          ) : replies.length > 0 ? (
             <div className="space-y-2" data-testid="feedback-replies-list">
               {replies.map((reply) => {
                 const replyAvatar = deriveAvatarColor(reply.authorName);
@@ -369,25 +406,49 @@ function FeedbackDetailContent({
                           </span>
                         ) : null}
                       </div>
-                      <span className="text-[11px] text-muted-foreground tabular-nums">
+                      <span className="xtwork-tabular text-[11px] text-muted-foreground tabular-nums">
                         {formatRelativeTimeZh(reply.createdAt)}
                       </span>
                     </div>
-                    <p className="leading-relaxed whitespace-pre-wrap text-foreground/90 break-words">
+                    <p className="xtwork-cjk-prose leading-relaxed whitespace-pre-wrap text-foreground/90 break-words">
                       {reply.body}
                     </p>
                   </div>
                 );
               })}
             </div>
-          )}
+          ) : null}
         </section>
       </DialogPanel>
 
       <DialogFooter className="flex-col items-stretch gap-2.5 sm:flex-col">
+        {confirmDiscard ? (
+          <div
+            className="xtwork-panel-enter-top flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-400/[0.1] dark:text-amber-100"
+            data-testid="feedback-reply-discard-confirm"
+            role="alert"
+          >
+            <span>有未发送的回复内容，确定放弃并关闭吗？（再按一次 Esc 确认）</span>
+            <div className="flex items-center gap-1.5">
+              <Button onClick={onClearConfirmDiscard} size="xs" variant="outline">
+                继续编辑
+              </Button>
+              <Button onClick={onForceClose} size="xs" variant="destructive">
+                放弃并关闭
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         <Textarea
           aria-label="回复内容"
-          onChange={(event) => setReplyDraft(event.target.value)}
+          onChange={(event) => {
+            const nextValue = event.target.value;
+            setReplyDraft(nextValue);
+            if (confirmDiscard && nextValue.trim().length === 0) {
+              onClearConfirmDiscard();
+            }
+          }}
           onKeyDown={handleReplyKeyDown}
           placeholder="写下你的补充说明或回复（⌘/Ctrl + Enter 发送）..."
           rows={2}
@@ -414,7 +475,7 @@ function FeedbackDetailContent({
             ) : null}
           </div>
           <Button
-            className="xtwork-feedback-press"
+            className="xtwork-feedback-press min-w-[5.25rem]"
             data-testid="feedback-reply-submit"
             disabled={replyDraft.trim().length === 0 || submittingReply}
             onClick={() => void handleSendReply()}
@@ -422,7 +483,7 @@ function FeedbackDetailContent({
           >
             {submittingReply ? (
               <>
-                <Loader2Icon className="size-3.5 animate-spin" />
+                <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                 发送中...
               </>
             ) : (
@@ -449,22 +510,61 @@ export function FeedbackDetailDialog({
   onSignoffAnimationEnd,
   onOpenImage,
 }: FeedbackDetailDialogProps) {
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const dirtyRef = useRef(false);
+  const submittingRef = useRef(false);
+
+  const handleForceClose = () => {
+    dirtyRef.current = false;
+    setConfirmDiscard(false);
+    onOpenChange(false);
+  };
+
+  const handleDialogOpenChange = (
+    nextOpen: boolean,
+    eventDetails?: { readonly reason?: string },
+  ) => {
+    if (nextOpen) {
+      setConfirmDiscard(false);
+      onOpenChange(true);
+      return;
+    }
+    if (submittingRef.current) return;
+    if (!dirtyRef.current) {
+      setConfirmDiscard(false);
+      onOpenChange(false);
+      return;
+    }
+    if (confirmDiscard && eventDetails?.reason === "escape-key") {
+      dirtyRef.current = false;
+      setConfirmDiscard(false);
+      onOpenChange(false);
+      return;
+    }
+    setConfirmDiscard(true);
+  };
+
   return (
-    <Dialog onOpenChange={onOpenChange} open={open}>
+    <Dialog onOpenChange={handleDialogOpenChange} open={open}>
       <DialogPopup
         className="max-w-2xl"
         data-testid="feedback-detail-dialog"
       >
         {item ? (
           <FeedbackDetailContent
+            confirmDiscard={confirmDiscard}
+            dirtyRef={dirtyRef}
             item={item}
             justSigned={justSigned}
             key={item.number}
+            onClearConfirmDiscard={() => setConfirmDiscard(false)}
+            onForceClose={handleForceClose}
             onItemUpdated={onItemUpdated}
             onOpenImage={onOpenImage}
             onSignoff={onSignoff}
             {...(onSignoffAnimationEnd ? { onSignoffAnimationEnd } : {})}
             signingOff={signingOff}
+            submittingRef={submittingRef}
           />
         ) : null}
       </DialogPopup>
