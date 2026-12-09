@@ -21,6 +21,12 @@
     --danger: #d1242f;
     --radius: 10px;
     --hour-h: 52px;
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in: cubic-bezier(0.4, 0, 1, 1);
+    --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+    --dur-fast: 150ms;
+    --dur-panel: 180ms;
+    --dur-exit: 120ms;
     color: var(--ink);
     background: var(--bg);
   }
@@ -51,10 +57,11 @@
     align-items: center;
     justify-content: center;
     gap: 5px;
-    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease, transform var(--dur-fast) var(--ease-out);
     padding: 4px 8px;
     line-height: 1.2;
   }
+  button:active:not(:disabled), .press:active:not(:disabled):not([aria-disabled="true"]) { transform: scale(0.97); }
   button:hover:not(:disabled) { background: var(--hover); }
   button:disabled { opacity: 0.5; cursor: progress; }
   button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
@@ -242,8 +249,23 @@
   .filter-sub { display: flex; align-items: center; gap: 6px; }
   .filter-sub input[type="search"] { height: 27px; padding: 3px 8px; font-size: 12px; flex: 1 1 auto; }
   .filter-sub select { height: 27px; padding: 2px 6px; font-size: 12px; width: auto; max-width: 120px; flex-shrink: 0; }
-  #status { margin: 0; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
+  #status { margin: 0; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; }
   #status.error { color: var(--danger); }
+  #status .undo-btn {
+    padding: 2px 8px;
+    font-size: 11px;
+    height: 20px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+    color: var(--accent);
+    border-radius: 999px;
+  }
+  #status .undo-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  button.armed-danger {
+    border-color: var(--danger) !important;
+    background: color-mix(in srgb, var(--danger) 14%, transparent) !important;
+    color: var(--danger) !important;
+    font-weight: 550;
+  }
   .bulk-bar {
     display: flex;
     align-items: center;
@@ -261,7 +283,7 @@
     margin: 2px 8px;
     padding: 9px 11px;
     border-radius: 11px;
-    transition: background-color 120ms ease, opacity 120ms ease;
+    transition: background-color 120ms ease, opacity 120ms ease, transform var(--dur-fast) var(--ease-out);
     cursor: grab;
     position: relative;
   }
@@ -374,14 +396,58 @@
     border-color: var(--accent);
     background: var(--accent);
   }
+  @keyframes check-pop {
+    0% { transform: scale(1); }
+    40% { transform: scale(1.2); }
+    100% { transform: scale(1); }
+  }
+  .task-row.just-toggled .check-circle { animation: check-pop 240ms var(--ease-out); }
   #empty {
     margin: 24px 14px;
-    padding: 32px 16px;
+    padding: 28px 16px 24px;
     text-align: center;
     color: var(--muted);
     border: 1px dashed var(--line);
     border-radius: var(--radius);
     font-size: 12.5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .empty-icon { color: color-mix(in srgb, var(--muted) 68%, transparent); margin-bottom: 2px; }
+  .empty-icon svg { width: 26px; height: 26px; stroke-width: 1.5; }
+  .empty-title { font-size: 13.5px; font-weight: 560; color: var(--ink); }
+  .empty-hint { font-size: 12px; color: var(--muted); max-width: 240px; }
+  .empty-cta {
+    margin-top: 8px;
+    height: 28px;
+    padding: 0 12px;
+    font-size: 12px;
+    border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--line));
+    color: var(--accent);
+    border-radius: 999px;
+  }
+  .empty-cta:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .skeleton-row {
+    margin: 6px 8px;
+    padding: 12px 11px;
+    border-radius: 11px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .sk-dot { width: 22px; height: 22px; border-radius: 7px; flex-shrink: 0; }
+  .sk-lines { flex: 1 1 auto; display: grid; gap: 7px; }
+  .sk-line { height: 9px; border-radius: 999px; }
+  .sk-dot, .sk-line {
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
+    animation: sk-pulse 1.15s var(--ease-in-out) infinite;
+  }
+  .sk-line.short { width: 42%; }
+  @keyframes sk-pulse {
+    0%, 100% { opacity: 0.55; }
+    50% { opacity: 1; }
   }
   .week-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
   .nav-group { display: inline-flex; align-items: center; gap: 2px; }
@@ -441,9 +507,13 @@
     display: flex;
     gap: 2px;
     opacity: 0;
+    pointer-events: none;
     transition: opacity 120ms ease;
   }
-  .day-hdr:hover .day-hdr-actions, .day-hdr:focus-within .day-hdr-actions { opacity: 1; }
+  .day-hdr:hover .day-hdr-actions, .day-hdr:focus-within .day-hdr-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
   .day-hdr-actions button { width: 22px; height: 22px; padding: 0; color: var(--muted); }
   .queue-list {
     flex: 1 1 auto;
@@ -453,7 +523,30 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+    position: relative;
   }
+  ul#items { position: relative; }
+  .drop-indicator {
+    position: absolute;
+    left: 7px;
+    right: 7px;
+    height: 2px;
+    border-radius: 999px;
+    background: var(--accent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+    z-index: 30;
+    pointer-events: none;
+    animation: drop-line-in var(--dur-fast) var(--ease-out) both;
+  }
+  ul#items .drop-indicator { left: 12px; right: 12px; }
+  @keyframes drop-line-in {
+    from { transform: scaleX(0); opacity: 0.4; }
+    to { transform: scaleX(1); opacity: 1; }
+  }
+  .entry-card.drop-yield-up, .task-row.drop-yield-up { transform: translateY(-3px); }
+  .entry-card.drop-yield-down, .task-row.drop-yield-down { transform: translateY(3px); }
+  .entry-card.dragging.drop-yield-up, .entry-card.dragging.drop-yield-down,
+  .task-row.dragging.drop-yield-up, .task-row.dragging.drop-yield-down { transform: none; }
   .queue-empty-hint {
     margin: auto 0;
     padding: 18px 8px;
@@ -466,7 +559,7 @@
     border-radius: 8px;
     padding: 7px 9px 7px 13px;
     cursor: grab;
-    transition: opacity 120ms ease, filter 120ms ease;
+    transition: opacity 120ms ease, filter 120ms ease, transform var(--dur-fast) var(--ease-out);
     background: color-mix(in srgb, var(--tint, var(--muted)) 13%, var(--bg));
     user-select: none;
   }
@@ -632,6 +725,20 @@
     opacity: 1;
     pointer-events: auto;
   }
+  @keyframes popover-in {
+    from {
+      opacity: 0;
+      transform: translateY(var(--pop-shift, 5px)) scale(0.965);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+  @keyframes fade-in-only {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
   .popover-menu {
     position: fixed;
     z-index: 90;
@@ -645,6 +752,8 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    transform-origin: var(--pop-origin, center top);
+    animation: popover-in var(--dur-fast) var(--ease-out) both;
   }
   .popover-menu button {
     width: 100%;
@@ -656,6 +765,20 @@
   .popover-sep { height: 1px; background: var(--line); margin: 4px 2px; }
   .popover-label { padding: 4px 8px 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
   .popover-row { padding: 4px 6px; display: grid; gap: 5px; }
+  @keyframes modal-backdrop-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes modal-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.975);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
   .modal-backdrop {
     position: fixed;
     inset: 0;
@@ -665,6 +788,7 @@
     align-items: center;
     justify-content: center;
     padding: 16px;
+    animation: modal-backdrop-in var(--dur-fast) var(--ease-out) both;
   }
   .modal-card {
     width: min(560px, 100%);
@@ -676,6 +800,8 @@
     background: var(--bg);
     box-shadow: 0 20px 50px color-mix(in srgb, #000 28%, transparent);
     overflow: hidden;
+    transform-origin: center bottom;
+    animation: modal-in var(--dur-panel) var(--ease-out) both;
   }
   .modal-hdr {
     display: flex;
@@ -726,6 +852,21 @@
     .pane-week .pane-header { padding: 0 6px; gap: 4px; }
     .pane-week .segmented button { padding: 3px 6.5px; font-size: 11.5px; }
     .week-month { font-size: 12px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    button, .task-row, .entry-card, .popover-menu, .h-handle-pill {
+      transition-duration: 0.01ms !important;
+    }
+    button:active:not(:disabled), .press:active:not(:disabled):not([aria-disabled="true"]) {
+      transform: none;
+    }
+    .popover-menu, .modal-card { animation-name: fade-in-only; animation-duration: 110ms; }
+    .modal-backdrop { animation-duration: 100ms; }
+    .drop-yield-up, .drop-yield-down, .entry-card.drop-yield-up, .entry-card.drop-yield-down,
+    .task-row.drop-yield-up, .task-row.drop-yield-down { transform: none !important; }
+    .sk-dot, .sk-line { animation: none; }
+    .drop-indicator { animation: none; }
+    .task-row.just-toggled .check-circle { animation: none; }
   }
 </style>
 <body>
@@ -1018,8 +1159,19 @@
     inlineEditId: null,
     detailTaskId: null,
     detailTab: "info",
-    detailDeleteArmed: false,
+    detailInitialSnapshot: "",
+    detailDiscardArmed: false,
+    detailDiscardTimer: 0,
+    timeInitialSnapshot: "",
+    timeDiscardArmed: false,
+    timeDiscardTimer: 0,
     timeEntryId: null,
+    modalRestoreFocus: null,
+    undoState: null,
+    statusText: "正在读取待办…",
+    statusError: false,
+    initialLoadDone: false,
+    initialLoading: true,
     stackedHeightPct: 38,
     weekCollapsed: false,
     lastNarrowBucket: "",
@@ -1028,6 +1180,8 @@
     busy: false,
     pendingRefresh: false,
   };
+
+  let skeletonTimer = 0;
 
   let nextRpcId = 0;
   const pendingRpc = new Map();
@@ -1117,6 +1271,49 @@
     return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
   }
 
+  function translateError(error) {
+    const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+    const msg = raw.trim();
+    const lower = msg.toLowerCase();
+    if (!msg) return "操作失败，请稍后重试。";
+    if (/^todo not found/.test(lower)) return "该待办不存在或已被删除，列表已刷新。";
+    if (/^schedule entry not found/.test(lower)) return "该日程排期不存在或已被移除。";
+    if (/item limit has been reached/.test(lower)) return "待办数量已达上限，请先清理后再添加。";
+    if (/schedule entry limit/.test(lower) || /entry limit has been reached/.test(lower)) return "排期数量已达上限，请先清理已完成排期。";
+    if (/time requires due/.test(lower)) return "设置时间需要先填写截止日期。";
+    if (/title must contain/.test(lower)) return "标题需要 1–200 个字符。";
+    if (/failed to fetch|networkerror|load failed|err_connection|econnrefused/.test(lower)) return "连接暂时中断，请检查本地服务状态后重试。";
+    if (/timed?\s*out/.test(lower) && !/[一-鿿]/.test(msg)) return "请求响应超时，请稍后重试。";
+    if (/^[一-鿿]/.test(msg)) return msg;
+    return `操作失败：${msg}`;
+  }
+
+  function disarmButton(btn) {
+    if (btn.dataset.armed !== "1") return;
+    btn.dataset.armed = "";
+    btn.classList.remove("armed-danger");
+    btn.innerHTML = btn.dataset.originalHtml || btn.innerHTML;
+    const timer = Number(btn.dataset.armTimer || 0);
+    if (timer) clearTimeout(timer);
+    btn.dataset.armTimer = "";
+  }
+
+  function armButton(btn, armedLabel, timeoutMs = 1800) {
+    if (btn.dataset.armed === "1") {
+      disarmButton(btn);
+      return false;
+    }
+    btn.dataset.armed = "1";
+    btn.dataset.originalHtml = btn.innerHTML;
+    btn.classList.add("armed-danger");
+    btn.textContent = armedLabel;
+    const timer = setTimeout(() => {
+      disarmButton(btn);
+    }, timeoutMs);
+    btn.dataset.armTimer = String(timer);
+    return true;
+  }
+
   function applyHostTokens(theme, tokens) {
     if (theme === "dark" || theme === "light") {
       document.documentElement.dataset.theme = theme;
@@ -1165,7 +1362,7 @@
         setStatus("已引用到当前对话");
       })
       .catch((error) => {
-        setStatus(error instanceof Error ? error.message : "引用失败", true);
+        setStatus(translateError(error), true);
       });
   }
 
@@ -1192,7 +1389,7 @@
         setStatus("已打开领航员派发窗口");
       })
       .catch((error) => {
-        setStatus(error instanceof Error ? error.message : "派发失败", true);
+        setStatus(translateError(error), true);
       });
   }
 
@@ -1262,9 +1459,106 @@
     void runAction(() => loadSnapshot());
   }
 
+  function renderStatus() {
+    if (state.undoState) {
+      const undo = state.undoState;
+      statusEl.replaceChildren();
+      const label = document.createElement("span");
+      label.textContent = "已删除待办";
+      const undoBtn = document.createElement("button");
+      undoBtn.type = "button";
+      undoBtn.className = "undo-btn";
+      undoBtn.textContent = "撤销";
+      undoBtn.title = undo.entriesCount > 0 ? `恢复任务及 ${undo.entriesCount} 条排期` : "恢复刚删除的任务";
+      undoBtn.addEventListener("click", () => {
+        void undoDelete();
+      });
+      statusEl.append(label, undoBtn);
+      return;
+    }
+    statusEl.replaceChildren(state.statusText || "");
+  }
+
   function setStatus(text, isError = false) {
-    statusEl.textContent = text;
+    state.statusText = text;
+    state.statusError = isError;
     statusEl.classList.toggle("error", isError);
+    renderStatus();
+  }
+
+  function clearUndo() {
+    if (!state.undoState) return;
+    clearTimeout(state.undoState.timer);
+    state.undoState = null;
+    renderStatus();
+  }
+
+  function offerUndo(task, entries) {
+    clearUndo();
+    const snapshot = {
+      title: task.title,
+      notes: task.notes || "",
+      group: task.group || "",
+      kind: task.kind || "task",
+      due: task.due || "",
+      time: task.time || "",
+      duration: task.duration || 0,
+      priority: task.priority || "none",
+      reminderAt: task.reminderAt || "",
+    };
+    state.undoState = {
+      snapshot,
+      wasDone: Boolean(task.done),
+      wasArchived: Boolean(task.archived),
+      entries: entries.map((entry) => ({
+        date: entry.date,
+        startTime: entry.startTime || "",
+        duration: entry.duration || 30,
+        status: entry.status === "done" || entry.status === "skipped" ? entry.status : "open",
+      })),
+      entriesCount: entries.length,
+      timer: setTimeout(() => {
+        state.undoState = null;
+        renderStatus();
+      }, 5000),
+    };
+    renderStatus();
+  }
+
+  async function undoDelete() {
+    const undo = state.undoState;
+    if (!undo) return;
+    clearTimeout(undo.timer);
+    state.undoState = null;
+    renderStatus();
+    await runAction(async () => {
+      const created = await call("create", undo.snapshot);
+      if (created && created.id) {
+        if (undo.wasDone) {
+          try {
+            await call("complete", { id: created.id, done: true });
+          } catch {}
+        }
+        if (undo.wasArchived) {
+          try {
+            await call("archive", { id: created.id, archived: true });
+          } catch {}
+        }
+        for (const entry of undo.entries) {
+          try {
+            await call("entryCreate", {
+              taskId: created.id,
+              date: entry.date,
+              startTime: entry.startTime,
+              duration: Math.max(5, entry.duration || 30),
+              status: entry.status,
+            });
+          } catch {}
+        }
+      }
+      await loadSnapshot();
+      setStatus("已恢复删除的待办");
+    });
   }
 
   let actionChain = Promise.resolve();
@@ -1276,7 +1570,7 @@
     const next = actionChain
       .then(() => fn())
       .catch((error) => {
-        setStatus(error instanceof Error ? error.message : "操作失败", true);
+        setStatus(translateError(error), true);
       })
       .finally(() => {
         activeActions -= 1;
@@ -1298,20 +1592,47 @@
     flushPendingRefresh();
   }
 
-  function openPopoverAt(x, y, buildContent) {
+  function openPopoverAt(x, y, buildContent, placement = {}) {
     popoverLayer.replaceChildren();
+    popoverLayer.style.removeProperty("--pop-origin");
+    popoverLayer.style.removeProperty("--pop-shift");
     buildContent(popoverLayer);
     popoverLayer.hidden = false;
     const rect = popoverLayer.getBoundingClientRect();
     const left = Math.max(8, Math.min(window.innerWidth - rect.width - 8, x));
-    const top = Math.max(8, Math.min(window.innerHeight - rect.height - 8, y));
+    let top = Math.max(8, Math.min(window.innerHeight - rect.height - 8, y));
+    let below = top !== y;
+    if (placement.preferBelow && typeof placement.triggerTop === "number") {
+      const spaceBelow = window.innerHeight - y;
+      const spaceAbove = typeof placement.triggerTop === "number" ? placement.triggerTop : y;
+      if (rect.height + 12 > spaceBelow && spaceAbove > spaceBelow) {
+        const upTop = Math.max(8, placement.triggerTop - rect.height - 4);
+        if (upTop + rect.height <= y + 2) {
+          top = upTop;
+          below = false;
+        } else {
+          below = true;
+        }
+      } else {
+        below = true;
+      }
+    }
     popoverLayer.style.left = `${left}px`;
     popoverLayer.style.top = `${top}px`;
+    const originX = Math.max(16, Math.min(rect.width - 16, x - left));
+    popoverLayer.style.setProperty("--pop-origin", `${originX}px ${below ? "top" : "bottom"}`);
+    popoverLayer.style.setProperty("--pop-shift", below ? "5px" : "-5px");
+    popoverLayer.style.animation = "none";
+    void popoverLayer.offsetWidth;
+    popoverLayer.style.animation = "";
   }
 
   function openPopoverBelow(element, buildContent) {
     const rect = element.getBoundingClientRect();
-    openPopoverAt(rect.left, rect.bottom + 4, buildContent);
+    openPopoverAt(rect.left, rect.bottom + 4, buildContent, {
+      preferBelow: true,
+      triggerTop: rect.top,
+    });
   }
 
   function updateLayoutClasses() {
@@ -1536,19 +1857,137 @@
       const sep2 = document.createElement("div");
       sep2.className = "popover-sep";
       menu.append(sep2);
-      addItem(
-        "删除",
-        () =>
-          runAction(async () => {
-            await call("delete", { id: task.id });
-            await loadSnapshot();
-          }),
-        "danger",
-      );
+      const deleteBtn = document.createElement("button");
+      deleteBtn.type = "button";
+      deleteBtn.className = "danger";
+      deleteBtn.textContent = "删除";
+      deleteBtn.addEventListener("click", () => {
+        if (armButton(deleteBtn, "确认删除？")) return;
+        closePopover();
+        void runAction(async () => {
+          const entries = state.entries.filter((entry) => entry.taskId === task.id && !entry.derived);
+          await call("delete", { id: task.id });
+          await loadSnapshot();
+          offerUndo(task, entries);
+        });
+      });
+      menu.append(deleteBtn);
     });
   }
 
+  function applyRowDoneState(li, item) {
+    li.classList.toggle("done", Boolean(item.done));
+    const checkBtn = li.querySelector(".check-circle");
+    if (checkBtn) {
+      checkBtn.classList.toggle("done", Boolean(item.done));
+      checkBtn.innerHTML = item.done ? ICONS.check : ICONS.circleCheck;
+      const label = item.done ? "重新打开" : "标记完成";
+      checkBtn.setAttribute("aria-label", label);
+      checkBtn.title = label;
+    }
+  }
+
+  function toggleTaskDone(item) {
+    const li = itemsEl.querySelector(`[data-task-id="${item.id}"]`);
+    item.done = !item.done;
+    if (li) {
+      applyRowDoneState(li, item);
+      li.classList.remove("just-toggled");
+      void li.offsetWidth;
+      li.classList.add("just-toggled");
+    }
+    void runAction(async () => {
+      try {
+        await call("complete", { id: item.id, done: item.done });
+        await loadSnapshot();
+      } catch (error) {
+        item.done = !item.done;
+        const rollbackLi = itemsEl.querySelector(`[data-task-id="${item.id}"]`);
+        if (rollbackLi) applyRowDoneState(rollbackLi, item);
+        throw error;
+      }
+    });
+  }
+
+  function renderEmptyState(visible, label) {
+    emptyEl.replaceChildren();
+    const icon = document.createElement("span");
+    icon.className = "empty-icon";
+    icon.innerHTML = state.searchQuery.trim()
+      ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>'
+      : ICONS.inbox;
+    const title = document.createElement("div");
+    title.className = "empty-title";
+    const hint = document.createElement("div");
+    hint.className = "empty-hint";
+    const query = state.searchQuery.trim();
+    if (query) {
+      title.textContent = `没有匹配「${query}」的${label}`;
+      hint.textContent = "换个关键词试试，或清除搜索查看全部。";
+    } else if (state.activeFilter === "done") {
+      title.textContent = `还没有已完成的${label}`;
+      hint.textContent = "完成一条任务后会出现在这里。";
+    } else if (state.activeFilter === "archived") {
+      title.textContent = `暂无已归档的${label}`;
+      hint.textContent = "归档的任务会安静地躺在这里。";
+    } else {
+      title.textContent = `当前筛选下暂无${label}`;
+      hint.textContent = "在上方输入框直接输入，按 Enter 快速创建。";
+    }
+    emptyEl.append(icon, title, hint);
+    if (query) {
+      const cta = document.createElement("button");
+      cta.type = "button";
+      cta.className = "empty-cta";
+      cta.textContent = "清除搜索";
+      cta.addEventListener("click", () => {
+        searchInput.value = "";
+        state.searchQuery = "";
+        renderTaskList();
+      });
+      emptyEl.append(cta);
+    } else if (state.activeFilter !== "done" && state.activeFilter !== "archived") {
+      const cta = document.createElement("button");
+      cta.type = "button";
+      cta.className = "empty-cta";
+      cta.textContent = `新建${label}`;
+      cta.addEventListener("click", () => {
+        newTitle.focus();
+      });
+      emptyEl.append(cta);
+    }
+  }
+
+  function renderSkeletonRows() {
+    itemsEl.replaceChildren(
+      ...[0, 1, 2].map(() => {
+        const row = document.createElement("div");
+        row.className = "skeleton-row";
+        row.setAttribute("aria-hidden", "true");
+        const dot = document.createElement("span");
+        dot.className = "sk-dot";
+        const lines = document.createElement("div");
+        lines.className = "sk-lines";
+        const l1 = document.createElement("span");
+        l1.className = "sk-line";
+        const l2 = document.createElement("span");
+        l2.className = "sk-line short";
+        lines.append(l1, l2);
+        row.append(dot, lines);
+        return row;
+      }),
+    );
+    emptyEl.hidden = true;
+  }
+
+  function clearSkeletonRows() {
+    if (!itemsEl.querySelector(".skeleton-row")) return;
+    itemsEl.replaceChildren();
+  }
+
   function renderTaskList() {
+    const listScroll = document.querySelector(".list-scroll");
+    const savedListScrollTop = listScroll ? listScroll.scrollTop : 0;
     const visible = filteredTasks();
     bulkBar.hidden = !state.selectMode;
     bulkCount.textContent = `已选 ${state.selectedIds.size} 项`;
@@ -1573,6 +2012,7 @@
           li.classList.remove("dragging");
           state.dragPayload = null;
           document.querySelectorAll(".drop-over").forEach((el) => el.classList.remove("drop-over"));
+          clearDropIndicators();
         });
         li.addEventListener("contextmenu", (event) => {
           event.preventDefault();
@@ -1686,12 +2126,7 @@
         checkBtn.setAttribute("aria-label", item.done ? "重新打开" : "标记完成");
         checkBtn.title = item.done ? "重新打开" : "标记完成";
         checkBtn.innerHTML = item.done ? ICONS.check : ICONS.circleCheck;
-        checkBtn.addEventListener("click", () =>
-          runAction(async () => {
-            await call("complete", { id: item.id, done: !item.done });
-            await loadSnapshot();
-          }),
-        );
+        checkBtn.addEventListener("click", () => toggleTaskDone(item));
         chips.append(checkBtn);
 
         const archiveBtn = document.createElement("button");
@@ -1825,18 +2260,17 @@
       }),
     );
 
-    emptyEl.hidden = visible.length !== 0;
-    if (!visible.length) {
-      const label = state.activeKind === "routine" ? "习惯" : "待办";
-      emptyEl.textContent =
-        state.activeFilter === "done"
-          ? `还没有已完成的${label}`
-          : state.activeFilter === "archived"
-            ? `暂无已归档的${label}`
-            : `当前筛选下暂无${label}，在上方输入即可快速创建`;
+    emptyEl.hidden = visible.length !== 0 || state.initialLoading;
+    const label = state.activeKind === "routine" ? "习惯" : "待办";
+    if (!visible.length && !state.initialLoading) {
+      renderEmptyState(visible, label);
     }
-    const kindText = state.activeKind === "routine" ? "习惯" : "待办";
-    setStatus(visible.length ? `${visible.length} 项${kindText}` : `0 项${kindText}`);
+    if (!state.undoState) {
+      setStatus(visible.length ? `${visible.length} 项${label}` : `0 项${label}`);
+    }
+    if (listScroll && savedListScrollTop > 0) {
+      listScroll.scrollTop = savedListScrollTop;
+    }
   }
 
   function toggleSelectTask(taskId) {
@@ -1912,15 +2346,19 @@
         const sep2 = document.createElement("div");
         sep2.className = "popover-sep";
         menu.append(sep2);
-        addItem(
-          "移出日程排期",
-          () =>
-            runAction(async () => {
-              await call("entryDelete", { id: entry.id });
-              await loadSnapshot();
-            }),
-          "danger",
-        );
+        const deleteBtn = document.createElement("button");
+        deleteBtn.type = "button";
+        deleteBtn.className = "danger";
+        deleteBtn.textContent = "移出日程排期";
+        deleteBtn.addEventListener("click", () => {
+          if (armButton(deleteBtn, "确认移出？")) return;
+          closePopover();
+          void runAction(async () => {
+            await call("entryDelete", { id: entry.id });
+            await loadSnapshot();
+          });
+        });
+        menu.append(deleteBtn);
       }
     });
   }
@@ -1950,6 +2388,7 @@
       card.classList.remove("dragging");
       state.dragPayload = null;
       document.querySelectorAll(".drop-over").forEach((el) => el.classList.remove("drop-over"));
+      clearDropIndicators();
     });
     card.addEventListener("click", () => openDetailModal(task.id, "info"));
     card.addEventListener("contextmenu", (event) => {
@@ -2073,6 +2512,12 @@
         clearDoneBtn.className = "danger";
         clearDoneBtn.textContent = "清空当日已完成排期";
         clearDoneBtn.addEventListener("click", () => {
+          const doneCount = dayEntries.filter((e) => !e.derived && e.status !== "open").length;
+          if (doneCount === 0) {
+            closePopover();
+            return;
+          }
+          if (armButton(clearDoneBtn, `确认清空 ${doneCount} 条？`)) return;
           closePopover();
           void runAction(async () => {
             const doneIds = dayEntries.filter((e) => !e.derived && e.status !== "open").map((e) => e.id);
@@ -2188,42 +2633,140 @@
     return positioned;
   }
 
+  function clearDropIndicatorsIn(container) {
+    container.querySelectorAll(".drop-indicator").forEach((el) => el.remove());
+    container.querySelectorAll(".drop-yield-up, .drop-yield-down").forEach((el) => {
+      el.classList.remove("drop-yield-up", "drop-yield-down");
+    });
+  }
+
+  function clearDropIndicators() {
+    document.querySelectorAll(".drop-indicator").forEach((el) => el.remove());
+    document.querySelectorAll(".drop-yield-up, .drop-yield-down").forEach((el) => {
+      el.classList.remove("drop-yield-up", "drop-yield-down");
+    });
+  }
+
+  function insertionIndexForY(container, selector, clientY) {
+    const children = Array.from(container.querySelectorAll(selector)).filter(
+      (el) => !el.classList.contains("dragging"),
+    );
+    for (let i = 0; i < children.length; i += 1) {
+      const rect = children[i].getBoundingClientRect();
+      if (clientY < rect.top + rect.height / 2) return i;
+    }
+    return children.length;
+  }
+
+  function showDropIndicator(container, selector, clientY) {
+    const children = Array.from(container.querySelectorAll(selector)).filter(
+      (el) => !el.classList.contains("dragging"),
+    );
+    const index = insertionIndexForY(container, selector, clientY);
+    let indicator = container.querySelector(".drop-indicator");
+    if (!indicator) {
+      indicator = document.createElement("div");
+      indicator.className = "drop-indicator";
+      container.append(indicator);
+    }
+    const containerRect = container.getBoundingClientRect();
+    const scrollOffset = container.scrollTop || 0;
+    let top;
+    if (children.length === 0) {
+      top = scrollOffset + 6;
+    } else if (index >= children.length) {
+      const last = children[children.length - 1].getBoundingClientRect();
+      top = last.bottom - containerRect.top + scrollOffset + 2;
+    } else {
+      const target = children[index].getBoundingClientRect();
+      top = target.top - containerRect.top + scrollOffset - 3;
+    }
+    indicator.style.top = `${Math.max(2, top)}px`;
+    children.forEach((el, i) => {
+      const before = index > 0 && i === index - 1;
+      const after = i === index;
+      el.classList.toggle("drop-yield-up", before && children.length > 1);
+      el.classList.toggle("drop-yield-down", after && children.length > 1);
+    });
+    return index;
+  }
+
+  function updateFiltersMask() {
+    const el = document.querySelector(".filters");
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    const start = maxScroll > 2 && el.scrollLeft > 2;
+    const end = maxScroll > 2 && el.scrollLeft < maxScroll - 2;
+    let mask = "";
+    if (start && end) {
+      mask = "linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%)";
+    } else if (start) {
+      mask = "linear-gradient(to right, transparent 0, #000 16px, #000 100%)";
+    } else if (end) {
+      mask = "linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%)";
+    }
+    el.style.webkitMaskImage = mask;
+    el.style.maskImage = mask;
+  }
+
   function renderQueueView(dates, taskMap) {
     const grid = document.createElement("div");
     grid.className = "queue-grid";
+    const prevColumnScroll = new Map();
+    weekBodyEl.querySelectorAll(".queue-list").forEach((el) => {
+      const col = el.closest(".queue-col");
+      if (col && col.dataset.date) prevColumnScroll.set(col.dataset.date, el.scrollTop);
+    });
     for (const dateStr of dates) {
       const dayEntries = entriesForDate(dateStr, taskMap);
       const col = document.createElement("div");
       col.className = `queue-col${dateStr === state.today ? " is-today" : ""}`;
       col.dataset.date = dateStr;
 
+      const list = document.createElement("div");
+      list.className = "queue-list";
       col.addEventListener("dragover", (event) => {
         if (!state.dragPayload) return;
         event.preventDefault();
         col.classList.add("drop-over");
+        showDropIndicator(list, ".entry-card", event.clientY);
       });
       col.addEventListener("dragleave", (event) => {
-        if (!col.contains(event.relatedTarget)) col.classList.remove("drop-over");
+        if (!col.contains(event.relatedTarget)) {
+          col.classList.remove("drop-over");
+          clearDropIndicatorsIn(list);
+        }
       });
       col.addEventListener("drop", (event) => {
         event.preventDefault();
         col.classList.remove("drop-over");
+        const index = insertionIndexForY(list, ".entry-card", event.clientY);
+        clearDropIndicators();
         const payload = state.dragPayload;
         state.dragPayload = null;
         if (!payload) return;
+        const ordered = dayEntries
+          .filter((entry) => !(payload.type === "entry" && entry.id === payload.entryId))
+          .sort((a, b) => (a.order ?? 9999) - (b.order ?? 9999));
+        const before = ordered[index - 1];
+        const after = ordered[index];
+        const beforeOrder = before ? (before.order ?? 0) : 0;
+        const orderValue = after
+          ? beforeOrder + ((after.order ?? beforeOrder + 2) - beforeOrder) / 2
+          : beforeOrder + 1;
         void runAction(async () => {
           if (payload.type === "task") {
-            await call("entryCreate", { taskId: payload.taskId, date: dateStr });
-          } else if (payload.type === "entry" && payload.fromDate !== dateStr) {
-            await call("entryUpdate", { id: payload.entryId, date: dateStr });
+            await call("entryCreate", { taskId: payload.taskId, date: dateStr, order: orderValue });
+          } else if (payload.type === "entry") {
+            const patch = { id: payload.entryId, order: orderValue };
+            if (payload.fromDate !== dateStr) patch.date = dateStr;
+            await call("entryUpdate", patch);
           }
           await loadSnapshot();
         });
       });
 
       col.append(makeDayHeader(dateStr, dayEntries, taskMap));
-      const list = document.createElement("div");
-      list.className = "queue-list";
       if (!dayEntries.length) {
         const hint = document.createElement("div");
         hint.className = "queue-empty-hint";
@@ -2240,9 +2783,18 @@
       grid.append(col);
     }
     weekBodyEl.replaceChildren(grid);
+    weekBodyEl.querySelectorAll(".queue-list").forEach((el) => {
+      const col = el.closest(".queue-col");
+      if (!col || !col.dataset.date) return;
+      const saved = prevColumnScroll.get(col.dataset.date);
+      if (typeof saved === "number" && saved > 0) el.scrollTop = saved;
+    });
   }
 
   function renderCalendarView(dates, taskMap) {
+    const prevScroll = weekBodyEl.querySelector(".cal-scroll");
+    const savedScrollTop = prevScroll ? prevScroll.scrollTop : 0;
+    const savedScrollLeft = prevScroll ? prevScroll.scrollLeft : 0;
     const wrap = document.createElement("div");
     wrap.className = "cal-wrap";
 
@@ -2405,7 +2957,12 @@
     wrap.append(headRow, scroll);
     weekBodyEl.replaceChildren(wrap);
 
-    if (!state.calScrolledOnce) {
+    const restored = savedScrollTop > 0 || savedScrollLeft > 0;
+    if (restored) {
+      scroll.scrollTop = savedScrollTop;
+      scroll.scrollLeft = savedScrollLeft;
+    }
+    if (!restored && !state.calScrolledOnce) {
       state.calScrolledOnce = true;
       const targetHour = Math.max(6, Math.min(18, now.getHours() - 1));
       scroll.scrollTop = targetHour * HOUR_HEIGHT;
@@ -2467,9 +3024,12 @@
   function openDetailModal(taskId, tab = "info") {
     const task = state.items.find((item) => item.id === taskId);
     if (!task) return;
+    if (detailModal.hidden) {
+      state.modalRestoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     state.detailTaskId = task.id;
     state.detailTab = tab;
-    state.detailDeleteArmed = false;
+    disarmButton(detailDeleteBtn);
     detailDeleteBtn.textContent = "删除";
     detailArchiveBtn.textContent = task.archived ? "恢复" : "归档";
     document.querySelector("#edit-title").value = task.title;
@@ -2491,8 +3051,74 @@
     );
     switchDetailTab(tab);
     renderDetailEntries();
+    state.detailDiscardArmed = false;
+    if (state.detailDiscardTimer) {
+      clearTimeout(state.detailDiscardTimer);
+      state.detailDiscardTimer = 0;
+    }
     detailModal.hidden = false;
+    state.detailInitialSnapshot = readDetailFields();
     if (tab === "info") document.querySelector("#edit-title").focus();
+  }
+
+  function readDetailFields() {
+    return JSON.stringify([
+      document.querySelector("#edit-title").value,
+      document.querySelector("#edit-kind").value,
+      document.querySelector("#edit-group").value,
+      document.querySelector("#edit-priority").value,
+      document.querySelector("#edit-due").value,
+      document.querySelector("#edit-time").value,
+      document.querySelector("#edit-duration").value,
+      document.querySelector("#edit-reminder").value,
+      document.querySelector("#edit-notes").value,
+    ]);
+  }
+
+  function detailIsDirty() {
+    return state.detailInitialSnapshot !== "" && readDetailFields() !== state.detailInitialSnapshot;
+  }
+
+  function restoreModalFocus() {
+    const target = state.modalRestoreFocus;
+    state.modalRestoreFocus = null;
+    if (target && target.isConnected && detailModal.hidden && timeModal.hidden) {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {}
+    }
+  }
+
+  function requestCloseDetailModal() {
+    if (!detailIsDirty()) {
+      closeDetailModal();
+      return;
+    }
+    if (state.detailDiscardArmed) {
+      closeDetailModal();
+      return;
+    }
+    state.detailDiscardArmed = true;
+    const cancelBtn = document.querySelector("#detail-cancel");
+    cancelBtn.textContent = "确认丢弃修改？";
+    cancelBtn.classList.add("armed-danger");
+    state.detailDiscardTimer = setTimeout(() => {
+      state.detailDiscardArmed = false;
+      state.detailDiscardTimer = 0;
+      cancelBtn.textContent = "取消";
+      cancelBtn.classList.remove("armed-danger");
+    }, 1800);
+  }
+
+  function resetDetailDiscard() {
+    state.detailDiscardArmed = false;
+    if (state.detailDiscardTimer) {
+      clearTimeout(state.detailDiscardTimer);
+      state.detailDiscardTimer = 0;
+    }
+    const cancelBtn = document.querySelector("#detail-cancel");
+    cancelBtn.textContent = "取消";
+    cancelBtn.classList.remove("armed-danger");
   }
 
   function switchDetailTab(tab) {
@@ -2564,11 +3190,38 @@
 
   function closeDetailModal() {
     state.detailTaskId = null;
-    state.detailDeleteArmed = false;
+    state.detailInitialSnapshot = "";
+    disarmButton(detailDeleteBtn);
+    detailDeleteBtn.textContent = "删除";
+    resetDetailDiscard();
     detailModal.hidden = true;
+    restoreModalFocus();
+  }
+
+  function syncDurationPresets() {
+    const durInput = document.querySelector("#tm-dur");
+    const current = Number(durInput.value);
+    document.querySelectorAll("#tm-presets button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.mins) === current));
+    });
+  }
+
+  function readTimeFields() {
+    return JSON.stringify([
+      document.querySelector("#tm-date").value,
+      document.querySelector("#tm-start").value,
+      document.querySelector("#tm-dur").value,
+    ]);
+  }
+
+  function timeIsDirty() {
+    return state.timeInitialSnapshot !== "" && readTimeFields() !== state.timeInitialSnapshot;
   }
 
   function openTimeModal(entry, task) {
+    if (timeModal.hidden && detailModal.hidden) {
+      state.modalRestoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     state.timeEntryId = entry.derived ? `new:${task.id}` : entry.id;
     document.querySelector("#tm-date").value = entry.date;
     document.querySelector("#tm-start").value = entry.startTime || "";
@@ -2580,22 +3233,59 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.textContent = formatDurationLabel(mins);
+        btn.dataset.mins = String(mins);
         btn.setAttribute("aria-pressed", String(Number(durInput.value) === mins));
         btn.addEventListener("click", () => {
           durInput.value = String(mins);
-          presetsEl.querySelectorAll("button").forEach((b) =>
-            b.setAttribute("aria-pressed", String(b === btn)),
-          );
+          syncDurationPresets();
         });
         return btn;
       }),
     );
+    state.timeDiscardArmed = false;
+    if (state.timeDiscardTimer) {
+      clearTimeout(state.timeDiscardTimer);
+      state.timeDiscardTimer = 0;
+    }
     timeModal.hidden = false;
+    state.timeInitialSnapshot = readTimeFields();
+    document.querySelector("#tm-date").focus();
+  }
+
+  function resetTimeDiscard() {
+    state.timeDiscardArmed = false;
+    if (state.timeDiscardTimer) {
+      clearTimeout(state.timeDiscardTimer);
+      state.timeDiscardTimer = 0;
+    }
+    const cancelBtn = document.querySelector("#tm-cancel");
+    cancelBtn.textContent = "取消";
+    cancelBtn.classList.remove("armed-danger");
+  }
+
+  function requestCloseTimeModal() {
+    if (!timeIsDirty() || state.timeDiscardArmed) {
+      closeTimeModal();
+      return;
+    }
+    state.timeDiscardArmed = true;
+    const cancelBtn = document.querySelector("#tm-cancel");
+    cancelBtn.textContent = "确认丢弃修改？";
+    cancelBtn.classList.add("armed-danger");
+    state.timeDiscardTimer = setTimeout(() => {
+      state.timeDiscardArmed = false;
+      state.timeDiscardTimer = 0;
+      cancelBtn.textContent = "取消";
+      cancelBtn.classList.remove("armed-danger");
+    }, 1800);
   }
 
   function closeTimeModal() {
     state.timeEntryId = null;
+    state.timeInitialSnapshot = "";
+    resetTimeDiscard();
     timeModal.hidden = true;
+    restoreModalFocus();
   }
 
   document.querySelectorAll("[data-kind]").forEach((btn) => {
@@ -2640,6 +3330,45 @@
   groupFilter.addEventListener("change", () => {
     state.selectedGroup = groupFilter.value;
     renderTaskList();
+  });
+
+  function listReorderEnabled() {
+    return (
+      state.activeFilter === "all" &&
+      !state.searchQuery.trim() &&
+      !state.selectedGroup &&
+      !state.selectMode
+    );
+  }
+
+  itemsEl.addEventListener("dragover", (event) => {
+    const payload = state.dragPayload;
+    if (!payload || payload.type !== "task" || !listReorderEnabled()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    showDropIndicator(itemsEl, ".task-row", event.clientY);
+  });
+  itemsEl.addEventListener("dragleave", (event) => {
+    if (!itemsEl.contains(event.relatedTarget)) {
+      clearDropIndicatorsIn(itemsEl);
+    }
+  });
+  itemsEl.addEventListener("drop", (event) => {
+    const payload = state.dragPayload;
+    if (!payload || payload.type !== "task" || !listReorderEnabled()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const index = insertionIndexForY(itemsEl, ".task-row", event.clientY);
+    clearDropIndicators();
+    state.dragPayload = null;
+    const visibleIds = filteredTasks()
+      .map((item) => item.id)
+      .filter((id) => id !== payload.taskId);
+    visibleIds.splice(Math.min(index, visibleIds.length), 0, payload.taskId);
+    void runAction(async () => {
+      await call("reorder", { ids: visibleIds });
+      await loadSnapshot();
+    });
   });
 
   document.querySelector("#btn-select-mode").addEventListener("click", () => {
@@ -2834,9 +3563,11 @@
       await loadSnapshot();
     });
   });
-  document.querySelector("#bulk-delete").addEventListener("click", () => {
+  document.querySelector("#bulk-delete").addEventListener("click", (event) => {
+    const btn = event.currentTarget;
     const ids = [...state.selectedIds];
     if (!ids.length) return;
+    if (armButton(btn, `确认删除 ${ids.length} 项？`)) return;
     void runAction(async () => {
       await call("taskBatchDelete", { ids });
       state.selectedIds.clear();
@@ -2853,10 +3584,10 @@
   document.querySelectorAll("[data-detail-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchDetailTab(btn.dataset.detailTab));
   });
-  document.querySelector("#detail-close").addEventListener("click", closeDetailModal);
-  document.querySelector("#detail-cancel").addEventListener("click", closeDetailModal);
+  document.querySelector("#detail-close").addEventListener("click", requestCloseDetailModal);
+  document.querySelector("#detail-cancel").addEventListener("click", requestCloseDetailModal);
   detailModal.addEventListener("click", (event) => {
-    if (event.target === detailModal) closeDetailModal();
+    if (event.target === detailModal) requestCloseDetailModal();
   });
 
   document.querySelector("#detail-save").addEventListener("click", () => {
@@ -2898,16 +3629,15 @@
 
   detailDeleteBtn.addEventListener("click", () => {
     if (!state.detailTaskId) return;
-    if (!state.detailDeleteArmed) {
-      state.detailDeleteArmed = true;
-      detailDeleteBtn.textContent = "确认删除";
-      return;
-    }
+    if (armButton(detailDeleteBtn, "确认删除")) return;
     const id = state.detailTaskId;
+    const task = state.items.find((item) => item.id === id);
     void runAction(async () => {
+      const entries = state.entries.filter((entry) => entry.taskId === id && !entry.derived);
       await call("delete", { id });
       closeDetailModal();
       await loadSnapshot();
+      if (task) offerUndo(task, entries);
     });
   });
 
@@ -2930,14 +3660,15 @@
     });
   });
 
-  document.querySelector("#time-close").addEventListener("click", closeTimeModal);
-  document.querySelector("#tm-cancel").addEventListener("click", closeTimeModal);
+  document.querySelector("#time-close").addEventListener("click", requestCloseTimeModal);
+  document.querySelector("#tm-cancel").addEventListener("click", requestCloseTimeModal);
   timeModal.addEventListener("click", (event) => {
-    if (event.target === timeModal) closeTimeModal();
+    if (event.target === timeModal) requestCloseTimeModal();
   });
   document.querySelector("#tm-clear-time").addEventListener("click", () => {
     document.querySelector("#tm-start").value = "";
   });
+  document.querySelector("#tm-dur").addEventListener("input", syncDurationPresets);
   timeForm.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!state.timeEntryId) return;
@@ -3026,6 +3757,58 @@
       closePopover();
     }
   });
+  document.addEventListener(
+    "scroll",
+    (event) => {
+      if (popoverLayer.hidden) return;
+      if (event.target instanceof Node && popoverLayer.contains(event.target)) return;
+      closePopover();
+    },
+    true,
+  );
+  const filtersEl = document.querySelector(".filters");
+  filtersEl.addEventListener("scroll", updateFiltersMask, { passive: true });
+  window.addEventListener("resize", updateFiltersMask);
+  updateFiltersMask();
+  setTimeout(updateFiltersMask, 120);
+
+  function bindRovingSegmented(selector) {
+    const buttons = Array.from(document.querySelectorAll(selector));
+    buttons.forEach((btn, index) => {
+      btn.addEventListener("keydown", (event) => {
+        let nextIndex = null;
+        if (event.key === "ArrowRight") nextIndex = (index + 1) % buttons.length;
+        else if (event.key === "ArrowLeft") nextIndex = (index - 1 + buttons.length) % buttons.length;
+        else if (event.key === "Home") nextIndex = 0;
+        else if (event.key === "End") nextIndex = buttons.length - 1;
+        if (nextIndex === null) return;
+        event.preventDefault();
+        const target = buttons[nextIndex];
+        target.focus();
+        target.click();
+      });
+    });
+  }
+  bindRovingSegmented("[data-kind]");
+  bindRovingSegmented("[data-week-mode]");
+  function trapTabKey(event, container) {
+    const focusables = Array.from(
+      container.querySelectorAll('button, input, textarea, select, [tabindex]:not([tabindex="-1"])'),
+    ).filter((el) => !el.disabled && el.getClientRects().length > 0);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey) {
+      if (document.activeElement === first || !container.contains(document.activeElement)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (document.activeElement === last || !container.contains(document.activeElement)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
   document.addEventListener("keydown", (event) => {
     if (
       (event.metaKey || event.ctrlKey) &&
@@ -3037,10 +3820,15 @@
       parent.postMessage({ channel: CHANNEL, type: "shortcut", action: "toggleTodoDock" }, "*");
       return;
     }
+    if (event.key === "Tab") {
+      if (!timeModal.hidden) trapTabKey(event, timeModal);
+      else if (!detailModal.hidden) trapTabKey(event, detailModal);
+      return;
+    }
     if (event.key === "Escape") {
       if (!popoverLayer.hidden) closePopover();
-      else if (!timeModal.hidden) closeTimeModal();
-      else if (!detailModal.hidden) closeDetailModal();
+      else if (!timeModal.hidden) requestCloseTimeModal();
+      else if (!detailModal.hidden) requestCloseDetailModal();
       else if (state.inlineEditId === null) {
         const active = document.activeElement;
         const editing =
@@ -3049,6 +3837,17 @@
           parent.postMessage({ channel: CHANNEL, type: "escape" }, "*");
         }
       }
+      return;
+    }
+    if ((event.key === "n" || event.key === "N") && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const active = document.activeElement;
+      const editing =
+        active &&
+        (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable);
+      if (editing || event.isComposing) return;
+      if (!timeModal.hidden || !detailModal.hidden || !popoverLayer.hidden) return;
+      event.preventDefault();
+      newTitle.focus();
     }
   });
   window.addEventListener("resize", () => {
@@ -3084,7 +3883,15 @@
   });
 
   parent.postMessage({ channel: CHANNEL, id: ++nextRpcId, type: "hello" }, "*");
-  void runAction(() => loadSnapshot());
+  skeletonTimer = setTimeout(() => {
+    if (!state.initialLoadDone && state.initialLoading) renderSkeletonRows();
+  }, 300);
+  void runAction(() => loadSnapshot()).finally(() => {
+    clearTimeout(skeletonTimer);
+    state.initialLoading = false;
+    state.initialLoadDone = true;
+    clearSkeletonRows();
+  });
 </script>
 </body>
 </html>

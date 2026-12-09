@@ -5,6 +5,7 @@ import { isElectron } from "../../env";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import "../xtwork/xtworkMotion.css";
 import {
   acquirePluginEventStream,
   decidePluginApproval,
@@ -158,7 +159,10 @@ export const PluginApprovalBanner = memo(function PluginApprovalBanner({
   if (!active || approvals.length === 0) return null;
 
   return (
-    <div className="mb-2 flex max-h-80 flex-col gap-2 overflow-auto" data-testid="plugin-approval-banner">
+    <div
+      className="xtwork-panel-enter-bottom mb-2 flex max-h-80 flex-col gap-2 overflow-auto"
+      data-testid="plugin-approval-banner"
+    >
       {approvals.map((approval) => {
         const preview = formatApprovalPreview(approval);
         const title = formatApprovalTitle(approval);
@@ -203,6 +207,7 @@ export const PluginApprovalBanner = memo(function PluginApprovalBanner({
               <Button
                 size="xs"
                 variant="default"
+                className="xtwork-press"
                 disabled={busy}
                 onClick={() => void decide(approval, true)}
               >
@@ -211,6 +216,7 @@ export const PluginApprovalBanner = memo(function PluginApprovalBanner({
               <Button
                 size="xs"
                 variant="outline"
+                className="xtwork-press"
                 disabled={busy}
                 onClick={() => void decide(approval, false)}
               >
