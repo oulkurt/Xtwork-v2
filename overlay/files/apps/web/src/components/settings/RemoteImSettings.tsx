@@ -18,6 +18,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { QRCodeSvg } from "../ui/qr-code";
 import { RemoteImHoloCard } from "./RemoteImHoloCard";
+import { RemoteImPlatformIcon } from "./RemoteImPlatformIcon";
 import {
   formatOnboardingFailure,
   REMOTE_IM_CHANNEL_ORDER,
@@ -890,7 +891,10 @@ export function RemoteImSettings() {
         </div>
 
         <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-          <span>{meta.name}</span>
+          <span className="inline-flex items-center gap-1.5">
+            <RemoteImPlatformIcon channel={platform} size="sm" />
+            {meta.name}
+          </span>
           {mode === "qr" && session?.qr && !isSucceeded && !isPairing ? (
             <button
               type="button"
@@ -996,7 +1000,12 @@ export function RemoteImSettings() {
             return id ? (
               <SettingsRow
                 key={id}
-                title={connection.name ?? REMOTE_IM_CHANNELS[connection.platform]?.name ?? "远程连接"}
+                title={
+                  <span className="inline-flex items-center gap-2">
+                    <RemoteImPlatformIcon channel={connection.platform} size="sm" />
+                    {connection.name ?? REMOTE_IM_CHANNELS[connection.platform]?.name ?? "远程连接"}
+                  </span>
+                }
                 description={[
                   transportLabel,
                   intakeLabel,
