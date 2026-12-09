@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { EnvironmentId } from "@t3tools/contracts";
 import { render } from "../../../test/render";
+import { ToastProvider } from "../ui/toast";
 
 const mockUpdateServerSettings = vi.fn();
 const mockUpdateScopedSettings = vi.fn();
@@ -119,11 +120,13 @@ describe("XtworkNoProjectDirectoryBanner and Settings browser", () => {
     (window as unknown as { desktopBridge?: unknown }).desktopBridge = { pickFolder };
 
     const screen = await render(
-      <div className="flex min-h-[360px] flex-col items-center justify-center bg-background p-10 text-foreground">
-        <h1 className="text-3xl font-normal tracking-tight text-foreground">What should we work on?</h1>
-        <p className="mt-2 text-sm text-muted-foreground">No project</p>
-        <XtworkNoProjectDirectoryBanner environmentId={envId} isScratchDraft={true} />
-      </div>,
+      <ToastProvider timeout={0}>
+        <div className="flex min-h-[360px] flex-col items-center justify-center bg-background p-10 text-foreground">
+          <h1 className="text-3xl font-normal tracking-tight text-foreground">What should we work on?</h1>
+          <p className="mt-2 text-sm text-muted-foreground">No project</p>
+          <XtworkNoProjectDirectoryBanner environmentId={envId} isScratchDraft={true} />
+        </div>
+      </ToastProvider>,
     );
 
     await expect.element(screen.getByTestId("xtwork-no-project-dir-banner")).toBeVisible();
@@ -176,7 +179,9 @@ describe("XtworkNoProjectDirectoryBanner and Settings browser", () => {
     mockUpdateServerSettings.mockResolvedValue({ _tag: "Success", value: {} });
 
     const screen = await render(
-      <XtworkNoProjectDirectoryBanner environmentId={envId} isScratchDraft={true} />,
+      <ToastProvider timeout={0}>
+        <XtworkNoProjectDirectoryBanner environmentId={envId} isScratchDraft={true} />
+      </ToastProvider>,
     );
 
     await expect.element(screen.getByTestId("xtwork-no-project-dir-banner")).toBeVisible();
@@ -190,7 +195,84 @@ describe("XtworkNoProjectDirectoryBanner and Settings browser", () => {
       },
     });
     await expect.element(screen.getByTestId("xtwork-no-project-dir-banner")).not.toBeInTheDocument();
+    await expect.element(page.getByText("已保持默认无项目目录")).toBeVisible();
+    await page.getByRole("button", { name: "撤销", exact: true }).click();
+    await expect
+      .poll(() => mockUpdateServerSettings.mock.calls.length)
+      .toBe(2);
+    expect(mockUpdateServerSettings).toHaveBeenLastCalledWith({
+      environmentId: envId,
+      input: {
+        patch: {
+          scratchDirectoryPromptDismissed: false,
+        },
+      },
+    });
+    await expect.element(screen.getByTestId("xtwork-no-project-dir-banner")).toBeVisible();
     await screen.unmount();
+  });
+
+  it("middle-truncates long paths with full title, validates inline in manual form, and handles Enter/Escape", async () => {
+    await page.viewport(1200, 680);
+    const envId = EnvironmentId.make("env-local");
+    const longPath = "/Users/xiaotong/Workspaces/Engineering/Platform/Subsystems/DeepNestedDirectory/Xtwork";
+    mockEnvironmentsState = [
+      {
+        environmentId: envId,
+        serverConfig: {
+          defaultScratchDirectory: longPath,
+          scratchWorkspaceRoot: longPath,
+          environment: {
+            platform: { os: "darwin", arch: "arm64", machine: "mac" },
+            capabilities: {
+              scratchDirectory: true,
+            },
+          },
+          settings: {
+            scratchDirectory: "",
+            scratchDirectoryPromptDismissed: false,
+          },
+        },
+      },
+    ];
+    mockUpdateServerSettings.mockReset();
+    mockUpdateServerSettings.mockResolvedValue({ _tag: "Success", value: {} });
+
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <XtworkNoProjectDirectoryBanner environmentId={envId} isScratchDraft={true} />
+      </ToastProvider>,
+    );
+
+    const pathEl = page.getByTestId("xtwork-no-project-dir-path");
+    await expect.element(pathEl).toHaveAttribute("title", longPath);
+    expect(pathEl.element().textContent).toContain("…");
+
+    await page.getByRole("button", { name: "选择文件夹" }).click();
+    const input = page.getByLabelText("无项目默认文件夹路径");
+    await expect.element(input).toBeVisible();
+
+    await input.fill("relative/path");
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await expect.element(page.getByTestId("xtwork-no-project-dir-error")).toBeVisible();
+    expect(mockUpdateServerSettings).not.toHaveBeenCalled();
+
+    input.element().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await expect.element(page.getByLabelText("无项目默认文件夹路径")).not.toBeInTheDocument();
+
+    await page.getByRole("button", { name: "选择文件夹" }).click();
+    await page.getByLabelText("无项目默认文件夹路径").fill("/Users/demo/CustomXtwork");
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    expect(mockUpdateServerSettings).toHaveBeenCalledWith({
+      environmentId: envId,
+      input: {
+        patch: {
+          scratchDirectory: "/Users/demo/CustomXtwork",
+          scratchDirectoryPromptDismissed: true,
+        },
+      },
+    });
+    await expect.element(page.getByText("已更新无项目默认工作目录")).toBeVisible();
   });
 
   it("renders settings row with native folder picker and updates scratchDirectory", async () => {

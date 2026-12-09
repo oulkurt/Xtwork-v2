@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { render } from "../../../test/render";
+import { ToastProvider } from "../ui/toast";
 import { LeaderMemoryPanel } from "./LeaderMemoryPanel";
 import { LeaderComposerBanner } from "./LeaderComposerBanner";
 import { LeaderThreadCards } from "./LeaderThreadCards";
@@ -185,8 +186,10 @@ it("renders structured memories, budget bar, dimmed overflow, and supports add/e
     return jsonResponse({});
   });
 
-  const screen = await render(
-    <LeaderMemoryPanel leaderId="leader-default" leaderName="小瞳" lang="zh" />,
+  await using screen = await render(
+    <ToastProvider position="bottom-right" timeout={0}>
+      <LeaderMemoryPanel leaderId="leader-default" leaderName="小瞳" lang="zh" />
+    </ToastProvider>,
   );
 
   await expect.element(screen.getByTestId("leader-memory-item-mem-user-1")).toBeVisible();
@@ -217,7 +220,7 @@ it("shows leading @navigator routing banner, paused/multi warnings, and Remember
   await page.viewport(1280, 800);
   setLeaderDirectorySnapshot(makeLeaderList());
 
-  const screen = await render(
+  await using screen = await render(
     <LeaderComposerBanner prompt="@小瞳 帮我总结风险" activeThreadId="thread-normal" />,
   );
   await expect.element(screen.getByTestId("leader-mention-banner")).toBeVisible();
@@ -290,7 +293,7 @@ it("renders persistent mention reply cards and saved-memory receipts in thread v
     return jsonResponse({});
   });
 
-  const screen = await render(
+  await using screen = await render(
     <LeaderThreadCards
       threadId="thread-origin-1"
       environmentId={EnvironmentId.make("local")}
@@ -346,9 +349,14 @@ it("displays explicit default all_local notice in PromoteToNavigatorDialog and s
     title: "设计评审讨论",
   });
 
-  await using _screen = await render(<PromoteToNavigatorDialog />, {
-    router: "/local/thread-normal-42",
-  });
+  await using _screen = await render(
+    <ToastProvider position="bottom-right">
+      <PromoteToNavigatorDialog />
+    </ToastProvider>,
+    {
+      router: "/local/thread-normal-42",
+    },
+  );
 
   await expect.element(page.getByTestId("promote-navigator-dialog")).toBeVisible();
   await expect.element(page.getByTestId("promote-navigator-scope-notice")).toBeVisible();
@@ -364,4 +372,154 @@ it("displays explicit default all_local notice in PromoteToNavigatorDialog and s
     name: "设计评审官",
     awarenessScope: { kind: "all_local", projectIds: [] },
   });
+});
+
+it("supports optimistic memory delete Undo/rollback, paused mention inline resume, and LeaderThreadCards expand-all & retry", async () => {
+  await page.viewport(1280, 800);
+  (window as unknown as Record<string, unknown>).desktopBridge = {};
+  setLeaderDirectorySnapshot(makeLeaderList());
+  let memoryRows: LeaderMemoryItem[] = [
+    {
+      id: "mem-undo-1",
+      leaderId: "leader-default",
+      scope: "private",
+      owner: "user",
+      text: "需要可撤回删除的锁定记忆",
+      source: "manual",
+      sourceThreadId: null,
+      createdAt: 10,
+      updatedAt: 10,
+      inContext: true,
+    },
+    {
+      id: "mem-err-2",
+      leaderId: "leader-default",
+      scope: "private",
+      owner: "user",
+      text: "删除失败应回滚的记忆",
+      source: "manual",
+      sourceThreadId: null,
+      createdAt: 20,
+      updatedAt: 20,
+      inContext: true,
+    },
+  ];
+  let allowCardsSuccess = false;
+  const resumedCalls: string[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/leaders/leader-default/memories") && (!init?.method || init.method === "GET")) {
+      return jsonResponse({
+        entries: memoryRows,
+        usedChars: 200,
+        budgetChars: 11998,
+        omittedCount: 0,
+      });
+    }
+    if (url.includes("/memories/mem-undo-1/delete")) {
+      memoryRows = memoryRows.filter((item) => item.id !== "mem-undo-1");
+      return jsonResponse({
+        entries: memoryRows,
+        usedChars: 100,
+        budgetChars: 11998,
+        omittedCount: 0,
+      });
+    }
+    if (url.endsWith("/leaders/leader-default/memories") && init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { text: string };
+      memoryRows = [
+        {
+          id: "mem-restored-1",
+          leaderId: "leader-default",
+          scope: "private",
+          owner: "user",
+          text: body.text,
+          source: "manual",
+          sourceThreadId: null,
+          createdAt: 30,
+          updatedAt: 30,
+          inContext: true,
+        },
+        ...memoryRows,
+      ];
+      return jsonResponse({
+        entries: memoryRows,
+        usedChars: 200,
+        budgetChars: 11998,
+        omittedCount: 0,
+      });
+    }
+    if (url.includes("/memories/mem-err-2/delete")) {
+      return jsonResponse({ error: "delete boom" }, 500);
+    }
+    if (url.endsWith("/leaders/leader-paused/resume") && init?.method === "POST") {
+      resumedCalls.push("leader-paused");
+      return jsonResponse({ ok: true });
+    }
+    if (url.includes("/threads/thread-origin-overflow/navigator-cards")) {
+      if (!allowCardsSuccess) {
+        return jsonResponse({ error: "cards fetch failed" }, 500);
+      }
+      return jsonResponse({
+        mentions: Array.from({ length: 5 }, (_, idx) => ({
+          id: `mnt-over-${idx + 1}`,
+          leaderId: "leader-default",
+          leaderName: "小瞳",
+          leaderAvatar: "bot:v1:s1:#111111",
+          originThreadId: "thread-origin-overflow",
+          targetThreadId: "xtwork-leader-leader-default-01",
+          targetRunId: `run-${idx + 1}`,
+          prompt: `问题 ${idx + 1}`,
+          replyText: `回复 ${idx + 1}`,
+          error: null,
+          status: "completed",
+          excerptIncluded: false,
+          createdAt: 100 + idx,
+          updatedAt: 100 + idx,
+          completedAt: 100 + idx,
+        })),
+        memoryReceipts: [],
+      });
+    }
+    return jsonResponse({});
+  });
+
+  await using _screen = await render(
+    <ToastProvider position="bottom-right" timeout={0}>
+      <LeaderMemoryPanel leaderId="leader-default" leaderName="小瞳" lang="zh" />
+      <LeaderComposerBanner
+        prompt="@评审官 请看这个问题"
+        activeThreadId="thread-origin-overflow"
+      />
+      <LeaderThreadCards
+        threadId="thread-origin-overflow"
+        environmentId={EnvironmentId.make("local")}
+        onOpenThread={() => {}}
+      />
+    </ToastProvider>,
+    { router: "/local/thread-origin-overflow" },
+  );
+
+  await expect.element(page.getByTestId("leader-memory-item-mem-undo-1")).toBeVisible();
+  await page.getByTestId("leader-memory-delete-mem-undo-1").click();
+  await expect.element(page.getByTestId("leader-memory-item-mem-undo-1")).not.toBeInTheDocument();
+  await expect.element(page.getByText("已删除锁定记忆")).toBeVisible();
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await expect.element(page.getByTestId("leader-memory-item-mem-restored-1")).toBeVisible();
+
+  await page.getByTestId("leader-memory-delete-mem-err-2").click();
+  await expect.element(page.getByTestId("leader-memory-item-mem-err-2")).toBeVisible();
+
+  await page.getByTestId("leader-mention-resume-btn").click();
+  await expect.poll(() => resumedCalls).toEqual(["leader-paused"]);
+  await expect.element(page.getByTestId("leader-mention-banner")).toBeVisible();
+
+  await expect.element(page.getByTestId("leader-thread-cards-error")).toBeVisible();
+  allowCardsSuccess = true;
+  await page.getByTestId("leader-thread-cards-retry").click();
+  await expect.element(page.getByTestId("leader-mention-card-mnt-over-1")).toBeVisible();
+  await expect.element(page.getByTestId("leader-mention-card-mnt-over-5")).not.toBeInTheDocument();
+  await page.getByTestId("leader-thread-cards-expand-all").click();
+  await expect.element(page.getByTestId("leader-mention-card-mnt-over-5")).toBeVisible();
 });
