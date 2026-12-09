@@ -454,9 +454,38 @@ html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face {
+  html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face,
+  html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face,
+  html[data-xtwork-surface-material="liquid-glass"] .dark .xtwork-remote-face {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
+  }
+
+  html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="feishu"] {
+    --remote-art-base: linear-gradient(162deg, rgb(252 254 254), rgb(235 246 250));
+  }
+
+  html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wecom"] {
+    --remote-art-base: linear-gradient(162deg, rgb(252 253 255), rgb(235 242 253));
+  }
+
+  html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wechat"] {
+    --remote-art-base: linear-gradient(162deg, rgb(252 254 252), rgb(234 247 240));
+  }
+
+  html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="feishu"],
+  html[data-xtwork-surface-material="liquid-glass"] .dark .xtwork-remote-card[data-channel="feishu"] {
+    --remote-art-base: linear-gradient(164deg, rgb(12 60 76) 0%, rgb(12 40 78) 54%, rgb(16 24 66) 100%);
+  }
+
+  html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wecom"],
+  html[data-xtwork-surface-material="liquid-glass"] .dark .xtwork-remote-card[data-channel="wecom"] {
+    --remote-art-base: linear-gradient(164deg, rgb(18 62 128) 0%, rgb(15 40 96) 54%, rgb(14 26 74) 100%);
+  }
+
+  html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wechat"],
+  html[data-xtwork-surface-material="liquid-glass"] .dark .xtwork-remote-card[data-channel="wechat"] {
+    --remote-art-base: linear-gradient(164deg, rgb(10 82 56) 0%, rgb(9 60 46) 54%, rgb(9 40 38) 100%);
   }
 }
 

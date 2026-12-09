@@ -181,4 +181,19 @@ describe("xtworkVisualMaterials", () => {
     expect(document.documentElement.dataset.xtworkBubbleMaterial).toBe("cirrus");
     expect(document.documentElement.dataset.xtworkSurfaceMaterial).toBe("liquid-glass");
   });
+
+  it("syncs cross-window storage updates to document attributes even without mounted subscribers", () => {
+    hydrateXtworkVisualMaterials();
+    expect(document.documentElement.dataset.xtworkBubbleMaterial).toBe("solid");
+    expect(document.documentElement.dataset.xtworkSurfaceMaterial).toBe("standard");
+
+    window.localStorage.setItem(BUBBLE_MATERIAL_STORAGE_KEY, "gradient");
+    window.localStorage.setItem(SURFACE_MATERIAL_STORAGE_KEY, "liquid-glass");
+    const event = new Event("storage") as Event & { key: string | null };
+    Object.defineProperty(event, "key", { value: BUBBLE_MATERIAL_STORAGE_KEY });
+    window.dispatchEvent(event);
+
+    expect(document.documentElement.dataset.xtworkBubbleMaterial).toBe("gradient");
+    expect(document.documentElement.dataset.xtworkSurfaceMaterial).toBe("liquid-glass");
+  });
 });

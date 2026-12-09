@@ -111,7 +111,9 @@ const DEFAULT_SNAPSHOT: XtworkVisualMaterialsSnapshot = {
 
 let cachedSnapshot: XtworkVisualMaterialsSnapshot = DEFAULT_SNAPSHOT;
 const listeners = new Set<() => void>();
+let boundWindow: Window | null = null;
 let removeWindowListeners: (() => void) | null = null;
+let persistentSyncEnabled = false;
 let isDispatchingInternalChange = false;
 
 export function parseBubbleMaterial(raw: unknown): XtworkBubbleMaterial {
@@ -183,6 +185,8 @@ export function applyVisualMaterialsToDocument(
 export function hydrateXtworkVisualMaterials(
   doc: Document | undefined = typeof document !== "undefined" ? document : undefined,
 ): XtworkVisualMaterialsSnapshot {
+  persistentSyncEnabled = true;
+  ensureWindowListeners();
   const snapshot = getVisualMaterialsSnapshot();
   applyVisualMaterialsToDocument(snapshot, doc);
   return snapshot;
@@ -283,35 +287,48 @@ function syncFromExternalChange(detail?: Partial<XtworkVisualMaterialsSnapshot>)
   emitListeners();
 }
 
+function ensureWindowListeners(): void {
+  if (typeof window === "undefined") return;
+  if (boundWindow === window && removeWindowListeners !== null) return;
+  if (removeWindowListeners !== null) {
+    removeWindowListeners();
+    removeWindowListeners = null;
+    boundWindow = null;
+  }
+  const currentWindow = window;
+  const onStorage = (event: StorageEvent) => {
+    if (
+      event.key === null ||
+      event.key === BUBBLE_MATERIAL_STORAGE_KEY ||
+      event.key === SURFACE_MATERIAL_STORAGE_KEY
+    ) {
+      syncFromExternalChange();
+    }
+  };
+  const onCustomChange = (event: Event) => {
+    if (isDispatchingInternalChange) return;
+    const customEvent = event as CustomEvent<Partial<XtworkVisualMaterialsSnapshot> | undefined>;
+    syncFromExternalChange(customEvent.detail);
+  };
+  currentWindow.addEventListener("storage", onStorage);
+  currentWindow.addEventListener(VISUAL_MATERIALS_CHANGED_EVENT, onCustomChange);
+  boundWindow = currentWindow;
+  removeWindowListeners = () => {
+    currentWindow.removeEventListener("storage", onStorage);
+    currentWindow.removeEventListener(VISUAL_MATERIALS_CHANGED_EVENT, onCustomChange);
+  };
+}
+
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
-  if (typeof window !== "undefined" && removeWindowListeners === null) {
-    const onStorage = (event: StorageEvent) => {
-      if (
-        event.key === null ||
-        event.key === BUBBLE_MATERIAL_STORAGE_KEY ||
-        event.key === SURFACE_MATERIAL_STORAGE_KEY
-      ) {
-        syncFromExternalChange();
-      }
-    };
-    const onCustomChange = (event: Event) => {
-      if (isDispatchingInternalChange) return;
-      const customEvent = event as CustomEvent<Partial<XtworkVisualMaterialsSnapshot> | undefined>;
-      syncFromExternalChange(customEvent.detail);
-    };
-    window.addEventListener("storage", onStorage);
-    window.addEventListener(VISUAL_MATERIALS_CHANGED_EVENT, onCustomChange);
-    removeWindowListeners = () => {
-      window.removeEventListener("storage", onStorage);
-      window.removeEventListener(VISUAL_MATERIALS_CHANGED_EVENT, onCustomChange);
-    };
-  }
+  ensureWindowListeners();
+  applyVisualMaterialsToDocument(getVisualMaterialsSnapshot());
   return () => {
     listeners.delete(listener);
-    if (listeners.size === 0 && removeWindowListeners !== null) {
+    if (listeners.size === 0 && !persistentSyncEnabled && removeWindowListeners !== null) {
       removeWindowListeners();
       removeWindowListeners = null;
+      boundWindow = null;
     }
   };
 }

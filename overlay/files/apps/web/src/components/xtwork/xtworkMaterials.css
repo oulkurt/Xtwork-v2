@@ -554,42 +554,69 @@ html[data-xtwork-surface-material="liquid-glass"] .dark .dialog-glass {
 
 @media (prefers-reduced-transparency: reduce) {
   html[data-xtwork-bubble-material="cirrus"] [data-user-message-bubble].bg-message,
+  html.dark[data-xtwork-bubble-material="cirrus"] [data-user-message-bubble].bg-message,
+  html[data-xtwork-bubble-material="cirrus"] .dark [data-user-message-bubble].bg-message,
   html[data-xtwork-bubble-material="cirrus"] [data-xtwork-team-bubble="user"],
-  [data-xtwork-bubble-preview="user"][data-material="cirrus"] {
+  html.dark[data-xtwork-bubble-material="cirrus"] [data-xtwork-team-bubble="user"],
+  html[data-xtwork-bubble-material="cirrus"] .dark [data-xtwork-team-bubble="user"],
+  [data-xtwork-bubble-preview="user"][data-material="cirrus"],
+  .dark [data-xtwork-bubble-preview="user"][data-material="cirrus"] {
     background-color: var(--message-surface);
+    background-image: none;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
     border-color: var(--contrast-border);
   }
 
   html[data-xtwork-bubble-material="cirrus"] [data-user-message-bubble].bg-message::before,
+  html.dark[data-xtwork-bubble-material="cirrus"] [data-user-message-bubble].bg-message::before,
+  html[data-xtwork-bubble-material="cirrus"] .dark [data-user-message-bubble].bg-message::before,
   html[data-xtwork-bubble-material="cirrus"] [data-xtwork-team-bubble="user"]::before,
+  html.dark[data-xtwork-bubble-material="cirrus"] [data-xtwork-team-bubble="user"]::before,
+  html[data-xtwork-bubble-material="cirrus"] .dark [data-xtwork-team-bubble="user"]::before,
   [data-xtwork-bubble-preview="user"][data-material="cirrus"]::before,
+  .dark [data-xtwork-bubble-preview="user"][data-material="cirrus"]::before,
   html[data-xtwork-bubble-material="cirrus"] [data-xtwork-team-bubble="assistant"]::before,
-  [data-xtwork-bubble-preview="assistant"][data-material="cirrus"]::before {
+  html.dark[data-xtwork-bubble-material="cirrus"] [data-xtwork-team-bubble="assistant"]::before,
+  html[data-xtwork-bubble-material="cirrus"] .dark [data-xtwork-team-bubble="assistant"]::before,
+  [data-xtwork-bubble-preview="assistant"][data-material="cirrus"]::before,
+  .dark [data-xtwork-bubble-preview="assistant"][data-material="cirrus"]::before {
     display: none;
   }
 
   html[data-xtwork-bubble-material="cirrus"] [data-xtwork-team-bubble="assistant"],
-  [data-xtwork-bubble-preview="assistant"][data-material="cirrus"] {
+  html.dark[data-xtwork-bubble-material="cirrus"] [data-xtwork-team-bubble="assistant"],
+  html[data-xtwork-bubble-material="cirrus"] .dark [data-xtwork-team-bubble="assistant"],
+  [data-xtwork-bubble-preview="assistant"][data-material="cirrus"],
+  .dark [data-xtwork-bubble-preview="assistant"][data-material="cirrus"] {
     background-color: var(--card);
+    background-image: none;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
     border-color: var(--contrast-border);
   }
 
   html[data-xtwork-surface-material="liquid-glass"] .dropdown-glass,
+  html.dark[data-xtwork-surface-material="liquid-glass"] .dropdown-glass,
+  html[data-xtwork-surface-material="liquid-glass"] .dark .dropdown-glass,
   html[data-xtwork-surface-material="liquid-glass"] .dialog-glass,
-  [data-xtwork-surface-preview="liquid-glass"] {
+  html.dark[data-xtwork-surface-material="liquid-glass"] .dialog-glass,
+  html[data-xtwork-surface-material="liquid-glass"] .dark .dialog-glass,
+  [data-xtwork-surface-preview="liquid-glass"],
+  .dark [data-xtwork-surface-preview="liquid-glass"] {
     background: var(--popover);
+    background-image: none;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
     border-color: var(--contrast-border);
     box-shadow: 0 12px 32px -14px rgb(0 0 0 / 0.25);
   }
 
-  html[data-xtwork-surface-material="liquid-glass"] .xtwork-floating-card {
+  html[data-xtwork-surface-material="liquid-glass"] .xtwork-floating-card,
+  html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-floating-card,
+  html[data-xtwork-surface-material="liquid-glass"] .dark .xtwork-floating-card {
     background: var(--card);
+    background-image: none;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
     border-color: var(--contrast-border);
