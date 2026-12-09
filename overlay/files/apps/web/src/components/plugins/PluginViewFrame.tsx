@@ -276,8 +276,10 @@ export function PluginViewFrame({
                 }))
             : [];
           reply({ value: { tasks } });
-        } catch {
-          reply({ value: { tasks: [] } });
+        } catch (cause) {
+          reply({
+            error: cause instanceof Error ? cause.message : "Failed to list leader tasks.",
+          });
         }
         return;
       }
