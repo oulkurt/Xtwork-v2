@@ -64,6 +64,7 @@ import { cn } from "~/lib/utils";
 import { isElectron } from "../../env";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
+import { KubaiHeroIcon } from "../ui/KubaiHeroIcon";
 import { Checkbox } from "../ui/checkbox";
 import {
   Dialog,
@@ -2577,8 +2578,8 @@ export function XtworkTeamView({
                 activeDeltas.length === 0 &&
                 !activeChannel?.generating ? (
                 <div className="flex h-full min-h-56 flex-col items-center justify-center gap-2 text-center">
-                  <div className="inline-flex size-10 items-center justify-center rounded-xl border border-border/70 bg-muted/40 text-muted-foreground">
-                    <HashIcon className="size-5" />
+                  <div className="inline-flex size-12 items-center justify-center rounded-2xl border border-border/70 bg-muted/40">
+                    <KubaiHeroIcon name="message-circle" size={34} />
                   </div>
                   <p className="text-sm font-medium text-foreground">
                     #{activeChannel?.name ?? "general"} 还没有消息

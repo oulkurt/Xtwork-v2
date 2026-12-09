@@ -1,0 +1,1157 @@
+diff --git a/apps/web/index.html b/apps/web/index.html
+index cd740974..17c6247a 100644
+--- a/apps/web/index.html
++++ b/apps/web/index.html
+@@ -19,8 +19,8 @@
+         const THEME_FOLLOW_SYSTEM_STORAGE_KEY = "t3code:theme-follow-system";
+         const THEME_APPEARANCE_MODE_STORAGE_KEY = "t3code:theme-appearance-mode";
+         const THEME_HALVES_STORAGE_KEY = "t3code:theme-halves:v1";
+-        const SPLASH_COLORS = {"light":{"background":"#f6f6f7","foreground":"#292929","accent":"#466fbd","chrome":"#f6f6f7","wash":"linear-gradient(180deg in oklab, #f6f6f7, #f7f7f8, #f8f8f8)"},"dark":{"background":"#141416","foreground":"#e4e4e4","accent":"#7daafd","chrome":"#141416","wash":"linear-gradient(225deg in oklab, rgb(90 120 200 / 0.10), transparent 50%), linear-gradient(180deg in oklab, #141416, #151517, #161618)"}};
+-        const BUILT_IN_THEME_PALETTES = {"t3-chat":{"light":{"background":"#ebe0f3","foreground":"#34232b","accent":"#a84e7c","chrome":"#ebe0f3","wash":"linear-gradient(225deg in oklab, rgb(247 220 241 / 0.75), transparent 50%), linear-gradient(180deg in oklab, #ebe0f3, #f3e7f1, #f7eee4, #f6efcf)"},"dark":{"background":"#240f1d","foreground":"#ede1e6","accent":"#e887b6","chrome":"#240f1d","wash":"linear-gradient(225deg in oklab, rgb(142 58 110 / 0.30), transparent 50%), linear-gradient(180deg in oklab, #240f1d, #26111a, #271610)"}},"grove":{"light":{"background":"#e2eee5","foreground":"#212d1e","accent":"#448335","chrome":"#e2eee5","wash":"linear-gradient(225deg in oklab, rgb(214 240 222 / 0.75), transparent 50%), linear-gradient(180deg in oklab, #e2eee5, #ebf2e7, #f3f2e2, #f5f0d6)"},"dark":{"background":"#081c0d","foreground":"#dfe7de","accent":"#7dbf6e","chrome":"#081c0d","wash":"linear-gradient(225deg in oklab, rgb(6 113 50 / 0.30), transparent 50%), linear-gradient(180deg in oklab, #081c0d, #101d0c, #1b1c0b)"}},"ocean":{"light":{"background":"#dbebef","foreground":"#162d30","accent":"#008492","chrome":"#dbebef","wash":"linear-gradient(225deg in oklab, rgb(194 232 238 / 0.75), transparent 50%), linear-gradient(180deg in oklab, #dbebef, #e3eff1, #ecf3f0, #f2f2e8)"},"dark":{"background":"#001b22","foreground":"#dae8e9","accent":"#00c2d2","chrome":"#001b22","wash":"linear-gradient(225deg in oklab, rgb(0 112 128 / 0.30), transparent 50%), linear-gradient(180deg in oklab, #001b22, #001e1f, #0b1e1b)"}},"ember":{"light":{"background":"#f5e1d6","foreground":"#35251b","accent":"#ac571d","chrome":"#f5e1d6","wash":"linear-gradient(225deg in oklab, rgb(252 212 194 / 0.78), transparent 50%), linear-gradient(180deg in oklab, #f5e1d6, #f8e7dc, #f8eedf, #f6f0da)"},"dark":{"background":"#2a1207","foreground":"#ede2dc","accent":"#ec915c","chrome":"#2a1207","wash":"linear-gradient(225deg in oklab, rgb(151 62 22 / 0.30), transparent 50%), linear-gradient(180deg in oklab, #2a1207, #291507, #25190a)"}},"iris":{"light":{"background":"#e4dbf3","foreground":"#2f2433","accent":"#8e57a5","chrome":"#e4dbf3","wash":"linear-gradient(225deg in oklab, rgb(246 206 222 / 0.80), transparent 50%), linear-gradient(180deg in oklab, #e4dbf3, #efdeee, #f6e3dc, #f7e6cf)"},"dark":{"background":"#190f2e","foreground":"#e8e2ec","accent":"#ca91e3","chrome":"#190f2e","wash":"linear-gradient(225deg in oklab, rgb(125 65 138 / 0.30), transparent 50%), linear-gradient(180deg in oklab, #190f2e, #260f24, #2d140b)"}}};
++        const SPLASH_COLORS = {"light":{"background":"#f6f6f7","foreground":"#292929","accent":"#466fbd","chrome":"#f6f6f7"},"dark":{"background":"#141416","foreground":"#e4e4e4","accent":"#7daafd","chrome":"#141416"}};
++        const BUILT_IN_THEME_PALETTES = {"t3-chat":{"light":{"background":"#ebe0f3","foreground":"#34232b","accent":"#a84e7c","chrome":"#ebe0f3"},"dark":{"background":"#240f1d","foreground":"#ede1e6","accent":"#e887b6","chrome":"#240f1d"}},"grove":{"light":{"background":"#e2eee5","foreground":"#212d1e","accent":"#448335","chrome":"#e2eee5"},"dark":{"background":"#081c0d","foreground":"#dfe7de","accent":"#7dbf6e","chrome":"#081c0d"}},"ocean":{"light":{"background":"#dbebef","foreground":"#162d30","accent":"#008492","chrome":"#dbebef"},"dark":{"background":"#001b22","foreground":"#dae8e9","accent":"#00c2d2","chrome":"#001b22"}},"ember":{"light":{"background":"#f5e1d6","foreground":"#35251b","accent":"#ac571d","chrome":"#f5e1d6"},"dark":{"background":"#2a1207","foreground":"#ede2dc","accent":"#ec915c","chrome":"#2a1207"}},"iris":{"light":{"background":"#e4dbf3","foreground":"#2f2433","accent":"#8e57a5","chrome":"#e4dbf3"},"dark":{"background":"#190f2e","foreground":"#e8e2ec","accent":"#ca91e3","chrome":"#190f2e"}}};
+         // A partial custom palette uses the same fallback as the theme runtime.
+         const DEFAULT_THEME_PALETTES = BUILT_IN_THEME_PALETTES["t3-chat"];
+         const BUILT_IN_THEME_MODES = Object.fromEntries(
+@@ -243,7 +243,6 @@
+                 accent: isThemeColor(customColors.accent)
+                   ? customColors.accent
+                   : (customDefaults?.accent ?? fallbackSplash.accent),
+-                wash: "none",
+               }
+             : null;
+           if (effectiveIsThemed) {
+@@ -277,6 +276,11 @@
+             document.documentElement.style.setProperty(`--boot-${name}`, value);
+           }
+           setThemeColor(chromeColor);
++          if (window.localStorage.getItem("xtwork:icon-style:v1") === "outline") {
++            document.documentElement.dataset.xtworkIconStyle = "outline";
++          } else {
++            delete document.documentElement.dataset.xtworkIconStyle;
++          }
+         } catch {
+           let prefersDark = true;
+           try {
+@@ -320,7 +324,6 @@
+         align-items: center;
+         justify-content: center;
+         background-color: var(--boot-background, inherit);
+-        background-image: var(--boot-wash, none);
+         color: var(--boot-foreground, inherit);
+       }
+ 
+diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+index 4afd513d..09ce8c9e 100644
+--- a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+@@ -39,6 +39,7 @@ import { PanelAnimationsPreview } from "./PanelAnimationsPreview";
+ import { TypographySection } from "./TypographySettings";
+ import { ThreadDetailsItemsRow } from "./ThreadDetailsItemsRow";
+ import { XtworkVisualMaterialsSection } from "./XtworkVisualMaterialsSection";
++import { XtworkIconStyleRow } from "./XtworkIconStyleRow";
+ 
+ const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
+   artwork: msg("Artwork"),
+@@ -171,6 +172,8 @@ export function AppearanceSettingsPanel() {
+       </SettingsSection>
+ 
+       <SettingsSection id="appearance-interface" title={gt("Interface")}>
++        <XtworkIconStyleRow />
++
+         <SettingsRow
+           {...searchableSetting("setting-appearance-contrast")}
+           description={gt("Adjust the contrast of colors and borders across the interface.")}
+diff --git a/apps/web/src/components/settings/ThemePreviewCircles.tsx b/apps/web/src/components/settings/ThemePreviewCircles.tsx
+index 41f2dbfe..2e04b064 100644
+--- a/apps/web/src/components/settings/ThemePreviewCircles.tsx
++++ b/apps/web/src/components/settings/ThemePreviewCircles.tsx
+@@ -1,10 +1,9 @@
+ import { useGT } from "gt-react";
+ import { MoonIcon, SunIcon } from "lucide-react";
+-import { getBuiltInThemeWash, PAPER_THEME_LABEL } from "../../appearancePalettes";
++import { PAPER_THEME_LABEL } from "../../appearancePalettes";
+ import { cn } from "../../lib/utils";
+ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+ import {
+-  BUILT_IN_THEMES,
+   getStandardThemeColors,
+   getThemeColorsForMode,
+   getThemeModes,
+@@ -16,7 +15,7 @@ import {
+ export const THEME_SWATCH_CORNERS =
+   "rounded-[var(--xtwork-window-radius,18px)] [corner-shape:squircle]";
+ 
+-export type ThemeCardPreviewColors = Readonly<ThemeColors & { wash: string | undefined }>;
++export type ThemeCardPreviewColors = Readonly<ThemeColors>;
+ type ThemeCardPreview = {
+   mode: ThemeAppearance;
+   colors: ThemeCardPreviewColors;
+@@ -28,21 +27,13 @@ export type ThemeCardDefinition = {
+ };
+ export type ThemeMode = ThemeAppearance | "system";
+ 
+-function previewColors(
+-  id: string,
+-  mode: ThemeAppearance,
+-  colors: ThemeColors,
+-): ThemeCardPreviewColors {
+-  return { ...colors, wash: getBuiltInThemeWash(id, mode) };
+-}
+-
+ export const STANDARD_THEME_CARDS: ReadonlyArray<ThemeCardDefinition> = [
+   {
+     id: "default",
+     label: PAPER_THEME_LABEL,
+     previews: (["light", "dark"] as const).map((mode) => ({
+       mode,
+-      colors: previewColors("default", mode, getStandardThemeColors(mode)),
++      colors: getStandardThemeColors(mode),
+     })),
+   },
+ ];
+@@ -55,16 +46,12 @@ export function previewColorsOf(
+ }
+ 
+ export function getThemeCardDefinition(theme: ThemeDefinition): ThemeCardDefinition {
+-  const isBuiltIn = BUILT_IN_THEMES.some((definition) => definition === theme);
+   return {
+     id: theme.id,
+     label: theme.label,
+     previews: getThemeModes(theme).map((mode) => ({
+       mode,
+-      colors: {
+-        ...(getThemeColorsForMode(theme, mode) ?? theme.colors),
+-        wash: isBuiltIn ? getBuiltInThemeWash(theme.id, mode) : undefined,
+-      },
++      colors: getThemeColorsForMode(theme, mode) ?? theme.colors,
+     })),
+   };
+ }
+@@ -89,25 +76,19 @@ export function ThemePreviewCircle({
+       )}
+       style={{
+         backgroundColor: colors.canvas,
+-        backgroundImage: colors.wash,
+         borderColor: `color-mix(in srgb, ${colors.text} 18%, transparent)`,
+       }}
+     >
+       <span
+-        className="absolute inset-y-0 left-0 w-[28%] border-r"
++        className="absolute inset-y-0 left-0 w-[28%]"
+         style={{
+-          backgroundColor: colors.wash ? undefined : colors.sidebar,
+-          borderColor: colors.border,
++          backgroundColor: colors.sidebar,
+         }}
+       />
+       <span
+-        className="absolute inset-y-[11%] left-[30%] right-[7%] rounded-md"
++        className="absolute inset-y-0 left-[28%] right-0 rounded-l-[10px]"
+         style={{
+           backgroundColor: colors.surface,
+-          boxShadow:
+-            mode === "dark"
+-              ? "inset 0 1px 0 0 rgb(255 255 255 / 0.16), 0 0 0 1px rgb(255 255 255 / 0.12), 0 1px 2px rgb(0 0 0 / 0.35)"
+-              : "0 0 0 1px rgb(0 0 0 / 0.10), 0 1px 2px rgb(0 0 0 / 0.06)",
+         }}
+       />
+       <span
+diff --git a/apps/web/src/components/settings/ThemeWireframe.tsx b/apps/web/src/components/settings/ThemeWireframe.tsx
+index 4716ff3c..ba36e00c 100644
+--- a/apps/web/src/components/settings/ThemeWireframe.tsx
++++ b/apps/web/src/components/settings/ThemeWireframe.tsx
+@@ -1,16 +1,6 @@
+ import { cn } from "../../lib/utils";
+-import { themeColorToHex } from "../../themePalette";
+ import type { ThemeCardPreviewColors } from "./ThemePreviewCircles";
+ 
+-function isDarkSurface(value: string): boolean {
+-  const hex = themeColorToHex(value);
+-  if (!hex) return false;
+-  const r = Number.parseInt(hex.slice(1, 3), 16);
+-  const g = Number.parseInt(hex.slice(3, 5), 16);
+-  const b = Number.parseInt(hex.slice(5, 7), 16);
+-  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
+-}
+-
+ function ThemeWireframePane({
+   colors,
+   clip,
+@@ -35,27 +25,21 @@ function ThemeWireframePane({
+     >
+       <span
+         className="absolute inset-0"
+-        style={{ backgroundColor: colors.canvas, backgroundImage: colors.wash }}
++        style={{ backgroundColor: colors.canvas }}
+       />
+       <span
+         className="absolute inset-y-0 left-0 w-[22%]"
+         style={{
+-          backgroundColor: colors.wash ? undefined : colors.sidebar,
+-          boxShadow: `inset -1px 0 0 ${line}`,
++          backgroundColor: colors.sidebar,
+         }}
+       />
+ 
+-      {colors.wash ? (
+-        <span
+-          className="absolute inset-y-[4%] left-[23%] right-[2%] rounded-md"
+-          style={{
+-            backgroundColor: colors.surface,
+-            boxShadow: isDarkSurface(colors.surface)
+-              ? "inset 0 1px 0 0 rgb(255 255 255 / 0.16), 0 0 0 1px rgb(255 255 255 / 0.12), 0 1px 2px rgb(0 0 0 / 0.35)"
+-              : "0 0 0 1px rgb(0 0 0 / 0.10), 0 1px 2px rgb(0 0 0 / 0.06)",
+-          }}
+-        />
+-      ) : null}
++      <span
++        className="absolute inset-y-0 left-[22%] right-0 rounded-l-md"
++        style={{
++          backgroundColor: colors.surface,
++        }}
++      />
+       <span
+         className="absolute left-[3%] top-[8%] h-[8%] w-[16%] rounded-md"
+         style={{ backgroundColor: colors.surface, boxShadow: `inset 0 0 0 1px ${line}` }}
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index 903658a8..1608c27f 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -365,6 +365,12 @@ export const SETTINGS_SEARCH_ITEMS = [
+     searchTerms: [msg("appearance colors palette custom import")],
+     targetId: "appearance",
+   },
++  {
++    id: "setting-icon-style",
++    title: msg("图标风格"),
++    to: "/settings/appearance",
++    searchTerms: [msg("icon style outline solid tint kubai 图标 风格 柔和填充 纯线条")],
++  },
+   {
+     // Prefixed because the slider control already owns the `appearance-contrast` id.
+     id: "setting-appearance-contrast",
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+index f9814a79..fc23ecef 100644
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -1347,56 +1347,38 @@ html:is([data-xtwork-theme-tokens], [data-theme-id]):not([data-theme-id=""]) {
+   --terminal-selection-background: var(--app-theme-terminal-selection-background);
+ }
+ 
+-/* The window and settings sidebar show the wash beneath opaque work surfaces. */
+-html[data-xtwork-wash] body,
+-html[data-xtwork-wash] [data-xtwork-settings] {
+-  background-image: var(--xtwork-window-wash);
+-  background-repeat: no-repeat;
+-  background-size: 100% 100%;
++html[data-xtwork-surface-frame] body,
++html[data-xtwork-surface-frame] [data-xtwork-settings] {
++  background-color: var(--app-theme-canvas);
++  background-image: none;
+ }
+ 
+-html[data-xtwork-wash] [data-workspace-area="settings"] > header {
++html[data-xtwork-surface-frame] [data-workspace-area="settings"] > header {
+   background: transparent;
+ }
+ 
+-html[data-xtwork-wash] [data-workspace-area="settings-nav"]:not([data-xtwork-search-open]),
+-html[data-xtwork-wash] [data-app-sidebar] > [data-slot="sidebar-inner"] {
++html[data-xtwork-surface-frame] [data-workspace-area="settings-nav"]:not([data-xtwork-search-open]),
++html[data-xtwork-surface-frame] [data-app-sidebar] > [data-slot="sidebar-inner"] {
+   background: transparent;
+ }
+ 
+-html[data-xtwork-wash] [data-settings-section][aria-current="page"] {
++html[data-xtwork-surface-frame] [data-settings-section][aria-current="page"] {
+   background-color: var(--sidebar-row-active);
+ }
+ 
+-html[data-xtwork-wash] [data-settings-section][aria-current="page"] > svg {
++html[data-xtwork-surface-frame] [data-settings-section][aria-current="page"] > svg {
+   color: var(--ring);
+ }
+ 
+-html[data-xtwork-wash] [data-slot="sidebar-inset"],
+-html[data-xtwork-wash] [data-workspace-area="settings"] {
++html[data-xtwork-surface-frame] [data-slot="sidebar-inset"],
++html[data-xtwork-surface-frame] [data-workspace-area="settings"],
++html[data-xtwork-surface-frame] [data-testid="plugin-dock-host"] {
+   --background: var(--app-theme-surface);
+   --card: var(--app-theme-surface-raised);
+-  --xtwork-pane-border: rgb(0 0 0 / 11%);
+-  --xtwork-pane-border-computed: color-mix(
+-    in srgb,
+-    color-mix(in srgb, var(--xtwork-pane-border) var(--appearance-contrast-base), transparent),
+-    var(--foreground) var(--appearance-contrast-border-boost)
+-  );
+-  --xtwork-pane-shadow:
+-    0 0 0 0.5px rgb(0 0 0 / 6%),
+-    0 1px 3px rgb(0 0 0 / 5%);
+   background: var(--app-theme-surface);
+-
+-  @variant dark {
+-    --xtwork-pane-border: color-mix(in srgb, var(--foreground) 12%, transparent);
+-    --xtwork-pane-shadow:
+-      0 1px 1px rgb(0 0 0 / 20%),
+-      0 2px 2px -1px rgb(0 0 0 / 20%),
+-      0 4px 6px -3px rgb(0 0 0 / 24%);
+-  }
+ }
+ 
+-html[data-xtwork-wash] [data-slot="composer-shell"] {
++html[data-xtwork-surface-frame] [data-slot="composer-shell"] {
+   --chat-composer-glass-surface: var(--app-theme-surface-raised);
+   --chat-composer-outline: color-mix(in srgb, var(--foreground) 10%, transparent);
+ 
+@@ -1410,16 +1392,16 @@ html[data-xtwork-wash] [data-slot="composer-shell"] {
+ }
+ 
+ @media (min-width: 48rem) {
+-  html[data-xtwork-wash] {
+-    --xtwork-pane-inset: 8px;
+-    --xtwork-pane-top-inset: clamp(
+-      4px,
+-      calc((var(--xtwork-window-topbar-height) - 30px) / 2),
+-      var(--xtwork-pane-inset)
++  html[data-xtwork-surface-frame] {
++    --xtwork-pane-inset: 0px;
++    --xtwork-pane-radius: clamp(
++      10px,
++      calc(var(--xtwork-window-radius, 22px) - 8px),
++      16px
+     );
+   }
+ 
+-  html[data-xtwork-wash]:has([data-slot="sidebar-wrapper"] [data-app-sidebar]) {
++  html[data-xtwork-surface-frame]:has([data-slot="sidebar-wrapper"] [data-app-sidebar]) {
+     --workspace-controls-left: max(
+       var(--xtwork-window-controls-left),
+       calc(env(safe-area-inset-left) + 1rem)
+@@ -1430,74 +1412,70 @@ html[data-xtwork-wash] [data-slot="composer-shell"] {
+     );
+   }
+ 
+-  html[data-xtwork-wash] [data-xtwork-window-drag-strip] {
+-    position: fixed;
+-    top: 0;
+-    right: 0;
+-    left: 0;
+-    z-index: 1;
+-    display: block;
+-    height: var(--xtwork-pane-top-inset);
+-  }
+-
+-  html[data-xtwork-wash]
++  html[data-xtwork-surface-frame]
+     [data-slot="sidebar-wrapper"]:has([data-app-sidebar])
+-    > [data-slot="sidebar-inset"] {
+-    --xtwork-pane-radius: clamp(
+-      10px,
+-      calc(var(--xtwork-window-radius, 22px) - var(--xtwork-pane-inset)),
+-      18px
+-    );
+-    --workspace-topbar-height: max(
+-      28px,
+-      calc(var(--xtwork-window-topbar-height) - var(--xtwork-pane-top-inset) * 2 - 2px)
+-    );
++    [data-slot="sidebar-inset"] {
+     position: relative;
+-    max-height: calc(100dvh - var(--xtwork-pane-top-inset) - var(--xtwork-pane-inset));
+-    margin: var(--xtwork-pane-top-inset) var(--xtwork-pane-inset) var(--xtwork-pane-inset) 0;
++    max-height: 100dvh;
++    margin: 0;
+     overflow: hidden;
+     background-clip: padding-box;
+-    border: 1px solid var(--xtwork-pane-border-computed);
++    border: 0;
+     border-radius: var(--xtwork-pane-radius);
+-    box-shadow: var(--xtwork-pane-shadow);
+-
+-    @variant dark {
+-      &::after {
+-        content: "";
+-        position: absolute;
+-        inset: 0;
+-        z-index: 40;
+-        pointer-events: none;
+-        border-radius: inherit;
+-        box-shadow: inset 0 1px 0 0 color-mix(in srgb, var(--foreground) 14%, transparent);
+-      }
+-    }
++    box-shadow: none;
+   }
+ 
+-  html[data-xtwork-wash]
+-    [data-slot="sidebar-wrapper"][data-sidebar-state="collapsed"]:has([data-app-sidebar])
+-    > [data-slot="sidebar-inset"] {
+-    margin-inline-start: 8px;
+-    --workspace-titlebar-content-left: calc(
+-      var(--workspace-controls-left) + var(--workspace-titlebar-control-size) +
+-        var(--workspace-titlebar-control-gap) - 9px
+-    );
++  html[data-xtwork-surface-frame]
++    [data-slot="sidebar-wrapper"]:has([data-app-sidebar])
++    [data-slot="sidebar-inset"]:has(
++      [data-preview-panel-mode="inline"][data-preview-panel-maximized="false"]:not(
++        [data-workspace-unavailable="true"]
++      )
++    ) {
++    background: var(--app-theme-canvas);
++    border-radius: 0;
+   }
+ 
+-  html[data-xtwork-wash]
++  html[data-xtwork-surface-frame]
+     [data-slot="sidebar-wrapper"]:has([data-app-sidebar])
+-    > [data-slot="sidebar-inset"]
+-    :is([data-workspace-titlebar-controls].fixed, [data-workspace-titlebar-no-drag].fixed) {
+-    --workspace-topbar-height: var(--xtwork-window-topbar-height);
++    [data-slot="sidebar-inset"]:has(
++      [data-preview-panel-mode="inline"][data-preview-panel-maximized="false"]:not(
++        [data-workspace-unavailable="true"]
++      )
++    )
++    :is(
++      [data-workspace-area="conversation"],
++      [data-preview-panel-mode="inline"][data-preview-panel-maximized="false"]:not(
++        [data-workspace-unavailable="true"]
++      )
++    ) {
++    background: var(--app-theme-surface);
++    border: 0;
++    border-radius: var(--xtwork-pane-radius);
++    box-shadow: none;
++    overflow: hidden;
++    background-clip: padding-box;
+   }
+ 
+-  html[data-xtwork-wash] [data-xtwork-settings] > [data-workspace-area="settings"] {
++  html[data-xtwork-surface-frame] [data-testid="plugin-dock-host"][data-plugin-dock-open="true"] {
++    border: 0;
++    border-radius: var(--xtwork-pane-radius);
++    box-shadow: none;
++    overflow: hidden;
+     background-clip: padding-box;
+-    border-inline-start: 1px solid var(--xtwork-pane-border-computed);
+   }
+ 
+-  html[data-xtwork-wash] [data-app-sidebar][data-slot="sidebar-container"],
+-  html[data-xtwork-wash] [data-workspace-area="settings-nav"] {
++  html[data-xtwork-surface-frame] [data-xtwork-settings] > [data-workspace-area="settings"] {
++    margin: 0;
++    border: 0;
++    border-radius: var(--xtwork-pane-radius);
++    box-shadow: none;
++    overflow: hidden;
++    background-clip: padding-box;
++  }
++
++  html[data-xtwork-surface-frame] [data-app-sidebar][data-slot="sidebar-container"],
++  html[data-xtwork-surface-frame] [data-workspace-area="settings-nav"] {
+     border-color: transparent;
+   }
+ }
+@@ -1575,12 +1553,12 @@ html[data-theme-token-probe] *::after {
+   top: calc(100% + 0.35rem);
+ }
+ 
+-html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash]) [data-chat-header] {
++html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame]) [data-chat-header] {
+   background-color: transparent;
+   color: var(--contrast-foreground);
+ }
+ 
+-html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
++html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
+   [data-chat-header]
+   :is([data-slot="button"], [data-slot="menu-trigger"], [data-toolbar-control]) {
+   --control-icon-color: var(--contrast-foreground);
+@@ -1589,7 +1567,7 @@ html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
+   color: var(--contrast-foreground);
+ }
+ 
+-html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
++html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
+   [data-chat-header]
+   :is([data-slot="button"], [data-slot="menu-trigger"], [data-toolbar-control]):is(
+     :hover,
+@@ -1598,20 +1576,20 @@ html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
+   background-color: color-mix(in oklab, var(--contrast-foreground) 7%, transparent);
+ }
+ 
+-html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
++html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
+   [data-chat-header]
+   [data-slot="separator"] {
+   background-color: color-mix(in oklab, var(--contrast-foreground) 14%, transparent);
+ }
+ 
+-html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
++html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
+   :is([data-panel-layout-controls], [data-workspace-titlebar-controls])
+   :is([data-slot="toggle"], [data-slot="tooltip-trigger"]) {
+   --control-icon-color: var(--contrast-foreground);
+   color: var(--contrast-foreground);
+ }
+ 
+-html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
++html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
+   :is([data-panel-layout-controls], [data-workspace-titlebar-controls])
+   :is([data-slot="toggle"], [data-slot="tooltip-trigger"]):disabled {
+   --control-icon-color: color-mix(in oklab, var(--contrast-foreground) 45%, transparent);
+@@ -1698,8 +1676,9 @@ html[data-theme-id="t3-chat"] [data-app-sidebar] {
+ /* Recompute contrast wherever a subtree owns its own semantic color palette. */
+ :root,
+ [data-app-sidebar],
+-html[data-xtwork-wash] [data-slot="sidebar-inset"],
+-html[data-xtwork-wash] [data-workspace-area="settings"] {
++html[data-xtwork-surface-frame] [data-slot="sidebar-inset"],
++html[data-xtwork-surface-frame] [data-workspace-area="settings"],
++html[data-xtwork-surface-frame] [data-testid="plugin-dock-host"] {
+   --contrast-toolbar-foreground: color-mix(
+     in oklab,
+     color-mix(
+@@ -2753,8 +2732,9 @@ code {
+ :root,
+ html:is([data-xtwork-theme-tokens], [data-theme-id]):not([data-theme-id=""]),
+ [data-app-sidebar],
+-html[data-xtwork-wash] [data-slot="sidebar-inset"],
+-html[data-xtwork-wash] [data-workspace-area="settings"] {
++html[data-xtwork-surface-frame] [data-slot="sidebar-inset"],
++html[data-xtwork-surface-frame] [data-workspace-area="settings"],
++html[data-xtwork-surface-frame] [data-testid="plugin-dock-host"] {
+   --kl-bg: var(--background);
+   --kl-fill: color-mix(in oklab, var(--ring, var(--primary)) 18%, transparent);
+   --kl-light: color-mix(in oklab, var(--ring, var(--primary)) 54%, currentColor);
+@@ -2807,6 +2787,12 @@ svg.kubai-line.fill-current {
+   --kl-fill: currentColor;
+ }
+ 
++html[data-xtwork-icon-style="outline"],
++html[data-xtwork-icon-style="outline"] :is([data-slot="button"], [data-slot="badge"], button):is(.bg-primary, .bg-destructive),
++html[data-xtwork-icon-style="outline"] svg.kubai-line:not(.fill-current) {
++  --kl-fill: transparent;
++}
++
+ @layer base {
+   :where(svg.kubai-icon) {
+     flex-shrink: 0;
+diff --git a/apps/web/src/themeBoot.test.ts b/apps/web/src/themeBoot.test.ts
+index f874e9ca..123815a2 100644
+--- a/apps/web/src/themeBoot.test.ts
++++ b/apps/web/src/themeBoot.test.ts
+@@ -1,7 +1,6 @@
+ import { describe, expect, it, vi } from "vite-plus/test";
+ 
+ import indexHtml from "../index.html?raw";
+-import { getBuiltInThemeWash } from "./appearancePalettes";
+ import {
+   CUSTOM_THEMES_STORAGE_KEY,
+   ENVIRONMENT_THEMES_STORAGE_KEY,
+@@ -161,7 +160,7 @@ describe("index.html boot script", () => {
+     expect(toCanonicalThemeColor(boot.bootVariables["--boot-background"])).toBe(colors.canvas);
+     expect(toCanonicalThemeColor(boot.bootVariables["--boot-foreground"])).toBe(colors.text);
+     expect(toCanonicalThemeColor(boot.bootVariables["--boot-accent"])).toBe(colors.accent);
+-    expect(boot.bootVariables["--boot-wash"]).toBe(getBuiltInThemeWash("default", mode));
++    expect(boot.bootVariables["--boot-wash"]).toBeUndefined();
+   });
+ 
+   const parityCases: ReadonlyArray<{
+@@ -345,7 +344,7 @@ describe("index.html boot script", () => {
+         expect(toCanonicalThemeColor(boot.bootVariables["--boot-accent"])).toBe(colors!.accent);
+         expect(toCanonicalThemeColor(boot.backgroundColor)).toBe(colors!.chrome);
+         expect(boot.metaContent).toBe(boot.backgroundColor);
+-        expect(boot.bootVariables["--boot-wash"]).toBe(getBuiltInThemeWash(theme.id, mode));
++        expect(boot.bootVariables["--boot-wash"]).toBeUndefined();
+       }
+     }
+   });
+@@ -414,7 +413,7 @@ describe("index.html boot script", () => {
+     expect(toCanonicalThemeColor(boot.bootVariables["--boot-accent"])).toBe(
+       getDefaultThemeColors("dark").accent,
+     );
+-    expect(boot.bootVariables["--boot-wash"]).toBe("none");
++    expect(boot.bootVariables["--boot-wash"]).toBeUndefined();
+     expect(toCanonicalThemeColor(boot.backgroundColor)).toBe(DEFAULT_DARK_CHROME);
+     expect(boot.metaContent).toBe(boot.backgroundColor);
+   });
+diff --git a/apps/web/src/themePalette.browser.test.ts b/apps/web/src/themePalette.browser.test.ts
+index 6a2a0d1f..ac225b29 100644
+--- a/apps/web/src/themePalette.browser.test.ts
++++ b/apps/web/src/themePalette.browser.test.ts
+@@ -73,18 +73,19 @@ describe("standard painted theme colors", () => {
+     }
+   });
+ 
+-  it("shows the selected built-in wash and removes it for the theme editor", () => {
++  it("paints solid built-in backgrounds without gradient wash and clears surface frame for the theme editor", () => {
+     try {
+       applyThemePalette("ember", "light");
+-      expect(getComputedStyle(document.body).backgroundImage).toContain("linear-gradient");
+-      expect(getComputedStyle(document.body).backgroundImage).toContain("252, 212, 194");
++      expect(document.documentElement.getAttribute("data-xtwork-surface-frame")).toBe("");
++      expect(getComputedStyle(document.body).backgroundImage).toBe("none");
+ 
+       applyThemePalette("ember", "dark");
+-      expect(getComputedStyle(document.body).backgroundImage).toContain("151, 62, 22");
++      expect(document.documentElement.getAttribute("data-xtwork-surface-frame")).toBe("");
++      expect(getComputedStyle(document.body).backgroundImage).toBe("none");
+ 
+       applyThemeColorPreview(getStandardPaintedThemeColors("dark"), "dark");
+-      expect(document.documentElement.getAttribute("data-xtwork-wash")).toBeNull();
+-      expect(getComputedStyle(document.body).backgroundImage).not.toContain("linear-gradient");
++      expect(document.documentElement.getAttribute("data-xtwork-surface-frame")).toBeNull();
++      expect(getComputedStyle(document.body).backgroundImage).not.toContain("linear-gradient");
+     } finally {
+       document.documentElement.classList.remove("dark");
+       applyThemePalette("system", "light");
+@@ -217,7 +218,7 @@ describe("standard painted theme colors", () => {
+     };
+   };
+ 
+-  it("scopes floating-card surfaces, transparent chat header, and translucent borders across all built-in themes", async () => {
++  it("scopes edge-to-edge rounded surfaces and transparent chat header across all built-in themes", async () => {
+     await page.viewport(1280, 800);
+     const root = document.documentElement;
+     const fixture = mountFloatingCardFixture();
+@@ -284,23 +285,15 @@ describe("standard painted theme colors", () => {
+           }
+ 
+           const insetStyle = getComputedStyle(fixture.inset);
+-          expect(insetStyle.marginTop).toBe("8px");
+-          expect(insetStyle.marginRight).toBe("8px");
+-          expect(insetStyle.marginBottom).toBe("8px");
++          expect(insetStyle.marginTop).toBe("0px");
++          expect(insetStyle.marginRight).toBe("0px");
++          expect(insetStyle.marginBottom).toBe("0px");
+           expect(insetStyle.marginLeft).toBe("0px");
+           expect(insetStyle.overflow).toBe("hidden");
+-          expect(insetStyle.boxShadow).not.toBe("none");
+-          expect(insetStyle.borderTopStyle).toBe("solid");
+-          expect(insetStyle.borderTopWidth).toBe("1px");
+-          const borderColor = toRgb(insetStyle.borderTopColor)!;
+-          expect(
+-            borderColor.alpha ?? 1,
+-            `${themePref} ${appearance} translucent pane border`,
+-          ).toBeGreaterThan(0.05);
+-          expect(
+-            borderColor.alpha ?? 1,
+-            `${themePref} ${appearance} non-opaque pane border`,
+-          ).toBeLessThan(0.5);
++          expect(insetStyle.boxShadow).toBe("none");
++          expect(insetStyle.borderTopWidth).toBe("0px");
++          expect(insetStyle.borderTopLeftRadius).toBe("14px");
++          expect(getComputedStyle(document.body).backgroundImage).toBe("none");
+         }
+       }
+     } finally {
+@@ -310,7 +303,7 @@ describe("standard painted theme colors", () => {
+     }
+   });
+ 
+-  it("aligns topbar centerlines, keeps collapsed floating card framing, and clamps concentric corner radii", async () => {
++  it("aligns edge-to-edge topbar centerlines, keeps collapsed edge framing, rounds split panes, and clamps corner radii", async () => {
+     await page.viewport(1280, 800);
+     const root = document.documentElement;
+     const fixture = mountFloatingCardFixture();
+@@ -323,8 +316,8 @@ describe("standard painted theme colors", () => {
+       const fixedControlsRect = fixture.fixedControls.getBoundingClientRect();
+ 
+       expect(sidebarTopbarRect.height).toBeCloseTo(52, 0);
+-      expect(headerRect.top).toBeCloseTo(9, 0);
+-      expect(headerRect.height).toBeCloseTo(34, 0);
++      expect(headerRect.top).toBeCloseTo(0, 0);
++      expect(headerRect.height).toBeCloseTo(52, 0);
+       const sidebarCenterY = sidebarTopbarRect.top + sidebarTopbarRect.height / 2;
+       const headerCenterY = headerRect.top + headerRect.height / 2;
+       const fixedCenterY = fixedControlsRect.top + fixedControlsRect.height / 2;
+@@ -341,42 +334,48 @@ describe("standard painted theme colors", () => {
+         await page.viewport(width, height);
+         fixture.setCollapsed(true);
+         const collapsedRect = fixture.inset.getBoundingClientRect();
+-        expect(collapsedRect.left).toBeCloseTo(8, 0);
+-        expect(collapsedRect.top).toBeCloseTo(8, 0);
+-        expect(width - collapsedRect.right).toBeCloseTo(8, 0);
+-        expect(height - collapsedRect.bottom).toBeCloseTo(8, 0);
++        expect(collapsedRect.left).toBeCloseTo(0, 0);
++        expect(collapsedRect.top).toBeCloseTo(0, 0);
++        expect(width - collapsedRect.right).toBeCloseTo(0, 0);
++        expect(height - collapsedRect.bottom).toBeCloseTo(0, 0);
+         expect(document.documentElement.scrollWidth).toBe(width);
+         expect(document.documentElement.scrollHeight).toBe(height);
+         const collapsedStyle = getComputedStyle(fixture.inset);
+-        expect(collapsedStyle.marginLeft).toBe("8px");
+-        expect(collapsedStyle.borderTopWidth).toBe("1px");
++        expect(collapsedStyle.marginLeft).toBe("0px");
++        expect(collapsedStyle.borderTopWidth).toBe("0px");
++        expect(collapsedStyle.boxShadow).toBe("none");
+         expect(collapsedStyle.borderTopLeftRadius).toBe("14px");
+       }
+ 
+       await page.viewport(1280, 800);
+       fixture.setCollapsed(false);
+ 
+-      const preloadDragSheet = new CSSStyleSheet();
+-      preloadDragSheet.replaceSync(".drag-region { --app-region: drag; }");
+-      document.adoptedStyleSheets = [...document.adoptedStyleSheets, preloadDragSheet];
++      const splitConvo = document.createElement("div");
++      splitConvo.dataset.workspaceArea = "conversation";
++      const splitRight = document.createElement("div");
++      splitRight.dataset.previewPanelMode = "inline";
++      splitRight.dataset.previewPanelMaximized = "false";
++      fixture.inset.append(splitConvo, splitRight);
+       try {
+-        const hitTarget = document.elementFromPoint(500, 4);
+-        expect(hitTarget).toBe(fixture.dragStrip);
+-        let receivedTarget: EventTarget | null = null;
+-        const onMouseDown = (event: MouseEvent) => {
+-          receivedTarget = event.target;
+-        };
+-        window.addEventListener("mousedown", onMouseDown, true);
+-        hitTarget!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 500, clientY: 4 }));
+-        window.removeEventListener("mousedown", onMouseDown, true);
+-        expect(receivedTarget).toBe(fixture.dragStrip);
+-        expect(getComputedStyle(fixture.dragStrip).getPropertyValue("--app-region").trim()).toBe(
+-          "drag",
+-        );
++        expect(getComputedStyle(splitConvo).borderTopLeftRadius).toBe("14px");
++        expect(getComputedStyle(splitRight).borderTopLeftRadius).toBe("14px");
++        expect(getComputedStyle(splitRight).boxShadow).toBe("none");
+       } finally {
+-        document.adoptedStyleSheets = document.adoptedStyleSheets.filter(
+-          (sheet) => sheet !== preloadDragSheet,
+-        );
++        splitConvo.remove();
++        splitRight.remove();
++      }
++
++      const pluginDock = document.createElement("aside");
++      pluginDock.dataset.testid = "plugin-dock-host";
++      pluginDock.dataset.pluginDockOpen = "true";
++      fixture.wrapper.append(pluginDock);
++      try {
++        const dockStyle = getComputedStyle(pluginDock);
++        expect(dockStyle.borderTopLeftRadius).toBe("14px");
++        expect(dockStyle.borderTopWidth).toBe("0px");
++        expect(dockStyle.boxShadow).toBe("none");
++      } finally {
++        pluginDock.remove();
+       }
+ 
+       root.style.setProperty("--mygo-titlebar-inset-right", "138px");
+@@ -410,7 +409,7 @@ describe("standard painted theme colors", () => {
+ 
+       for (const [windowRadius, expectedPaneRadius] of [
+         [null, "14px"],
+-        ["26px", "18px"],
++        ["26px", "16px"],
+         ["18px", "10px"],
+         ["0px", "10px"],
+       ] as const) {
+@@ -459,7 +458,7 @@ describe("standard painted theme colors", () => {
+           },
+         },
+       });
+-      expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+       expectColorClose(
+         getComputedStyle(fixture.chatWrapper).backgroundColor,
+         "#101010",
+@@ -467,7 +466,7 @@ describe("standard painted theme colors", () => {
+       );
+ 
+       application.dispose();
+-      expect(root.getAttribute("data-xtwork-wash")).toBe("");
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBe("");
+       expect(getComputedStyle(fixture.chatWrapper).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+       expectColorClose(
+         getComputedStyle(fixture.chatWrapper).backgroundColor,
+@@ -556,7 +555,7 @@ describe("standard painted theme colors", () => {
+         });
+ 
+         expect(root.getAttribute("data-theme-id")).toBeNull();
+-        expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++        expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+         expect(root.getAttribute("data-xtwork-theme-tokens")).toBe("");
+         expectColorClose(
+           getComputedStyle(fixture.chatWrapper).backgroundColor,
+@@ -596,7 +595,7 @@ describe("standard painted theme colors", () => {
+ 
+         application.dispose();
+         expect(root.getAttribute("data-theme-id")).toBeNull();
+-        expect(root.getAttribute("data-xtwork-wash")).toBe("");
++        expect(root.getAttribute("data-xtwork-surface-frame")).toBe("");
+         expect(root.getAttribute("data-xtwork-theme-tokens")).toBe("");
+         expectColorClose(
+           getComputedStyle(fixture.chatWrapper).backgroundColor,
+@@ -657,7 +656,7 @@ describe("standard painted theme colors", () => {
+       applyThemePalette("ocean", "dark");
+       const oceanDark = getThemeColorsForMode(getThemeDefinition("ocean")!, "dark")!;
+       expect(root.getAttribute("data-theme-id")).toBe("ocean");
+-      expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+       expectColorClose(
+         getComputedStyle(fixture.chatWrapper).backgroundColor,
+         "#123456",
+@@ -666,7 +665,7 @@ describe("standard painted theme colors", () => {
+ 
+       switchingPlugin.dispose();
+       expect(root.getAttribute("data-theme-id")).toBe("ocean");
+-      expect(root.getAttribute("data-xtwork-wash")).toBe("");
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBe("");
+       expectColorClose(
+         getComputedStyle(fixture.chatWrapper).backgroundColor,
+         oceanDark.surface,
+@@ -693,14 +692,14 @@ describe("standard painted theme colors", () => {
+         },
+       });
+       expect(root.getAttribute("data-theme-id")).toBe("t3-chat");
+-      expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+       expectColorClose(
+         getComputedStyle(fixture.chatWrapper).backgroundColor,
+         "#202430",
+         "t3-chat dark plugin canvas",
+       );
+       petalPlugin.dispose();
+-      expect(root.getAttribute("data-xtwork-wash")).toBe("");
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBe("");
+       expectColorClose(
+         getComputedStyle(fixture.chatWrapper).backgroundColor,
+         petalDark.surface,
+@@ -721,7 +720,7 @@ describe("standard painted theme colors", () => {
+         }),
+       );
+       applyThemePalette(customTheme.id, "dark");
+-      expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+       const customPlugin = applyAppearancePluginTheme(root, {
+         pluginId: "custom-over-plugin",
+         kind: "appearance",
+@@ -738,7 +737,7 @@ describe("standard painted theme colors", () => {
+         "custom theme plugin canvas",
+       );
+       customPlugin.dispose();
+-      expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+       expectColorClose(
+         getComputedStyle(fixture.chatWrapper).backgroundColor,
+         customTheme.colors.canvas,
+@@ -778,7 +777,7 @@ describe("standard painted theme colors", () => {
+           },
+         });
+         expect(root.getAttribute("data-theme-id")).toBe(THEME_PREVIEW_ID);
+-        expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++        expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+         expectColorClose(
+           getComputedStyle(fixture.chatWrapper).backgroundColor,
+           "#102030",
+@@ -821,7 +820,7 @@ describe("standard painted theme colors", () => {
+ 
+         previewPlugin.dispose();
+         expect(root.getAttribute("data-theme-id")).toBe(THEME_PREVIEW_ID);
+-        expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++        expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+         expectColorClose(
+           getComputedStyle(fixture.chatWrapper).backgroundColor,
+           "#2c1b28",
+@@ -856,7 +855,7 @@ describe("standard painted theme colors", () => {
+     }
+   });
+ 
+-  it("renders dark-mode specular rim, responds to contrast boost, adapts 40px WCO topbar height, keeps custom/plugin headers transparent, and isolates custom default id", async () => {
++  it("omits shadows in light and dark mode, adapts 40px WCO topbar height, keeps custom/plugin headers transparent, and isolates custom default id", async () => {
+     await page.viewport(1280, 800);
+     const root = document.documentElement;
+     const fixture = mountFloatingCardFixture();
+@@ -864,19 +863,13 @@ describe("standard painted theme colors", () => {
+     try {
+       root.classList.remove("dark");
+       applyThemePalette("grove", "light");
++      expect(getComputedStyle(fixture.inset).boxShadow).toBe("none");
+       expect(getComputedStyle(fixture.inset, "::after").boxShadow).toBe("none");
+ 
+       root.classList.add("dark");
+       applyThemePalette("grove", "dark");
+-      const darkRimShadow = getComputedStyle(fixture.inset, "::after").boxShadow;
+-      expect(darkRimShadow).not.toBe("none");
+-      expect(darkRimShadow).toContain("inset");
+-
+-      const defaultBorderColor = getComputedStyle(fixture.inset).borderTopColor;
+-      root.style.setProperty("--appearance-contrast-border-boost", "25%");
+-      const boostedBorderColor = getComputedStyle(fixture.inset).borderTopColor;
+-      expect(boostedBorderColor).not.toBe(defaultBorderColor);
+-      root.style.removeProperty("--appearance-contrast-border-boost");
++      expect(getComputedStyle(fixture.inset).boxShadow).toBe("none");
++      expect(getComputedStyle(fixture.inset, "::after").boxShadow).toBe("none");
+ 
+       root.classList.remove("dark");
+       applyThemePalette("grove", "light");
+@@ -888,11 +881,9 @@ describe("standard painted theme colors", () => {
+       navButton.textContent = "管理";
+       fixture.header.append(navButton);
+       try {
+-        expect(getComputedStyle(fixture.inset).marginTop).toBe("5px");
+-        expect(fixture.dragStrip.getBoundingClientRect().height).toBeCloseTo(5, 0);
++        expect(getComputedStyle(fixture.inset).marginTop).toBe("0px");
+         const wcoHeaderRect = fixture.header.getBoundingClientRect();
+-        expect(wcoHeaderRect.height).toBeGreaterThanOrEqual(28);
+-        expect(wcoHeaderRect.height).toBeCloseTo(28, 0);
++        expect(wcoHeaderRect.height).toBeCloseTo(40, 0);
+         const wcoHeaderCenterY = wcoHeaderRect.top + wcoHeaderRect.height / 2;
+         expect(Math.abs(wcoHeaderCenterY - 20)).toBeLessThanOrEqual(1.5);
+         const btnRect = navButton.getBoundingClientRect();
+@@ -920,7 +911,7 @@ describe("standard painted theme colors", () => {
+       );
+       root.classList.add("dark");
+       applyThemePalette(toolbarCustomTheme.id, "dark");
+-      expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+       expect(getComputedStyle(fixture.header).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+ 
+       applyThemePalette("grove", "dark");
+@@ -936,7 +927,7 @@ describe("standard painted theme colors", () => {
+         },
+       });
+       try {
+-        expect(root.getAttribute("data-xtwork-wash")).toBeNull();
++        expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
+         expect(getComputedStyle(fixture.header).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+       } finally {
+         pluginOverNamed.dispose();
+@@ -958,21 +949,16 @@ describe("standard painted theme colors", () => {
+       );
+       applyThemePalette(customDefaultTheme.id, "dark");
+       expect(root.getAttribute("data-theme-id")).toBe("default");
+-      expect(root.getAttribute("data-xtwork-wash")).toBeNull();
+-      expect(getComputedStyle(document.body).backgroundImage).not.toContain("linear-gradient");
++      expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
++      expect(getComputedStyle(document.body).backgroundImage).not.toContain("linear-gradient");
+       expect(getComputedStyle(fixture.header).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+-      expect(
+-        getThemeCardDefinition(customDefaultTheme).previews.every(
+-          (preview) => preview.colors.wash === undefined,
+-        ),
+-      ).toBe(true);
++      expect(getThemeCardDefinition(customDefaultTheme).previews.length).toBeGreaterThan(0);
+     } finally {
+       removeCustomTheme(customToolbarThemeId);
+       removeCustomTheme("default");
+       invalidateCustomThemes();
+       root.classList.remove("wco");
+       root.style.removeProperty("--xtwork-window-topbar-height");
+-      root.style.removeProperty("--appearance-contrast-border-boost");
+       fixture.cleanup();
+       root.classList.remove("dark");
+       applyThemePalette("system", "light");
+diff --git a/apps/web/src/themePalette.test.ts b/apps/web/src/themePalette.test.ts
+index 54c35397..56181688 100644
+--- a/apps/web/src/themePalette.test.ts
++++ b/apps/web/src/themePalette.test.ts
+@@ -1,7 +1,7 @@
+ import { describe, expect, it, vi } from "vite-plus/test";
+ import { converter } from "culori/fn";
+ 
+-import { getBuiltInThemeWashSpec } from "./appearancePalettes";
++import { getBuiltInThemeSurfaceSpec } from "./appearancePalettes";
+ import { CONTEXT_CHIP_ACCENTS, contextChipColorVariable } from "./lib/contextChipAccents";
+ import { appAtomRegistry } from "./rpc/atomRegistry";
+ 
+@@ -79,7 +79,7 @@ describe("Xtwork appearance palettes", () => {
+     ]);
+   });
+ 
+-  it("keeps floating-card surface separation, perimeter contrast, and surface elevation across all built-in themes", () => {
++  it("keeps solid surface separation and surface elevation across all built-in themes", () => {
+     const toRgb = converter("rgb");
+     type Rgb = { r: number; g: number; b: number; alpha: number };
+     const toRgbChannels = (value: string): Rgb => {
+@@ -92,15 +92,6 @@ describe("Xtwork appearance palettes", () => {
+         alpha: parsed.alpha ?? 1,
+       };
+     };
+-    const compositeRgb = (fg: Rgb, bg: Rgb, alphaOverride?: number): Rgb => {
+-      const a = alphaOverride ?? fg.alpha;
+-      return {
+-        r: fg.r * a + bg.r * (1 - a),
+-        g: fg.g * a + bg.g * (1 - a),
+-        b: fg.b * a + bg.b * (1 - a),
+-        alpha: 1,
+-      };
+-    };
+     const relativeLuminance = (color: Rgb): number =>
+       [color.r, color.g, color.b]
+         .map((channel) =>
+@@ -116,60 +107,22 @@ describe("Xtwork appearance palettes", () => {
+     const builtInIds = ["default", "t3-chat", "grove", "ocean", "ember", "iris"] as const;
+     for (const id of builtInIds) {
+       for (const mode of ["light", "dark"] as const) {
+-        const spec = getBuiltInThemeWashSpec(id, mode);
+-        expect(spec, `${id} ${mode} wash spec`).toBeDefined();
++        const spec = getBuiltInThemeSurfaceSpec(id, mode);
++        expect(spec, `${id} ${mode} surface spec`).toBeDefined();
+         const colors =
+           id === "default"
+             ? getStandardThemeColors(mode)
+             : getThemeColorsForMode(getThemeDefinition(id)!, mode)!;
+-        const washTop = toRgbChannels(spec!.stops[0]);
+-        const washBottom = toRgbChannels(spec!.stops[spec!.stops.length - 1]!);
+-        const washGlowTop = spec!.glow
+-          ? compositeRgb(toRgbChannels(spec!.glow), washTop)
+-          : washTop;
++        const canvas = toRgbChannels(spec!.canvas);
+         const surface = toRgbChannels(spec!.surface);
+-        const text = toRgbChannels(spec!.text);
+ 
+-        expect(asHex(colors.surface), `${id} ${mode} surface != washTop`).not.toBe(
+-          asHex(spec!.stops[0]),
++        expect(asHex(colors.surface), `${id} ${mode} surface != canvas`).not.toBe(
++          asHex(spec!.canvas),
+         );
+-        expect(ratio(surface, washTop), `${id} ${mode} surface vs washTop`).toBeGreaterThanOrEqual(
++        expect(ratio(surface, canvas), `${id} ${mode} surface vs canvas`).toBeGreaterThanOrEqual(
+           1.07,
+         );
+ 
+-        const backdrops = [
+-          ["washTop", washTop],
+-          ["washGlowTop", washGlowTop],
+-          ["washBottom", washBottom],
+-        ] as const;
+-        if (mode === "light") {
+-          const lightBorder: Rgb = { r: 0, g: 0, b: 0, alpha: 0.11 };
+-          for (const [label, backdrop] of backdrops) {
+-            const perimeter = compositeRgb(lightBorder, backdrop);
+-            expect(
+-              ratio(perimeter, backdrop),
+-              `${id} light perimeter vs ${label}`,
+-            ).toBeGreaterThanOrEqual(1.18);
+-            expect(
+-              ratio(perimeter, surface),
+-              `${id} light perimeter vs surface at ${label}`,
+-            ).toBeGreaterThanOrEqual(1.25);
+-          }
+-        } else {
+-          const topRim = compositeRgb(text, surface, 0.14);
+-          for (const [label, backdrop] of backdrops) {
+-            const perimeter = compositeRgb(text, backdrop, 0.12);
+-            expect(
+-              ratio(perimeter, backdrop),
+-              `${id} dark perimeter vs ${label}`,
+-            ).toBeGreaterThanOrEqual(1.18);
+-            expect(
+-              ratio(topRim, backdrop),
+-              `${id} dark topRim vs ${label}`,
+-            ).toBeGreaterThanOrEqual(1.25);
+-          }
+-        }
+-
+         const surfaceLum = relativeLuminance(toRgbChannels(colors.surface));
+         const raisedLum = relativeLuminance(toRgbChannels(colors.surfaceRaised));
+         const overlayLum = relativeLuminance(toRgbChannels(colors.surfaceOverlay));
+diff --git a/apps/web/src/themePalette.ts b/apps/web/src/themePalette.ts
+index 5931d260..bb37ee13 100644
+--- a/apps/web/src/themePalette.ts
++++ b/apps/web/src/themePalette.ts
+@@ -23,7 +23,7 @@ import {
+ } from "./lib/contextChipAccents";
+ 
+ import { m } from "./i18n/messages";
+-import { BUILT_IN_PALETTES, getBuiltInThemeWash, PAPER_THEME_COLORS } from "./appearancePalettes";
++import { BUILT_IN_PALETTES, PAPER_THEME_COLORS } from "./appearancePalettes";
+ import { appAtomRegistry, subscribeAtomChanges } from "./rpc/atomRegistry";
+ import { applyThemeBackground } from "./themeBackground";
+ import { applyThemeCss } from "./themeCss";
+@@ -1720,13 +1720,11 @@ type AppearanceRootState = {
+   baseTokensActive: boolean;
+   baseColors: ThemeColors | undefined;
+   baseTokens: Partial<Record<ThemeColorRole, string>>;
+-  baseWash: string | undefined;
+-  baseHadWashAttribute: boolean;
++  baseHadSurfaceFrame: boolean;
+   pluginLayers: AppearancePluginLayer[];
+   managedRoles: Set<ThemeColorRole>;
+ };
+ 
+-const WINDOW_WASH_VARIABLE = "--xtwork-window-wash";
+ const THEME_COLOR_META_NAME = "theme-color";
+ const DYNAMIC_THEME_COLOR_SELECTOR = `meta[name="${THEME_COLOR_META_NAME}"][data-dynamic-theme-color="true"]`;
+ const appearanceRootStates = new WeakMap<object, AppearanceRootState>();
+@@ -1823,8 +1821,7 @@ function getOrCreateAppearanceRootState(root: HTMLElement): AppearanceRootState
+       baseTokensActive: false,
+       baseColors: undefined,
+       baseTokens: {},
+-      baseWash: undefined,
+-      baseHadWashAttribute: false,
++      baseHadSurfaceFrame: false,
+       pluginLayers: [],
+       managedRoles: new Set<ThemeColorRole>(),
+     };
+@@ -1849,23 +1846,13 @@ function projectAppearanceLayers(
+       delete dataset.xtworkThemeTokens;
+     }
+ 
+-    if (!hasPlugins && state.baseHadWashAttribute) {
+-      dataset.xtworkWash = "";
++    if (!hasPlugins && state.baseHadSurfaceFrame) {
++      dataset.xtworkSurfaceFrame = "";
+     } else {
+-      delete dataset.xtworkWash;
++      delete dataset.xtworkSurfaceFrame;
+     }
+   }
+ 
+-  if (!hasPlugins && state.baseWash !== undefined) {
+-    root.style.setProperty(WINDOW_WASH_VARIABLE, state.baseWash);
+-  } else if (
+-    hasPlugins ||
+-    state.baseKnown ||
+-    readRootProperty(root, WINDOW_WASH_VARIABLE) !== ""
+-  ) {
+-    root.style.removeProperty(WINDOW_WASH_VARIABLE);
+-  }
+-
+   const effectiveColors = state.baseColors ? { ...state.baseColors } : undefined;
+   for (const role of state.managedRoles) {
+     let value = state.baseTokens[role];
+@@ -1907,9 +1894,7 @@ export function registerAppearancePluginLayer(
+   const dataset = getRootDataset(root);
+   if (!state.baseKnown && state.pluginLayers.length === 0) {
+     state.baseTokensActive = dataset ? "xtworkThemeTokens" in dataset : false;
+-    state.baseHadWashAttribute = dataset ? "xtworkWash" in dataset : false;
+-    const existingWash = readRootProperty(root, WINDOW_WASH_VARIABLE);
+-    state.baseWash = existingWash !== "" ? existingWash : undefined;
++    state.baseHadSurfaceFrame = dataset ? "xtworkSurfaceFrame" in dataset : false;
+   }
+ 
+   for (const role of roles) {
+@@ -1964,8 +1949,7 @@ export function applyThemeColorPreview(
+   state.baseTokensActive = true;
+   state.baseColors = colors;
+   state.baseTokens = nextBaseTokens;
+-  state.baseWash = undefined;
+-  state.baseHadWashAttribute = false;
++  state.baseHadSurfaceFrame = false;
+ 
+   root.dataset.themeId = THEME_PREVIEW_ID;
+   root.classList.toggle("dark", appearance === "dark");
+@@ -1996,7 +1980,6 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
+     : getStandardPaintedThemeColors(mode);
+   const isBuiltInPalette =
+     palette === null || BUILT_IN_THEMES.some((definition) => definition === palette);
+-  const wash = isBuiltInPalette ? getBuiltInThemeWash(palette?.id ?? "default", mode) : undefined;
+   const state = getOrCreateAppearanceRootState(root);
+   const nextBaseTokens: Partial<Record<ThemeColorRole, string>> = {};
+   for (const [role, value] of Object.entries(colors) as Array<[ThemeColorRole, string]>) {
+@@ -2007,8 +1990,7 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
+   state.baseTokensActive = true;
+   state.baseColors = colors;
+   state.baseTokens = nextBaseTokens;
+-  state.baseWash = wash;
+-  state.baseHadWashAttribute = wash !== undefined;
++  state.baseHadSurfaceFrame = isBuiltInPalette;
+ 
+   if (palette) {
+     root.dataset.themeId = palette.id;

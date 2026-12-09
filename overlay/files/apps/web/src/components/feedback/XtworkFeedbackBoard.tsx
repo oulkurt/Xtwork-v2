@@ -51,6 +51,7 @@ import {
 } from "react";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
+import { KubaiHeroIcon } from "../ui/KubaiHeroIcon";
 import { Dialog, DialogClose, DialogPopup } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -1027,8 +1028,8 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
             className="flex flex-1 flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border/75 bg-muted/25 p-8 text-center"
             data-testid="feedback-empty-board"
           >
-            <div className="flex size-11 items-center justify-center rounded-full border border-border/70 bg-card">
-              <LightbulbIcon className="size-5 text-foreground/80" />
+            <div className="flex size-12 items-center justify-center rounded-2xl border border-border/70 bg-card">
+              <KubaiHeroIcon name="lightbulb" size={34} />
             </div>
             <div className="space-y-1">
               <p className="text-sm font-semibold text-foreground">还没有收到任何意见</p>
@@ -1046,8 +1047,8 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
             className="flex flex-1 flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border/75 bg-muted/25 p-8 text-center"
             data-testid="feedback-empty-filter"
           >
-            <div className="flex size-10 items-center justify-center rounded-full border border-border/70 bg-card">
-              <SearchIcon className="size-4 text-muted-foreground" />
+            <div className="flex size-11 items-center justify-center rounded-2xl border border-border/70 bg-card">
+              <KubaiHeroIcon name="search" size={30} />
             </div>
             <div className="space-y-1">
               <p className="text-sm font-semibold text-foreground">没有找到匹配的意见</p>

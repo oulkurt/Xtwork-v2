@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { getBuiltInThemeWash } from "./appearancePalettes";
 import { applyAppearancePluginTheme } from "./appearancePlugin";
 import { applyThemePalette, getThemeColorsForMode, getThemeDefinition } from "./themePalette";
 
@@ -55,15 +54,13 @@ describe("applyAppearancePluginTheme", () => {
     expect(values.get("--app-theme-canvas")).toBeUndefined();
   });
 
-  it("clears built-in window wash while keeping theme tokens active and restores prior values and wash on dispose", () => {
-    const wash = "linear-gradient(180deg in oklab, #ebe0f3, #f3e7f1, #f7eee4, #f6efcf)";
+  it("clears built-in surface frame while keeping theme tokens active and restores prior values and frame on dispose", () => {
     const { root, values, dataset } = createMockRoot({
       values: [
-        ["--xtwork-window-wash", wash],
         ["--app-theme-canvas", "#ebe0f3"],
         ["--app-theme-surface", "#fff5f9"],
       ],
-      dataset: { xtworkWash: "", xtworkThemeTokens: "" },
+      dataset: { xtworkSurfaceFrame: "", xtworkThemeTokens: "" },
     });
 
     const application = applyAppearancePluginTheme(root, {
@@ -80,11 +77,10 @@ describe("applyAppearancePluginTheme", () => {
     });
 
     expect(application.appliedRoles).toEqual(["canvas", "surface", "text"]);
-    expect("xtworkWash" in dataset!).toBe(false);
-    expect(dataset!.xtworkWash).toBeUndefined();
+    expect("xtworkSurfaceFrame" in dataset!).toBe(false);
+    expect(dataset!.xtworkSurfaceFrame).toBeUndefined();
     expect("xtworkThemeTokens" in dataset!).toBe(true);
     expect(dataset!.xtworkThemeTokens).toBe("");
-    expect(values.get("--xtwork-window-wash")).toBeUndefined();
     expect(values.get("--app-theme-canvas")).toBe("#121212");
     expect(values.get("--app-theme-surface")).toBe("#1c1c1c");
     expect(values.get("--app-theme-text")).toBe("#f5f5f5");
@@ -93,18 +89,15 @@ describe("applyAppearancePluginTheme", () => {
     expect(values.get("--app-theme-canvas")).toBe("#ebe0f3");
     expect(values.get("--app-theme-surface")).toBe("#fff5f9");
     expect(values.get("--app-theme-text")).toBeUndefined();
-    expect("xtworkWash" in dataset!).toBe(true);
-    expect(dataset!.xtworkWash).toBe("");
+    expect("xtworkSurfaceFrame" in dataset!).toBe(true);
+    expect(dataset!.xtworkSurfaceFrame).toBe("");
     expect("xtworkThemeTokens" in dataset!).toBe(true);
     expect(dataset!.xtworkThemeTokens).toBe("");
-    expect(values.get("--xtwork-window-wash")).toBe(wash);
   });
 
-  it("leaves built-in window wash untouched when zero valid roles apply", () => {
-    const wash = "linear-gradient(180deg in oklab, #e2eee5, #ebf2e7, #f3f2e2, #f5f0d6)";
-    const { root, values, dataset } = createMockRoot({
-      values: [["--xtwork-window-wash", wash]],
-      dataset: { xtworkWash: "" },
+  it("leaves built-in surface frame untouched when zero valid roles apply", () => {
+    const { root, dataset } = createMockRoot({
+      dataset: { xtworkSurfaceFrame: "" },
     });
 
     const application = applyAppearancePluginTheme(root, {
@@ -121,20 +114,18 @@ describe("applyAppearancePluginTheme", () => {
 
     expect(application.appliedRoles).toEqual([]);
     expect(application.rejectedRoles).toEqual(["app.unsafe", "canvas"]);
-    expect("xtworkWash" in dataset!).toBe(true);
-    expect(dataset!.xtworkWash).toBe("");
+    expect("xtworkSurfaceFrame" in dataset!).toBe(true);
+    expect(dataset!.xtworkSurfaceFrame).toBe("");
     expect("xtworkThemeTokens" in dataset!).toBe(false);
-    expect(values.get("--xtwork-window-wash")).toBe(wash);
 
     application.dispose();
-    expect("xtworkWash" in dataset!).toBe(true);
-    expect(dataset!.xtworkWash).toBe("");
+    expect("xtworkSurfaceFrame" in dataset!).toBe(true);
+    expect(dataset!.xtworkSurfaceFrame).toBe("");
     expect("xtworkThemeTokens" in dataset!).toBe(false);
-    expect(values.get("--xtwork-window-wash")).toBe(wash);
   });
 
-  it("does not add window wash or leak theme token marker on dispose when neither was active", () => {
-    const { root, values, dataset } = createMockRoot({ dataset: {} });
+  it("does not add surface frame or leak theme token marker on dispose when neither was active", () => {
+    const { root, dataset } = createMockRoot({ dataset: {} });
 
     const application = applyAppearancePluginTheme(root, {
       pluginId: "paper-dark",
@@ -148,14 +139,12 @@ describe("applyAppearancePluginTheme", () => {
     });
 
     expect(application.appliedRoles).toEqual(["canvas"]);
-    expect("xtworkWash" in dataset!).toBe(false);
+    expect("xtworkSurfaceFrame" in dataset!).toBe(false);
     expect("xtworkThemeTokens" in dataset!).toBe(true);
-    expect(values.has("--xtwork-window-wash")).toBe(false);
 
     application.dispose();
-    expect("xtworkWash" in dataset!).toBe(false);
+    expect("xtworkSurfaceFrame" in dataset!).toBe(false);
     expect("xtworkThemeTokens" in dataset!).toBe(false);
-    expect(values.has("--xtwork-window-wash")).toBe(false);
   });
 
   it("preserves a theme chosen while a plugin is active when the older plugin disposes", () => {
@@ -164,7 +153,6 @@ describe("applyAppearancePluginTheme", () => {
     try {
       applyThemePalette("grove", "light");
       const oceanDark = getThemeColorsForMode(getThemeDefinition("ocean")!, "dark")!;
-      const oceanDarkWash = getBuiltInThemeWash("ocean", "dark");
 
       const application = applyAppearancePluginTheme(root, {
         pluginId: "plugin-a",
@@ -178,12 +166,12 @@ describe("applyAppearancePluginTheme", () => {
         },
       });
       expect(values.get("--app-theme-canvas")).toBe("#123456");
-      expect("xtworkWash" in dataset!).toBe(false);
+      expect("xtworkSurfaceFrame" in dataset!).toBe(false);
       expect("xtworkThemeTokens" in dataset!).toBe(true);
 
       applyThemePalette("ocean", "dark");
       expect(dataset!.themeId).toBe("ocean");
-      expect("xtworkWash" in dataset!).toBe(false);
+      expect("xtworkSurfaceFrame" in dataset!).toBe(false);
       expect("xtworkThemeTokens" in dataset!).toBe(true);
       expect(values.get("--app-theme-canvas")).toBe("#123456");
       expect(values.get("--app-theme-surface")).toBe(oceanDark.surface);
@@ -191,30 +179,25 @@ describe("applyAppearancePluginTheme", () => {
       application.dispose();
       expect(dataset!.themeId).toBe("ocean");
       expect("xtworkThemeTokens" in dataset!).toBe(true);
-      expect("xtworkWash" in dataset!).toBe(true);
-      expect(values.get("--xtwork-window-wash")).toBe(oceanDarkWash);
+      expect("xtworkSurfaceFrame" in dataset!).toBe(true);
       expect(values.get("--app-theme-canvas")).toBe(oceanDark.canvas);
       expect(values.get("--app-theme-text")).toBe(oceanDark.text);
       expect(values.get("--app-theme-surface")).toBe(oceanDark.surface);
 
       application.dispose();
       expect(values.get("--app-theme-canvas")).toBe(oceanDark.canvas);
-      expect(values.get("--xtwork-window-wash")).toBe(oceanDarkWash);
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
   it("handles overlapping and disjoint plugins across both disposal orders and duplicate dispose calls", () => {
-    const wash = "linear-gradient(180deg in oklab, #e2eee5, #ebf2e7, #f3f2e2, #f5f0d6)";
-
     const first = createMockRoot({
       values: [
-        ["--xtwork-window-wash", wash],
         ["--app-theme-canvas", "#base01"],
         ["--app-theme-surface", "#base02"],
       ],
-      dataset: { xtworkWash: "", xtworkThemeTokens: "" },
+      dataset: { xtworkSurfaceFrame: "", xtworkThemeTokens: "" },
     });
     const firstA = applyAppearancePluginTheme(first.root, {
       pluginId: "plugin-a",
@@ -243,7 +226,7 @@ describe("applyAppearancePluginTheme", () => {
     expect(first.values.get("--app-theme-canvas")).toBe("#222222");
     expect(first.values.get("--app-theme-surface")).toBe("#333333");
     expect(first.values.get("--app-theme-text")).toBeUndefined();
-    expect("xtworkWash" in first.dataset!).toBe(false);
+    expect("xtworkSurfaceFrame" in first.dataset!).toBe(false);
     expect("xtworkThemeTokens" in first.dataset!).toBe(true);
 
     firstA.dispose();
@@ -254,19 +237,17 @@ describe("applyAppearancePluginTheme", () => {
     expect(first.values.get("--app-theme-canvas")).toBe("#base01");
     expect(first.values.get("--app-theme-surface")).toBe("#base02");
     expect(first.values.get("--app-theme-text")).toBeUndefined();
-    expect("xtworkWash" in first.dataset!).toBe(true);
-    expect(first.values.get("--xtwork-window-wash")).toBe(wash);
+    expect("xtworkSurfaceFrame" in first.dataset!).toBe(true);
 
     firstB.dispose();
     expect(first.values.get("--app-theme-canvas")).toBe("#base01");
 
     const second = createMockRoot({
       values: [
-        ["--xtwork-window-wash", wash],
         ["--app-theme-canvas", "#base01"],
         ["--app-theme-surface", "#base02"],
       ],
-      dataset: { xtworkWash: "", xtworkThemeTokens: "" },
+      dataset: { xtworkSurfaceFrame: "", xtworkThemeTokens: "" },
     });
     const secondA = applyAppearancePluginTheme(second.root, {
       pluginId: "plugin-a",
@@ -295,14 +276,13 @@ describe("applyAppearancePluginTheme", () => {
     expect(second.values.get("--app-theme-canvas")).toBe("#111111");
     expect(second.values.get("--app-theme-surface")).toBe("#base02");
     expect(second.values.get("--app-theme-text")).toBe("#aaaaaa");
-    expect("xtworkWash" in second.dataset!).toBe(false);
+    expect("xtworkSurfaceFrame" in second.dataset!).toBe(false);
     expect("xtworkThemeTokens" in second.dataset!).toBe(true);
 
     secondA.dispose();
     expect(second.values.get("--app-theme-canvas")).toBe("#base01");
     expect(second.values.get("--app-theme-surface")).toBe("#base02");
     expect(second.values.get("--app-theme-text")).toBeUndefined();
-    expect("xtworkWash" in second.dataset!).toBe(true);
-    expect(second.values.get("--xtwork-window-wash")).toBe(wash);
+    expect("xtworkSurfaceFrame" in second.dataset!).toBe(true);
   });
 });

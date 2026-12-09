@@ -1,9 +1,8 @@
 import type { ThemeAppearance, ThemeColors, ThemeDefinition } from "@t3tools/shared/themePalettes";
 
-// Window washes and pane colors from Kero v2.1.35 theme.go (MIT).
 type ThemeSeed = Readonly<{
-  stops: readonly [string, ...string[]];
-  glow?: string;
+  canvas: string;
+  sidebar?: string;
   surface: string;
   text: string;
   accent: string;
@@ -13,15 +12,16 @@ type ThemeSeed = Readonly<{
 const THEME_SEEDS = {
   default: {
     light: {
-      stops: ["#f6f6f7", "#f7f7f8", "#f8f8f8"],
+      canvas: "#f6f6f7",
+      sidebar: "#f6f6f7",
       surface: "#ffffff",
       text: "#292929",
       accent: "#466fbd",
       selection: "#cedffd",
     },
     dark: {
-      stops: ["#141416", "#151517", "#161618"],
-      glow: "rgb(90 120 200 / 0.10)",
+      canvas: "#141416",
+      sidebar: "#141416",
       surface: "#232323",
       text: "#e4e4e4",
       accent: "#7daafd",
@@ -30,16 +30,16 @@ const THEME_SEEDS = {
   },
   "t3-chat": {
     light: {
-      stops: ["#ebe0f3", "#f3e7f1", "#f7eee4", "#f6efcf"],
-      glow: "rgb(247 220 241 / 0.75)",
+      canvas: "#ebe0f3",
+      sidebar: "#ebe0f3",
       surface: "#fff5f9",
       text: "#34232b",
       accent: "#a84e7c",
       selection: "#f7d2e2",
     },
     dark: {
-      stops: ["#240f1d", "#26111a", "#271610"],
-      glow: "rgb(142 58 110 / 0.30)",
+      canvas: "#240f1d",
+      sidebar: "#240f1d",
       surface: "#2b1f24",
       text: "#ede1e6",
       accent: "#e887b6",
@@ -48,16 +48,16 @@ const THEME_SEEDS = {
   },
   grove: {
     light: {
-      stops: ["#e2eee5", "#ebf2e7", "#f3f2e2", "#f5f0d6"],
-      glow: "rgb(214 240 222 / 0.75)",
+      canvas: "#e2eee5",
+      sidebar: "#e2eee5",
       surface: "#f4faf2",
       text: "#212d1e",
       accent: "#448335",
       selection: "#cfe6ca",
     },
     dark: {
-      stops: ["#081c0d", "#101d0c", "#1b1c0b"],
-      glow: "rgb(6 113 50 / 0.30)",
+      canvas: "#081c0d",
+      sidebar: "#081c0d",
       surface: "#1e251c",
       text: "#dfe7de",
       accent: "#7dbf6e",
@@ -66,16 +66,16 @@ const THEME_SEEDS = {
   },
   ocean: {
     light: {
-      stops: ["#dbebef", "#e3eff1", "#ecf3f0", "#f2f2e8"],
-      glow: "rgb(194 232 238 / 0.75)",
+      canvas: "#dbebef",
+      sidebar: "#dbebef",
       surface: "#effafc",
       text: "#162d30",
       accent: "#008492",
       selection: "#bce7ec",
     },
     dark: {
-      stops: ["#001b22", "#001e1f", "#0b1e1b"],
-      glow: "rgb(0 112 128 / 0.30)",
+      canvas: "#001b22",
+      sidebar: "#001b22",
       surface: "#172627",
       text: "#dae8e9",
       accent: "#00c2d2",
@@ -84,16 +84,16 @@ const THEME_SEEDS = {
   },
   ember: {
     light: {
-      stops: ["#f5e1d6", "#f8e7dc", "#f8eedf", "#f6f0da"],
-      glow: "rgb(252 212 194 / 0.78)",
+      canvas: "#f5e1d6",
+      sidebar: "#f5e1d6",
       surface: "#fff6f1",
       text: "#35251b",
       accent: "#ac571d",
       selection: "#f8d6c4",
     },
     dark: {
-      stops: ["#2a1207", "#291507", "#25190a"],
-      glow: "rgb(151 62 22 / 0.30)",
+      canvas: "#2a1207",
+      sidebar: "#2a1207",
       surface: "#2b201a",
       text: "#ede2dc",
       accent: "#ec915c",
@@ -102,16 +102,16 @@ const THEME_SEEDS = {
   },
   iris: {
     light: {
-      stops: ["#e4dbf3", "#efdeee", "#f6e3dc", "#f7e6cf"],
-      glow: "rgb(246 206 222 / 0.80)",
+      canvas: "#e4dbf3",
+      sidebar: "#e4dbf3",
       surface: "#fbf5fe",
       text: "#2f2433",
       accent: "#8e57a5",
       selection: "#ead6f3",
     },
     dark: {
-      stops: ["#190f2e", "#260f24", "#2d140b"],
-      glow: "rgb(125 65 138 / 0.30)",
+      canvas: "#190f2e",
+      sidebar: "#190f2e",
       surface: "#27202a",
       text: "#e8e2ec",
       accent: "#ca91e3",
@@ -122,34 +122,25 @@ const THEME_SEEDS = {
 
 type BuiltInThemeId = keyof typeof THEME_SEEDS;
 
-export type BuiltInThemeWashSpec = Readonly<{
-  stops: readonly [string, ...string[]];
-  glow?: string;
+export type BuiltInThemeSurfaceSpec = Readonly<{
+  canvas: string;
+  sidebar: string;
   surface: string;
   text: string;
 }>;
 
-export function getBuiltInThemeWashSpec(
+export function getBuiltInThemeSurfaceSpec(
   id: string,
   appearance: ThemeAppearance,
-): BuiltInThemeWashSpec | undefined {
+): BuiltInThemeSurfaceSpec | undefined {
   if (!Object.hasOwn(THEME_SEEDS, id)) return undefined;
   const seed: ThemeSeed = THEME_SEEDS[id as BuiltInThemeId][appearance];
   return {
-    stops: seed.stops,
-    ...(seed.glow === undefined ? {} : { glow: seed.glow }),
+    canvas: seed.canvas,
+    sidebar: seed.sidebar ?? seed.canvas,
     surface: seed.surface,
     text: seed.text,
   };
-}
-
-export function getBuiltInThemeWash(id: string, appearance: ThemeAppearance): string | undefined {
-  if (!Object.hasOwn(THEME_SEEDS, id)) return undefined;
-  const seed: ThemeSeed = THEME_SEEDS[id as BuiltInThemeId][appearance];
-  const base = `linear-gradient(180deg in oklab, ${seed.stops.join(", ")})`;
-  return seed.glow
-    ? `linear-gradient(225deg in oklab, ${seed.glow}, transparent 50%), ${base}`
-    : base;
 }
 
 type Rgb = { r: number; g: number; b: number };
@@ -178,8 +169,8 @@ function mixHex(base: string, overlay: string, amount: number): string {
 
 function makeThemeColors(seed: ThemeSeed, appearance: ThemeAppearance): ThemeColors {
   const dark = appearance === "dark";
-  const canvas = seed.stops[0];
-  const sidebar = seed.stops[1] ?? canvas;
+  const canvas = seed.canvas;
+  const sidebar = seed.sidebar ?? canvas;
   const { accent, selection, surface, text: foreground } = seed;
   const surfaceRaised = mixHex(surface, "#ffffff", dark ? 0.025 : 0.6);
   const surfaceOverlay = mixHex(surface, "#ffffff", dark ? 0.04 : 0.6);
@@ -189,7 +180,6 @@ function makeThemeColors(seed: ThemeSeed, appearance: ThemeAppearance): ThemeCol
   const secondary = mixHex(surface, foreground, dark ? 0.07 : 0.045);
   const muted = mixHex(surface, foreground, dark ? 0.07 : 0.045);
   const control = dark ? "#404047" : "#ffffff";
-  // UI action text also has to stay legible on bright dark-mode accents.
   const action = dark ? accent : mixHex(accent, "#000000", 0.06);
   const accentForeground = dark ? canvas : "#ffffff";
   const error = dark ? "#ff6961" : "#d93a35";
@@ -281,7 +271,6 @@ export const PAPER_THEME_COLORS = {
   dark: makeThemeColors(THEME_SEEDS.default.dark, "dark"),
 };
 
-// Retain the existing IDs so saved themes and mixed appearances still resolve.
 export const BUILT_IN_PALETTES = {
   petal: makeTheme("t3-chat", "花瓣"),
   meadow: makeTheme("grove", "草甸"),

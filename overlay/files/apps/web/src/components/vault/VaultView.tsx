@@ -36,6 +36,7 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { KubaiHeroIcon } from "../ui/KubaiHeroIcon";
 import { Input } from "../ui/input";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Skeleton } from "../ui/skeleton";
@@ -1265,7 +1266,7 @@ export function VaultView() {
             </>
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground">
-              <FileTextIcon className="size-8 opacity-40" />
+              <KubaiHeroIcon name="file-text" size={38} />
               <p>从左侧选择一篇笔记或图片，或新建空白笔记</p>
               <Button
                 type="button"
