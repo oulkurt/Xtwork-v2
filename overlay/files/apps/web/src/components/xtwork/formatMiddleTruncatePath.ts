@@ -9,13 +9,15 @@ export function formatMiddleTruncatePath(rawPath: string, maxLength = 42): strin
     return `${trimmed.slice(0, keepHead)}…${trimmed.slice(-keepTail)}`;
   }
   const hasLeadingSep = trimmed.startsWith(separator);
-  const rootPrefix = hasLeadingSep ? `${separator}${parts[0]}` : parts[0];
-  const tailTwo = `${parts[parts.length - 2]}${separator}${parts[parts.length - 1]}`;
+  const firstPart = parts[0] ?? "";
+  const prevPart = parts[parts.length - 2] ?? "";
+  const lastPart = parts[parts.length - 1] ?? "";
+  const rootPrefix = hasLeadingSep ? `${separator}${firstPart}` : firstPart;
+  const tailTwo = `${prevPart}${separator}${lastPart}`;
   const candidate = `${rootPrefix}${separator}…${separator}${tailTwo}`;
   if (candidate.length <= maxLength) return candidate;
-  const tailOne = parts[parts.length - 1];
-  const compact = `${rootPrefix}${separator}…${separator}${tailOne}`;
+  const compact = `${rootPrefix}${separator}…${separator}${lastPart}`;
   if (compact.length <= maxLength) return compact;
   const availableTail = Math.max(10, maxLength - rootPrefix.length - 3);
-  return `${rootPrefix}${separator}…${tailOne.slice(-availableTail)}`;
+  return `${rootPrefix}${separator}…${lastPart.slice(-availableTail)}`;
 }
