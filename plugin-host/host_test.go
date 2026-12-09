@@ -771,3 +771,69 @@ func TestTodoPlannerScheduleEntriesRoutinesAndArchive(t *testing.T) {
 		t.Fatalf("deleting task did not remove its schedule entries: %+v", snap)
 	}
 }
+
+func TestBuiltinTodoEntryCreatePreservesExplicitOrder(t *testing.T) {
+	pluginsDir, err := filepath.Abs("../plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := newHost(pluginsDir, t.TempDir(), "", "Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+
+	call := func(method string, raw string, dst any) {
+		t.Helper()
+		resp := h.dispatch(t.Context(), request{Method: method, Params: json.RawMessage(raw)})
+		if resp.Error != nil {
+			t.Fatalf("%s failed: %+v", method, resp.Error)
+		}
+		if dst != nil {
+			if err := json.Unmarshal(resp.Result.(json.RawMessage), dst); err != nil {
+				t.Fatalf("unmarshal %s result: %v", method, err)
+			}
+		}
+	}
+
+	type idRes struct {
+		ID string `json:"id"`
+	}
+	var taskA, taskB, taskC idRes
+	call("views.call", `{"pluginId":"todo","method":"create","input":{"title":"First"}}`, &taskA)
+	call("views.call", `{"pluginId":"todo","method":"create","input":{"title":"Second"}}`, &taskB)
+	call("views.call", `{"pluginId":"todo","method":"create","input":{"title":"Third"}}`, &taskC)
+
+	type entryRes struct {
+		ID     string `json:"id"`
+		TaskID string `json:"taskId"`
+		Order  int    `json:"order"`
+	}
+	var entryA, entryB, entryC entryRes
+	call("views.call", fmt.Sprintf(`{"pluginId":"todo","method":"entryCreate","input":{"taskId":%q,"date":"2030-06-12","duration":30,"status":"open"}}`, taskA.ID), &entryA)
+	call("views.call", fmt.Sprintf(`{"pluginId":"todo","method":"entryCreate","input":{"taskId":%q,"date":"2030-06-12","duration":30,"status":"open"}}`, taskB.ID), &entryB)
+	call("views.call", fmt.Sprintf(`{"pluginId":"todo","method":"entryCreate","input":{"taskId":%q,"date":"2030-06-12","duration":30,"status":"open"}}`, taskC.ID), &entryC)
+	if entryA.Order != 1 || entryB.Order != 2 || entryC.Order != 3 {
+		t.Fatalf("unexpected initial orders: A=%d B=%d C=%d", entryA.Order, entryB.Order, entryC.Order)
+	}
+
+	call("views.call", fmt.Sprintf(`{"pluginId":"todo","method":"delete","input":{"id":%q}}`, taskB.ID), nil)
+	var restoredTask idRes
+	call("views.call", `{"pluginId":"todo","method":"create","input":{"title":"Second"}}`, &restoredTask)
+	var restoredEntry entryRes
+	call("views.call", fmt.Sprintf(`{"pluginId":"todo","method":"entryCreate","input":{"taskId":%q,"date":"2030-06-12","duration":30,"status":"open","order":%d}}`, restoredTask.ID, entryB.Order), &restoredEntry)
+	if restoredEntry.Order != 2 {
+		t.Fatalf("expected restored entry order 2, got %d", restoredEntry.Order)
+	}
+
+	var snap struct {
+		Entries []entryRes `json:"entries"`
+	}
+	call("views.call", `{"pluginId":"todo","method":"plannerSnapshot","input":{}}`, &snap)
+	if len(snap.Entries) != 3 {
+		t.Fatalf("expected 3 entries, got %+v", snap.Entries)
+	}
+	if snap.Entries[0].TaskID != taskA.ID || snap.Entries[1].TaskID != restoredTask.ID || snap.Entries[2].TaskID != taskC.ID {
+		t.Fatalf("restored entry lost original slot order: %+v", snap.Entries)
+	}
+}

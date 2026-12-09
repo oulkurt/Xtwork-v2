@@ -43,7 +43,7 @@
 
 - **双实体模型**：
   - 任务/习惯条目（`item:<id>`）：支持 `kind: "task" | "routine"`、分组 `group`、截止日期与时间、预计时长 `duration`、优先级、独立归档状态 `archived` 与备注，完整兼容已有 `todo__create`、`todo__list`、`todo__update`、`todo__complete`、`todo__delete` 与 `onContext` 契约。
-  - 日程排期条目（`entry:<id>`）：独立于任务完成状态，支持同一待办或习惯安排到多天或多个时段，具备 `open` / `done` / `skipped` 状态、顺延或复制到下一天、以及提前提醒（默认开始前 10 分钟，经 `xtwork.schedule` 与 `xtwork.notify` 触发）。新增 `todo__plan` 工具供智能体直接排入日期与时间块。
+  - 日程排期条目（`entry:<id>`）：独立于任务完成状态，支持同一待办或习惯安排到多天或多个时段，具备 `open` / `done` / `skipped` 状态、顺延或复制到下一天、以及提前提醒（默认开始前 10 分钟，经 `xtwork.schedule` 与 `xtwork.notify` 触发）。新增 `todo__plan` 工具供智能体直接排入日期与时间块。删除单个未关联领航员的待办后，5 秒撤销快照同时保存并回传每条排期的原始 `order`，恢复时保持当天排期顺序不漂移（实测效果见 ![待办撤销恢复排期顺序](screenshots/todo-undo-order-restored.png)）。
 - **响应式分栏与窄侧栏适配**：
   - 宽屏（大弹窗或拉宽至 `>= 760px`）默认左右分栏（左侧待办/习惯列表可拖拽调宽，右侧周规划区可折叠）；并排停靠（`360px`–`540px`）自动进入紧凑上下布局，周排期区默认高度 `38%` 并在 `< 430px` 自动精简导航顶栏、`< 400px` 自动切为单日列，保证 `360px` 最小宽度下零横向溢出。
   - 任务行与上下文菜单均内置「引用到当前对话」入口，一键把待办作为结构化 `todo-item` 上下文插入左侧对话输入框。
@@ -51,6 +51,14 @@
   - **时间轴视图（Calendar）**：24 小时网格、顶部不限时排期区、红线当前时刻指示、重叠时间块自动分列、双击空槽新建、拖拽落地 15 分钟吸附，以及卡片底边拖拽实时调整时长。
   - **视觉与主题**：分组确定性配色（字母/首字徽标 + 现代色块左竖条或经典边框切换），完全消费宿主注入的浅色/深色 Design Tokens。
 
-## 4. AI 生成插件规范（`plugin-creator`）
+## 4. 插件宿主生命周期并发约束（`plugin-host`）
+
+为消除 `plugins.reload`、`plugins.uninstall` 与定时任务、按名视图调用及同 ID 重装之间的并发竞态，[host.go](../plugin-host/host.go) 统一按 `opMu` → `h.mu` 的加锁顺序执行状态复核与目录清理：
+
+- **定时任务（`runSchedules`）**：在 `h.mu` 下快照候选插件与 `pluginID`，通过 `takeDueForPlugin` 在 `opMu` 与 `h.mu` 保护下复核未卸载、已启用、未失败且具备 `schedule` 权限后再调用 `takeDue`，防止卸载删数据目录后 `takeDue` 写盘重建目录；执行前经 `invokePluginWithCheck` 再次复核 `schedule` 权限，并以快照 `pluginID` 落盘审计。
+- **按名称调用视图（`views.call`）**：进入 `opMu` 与 `h.mu` 后同步复核 `plugin.load.View`、`h.tools[name]` 归属关系，以及 `plugin.revision` 变化后的最新工具入参 schema。
+- **卸载清理顺序与外观插件启停（`uninstallPlugin` / `setEnabled`）**：卸载先在锁内标记 `uninstalled = true`、停用并刷新工具目录，待 worker 关闭且 `installed/<id>` 与可选 `data/<id>` 目录全部删除完成后再从 `h.plugins` / `h.appearances` 释放 ID，期间对列表、注册表、工具目录与调度不可见；外观插件的 `setEnabled` 同步纳入 `app.opMu` 与 `app.uninstalled` 复核。确定性回归测试位于 [lifecycle_concurrency_test.go](../plugin-host/lifecycle_concurrency_test.go)。
+
+## 5. AI 生成插件规范（`plugin-creator`）
 
 内置技能 [plugin-creator/SKILL.md](../runtime/pi/skills/plugin-creator/SKILL.md) 已接入 [system-prompt.md](../runtime/pi/system-prompt.md) 与 [xiaotong-coach/SKILL.md](../runtime/pi/skills/xiaotong-coach/SKILL.md)。用户让 AI 生成 `api: 2` 插件时，智能体会评估边栏落位（`sidebar-top` / `sidebar-bottom`）与默认打开形态（`defaultSurface: "right-panel" | "modal"`），输出对应清单模板、沙箱 `worker.js`、窄栏自适应的严格 CSP 单文件 `ui/*.html`，以及可选的 `insertContext` 对话引用桥接。
