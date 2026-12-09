@@ -22,6 +22,9 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { useProjects, useQuietThreadShells } from "../../state/entities";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { toastManager } from "../ui/toast";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   DEFAULT_IM_DELEGATION_POLICY,
   LEADER_ROLE_TEMPLATES,
@@ -69,6 +72,42 @@ interface ConfigSnapshot {
   readonly awarenessKind: "all_local" | "projects" | "none";
   readonly projectIds: readonly string[];
   readonly imPolicy: ImDelegationPolicy;
+}
+
+function hasUnsavedConfigChanges(
+  snapshot: ConfigSnapshot | null,
+  draft: ConfigSnapshot,
+): boolean {
+  if (!snapshot) return false;
+  if (draft.name.trim() !== snapshot.name.trim()) return true;
+  if (draft.avatar !== snapshot.avatar) return true;
+  if (draft.role !== snapshot.role) return true;
+  const draftProjects = draft.awarenessKind === "projects" ? [...new Set(draft.projectIds)].sort() : [];
+  const snapProjects = snapshot.awarenessKind === "projects" ? [...new Set(snapshot.projectIds)].sort() : [];
+  if (draft.awarenessKind !== snapshot.awarenessKind) return true;
+  if (
+    draftProjects.length !== snapProjects.length ||
+    draftProjects.some((id, idx) => snapProjects[idx] !== id)
+  ) {
+    return true;
+  }
+  const nextPolicy = normalizeImPolicy(draft.imPolicy);
+  const basePolicy = normalizeImPolicy(snapshot.imPolicy);
+  if (
+    nextPolicy.ownerDm.delegationMode !== basePolicy.ownerDm.delegationMode ||
+    nextPolicy.ownerDm.progressReportMode !== basePolicy.ownerDm.progressReportMode ||
+    [...nextPolicy.ownerDm.allowedProjectIds].sort().join("\0") !==
+      [...basePolicy.ownerDm.allowedProjectIds].sort().join("\0")
+  ) {
+    return true;
+  }
+  if (
+    nextPolicy.group.delegationMode !== basePolicy.group.delegationMode ||
+    nextPolicy.group.progressReportMode !== basePolicy.group.progressReportMode
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function PausedMessageBody({
@@ -215,10 +254,11 @@ export function LeaderSupervisoryBar({
   const [loadError, setLoadError] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [pausedNotice, setPausedNotice] = useState("");
   const [error, setError] = useState("");
   const [confirmingArchive, setConfirmingArchive] = useState(false);
+  const [pendingConfigExit, setPendingConfigExit] = useState<"close" | "attention" | null>(null);
   const [showAllThreads, setShowAllThreads] = useState(false);
   const [expandedPausedIds, setExpandedPausedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [diagnosticsFallback, setDiagnosticsFallback] = useState("");
@@ -275,11 +315,12 @@ export function LeaderSupervisoryBar({
     setExpanded(false);
     setConfigOpen(false);
     setConfirmingArchive(false);
+    setPendingConfigExit(null);
     setShowAllThreads(false);
     setExpandedPausedIds(new Set());
     setDiagnosticsFallback("");
     setError("");
-    setNotice("");
+    setPausedNotice("");
     openedSnapshotRef.current = null;
     if (!desktop) return;
     const controller = new AbortController();
@@ -351,17 +392,19 @@ export function LeaderSupervisoryBar({
           const pendingNotice = pendingNavigatorNoticeByLeaderId.get(detail.leader.id);
           if (pendingNotice) {
             pendingNavigatorNoticeByLeaderId.delete(detail.leader.id);
-            setNotice(pendingNotice);
+            toastManager.add({
+              type: "info",
+              title: pendingNotice,
+            });
           }
         }
       } catch (cause) {
         if (!controller.signal.aborted) {
           setLoadError(
-            cause instanceof Error
-              ? cause.message
-              : isEn
-                ? "Failed to load Navigator controls."
-                : "加载领航员控制栏失败。",
+            formatXtworkError(cause, {
+              lang,
+              fallback: isEn ? "Failed to load Navigator controls." : "加载领航员控制栏失败。",
+            }),
           );
         }
       }
@@ -412,6 +455,27 @@ export function LeaderSupervisoryBar({
       if (detail?.leaderId && overview?.leader.id && detail.leaderId !== overview.leader.id) {
         return;
       }
+      if (overview) {
+        const normalizedPolicy = normalizeImPolicy(overview.leader.imPolicy);
+        const projectIds = [...overview.leader.awarenessScope.projectIds];
+        openedSnapshotRef.current = {
+          name: overview.leader.name,
+          avatar: overview.leader.avatar,
+          role: overview.leader.role,
+          awarenessKind: overview.leader.awarenessScope.kind,
+          projectIds,
+          imPolicy: normalizedPolicy,
+        };
+        setDraftName(overview.leader.name);
+        setDraftAvatar(overview.leader.avatar);
+        setDraftRole(overview.leader.role);
+        setDraftAwarenessKind(overview.leader.awarenessScope.kind);
+        setDraftProjectIds(projectIds);
+        setDraftImPolicy(normalizedPolicy);
+      }
+      setPendingConfigExit(null);
+      setConfirmingArchive(false);
+      setDiagnosticsFallback("");
       setExpanded(false);
       setConfigOpen(true);
     };
@@ -419,7 +483,27 @@ export function LeaderSupervisoryBar({
     return () => {
       window.removeEventListener("xtwork:open-navigator-config", onOpenConfig);
     };
-  }, [overview?.leader.id]);
+  }, [overview]);
+
+  const isConfigDirty = useMemo(
+    () =>
+      configOpen &&
+      hasUnsavedConfigChanges(openedSnapshotRef.current, {
+        name: draftName,
+        avatar: draftAvatar,
+        role: draftRole,
+        awarenessKind: draftAwarenessKind,
+        projectIds: draftProjectIds,
+        imPolicy: draftImPolicy,
+      }),
+    [configOpen, draftName, draftAvatar, draftRole, draftAwarenessKind, draftProjectIds, draftImPolicy],
+  );
+
+  useEffect(() => {
+    if (!isConfigDirty && pendingConfigExit !== null) {
+      setPendingConfigExit(null);
+    }
+  }, [isConfigDirty, pendingConfigExit]);
 
   useEffect(() => {
     if (!expanded && !configOpen) return;
@@ -427,9 +511,19 @@ export function LeaderSupervisoryBar({
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
       if (configOpen) {
+        if (pendingConfigExit !== null) {
+          setPendingConfigExit(null);
+          return;
+        }
+        if (isConfigDirty) {
+          setPendingConfigExit("close");
+          panelRef.current?.scrollTo({ top: 0 });
+          return;
+        }
         setConfigOpen(false);
         setConfirmingArchive(false);
         setDiagnosticsFallback("");
+        openedSnapshotRef.current = null;
         manageTriggerRef.current?.focus();
       } else if (expanded) {
         setExpanded(false);
@@ -439,7 +533,7 @@ export function LeaderSupervisoryBar({
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [expanded, configOpen]);
+  }, [expanded, configOpen, isConfigDirty, pendingConfigExit]);
 
   useEffect(() => {
     if (!expanded && !configOpen) {
@@ -486,7 +580,7 @@ export function LeaderSupervisoryBar({
       observer?.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [expanded, configOpen, notice, error, confirmingArchive, diagnosticsFallback]);
+  }, [expanded, configOpen, pausedNotice, error, confirmingArchive, diagnosticsFallback, pendingConfigExit]);
 
   const nonApprovalNeedsYouThreads =
     overview?.needsYou.threads.filter(
@@ -604,7 +698,61 @@ export function LeaderSupervisoryBar({
   function closeConfigPanel() {
     setConfigOpen(false);
     setConfirmingArchive(false);
+    setPendingConfigExit(null);
     setDiagnosticsFallback("");
+    openedSnapshotRef.current = null;
+  }
+
+  function resetDraftsToSnapshot() {
+    const snap = openedSnapshotRef.current;
+    if (snap) {
+      setDraftName(snap.name);
+      setDraftAvatar(snap.avatar);
+      setDraftRole(snap.role);
+      setDraftAwarenessKind(snap.awarenessKind);
+      setDraftProjectIds(snap.projectIds);
+      setDraftImPolicy(snap.imPolicy);
+    } else {
+      setDraftName(leader.name);
+      setDraftAvatar(leader.avatar);
+      setDraftRole(leader.role);
+      setDraftAwarenessKind(leader.awarenessScope.kind);
+      setDraftProjectIds(leader.awarenessScope.projectIds);
+      setDraftImPolicy(normalizeImPolicy(leader.imPolicy));
+    }
+  }
+
+  function requestConfigExit(target: "close" | "attention") {
+    if (!configOpen) {
+      if (target === "attention") {
+        setExpanded((value) => {
+          if (value) setShowAllThreads(false);
+          return !value;
+        });
+      }
+      return;
+    }
+    if (isConfigDirty) {
+      setPendingConfigExit(target);
+      panelRef.current?.scrollTo({ top: 0 });
+      return;
+    }
+    closeConfigPanel();
+    if (target === "attention") {
+      setExpanded(true);
+    }
+  }
+
+  function confirmDiscardConfigExit() {
+    const target = pendingConfigExit;
+    resetDraftsToSnapshot();
+    setError("");
+    closeConfigPanel();
+    if (target === "attention") {
+      setExpanded(true);
+    } else {
+      manageTriggerRef.current?.focus();
+    }
   }
 
   async function refreshOverview() {
@@ -619,33 +767,55 @@ export function LeaderSupervisoryBar({
   }
 
   async function runAction(
-    work: () => Promise<string | void>,
+    actionKey: string,
+    work: () => Promise<string | { readonly message: string; readonly inline?: boolean; readonly variant?: "success" | "info" | "warning" } | void>,
     successMessage?: string,
-    options?: { readonly skipRefresh?: boolean },
+    options?: { readonly skipRefresh?: boolean; readonly notifyVariant?: "success" | "info" | "warning" },
   ) {
-    setBusy(true);
+    if (busyActionKey === actionKey) return;
+    setBusyActionKey(actionKey);
     setError("");
-    setNotice("");
-    let customNotice: string | void;
+    setPausedNotice("");
+    let customOutcome: string | { readonly message: string; readonly inline?: boolean; readonly variant?: "success" | "info" | "warning" } | void;
     try {
-      customNotice = await work();
+      customOutcome = await work();
     } catch (cause) {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Action failed. Please try again."
-            : "操作失败，请重试。",
+        formatXtworkError(cause, {
+          lang,
+          draftPreserved: configOpen,
+          fallback: isEn ? "Action failed. Please try again." : "操作失败，请重试。",
+        }),
       );
-      setBusy(false);
+      setBusyActionKey((prev) => (prev === actionKey ? null : prev));
       return;
     }
 
-    const message = typeof customNotice === "string" ? customNotice : successMessage;
-    if (message) setNotice(message);
+    const message =
+      typeof customOutcome === "string"
+        ? customOutcome
+        : customOutcome && typeof customOutcome === "object"
+          ? customOutcome.message
+          : successMessage;
+    const isInline = typeof customOutcome === "object" && customOutcome !== null && Boolean(customOutcome.inline);
+    const variant =
+      typeof customOutcome === "object" && customOutcome !== null && customOutcome.variant
+        ? customOutcome.variant
+        : (options?.notifyVariant ?? "success");
+
+    if (message) {
+      if (isInline) {
+        setPausedNotice(message);
+      } else {
+        toastManager.add({
+          type: variant,
+          title: message,
+        });
+      }
+    }
 
     if (options?.skipRefresh) {
-      setBusy(false);
+      setBusyActionKey((prev) => (prev === actionKey ? null : prev));
       return;
     }
 
@@ -653,12 +823,16 @@ export function LeaderSupervisoryBar({
       await refreshOverview();
     } catch (refreshCause) {
       setError(
-        isEn
-          ? `Action succeeded, but refreshing status failed: ${refreshCause instanceof Error ? refreshCause.message : "please retry."}`
-          : `操作已生效，但刷新状态失败：${refreshCause instanceof Error ? refreshCause.message : "请稍后重试。"}`,
+        formatXtworkError(refreshCause, {
+          lang,
+          draftPreserved: configOpen,
+          fallback: isEn
+            ? "Action succeeded, but refreshing status failed. Please retry."
+            : "操作已生效，但刷新状态失败，请稍后重试。",
+        }),
       );
     }
-    setBusy(false);
+    setBusyActionKey((prev) => (prev === actionKey ? null : prev));
   }
 
   async function handleSaveConfig(event: FormEvent) {
@@ -719,11 +893,14 @@ export function LeaderSupervisoryBar({
 
     if (Object.keys(patch).length === 0) {
       closeConfigPanel();
-      setNotice(isEn ? "No changes to save." : "未检测到设置变更。");
+      toastManager.add({
+        type: "info",
+        title: isEn ? "No changes to save." : "未检测到设置变更。",
+      });
       return;
     }
 
-    await runAction(async () => {
+    await runAction("save-config", async () => {
       await leaderRequest(`leaders/${leader.id}/update`, patch);
       closeConfigPanel();
     }, isEn ? "Navigator settings saved." : "领航员设置已保存。");
@@ -731,16 +908,19 @@ export function LeaderSupervisoryBar({
 
   async function handleRebindConnection(connectionId: string, nextLeaderId: string) {
     if (!nextLeaderId || nextLeaderId === leader.id) return;
-    await runAction(async () => {
+    await runAction(`rebind:${connectionId}`, async () => {
       const res = await leaderRequest<{ syncPending?: boolean }>("connections/rebind", {
         connectionId,
         leaderId: nextLeaderId,
       });
       const target = allLeaders.find((item) => item.leader.id === nextLeaderId)?.leader.name ?? nextLeaderId;
       if (res.syncPending) {
-        return isEn
-          ? `Rebind to ${target} saved; waiting for IM bridge sync retry.`
-          : `已保存换绑至「${target}」，远程桥接同步待重试确认。`;
+        return {
+          message: isEn
+            ? `Rebind to ${target} saved; waiting for IM bridge sync retry.`
+            : `已保存换绑至「${target}」，远程桥接同步待重试确认。`,
+          variant: "warning",
+        };
       }
       return isEn
         ? `Connection rebound to ${target}. New messages route there while history stays preserved.`
@@ -749,10 +929,10 @@ export function LeaderSupervisoryBar({
   }
 
   async function handleArchiveNavigator() {
-    if (isDefaultNavigator || !overview) return;
-    setBusy(true);
+    if (isDefaultNavigator || !overview || busyActionKey === "archive") return;
+    setBusyActionKey("archive");
     setError("");
-    setNotice("");
+    setPausedNotice("");
     try {
       const hasBoundChannels =
         overview.connections.length > 0 ||
@@ -775,13 +955,20 @@ export function LeaderSupervisoryBar({
         jumpToThread(fallback.threadId);
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : isEn ? "Failed to archive Navigator." : "归档领航员失败。");
+      setError(
+        formatXtworkError(cause, {
+          lang,
+          draftPreserved: configOpen,
+          fallback: isEn ? "Failed to archive Navigator." : "归档领航员失败。",
+        }),
+      );
     }
-    setBusy(false);
+    setBusyActionKey((prev) => (prev === "archive" ? null : prev));
   }
 
   async function handleCopyDiagnostics() {
     await runAction(
+      "copy-diagnostics",
       async () => {
         const res = await leaderRequest<{ text: string }>(`leaders/${leader.id}/diagnostics`);
         if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
@@ -793,9 +980,12 @@ export function LeaderSupervisoryBar({
           }
         }
         setDiagnosticsFallback(res.text);
-        return isEn
-          ? "Clipboard unavailable; copy the redacted diagnostics below."
-          : "当前环境不支持自动复制，请手动选择下方脱敏诊断信息复制。";
+        return {
+          message: isEn
+            ? "Clipboard unavailable; copy the redacted diagnostics below."
+            : "当前环境不支持自动复制，请手动选择下方脱敏诊断信息复制。",
+          variant: "info",
+        };
       },
       undefined,
       { skipRefresh: true },
@@ -806,14 +996,14 @@ export function LeaderSupervisoryBar({
     const resetNotice = isEn
       ? "Started a fresh model context. History, memory, todos, and IM bindings remain intact."
       : "已开启全新模型上下文，历史消息、记忆、待办与聊天软件连接均已保留。";
-    await runAction(async () => {
+    await runAction("reset-session", async () => {
       const res = await leaderRequest<{ threadId: string }>(`leaders/${leader.id}/reset-session`, {});
       if (res.threadId) {
         pendingNavigatorNoticeByLeaderId.set(leader.id, resetNotice);
         closeConfigPanel();
         jumpToThread(res.threadId);
       }
-      return resetNotice;
+      return { message: resetNotice, variant: "info" };
     });
   }
 
@@ -908,7 +1098,15 @@ export function LeaderSupervisoryBar({
           ))}
           {overview.needsYou.runningCount > 0 ? (
             <span className="hidden shrink-0 text-xs leading-none text-muted-foreground @[640px]:inline">
-              {isEn ? `${overview.needsYou.runningCount} running` : `${overview.needsYou.runningCount} 项进行中`}
+              {isEn ? (
+                <>
+                  <span className="xtwork-tabular">{overview.needsYou.runningCount}</span> running
+                </>
+              ) : (
+                <>
+                  <span className="xtwork-tabular">{overview.needsYou.runningCount}</span> 项进行中
+                </>
+              )}
             </span>
           ) : null}
         </div>
@@ -919,15 +1117,18 @@ export function LeaderSupervisoryBar({
           ref={needsYouTriggerRef}
           size="sm"
           variant={totalAttention > 0 ? "default" : "outline"}
-          aria-label={`Needs You (${totalAttention})`}
+          aria-label={isEn ? `Needs You (${totalAttention})` : `待你处理 (${totalAttention})`}
           aria-expanded={expanded}
           aria-controls="leader-needs-you-panel"
-          title={`Needs You (${totalAttention})`}
-          className={`h-7 min-h-7 px-2 text-xs @[470px]:px-2.5 ${
+          title={isEn ? `Needs You (${totalAttention})` : `待你处理 (${totalAttention})`}
+          className={`xtwork-press h-7 min-h-7 px-2 text-xs @[470px]:px-2.5 ${
             expanded && totalAttention === 0 ? "border-primary/60 bg-accent ring-1 ring-primary" : ""
           }`}
           onClick={() => {
-            closeConfigPanel();
+            if (configOpen) {
+              requestConfigExit("attention");
+              return;
+            }
             setExpanded((value) => {
               if (value) setShowAllThreads(false);
               return !value;
@@ -939,8 +1140,11 @@ export function LeaderSupervisoryBar({
           ) : (
             <CheckCircle2Icon className="mr-1 size-3.5" aria-hidden="true" />
           )}
-          <span className="hidden @[470px]:inline">Needs You ({totalAttention})</span>
-          <span className="tabular-nums @[470px]:hidden">{totalAttention}</span>
+          <span className="hidden @[470px]:inline">
+            {isEn ? "Needs You" : "待你处理"}{" "}
+            <span className="xtwork-tabular">({totalAttention})</span>
+          </span>
+          <span className="xtwork-tabular @[470px]:hidden">{totalAttention}</span>
           {expanded ? (
             <ChevronUpIcon className="ml-1 size-3.5" aria-hidden="true" />
           ) : (
@@ -952,10 +1156,11 @@ export function LeaderSupervisoryBar({
           variant="outline"
           aria-label={isPaused ? (isEn ? "Resume" : "恢复") : isEn ? "Pause" : "暂停"}
           title={isPaused ? (isEn ? "Resume" : "恢复") : isEn ? "Pause" : "暂停"}
-          className="h-7 min-h-7 px-2 text-xs @[410px]:px-2.5"
-          disabled={busy}
+          className="xtwork-press h-7 min-h-7 px-2 text-xs @[410px]:px-2.5"
+          disabled={busyActionKey === "toggle-pause" || busyActionKey === "archive"}
           onClick={() =>
             void runAction(
+              "toggle-pause",
               async () => {
                 await leaderRequest(`leaders/${leader.id}/${isPaused ? "resume" : "pause"}`, {});
               },
@@ -969,7 +1174,14 @@ export function LeaderSupervisoryBar({
             )
           }
         >
-          {isPaused ? (
+          {busyActionKey === "toggle-pause" ? (
+            <>
+              <Loader2Icon className="size-3.5 animate-spin @[410px]:mr-1" aria-hidden="true" />
+              <span className="hidden @[410px]:inline">
+                {isPaused ? (isEn ? "Resume" : "恢复") : isEn ? "Pause" : "暂停"}
+              </span>
+            </>
+          ) : isPaused ? (
             <>
               <PlayIcon className="size-3.5 @[410px]:mr-1" aria-hidden="true" />
               <span className="hidden @[410px]:inline">{isEn ? "Resume" : "恢复"}</span>
@@ -989,12 +1201,12 @@ export function LeaderSupervisoryBar({
           title={isEn ? "Manage" : "管理"}
           aria-expanded={configOpen}
           aria-controls="leader-config-panel"
-          className={`h-7 min-h-7 px-2 text-xs @[350px]:px-2.5 ${
+          className={`xtwork-press h-7 min-h-7 px-2 text-xs @[350px]:px-2.5 ${
             configOpen ? "border-primary/60 bg-accent ring-1 ring-primary" : ""
           }`}
           onClick={() => {
             if (configOpen) {
-              closeConfigPanel();
+              requestConfigExit("close");
             } else {
               openConfigPanel();
             }
@@ -1014,21 +1226,23 @@ export function LeaderSupervisoryBar({
     </div>
   );
 
-  const statusBanners =
-    notice || error ? (
-      <>
-        {notice ? (
-          <p className="mb-1.5 text-xs text-emerald-700 dark:text-emerald-400" role="status">
-            {notice}
-          </p>
-        ) : null}
-        {error ? (
-          <p className="mb-1.5 text-xs text-destructive" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </>
-    ) : null;
+  const inlineErrorBanner = error ? (
+    <div
+      data-testid="leader-bar-error"
+      role="alert"
+      className="flex items-start justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+    >
+      <span className="min-w-0 flex-1 break-words">{error}</span>
+      <button
+        type="button"
+        aria-label={isEn ? "Dismiss error" : "关闭错误提示"}
+        onClick={() => setError("")}
+        className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
+      >
+        <XIcon className="size-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  ) : null;
 
   const activePanel = expanded ? (
     <div
@@ -1036,8 +1250,9 @@ export function LeaderSupervisoryBar({
       ref={panelRef}
       data-testid="leader-needs-you-panel"
       style={drawerMaxHeight !== null ? { maxHeight: drawerMaxHeight } : undefined}
-      className="max-h-[min(70vh,calc(100vh-220px))] overflow-y-auto space-y-3 rounded-2xl border border-border/80 bg-popover/95 p-4 shadow-lg backdrop-blur-md"
+      className="xtwork-panel-enter-top max-h-[min(70vh,calc(100vh-220px))] overflow-y-auto space-y-3 rounded-2xl border border-border/80 bg-popover/95 p-4 shadow-lg backdrop-blur-md"
     >
+      {inlineErrorBanner}
       {overview.approvals.length > 0 ? (
         <div className="space-y-2">
           <h3 className="text-xs font-semibold text-foreground">
@@ -1048,8 +1263,10 @@ export function LeaderSupervisoryBar({
             const fullSnapshot = item.contentSnapshot ?? item.contentPreview;
             const destinationLabel =
               item.targetChatName || item.targetChatId || item.targetScope || audienceLabel(item.replyAudience);
+            const approvalKey = `approval:${item.id}`;
+            const itemBusy = busyActionKey === approvalKey || busyActionKey === "archive";
             const canApprove =
-              !busy &&
+              !itemBusy &&
               Boolean(item.turnId) &&
               (!isSnapshotShare || (typeof fullSnapshot === "string" && fullSnapshot.length > 0));
             return (
@@ -1081,17 +1298,22 @@ export function LeaderSupervisoryBar({
                   <div className="flex items-center gap-1.5">
                     <Button
                       size="sm"
+                      className="xtwork-press"
                       disabled={!canApprove}
                       onClick={() =>
-                        void runAction(async () => {
-                          await leaderRequest("approvals/decide", {
-                            id: item.id,
-                            approved: true,
-                            expectedRunId: item.turnId,
-                            expectedAudience: item.replyAudience,
-                            ...(item.snapshotHash ? { expectedSnapshotHash: item.snapshotHash } : {}),
-                          });
-                        }, isEn ? "Approved once." : "已单次批准该操作。")
+                        void runAction(
+                          approvalKey,
+                          async () => {
+                            await leaderRequest("approvals/decide", {
+                              id: item.id,
+                              approved: true,
+                              expectedRunId: item.turnId,
+                              expectedAudience: item.replyAudience,
+                              ...(item.snapshotHash ? { expectedSnapshotHash: item.snapshotHash } : {}),
+                            });
+                          },
+                          isEn ? "Approved once." : "已单次批准该操作。",
+                        )
                       }
                     >
                       {isEn ? "Allow once" : "允许一次"}
@@ -1099,16 +1321,21 @@ export function LeaderSupervisoryBar({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={busy || !item.turnId}
+                      className="xtwork-press"
+                      disabled={itemBusy || !item.turnId}
                       onClick={() =>
-                        void runAction(async () => {
-                          await leaderRequest("approvals/decide", {
-                            id: item.id,
-                            approved: false,
-                            expectedRunId: item.turnId,
-                            expectedAudience: item.replyAudience,
-                          });
-                        }, isEn ? "Declined." : "已拒绝该操作。")
+                        void runAction(
+                          approvalKey,
+                          async () => {
+                            await leaderRequest("approvals/decide", {
+                              id: item.id,
+                              approved: false,
+                              expectedRunId: item.turnId,
+                              expectedAudience: item.replyAudience,
+                            });
+                          },
+                          isEn ? "Declined." : "已拒绝该操作。",
+                        )
                       }
                     >
                       {isEn ? "Decline" : "拒绝"}
@@ -1118,9 +1345,18 @@ export function LeaderSupervisoryBar({
                 {isSnapshotShare ? (
                   <div className="space-y-1">
                     <div className="text-[11px] text-amber-800 dark:text-amber-200">
-                      {isEn
-                        ? `This complete immutable snapshot (${fullSnapshot?.length ?? 0} chars) will be copied once to the target group without granting live private memory access:`
-                        : `以下完整不可变快照（共 ${fullSnapshot?.length ?? 0} 字符）将在批准后一次性复制到目标群聊，不会开放私有记忆实时读取：`}
+                      {isEn ? (
+                        <>
+                          This complete immutable snapshot (
+                          <span className="xtwork-tabular">{fullSnapshot?.length ?? 0}</span> chars)
+                          will be copied once to the target group without granting live private memory access:
+                        </>
+                      ) : (
+                        <>
+                          以下完整不可变快照（共{" "}
+                          <span className="xtwork-tabular">{fullSnapshot?.length ?? 0}</span> 字符）将在批准后一次性复制到目标群聊，不会开放私有记忆实时读取：
+                        </>
+                      )}
                     </div>
                     <pre
                       data-testid={`approval-snapshot-${item.id}`}
@@ -1145,8 +1381,15 @@ export function LeaderSupervisoryBar({
           <h3 className="text-xs font-semibold text-foreground">
             {isEn ? "Queued while paused" : "暂停期间积压消息（待审重投）"}
           </h3>
+          {pausedNotice ? (
+            <p className="text-xs text-amber-700 dark:text-amber-300" role="status">
+              {pausedNotice}
+            </p>
+          ) : null}
           {overview.pausedPending.map((item) => {
             const isBodyExpanded = expandedPausedIds.has(item.id);
+            const pausedKey = `paused:${item.id}`;
+            const pausedBusy = busyActionKey === pausedKey || busyActionKey === "archive";
             return (
               <div
                 key={item.id}
@@ -1176,9 +1419,10 @@ export function LeaderSupervisoryBar({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={busy || isPaused}
+                    className="xtwork-press"
+                    disabled={pausedBusy || isPaused}
                     onClick={() =>
-                      void runAction(async () => {
+                      void runAction(pausedKey, async () => {
                         const res = await leaderRequest<{
                           count?: number;
                           blockedIds?: string[];
@@ -1188,19 +1432,37 @@ export function LeaderSupervisoryBar({
                           messageIds: [item.id],
                           decision: "replay",
                         });
-                        if ((res.count ?? 0) > 0) return isEn ? "Replayed with original idempotency key." : "已按原幂等键重新投递。";
+                        if ((res.count ?? 0) > 0) {
+                          return isEn ? "Replayed with original idempotency key." : "已按原幂等键重新投递。";
+                        }
                         if (res.blockedIds && res.blockedIds.length > 0) {
-                          return isEn ? "Chat or contact is blocked; replay refused." : "该消息所属聊天或联系人已被屏蔽，已拒绝重投。";
+                          return {
+                            message: isEn
+                              ? "Chat or contact is blocked; replay refused."
+                              : "该消息所属聊天或联系人已被屏蔽，已拒绝重投。",
+                            inline: true,
+                          };
                         }
                         if (res.heldIds && res.heldIds.length > 0) {
-                          return isEn ? "Access policy changed to require approval; returned to held list." : "该消息权限已变更为需审批，已退回待批准列表。";
+                          return {
+                            message: isEn
+                              ? "Access policy changed to require approval; returned to held list."
+                              : "该消息权限已变更为需审批，已退回待批准列表。",
+                            inline: true,
+                          };
                         }
                         if (res.skippedIds && res.skippedIds.length > 0) {
-                          return isEn
-                            ? "Connection or Navigator is paused/inactive; message stays queued."
-                            : "当前连接或领航员处于暂停/未激活状态，消息仍保留在暂停积压队列中。";
+                          return {
+                            message: isEn
+                              ? "Connection or Navigator is paused/inactive; message stays queued."
+                              : "当前连接或领航员处于暂停/未激活状态，消息仍保留在暂停积压队列中。",
+                            inline: true,
+                          };
                         }
-                        return isEn ? "No replayable message found." : "未找到可重投的积压消息。";
+                        return {
+                          message: isEn ? "No replayable message found." : "未找到可重投的积压消息。",
+                          inline: true,
+                        };
                       })
                     }
                   >
@@ -1209,14 +1471,19 @@ export function LeaderSupervisoryBar({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={busy}
+                    className="xtwork-press"
+                    disabled={pausedBusy}
                     onClick={() =>
-                      void runAction(async () => {
-                        await leaderRequest(`leaders/${leader.id}/paused-decide`, {
-                          messageIds: [item.id],
-                          decision: "dismiss",
-                        });
-                      }, isEn ? "Queued message dismissed." : "已忽略该积压消息。")
+                      void runAction(
+                        pausedKey,
+                        async () => {
+                          await leaderRequest(`leaders/${leader.id}/paused-decide`, {
+                            messageIds: [item.id],
+                            decision: "dismiss",
+                          });
+                        },
+                        isEn ? "Queued message dismissed." : "已忽略该积压消息。",
+                      )
                     }
                   >
                     {isEn ? "Dismiss" : "忽略"}
@@ -1240,9 +1507,15 @@ export function LeaderSupervisoryBar({
 
       <div className="space-y-1.5">
         <h3 className="text-xs font-semibold text-foreground">
-          {isEn
-            ? `Scoped task activity (${overview.needsYou.threads.length})`
-            : `受权范围任务动态（${overview.needsYou.threads.length}）`}
+          {isEn ? (
+            <>
+              Scoped task activity (<span className="xtwork-tabular">{overview.needsYou.threads.length}</span>)
+            </>
+          ) : (
+            <>
+              受权范围任务动态（<span className="xtwork-tabular">{overview.needsYou.threads.length}</span>）
+            </>
+          )}
         </h3>
         {overview.needsYou.threads.length === 0 ? (
           <p className="text-xs text-muted-foreground">
@@ -1294,21 +1567,70 @@ export function LeaderSupervisoryBar({
       ref={panelRef}
       data-testid="leader-config-panel"
       style={drawerMaxHeight !== null ? { maxHeight: drawerMaxHeight } : undefined}
-      className="max-h-[min(72vh,calc(100vh-220px))] overflow-y-auto space-y-4 rounded-2xl border border-border/80 bg-popover/95 p-4 shadow-lg backdrop-blur-md"
+      className="xtwork-panel-enter-top max-h-[min(72vh,calc(100vh-220px))] overflow-y-auto space-y-4 rounded-2xl border border-border/80 bg-popover/95 p-4 shadow-lg backdrop-blur-md"
     >
       <div className="flex items-center justify-between gap-2">
-        <h3 className="min-w-0 truncate text-sm font-semibold text-foreground">
+        <h3 className="xtwork-cjk-heading min-w-0 truncate text-sm font-semibold text-foreground">
           {isEn ? `Navigator settings · ${leader.name}` : `领航员设置 · ${leader.name}`}
         </h3>
         <button
           type="button"
           aria-label={isEn ? "Close Navigator settings" : "关闭领航员设置"}
-          onClick={closeConfigPanel}
-          className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+          onClick={() => requestConfigExit("close")}
+          className="xtwork-press shrink-0 rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
         >
           <XIcon className="size-4" aria-hidden="true" />
         </button>
       </div>
+
+      {pendingConfigExit !== null ? (
+        <div
+          data-testid="leader-config-discard-guard"
+          role="alertdialog"
+          aria-label={isEn ? "Unsaved changes" : "有未保存的设置更改"}
+          className="xtwork-panel-enter-top flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
+        >
+          <span className="xtwork-cjk-prose font-medium text-foreground">
+            {pendingConfigExit === "attention"
+              ? isEn
+                ? "Discard unsaved Navigator settings and switch to Needs You?"
+                : "当前有未保存的设置修改，放弃更改并切换到待处理面板吗？"
+              : isEn
+                ? "Discard unsaved Navigator settings?"
+                : "当前有未保存的设置修改，确定放弃更改并关闭吗？"}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              className="xtwork-press"
+              data-testid="leader-config-keep-editing"
+              onClick={() => setPendingConfigExit(null)}
+            >
+              {isEn ? "Keep editing" : "继续编辑"}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="destructive"
+              className="xtwork-press"
+              data-testid="leader-config-confirm-discard"
+              onClick={confirmDiscardConfigExit}
+            >
+              {pendingConfigExit === "attention"
+                ? isEn
+                  ? "Discard & switch"
+                  : "放弃并切换"
+                : isEn
+                  ? "Discard changes"
+                  : "放弃更改"}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {inlineErrorBanner}
 
       <LeaderMemoryPanel
         leaderId={leader.id}
@@ -1353,9 +1675,9 @@ export function LeaderSupervisoryBar({
               lang={lang}
               onRoleUpdated={(nextRole) => {
                 setDraftRole(nextRole);
-                if (openConfigSnapshotRef.current) {
-                  openConfigSnapshotRef.current = {
-                    ...openConfigSnapshotRef.current,
+                if (openedSnapshotRef.current) {
+                  openedSnapshotRef.current = {
+                    ...openedSnapshotRef.current,
                     role: nextRole,
                   };
                 }
@@ -1394,7 +1716,7 @@ export function LeaderSupervisoryBar({
               <p className="text-[11px] text-muted-foreground">
                 {isEn
                   ? "Controls which local desktop threads appear in Needs You; remote IM chats remain isolated by default"
-                  : "仅授权桌面控制面主动聚合本机任务进展与 Needs You；群聊与私聊默认保持隔离"}
+                  : "仅授权桌面控制面主动聚合本机任务进展与待你处理事项；群聊与私聊默认保持隔离"}
               </p>
             </div>
             <select
@@ -1545,7 +1867,7 @@ export function LeaderSupervisoryBar({
                           data-testid={`leader-rebind-select-${conn.id}`}
                           aria-label={isEn ? `Rebind ${conn.platform} connection` : `换绑 ${navigatorChannelLabel(conn.platform, lang)} 连接`}
                           value={conn.desiredLeaderId ?? leader.id}
-                          disabled={busy}
+                          disabled={busyActionKey === `rebind:${conn.id}` || busyActionKey === "archive"}
                           onChange={(event) => void handleRebindConnection(conn.id!, event.target.value)}
                           className="min-w-0 max-w-full rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground"
                         >
@@ -1773,25 +2095,42 @@ export function LeaderSupervisoryBar({
               type="button"
               size="sm"
               variant="outline"
-              disabled={busy}
+              className="xtwork-press"
+              disabled={busyActionKey === "reset-session" || busyActionKey === "archive"}
               onClick={() => void handleResetSession()}
             >
-              <RotateCcwIcon className="mr-1 size-3.5" aria-hidden="true" />
+              {busyActionKey === "reset-session" ? (
+                <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RotateCcwIcon className="mr-1 size-3.5" aria-hidden="true" />
+              )}
               {isEn ? "Reset context" : "重置对话"}
             </Button>
             <Button
               type="button"
               size="sm"
               variant="outline"
-              disabled={busy}
+              className="xtwork-press"
+              disabled={busyActionKey === "copy-diagnostics"}
               onClick={() => void handleCopyDiagnostics()}
             >
-              <ClipboardCopyIcon className="mr-1 size-3.5" aria-hidden="true" />
+              {busyActionKey === "copy-diagnostics" ? (
+                <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <ClipboardCopyIcon className="mr-1 size-3.5" aria-hidden="true" />
+              )}
               {isEn ? "Copy diagnostics" : "复制脱敏诊断"}
             </Button>
           </div>
-          <Button type="submit" size="sm" disabled={busy || !draftName.trim()}>
-            {busy ? <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" /> : null}
+          <Button
+            type="submit"
+            size="sm"
+            className="xtwork-press"
+            disabled={busyActionKey === "save-config" || busyActionKey === "archive" || !draftName.trim()}
+          >
+            {busyActionKey === "save-config" ? (
+              <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+            ) : null}
             {isEn ? "Save settings" : "保存设置"}
           </Button>
         </div>
@@ -1810,7 +2149,7 @@ export function LeaderSupervisoryBar({
                   {overview.pausedPending.length > 0
                     ? isEn
                       ? "Resolve queued paused messages in Needs You before archiving."
-                      : "请先在 Needs You 中处理暂停积压消息后再归档。"
+                      : "请先在「待你处理」中处理暂停积压消息后再归档。"
                     : isEn
                       ? "Archiving stops this Navigator from accepting new work; historical threads stay readable."
                       : "归档后该领航员不再接单，历史消息仍保留可查。"}
@@ -1822,16 +2161,16 @@ export function LeaderSupervisoryBar({
                   size="sm"
                   variant="outline"
                   data-testid="leader-archive-button"
-                  disabled={busy || overview.pausedPending.length > 0}
+                  disabled={busyActionKey === "archive" || overview.pausedPending.length > 0}
                   title={
                     overview.pausedPending.length > 0
                       ? isEn
                         ? "Resolve queued paused messages in Needs You before archiving"
-                        : "请先在 Needs You 中处理暂停积压消息后再归档"
+                        : "请先在「待你处理」中处理暂停积压消息后再归档"
                       : undefined
                   }
                   onClick={() => setConfirmingArchive(true)}
-                  className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                  className="xtwork-press border-destructive/40 text-destructive hover:bg-destructive/10"
                 >
                   <ArchiveIcon className="mr-1 size-3.5" aria-hidden="true" />
                   {isEn ? "Archive Navigator" : "归档领航员"}
@@ -1858,8 +2197,9 @@ export function LeaderSupervisoryBar({
                     type="button"
                     size="sm"
                     variant="outline"
+                    className="xtwork-press"
                     data-testid="leader-archive-cancel"
-                    disabled={busy}
+                    disabled={busyActionKey === "archive"}
                     onClick={() => setConfirmingArchive(false)}
                   >
                     {isEn ? "Cancel" : "取消"}
@@ -1868,10 +2208,14 @@ export function LeaderSupervisoryBar({
                     type="button"
                     size="sm"
                     variant="destructive"
+                    className="xtwork-press"
                     data-testid="leader-archive-confirm"
-                    disabled={busy || overview.pausedPending.length > 0}
+                    disabled={busyActionKey === "archive" || overview.pausedPending.length > 0}
                     onClick={() => void handleArchiveNavigator()}
                   >
+                    {busyActionKey === "archive" ? (
+                      <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+                    ) : null}
                     {isEn ? "Confirm archive" : "确认归档"}
                   </Button>
                 </div>
@@ -1890,17 +2234,15 @@ export function LeaderSupervisoryBar({
       hasDrawer ? (
         <div className="relative z-30 h-0 shrink-0">
           <div className="absolute inset-x-3 top-0 z-30 sm:inset-x-5">
-            {statusBanners}
             {activePanel}
           </div>
         </div>
-      ) : statusBanners ? (
-        <div className="shrink-0 px-3 pb-1.5 sm:px-5">{statusBanners}</div>
+      ) : inlineErrorBanner ? (
+        <div className="shrink-0 px-3 pb-1.5 sm:px-5">{inlineErrorBanner}</div>
       ) : null
-    ) : statusBanners || activePanel ? (
+    ) : activePanel || inlineErrorBanner ? (
       <div className="mt-2">
-        {statusBanners}
-        {activePanel}
+        {hasDrawer ? activePanel : inlineErrorBanner}
       </div>
     ) : null;
 

@@ -1,8 +1,10 @@
 import { BellRingIcon, CalendarDaysIcon, XIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { openPluginPanel } from "../plugins/pluginClient";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   acknowledgePlanningReminder,
   dispatchCalendarSelectEvent,
@@ -40,6 +42,17 @@ export interface PlanningReminderRailProps {
 
 export function PlanningReminderRail({ enabled = true }: PlanningReminderRailProps) {
   const [reminders, setReminders] = useState<ActivePlanningReminder[]>([]);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const busyIdsRef = useRef<Set<string>>(new Set());
+
+  const setItemBusy = useCallback((id: string, busy: boolean) => {
+    if (busy) {
+      busyIdsRef.current.add(id);
+    } else {
+      busyIdsRef.current.delete(id);
+    }
+    setBusyIds(new Set(busyIdsRef.current));
+  }, []);
 
   const load = useCallback(async () => {
     if (!enabled) {
@@ -85,21 +98,35 @@ export function PlanningReminderRail({ enabled = true }: PlanningReminderRailPro
   }, [enabled, load]);
 
   const handleAcknowledge = async (id: string) => {
+    if (busyIdsRef.current.has(id)) return;
+    setItemBusy(id, true);
     try {
       await acknowledgePlanningReminder(id);
       setReminders((current) => current.filter((item) => item.id !== id));
-    } catch {
-      toastManager.add({ type: "error", title: "确认提醒失败" });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: formatXtworkError(error, { fallback: "确认提醒失败" }),
+      });
+    } finally {
+      setItemBusy(id, false);
     }
   };
 
   const handleSnooze = async (id: string, minutes: number) => {
+    if (busyIdsRef.current.has(id)) return;
+    setItemBusy(id, true);
     try {
       await snoozePlanningReminder(id, minutes);
       setReminders((current) => current.filter((item) => item.id !== id));
       toastManager.add({ type: "info", title: `已推迟 ${minutes} 分钟提醒` });
-    } catch {
-      toastManager.add({ type: "error", title: "推迟提醒失败" });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: formatXtworkError(error, { fallback: "推迟提醒失败" }),
+      });
+    } finally {
+      setItemBusy(id, false);
     }
   };
 
@@ -115,73 +142,79 @@ export function PlanningReminderRail({ enabled = true }: PlanningReminderRailPro
   return (
     <aside
       data-testid="planning-reminder-rail"
-      className="fixed right-4 bottom-4 z-[100] flex w-[min(380px,calc(100vw-2rem))] flex-col-reverse gap-2"
+      className="xtwork-panel-enter-bottom fixed right-4 bottom-16 z-[100] flex w-[min(380px,calc(100vw-2rem))] flex-col-reverse gap-2"
       aria-live="polite"
     >
-      {reminders.slice(0, 3).map((reminder) => (
-        <section
-          key={reminder.id}
-          className="overflow-hidden rounded-lg border border-border bg-background shadow-lg"
-        >
-          <div className="flex items-start gap-3 px-3 py-3">
-            <BellRingIcon
-              className="mt-0.5 size-4 shrink-0 text-amber-500"
-              aria-hidden="true"
-            />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-start justify-between gap-2">
-                <p className="truncate text-sm font-medium text-foreground">
-                  {reminder.targetTitle}
-                </p>
-                <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                  {formatTriggerTime(reminder.snoozedUntil ?? reminder.triggerAt)}
-                </span>
+      {reminders.slice(0, 3).map((reminder) => {
+        const itemBusy = busyIds.has(reminder.id);
+        return (
+          <section
+            key={reminder.id}
+            className="overflow-hidden rounded-lg border border-border bg-background shadow-lg"
+          >
+            <div className="flex items-start gap-3 px-3 py-3">
+              <BellRingIcon
+                className="mt-0.5 size-4 shrink-0 text-amber-500"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="truncate text-sm font-medium text-foreground">
+                    {reminder.targetTitle}
+                  </p>
+                  <span className="xtwork-tabular shrink-0 text-xs text-muted-foreground">
+                    {formatTriggerTime(reminder.snoozedUntil ?? reminder.triggerAt)}
+                  </span>
+                </div>
+                <div className="mt-1 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
+                  <span>{reminder.targetType === "todo" ? "待办" : "日程"}</span>
+                  {reminder.group ? <span>{reminder.group.name}</span> : null}
+                  {reminder.tags.map((tag) => (
+                    <span key={tag.id}>#{tag.name}</span>
+                  ))}
+                </div>
               </div>
-              <div className="mt-1 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
-                <span>{reminder.targetType === "todo" ? "待办" : "日程"}</span>
-                {reminder.group ? <span>{reminder.group.name}</span> : null}
-                {reminder.tags.map((tag) => (
-                  <span key={tag.id}>#{tag.name}</span>
-                ))}
-              </div>
-            </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              onClick={() => void handleAcknowledge(reminder.id)}
-              aria-label="关闭提醒"
-              title="关闭提醒"
-            >
-              <XIcon className="size-3.5" />
-            </Button>
-          </div>
-          <div className="flex flex-wrap items-center gap-1 border-t border-border/60 bg-muted/30 px-3 py-1.5">
-            <Button
-              type="button"
-              variant="secondary"
-              size="xs"
-              onClick={() => handleOpenTarget(reminder)}
-            >
-              <CalendarDaysIcon className="mr-1 size-3" />
-              查看日程
-            </Button>
-            {[5, 10, 30, 60].map((minutes) => (
               <Button
-                key={minutes}
                 type="button"
                 variant="ghost"
-                size="xs"
-                onClick={() => void handleSnooze(reminder.id, minutes)}
+                size="icon-xs"
+                disabled={itemBusy}
+                onClick={() => void handleAcknowledge(reminder.id)}
+                aria-label="关闭提醒"
+                title="关闭提醒"
               >
-                {minutes} 分钟
+                <XIcon className="size-3.5" />
               </Button>
-            ))}
-          </div>
-        </section>
-      ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1 border-t border-border/60 bg-muted/30 px-3 py-1.5">
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                disabled={itemBusy}
+                onClick={() => handleOpenTarget(reminder)}
+              >
+                <CalendarDaysIcon className="mr-1 size-3" />
+                查看日程
+              </Button>
+              {[5, 10, 30, 60].map((minutes) => (
+                <Button
+                  key={minutes}
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={itemBusy}
+                  onClick={() => void handleSnooze(reminder.id, minutes)}
+                >
+                  {minutes} 分钟
+                </Button>
+              ))}
+            </div>
+          </section>
+        );
+      })}
       {reminders.length > 3 ? (
-        <p className="px-2 text-right text-xs text-muted-foreground">
+        <p className="xtwork-tabular px-2 text-right text-xs text-muted-foreground">
           另有 {reminders.length - 3} 条待处理提醒
         </p>
       ) : null}

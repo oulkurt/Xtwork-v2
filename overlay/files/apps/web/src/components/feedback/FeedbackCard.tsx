@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   FEEDBACK_CATEGORY_BADGE_CLASSES,
   FEEDBACK_CATEGORY_LABELS,
@@ -66,14 +67,14 @@ export function FeedbackCard({
 
   return (
     <article
-      className="xtwork-feedback-card group cursor-pointer rounded-xl border border-border/75 bg-card p-3.5 text-card-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:border-border dark:shadow-none"
+      className="xtwork-feedback-card group cursor-pointer rounded-lg border border-border/75 bg-card p-3.5 text-card-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:border-border dark:shadow-none"
       data-testid={`feedback-card-${item.number}`}
       onClick={() => onSelect(item)}
     >
       <div className="space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="font-mono text-[11.5px] font-medium text-muted-foreground tabular-nums">
+            <span className="xtwork-tabular font-mono text-[11.5px] font-medium text-muted-foreground tabular-nums">
               #{item.number}
             </span>
             <span
@@ -86,13 +87,13 @@ export function FeedbackCard({
             </span>
           </div>
           {relativeTime ? (
-            <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+            <span className="xtwork-tabular shrink-0 text-[11px] text-muted-foreground tabular-nums">
               {relativeTime}
             </span>
           ) : null}
         </div>
 
-        <h3 className="text-[13.5px] leading-snug font-semibold text-foreground break-words">
+        <h3 className="xtwork-cjk-heading text-[13.5px] leading-snug font-semibold text-foreground break-words">
           <button
             className="w-full cursor-pointer text-left outline-none focus-visible:underline"
             onClick={(event) => {
@@ -108,7 +109,7 @@ export function FeedbackCard({
         {showBodyPreview ? (
           <p
             className={cn(
-              "text-xs leading-relaxed text-muted-foreground break-words",
+              "xtwork-cjk-prose text-xs leading-relaxed text-muted-foreground break-words",
               item.maintainerNote ? "line-clamp-2" : "line-clamp-3",
             )}
           >
@@ -117,8 +118,8 @@ export function FeedbackCard({
         ) : null}
 
         {item.maintainerNote ? (
-          <div className="space-y-1.5 rounded-lg border border-border/55 bg-muted/50 px-2.5 py-2 dark:bg-muted/30">
-            <p className="line-clamp-3 text-xs leading-relaxed text-foreground/85 break-words">
+          <div className="space-y-1.5 rounded-md border border-border/55 bg-muted/50 px-2.5 py-2 dark:bg-muted/30">
+            <p className="xtwork-cjk-prose line-clamp-3 text-xs leading-relaxed text-foreground/85 break-words">
               {item.maintainerNote}
             </p>
             <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -135,7 +136,7 @@ export function FeedbackCard({
                 {getMaintainerActionLabel(item)}
               </span>
               {item.resolvedVersion ? (
-                <span className="ml-auto shrink-0 rounded bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+                <span className="xtwork-tabular ml-auto shrink-0 rounded bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
                   {item.resolvedVersion}
                 </span>
               ) : null}
@@ -165,7 +166,7 @@ export function FeedbackCard({
                     src={src}
                   />
                   {showOverflow ? (
-                    <span className="absolute inset-0 flex items-center justify-center bg-black/55 font-mono text-xs font-semibold text-white">
+                    <span className="xtwork-tabular absolute inset-0 flex items-center justify-center bg-black/55 font-mono text-xs font-semibold text-white tabular-nums">
                       +{overflowImageCount}
                     </span>
                   ) : null}
@@ -205,20 +206,65 @@ export function FeedbackCard({
 
           <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
             {item.replyCount > 0 ? (
-              <span className="inline-flex items-center gap-0.5 tabular-nums">
-                <CornerUpLeftIcon className="size-3.5" />
-                {item.replyCount}
-              </span>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span
+                      aria-label={`${item.replyCount} 条回复`}
+                      className="xtwork-tabular inline-flex items-center gap-0.5 tabular-nums"
+                    >
+                      <CornerUpLeftIcon className="size-3.5" />
+                      {item.replyCount}
+                    </span>
+                  }
+                />
+                <TooltipPopup side="top">{item.replyCount} 条回复</TooltipPopup>
+              </Tooltip>
             ) : (
-              <CornerUpLeftIcon className="size-3.5 opacity-45" />
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span aria-label="暂无回复" className="inline-flex items-center opacity-45">
+                      <CornerUpLeftIcon className="size-3.5" />
+                    </span>
+                  }
+                />
+                <TooltipPopup side="top">暂无回复</TooltipPopup>
+              </Tooltip>
             )}
 
             {item.status === "accepted" ? (
-              <ZapIcon className="size-3.5 text-amber-600 dark:text-amber-400" />
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span
+                      aria-label="已接管"
+                      className="inline-flex items-center rounded-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      tabIndex={0}
+                    >
+                      <ZapIcon className="size-3.5 text-amber-600 dark:text-amber-400" />
+                    </span>
+                  }
+                />
+                <TooltipPopup side="top">已接管</TooltipPopup>
+              </Tooltip>
             ) : null}
 
             {item.status === "resolved" ? (
-              <CheckCircle2Icon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span
+                      aria-label="已解决"
+                      className="inline-flex items-center rounded-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      tabIndex={0}
+                    >
+                      <CheckCircle2Icon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                    </span>
+                  }
+                />
+                <TooltipPopup side="top">已解决</TooltipPopup>
+              </Tooltip>
             ) : null}
 
             {item.status === "declined" ? (
@@ -240,7 +286,7 @@ export function FeedbackCard({
 
         {item.status === "resolved" && !item.signoff && item.isMine ? (
           <div
-            className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-emerald-500/35 bg-emerald-500/[0.04] px-2.5 py-1.5 dark:border-emerald-400/30 dark:bg-emerald-400/[0.06]"
+            className="flex items-center justify-between gap-2 rounded-md border border-dashed border-emerald-500/35 bg-emerald-500/[0.04] px-2.5 py-1.5 dark:border-emerald-400/30 dark:bg-emerald-400/[0.06]"
             onClick={(event) => event.stopPropagation()}
           >
             <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
@@ -248,7 +294,7 @@ export function FeedbackCard({
               已解决待签收
             </span>
             <Button
-              className="xtwork-feedback-press border-emerald-600/30 bg-background text-emerald-700 hover:border-emerald-600/50 hover:bg-emerald-500/10 dark:border-emerald-400/30 dark:text-emerald-300 dark:hover:bg-emerald-400/15"
+              className="xtwork-feedback-press min-w-[5.25rem] border-emerald-600/30 bg-background text-emerald-700 hover:border-emerald-600/50 hover:bg-emerald-500/10 dark:border-emerald-400/30 dark:text-emerald-300 dark:hover:bg-emerald-400/15"
               data-testid={`feedback-signoff-btn-${item.number}`}
               disabled={signingOff}
               onClick={(event) => {
@@ -260,7 +306,7 @@ export function FeedbackCard({
             >
               {signingOff ? (
                 <>
-                  <Loader2Icon className="size-3 animate-spin" />
+                  <Loader2Icon className="size-3 motion-safe:animate-spin" />
                   签收中...
                 </>
               ) : (

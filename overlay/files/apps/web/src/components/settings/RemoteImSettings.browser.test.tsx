@@ -658,3 +658,82 @@ it("does not flash green connected during retry when /status returns 200 while /
     { timeout: 5000 },
   );
 });
+
+function stubImApiBase() {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = url.replace(/^.*\/api\/xtwork\/im\//, "").split("?")[0] ?? "";
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+      if (path === "status") return json({ state: "idle", lifecycle: "idle" });
+      if (path === "connections") return json({ connections: [] });
+      if (path === "access") return json({ held: [] });
+      if (path === "approvals") return json({ approvals: [] });
+      if (path === "onboarding/events") return json({ events: [] });
+      return json({});
+    }),
+  );
+}
+
+it("renders official app icons as real image elements on every card", async () => {
+  stubDesktopBridge();
+  stubImApiBase();
+  await page.viewport(1280, 960);
+  await using _screen = await render(<RemoteImSettings />, {
+    router: "/settings/remote-connections",
+  });
+
+  for (const channel of ["feishu", "wecom", "wechat"] as const) {
+    const card = page.getByTestId(`holo-card-${channel}`);
+    const img = card.element().querySelector<HTMLImageElement>(`img[data-remote-im-icon="${channel}"]`);
+    expect(img).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(img!.complete).toBe(true);
+      expect(img!.naturalWidth).toBeGreaterThan(0);
+    });
+    expect(card.element().querySelector('svg[viewBox="0 0 88 88"]')).toBeNull();
+  }
+});
+
+it("drives the holographic light from the pointer and returns toward rest after unhover", async () => {
+  stubDesktopBridge();
+  stubImApiBase();
+  await page.viewport(1280, 960);
+  await using _screen = await render(<RemoteImSettings />, {
+    router: "/settings/remote-connections",
+  });
+
+  const feishuCard = page.getByTestId("holo-card-feishu");
+  await expect.element(feishuCard).toBeInTheDocument();
+  const lightEl = feishuCard.element().querySelector<HTMLElement>('[data-holo-light="front"]');
+  expect(lightEl).not.toBeNull();
+  const readLight = () => {
+    const style = getComputedStyle(lightEl!);
+    return {
+      lx: Number.parseFloat(style.getPropertyValue("--holo-lx")),
+      ly: Number.parseFloat(style.getPropertyValue("--holo-ly")),
+      on: Number.parseFloat(style.getPropertyValue("--holo-on")),
+    };
+  };
+
+  await feishuCard.hover();
+  await vi.waitFor(() => {
+    const light = readLight();
+    expect(light.on).toBeGreaterThan(0.5);
+    expect(Math.abs(light.lx - 50)).toBeLessThan(8);
+    expect(Math.abs(light.ly - 50)).toBeLessThan(8);
+  });
+
+  await feishuCard.unhover();
+  await vi.waitFor(() => {
+    expect(readLight().on).toBeLessThan(0.12);
+  });
+  const rested = readLight();
+  expect(Math.abs(rested.lx - 34)).toBeLessThan(12);
+  expect(Math.abs(rested.ly - 22)).toBeLessThan(12);
+});

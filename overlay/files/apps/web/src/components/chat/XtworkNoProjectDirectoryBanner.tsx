@@ -1,7 +1,7 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import { resolvePastedPath } from "@t3tools/shared/path";
 import { FolderOpenIcon } from "lucide-react";
-import { memo, useState } from "react";
+import { memo, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import { useEnvironments } from "~/state/environments";
 import { serverEnvironment } from "~/state/server";
@@ -10,6 +10,10 @@ import { validateClientScratchDirectory } from "../settings/XtworkScratchDirecto
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { toastManager } from "../ui/toast";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { formatMiddleTruncatePath } from "../xtwork/formatMiddleTruncatePath";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 
 export function shouldShowNoProjectDirectoryBanner(input: {
   readonly isScratchDraft: boolean;
@@ -40,6 +44,7 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
   const [saving, setSaving] = useState(false);
   const [editingManual, setEditingManual] = useState(false);
   const [manualPath, setManualPath] = useState("");
+  const [manualError, setManualError] = useState<string | null>(null);
   const [localDismissed, setLocalDismissed] = useState(false);
 
   const environment = environments.find((entry) => entry.environmentId === environmentId);
@@ -61,15 +66,16 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
     serverConfig?.defaultScratchDirectory ??
     serverConfig?.scratchWorkspaceRoot ??
     "Documents/Xtwork";
+  const displayLocation = formatMiddleTruncatePath(defaultLocation);
 
   const persistPatch = async (
     patch: {
       readonly scratchDirectory?: string;
       readonly scratchDirectoryPromptDismissed?: boolean;
     },
-    successTitle?: string,
-  ) => {
-    if (saving) return;
+    options?: { readonly successTitle?: string; readonly undoableDismiss?: boolean },
+  ): Promise<boolean> => {
+    if (saving) return false;
     setSaving(true);
     try {
       const result = await updateServerSettings({
@@ -79,13 +85,56 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
       if (result._tag === "Success") {
         setLocalDismissed(true);
         setEditingManual(false);
-        if (successTitle) {
+        setManualError(null);
+        if (options?.undoableDismiss) {
+          const toastId = toastManager.add({
+            type: "info",
+            title: "已保持默认无项目目录",
+            description: displayLocation,
+            timeout: 5000,
+            actionProps: {
+              children: "撤销",
+              onClick: () => {
+                toastManager.close(toastId);
+                void (async () => {
+                  setLocalDismissed(false);
+                  try {
+                    const undoResult = await updateServerSettings({
+                      environmentId,
+                      input: { patch: { scratchDirectoryPromptDismissed: false } },
+                    });
+                    if (undoResult._tag !== "Success") {
+                      setLocalDismissed(true);
+                      toastManager.add({
+                        type: "error",
+                        title: "未能撤销默认目录设置",
+                        description: "请稍后在「设置 → 通用」中调整。",
+                      });
+                    }
+                  } catch (cause) {
+                    setLocalDismissed(true);
+                    toastManager.add({
+                      type: "error",
+                      title: "未能撤销默认目录设置",
+                      description: formatXtworkError(cause),
+                    });
+                  }
+                })();
+              },
+            },
+          });
+        } else if (options?.successTitle) {
           toastManager.add({
             type: "success",
-            title: successTitle,
+            title: options.successTitle,
             description: patch.scratchDirectory ?? defaultLocation,
           });
         }
+        return true;
+      }
+      const message = "未能保存无项目目录设置，请稍后在「设置 → 通用」中重试。";
+      if (editingManual) {
+        setManualError(message);
       } else {
         toastManager.add({
           type: "error",
@@ -93,6 +142,19 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
           description: "请稍后在「设置 → 通用」中重试。",
         });
       }
+      return false;
+    } catch (cause) {
+      const formatted = formatXtworkError(cause, { draftPreserved: editingManual });
+      if (editingManual) {
+        setManualError(formatted);
+      } else {
+        toastManager.add({
+          type: "error",
+          title: "未能保存无项目目录设置",
+          description: formatted,
+        });
+      }
+      return false;
     } finally {
       setSaving(false);
     }
@@ -116,43 +178,63 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
       }
       await persistPatch(
         { scratchDirectory: picked.trim(), scratchDirectoryPromptDismissed: true },
-        "已更新无项目默认工作目录",
+        { successTitle: "已更新无项目默认工作目录" },
       );
       return;
     }
+    setManualError(null);
     setEditingManual(true);
   };
 
-  const handleSaveManual = async () => {
+  const handleSaveManual = async (event?: FormEvent) => {
+    event?.preventDefault();
     const trimmed = manualPath.trim();
     const error = validateClientScratchDirectory(trimmed);
     if (trimmed === "" || error !== null) {
-      toastManager.add({
-        type: "error",
-        title: "路径无效",
-        description: error ?? "请填写绝对文件夹路径，例如 D:\\Xtwork 或 ~/Documents/Xtwork。",
-      });
+      setManualError(error ?? "请填写绝对文件夹路径，例如 D:\\Xtwork 或 ~/Documents/Xtwork。");
       return;
     }
+    setManualError(null);
     await persistPatch(
       { scratchDirectory: trimmed, scratchDirectoryPromptDismissed: true },
-      "已更新无项目默认工作目录",
+      { successTitle: "已更新无项目默认工作目录" },
     );
+  };
+
+  const handleManualKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setEditingManual(false);
+      setManualError(null);
+    }
   };
 
   return (
     <div
       data-testid="xtwork-no-project-dir-banner"
-      className="pointer-events-auto mx-auto mt-3 flex w-full max-w-xl flex-col gap-2 rounded-xl border border-border/70 bg-card/85 px-3.5 py-2.5 text-xs text-muted-foreground shadow-xs backdrop-blur-sm"
+      className="xtwork-panel-enter-top pointer-events-auto mx-auto mt-3 flex w-full max-w-xl flex-col gap-2 rounded-xl border border-border/70 bg-card/85 px-3.5 py-2.5 text-xs text-muted-foreground shadow-xs backdrop-blur-sm"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <FolderOpenIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="truncate">
+          <FolderOpenIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span className="xtwork-cjk-prose min-w-0 truncate">
             无项目产物与脚本默认存入{" "}
-            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
-              {defaultLocation}
-            </code>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <code
+                    title={defaultLocation}
+                    data-testid="xtwork-no-project-dir-path"
+                    className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground"
+                  />
+                }
+              >
+                {displayLocation}
+              </TooltipTrigger>
+              <TooltipPopup side="top" variant="code">
+                {defaultLocation}
+              </TooltipPopup>
+            </Tooltip>
           </span>
         </div>
         {!editingManual ? (
@@ -161,6 +243,7 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
               type="button"
               size="xs"
               variant="outline"
+              className="xtwork-press"
               disabled={saving}
               onClick={() => void handleChooseFolder()}
             >
@@ -170,8 +253,14 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
               type="button"
               size="xs"
               variant="ghost"
+              className="xtwork-press"
               disabled={saving}
-              onClick={() => void persistPatch({ scratchDirectoryPromptDismissed: true })}
+              onClick={() =>
+                void persistPatch(
+                  { scratchDirectoryPromptDismissed: true },
+                  { undoableDismiss: true },
+                )
+              }
             >
               保持默认
             </Button>
@@ -179,37 +268,59 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
         ) : null}
       </div>
       {editingManual ? (
-        <div className="flex items-center gap-2">
-          <Input
-            aria-label="无项目默认文件夹路径"
-            className="h-7 text-xs"
-            autoCapitalize="none"
-            spellCheck={false}
-            placeholder={defaultLocation}
-            value={manualPath}
-            onChange={(event) => {
-              setManualPath(resolvePastedPath(manualPath, event.target.value));
-            }}
-          />
-          <Button
-            type="button"
-            size="xs"
-            variant="default"
-            disabled={saving}
-            onClick={() => void handleSaveManual()}
-          >
-            保存
-          </Button>
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            disabled={saving}
-            onClick={() => setEditingManual(false)}
-          >
-            取消
-          </Button>
-        </div>
+        <form
+          className="flex flex-col gap-1.5"
+          onSubmit={(event) => void handleSaveManual(event)}
+          onKeyDown={handleManualKeyDown}
+        >
+          <div className="flex items-center gap-2">
+            <Input
+              aria-label="无项目默认文件夹路径"
+              aria-invalid={manualError !== null ? true : undefined}
+              autoFocus
+              className="h-7 text-xs"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={defaultLocation}
+              value={manualPath}
+              onChange={(event) => {
+                setManualPath(resolvePastedPath(manualPath, event.target.value));
+                if (manualError !== null) setManualError(null);
+              }}
+            />
+            <Button
+              type="submit"
+              size="xs"
+              variant="default"
+              className="xtwork-press"
+              disabled={saving}
+            >
+              保存
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="xtwork-press"
+              disabled={saving}
+              onClick={() => {
+                setEditingManual(false);
+                setManualError(null);
+              }}
+            >
+              取消
+            </Button>
+          </div>
+          {manualError ? (
+            <p
+              data-testid="xtwork-no-project-dir-error"
+              role="alert"
+              className="text-[11px] text-destructive"
+            >
+              {manualError}
+            </p>
+          ) : null}
+        </form>
       ) : null}
     </div>
   );

@@ -1,4 +1,5 @@
 import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 
 export const vaultChangedEvent = "xtwork:vault-changed";
 export const vaultQuoteToChatEvent = "xtwork:vault-quote-to-chat";
@@ -112,12 +113,22 @@ async function requestVaultJson<T>(
   if (options?.body !== undefined) {
     headers.set("Content-Type", "application/json");
   }
-  const response = await fetch(url, {
-    headers,
-    ...(options?.method ? { method: options.method } : {}),
-    ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-    ...(options?.signal ? { signal: options.signal } : {}),
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers,
+      ...(options?.method ? { method: options.method } : {}),
+      ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+  } catch (error) {
+    throw new Error(
+      formatXtworkError(error, {
+        fallback: "连接本机服务失败，请稍后重试。",
+        draftPreserved: true,
+      }),
+    );
+  }
   let payload: unknown = null;
   try {
     payload = await response.json();
@@ -133,10 +144,14 @@ async function requestVaultJson<T>(
   if (!response.ok) {
     const rec =
       typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>) : {};
-    const message =
+    const rawMessage =
       typeof rec.error === "string" && rec.error.trim().length > 0
-        ? rec.error
-        : `请求失败 (${response.status})`;
+        ? rec.error.trim()
+        : `HTTP ${response.status}`;
+    const message = formatXtworkError(rawMessage, {
+      fallback: formatXtworkError(`HTTP ${response.status}`, { draftPreserved: true }),
+      draftPreserved: true,
+    });
     throw Object.assign(new Error(message), { status: response.status });
   }
   return payload as T;
@@ -276,18 +291,31 @@ export async function savePastedVaultImageBlob(
 ): Promise<{ readonly src: string }> {
   const token = await requireToken();
   const buffer = await file.arrayBuffer();
-  const response = await fetch("/api/xtwork/vault/images/paste", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": mimeType || "image/png",
-      "x-xtwork-note-path": encodeURIComponent(noteRelativePath),
-    },
-    body: buffer,
-  });
-  const payload = (await response.json()) as { src?: string; error?: string };
+  let response: Response;
+  try {
+    response = await fetch("/api/xtwork/vault/images/paste", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": mimeType || "image/png",
+        "x-xtwork-note-path": encodeURIComponent(noteRelativePath),
+      },
+      body: buffer,
+    });
+  } catch (error) {
+    throw new Error(
+      formatXtworkError(error, { fallback: "保存粘贴图片失败", draftPreserved: true }),
+    );
+  }
+  let payload: { src?: string; error?: string } = {};
+  try {
+    payload = (await response.json()) as { src?: string; error?: string };
+  } catch {}
   if (!response.ok || !payload.src) {
-    throw new Error(payload.error || "保存粘贴图片失败");
+    const raw = payload.error?.trim() || `HTTP ${response.status}`;
+    throw new Error(
+      formatXtworkError(raw, { fallback: "保存粘贴图片失败", draftPreserved: true }),
+    );
   }
   return { src: payload.src };
 }
@@ -298,23 +326,38 @@ export async function importVaultImageFile(
 ): Promise<VaultImportImageResult> {
   const token = await requireToken();
   const buffer = await file.arrayBuffer();
-  const response = await fetch("/api/xtwork/vault/images/import", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/octet-stream",
-      "x-xtwork-folder-path": encodeURIComponent(folderPath),
-      "x-xtwork-file-name": encodeURIComponent(file.name),
-    },
-    body: buffer,
-  });
-  const payload = (await response.json()) as {
+  let response: Response;
+  try {
+    response = await fetch("/api/xtwork/vault/images/import", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/octet-stream",
+        "x-xtwork-folder-path": encodeURIComponent(folderPath),
+        "x-xtwork-file-name": encodeURIComponent(file.name),
+      },
+      body: buffer,
+    });
+  } catch (error) {
+    throw new Error(
+      formatXtworkError(error, { fallback: "导入图片失败", draftPreserved: true }),
+    );
+  }
+  let payload: {
     relativePath?: string;
     name?: string;
     error?: string;
-  };
+  } = {};
+  try {
+    payload = (await response.json()) as {
+      relativePath?: string;
+      name?: string;
+      error?: string;
+    };
+  } catch {}
   if (!response.ok || !payload.relativePath || !payload.name) {
-    throw new Error(payload.error || "导入图片失败");
+    const raw = payload.error?.trim() || `HTTP ${response.status}`;
+    throw new Error(formatXtworkError(raw, { fallback: "导入图片失败", draftPreserved: true }));
   }
   return { relativePath: payload.relativePath, name: payload.name };
 }
@@ -329,7 +372,7 @@ export async function fetchVaultImageBlobUrl(
       `/api/xtwork/vault/image?path=${encodeURIComponent(relativePath)}`,
       {
         headers: { Authorization: `Bearer ${token}` },
-        signal,
+        ...(signal ? { signal } : {}),
       },
     );
     if (!response.ok) return null;
@@ -351,7 +394,7 @@ export async function fetchVaultMediaBlobUrl(
       `/api/xtwork/vault/media?notePath=${encodeURIComponent(noteRelativePath)}&src=${encodeURIComponent(src)}`,
       {
         headers: { Authorization: `Bearer ${token}` },
-        signal,
+        ...(signal ? { signal } : {}),
       },
     );
     if (!response.ok) return null;

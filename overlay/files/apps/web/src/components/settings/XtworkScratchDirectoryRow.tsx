@@ -6,6 +6,8 @@ import { useGT } from "gt-react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { toastManager } from "../ui/toast";
+import "../xtwork/xtworkMotion.css";
+import { formatMiddleTruncatePath } from "../xtwork/formatMiddleTruncatePath";
 import { SettingResetButton, SettingsRow } from "./settingsLayout";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { useSearchableSetting } from "./settingsSearch";
@@ -96,13 +98,23 @@ export function XtworkScratchDirectoryRow() {
     }
   };
 
+  const activeDisplayPath = mixed ? null : settings.scratchDirectory.trim() !== "" ? settings.scratchDirectory : defaultLocation;
+
   return (
     <SettingsRow
       {...setting("storage-scratch-location")}
       description={
-        hasInvalidActiveRoot
-          ? "当前配置的路径不可用（可能位于 Git 仓库内或为无效路径），请重新选择一个非 Git 文件夹。"
-          : `无项目对话的默认存放根目录（默认：${defaultLocation}）。每次无项目对话会自动按日期建立独立目录及 outputs / work / tmp 子目录，历史会话留在原目录继续可用。`
+        hasInvalidActiveRoot ? (
+          "当前配置的路径不可用（可能位于 Git 仓库内或为无效路径），请重新选择一个非 Git 文件夹。"
+        ) : (
+          <>
+            无项目对话的默认存放根目录（
+            <span className="font-mono" title={activeDisplayPath ?? undefined}>
+              {activeDisplayPath ? formatMiddleTruncatePath(activeDisplayPath) : defaultLocation}
+            </span>
+            ）。每次无项目对话会自动按日期建立独立目录及 outputs / work / tmp 子目录，历史会话留在原目录继续可用。
+          </>
+        )
       }
       serverScoped
       settingKeys={["scratchDirectory"]}
@@ -121,7 +133,8 @@ export function XtworkScratchDirectoryRow() {
             aria-label={gt("No-project workspace location")}
             autoCapitalize="none"
             spellCheck={false}
-            placeholder={mixed ? gt("Mixed") : defaultLocation}
+            placeholder={mixed ? gt("Mixed") : formatMiddleTruncatePath(defaultLocation)}
+            title={mixed ? undefined : defaultLocation}
             defaultValue={mixed ? "" : settings.scratchDirectory}
             onFocus={(event) => {
               draft.current = event.target.value;
@@ -148,6 +161,7 @@ export function XtworkScratchDirectoryRow() {
               size="sm"
               variant="outline"
               disabled={picking}
+              className="xtwork-press"
               onClick={() => void handlePickFolder()}
             >
               <FolderOpenIcon className="size-3.5" />

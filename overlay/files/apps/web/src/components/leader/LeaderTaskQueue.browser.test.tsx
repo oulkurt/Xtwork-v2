@@ -2,6 +2,7 @@ import "~/index.css";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
+import { ToastProvider } from "../ui/toast";
 import { PluginViewFrame } from "../plugins/PluginViewFrame";
 import { AssignTaskDialog } from "./AssignTaskDialog";
 import { LeaderTaskQueuePanel } from "./LeaderTaskQueuePanel";
@@ -227,7 +228,11 @@ it("opens AssignTaskDialog from store trigger and dispatches todo-linked task to
     });
   });
 
-  await using _screen = await render(<AssignTaskDialog />);
+  await using _screen = await render(
+    <ToastProvider position="bottom-right">
+      <AssignTaskDialog />
+    </ToastProvider>,
+  );
 
   openAssignTaskDialog({
     todoItemId: "todo-42",
@@ -308,10 +313,10 @@ it("bridges todo iframe assignTask and listLeaderTasks safely in PluginViewFrame
   });
 
   await using _screen = await render(
-    <div>
+    <ToastProvider position="bottom-right">
       <AssignTaskDialog />
       <PluginViewFrame pluginId="todo" viewId="main" title="待办" />
-    </div>,
+    </ToastProvider>,
   );
 
   await expect.poll(() => listedTasksRequested).toBe(true);
@@ -353,10 +358,12 @@ it("portals AssignTaskDialog above sibling stacking contexts and keeps long Navi
     tags: ["todo"],
   });
 
-  const backdrop = page.getByTestId("assign-task-dialog-backdrop");
   const dialog = page.getByTestId("assign-task-dialog");
   await expect.element(dialog).toBeVisible();
-  expect(backdrop.element().parentElement).toBe(document.body);
+  const backdrop = document.querySelector('[data-slot="dialog-backdrop"]');
+  expect(backdrop).not.toBeNull();
+  expect(document.body.contains(dialog.element())).toBe(true);
+  expect(document.querySelector("aside")?.contains(dialog.element())).toBe(false);
 
   const dialogRect = dialog.element().getBoundingClientRect();
   const hitEl = document.elementFromPoint(
@@ -368,4 +375,128 @@ it("portals AssignTaskDialog above sibling stacking contexts and keeps long Navi
   const cardRect = page.getByTestId("assign-task-leader-leader-default").element().getBoundingClientRect();
   expect(cardRect.left).toBeGreaterThanOrEqual(dialogRect.left - 1);
   expect(cardRect.right).toBeLessThanOrEqual(dialogRect.right + 1);
+});
+
+it("supports roving tablist navigation, IME-safe Enter wake, optimistic cancel Undo, empty navigators, and dirty dialog guard", async () => {
+  await page.viewport(1280, 800);
+  const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+  const tasks: LeaderTaskItem[] = [
+    {
+      id: "task-blocked-ime",
+      leaderId: "leader-default",
+      leaderName: "小瞳",
+      leaderAvatar: "bot:v1:s1:#111111",
+      todoItemId: null,
+      title: "需要输入法补充说明的任务",
+      description: "",
+      status: "blocked",
+      tags: ["ime"],
+      projectId: null,
+      threadId: null,
+      runId: null,
+      blockedReason: "等待补充环境信息",
+      resultSummary: null,
+      handoffFromLeaderId: null,
+      handoffNote: null,
+      attemptCount: 1,
+      maxAttempts: 3,
+      createdAt: 100,
+      updatedAt: 120,
+      startedAt: 105,
+      completedAt: null,
+    },
+    {
+      id: "task-queued-undo",
+      leaderId: "leader-default",
+      leaderName: "小瞳",
+      leaderAvatar: "bot:v1:s1:#111111",
+      todoItemId: null,
+      title: "可撤销取消的排队任务",
+      description: "",
+      status: "queued",
+      tags: ["queue"],
+      projectId: null,
+      threadId: null,
+      runId: null,
+      blockedReason: null,
+      resultSummary: null,
+      handoffFromLeaderId: null,
+      handoffNote: null,
+      attemptCount: 0,
+      maxAttempts: 3,
+      createdAt: 110,
+      updatedAt: 110,
+      startedAt: null,
+      completedAt: null,
+    },
+  ];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    calls.push({ url, method, body });
+    return jsonResponse({ task: tasks[0] });
+  });
+
+  await using _screen = await render(
+    <ToastProvider position="bottom-right" timeout={0}>
+      <LeaderTaskQueuePanel
+        leaderId="leader-default"
+        leaderName="小瞳"
+        tasks={tasks}
+        allLeaders={makeLeaders()}
+        lang="zh"
+        onOpenThread={() => {}}
+        onChanged={() => {}}
+      />
+      <AssignTaskDialog />
+    </ToastProvider>,
+  );
+
+  const activeTab = page.getByTestId("leader-task-filter-active");
+  const blockedTab = page.getByTestId("leader-task-filter-blocked");
+  await expect.element(activeTab).toHaveAttribute("role", "tab");
+  (activeTab.element() as HTMLElement).focus();
+  activeTab.element().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+  await expect.element(blockedTab).toHaveAttribute("aria-selected", "true");
+  expect(document.activeElement).toBe(blockedTab.element());
+
+  const wakeInput = page.getByTestId("leader-task-wake-input-task-blocked-ime");
+  await wakeInput.fill("正在组字输入");
+  const composingEnter = new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true });
+  wakeInput.element().dispatchEvent(composingEnter);
+  expect(calls.some((c) => c.url.endsWith("/wake"))).toBe(false);
+
+  wakeInput.element().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await expect.poll(() => calls.some((c) => c.url.endsWith("/tasks/task-blocked-ime/wake"))).toBe(true);
+
+  await page.getByTestId("leader-task-cancel-btn-task-blocked-ime").click();
+  await page.getByTestId("leader-task-filter-all").click();
+  await expect.element(page.getByTestId("leader-task-item-task-blocked-ime")).toHaveAttribute("data-status", "cancelled");
+  await expect.element(page.getByText("已取消任务「需要输入法补充说明的任务」")).toBeVisible();
+  expect(document.querySelectorAll('button').length).toBeGreaterThan(0);
+  expect(
+    Array.from(document.querySelectorAll("button")).some((btn) => btn.textContent?.trim() === "撤销"),
+  ).toBe(false);
+
+  await page.getByTestId("leader-task-cancel-btn-task-queued-undo").click();
+  await expect.element(page.getByTestId("leader-task-item-task-queued-undo")).toHaveAttribute("data-status", "cancelled");
+  await expect.element(page.getByText("已取消任务「可撤销取消的排队任务」")).toBeVisible();
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await expect.poll(() =>
+    calls.some((c) => c.url.endsWith("/tasks/task-queued-undo/update") && (c.body as { status?: string })?.status === "queued"),
+  ).toBe(true);
+
+  setLeaderDirectorySnapshot([]);
+  openAssignTaskDialog({ title: "空领航员占位检查" });
+  await expect.element(page.getByTestId("assign-task-empty-leaders")).toBeVisible();
+  await page.getByTestId("assign-task-title").fill("已修改的任务标题");
+  await page.getByRole("button", { name: "关闭弹窗", exact: true }).click();
+  await expect.element(page.getByTestId("assign-task-discard-guard")).toBeVisible();
+  await page.getByTestId("assign-task-keep-editing").click();
+  await expect.element(page.getByTestId("assign-task-dialog")).toBeVisible();
+  await page.getByRole("button", { name: "关闭弹窗", exact: true }).click();
+  await page.getByTestId("assign-task-confirm-discard").click();
+  await expect.element(page.getByTestId("assign-task-dialog")).not.toBeInTheDocument();
 });

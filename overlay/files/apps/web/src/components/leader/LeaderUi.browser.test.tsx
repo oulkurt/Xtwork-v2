@@ -13,6 +13,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { render } from "../../../test/render";
+import { ToastProvider } from "../ui/toast";
 import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
 import { LeaderSidebarSlot } from "./LeaderSidebarSlot";
 import { LeaderSupervisoryBar } from "./LeaderSupervisoryBar";
@@ -333,22 +334,24 @@ it("renders unified Navigator supervisory bar with Needs You, IM policy controls
   const jumped: string[] = [];
   await page.viewport(1280, 900);
   await using _screen = await render(
-    <LeaderSupervisoryBar
-      threadId="xtwork-leader-leader-default-abc123"
-      environmentId={"local" as EnvironmentId}
-      onOpenThread={(id) => jumped.push(id)}
-      availableProjects={[
-        { id: "proj-alpha", title: "Alpha App" },
-        { id: "proj-beta", title: "Beta Service" },
-      ]}
-    />,
+    <ToastProvider position="bottom-right" timeout={0}>
+      <LeaderSupervisoryBar
+        threadId="xtwork-leader-leader-default-abc123"
+        environmentId={"local" as EnvironmentId}
+        onOpenThread={(id) => jumped.push(id)}
+        availableProjects={[
+          { id: "proj-alpha", title: "Alpha App" },
+          { id: "proj-beta", title: "Beta Service" },
+        ]}
+      />
+    </ToastProvider>,
     { router: "/local/xtwork-leader-leader-default-abc123" },
   );
 
   await expect.element(page.getByTestId("leader-supervisory-bar")).toBeVisible();
-  await expect.element(page.getByRole("button", { name: /Needs You \(2\)/ })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: /待你处理 \(2\)/ })).toBeVisible();
 
-  await page.getByRole("button", { name: /Needs You \(2\)/ }).click();
+  await page.getByRole("button", { name: /待你处理 \(2\)/ }).click();
   await expect.element(page.getByTestId("leader-needs-you-panel")).toBeVisible();
   await expect.element(page.getByTestId("approval-destination-apr-1")).toHaveTextContent("目标：核心研发群");
   await expect.element(page.getByTestId("approval-snapshot-apr-1")).toBeVisible();
@@ -373,7 +376,7 @@ it("renders unified Navigator supervisory bar with Needs You, IM policy controls
     .toHaveTextContent("当前连接或领航员处于暂停/未激活状态，消息仍保留在暂停积压队列中。");
 
   await page.getByRole("button", { name: "重投", exact: true }).click();
-  await expect.element(page.getByRole("status")).toHaveTextContent("已按原幂等键重新投递。");
+  await expect.element(page.getByText("已按原幂等键重新投递。")).toBeVisible();
 
   await page.getByRole("button", { name: /研发群发布检查/ }).click();
   expect(jumped).toEqual(["xtwork-im-group-ops"]);
@@ -678,11 +681,13 @@ it("preserves archive syncPending notice and renders pending badge on target Nav
   const jumped: string[] = [];
   await page.viewport(1280, 900);
   await using screen = await render(
-    <LeaderSupervisoryBar
-      threadId="xtwork-leader-leader-eng-xyz789"
-      environmentId={"local" as EnvironmentId}
-      onOpenThread={(id) => jumped.push(id)}
-    />,
+    <ToastProvider position="bottom-right" timeout={0}>
+      <LeaderSupervisoryBar
+        threadId="xtwork-leader-leader-eng-xyz789"
+        environmentId={"local" as EnvironmentId}
+        onOpenThread={(id) => jumped.push(id)}
+      />
+    </ToastProvider>,
     { router: "/local/xtwork-leader-leader-eng-xyz789" },
   );
 
@@ -695,15 +700,17 @@ it("preserves archive syncPending notice and renders pending badge on target Nav
   });
 
   await screen.rerender(
-    <LeaderSupervisoryBar
-      threadId="xtwork-leader-leader-default-abc123"
-      environmentId={"local" as EnvironmentId}
-      onOpenThread={(id) => jumped.push(id)}
-    />,
+    <ToastProvider position="bottom-right" timeout={0}>
+      <LeaderSupervisoryBar
+        threadId="xtwork-leader-leader-default-abc123"
+        environmentId={"local" as EnvironmentId}
+        onOpenThread={(id) => jumped.push(id)}
+      />
+    </ToastProvider>,
   );
   await expect
-    .element(page.getByRole("status"))
-    .toHaveTextContent("已归档领航员并保存换绑至默认领航员，远程桥接同步待重试确认。");
+    .element(page.getByText("已归档领航员并保存换绑至默认领航员，远程桥接同步待重试确认。"))
+    .toBeVisible();
   await page.getByRole("button", { name: "管理", exact: true }).click();
   await expect.element(page.getByTestId("leader-conn-sync-pending-conn-wecom")).toHaveTextContent("同步中…");
 });
@@ -1232,7 +1239,7 @@ it("keeps Manage and Needs You drawers strictly above the bottom chat composer a
     expect(configRect.bottom).toBeLessThanOrEqual(composerRect.top);
   });
 
-  await page.getByRole("button", { name: /Needs You/ }).click();
+  await page.getByRole("button", { name: /待你处理/ }).click();
   await expect.element(page.getByTestId("leader-needs-you-panel")).toBeVisible();
   await vi.waitFor(() => {
     const needsRect = page.getByTestId("leader-needs-you-panel").element().getBoundingClientRect();
@@ -1417,7 +1424,7 @@ it("expands Needs You beyond 8 tasks, surfaces offline bound platforms and pairi
       { router: "/local/xtwork-leader-leader-default-abc123" },
     );
 
-    await page.getByRole("button", { name: /Needs You \(10\)/ }).click();
+    await page.getByRole("button", { name: /待你处理 \(10\)/ }).click();
     await expect.element(page.getByText("待处理任务 8", { exact: true })).toBeVisible();
     await expect.element(page.getByText("待处理任务 9", { exact: true })).not.toBeInTheDocument();
     await page.getByTestId("leader-needs-you-toggle-all").click();
@@ -1520,7 +1527,7 @@ it("patches only edited imPolicy sub-fields, expands truncated short paused mess
     { router: "/local/xtwork-leader-leader-default-abc123" },
   );
 
-  await page.getByRole("button", { name: /Needs You/ }).click();
+  await page.getByRole("button", { name: /待你处理/ }).click();
   await expect.element(page.getByTestId("paused-message-toggle-msg-short-29")).toBeVisible();
   await page.getByTestId("paused-message-toggle-msg-short-29").click();
   expect(page.getByTestId("paused-message-body-msg-short-29").element().className).toContain("whitespace-pre-wrap");
@@ -1590,4 +1597,93 @@ it("keeps AppRouteModal and its Close button below Windows MyGo titlebar via bot
     root.style.removeProperty("--mygo-titlebar-height");
     root.style.removeProperty("--mygo-titlebar-controls-bottom");
   }
+});
+
+it("guards unsaved config edits on panel switch/Escape and updates role cleanly on instruction upgrade", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+  let overviewState: LeaderOverview = {
+    ...structuredClone(sampleOverview),
+    instructionUpdate: {
+      status: "update_available",
+      templateId: "assistant",
+      templateLabel: "私人助理",
+      templateLabelEn: "Personal Assistant",
+      currentVersion: 1,
+      latestVersion: 2,
+      customized: false,
+      currentRole: sampleOverview.leader.role,
+      recommendedRole: "新版领航员默认角色指令 v2",
+      recommendedRoleEn: "Recommended Navigator v2 role",
+      appendSnippet: "补充协作规范",
+      appendSnippetEn: "Additional guidelines",
+      changelog: "新增安全检查步骤",
+      changelogEn: "Added safety steps",
+      canRevert: false,
+    },
+  };
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = url.replace(/^.*\/api\/xtwork\/im\//, "").split("?")[0] ?? "";
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (path === "leaders" && (!init?.method || init.method === "GET")) {
+        return json({ leaders: [{ ...sampleLeaderItem, leader: overviewState.leader }] });
+      }
+      if (path === "leaders/leader-default/overview") {
+        return json(overviewState);
+      }
+      if (path === "leaders/leader-default/memories") {
+        return json({ entries: [], usedChars: 0, budgetChars: 11998, omittedCount: 0 });
+      }
+      if (path === "leaders/leader-default/instructions/apply") {
+        const nextUpToDate: LeaderOverview["instructionUpdate"] = {
+          ...(overviewState.instructionUpdate!),
+          status: "up_to_date",
+          currentVersion: 2,
+          currentRole: "新版领航员默认角色指令 v2",
+          canRevert: true,
+        };
+        overviewState = {
+          ...overviewState,
+          leader: { ...overviewState.leader, role: "新版领航员默认角色指令 v2" },
+          instructionUpdate: nextUpToDate,
+        };
+        return json({ leader: overviewState.leader, instructionUpdate: nextUpToDate });
+      }
+      return json({});
+    }),
+  );
+
+  await using _screen = await render(
+    <ToastProvider position="bottom-right" timeout={0}>
+      <LeaderSupervisoryBar
+        threadId="xtwork-leader-leader-default-abc123"
+        environmentId={"local" as EnvironmentId}
+      />
+    </ToastProvider>,
+    { router: "/local/xtwork-leader-leader-default-abc123" },
+  );
+
+  await expect.element(page.getByTestId("leader-supervisory-bar")).toBeVisible();
+  await page.getByRole("button", { name: "管理", exact: true }).click();
+  await expect.element(page.getByTestId("leader-instruction-update-card")).toBeVisible();
+  await page.getByTestId("leader-instruction-replace-btn").click();
+  await expect
+    .element(page.getByLabelText("公开角色介绍（ROLE.md）"))
+    .toHaveValue("新版领航员默认角色指令 v2");
+
+  await page.getByPlaceholder("给领航员起个名字").fill("小瞳·已修改");
+  await page.getByRole("button", { name: /待你处理/ }).click();
+  await expect.element(page.getByTestId("leader-config-discard-guard")).toBeVisible();
+  await page.getByTestId("leader-config-keep-editing").click();
+  await expect.element(page.getByTestId("leader-config-panel")).toBeVisible();
+  expect((page.getByPlaceholder("给领航员起个名字").element() as HTMLInputElement).value).toBe("小瞳·已修改");
+
+  await page.getByRole("button", { name: /待你处理/ }).click();
+  await page.getByTestId("leader-config-confirm-discard").click();
+  await expect.element(page.getByTestId("leader-needs-you-panel")).toBeVisible();
 });

@@ -53,7 +53,10 @@ import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Dialog, DialogClose, DialogPopup } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
+import { runWithMinDuration, useDelayedBusy } from "../xtwork/useDelayedBusy";
+import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
 import { FeedbackCard } from "./FeedbackCard";
 import { FeedbackChangelogDialog } from "./FeedbackChangelogDialog";
 import {
@@ -114,6 +117,14 @@ const CATEGORY_TABS: ReadonlyArray<{
   { value: "improvement", label: "已有功能意见" },
   { value: "feature", label: "新功能请求" },
   { value: "mine", label: "我的提议" },
+];
+
+const VIEW_TABS: ReadonlyArray<{
+  readonly value: FeedbackViewMode;
+  readonly label: string;
+}> = [
+  { value: "kanban", label: "看板" },
+  { value: "list", label: "列表" },
 ];
 
 const SORT_OPTIONS: ReadonlyArray<{ readonly value: FeedbackSort; readonly label: string }> = [
@@ -181,12 +192,12 @@ function BoardLoadingSkeleton() {
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
         {FEEDBACK_STATUSES.map((status) => (
           <div
-            className="flex flex-col gap-2.5 rounded-xl border border-border/60 bg-muted/40 p-2.5"
+            className="flex flex-col gap-2.5 rounded-2xl border border-border/60 bg-muted/40 p-2"
             key={status}
           >
             <div className="h-5 w-20 animate-skeleton rounded bg-muted" />
-            <div className="h-28 animate-skeleton rounded-xl bg-card/80" />
-            <div className="h-24 animate-skeleton rounded-xl bg-card/80" />
+            <div className="h-28 animate-skeleton rounded-lg bg-card/80" />
+            <div className="h-24 animate-skeleton rounded-lg bg-card/80" />
           </div>
         ))}
       </div>
@@ -220,25 +231,34 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
   const [selectedItemNumber, setSelectedItemNumber] = useState<number | null>(null);
   const [fallbackSelectedItem, setFallbackSelectedItem] = useState<FeedbackItem | null>(null);
 
-  const [signingOffNumber, setSigningOffNumber] = useState<number | null>(null);
-  const [justSignedNumber, setJustSignedNumber] = useState<number | null>(null);
+  const [signingOffNumbers, setSigningOffNumbers] = useState<ReadonlySet<number>>(() => new Set());
+  const [justSignedNumbers, setJustSignedNumbers] = useState<ReadonlySet<number>>(() => new Set());
 
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
 
   const intentAppliedRef = useRef(false);
   const boardVersionRef = useRef(0);
   const bootstrapReloadNonceRef = useRef(0);
+  const signingOffRef = useRef(new Set<number>());
+  const justSignedTimersRef = useRef(new Map<number, number>());
   const lightboxCloseRef = useRef<HTMLButtonElement | null>(null);
   const lightboxTriggerRef = useRef<HTMLElement | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
+  const showLoadingSkeleton = useDelayedBusy(loading && !board, {
+    delayMs: 300,
+    minVisibleMs: 500,
+  });
+
   useEffect(() => {
-    if (justSignedNumber === null) return;
-    const timer = window.setTimeout(() => {
-      setJustSignedNumber(null);
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, [justSignedNumber]);
+    const timers = justSignedTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -320,7 +340,10 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
     setRefreshing(true);
     setActionBannerError(null);
     try {
-      const freshBoard = await fetchFeedbackBoard({ forceRefresh });
+      const freshBoard = await runWithMinDuration(
+        () => fetchFeedbackBoard({ forceRefresh }),
+        600,
+      );
       if (boardVersionRef.current === requestVersion) {
         setBoard(freshBoard);
       }
@@ -365,10 +388,29 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
     };
   }, [handleSubmitted]);
 
+  const handleClearJustSigned = useCallback((ticketNumber: number) => {
+    const existingTimer = justSignedTimersRef.current.get(ticketNumber);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      justSignedTimersRef.current.delete(ticketNumber);
+    }
+    setJustSignedNumbers((prev) => {
+      if (!prev.has(ticketNumber)) return prev;
+      const next = new Set(prev);
+      next.delete(ticketNumber);
+      return next;
+    });
+  }, []);
+
   const handleSignoff = useCallback(
     async (item: FeedbackItem) => {
-      if (signingOffNumber !== null) return;
-      setSigningOffNumber(item.number);
+      if (signingOffRef.current.has(item.number)) return;
+      signingOffRef.current.add(item.number);
+      setSigningOffNumbers((prev) => {
+        const next = new Set(prev);
+        next.add(item.number);
+        return next;
+      });
       setActionBannerError(null);
       try {
         const result = await signoffFeedback({
@@ -380,14 +422,32 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
         setFallbackSelectedItem((prev) =>
           prev && prev.number === result.item.number ? result.item : prev,
         );
-        setJustSignedNumber(item.number);
+        setJustSignedNumbers((prev) => {
+          const next = new Set(prev);
+          next.add(item.number);
+          return next;
+        });
+        const prevTimer = justSignedTimersRef.current.get(item.number);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+        }
+        const timer = window.setTimeout(() => {
+          handleClearJustSigned(item.number);
+        }, 600);
+        justSignedTimersRef.current.set(item.number, timer);
       } catch (error: unknown) {
         setActionBannerError(getFeedbackErrorMessage(error, "签收失败，请稍后重试。"));
       } finally {
-        setSigningOffNumber(null);
+        signingOffRef.current.delete(item.number);
+        setSigningOffNumbers((prev) => {
+          if (!prev.has(item.number)) return prev;
+          const next = new Set(prev);
+          next.delete(item.number);
+          return next;
+        });
       }
     },
-    [identity?.effectiveName, signingOffNumber],
+    [handleClearJustSigned, identity?.effectiveName],
   );
 
   const handleSaveNickname = async () => {
@@ -434,10 +494,6 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
     },
     [],
   );
-
-  const handleClearJustSigned = useCallback(() => {
-    setJustSignedNumber(null);
-  }, []);
 
   const filteredItems = useMemo(
     () => (board ? filterAndSortFeedbackItems(board.items, filters) : []),
@@ -489,8 +545,12 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
     filters.category !== "all" ||
     filters.contributorKey !== null;
 
-  if (loading && !board) {
+  if (showLoadingSkeleton) {
     return <BoardLoadingSkeleton />;
+  }
+
+  if (loading && !board) {
+    return <div className="flex h-full min-h-0 flex-1 bg-background" />;
   }
 
   if (loadError || !board || !identity) {
@@ -527,6 +587,8 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
   const isOffline = board.source === "local-fallback" || Boolean(board.warning);
   const activeBucket = board.contributors[contributorRange];
   const githubIssuesUrl = `https://github.com/${board.repository}/issues`;
+  const activeSortLabel =
+    SORT_OPTIONS.find((option) => option.value === filters.sort)?.label ?? "最新动态";
 
   return (
     <TooltipProvider>
@@ -537,7 +599,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
         <header className="flex shrink-0 flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="inline-flex items-center gap-1.5 text-lg font-semibold tracking-tight text-foreground">
+              <h1 className="xtwork-cjk-heading inline-flex items-center gap-1.5 text-lg font-semibold tracking-tight text-foreground">
                 <LightbulbIcon className="size-[18px] text-foreground/85" />
                 意见箱
               </h1>
@@ -569,7 +631,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                   <div className="space-y-0.5 text-[11px]">
                     <p className="font-mono">{board.endpointUrl}</p>
                     <p className="text-muted-foreground">仓库：{board.repository}</p>
-                    <p className="text-muted-foreground">
+                    <p className="xtwork-tabular text-muted-foreground tabular-nums">
                       同步时间：{formatRelativeTimeZh(board.syncedAt) || board.syncedAt}
                     </p>
                   </div>
@@ -601,7 +663,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                     variant="outline"
                   >
                     {savingNickname ? (
-                      <Loader2Icon className="size-3 animate-spin" />
+                      <Loader2Icon className="size-3 motion-safe:animate-spin" />
                     ) : (
                       <CheckIcon className="size-3" />
                     )}
@@ -658,7 +720,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
               )}
             </div>
 
-            <p className="text-xs text-muted-foreground">
+            <p className="xtwork-cjk-prose text-xs text-muted-foreground">
               每一条都会被看见。被接管、被解决，都会出现在这里。
             </p>
           </div>
@@ -693,7 +755,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
             >
               <UserIcon className="size-3.5" />
               我提交的
-              <span className="rounded bg-muted px-1.5 py-0.25 font-mono text-[11px] tabular-nums">
+              <span className="xtwork-tabular rounded bg-muted px-1.5 py-0.25 font-mono text-[11px] tabular-nums">
                 {mineCount}
               </span>
             </Button>
@@ -727,7 +789,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                 size="xs"
                 variant="outline"
               >
-                <RefreshCwIcon className={cn("size-3", refreshing && "animate-spin")} />
+                <RefreshCwIcon className={cn("size-3", refreshing && "motion-safe:animate-spin")} />
                 重试同步
               </Button>
               <Button
@@ -790,6 +852,12 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                 onChange={(event) =>
                   setFilters((prev) => ({ ...prev, query: event.target.value }))
                 }
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && filters.query.length > 0) {
+                    event.preventDefault();
+                    setFilters((prev) => ({ ...prev, query: "" }));
+                  }
+                }}
                 placeholder="搜索 #编号 或关键词..."
                 type="text"
                 value={filters.query}
@@ -810,15 +878,15 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
             <div
               aria-label="按分类筛选"
               className="flex flex-wrap items-center gap-1"
-              role="group"
+              role="tablist"
             >
-              {CATEGORY_TABS.map((tab) => {
+              {CATEGORY_TABS.map((tab, index) => {
                 const active = filters.category === tab.value;
                 return (
                   <button
-                    aria-pressed={active}
+                    aria-selected={active}
                     className={cn(
-                      "inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2.5 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2.5 text-xs font-medium outline-none transition-colors duration-150 motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
                       active
                         ? "border-foreground bg-foreground text-background"
                         : "border-border/70 bg-card text-muted-foreground hover:border-border hover:text-foreground",
@@ -828,6 +896,22 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                     onClick={() =>
                       setFilters((prev) => ({ ...prev, category: tab.value }))
                     }
+                    onKeyDown={(event) =>
+                      handleRovingKeyDown(
+                        event,
+                        index,
+                        CATEGORY_TABS.length,
+                        (nextIndex) => {
+                          const next = CATEGORY_TABS[nextIndex];
+                          if (next) {
+                            setFilters((prev) => ({ ...prev, category: next.value }));
+                          }
+                        },
+                        "horizontal",
+                      )
+                    }
+                    role="tab"
+                    tabIndex={active ? 0 : -1}
                     type="button"
                   >
                     {tab.value === "mine" ? <UserIcon className="size-3.5" /> : null}
@@ -835,7 +919,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                     {tab.value === "mine" ? (
                       <span
                         className={cn(
-                          "font-mono text-[11px] tabular-nums",
+                          "xtwork-tabular font-mono text-[11px] tabular-nums",
                           active ? "opacity-85" : "text-muted-foreground",
                         )}
                       >
@@ -849,63 +933,79 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
           </div>
 
           <div className="flex items-center gap-1.5">
-            <div className="relative inline-flex items-center">
-              <ArrowUpDownIcon className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
-              <select
-                aria-label="排序方式"
-                className="h-8 cursor-pointer appearance-none rounded-lg border border-border/75 bg-card pr-7 pl-7 text-xs font-medium text-foreground outline-none hover:border-border focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
-                data-testid="feedback-sort-select"
-                onChange={(event) =>
+            <Select
+              onValueChange={(value) => {
+                if (value) {
                   setFilters((prev) => ({
                     ...prev,
-                    sort: event.target.value as FeedbackSort,
-                  }))
+                    sort: value as FeedbackSort,
+                  }));
                 }
-                value={filters.sort}
+              }}
+              value={filters.sort}
+            >
+              <SelectTrigger
+                aria-label="排序方式"
+                className="w-auto min-w-0"
+                data-testid="feedback-sort-select"
+                size="sm"
               >
+                <ArrowUpDownIcon className="size-3.5 text-muted-foreground" />
+                <SelectValue>{activeSortLabel}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
                 {SORT_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
+                  <SelectItem key={option.value} value={option.value}>
                     {option.label}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
-            </div>
+              </SelectPopup>
+            </Select>
 
             <div
               aria-label="视图切换"
               className="inline-flex items-center rounded-lg border border-border/75 bg-muted/45 p-0.5 dark:bg-muted/25"
-              role="group"
+              role="tablist"
             >
-              <button
-                aria-pressed={viewMode === "kanban"}
-                className={cn(
-                  "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  viewMode === "kanban"
-                    ? "bg-card text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-                data-testid="feedback-view-kanban"
-                onClick={() => setViewMode("kanban")}
-                type="button"
-              >
-                <LayoutGridIcon className="size-3.5" />
-                看板
-              </button>
-              <button
-                aria-pressed={viewMode === "list"}
-                className={cn(
-                  "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  viewMode === "list"
-                    ? "bg-card text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-                data-testid="feedback-view-list"
-                onClick={() => setViewMode("list")}
-                type="button"
-              >
-                <ListIcon className="size-3.5" />
-                列表
-              </button>
+              {VIEW_TABS.map((tab, index) => {
+                const selected = viewMode === tab.value;
+                return (
+                  <button
+                    aria-selected={selected}
+                    className={cn(
+                      "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium outline-none transition-colors duration-150 motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
+                      selected
+                        ? "bg-card text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    data-testid={`feedback-view-${tab.value}`}
+                    key={tab.value}
+                    onClick={() => setViewMode(tab.value)}
+                    onKeyDown={(event) =>
+                      handleRovingKeyDown(
+                        event,
+                        index,
+                        VIEW_TABS.length,
+                        (nextIndex) => {
+                          const next = VIEW_TABS[nextIndex];
+                          if (next) setViewMode(next.value);
+                        },
+                        "horizontal",
+                      )
+                    }
+                    role="tab"
+                    tabIndex={selected ? 0 : -1}
+                    type="button"
+                  >
+                    {tab.value === "kanban" ? (
+                      <LayoutGridIcon className="size-3.5" />
+                    ) : (
+                      <ListIcon className="size-3.5" />
+                    )}
+                    {tab.label}
+                  </button>
+                );
+              })}
             </div>
 
             <Button
@@ -917,7 +1017,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
               size="icon-sm"
               variant="outline"
             >
-              <RefreshCwIcon className={cn("size-3.5", refreshing && "animate-spin")} />
+              <RefreshCwIcon className={cn("size-3.5", refreshing && "motion-safe:animate-spin")} />
             </Button>
           </div>
         </div>
@@ -987,14 +1087,14 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                       {FEEDBACK_STATUS_LABELS[status]}
                     </h2>
                     <span
-                      className="font-mono text-xs font-medium text-muted-foreground tabular-nums"
+                      className="xtwork-tabular font-mono text-xs font-medium text-muted-foreground tabular-nums"
                       data-testid={`feedback-column-count-${status}`}
                     >
                       {columnItems.length}
                     </span>
                   </div>
 
-                  <div className="xtwork-feedback-scroll flex flex-1 flex-col space-y-2.5 rounded-xl border border-border/60 bg-muted/45 p-2.5 xl:min-h-0 xl:overflow-y-auto dark:bg-muted/25">
+                  <div className="xtwork-feedback-scroll flex flex-1 flex-col space-y-2.5 rounded-2xl border border-border/60 bg-muted/45 p-2 xl:min-h-0 xl:overflow-y-auto dark:bg-muted/25">
                     {columnItems.length === 0 ? (
                       <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-border/60 py-8 text-xs text-muted-foreground">
                         暂无条目
@@ -1003,13 +1103,13 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                       columnItems.map((item) => (
                         <FeedbackCard
                           item={item}
-                          justSigned={justSignedNumber === item.number}
+                          justSigned={justSignedNumbers.has(item.number)}
                           key={item.number}
                           onOpenImage={handleOpenImage}
                           onSelect={(clicked) => setSelectedItemNumber(clicked.number)}
                           onSignoff={(target) => void handleSignoff(target)}
-                          onSignoffAnimationEnd={handleClearJustSigned}
-                          signingOff={signingOffNumber === item.number}
+                          onSignoffAnimationEnd={() => handleClearJustSigned(item.number)}
+                          signingOff={signingOffNumbers.has(item.number)}
                         />
                       ))
                     )}
@@ -1027,6 +1127,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
               {filteredItems.map((item) => {
                 const avatarColor =
                   item.author.avatarColor || deriveAvatarColor(item.author.displayName);
+                const isSigningOff = signingOffNumbers.has(item.number);
                 return (
                   <div
                     className="flex cursor-pointer flex-wrap items-center gap-3 px-4 py-3 text-xs hover:bg-muted/35"
@@ -1039,7 +1140,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                       {FEEDBACK_STATUS_LABELS[item.status]}
                     </span>
 
-                    <span className="w-12 shrink-0 font-mono text-muted-foreground tabular-nums">
+                    <span className="xtwork-tabular w-12 shrink-0 font-mono text-muted-foreground tabular-nums">
                       #{item.number}
                     </span>
 
@@ -1080,8 +1181,8 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                         </span>
                       ) : item.status === "resolved" && item.isMine ? (
                         <Button
-                          className="xtwork-feedback-press border-emerald-600/30 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
-                          disabled={signingOffNumber === item.number}
+                          className="xtwork-feedback-press min-w-[5.25rem] border-emerald-600/30 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+                          disabled={isSigningOff}
                           onClick={(event) => {
                             event.stopPropagation();
                             void handleSignoff(item);
@@ -1089,7 +1190,14 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                           size="xs"
                           variant="outline"
                         >
-                          {signingOffNumber === item.number ? "签收中..." : "点击签收"}
+                          {isSigningOff ? (
+                            <>
+                              <Loader2Icon className="size-3 motion-safe:animate-spin" />
+                              签收中...
+                            </>
+                          ) : (
+                            "点击签收"
+                          )}
                         </Button>
                       ) : null}
 
@@ -1104,12 +1212,12 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                         <span className="max-w-[90px] truncate">{item.author.displayName}</span>
                       </span>
 
-                      <span className="inline-flex w-8 items-center justify-end gap-0.5 text-muted-foreground tabular-nums">
+                      <span className="xtwork-tabular inline-flex w-8 items-center justify-end gap-0.5 text-muted-foreground tabular-nums">
                         <CornerUpLeftIcon className="size-3.5" />
                         {item.replyCount}
                       </span>
 
-                      <span className="w-16 text-right text-[11px] text-muted-foreground tabular-nums">
+                      <span className="xtwork-tabular w-16 text-right text-[11px] text-muted-foreground tabular-nums">
                         {formatRelativeTimeZh(item.updatedAt || item.createdAt)}
                       </span>
                     </div>
@@ -1122,7 +1230,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
 
         <FeedbackDetailDialog
           item={selectedItem}
-          justSigned={selectedItem !== null && justSignedNumber === selectedItem.number}
+          justSigned={selectedItem !== null && justSignedNumbers.has(selectedItem.number)}
           onItemUpdated={handleItemUpdated}
           onOpenChange={(open) => {
             if (!open) {
@@ -1131,9 +1239,11 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
           }}
           onOpenImage={handleOpenImage}
           onSignoff={(target) => void handleSignoff(target)}
-          onSignoffAnimationEnd={handleClearJustSigned}
+          {...(selectedItem
+            ? { onSignoffAnimationEnd: () => handleClearJustSigned(selectedItem.number) }
+            : {})}
           open={selectedItem !== null}
-          signingOff={selectedItem !== null && signingOffNumber === selectedItem.number}
+          signingOff={selectedItem !== null && signingOffNumbers.has(selectedItem.number)}
         />
 
         <FeedbackComposerDialog
@@ -1167,6 +1277,30 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
             data-testid="feedback-image-lightbox"
             finalFocus={lightboxTriggerRef}
             initialFocus={lightboxCloseRef}
+            onKeyDown={(event) => {
+              if (!lightbox || lightbox.images.length <= 1) return;
+              if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                setLightbox((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        index: (prev.index - 1 + prev.images.length) % prev.images.length,
+                      }
+                    : null,
+                );
+              } else if (event.key === "ArrowRight") {
+                event.preventDefault();
+                setLightbox((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        index: (prev.index + 1) % prev.images.length,
+                      }
+                    : null,
+                );
+              }
+            }}
             role="dialog"
             showCloseButton={false}
             variant="media"
@@ -1206,7 +1340,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                     >
                       <ChevronLeftIcon className="size-4" />
                     </button>
-                    <span className="font-mono tabular-nums">
+                    <span className="xtwork-tabular font-mono tabular-nums">
                       {lightbox.index + 1} / {lightbox.images.length}
                     </span>
                     <button

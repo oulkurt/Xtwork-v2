@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { DicesIcon } from "lucide-react";
+import "../xtwork/xtworkMotion.css";
 import {
   OPEN_BOT_AVATAR_CATALOG,
   OPEN_BOT_AVATAR_PALETTE,
@@ -111,7 +112,7 @@ export function NavigatorAvatarEditor({
                       setCelebrateNonce((prev) => prev + 1);
                     }
                   }}
-                  className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                  className={`xtwork-press rounded-md px-2 py-0.5 text-[11px] transition-colors ${
                     activePreview.id === item.id
                       ? "bg-primary text-primary-foreground"
                       : "border border-border/70 bg-background/70 text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -128,7 +129,7 @@ export function NavigatorAvatarEditor({
           type="button"
           data-testid="leader-avatar-randomize"
           onClick={handleRandomize}
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="xtwork-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <DicesIcon className="size-3.5" aria-hidden="true" />
           {isEn ? "Randomize avatar" : "随机生成头像"}
@@ -137,9 +138,15 @@ export function NavigatorAvatarEditor({
 
       <div className="min-w-0 space-y-1.5">
         <div className="text-[11px] text-muted-foreground">
-          {isEn
-            ? `Bot shapes (${OPEN_BOT_AVATAR_CATALOG.length})`
-            : `动态 Bot 造型（${OPEN_BOT_AVATAR_CATALOG.length} 款）`}
+          {isEn ? (
+            <>
+              Bot shapes (<span className="xtwork-tabular">{OPEN_BOT_AVATAR_CATALOG.length}</span>)
+            </>
+          ) : (
+            <>
+              动态 Bot 造型（<span className="xtwork-tabular">{OPEN_BOT_AVATAR_CATALOG.length}</span> 款）
+            </>
+          )}
         </div>
         <div
           data-testid="leader-avatar-shape-grid"
@@ -191,7 +198,7 @@ export function NavigatorAvatarEditor({
                 title={swatch}
                 onClick={() => onChange(encodeNavigatorAvatar(resolved.shapeId, swatch))}
                 style={{ backgroundColor: swatch }}
-                className={`size-5 rounded-full border border-foreground/20 transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`xtwork-press size-5 rounded-full border border-foreground/20 transition-transform hover:scale-110 motion-reduce:hover:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   active ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""
                 }`}
               />

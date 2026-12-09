@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
-import { DicesIcon, EllipsisIcon, Link2Icon, PauseCircleIcon, PlusIcon, RotateCwIcon, XIcon } from "lucide-react";
+import { DicesIcon, EllipsisIcon, Link2Icon, Loader2Icon, PauseCircleIcon, PlusIcon, RotateCwIcon, XIcon } from "lucide-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useQuietThreadShells } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { useDelayedBusy } from "../xtwork/useDelayedBusy";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   LEADER_ROLE_TEMPLATES,
   emitNavigatorsChanged,
@@ -35,6 +39,7 @@ interface LeaderSidebarRowProps {
   readonly item: LeaderListItem;
   readonly pinnedThread: NavigatorThreadSignal | null;
   readonly isActiveRoute: boolean;
+  readonly isOpening?: boolean;
   readonly disabled: boolean;
   readonly lang: NavigatorLang;
   readonly onOpen: (leaderId: string) => void;
@@ -44,12 +49,14 @@ function LeaderSidebarRow({
   item,
   pinnedThread,
   isActiveRoute,
+  isOpening = false,
   disabled,
   lang,
   onOpen,
 }: LeaderSidebarRowProps) {
   const isPaused = item.leader.status === "paused";
   const isEn = lang === "en";
+  const showOpeningSpinner = useDelayedBusy(isOpening, { delayMs: 120, minVisibleMs: 320 });
   const resolvedAvatar = useMemo(
     () => parseNavigatorAvatar(item.leader.avatar, item.leader.id),
     [item.leader.avatar, item.leader.id],
@@ -94,7 +101,7 @@ function LeaderSidebarRow({
       data-testid={`leader-slot-${item.leader.id}`}
       disabled={disabled}
       onClick={() => onOpen(item.leader.id)}
-      className={`group flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 ${
+      className={`xtwork-press group flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 ${
         isActiveRoute
           ? "bg-sidebar-accent text-sidebar-accent-foreground"
           : "text-sidebar-foreground hover:bg-sidebar-row-hover"
@@ -156,13 +163,20 @@ function LeaderSidebarRow({
         ) : null}
       </span>
 
+      {showOpeningSpinner ? (
+        <Loader2Icon
+          className="size-3.5 shrink-0 animate-spin text-sidebar-muted-foreground"
+          aria-hidden="true"
+        />
+      ) : null}
+
       {item.needsYouCount > 0 ? (
         <>
           <span
             data-testid={`leader-needs-you-badge-${item.leader.id}`}
             title={isEn ? `${item.needsYouCount} items need you` : `${item.needsYouCount} 项待处理`}
             aria-hidden="true"
-            className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-md bg-sidebar-border/65 px-1.5 text-[11px] font-semibold tabular-nums text-sidebar-foreground"
+            className="xtwork-tabular inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-md bg-sidebar-border/65 px-1.5 text-[11px] font-semibold tabular-nums text-sidebar-foreground"
           >
             {item.needsYouCount}
           </span>
@@ -196,9 +210,6 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
   const [submitting, setSubmitting] = useState(false);
   const [createError, setCreateError] = useState("");
   const lastPinnedKeyRef = useRef("");
-  const menuContainerRef = useRef<HTMLDivElement>(null);
-  const moreTriggerRef = useRef<HTMLButtonElement>(null);
-  const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const createSubmitEpochRef = useRef(0);
   const fetchNowRef = useRef<(() => void) | null>(null);
 
@@ -269,11 +280,10 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
       } catch (cause) {
         if (!controller.signal.aborted) {
           setLoadError(
-            cause instanceof Error
-              ? cause.message
-              : isEn
-                ? "Failed to load Navigators."
-                : "加载领航员列表失败。",
+            formatXtworkError(cause, {
+              lang,
+              fallback: isEn ? "Failed to load Navigators." : "加载领航员列表失败。",
+            }),
           );
         }
       }
@@ -314,38 +324,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
       controller.abort();
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [desktop, isEn]);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    menuItemRefs.current[0]?.focus();
-    const handlePointerDown = (event: PointerEvent) => {
-      if (menuContainerRef.current && !menuContainerRef.current.contains(event.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setMenuOpen(false);
-        moreTriggerRef.current?.focus();
-      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        const items = menuItemRefs.current.filter((el): el is HTMLButtonElement => el !== null);
-        if (items.length === 0) return;
-        event.preventDefault();
-        const currentIndex = items.findIndex((el) => el === document.activeElement);
-        const delta = event.key === "ArrowDown" ? 1 : -1;
-        const nextIndex = currentIndex < 0 ? 0 : (currentIndex + delta + items.length) % items.length;
-        items[nextIndex]?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [menuOpen]);
+  }, [desktop, isEn, lang]);
 
   if (!desktop) return null;
   if (leaders.length === 0 && !loadError && !creating) {
@@ -416,11 +395,10 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
       }
     } catch (cause) {
       setOpenError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to open Navigator thread."
-            : "打开领航员对话失败。",
+        formatXtworkError(cause, {
+          lang,
+          fallback: isEn ? "Failed to open Navigator thread." : "打开领航员对话失败。",
+        }),
       );
     }
     setOpeningId(null);
@@ -445,11 +423,11 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
     } catch (cause) {
       if (createSubmitEpochRef.current === submitEpoch) {
         setCreateError(
-          cause instanceof Error
-            ? cause.message
-            : isEn
-              ? "Failed to create Navigator."
-              : "创建领航员失败。",
+          formatXtworkError(cause, {
+            lang,
+            draftPreserved: true,
+            fallback: isEn ? "Failed to create Navigator." : "创建领航员失败。",
+          }),
         );
         setSubmitting(false);
       }
@@ -475,10 +453,11 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
         setLoadError("");
       }
     } catch (refreshCause) {
+      const detail = formatXtworkError(refreshCause, { lang });
       setLoadError(
         isEn
-          ? `Navigator created, but refreshing the list failed: ${refreshCause instanceof Error ? refreshCause.message : "unknown error"}`
-          : `领航员已创建，但刷新列表失败：${refreshCause instanceof Error ? refreshCause.message : "未知错误"}`,
+          ? `Navigator created, but refreshing the list failed: ${detail}`
+          : `领航员已创建，但刷新列表失败：${detail}`,
       );
     }
     if (createSubmitEpochRef.current === submitEpoch) {
@@ -499,7 +478,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
         className="mb-2.5 flex flex-col gap-1.5 border-b border-sidebar-border/45 pb-3"
         aria-label={isEn ? "Navigators" : "领航员"}
       >
-      <div className="relative flex items-center justify-between gap-1 px-1" ref={menuContainerRef}>
+      <div className="flex items-center justify-between gap-1 px-1">
         <span
           data-testid="sidebar-navigators-heading"
           className="text-[13px] font-semibold tracking-tight text-sidebar-foreground/90"
@@ -538,64 +517,51 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
                 openCreateForm();
               }
             }}
-            className="inline-flex size-7 items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="xtwork-press inline-flex size-7 items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {creating ? <XIcon className="size-3.5" aria-hidden="true" /> : <PlusIcon className="size-4" aria-hidden="true" />}
           </button>
-          <button
-            ref={moreTriggerRef}
-            type="button"
-            data-testid="leader-more-trigger"
-            aria-label={isEn ? "Navigator options" : "领航员选项"}
-            aria-expanded={menuOpen}
-            aria-controls="leader-more-menu"
-            title={isEn ? "Navigator options" : "领航员选项"}
-            onClick={() => setMenuOpen((prev) => !prev)}
-            className="inline-flex size-7 items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <EllipsisIcon className="size-4" aria-hidden="true" />
-          </button>
+          <Menu open={menuOpen} onOpenChange={setMenuOpen}>
+            <MenuTrigger
+              render={
+                <button
+                  type="button"
+                  data-testid="leader-more-trigger"
+                  aria-label={isEn ? "Navigator options" : "领航员选项"}
+                  title={isEn ? "Navigator options" : "领航员选项"}
+                  className="xtwork-press inline-flex size-7 items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+              }
+            >
+              <EllipsisIcon className="size-4" aria-hidden="true" />
+            </MenuTrigger>
+            <MenuPopup
+              id="leader-more-menu"
+              data-testid="leader-more-menu"
+              align="end"
+              side="bottom"
+              sideOffset={4}
+              className="w-44"
+            >
+              <MenuItem
+                onClick={() => {
+                  openCreateForm();
+                }}
+              >
+                <PlusIcon aria-hidden="true" />
+                {isEn ? "New Navigator" : "新建领航员"}
+              </MenuItem>
+              <MenuItem
+                onClick={() => {
+                  void navigate({ to: "/settings/remote-connections" });
+                }}
+              >
+                <Link2Icon aria-hidden="true" />
+                {isEn ? "Remote connections" : "管理远程连接"}
+              </MenuItem>
+            </MenuPopup>
+          </Menu>
         </div>
-
-        {menuOpen ? (
-          <div
-            id="leader-more-menu"
-            role="menu"
-            data-testid="leader-more-menu"
-            className="absolute top-8 right-0 z-30 w-44 rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-md"
-          >
-            <button
-              ref={(el) => {
-                menuItemRefs.current[0] = el;
-              }}
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setMenuOpen(false);
-                openCreateForm();
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
-            >
-              <PlusIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
-              {isEn ? "New Navigator" : "新建领航员"}
-            </button>
-            <button
-              ref={(el) => {
-                menuItemRefs.current[1] = el;
-              }}
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setMenuOpen(false);
-                void navigate({ to: "/settings/remote-connections" });
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
-            >
-              <Link2Icon className="size-3.5 text-muted-foreground" aria-hidden="true" />
-              {isEn ? "Remote connections" : "管理远程连接"}
-            </button>
-          </div>
-        ) : null}
       </div>
 
       {loadError ? (
@@ -609,7 +575,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
             type="button"
             data-testid="leader-sidebar-retry"
             onClick={() => fetchNowRef.current?.()}
-            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-medium hover:bg-destructive/10"
+            className="xtwork-press inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-medium hover:bg-destructive/10"
           >
             <RotateCwIcon className="size-3" aria-hidden="true" />
             {isEn ? "Retry" : "重试"}
@@ -634,7 +600,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
             }
           }}
           onSubmit={(event) => void handleCreateSubmit(event)}
-          className="space-y-2 rounded-xl border border-sidebar-border/80 bg-background/85 p-2.5 shadow-xs"
+          className="xtwork-panel-enter-top space-y-2 rounded-xl border border-sidebar-border/80 bg-background/85 p-2.5 shadow-xs"
         >
           <div className="flex items-center gap-1.5">
             <span
@@ -665,7 +631,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
               aria-label={isEn ? "Randomize avatar" : "随机生成头像"}
               title={isEn ? "Randomize avatar" : "随机生成头像"}
               onClick={randomizeCreateAvatar}
-              className="inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-input bg-background text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="xtwork-press inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-input bg-background text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <DicesIcon className="size-3.5" aria-hidden="true" />
             </button>
@@ -724,15 +690,16 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
             <button
               type="button"
               onClick={closeCreateForm}
-              className="h-6 rounded-md px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+              className="xtwork-press h-6 rounded-md px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
             >
               {isEn ? "Cancel" : "取消"}
             </button>
             <button
               type="submit"
               disabled={submitting || !newName.trim()}
-              className="h-6 rounded-md bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-opacity disabled:opacity-50"
+              className="xtwork-press inline-flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-opacity disabled:opacity-50"
             >
+              {submitting ? <Loader2Icon className="size-3 animate-spin" aria-hidden="true" /> : null}
               {isEn ? "Create" : "创建"}
             </button>
           </div>
@@ -752,6 +719,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
               item={item}
               pinnedThread={pinnedThread}
               isActiveRoute={isActiveRoute}
+              isOpening={openingId === item.leader.id}
               disabled={openingId !== null}
               lang={lang}
               onOpen={(id) => void openLeaderById(id)}

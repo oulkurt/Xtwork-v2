@@ -3,7 +3,7 @@ import type { TeamStatusResponse } from "@t3tools/shared/xtworkTeam";
 import { UsersIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "../ui/sidebar";
-import { fetchTeamStatus } from "./teamApiClient";
+import { TEAM_STATUS_CHANGED_EVENT, fetchTeamStatus } from "./teamApiClient";
 
 function badgeToneClass(status: TeamStatusResponse | null): string | null {
   if (!status || status.mode === "none") return null;
@@ -56,6 +56,32 @@ export function TeamSidebarSlot() {
     };
   }, [pathname]);
 
+  useEffect(() => {
+    let activeController: AbortController | null = null;
+    const onTeamStatusChanged = (event: Event) => {
+      const detail = (event as CustomEvent<TeamStatusResponse | undefined>).detail;
+      if (detail) {
+        setStatus(detail);
+        return;
+      }
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      void fetchTeamStatus(controller.signal)
+        .then((next: TeamStatusResponse) => {
+          if (!controller.signal.aborted) {
+            setStatus(next);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener(TEAM_STATUS_CHANGED_EVENT, onTeamStatusChanged);
+    return () => {
+      window.removeEventListener(TEAM_STATUS_CHANGED_EVENT, onTeamStatusChanged);
+      activeController?.abort();
+    };
+  }, []);
+
   const isActive = pathname === "/team" || pathname.startsWith("/team/");
   const dotClass = badgeToneClass(status);
   const meta = badgeLabel(status);
@@ -78,9 +104,9 @@ export function TeamSidebarSlot() {
             <UsersIcon />
             <span className="min-w-0 flex-1 truncate">团队</span>
             {dotClass ? (
-              <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span className="xtwork-tabular inline-flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
                 <span className={`size-1.5 rounded-full ${dotClass}`} />
-                {meta ? <span>{meta}</span> : null}
+                {meta ? <span className="xtwork-tabular">{meta}</span> : null}
               </span>
             ) : null}
           </SidebarMenuButton>

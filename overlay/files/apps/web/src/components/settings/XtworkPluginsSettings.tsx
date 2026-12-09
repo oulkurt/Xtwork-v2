@@ -44,6 +44,7 @@ import {
   primaryInteractiveViewForPlugin,
   sidebarPlacementLabel,
 } from "../plugins/pluginSidebarModel";
+import "../xtwork/xtworkMotion.css";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import {
   AlertDialog,
@@ -172,6 +173,7 @@ export function XtworkPluginsSettings() {
   } | null>(null);
   const [installing, setInstalling] = useState(false);
   const [pendingConsent, setPendingConsent] = useState<PendingConsentState | null>(null);
+  const [uninstallTarget, setUninstallTarget] = useState<PluginSnapshot | null>(null);
   const [deleteDataByPlugin, setDeleteDataByPlugin] = useState<Readonly<Record<string, boolean>>>({});
   const [vaultSummary, setVaultSummary] = useState<VaultSummary | null>(null);
   const [vaultWriteBusy, setVaultWriteBusy] = useState(false);
@@ -476,6 +478,13 @@ export function XtworkPluginsSettings() {
     });
   };
 
+  const handleConfirmUninstall = async () => {
+    const plugin = uninstallTarget;
+    if (!plugin) return;
+    setUninstallTarget(null);
+    await handleUninstallLocal(plugin);
+  };
+
   const handleConfirmConsent = async () => {
     const consent = pendingConsent;
     setPendingConsent(null);
@@ -535,7 +544,7 @@ export function XtworkPluginsSettings() {
         title="功能插件"
         icon={<PuzzleIcon className="size-4" />}
         headerAction={
-          <Button size="xs" variant="ghost" onClick={() => void refreshAll()}>
+          <Button size="xs" variant="ghost" className="xtwork-press" onClick={() => void refreshAll()}>
             <RefreshCwIcon className="size-3.5" />
             刷新
           </Button>
@@ -616,6 +625,7 @@ export function XtworkPluginsSettings() {
                               size="xs"
                               variant="outline"
                               disabled={busy}
+                              className="xtwork-press"
                               onClick={() => void handlePickFolder(plugin)}
                             >
                               {plugin.folderPath ? "更换文件夹" : "选择文件夹"}
@@ -625,6 +635,7 @@ export function XtworkPluginsSettings() {
                                 size="xs"
                                 variant="ghost"
                                 disabled={busy}
+                                className="xtwork-press"
                                 onClick={() => void handleDisconnectFolder(plugin)}
                               >
                                 断开连接
@@ -683,6 +694,7 @@ export function XtworkPluginsSettings() {
                       <Button
                         size="xs"
                         variant="outline"
+                        className="xtwork-press"
                         onClick={() => openPluginPanel(plugin.pluginId, panelViewId(plugin))}
                       >
                         打开面板
@@ -773,6 +785,7 @@ export function XtworkPluginsSettings() {
               size="xs"
               variant="outline"
               disabled={installing}
+              className="xtwork-press"
               onClick={() => void handleInstallLocal()}
             >
               安装本地插件
@@ -843,6 +856,7 @@ export function XtworkPluginsSettings() {
                         size="xs"
                         variant="outline"
                         disabled={busy}
+                        className="xtwork-press"
                         onClick={() => void handleReloadLocal(plugin)}
                       >
                         <RefreshCwIcon className="size-3.5" />
@@ -852,7 +866,8 @@ export function XtworkPluginsSettings() {
                         size="xs"
                         variant="destructive"
                         disabled={busy}
-                        onClick={() => void handleUninstallLocal(plugin)}
+                        className="xtwork-press"
+                        onClick={() => setUninstallTarget(plugin)}
                       >
                         <Trash2Icon className="size-3.5" />
                         卸载
@@ -875,6 +890,7 @@ export function XtworkPluginsSettings() {
             size="xs"
             variant="outline"
             disabled={electronImportBusyKey !== null}
+            className="xtwork-press"
             onClick={() => void handlePickElectronDir()}
           >
             指定旧版目录
@@ -924,7 +940,9 @@ export function XtworkPluginsSettings() {
                     </span>
                   </span>
                 }
-                description={summaryParts.join("；") || "未检测到可导入内容"}
+                description={
+                  <span className="xtwork-tabular">{summaryParts.join("；") || "未检测到可导入内容"}</span>
+                }
                 control={
                   <div className="flex flex-wrap items-center gap-2">
                     {source.planningDbPath ? (
@@ -932,6 +950,7 @@ export function XtworkPluginsSettings() {
                         size="xs"
                         variant="outline"
                         disabled={anyBusy}
+                        className="xtwork-press"
                         onClick={() => void handleImportElectronCalendar(source)}
                       >
                         {calendarBusy ? "正在导入…" : "导入日程"}
@@ -942,6 +961,7 @@ export function XtworkPluginsSettings() {
                         size="xs"
                         variant="outline"
                         disabled={anyBusy}
+                        className="xtwork-press"
                         onClick={() => void handleImportElectronVault(source)}
                       >
                         {vaultBusy ? "正在导入…" : "导入笔记库"}
@@ -991,6 +1011,36 @@ export function XtworkPluginsSettings() {
           </div>
         )}
       </SettingsSection>
+
+      <AlertDialog
+        open={uninstallTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setUninstallTarget(null);
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认卸载插件「{uninstallTarget?.name}」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {uninstallTarget && deleteDataByPlugin[uninstallTarget.pluginId] === true
+                ? `卸载后将无法恢复。你已勾选「同时删除插件数据」，插件「${uninstallTarget.name}」的全部本地数据将被一并永久删除，不可撤销。`
+                : `卸载后插件「${uninstallTarget?.name ?? ""}」将不再可用；其本地数据仍会保留，重新安装后可继续使用。`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="outline">取消</Button>} />
+            <Button
+              variant="destructive"
+              data-testid="confirm-uninstall-plugin"
+              onClick={() => void handleConfirmUninstall()}
+            >
+              {uninstallTarget && deleteDataByPlugin[uninstallTarget.pluginId] === true
+                ? "卸载并删除数据"
+                : "确认卸载"}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
 
       <AlertDialog
         open={pendingConsent !== null}

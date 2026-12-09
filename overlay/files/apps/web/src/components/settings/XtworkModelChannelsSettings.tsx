@@ -33,7 +33,6 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
   Dialog,
-  DialogClose,
   DialogDescription,
   DialogFooter,
   DialogHeader,
@@ -45,6 +44,8 @@ import { Input } from "../ui/input";
 import { QRCodeSvg } from "../ui/qr-code";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
+import "../xtwork/xtworkMotion.css";
+import { runWithMinDuration } from "../xtwork/useDelayedBusy";
 import { ModelProviderIcon } from "./XtworkModelProviderIcon";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 
@@ -303,6 +304,8 @@ export function XtworkModelChannelsSettings() {
   const [formError, setFormError] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState("");
   const [customModelId, setCustomModelId] = useState("");
+  const [formDiscardArmed, setFormDiscardArmed] = useState(false);
+  const initialDraftSnapshotRef = useRef<string | null>(null);
 
   // OAuth subscription dialog state
   const [oauthDialogOpen, setOauthDialogOpen] = useState(false);
@@ -581,10 +584,14 @@ export function XtworkModelChannelsSettings() {
     setTestingId(channel.id);
     setChannelActionError(null);
     try {
-      const res = await channelsApi<ChannelTestResultView>("test", {
-        method: "POST",
-        body: { id: channel.id },
-      });
+      const res = await runWithMinDuration(
+        () =>
+          channelsApi<ChannelTestResultView>("test", {
+            method: "POST",
+            body: { id: channel.id },
+          }),
+        900,
+      );
       setTestResults((prev) => ({ ...prev, [channel.id]: res }));
     } catch (error) {
       setTestResults((prev) => ({
@@ -601,10 +608,14 @@ export function XtworkModelChannelsSettings() {
   const handleQueryQuota = async (channel: RedactedChannelView) => {
     setQuotaLoadingId(channel.id);
     try {
-      const res = await channelsApi<{ readonly quota: ChannelPlanQuotaView }>("quota", {
-        method: "POST",
-        body: { id: channel.id },
-      });
+      const res = await runWithMinDuration(
+        () =>
+          channelsApi<{ readonly quota: ChannelPlanQuotaView }>("quota", {
+            method: "POST",
+            body: { id: channel.id },
+          }),
+        900,
+      );
       setQuotas((prev) => ({ ...prev, [channel.id]: res.quota }));
     } catch (error) {
       setQuotas((prev) => ({
@@ -659,7 +670,7 @@ export function XtworkModelChannelsSettings() {
   const openCreateDialog = (initialProvider = "anthropic") => {
     const spec = catalogByType.get(initialProvider) ?? selectableProviders[0];
     const providerType = spec?.type ?? initialProvider;
-    setDraft({
+    const nextDraft: ChannelFormDraft = {
       mode: "create",
       hasCredentials: false,
       name: spec?.labelZh ?? "",
@@ -676,34 +687,61 @@ export function XtworkModelChannelsSettings() {
         enabled: m.enabled,
         source: "preset",
       })),
-    });
+    };
+    initialDraftSnapshotRef.current = JSON.stringify(nextDraft);
+    setDraft(nextDraft);
     setFormTestResult(null);
     setFormError(null);
     setModelSearch("");
     setCustomModelId("");
+    setFormDiscardArmed(false);
     setFormOpen(true);
   };
 
   const openEditDialog = (channel: RedactedChannelView) => {
-    setDraft({
+    const nextDraft: ChannelFormDraft = {
       mode: "edit",
       channelId: channel.id,
       hasCredentials: channel.hasCredentials,
       name: channel.name,
       provider: channel.provider,
       baseUrl: channel.baseUrl,
-      apiKey: "", // Write-only: NEVER pre-filled from backend!
+      apiKey: "",
       zhipuOrg: "",
       zhipuProject: "",
       enterpriseUrl: channel.enterpriseUrl ?? "",
       enabled: channel.enabled,
       models: channel.models.map((m) => ({ ...m })),
-    });
+    };
+    initialDraftSnapshotRef.current = JSON.stringify(nextDraft);
+    setDraft(nextDraft);
     setFormTestResult(null);
     setFormError(null);
     setModelSearch("");
     setCustomModelId("");
+    setFormDiscardArmed(false);
     setFormOpen(true);
+  };
+
+  const isFormDirty = () =>
+    draft !== null &&
+    initialDraftSnapshotRef.current !== null &&
+    JSON.stringify(draft) !== initialDraftSnapshotRef.current;
+
+  const resetFormDialog = () => {
+    setFormOpen(false);
+    setDraft(null);
+    setFormDiscardArmed(false);
+    initialDraftSnapshotRef.current = null;
+  };
+
+  const requestCloseForm = () => {
+    if (!formOpen) return;
+    if (formDiscardArmed || !isFormDirty()) {
+      resetFormDialog();
+      return;
+    }
+    setFormDiscardArmed(true);
   };
 
   const handleDraftProviderChange = (nextProvider: string) => {
@@ -747,16 +785,20 @@ export function XtworkModelChannelsSettings() {
     setFormTestResult(null);
     setFormError(null);
     try {
-      const res = await channelsApi<ChannelTestResultView>("test", {
-        method: "POST",
-        body: {
-          ...(draft.channelId ? { channelId: draft.channelId } : {}),
-          provider: draft.provider,
-          baseUrl: draft.baseUrl,
-          models: draft.models,
-          ...buildCredentialPayload(draft),
-        },
-      });
+      const res = await runWithMinDuration(
+        () =>
+          channelsApi<ChannelTestResultView>("test", {
+            method: "POST",
+            body: {
+              ...(draft.channelId ? { channelId: draft.channelId } : {}),
+              provider: draft.provider,
+              baseUrl: draft.baseUrl,
+              models: draft.models,
+              ...buildCredentialPayload(draft),
+            },
+          }),
+        900,
+      );
       setFormTestResult(res);
     } catch (error) {
       setFormTestResult({
@@ -772,19 +814,23 @@ export function XtworkModelChannelsSettings() {
     setFormFetching(true);
     setFormError(null);
     try {
-      const res = await channelsApi<{
-        readonly success: boolean;
-        readonly message: string;
-        readonly models: ReadonlyArray<ChannelModelView>;
-      }>("fetch-models", {
-        method: "POST",
-        body: {
-          ...(draft.channelId ? { channelId: draft.channelId } : {}),
-          provider: draft.provider,
-          baseUrl: draft.baseUrl,
-          ...buildCredentialPayload(draft),
-        },
-      });
+      const res = await runWithMinDuration(
+        () =>
+          channelsApi<{
+            readonly success: boolean;
+            readonly message: string;
+            readonly models: ReadonlyArray<ChannelModelView>;
+          }>("fetch-models", {
+            method: "POST",
+            body: {
+              ...(draft.channelId ? { channelId: draft.channelId } : {}),
+              provider: draft.provider,
+              baseUrl: draft.baseUrl,
+              ...buildCredentialPayload(draft),
+            },
+          }),
+        900,
+      );
       if (!res.success) {
         setFormError(res.message);
         setFormFetching(false);
@@ -848,6 +894,8 @@ export function XtworkModelChannelsSettings() {
       applyAuthoritativeState(res.state);
       setFormOpen(false);
       setDraft(null);
+      setFormDiscardArmed(false);
+      initialDraftSnapshotRef.current = null;
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "保存渠道失败");
     }
@@ -1267,6 +1315,7 @@ export function XtworkModelChannelsSettings() {
                         size="xs"
                         variant="outline"
                         disabled={testingId === channel.id}
+                        className="xtwork-press"
                         onClick={() => void handleTestChannel(channel)}
                       >
                         {testingId === channel.id ? (
@@ -1281,6 +1330,7 @@ export function XtworkModelChannelsSettings() {
                           size="xs"
                           variant="outline"
                           disabled={quotaLoadingId === channel.id}
+                          className="xtwork-press"
                           onClick={() => void handleQueryQuota(channel)}
                         >
                           {quotaLoadingId === channel.id ? (
@@ -1315,6 +1365,7 @@ export function XtworkModelChannelsSettings() {
                         size="xs"
                         variant="outline"
                         aria-label={`编辑渠道 ${channel.name}`}
+                        className="xtwork-press"
                         onClick={() => openEditDialog(channel)}
                       >
                         <PencilIcon className="size-3" />
@@ -1324,6 +1375,7 @@ export function XtworkModelChannelsSettings() {
                         size="xs"
                         variant="outline"
                         aria-label={`删除渠道 ${channel.name}`}
+                        className="xtwork-press"
                         onClick={() => setDeleteTarget(channel)}
                       >
                         <Trash2Icon className="size-3" />
@@ -1344,58 +1396,66 @@ export function XtworkModelChannelsSettings() {
                     </div>
                   ) : null}
 
-                  {testResult ? (
-                    <div
-                      className={`mt-2.5 rounded-lg px-3 py-1.5 text-xs ${
-                        testResult.success
-                          ? "bg-success/10 text-success-foreground"
-                          : "bg-destructive/10 text-destructive-foreground"
-                      }`}
-                    >
-                      {testResult.message}
+                  <div className="xtwork-collapse" data-open={testResult !== undefined && testResult !== null}>
+                    <div className="xtwork-collapse-inner">
+                      {testResult ? (
+                        <div
+                          className={`mt-2.5 rounded-lg px-3 py-1.5 text-xs ${
+                            testResult.success
+                              ? "bg-success/10 text-success-foreground"
+                              : "bg-destructive/10 text-destructive-foreground"
+                          }`}
+                        >
+                          {testResult.message}
+                        </div>
+                      ) : null}
                     </div>
-                  ) : null}
+                  </div>
 
-                  {quota ? (
-                    <div
-                      data-testid={`channel-quota-${channel.id}`}
-                      className="mt-2.5 rounded-lg border border-border/50 bg-background/60 p-3 text-xs"
-                    >
-                      {quota.supported && quota.windows.length > 0 ? (
-                        <div className="space-y-2">
-                          <div className="flex items-center justify-between font-medium">
-                            <span>{quota.planName ?? "订阅额度"}</span>
-                            <span className="text-muted-foreground">
-                              更新于 {formatResetTime(quota.updatedAt)}
-                            </span>
-                          </div>
-                          {quota.windows.map((w, idx) => (
-                            <div key={`${w.type}-${idx}`} className="space-y-1">
-                              <div className="flex items-center justify-between">
-                                <span>{w.label}</span>
-                                <span className="font-medium">
-                                  {w.remainingLabel ?? `剩余 ${w.remainingPercent}%`}
-                                  {w.resetAt ? ` · 重置 ${formatResetTime(w.resetAt)}` : ""}
+                  <div className="xtwork-collapse" data-open={quota !== undefined && quota !== null}>
+                    <div className="xtwork-collapse-inner">
+                      {quota ? (
+                        <div
+                          data-testid={`channel-quota-${channel.id}`}
+                          className="mt-2.5 rounded-lg border border-border/50 bg-background/60 p-3 text-xs"
+                        >
+                          {quota.supported && quota.windows.length > 0 ? (
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between font-medium">
+                                <span>{quota.planName ?? "订阅额度"}</span>
+                                <span className="xtwork-tabular text-muted-foreground">
+                                  更新于 {formatResetTime(quota.updatedAt)}
                                 </span>
                               </div>
-                              {w.showProgress !== false ? (
-                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                                  <div
-                                    className="h-full rounded-full bg-primary transition-all"
-                                    style={{ width: `${Math.max(0, Math.min(100, w.remainingPercent))}%` }}
-                                  />
+                              {quota.windows.map((w, idx) => (
+                                <div key={`${w.type}-${idx}`} className="space-y-1">
+                                  <div className="flex items-center justify-between">
+                                    <span>{w.label}</span>
+                                    <span className="xtwork-tabular font-medium">
+                                      {w.remainingLabel ?? `剩余 ${w.remainingPercent}%`}
+                                      {w.resetAt ? ` · 重置 ${formatResetTime(w.resetAt)}` : ""}
+                                    </span>
+                                  </div>
+                                  {w.showProgress !== false ? (
+                                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                                      <div
+                                        className="xtwork-tabular h-full rounded-full bg-primary transition-all"
+                                        style={{ width: `${Math.max(0, Math.min(100, w.remainingPercent))}%` }}
+                                      />
+                                    </div>
+                                  ) : null}
                                 </div>
-                              ) : null}
+                              ))}
                             </div>
-                          ))}
+                          ) : (
+                            <p className="text-muted-foreground">
+                              {quota.message ?? quota.error ?? "暂不支持额度查询"}
+                            </p>
+                          )}
                         </div>
-                      ) : (
-                        <p className="text-muted-foreground">
-                          {quota.message ?? quota.error ?? "暂不支持额度查询"}
-                        </p>
-                      )}
+                      ) : null}
                     </div>
-                  ) : null}
+                  </div>
                 </div>
               );
             })}
@@ -1465,8 +1525,11 @@ export function XtworkModelChannelsSettings() {
       <Dialog
         open={formOpen}
         onOpenChange={(open) => {
-          setFormOpen(open);
-          if (!open) setDraft(null);
+          if (open) {
+            setFormOpen(true);
+            return;
+          }
+          requestCloseForm();
         }}
       >
         <DialogPopup className="max-w-2xl">
@@ -1476,6 +1539,34 @@ export function XtworkModelChannelsSettings() {
               所有 API Key 均为只写模式，直接加密存入本机系统钥匙串，不会回显也不会写入配置文件。
             </DialogDescription>
           </DialogHeader>
+          {formDiscardArmed ? (
+            <div
+              role="alert"
+              className="mx-6 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <span className="font-medium">有未保存的修改，关闭后将丢失。</span>
+              <span className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  className="xtwork-press"
+                  onClick={() => setFormDiscardArmed(false)}
+                >
+                  继续编辑
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="destructive"
+                  className="xtwork-press"
+                  onClick={() => resetFormDialog()}
+                >
+                  放弃修改
+                </Button>
+              </span>
+            </div>
+          ) : null}
           {draft ? (
             <DialogPanel>
               <div className="space-y-4">
@@ -1589,6 +1680,7 @@ export function XtworkModelChannelsSettings() {
                         size="sm"
                         variant="outline"
                         disabled={formTesting}
+                        className="xtwork-press"
                         onClick={() => void handleFormTestConnection()}
                       >
                         {formTesting ? (
@@ -1603,6 +1695,7 @@ export function XtworkModelChannelsSettings() {
                         size="sm"
                         variant="outline"
                         disabled={formFetching}
+                        className="xtwork-press"
                         onClick={() => void handleFormFetchModels()}
                       >
                         {formFetching ? (
@@ -1622,7 +1715,7 @@ export function XtworkModelChannelsSettings() {
 
                 {formTestResult ? (
                   <div
-                    className={`rounded-lg px-3 py-2 text-xs ${
+                    className={`xtwork-panel-enter-fade rounded-lg px-3 py-2 text-xs ${
                       formTestResult.success
                         ? "bg-success/10 text-success-foreground"
                         : "bg-destructive/10 text-destructive-foreground"
@@ -1635,7 +1728,7 @@ export function XtworkModelChannelsSettings() {
                 {formError ? (
                   <div
                     role="alert"
-                    className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
+                    className="xtwork-panel-enter-fade rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
                   >
                     {formError}
                   </div>
@@ -1713,8 +1806,14 @@ export function XtworkModelChannelsSettings() {
             </DialogPanel>
           ) : null}
           <DialogFooter>
-            <DialogClose render={<Button variant="outline">取消</Button>} />
-            <Button disabled={formSaving || !draft} onClick={() => void handleSaveForm()}>
+            <Button type="button" variant="outline" onClick={() => requestCloseForm()}>
+              取消
+            </Button>
+            <Button
+              disabled={formSaving || !draft}
+              className="xtwork-press"
+              onClick={() => void handleSaveForm()}
+            >
               {formSaving ? "保存中..." : "保存渠道"}
             </Button>
           </DialogFooter>

@@ -349,6 +349,10 @@ it("shows developer local plugins section when developer features are enabled an
 
   await screen.getByRole("checkbox", { name: "卸载 本地测试插件 时同时删除数据" }).click();
   await screen.getByRole("button", { name: "卸载" }).first().click();
+  await expect.element(screen.getByText("确认卸载插件「本地测试插件」？")).toBeVisible();
+  await expect.element(screen.getByText(/全部本地数据将被一并永久删除/)).toBeVisible();
+  expect(uninstallCalls).toEqual([]);
+  await screen.getByTestId("confirm-uninstall-plugin").click();
   await vi.waitFor(() => {
     expect(uninstallCalls).toEqual([{ pluginId: "my-local", deleteData: true }]);
   });

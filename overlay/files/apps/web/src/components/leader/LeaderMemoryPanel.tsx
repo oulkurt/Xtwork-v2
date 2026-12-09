@@ -1,6 +1,9 @@
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
 import { BrainIcon, CheckIcon, Loader2Icon, LockIcon, PencilIcon, PlusIcon, SparklesIcon, Trash2Icon, XIcon } from "lucide-react";
 import { Button } from "../ui/button";
+import { toastManager } from "../ui/toast";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   emitNavigatorCardsChanged,
   emitNavigatorsChanged,
@@ -23,12 +26,22 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
   const [budgetChars, setBudgetChars] = useState(11_998);
   const [omittedCount, setOmittedCount] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState("");
   const [newText, setNewText] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState("");
   const [editingWasBot, setEditingWasBot] = useState(false);
+
+  const markItemBusy = (memoryId: string, active: boolean) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (active) next.add(memoryId);
+      else next.delete(memoryId);
+      return next;
+    });
+  };
 
   const applyBudgetResponse = (res: Partial<LeaderMemoryListResponse>) => {
     if (Array.isArray(res.entries)) setEntries(res.entries);
@@ -51,11 +64,10 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
     } catch (cause) {
       if (signal?.aborted) return;
       setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to load memories."
-            : "加载记忆失败。",
+        formatXtworkError(cause, {
+          lang,
+          fallback: isEn ? "Failed to load memories." : "加载记忆失败。",
+        }),
       );
     } finally {
       if (!signal?.aborted) setLoading(false);
@@ -78,8 +90,8 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
   const handleAdd = async (event?: FormEvent) => {
     event?.preventDefault();
     const trimmed = newText.trim();
-    if (!trimmed || busy) return;
-    setBusy(true);
+    if (!trimmed || adding) return;
+    setAdding(true);
     setError("");
     try {
       const res = await leaderRequest<LeaderMemoryListResponse>(`leaders/${leaderId}/memories`, {
@@ -92,14 +104,14 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
       emitNavigatorCardsChanged();
     } catch (cause) {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to save memory."
-            : "保存记忆失败。",
+        formatXtworkError(cause, {
+          lang,
+          draftPreserved: true,
+          fallback: isEn ? "Failed to save memory." : "保存记忆失败。",
+        }),
       );
     }
-    setBusy(false);
+    setAdding(false);
   };
 
   const handleAddKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -125,8 +137,8 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
 
   const commitEdit = async (memoryId: string) => {
     const trimmed = editingText.trim();
-    if (!trimmed || busy) return;
-    setBusy(true);
+    if (!trimmed || busyIds.has(memoryId)) return;
+    markItemBusy(memoryId, true);
     setError("");
     try {
       const res = await leaderRequest<LeaderMemoryListResponse>(
@@ -139,14 +151,14 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
       emitNavigatorCardsChanged();
     } catch (cause) {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to update memory."
-            : "更新记忆失败。",
+        formatXtworkError(cause, {
+          lang,
+          draftPreserved: true,
+          fallback: isEn ? "Failed to update memory." : "更新记忆失败。",
+        }),
       );
     }
-    setBusy(false);
+    markItemBusy(memoryId, false);
   };
 
   const handleEditKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>, memoryId: string) => {
@@ -160,29 +172,94 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
     }
   };
 
-  const handleDelete = async (memoryId: string) => {
-    if (busy) return;
-    setBusy(true);
+  const handleRestoreDeleted = async (entry: LeaderMemoryItem) => {
     setError("");
+    try {
+      const res = await leaderRequest<LeaderMemoryListResponse>(`leaders/${leaderId}/memories`, {
+        text: entry.text,
+        source: entry.source === "remember_command" ? "remember_command" : "manual",
+        ...(entry.sourceThreadId ? { sourceThreadId: entry.sourceThreadId } : {}),
+      });
+      if (Array.isArray(res.entries)) {
+        applyBudgetResponse(res);
+      } else {
+        await loadMemories();
+      }
+      emitNavigatorsChanged();
+      emitNavigatorCardsChanged();
+    } catch (cause) {
+      const message = formatXtworkError(cause, {
+        lang,
+        fallback: isEn ? "Failed to restore memory." : "恢复记忆失败。",
+      });
+      setError(message);
+      toastManager.add({
+        type: "error",
+        title: isEn ? "Could not restore memory" : "撤销删除失败",
+        description: message,
+      });
+    }
+  };
+
+  const handleDelete = async (entry: LeaderMemoryItem) => {
+    const memoryId = entry.id;
+    if (busyIds.has(memoryId)) return;
+    const snapshot = {
+      entries,
+      usedChars,
+      budgetChars,
+      omittedCount,
+    };
+    markItemBusy(memoryId, true);
+    setError("");
+    if (editingId === memoryId) cancelEdit();
+    setEntries((prev) => prev.filter((item) => item.id !== memoryId));
+    setUsedChars((prev) => Math.max(0, prev - entry.text.length));
     try {
       const res = await leaderRequest<LeaderMemoryListResponse>(
         `leaders/${leaderId}/memories/${encodeURIComponent(memoryId)}/delete`,
         {},
       );
       applyBudgetResponse(res);
-      if (editingId === memoryId) cancelEdit();
       emitNavigatorsChanged();
       emitNavigatorCardsChanged();
+      const canUndoRestore = entry.owner === "user";
+      if (canUndoRestore) {
+        const toastId = toastManager.add({
+          type: "info",
+          title: isEn ? "Locked memory deleted" : "已删除锁定记忆",
+          description: entry.text.slice(0, 60),
+          timeout: 5000,
+          actionProps: {
+            children: isEn ? "Undo" : "撤销",
+            onClick: () => {
+              toastManager.close(toastId);
+              void handleRestoreDeleted(entry);
+            },
+          },
+        });
+      } else {
+        toastManager.add({
+          type: "info",
+          title: isEn ? "Memory deleted" : "已删除领航员记忆",
+          description: entry.text.slice(0, 60),
+          timeout: 4000,
+        });
+      }
     } catch (cause) {
+      setEntries(snapshot.entries);
+      setUsedChars(snapshot.usedChars);
+      setBudgetChars(snapshot.budgetChars);
+      setOmittedCount(snapshot.omittedCount);
       setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to delete memory."
-            : "删除记忆失败。",
+        formatXtworkError(cause, {
+          lang,
+          fallback: isEn ? "Failed to delete memory." : "删除记忆失败。",
+        }),
       );
+    } finally {
+      markItemBusy(memoryId, false);
     }
-    setBusy(false);
   };
 
   const usageRatio = budgetChars > 0 ? Math.min(1, usedChars / budgetChars) : 0;
@@ -199,13 +276,13 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
           <span className="font-medium text-foreground">
             {isEn ? "Core memory" : "核心记忆"}
           </span>
-          <span className="rounded-full bg-background/80 px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums">
+          <span className="xtwork-tabular rounded-full bg-background/80 px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums">
             {entries.length}
           </span>
         </div>
         <div
           data-testid="leader-memory-budget"
-          className={`text-[11px] tabular-nums ${
+          className={`xtwork-tabular text-[11px] tabular-nums ${
             nearBudget ? "text-amber-700 dark:text-amber-300" : "text-muted-foreground"
           }`}
         >
@@ -220,14 +297,14 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
 
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/60">
         <div
-          className={`h-full rounded-full transition-all ${
+          className={`h-full rounded-full transition-[width,background-color] duration-200 ease-out ${
             nearBudget ? "bg-amber-500" : "bg-primary/70"
           }`}
           style={{ width: `${Math.round(usageRatio * 100)}%` }}
         />
       </div>
 
-      <p className="text-[11px] leading-relaxed text-muted-foreground">
+      <p className="xtwork-cjk-prose text-[11px] leading-relaxed text-muted-foreground">
         {isEn
           ? `${leaderName} quietly saves useful facts during chats. User-locked memories always load first and cannot be edited or forgotten by ${leaderName}. You can also start a chat message with "Remember:" to lock a fact.`
           : `${leaderName} 会在日常对话中默默记住重要偏好与事实。带有「用户锁定」的记忆始终优先注入，且领航员不可覆盖或遗忘；对话里也可以直接发「记住：…」永久写入。`}
@@ -238,7 +315,7 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
           data-testid="leader-memory-add-input"
           rows={2}
           value={newText}
-          disabled={busy}
+          disabled={adding}
           onChange={(event) => setNewText(event.target.value)}
           onKeyDown={handleAddKeyDown}
           placeholder={
@@ -251,11 +328,16 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
         <Button
           type="button"
           size="sm"
+          className="xtwork-press"
           data-testid="leader-memory-add-btn"
-          disabled={busy || !newText.trim()}
+          disabled={adding || !newText.trim()}
           onClick={() => void handleAdd()}
         >
-          <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
+          {adding ? (
+            <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+          ) : (
+            <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
+          )}
           {isEn ? "Add" : "记住"}
         </Button>
       </div>
@@ -263,6 +345,7 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
       {error ? (
         <div
           data-testid="leader-memory-error"
+          role="alert"
           className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
         >
           {error}
@@ -288,6 +371,7 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
           {entries.map((entry) => {
             const isEditing = editingId === entry.id;
             const isUser = entry.owner === "user";
+            const itemBusy = busyIds.has(entry.id);
             return (
               <div
                 key={entry.id}
@@ -325,9 +409,9 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
                         type="button"
                         data-testid={`leader-memory-edit-${entry.id}`}
                         aria-label={isEn ? "Edit memory" : "编辑记忆"}
-                        disabled={busy}
+                        disabled={itemBusy}
                         onClick={() => startEdit(entry)}
-                        className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+                        className="xtwork-press rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
                       >
                         <PencilIcon className="size-3" aria-hidden="true" />
                       </button>
@@ -335,9 +419,9 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
                         type="button"
                         data-testid={`leader-memory-delete-${entry.id}`}
                         aria-label={isEn ? "Delete memory" : "删除记忆"}
-                        disabled={busy}
-                        onClick={() => void handleDelete(entry.id)}
-                        className="rounded p-1 text-muted-foreground hover:bg-destructive/15 hover:text-destructive disabled:opacity-50"
+                        disabled={itemBusy}
+                        onClick={() => void handleDelete(entry)}
+                        className="xtwork-press rounded p-1 text-muted-foreground hover:bg-destructive/15 hover:text-destructive disabled:opacity-50"
                       >
                         <Trash2Icon className="size-3" aria-hidden="true" />
                       </button>
@@ -352,7 +436,7 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
                       rows={2}
                       value={editingText}
                       autoFocus
-                      disabled={busy}
+                      disabled={itemBusy}
                       onChange={(event) => setEditingText(event.target.value)}
                       onKeyDown={(event) => handleEditKeyDown(event, entry.id)}
                       className="w-full resize-none rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -372,7 +456,8 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
                           type="button"
                           size="xs"
                           variant="ghost"
-                          disabled={busy}
+                          className="xtwork-press"
+                          disabled={itemBusy}
                           onClick={cancelEdit}
                         >
                           <XIcon className="mr-0.5 size-3" aria-hidden="true" />
@@ -381,18 +466,23 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
                         <Button
                           type="button"
                           size="xs"
+                          className="xtwork-press"
                           data-testid={`leader-memory-save-edit-${entry.id}`}
-                          disabled={busy || !editingText.trim()}
+                          disabled={itemBusy || !editingText.trim()}
                           onClick={() => void commitEdit(entry.id)}
                         >
-                          <CheckIcon className="mr-0.5 size-3" aria-hidden="true" />
+                          {itemBusy ? (
+                            <Loader2Icon className="mr-0.5 size-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <CheckIcon className="mr-0.5 size-3" aria-hidden="true" />
+                          )}
                           {isEn ? "Save" : "保存"}
                         </Button>
                       </div>
                     </div>
                   </div>
                 ) : (
-                  <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground">
+                  <p className="xtwork-cjk-prose whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground">
                     {entry.text}
                   </p>
                 )}

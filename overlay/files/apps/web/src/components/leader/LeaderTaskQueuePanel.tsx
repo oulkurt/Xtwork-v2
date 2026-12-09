@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   AlertCircleIcon,
   ArrowRightLeftIcon,
@@ -13,7 +13,11 @@ import {
 } from "lucide-react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { toastManager } from "../ui/toast";
 import { dispatchPluginViewsNotify } from "../plugins/pluginClient";
+import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   emitNavigatorsChanged,
   leaderRequest,
@@ -57,20 +61,46 @@ export function LeaderTaskQueuePanel({
   const [handoffTargetId, setHandoffTargetId] = useState("");
   const [handoffNote, setHandoffNote] = useState("");
   const [handoffTags, setHandoffTags] = useState("");
+  const [optimisticStatusById, setOptimisticStatusById] = useState<
+    Readonly<Record<string, LeaderTaskStatus>>
+  >({});
+
+  useEffect(() => {
+    setOptimisticStatusById((prev) => {
+      const entries = Object.entries(prev);
+      if (entries.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, LeaderTaskStatus> = {};
+      for (const [taskId, status] of entries) {
+        const serverTask = tasks.find((t) => t.id === taskId);
+        if (serverTask && serverTask.status === status) {
+          changed = true;
+          continue;
+        }
+        next[taskId] = status;
+      }
+      return changed ? next : prev;
+    });
+  }, [tasks]);
+
+  const effectiveTasks = tasks.map((task) => {
+    const override = optimisticStatusById[task.id];
+    return override ? { ...task, status: override } : task;
+  });
 
   const otherLeaders = allLeaders.filter(
     (entry) => entry.leader.id !== leaderId && entry.leader.status !== "archived",
   );
 
-  const visibleTasks = tasks.filter((task) => {
+  const visibleTasks = effectiveTasks.filter((task) => {
     if (filter === "all") return true;
     if (filter === "blocked") return task.status === "blocked";
     if (filter === "done") return task.status === "done" || task.status === "cancelled";
     return task.status === "blocked" || task.status === "in_progress" || task.status === "queued";
   });
 
-  const blockedCount = tasks.filter((t) => t.status === "blocked").length;
-  const activeCount = tasks.filter(
+  const blockedCount = effectiveTasks.filter((t) => t.status === "blocked").length;
+  const activeCount = effectiveTasks.filter(
     (t) => t.status === "blocked" || t.status === "in_progress" || t.status === "queued",
   ).length;
 
@@ -101,11 +131,11 @@ export function LeaderTaskQueuePanel({
       notifyAfterMutation();
     } catch (cause) {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to enqueue task."
-            : "派发任务失败。",
+        formatXtworkError(cause, {
+          lang,
+          draftPreserved: true,
+          fallback: isEn ? "Failed to enqueue task." : "派发任务失败。",
+        }),
       );
     }
     setAdding(false);
@@ -128,11 +158,11 @@ export function LeaderTaskQueuePanel({
       notifyAfterMutation();
     } catch (cause) {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to wake task."
-            : "唤醒任务失败。",
+        formatXtworkError(cause, {
+          lang,
+          draftPreserved: true,
+          fallback: isEn ? "Failed to wake task." : "唤醒任务失败。",
+        }),
       );
     }
     setBusyTaskId(null);
@@ -167,34 +197,88 @@ export function LeaderTaskQueuePanel({
       notifyAfterMutation();
     } catch (cause) {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to hand off task."
-            : "转交任务失败。",
+        formatXtworkError(cause, {
+          lang,
+          draftPreserved: true,
+          fallback: isEn ? "Failed to hand off task." : "转交任务失败。",
+        }),
       );
     }
     setBusyTaskId(null);
   };
 
-  const handleCancel = async (taskId: string) => {
-    if (busyTaskId) return;
-    setBusyTaskId(taskId);
+  const handleRestoreCancelled = async (taskId: string) => {
+    setOptimisticStatusById((prev) => ({ ...prev, [taskId]: "queued" }));
     setError("");
     try {
       await leaderRequest<LeaderTaskListResponse>(
-        `leaders/${leaderId}/tasks/${encodeURIComponent(taskId)}/cancel`,
-        {},
+        `leaders/${leaderId}/tasks/${encodeURIComponent(taskId)}/update`,
+        { status: "queued" },
       );
       notifyAfterMutation();
     } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to cancel task."
-            : "取消任务失败。",
+      setOptimisticStatusById((prev) => ({ ...prev, [taskId]: "cancelled" }));
+      const message = formatXtworkError(cause, {
+        lang,
+        fallback: isEn ? "Failed to restore task." : "恢复任务失败。",
+      });
+      setError(message);
+      toastManager.add({
+        type: "error",
+        title: isEn ? "Could not restore cancelled task" : "撤销取消失败",
+        description: message,
+      });
+    }
+  };
+
+  const handleCancel = async (task: LeaderTaskItem) => {
+    if (busyTaskId) return;
+    const canUndoRestore = task.status === "queued";
+    setBusyTaskId(task.id);
+    setError("");
+    setOptimisticStatusById((prev) => ({ ...prev, [task.id]: "cancelled" }));
+    try {
+      await leaderRequest<LeaderTaskListResponse>(
+        `leaders/${leaderId}/tasks/${encodeURIComponent(task.id)}/cancel`,
+        {},
       );
+      notifyAfterMutation();
+      if (canUndoRestore) {
+        const toastId = toastManager.add({
+          type: "info",
+          title: isEn ? `Cancelled "${task.title}"` : `已取消任务「${task.title}」`,
+          timeout: 5000,
+          actionProps: {
+            children: isEn ? "Undo" : "撤销",
+            onClick: () => {
+              toastManager.close(toastId);
+              void handleRestoreCancelled(task.id);
+            },
+          },
+        });
+      } else {
+        toastManager.add({
+          type: "info",
+          title: isEn ? `Cancelled "${task.title}"` : `已取消任务「${task.title}」`,
+          timeout: 4000,
+        });
+      }
+    } catch (cause) {
+      setOptimisticStatusById((prev) => {
+        const next = { ...prev };
+        delete next[task.id];
+        return next;
+      });
+      const message = formatXtworkError(cause, {
+        lang,
+        fallback: isEn ? "Failed to cancel task." : "取消任务失败。",
+      });
+      setError(message);
+      toastManager.add({
+        type: "error",
+        title: isEn ? "Cancel failed — task restored" : "取消任务失败，已恢复原状态",
+        description: message,
+      });
     }
     setBusyTaskId(null);
   };
@@ -235,38 +319,65 @@ export function LeaderTaskQueuePanel({
     };
   };
 
+  const filterTabs = [
+    ["active", isEn ? "Active" : "进行中"],
+    ["blocked", isEn ? "Blocked" : "阻塞"],
+    ["done", isEn ? "Done" : "已完成"],
+    ["all", isEn ? "All" : "全部"],
+  ] as const;
+
   return (
     <div data-testid="leader-task-queue-panel" className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <ListChecksIcon className="size-3.5 text-primary" aria-hidden="true" />
           <h3 className="text-xs font-semibold text-foreground">
-            {isEn ? `Background task queue (${activeCount})` : `后台任务队列（${activeCount}）`}
+            {isEn ? (
+              <>
+                Background task queue (<span className="xtwork-tabular">{activeCount}</span>)
+              </>
+            ) : (
+              <>
+                后台任务队列（<span className="xtwork-tabular">{activeCount}</span>）
+              </>
+            )}
           </h3>
           {blockedCount > 0 ? (
             <span
               data-testid="leader-task-blocked-count"
-              className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+              className="xtwork-tabular rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
             >
               {isEn ? `${blockedCount} blocked` : `${blockedCount} 项阻塞`}
             </span>
           ) : null}
         </div>
-        <div className="flex items-center gap-1 text-[11px]">
-          {(
-            [
-              ["active", isEn ? "Active" : "进行中"],
-              ["blocked", isEn ? "Blocked" : "阻塞"],
-              ["done", isEn ? "Done" : "已完成"],
-              ["all", isEn ? "All" : "全部"],
-            ] as const
-          ).map(([id, label]) => (
+        <div
+          role="tablist"
+          aria-label={isEn ? "Filter tasks" : "筛选后台任务"}
+          className="flex items-center gap-1 text-[11px]"
+        >
+          {filterTabs.map(([id, label], index) => (
             <button
               key={id}
               type="button"
+              role="tab"
+              aria-selected={filter === id}
+              tabIndex={filter === id ? 0 : -1}
               data-testid={`leader-task-filter-${id}`}
               onClick={() => setFilter(id)}
-              className={`rounded-md px-2 py-0.5 transition-colors ${
+              onKeyDown={(event) =>
+                handleRovingKeyDown(
+                  event,
+                  index,
+                  filterTabs.length,
+                  (nextIndex) => {
+                    const next = filterTabs[nextIndex];
+                    if (next) setFilter(next[0]);
+                  },
+                  "horizontal",
+                )
+              }
+              className={`xtwork-press rounded-md px-2 py-0.5 transition-colors ${
                 filter === id
                   ? "bg-primary/15 font-medium text-primary"
                   : "text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -302,6 +413,7 @@ export function LeaderTaskQueuePanel({
         <Button
           type="submit"
           size="sm"
+          className="xtwork-press"
           data-testid="leader-task-quick-submit"
           disabled={adding || !newTitle.trim()}
         >
@@ -313,6 +425,7 @@ export function LeaderTaskQueuePanel({
       {error ? (
         <div
           data-testid="leader-task-queue-error"
+          role="alert"
           className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
         >
           {error}
@@ -320,7 +433,7 @@ export function LeaderTaskQueuePanel({
       ) : null}
 
       {visibleTasks.length === 0 ? (
-        <p data-testid="leader-task-queue-empty" className="text-xs text-muted-foreground">
+        <p data-testid="leader-task-queue-empty" className="xtwork-cjk-prose text-xs text-muted-foreground">
           {isEn
             ? "No tasks in this view. Queue one above or assign directly from the Todo planner."
             : "当前筛选下暂无后台任务。你可以在上方直接派发，或在右侧待办规划器点击「派给领航员」。"}
@@ -374,6 +487,7 @@ export function LeaderTaskQueuePanel({
                         type="button"
                         size="xs"
                         variant="ghost"
+                        className="xtwork-press"
                         data-testid={`leader-task-open-thread-${task.id}`}
                         onClick={() => onOpenThread(task.threadId!)}
                       >
@@ -386,6 +500,7 @@ export function LeaderTaskQueuePanel({
                         type="button"
                         size="xs"
                         variant="outline"
+                        className="xtwork-press"
                         data-testid={`leader-task-handoff-btn-${task.id}`}
                         disabled={isBusy}
                         onClick={() =>
@@ -401,9 +516,10 @@ export function LeaderTaskQueuePanel({
                         type="button"
                         size="xs"
                         variant="ghost"
+                        className="xtwork-press"
                         data-testid={`leader-task-cancel-btn-${task.id}`}
                         disabled={isBusy}
-                        onClick={() => void handleCancel(task.id)}
+                        onClick={() => void handleCancel(task)}
                       >
                         {isEn ? "Cancel" : "取消"}
                       </Button>
@@ -416,7 +532,7 @@ export function LeaderTaskQueuePanel({
                     data-testid={`leader-task-blocked-box-${task.id}`}
                     className="space-y-2 rounded-lg border border-amber-500/30 bg-background/85 p-2.5"
                   >
-                    <p className="whitespace-pre-wrap text-xs text-foreground">
+                    <p className="xtwork-cjk-prose whitespace-pre-wrap text-xs text-foreground">
                       {task.blockedReason ||
                         (isEn ? "Waiting for your input to continue." : "任务已阻塞，等待你的补充说明。")}
                     </p>
@@ -428,6 +544,13 @@ export function LeaderTaskQueuePanel({
                         onChange={(event) =>
                           setWakeDraftById((prev) => ({ ...prev, [task.id]: event.target.value }))
                         }
+                        onKeyDown={(event) => {
+                          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                          if (event.key === "Enter" && !event.shiftKey) {
+                            event.preventDefault();
+                            void handleWake(task.id);
+                          }
+                        }}
                         placeholder={
                           isEn
                             ? "Type your answer or decision to resume..."
@@ -438,6 +561,7 @@ export function LeaderTaskQueuePanel({
                       <Button
                         type="button"
                         size="xs"
+                        className="xtwork-press"
                         data-testid={`leader-task-wake-btn-${task.id}`}
                         disabled={isBusy}
                         onClick={() => void handleWake(task.id)}
@@ -454,7 +578,7 @@ export function LeaderTaskQueuePanel({
                 ) : null}
 
                 {task.status === "done" && task.resultSummary ? (
-                  <p className="max-h-24 overflow-y-auto whitespace-pre-wrap rounded-lg bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                  <p className="xtwork-cjk-prose max-h-24 overflow-y-auto whitespace-pre-wrap rounded-lg bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
                     {task.resultSummary}
                   </p>
                 ) : null}
@@ -497,6 +621,7 @@ export function LeaderTaskQueuePanel({
                       <Button
                         type="button"
                         size="xs"
+                        className="xtwork-press"
                         data-testid={`leader-task-handoff-confirm-${task.id}`}
                         disabled={isBusy || !handoffTargetId}
                         onClick={() => void handleHandoff(task.id)}
