@@ -145,7 +145,7 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
       data-testid="leader-thread-cards"
       className="xtwork-panel-enter-bottom mx-auto mb-1.5 w-full max-w-[var(--chat-column-max-width,48rem)] px-3 sm:px-5"
     >
-      <div className="rounded-2xl border border-border/75 bg-card/85 p-2 shadow-2xs backdrop-blur-xs">
+      <div className="xtwork-floating-card rounded-2xl border border-border/75 bg-card/85 p-2 shadow-2xs backdrop-blur-xs">
         <button
           type="button"
           data-testid="leader-thread-cards-toggle"

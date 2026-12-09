@@ -1,0 +1,45 @@
+diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+index d3fa5daa..4afd513d 100644
+--- a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+@@ -38,6 +38,7 @@ import { AdvancedSettings } from "./AdvancedSettings";
+ import { PanelAnimationsPreview } from "./PanelAnimationsPreview";
+ import { TypographySection } from "./TypographySettings";
+ import { ThreadDetailsItemsRow } from "./ThreadDetailsItemsRow";
++import { XtworkVisualMaterialsSection } from "./XtworkVisualMaterialsSection";
+ 
+ const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
+   artwork: msg("Artwork"),
+@@ -499,6 +500,8 @@ export function AppearanceSettingsPanel() {
+         </AdvancedSettings>
+       </SettingsSection>
+ 
++      <XtworkVisualMaterialsSection />
++
+       <TypographySection />
+     </SettingsPageContainer>
+   );
+diff --git a/apps/web/src/main.tsx b/apps/web/src/main.tsx
+index 112de484..4ff60c63 100644
+--- a/apps/web/src/main.tsx
++++ b/apps/web/src/main.tsx
+@@ -3,14 +3,19 @@ import ReactDOM from "react-dom/client";
+ 
+ import "@fontsource-variable/inter";
+ import "./index.css";
++import "./components/xtwork/xtworkMotion.css";
++import "./components/xtwork/xtworkMaterials.css";
+ 
+ import { hasCloudPublicConfig } from "./cloud/publicConfig";
++import { hydrateXtworkVisualMaterials } from "./components/xtwork/xtworkVisualMaterials";
+ import { isElectron } from "./env";
+ import { startAppServices } from "./appInit";
+ import { AppRoot } from "./AppRoot";
+ import { whenLocaleReady } from "./i18n/runtime";
+ import { reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
+ 
++hydrateXtworkVisualMaterials();
++
+ const router = startAppServices();
+ 
+ const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;

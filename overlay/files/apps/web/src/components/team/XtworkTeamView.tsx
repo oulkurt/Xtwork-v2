@@ -2635,7 +2635,10 @@ export function XtworkTeamView({
                           ) : null}
 
                           {message.text ? (
-                            <div className="xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                            <div
+                              data-xtwork-team-bubble={isAssistant ? "assistant" : "user"}
+                              className="xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground"
+                            >
                               {message.text}
                             </div>
                           ) : null}
@@ -2729,6 +2732,7 @@ export function XtworkTeamView({
 
                         {entry.text ? (
                           <div
+                            data-xtwork-team-bubble="user"
                             className={cn(
                               "xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground",
                               entry.status === "sending" && "opacity-75",
@@ -2782,7 +2786,10 @@ export function XtworkTeamView({
                             生成中
                           </span>
                         </div>
-                        <div className="xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                        <div
+                          data-xtwork-team-bubble="assistant"
+                          className="xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground"
+                        >
                           {delta.text}
                           <span aria-hidden="true" className="xtwork-team-stream-cursor" />
                         </div>
