@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { AlertTriangleIcon, Loader2Icon, RotateCcwIcon, ShieldAlertIcon, ShieldCheckIcon } from "lucide-react";
+import { AlertTriangleIcon, ChevronDownIcon, Loader2Icon, RotateCcwIcon, ShieldAlertIcon, ShieldCheckIcon } from "lucide-react";
 import type { ScheduledTask } from "@t3tools/contracts";
 import { Button } from "../ui/button";
 import {
@@ -220,24 +220,30 @@ export function ScheduledTaskGuardrailControls({
 
       {task.schedule.type !== "once" && task.schedule.type !== "webhook" ? (
         <label className="inline-flex items-center gap-1 text-muted-foreground">
-          <select
-            data-testid={`scheduled-task-concurrency-${task.id}`}
-            aria-label={isEn ? "Overlap guard policy" : "防重入策略"}
-            disabled={busy || disabled}
-            value={policy}
-            onChange={(event) =>
-              void handlePolicyChange(event.target.value as ScheduledTaskConcurrencyPolicy)
-            }
-            className="h-6 rounded-md border border-input bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <option value="forbid">
-              {isEn ? "Forbid overlap (running)" : "防重入：运行中跳过"}
-            </option>
-            <option value="forbid_unarchived">
-              {isEn ? "Forbid overlap (until archived)" : "防重入：未归档跳过"}
-            </option>
-            <option value="allow">{isEn ? "Allow overlap" : "允许重叠运行"}</option>
-          </select>
+          <span className="relative inline-flex items-center">
+            <select
+              data-testid={`scheduled-task-concurrency-${task.id}`}
+              aria-label={isEn ? "Overlap guard policy" : "防重入策略"}
+              disabled={busy || disabled}
+              value={policy}
+              onChange={(event) =>
+                void handlePolicyChange(event.target.value as ScheduledTaskConcurrencyPolicy)
+              }
+              className="h-7 cursor-pointer appearance-none rounded-md border border-input bg-background py-0 pr-6 pl-2 text-[11px] font-medium text-foreground shadow-xs/5 outline-none transition-colors hover:bg-accent/60 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-64"
+            >
+              <option value="forbid">
+                {isEn ? "Forbid overlap (running)" : "防重入：运行中跳过"}
+              </option>
+              <option value="forbid_unarchived">
+                {isEn ? "Forbid overlap (until archived)" : "防重入：未归档跳过"}
+              </option>
+              <option value="allow">{isEn ? "Allow overlap" : "允许重叠运行"}</option>
+            </select>
+            <ChevronDownIcon
+              className="pointer-events-none absolute right-1.5 size-3 text-muted-foreground"
+              aria-hidden="true"
+            />
+          </span>
         </label>
       ) : null}
     </div>

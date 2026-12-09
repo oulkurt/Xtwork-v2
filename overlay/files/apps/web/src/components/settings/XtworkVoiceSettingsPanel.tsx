@@ -28,7 +28,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { cn } from "~/lib/utils";
@@ -52,6 +52,8 @@ import {
   type XtworkVoiceTriggerMode,
 } from "../../speech/xtworkVoicePrefs";
 import { useEnvironmentScope } from "../../state/session";
+import "../xtwork/xtworkMotion.css";
+import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -228,6 +230,84 @@ export function XtworkVoiceSettingsPanel() {
   const [linkPath, setLinkPath] = useState("");
   const [linking, setLinking] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [removeArmedModelId, setRemoveArmedModelId] = useState<string | null>(null);
+  const [rulesDiscardArmed, setRulesDiscardArmed] = useState(false);
+  const [dictDiscardArmed, setDictDiscardArmed] = useState(false);
+  const removeArmTimerRef = useRef<number | null>(null);
+  const rulesBaselineRef = useRef("");
+  const dictBaselineRef = useRef("");
+
+  useEffect(() => {
+    return () => {
+      if (removeArmTimerRef.current !== null) {
+        window.clearTimeout(removeArmTimerRef.current);
+        removeArmTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const armModelRemoval = (modelId: string) => {
+    if (removeArmTimerRef.current !== null) {
+      window.clearTimeout(removeArmTimerRef.current);
+    }
+    setRemoveArmedModelId(modelId);
+    removeArmTimerRef.current = window.setTimeout(() => {
+      setRemoveArmedModelId((current) => (current === modelId ? null : current));
+      removeArmTimerRef.current = null;
+    }, 3000);
+  };
+
+  const disarmModelRemoval = () => {
+    if (removeArmTimerRef.current !== null) {
+      window.clearTimeout(removeArmTimerRef.current);
+      removeArmTimerRef.current = null;
+    }
+    setRemoveArmedModelId(null);
+  };
+
+  const openRulesDialog = () => {
+    const initial = prefs.polishRules || DEFAULT_SPEECH_POST_PROCESSING_PROMPT;
+    rulesBaselineRef.current = initial;
+    setRulesDraft(initial);
+    setRulesDiscardArmed(false);
+    setRulesDialogOpen(true);
+  };
+
+  const openDictDialog = () => {
+    const initial = prefs.dictionaryText;
+    dictBaselineRef.current = initial;
+    setDictDraft(initial);
+    setDictDiscardArmed(false);
+    setDictDialogOpen(true);
+  };
+
+  const forceCloseRulesDialog = () => {
+    setRulesDialogOpen(false);
+    setRulesDiscardArmed(false);
+  };
+
+  const forceCloseDictDialog = () => {
+    setDictDialogOpen(false);
+    setDictDiscardArmed(false);
+  };
+
+  const requestCloseRulesDialog = () => {
+    if (!rulesDialogOpen) return;
+    if (rulesDiscardArmed || rulesDraft === rulesBaselineRef.current) {
+      forceCloseRulesDialog();
+      return;
+    }
+    setRulesDiscardArmed(true);
+  };
+
+  const requestCloseDictDialog = () => {
+    if (!dictDialogOpen) return;
+    if (dictDiscardArmed || dictDraft === dictBaselineRef.current) {
+      forceCloseDictDialog();
+      return;
+    }
+    setDictDiscardArmed(true);
+  };
 
   const refreshCatalog = useStableCallback(async (silent = false) => {
     if (!prepared) return;
@@ -524,7 +604,7 @@ export function XtworkVoiceSettingsPanel() {
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-semibold text-foreground">{tier.title}</span>
-                      <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+                      <span className="xtwork-tabular rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
                         {sizeLabel}
                       </span>
                       {tier.recommended ? (
@@ -547,7 +627,7 @@ export function XtworkVoiceSettingsPanel() {
                             style={{ width: `${state === "verifying" ? 100 : percent}%` }}
                           />
                         </div>
-                        <p className="text-[11px] text-muted-foreground tabular-nums">
+                        <p className="xtwork-tabular text-[11px] text-muted-foreground">
                           {state === "verifying" ? "校验 SHA-256…" : `下载中 ${percent}%`}
                         </p>
                       </div>
@@ -577,15 +657,31 @@ export function XtworkVoiceSettingsPanel() {
                             使用
                           </Button>
                         ) : null}
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          aria-label={`删除 ${tier.title}`}
-                          disabled={!canManageModels || isBusy}
-                          onClick={() => void handleRemoveModel(tier.id)}
-                        >
-                          <Trash2Icon className="size-3.5 text-muted-foreground" />
-                        </Button>
+                        {removeArmedModelId === tier.id ? (
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            aria-label={`确认删除 ${tier.title}`}
+                            disabled={!canManageModels || isBusy}
+                            onClick={() => {
+                              disarmModelRemoval();
+                              void handleRemoveModel(tier.id);
+                            }}
+                          >
+                            <Trash2Icon className="size-3.5" />
+                            确认删除
+                          </Button>
+                        ) : (
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            aria-label={`删除 ${tier.title}`}
+                            disabled={!canManageModels || isBusy}
+                            onClick={() => armModelRemoval(tier.id)}
+                          >
+                            <Trash2Icon className="size-3.5 text-muted-foreground" />
+                          </Button>
+                        )}
                       </>
                     ) : (
                       <Button
@@ -641,7 +737,7 @@ export function XtworkVoiceSettingsPanel() {
                   aria-label="语音识别语言"
                   className="inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5"
                 >
-                  {LANGUAGE_OPTIONS.map((option) => {
+                  {LANGUAGE_OPTIONS.map((option, index) => {
                     const selected = prefs.language === option.value;
                     return (
                       <button
@@ -649,7 +745,14 @@ export function XtworkVoiceSettingsPanel() {
                         type="button"
                         role="radio"
                         aria-checked={selected}
+                        tabIndex={selected ? 0 : -1}
                         onClick={() => updateVoicePrefs({ language: option.value })}
+                        onKeyDown={(event) =>
+                          handleRovingKeyDown(event, index, LANGUAGE_OPTIONS.length, (nextIndex) => {
+                            const next = LANGUAGE_OPTIONS[nextIndex];
+                            if (next) updateVoicePrefs({ language: next.value });
+                          })
+                        }
                         className={cn(
                           "rounded-md px-3.5 py-1 text-xs font-medium transition-colors",
                           selected
@@ -671,7 +774,7 @@ export function XtworkVoiceSettingsPanel() {
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-medium text-foreground">麦克风</span>
                     {micPermission === "granted" ? (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                         <CheckIcon className="size-3" />
                         已授权
                       </span>
@@ -806,7 +909,7 @@ export function XtworkVoiceSettingsPanel() {
                 aria-label="语音输入触发方式"
                 className="inline-flex flex-wrap items-center rounded-lg border border-border/70 bg-muted/40 p-0.5"
               >
-                {TRIGGER_MODES.map((mode) => {
+                {TRIGGER_MODES.map((mode, index) => {
                   const selected = prefs.triggerMode === mode.value;
                   return (
                     <button
@@ -814,7 +917,14 @@ export function XtworkVoiceSettingsPanel() {
                       type="button"
                       role="radio"
                       aria-checked={selected}
+                      tabIndex={selected ? 0 : -1}
                       onClick={() => updateVoicePrefs({ triggerMode: mode.value })}
+                      onKeyDown={(event) =>
+                        handleRovingKeyDown(event, index, TRIGGER_MODES.length, (nextIndex) => {
+                          const next = TRIGGER_MODES[nextIndex];
+                          if (next) updateVoicePrefs({ triggerMode: next.value });
+                        })
+                      }
                       className={cn(
                         "rounded-md px-3 py-1 text-xs font-medium transition-colors",
                         selected
@@ -863,10 +973,7 @@ export function XtworkVoiceSettingsPanel() {
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => {
-                  setRulesDraft(prefs.polishRules || DEFAULT_SPEECH_POST_PROCESSING_PROMPT);
-                  setRulesDialogOpen(true);
-                }}
+                onClick={() => openRulesDialog()}
               >
                 编辑
               </Button>
@@ -890,10 +997,7 @@ export function XtworkVoiceSettingsPanel() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => {
-                    setDictDraft(prefs.dictionaryText);
-                    setDictDialogOpen(true);
-                  }}
+                  onClick={() => openDictDialog()}
                 >
                   编辑
                 </Button>
@@ -1073,11 +1177,46 @@ export function XtworkVoiceSettingsPanel() {
         </SettingsSearchTarget>
       </div>
 
-      <Dialog open={rulesDialogOpen} onOpenChange={setRulesDialogOpen}>
+      <Dialog
+        open={rulesDialogOpen}
+        onOpenChange={(open) => {
+          if (open) {
+            setRulesDialogOpen(true);
+            return;
+          }
+          requestCloseRulesDialog();
+        }}
+      >
         <DialogPopup className="max-w-lg">
           <DialogHeader>
             <DialogTitle>编辑润色规则</DialogTitle>
           </DialogHeader>
+          {rulesDiscardArmed ? (
+            <div
+              role="alert"
+              className="mx-6 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <span className="font-medium">有未保存的修改，关闭后将丢失。</span>
+              <span className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setRulesDiscardArmed(false)}
+                >
+                  继续编辑
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="destructive"
+                  onClick={() => forceCloseRulesDialog()}
+                >
+                  放弃修改
+                </Button>
+              </span>
+            </div>
+          ) : null}
           <DialogPanel>
             <Textarea
               rows={10}
@@ -1093,7 +1232,7 @@ export function XtworkVoiceSettingsPanel() {
             >
               恢复默认
             </Button>
-            <Button variant="outline" onClick={() => setRulesDialogOpen(false)}>
+            <Button variant="outline" onClick={() => requestCloseRulesDialog()}>
               取消
             </Button>
             <Button
@@ -1102,7 +1241,7 @@ export function XtworkVoiceSettingsPanel() {
                 updateVoicePrefs({
                   polishRules: trimmed === DEFAULT_SPEECH_POST_PROCESSING_PROMPT.trim() ? "" : trimmed,
                 });
-                setRulesDialogOpen(false);
+                forceCloseRulesDialog();
               }}
             >
               保存
@@ -1111,11 +1250,46 @@ export function XtworkVoiceSettingsPanel() {
         </DialogPopup>
       </Dialog>
 
-      <Dialog open={dictDialogOpen} onOpenChange={setDictDialogOpen}>
+      <Dialog
+        open={dictDialogOpen}
+        onOpenChange={(open) => {
+          if (open) {
+            setDictDialogOpen(true);
+            return;
+          }
+          requestCloseDictDialog();
+        }}
+      >
         <DialogPopup className="max-w-lg">
           <DialogHeader>
             <DialogTitle>编辑自定义词典</DialogTitle>
           </DialogHeader>
+          {dictDiscardArmed ? (
+            <div
+              role="alert"
+              className="mx-6 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <span className="font-medium">有未保存的修改，关闭后将丢失。</span>
+              <span className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setDictDiscardArmed(false)}
+                >
+                  继续编辑
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="destructive"
+                  onClick={() => forceCloseDictDialog()}
+                >
+                  放弃修改
+                </Button>
+              </span>
+            </div>
+          ) : null}
           <DialogPanel>
             <p className="text-xs text-muted-foreground">
               每行或用逗号分隔输入专有词、人名或项目术语；如需映射常见误读，可写为「正确写法 = 误读1, 误读2」。
@@ -1131,13 +1305,13 @@ export function XtworkVoiceSettingsPanel() {
             <Button variant="ghost" onClick={() => setDictDraft("")}>
               清空
             </Button>
-            <Button variant="outline" onClick={() => setDictDialogOpen(false)}>
+            <Button variant="outline" onClick={() => requestCloseDictDialog()}>
               取消
             </Button>
             <Button
               onClick={() => {
                 updateVoicePrefs({ dictionaryText: dictDraft.trim() });
-                setDictDialogOpen(false);
+                forceCloseDictDialog();
               }}
             >
               保存
