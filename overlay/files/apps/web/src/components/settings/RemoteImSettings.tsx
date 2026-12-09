@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
 import { emitNavigatorsChanged, useNavigatorLang } from "../leader/leaderTypes";
+import "../xtwork/xtworkMotion.css";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { QRCodeSvg } from "../ui/qr-code";
@@ -260,7 +262,8 @@ export function RemoteImSettings() {
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [available, setAvailable] = useState<boolean>();
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busyByKey, setBusyByKey] = useState<Record<string, number>>({});
+  const [disconnectArmedId, setDisconnectArmedId] = useState<string | null>(null);
   const [copiedClaim, setCopiedClaim] = useState(false);
   const [flippedModes, setFlippedModes] = useState<Partial<Record<Channel, CardFaceMode>>>({});
   const [onboardings, setOnboardings] = useState<Partial<Record<Channel, Onboarding>>>({});
@@ -271,12 +274,54 @@ export function RemoteImSettings() {
   const snapshotSeqRef = useRef(0);
   const appliedSnapshotSeqRef = useRef(0);
   const unboundStartsRef = useRef<Partial<Record<Channel, number>>>({});
-  const activeActionsRef = useRef(new Set<{ platform?: Channel }>());
+  const activeActionsRef = useRef(new Set<{ platform?: Channel; key?: string }>());
+  const disconnectArmTimerRef = useRef<number | null>(null);
   const startGenRef = useRef<Record<Channel, number>>({ feishu: 0, wecom: 0, wechat: 0 });
   const onboardingsRef = useRef(onboardings);
   useEffect(() => {
     onboardingsRef.current = onboardings;
   }, [onboardings]);
+
+  useEffect(() => {
+    return () => {
+      if (disconnectArmTimerRef.current !== null) {
+        window.clearTimeout(disconnectArmTimerRef.current);
+        disconnectArmTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  function decrementBusyKey(key: string) {
+    setBusyByKey((current) => {
+      const remaining = (current[key] ?? 0) - 1;
+      if (remaining <= 0) {
+        if (!(key in current)) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      }
+      return { ...current, [key]: remaining };
+    });
+  }
+
+  function isBusyKey(...keys: Array<string | undefined>) {
+    return keys.some((key) => key !== undefined && (busyByKey[key] ?? 0) > 0);
+  }
+
+  function platformBusy(platform: Channel) {
+    return (busyByKey[`platform:${platform}`] ?? 0) > 0;
+  }
+
+  function armDisconnect(id: string) {
+    if (disconnectArmTimerRef.current !== null) {
+      window.clearTimeout(disconnectArmTimerRef.current);
+    }
+    setDisconnectArmedId(id);
+    disconnectArmTimerRef.current = window.setTimeout(() => {
+      setDisconnectArmedId((current) => (current === id ? null : current));
+      disconnectArmTimerRef.current = null;
+    }, 3000);
+  }
 
   const hasActiveOnboarding = Object.values(onboardings).some(
     (entry) => entry !== undefined && !NON_CANCELLABLE_STATES.has(entry.state),
@@ -378,7 +423,7 @@ export function RemoteImSettings() {
         if (!controller.signal.aborted) setError("");
       } catch (cause) {
         if (!controller.signal.aborted) {
-          setError(cause instanceof Error ? cause.message : "远程连接暂不可用。");
+          setError(formatXtworkError(cause, { fallback: "远程连接暂不可用。" }));
         }
       }
       if (!controller.signal.aborted) {
@@ -392,19 +437,23 @@ export function RemoteImSettings() {
     };
   }, [desktop]);
 
-  async function perform(action: () => Promise<unknown>, scopedPlatform?: Channel) {
+  async function perform(action: () => Promise<unknown>, scopedPlatform?: Channel, key?: string) {
+    const busyKey = key ?? (scopedPlatform ? `platform:${scopedPlatform}` : "global");
     const startGen = scopedPlatform ? startGenRef.current[scopedPlatform] : undefined;
-    const actionToken: { platform?: Channel } = scopedPlatform ? { platform: scopedPlatform } : {};
+    const actionToken: { platform?: Channel; key?: string } = scopedPlatform
+      ? { platform: scopedPlatform, key: busyKey }
+      : { key: busyKey };
     activeActionsRef.current.add(actionToken);
-    setBusy(true);
+    setBusyByKey((current) => ({ ...current, [busyKey]: (current[busyKey] ?? 0) + 1 }));
     if (scopedPlatform) {
       setCardErrors((current) => ({ ...current, [scopedPlatform]: "" }));
     } else {
       setError("");
     }
     const cleanupAction = () => {
-      activeActionsRef.current.delete(actionToken);
-      setBusy(activeActionsRef.current.size > 0);
+      if (activeActionsRef.current.delete(actionToken)) {
+        decrementBusyKey(busyKey);
+      }
     };
     try {
       await action();
@@ -419,7 +468,7 @@ export function RemoteImSettings() {
         cleanupAction();
         return;
       }
-      const message = cause instanceof Error ? cause.message : "操作失败，请重试。";
+      const message = formatXtworkError(cause);
       if (scopedPlatform) {
         setCardErrors((current) => ({ ...current, [scopedPlatform]: message }));
       } else {
@@ -433,9 +482,10 @@ export function RemoteImSettings() {
     startGenRef.current[platform] += 1;
     delete unboundStartsRef.current[platform];
     for (const token of activeActionsRef.current) {
-      if (token.platform === platform) activeActionsRef.current.delete(token);
+      if (token.platform === platform && activeActionsRef.current.delete(token) && token.key) {
+        decrementBusyKey(token.key);
+      }
     }
-    setBusy(activeActionsRef.current.size > 0);
     const active = onboardingsRef.current[platform];
     if (active?.id && !NON_CANCELLABLE_STATES.has(active.state)) {
       void request("onboarding/cancel", { sessionId: active.id }).catch(() => undefined);
@@ -492,7 +542,7 @@ export function RemoteImSettings() {
         cleanupUnbound();
         if (startGenRef.current[platform] !== generation) return;
         if (!bound) {
-          const message = cause instanceof Error ? cause.message : "操作失败，请重试。";
+          const message = formatXtworkError(cause);
           setOnboardings((current) => {
             const entry = current[platform];
             if (!entry || entry.state !== "connecting") return current;
@@ -571,6 +621,7 @@ export function RemoteImSettings() {
     const mode = flippedModes[platform] ?? "qr";
     const session = onboardings[platform];
     const localError = cardErrors[platform];
+    const busy = platformBusy(platform);
     const matchedConnection = session?.connectionId
       ? connections.find((item) => (item.id ?? item.connectionId) === session.connectionId)
       : undefined;
@@ -673,13 +724,22 @@ export function RemoteImSettings() {
                       size="sm"
                       variant="outline"
                       disabled={busy}
+                      className="xtwork-press"
                       onClick={() =>
-                        void perform(() => request("connections/claimRefresh", { connectionId: matchedConnectionId }))
+                        void perform(
+                          () => request("connections/claimRefresh", { connectionId: matchedConnectionId }),
+                          platform,
+                        )
                       }
                     >
                       <RotateCcwIcon className="mr-1 size-3.5" aria-hidden="true" />
                       刷新认领码
                     </Button>
+                  ) : null}
+                  {localError ? (
+                    <p className="text-[11px] text-destructive" role="alert">
+                      {localError}
+                    </p>
                   ) : null}
                 </>
               )}
@@ -688,7 +748,7 @@ export function RemoteImSettings() {
             <div className="flex flex-col items-center gap-2">
               <CheckCircle2Icon className="size-8 text-emerald-500" aria-hidden="true" />
               <p className="text-sm font-semibold text-foreground">{meta.name}已连接</p>
-              <Button size="sm" variant="outline" onClick={() => flipCardToFront(platform)}>
+              <Button size="sm" variant="outline" className="xtwork-press" onClick={() => flipCardToFront(platform)}>
                 完成
               </Button>
             </div>
@@ -745,7 +805,7 @@ export function RemoteImSettings() {
                 size="sm"
                 type="submit"
                 disabled={busy || session?.state === "connecting"}
-                className="mt-0.5 w-full"
+                className="xtwork-press mt-0.5 w-full"
               >
                 {session?.state === "connecting" ? (
                   <>
@@ -778,7 +838,7 @@ export function RemoteImSettings() {
                   {localError}
                 </p>
               ) : null}
-              <Button size="sm" type="submit" disabled={busy} className="w-full">
+              <Button size="sm" type="submit" disabled={busy} className="xtwork-press w-full">
                 提交验证码
               </Button>
             </form>
@@ -787,7 +847,13 @@ export function RemoteImSettings() {
               <p className="text-xs leading-relaxed text-destructive" role="alert">
                 {localError || session?.message || "连接失败，请重试。"}
               </p>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void startOnboarding(platform)}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                className="xtwork-press"
+                onClick={() => void startOnboarding(platform)}
+              >
                 <RotateCcwIcon className="mr-1 size-3.5" aria-hidden="true" />
                 重新获取二维码
               </Button>
@@ -924,6 +990,9 @@ export function RemoteImSettings() {
                     ? "换绑同步中"
                     : undefined;
             const action = isPaused ? "resume" : "pause";
+            const connKey = `conn:${id}`;
+            const connBusy = isBusyKey(connKey);
+            const disconnectArmed = disconnectArmedId === id;
             return id ? (
               <SettingsRow
                 key={id}
@@ -951,13 +1020,13 @@ export function RemoteImSettings() {
                               : `选择 ${connection.name ?? REMOTE_IM_CHANNELS[connection.platform]?.name ?? "远程连接"} 所属领航员`
                           }
                           value={connection.desiredLeaderId ?? connection.leaderId ?? "leader-default"}
-                          disabled={busy}
+                          disabled={connBusy}
                           onChange={(event) => {
                             const nextLeaderId = event.target.value;
                             void perform(async () => {
                               await request("connections/rebind", { connectionId: id, leaderId: nextLeaderId });
                               emitNavigatorsChanged();
-                            });
+                            }, undefined, connKey);
                           }}
                           className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
                         >
@@ -978,8 +1047,11 @@ export function RemoteImSettings() {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busy}
-                        onClick={() => void perform(() => request("connections/claimRefresh", { connectionId: id }))}
+                        disabled={connBusy}
+                        className="xtwork-press"
+                        onClick={() =>
+                          void perform(() => request("connections/claimRefresh", { connectionId: id }), undefined, connKey)
+                        }
                       >
                         刷新认领码
                       </Button>
@@ -987,25 +1059,38 @@ export function RemoteImSettings() {
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={busy}
-                      onClick={() => void perform(() => request(`connections/${action}`, { connectionId: id }))}
+                      disabled={connBusy}
+                      className="xtwork-press"
+                      onClick={() =>
+                        void perform(() => request(`connections/${action}`, { connectionId: id }), undefined, connKey)
+                      }
                     >
                       {action === "resume" ? "恢复" : "暂停"}
                     </Button>
                     <Button
                       size="sm"
-                      variant="outline"
-                      disabled={busy}
-                      onClick={() =>
+                      variant={disconnectArmed ? "destructive" : "outline"}
+                      disabled={connBusy}
+                      className="xtwork-press"
+                      onClick={() => {
+                        if (!disconnectArmed) {
+                          armDisconnect(id);
+                          return;
+                        }
+                        if (disconnectArmTimerRef.current !== null) {
+                          window.clearTimeout(disconnectArmTimerRef.current);
+                          disconnectArmTimerRef.current = null;
+                        }
+                        setDisconnectArmedId(null);
                         void perform(async () => {
                           await request("connections/disconnect", { connectionId: id });
                           if (onboardingsRef.current[connection.platform]?.connectionId === id) {
                             flipCardToFront(connection.platform);
                           }
-                        })
-                      }
+                        }, undefined, connKey);
+                      }}
                     >
-                      断开
+                      {disconnectArmed ? "确认断开？" : "断开"}
                     </Button>
                   </div>
                 }
@@ -1022,6 +1107,8 @@ export function RemoteImSettings() {
             if (!target) return null;
             const { targetKind, targetId } = target;
             const id = item.requestId ?? item.id ?? `${targetKind}:${targetId}:${item.platformMsgId ?? ""}`;
+            const accessKey = `access:${targetKind}:${targetId}`;
+            const accessBusy = isBusyKey(accessKey);
             return (
               <SettingsRow
                 key={id}
@@ -1032,9 +1119,14 @@ export function RemoteImSettings() {
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={busy}
+                      disabled={accessBusy}
+                      className="xtwork-press"
                       onClick={() =>
-                        void perform(() => request("access/decide", { targetKind, targetId, decision: "allowed" }))
+                        void perform(
+                          () => request("access/decide", { targetKind, targetId, decision: "allowed" }),
+                          undefined,
+                          accessKey,
+                        )
                       }
                     >
                       允许
@@ -1042,9 +1134,14 @@ export function RemoteImSettings() {
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={busy}
+                      disabled={accessBusy}
+                      className="xtwork-press"
                       onClick={() =>
-                        void perform(() => request("access/decide", { targetKind, targetId, decision: "blocked" }))
+                        void perform(
+                          () => request("access/decide", { targetKind, targetId, decision: "blocked" }),
+                          undefined,
+                          accessKey,
+                        )
                       }
                     >
                       拒绝
@@ -1063,8 +1160,10 @@ export function RemoteImSettings() {
             const isSnapshotShare = Boolean(item.snapshotHash);
             const fullSnapshot = item.contentSnapshot ?? item.contentPreview;
             const destinationLabel = item.targetChatName || item.targetChatId || item.targetScope;
+            const approvalKey = `approval:${item.id}`;
+            const approvalBusy = isBusyKey(approvalKey);
             const canApprove =
-              !busy &&
+              !approvalBusy &&
               Boolean(item.turnId) &&
               (!isSnapshotShare || (typeof fullSnapshot === "string" && fullSnapshot.length > 0));
             return (
@@ -1089,15 +1188,19 @@ export function RemoteImSettings() {
                       size="sm"
                       variant="outline"
                       disabled={!canApprove}
+                      className="xtwork-press"
                       onClick={() =>
-                        void perform(() =>
-                          request("approvals/decide", {
-                            id: item.id,
-                            approved: true,
-                            expectedRunId: item.turnId,
-                            expectedAudience: item.replyAudience,
-                            ...(item.snapshotHash ? { expectedSnapshotHash: item.snapshotHash } : {}),
-                          }),
+                        void perform(
+                          () =>
+                            request("approvals/decide", {
+                              id: item.id,
+                              approved: true,
+                              expectedRunId: item.turnId,
+                              expectedAudience: item.replyAudience,
+                              ...(item.snapshotHash ? { expectedSnapshotHash: item.snapshotHash } : {}),
+                            }),
+                          undefined,
+                          approvalKey,
                         )
                       }
                     >
@@ -1106,15 +1209,19 @@ export function RemoteImSettings() {
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={busy || !item.turnId}
+                      disabled={approvalBusy || !item.turnId}
+                      className="xtwork-press"
                       onClick={() =>
-                        void perform(() =>
-                          request("approvals/decide", {
-                            id: item.id,
-                            approved: false,
-                            expectedRunId: item.turnId,
-                            expectedAudience: item.replyAudience,
-                          }),
+                        void perform(
+                          () =>
+                            request("approvals/decide", {
+                              id: item.id,
+                              approved: false,
+                              expectedRunId: item.turnId,
+                              expectedAudience: item.replyAudience,
+                            }),
+                          undefined,
+                          approvalKey,
                         )
                       }
                     >
