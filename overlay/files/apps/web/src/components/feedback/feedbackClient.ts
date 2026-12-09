@@ -17,6 +17,7 @@ import {
   parseFeedbackItem,
 } from "@t3tools/shared/xtworkFeedback";
 import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 
 export type FeedbackApiError = Error & {
   readonly status: number;
@@ -43,11 +44,16 @@ export function isFeedbackApiError(error: unknown): error is FeedbackApiError {
   );
 }
 
-export function getFeedbackErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message;
-  }
-  return fallback;
+export function getFeedbackErrorMessage(
+  error: unknown,
+  fallback: string,
+  options?: { readonly draftPreserved?: boolean },
+): string {
+  return formatXtworkError(error, {
+    lang: "zh",
+    fallback,
+    ...(options?.draftPreserved ? { draftPreserved: true } : {}),
+  });
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -81,10 +87,11 @@ async function feedbackRequest<T>(
   const rawPayload = await response.json().catch(() => null);
   const record = asRecord(rawPayload);
   if (!response.ok) {
-    const message =
+    const rawMessage =
       record && typeof record.error === "string" && record.error.trim().length > 0
         ? record.error.trim()
         : `请求失败 (HTTP ${response.status})`;
+    const message = formatXtworkError(rawMessage, { lang: "zh" });
     const code =
       record && typeof record.code === "string" && record.code.trim().length > 0
         ? record.code.trim()

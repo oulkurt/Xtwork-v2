@@ -75,14 +75,19 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
+import { toastManager } from "../ui/toast";
+import { runWithMinDuration, useDelayedBusy } from "../xtwork/useDelayedBusy";
+import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
 import {
   clearTeamDraft,
   compressTeamImageFile,
   createTeamChannel,
   createTeamHostInvite,
   disableTeamHost,
+  dispatchTeamStatusChanged,
   enableTeamHost,
   fetchTeamAttachmentObjectUrl,
   fetchTeamChannelMessages,
@@ -96,6 +101,7 @@ import {
   leaveTeam,
   revokeTeamHostInvite,
   revokeTeamMember,
+  saveTeamDraft,
   searchTeamMessages,
   submitTeamChannelMessage,
   subscribeTeamEvents,
@@ -146,6 +152,20 @@ interface PendingUploadImage {
   readonly localId: string;
   readonly input: TeamImageUploadInput;
   readonly byteSize: number;
+}
+
+interface OptimisticTeamMessage {
+  readonly localId: string;
+  readonly channelId: string;
+  readonly text: string;
+  readonly files: ReadonlyArray<TeamImageUploadInput>;
+  readonly pendingImages: ReadonlyArray<PendingUploadImage>;
+  readonly replyToId: string | null;
+  readonly quote: string | null;
+  readonly askTeamAi: boolean;
+  readonly createdAt: string;
+  readonly status: "sending" | "failed";
+  readonly errorMessage?: string;
 }
 
 interface LightboxImageState {
@@ -307,7 +327,7 @@ function TeamAttachmentImage({
   onOpen,
 }: {
   readonly attachment: TeamAttachment;
-  readonly onOpen: (image: LightboxImageState) => void;
+  readonly onOpen: (image: LightboxImageState, trigger?: HTMLElement | null) => void;
 }) {
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -357,22 +377,25 @@ function TeamAttachmentImage({
   return (
     <button
       className="xtwork-team-press group relative overflow-hidden rounded-lg border border-border/70 bg-muted/30 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      onClick={() =>
-        onOpen({
-          src: resolvedSrc,
-          name: attachment.name,
-          size: attachment.size,
-        })
+      onClick={(event) =>
+        onOpen(
+          {
+            src: resolvedSrc,
+            name: attachment.name,
+            size: attachment.size,
+          },
+          event.currentTarget,
+        )
       }
       type="button"
     >
       <img
         alt={attachment.name}
-        className="max-h-56 max-w-xs object-cover transition-opacity group-hover:opacity-95"
+        className="max-h-56 max-w-xs object-cover transition-opacity motion-reduce:transition-none group-hover:opacity-95"
         loading="lazy"
         src={resolvedSrc}
       />
-      <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/65 via-black/30 to-transparent px-2 py-1 text-[10.5px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+      <span className="xtwork-tabular pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/65 via-black/30 to-transparent px-2 py-1 text-[10.5px] text-white tabular-nums opacity-0 transition-opacity motion-reduce:transition-none group-hover:opacity-100 group-focus-visible:opacity-100">
         {attachment.name} · {formatCompactBytes(attachment.size)}
       </span>
     </button>
@@ -420,17 +443,26 @@ function CopyableLine({
   );
 }
 
+function TeamLoadingHeader() {
+  return (
+    <WorkspacePageHeader electron={isElectron} className="border-b border-border/60 bg-background">
+      <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+        <UsersIcon className="size-4 text-muted-foreground" />
+        <span>团队</span>
+      </div>
+    </WorkspacePageHeader>
+  );
+}
+
 function TeamLoadingSkeleton() {
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col bg-background">
-      <WorkspacePageHeader electron={isElectron} className="border-b border-border/60 bg-background">
-        <div className="h-4 w-24 animate-pulse rounded bg-muted" />
-      </WorkspacePageHeader>
+    <div className="xtwork-team-root flex h-full min-h-0 flex-1 flex-col bg-background">
+      <TeamLoadingHeader />
       <div className="flex min-h-0 flex-1 items-center justify-center p-6">
         <div className="w-full max-w-lg space-y-4">
-          <div className="h-7 w-28 animate-pulse rounded-md bg-muted" />
-          <div className="h-4 w-80 animate-pulse rounded-md bg-muted/70" />
-          <div className="h-64 w-full animate-pulse rounded-2xl border border-border/60 bg-muted/30" />
+          <div className="h-7 w-28 animate-skeleton rounded-md bg-muted" />
+          <div className="h-4 w-80 animate-skeleton rounded-md bg-muted/70" />
+          <div className="h-64 w-full animate-skeleton rounded-2xl border border-border/60 bg-muted/30" />
         </div>
       </div>
     </div>
@@ -465,7 +497,7 @@ export function XtworkTeamView({
   const [sseConnected, setSseConnected] = useState(false);
 
   const [bannerNotice, setBannerNotice] = useState<{
-    readonly tone: "error" | "info";
+    readonly tone: "error" | "warning";
     readonly text: string;
   } | null>(null);
 
@@ -504,21 +536,26 @@ export function XtworkTeamView({
   const [replyTarget, setReplyTarget] = useState<PendingReplyTarget | null>(null);
   const [pendingImages, setPendingImages] = useState<ReadonlyArray<PendingUploadImage>>([]);
   const [processingImages, setProcessingImages] = useState(false);
-  const [submittingMessage, setSubmittingMessage] = useState(false);
+  const [optimisticMessages, setOptimisticMessages] = useState<
+    ReadonlyArray<OptimisticTeamMessage>
+  >([]);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [unseenBottomCount, setUnseenBottomCount] = useState(0);
 
   const [inviteNoteInput, setInviteNoteInput] = useState("");
   const [inviteTtlHours, setInviteTtlHours] = useState<number>(168);
   const [creatingInvite, setCreatingInvite] = useState(false);
+  const [armedRevokeInviteId, setArmedRevokeInviteId] = useState<string | null>(null);
   const [revokingInviteId, setRevokingInviteId] = useState<string | null>(null);
 
   const [policyModeDraft, setPolicyModeDraft] = useState<TeamPolicyMode>("on_mention");
   const [policyTopicsDraft, setPolicyTopicsDraft] = useState("");
   const [policyMemberRateDraft, setPolicyMemberRateDraft] = useState("20");
   const [policyChannelRateDraft, setPolicyChannelRateDraft] = useState("60");
-  const [policyDirty, setPolicyDirty] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
 
   const [drawerRelayEnabled, setDrawerRelayEnabled] = useState(true);
+  const [togglingRelay, setTogglingRelay] = useState(false);
   const [drawerRelayAdvancedOpen, setDrawerRelayAdvancedOpen] = useState(false);
   const [drawerRelayUrl, setDrawerRelayUrl] = useState(DEFAULT_TEAM_RELAY_URL);
   const [drawerRelayToken, setDrawerRelayToken] = useState("");
@@ -537,14 +574,71 @@ export function XtworkTeamView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const lightboxTriggerRef = useRef<HTMLElement | null>(null);
   const stickToBottomRef = useRef(true);
   const activeChannelIdRef = useRef<string | null>(activeChannelId);
-  const policyDirtyRef = useRef(policyDirty);
+  const policyDirtyRef = useRef(false);
   const appliedDraftKeyRef = useRef<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
+  const showTeamSkeleton = useDelayedBusy(loading, { delayMs: 300, minVisibleMs: 500 });
+  const activeMessages = useMemo(
+    () => (activeChannelId ? (messagesByChannel[activeChannelId] ?? []) : []),
+    [activeChannelId, messagesByChannel],
+  );
+  const showMessagesSkeleton = useDelayedBusy(
+    loadingMessages && activeMessages.length === 0,
+    { delayMs: 250, minVisibleMs: 400 },
+  );
+
+  const effectivePolicy = policy ?? status?.policy ?? DEFAULT_TEAM_POLICY;
+  const isPolicyDirty = useMemo(() => {
+    const serverTopics = formatTopicsText(effectivePolicy.topics);
+    const serverMemberRate =
+      effectivePolicy.ratePerMemberPerHour === null
+        ? ""
+        : String(effectivePolicy.ratePerMemberPerHour);
+    const serverChannelRate =
+      effectivePolicy.ratePerChannelPerHour === null
+        ? ""
+        : String(effectivePolicy.ratePerChannelPerHour);
+    return (
+      policyModeDraft !== effectivePolicy.mode ||
+      policyTopicsDraft !== serverTopics ||
+      policyMemberRateDraft !== serverMemberRate ||
+      policyChannelRateDraft !== serverChannelRate
+    );
+  }, [
+    effectivePolicy,
+    policyChannelRateDraft,
+    policyMemberRateDraft,
+    policyModeDraft,
+    policyTopicsDraft,
+  ]);
+
+  const isRelayConfigDirty = useMemo(() => {
+    const serverRelayUrl = status?.host?.relay.serverUrl || DEFAULT_TEAM_RELAY_URL;
+    return (
+      drawerRelayUrl.trim() !== serverRelayUrl.trim() ||
+      drawerRelayToken.trim().length > 0 ||
+      drawerRegenerateCode
+    );
+  }, [drawerRegenerateCode, drawerRelayToken, drawerRelayUrl, status?.host?.relay.serverUrl]);
+
+  const isProfileDirty = useMemo(() => {
+    const currentName =
+      status?.mode === "host"
+        ? (status.host?.hostName ?? "")
+        : (status?.client?.name ?? "");
+    return (
+      (profileNameInput.trim().length > 0 &&
+        profileNameInput.trim() !== currentName.trim()) ||
+      profileEmailInput.trim().length > 0
+    );
+  }, [profileEmailInput, profileNameInput, status]);
+
   activeChannelIdRef.current = activeChannelId;
-  policyDirtyRef.current = policyDirty;
+  policyDirtyRef.current = isPolicyDirty;
 
   const mode = status?.mode ?? "none";
   const connectionSummary = useMemo(() => deriveTeamConnectionSummary(status), [status]);
@@ -554,9 +648,12 @@ export function XtworkTeamView({
     [channels, activeChannelId],
   );
 
-  const activeMessages = useMemo(
-    () => (activeChannelId ? (messagesByChannel[activeChannelId] ?? []) : []),
-    [activeChannelId, messagesByChannel],
+  const activeOptimisticMessages = useMemo(
+    () =>
+      activeChannelId
+        ? optimisticMessages.filter((item) => item.channelId === activeChannelId)
+        : [],
+    [activeChannelId, optimisticMessages],
   );
 
   const activeDeltas = useMemo(
@@ -584,7 +681,6 @@ export function XtworkTeamView({
     setPolicyChannelRateDraft(
       nextPolicy.ratePerChannelPerHour === null ? "" : String(nextPolicy.ratePerChannelPerHour),
     );
-    setPolicyDirty(false);
   }, []);
 
   const syncHostRelayAndProfileFromStatus = useCallback((nextStatus: TeamStatusResponse) => {
@@ -686,6 +782,7 @@ export function XtworkTeamView({
         const nextStatus = await fetchTeamStatus(signal);
         if (signal?.aborted) return;
         setStatus(nextStatus);
+        dispatchTeamStatusChanged(nextStatus);
         syncHostRelayAndProfileFromStatus(nextStatus);
         if (nextStatus.policy && !policyDirtyRef.current) {
           setPolicy(nextStatus.policy);
@@ -802,6 +899,7 @@ export function XtworkTeamView({
             }
             return nextStatus;
           });
+          dispatchTeamStatusChanged(nextStatus);
           syncHostRelayAndProfileFromStatus(nextStatus);
           if (nextStatus.policy && !policyDirtyRef.current) {
             setPolicy(nextStatus.policy);
@@ -851,6 +949,10 @@ export function XtworkTeamView({
               ...prev,
               [msg.channelId]: Math.max(prev[msg.channelId] ?? 0, msg.seq),
             }));
+            if (!stickToBottomRef.current) {
+              setUnseenBottomCount((count) => count + 1);
+              setShowScrollToBottom(true);
+            }
           }
           break;
         }
@@ -929,38 +1031,96 @@ export function XtworkTeamView({
       `[data-team-message-id="${CSS.escape(highlightedMessageId)}"]`,
     );
     if (node) {
-      node.scrollIntoView({ behavior: "smooth", block: "center" });
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      node.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
     }
     const timer = window.setTimeout(() => setHighlightedMessageId(null), 2600);
     return () => window.clearTimeout(timer);
   }, [activeMessages, highlightedMessageId]);
 
   useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (event.isComposing || event.defaultPrevented) return;
+      if (lightboxImage || confirmAction) return;
+      event.preventDefault();
+      setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmAction, drawerOpen, lightboxImage]);
+
+  useEffect(() => {
     if (!stickToBottomRef.current || highlightedMessageId) return;
     const container = messageListRef.current;
     if (!container) return;
     container.scrollTop = container.scrollHeight;
-  }, [activeChannelId, activeDeltas, activeMessages.length, highlightedMessageId]);
+  }, [
+    activeChannelId,
+    activeDeltas,
+    activeMessages.length,
+    activeOptimisticMessages.length,
+    highlightedMessageId,
+  ]);
 
   const handleMessageScroll = useCallback(() => {
     const container = messageListRef.current;
     if (!container) return;
     const distanceFromBottom =
       container.scrollHeight - container.scrollTop - container.clientHeight;
-    stickToBottomRef.current = distanceFromBottom < 80;
+    const nearBottom = distanceFromBottom < 80;
+    stickToBottomRef.current = nearBottom;
+    setShowScrollToBottom(distanceFromBottom >= 160);
+    if (nearBottom) {
+      setUnseenBottomCount(0);
+    }
   }, []);
+
+  const scrollToBottom = useCallback(() => {
+    const container = messageListRef.current;
+    if (!container) return;
+    stickToBottomRef.current = true;
+    setShowScrollToBottom(false);
+    setUnseenBottomCount(0);
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    container.scrollTo({
+      top: container.scrollHeight,
+      behavior: reduced ? "auto" : "smooth",
+    });
+  }, []);
+
+  const handleOpenLightbox = useCallback(
+    (image: LightboxImageState, trigger?: HTMLElement | null) => {
+      lightboxTriggerRef.current =
+        trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      setLightboxImage(image);
+    },
+    [],
+  );
 
   const handleRefreshWorkspace = useCallback(async () => {
     setRefreshing(true);
     setBannerNotice(null);
     try {
-      const nextStatus = await fetchTeamStatus();
-      setStatus(nextStatus);
-      syncHostRelayAndProfileFromStatus(nextStatus);
-      await loadWorkspaceData(nextStatus);
-      if (activeChannelIdRef.current && nextStatus.mode !== "none") {
-        await loadChannelMessages(activeChannelIdRef.current);
-      }
+      const nextStatus = await runWithMinDuration(async () => {
+        const fetched = await fetchTeamStatus();
+        setStatus(fetched);
+        dispatchTeamStatusChanged(fetched);
+        syncHostRelayAndProfileFromStatus(fetched);
+        await loadWorkspaceData(fetched);
+        if (activeChannelIdRef.current && fetched.mode !== "none") {
+          await loadChannelMessages(activeChannelIdRef.current);
+        }
+        return fetched;
+      }, 600);
+      void nextStatus;
     } catch (error: unknown) {
       setBannerNotice({
         tone: "error",
@@ -998,6 +1158,7 @@ export function XtworkTeamView({
           ...(hostRelayTokenInput.trim() ? { relayToken: hostRelayTokenInput.trim() } : {}),
         });
         setStatus(nextStatus);
+        dispatchTeamStatusChanged(nextStatus);
         syncHostRelayAndProfileFromStatus(nextStatus);
         await loadWorkspaceData(nextStatus);
         setDrawerOpen(true);
@@ -1046,6 +1207,7 @@ export function XtworkTeamView({
           ...(joinEmailInput.trim() ? { email: joinEmailInput.trim() } : {}),
         });
         setStatus(nextStatus);
+        dispatchTeamStatusChanged(nextStatus);
         syncHostRelayAndProfileFromStatus(nextStatus);
         await loadWorkspaceData(nextStatus);
       } catch (error: unknown) {
@@ -1096,9 +1258,9 @@ export function XtworkTeamView({
   const appendImageFiles = useCallback(async (fileList: ReadonlyArray<File>) => {
     const remainingSlots = TEAM_MAX_IMAGES_PER_POST - pendingImages.length;
     if (remainingSlots <= 0) {
-      setBannerNotice({
-        tone: "info",
-        text: `单条消息最多附带 ${TEAM_MAX_IMAGES_PER_POST} 张图片。`,
+      toastManager.add({
+        type: "warning",
+        title: `单条消息最多附带 ${TEAM_MAX_IMAGES_PER_POST} 张图片`,
       });
       return;
     }
@@ -1161,8 +1323,54 @@ export function XtworkTeamView({
     [appendImageFiles],
   );
 
-  const handleSubmitMessage = useCallback(async () => {
-    if (!activeChannelId || connectionSummary.readOnly || submittingMessage) return;
+  const sendOptimisticMessage = useCallback(
+    async (entry: OptimisticTeamMessage, hadMatchingDraft: boolean) => {
+      try {
+        const result = await submitTeamChannelMessage(entry.channelId, {
+          text: entry.text,
+          ...(entry.files.length > 0 ? { files: entry.files } : {}),
+          ...(entry.replyToId
+            ? {
+                replyToId: entry.replyToId,
+                ...(entry.quote !== null ? { quote: entry.quote } : {}),
+              }
+            : {}),
+          ...(entry.askTeamAi ? { askTeamAi: true } : {}),
+        });
+        setOptimisticMessages((prev) =>
+          prev.filter((item) => item.localId !== entry.localId),
+        );
+        setMessagesByChannel((prev) => ({
+          ...prev,
+          [entry.channelId]: mergeTeamMessages(prev[entry.channelId] ?? [], [result.message]),
+        }));
+        const notice = describeTeamSubmitNotice(result);
+        if (notice) {
+          toastManager.add({ type: "info", title: notice });
+        }
+        if (hadMatchingDraft) {
+          void clearTeamDraft()
+            .then(() => {
+              setStatus((prev) => (prev ? { ...prev, draft: null } : prev));
+            })
+            .catch(() => undefined);
+        }
+      } catch (error: unknown) {
+        const message = getTeamErrorMessage(error, "发送消息失败，请重试。");
+        setOptimisticMessages((prev) =>
+          prev.map((item) =>
+            item.localId === entry.localId
+              ? { ...item, status: "failed", errorMessage: message }
+              : item,
+          ),
+        );
+      }
+    },
+    [],
+  );
+
+  const handleSubmitMessage = useCallback(() => {
+    if (!activeChannelId || connectionSummary.readOnly) return;
     const text = composerText.trim();
     if (!text && pendingImages.length === 0) return;
     if (text.length > TEAM_MAX_MESSAGE_LENGTH) {
@@ -1173,48 +1381,36 @@ export function XtworkTeamView({
       return;
     }
 
-    setSubmittingMessage(true);
     setBannerNotice(null);
-    const filesPayload = pendingImages.map((item) => item.input);
+    const capturedImages = pendingImages;
+    const filesPayload = capturedImages.map((item) => item.input);
+    const capturedReply = replyTarget;
     const shouldAskAi = askTeamAi || matchesTeamMention(text);
     const hadMatchingDraft = activeDraft?.channelId === activeChannelId;
 
-    try {
-      const result = await submitTeamChannelMessage(activeChannelId, {
-        text,
-        ...(filesPayload.length > 0 ? { files: filesPayload } : {}),
-        ...(replyTarget ? { replyToId: replyTarget.messageId, quote: replyTarget.quote } : {}),
-        ...(shouldAskAi ? { askTeamAi: true } : {}),
-      });
-      stickToBottomRef.current = true;
-      setMessagesByChannel((prev) => ({
-        ...prev,
-        [activeChannelId]: mergeTeamMessages(prev[activeChannelId] ?? [], [result.message]),
-      }));
-      setComposerText("");
-      setPendingImages([]);
-      setReplyTarget(null);
-      setAskTeamAi(false);
+    const optimisticEntry: OptimisticTeamMessage = {
+      localId: `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      channelId: activeChannelId,
+      text,
+      files: filesPayload,
+      pendingImages: capturedImages,
+      replyToId: capturedReply?.messageId ?? null,
+      quote: capturedReply?.quote ?? null,
+      askTeamAi: shouldAskAi,
+      createdAt: new Date().toISOString(),
+      status: "sending",
+    };
 
-      const notice = describeTeamSubmitNotice(result);
-      if (notice) {
-        setBannerNotice({ tone: "info", text: notice });
-      }
-      if (hadMatchingDraft) {
-        void clearTeamDraft()
-          .then(() => {
-            setStatus((prev) => (prev ? { ...prev, draft: null } : prev));
-          })
-          .catch(() => undefined);
-      }
-    } catch (error: unknown) {
-      setBannerNotice({
-        tone: "error",
-        text: getTeamErrorMessage(error, "发送消息失败，请稍后重试。"),
-      });
-    } finally {
-      setSubmittingMessage(false);
-    }
+    stickToBottomRef.current = true;
+    setShowScrollToBottom(false);
+    setUnseenBottomCount(0);
+    setOptimisticMessages((prev) => [...prev, optimisticEntry]);
+    setComposerText("");
+    setPendingImages([]);
+    setReplyTarget(null);
+    setAskTeamAi(false);
+
+    void sendOptimisticMessage(optimisticEntry, hadMatchingDraft);
   }, [
     activeChannelId,
     activeDraft?.channelId,
@@ -1223,11 +1419,36 @@ export function XtworkTeamView({
     connectionSummary.readOnly,
     pendingImages,
     replyTarget,
-    submittingMessage,
+    sendOptimisticMessage,
   ]);
+
+  const handleRetryOptimisticMessage = useCallback(
+    (localId: string) => {
+      const target = optimisticMessages.find((item) => item.localId === localId);
+      if (!target || target.status === "sending") return;
+      const retryingEntry: OptimisticTeamMessage = {
+        ...target,
+        status: "sending",
+      };
+      setOptimisticMessages((prev) =>
+        prev.map((item) => (item.localId === localId ? retryingEntry : item)),
+      );
+      void sendOptimisticMessage(retryingEntry, false);
+    },
+    [optimisticMessages, sendOptimisticMessage],
+  );
+
+  const handleDismissOptimisticMessage = useCallback((localId: string) => {
+    setOptimisticMessages((prev) => prev.filter((item) => item.localId !== localId));
+  }, []);
 
   const handleComposerKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (event.key === "Escape" && replyTarget && !event.nativeEvent.isComposing) {
+        event.preventDefault();
+        setReplyTarget(null);
+        return;
+      }
       if (
         event.key === "Enter" &&
         !event.shiftKey &&
@@ -1235,25 +1456,48 @@ export function XtworkTeamView({
         event.keyCode !== 229
       ) {
         event.preventDefault();
-        void handleSubmitMessage();
+        handleSubmitMessage();
       }
     },
-    [handleSubmitMessage],
+    [handleSubmitMessage, replyTarget],
   );
 
   const handleDiscardDraft = useCallback(async () => {
+    const draftSnapshot = activeDraft;
+    const prevText = composerText;
+    const prevReply = replyTarget;
     try {
       await clearTeamDraft();
       setStatus((prev) => (prev ? { ...prev, draft: null } : prev));
       setComposerText("");
       setReplyTarget(null);
+      if (draftSnapshot) {
+        toastManager.add({
+          type: "info",
+          title: "已放弃 AI 回复草稿",
+          actionProps: {
+            children: "撤销",
+            onClick: () => {
+              appliedDraftKeyRef.current = `${draftSnapshot.channelId}:${draftSnapshot.createdAt}:${draftSnapshot.text}`;
+              setStatus((prev) => (prev ? { ...prev, draft: draftSnapshot } : prev));
+              setComposerText(prevText);
+              setReplyTarget(prevReply);
+              void saveTeamDraft({
+                channelId: draftSnapshot.channelId,
+                text: draftSnapshot.text,
+                ...(draftSnapshot.replyToId ? { replyToId: draftSnapshot.replyToId } : {}),
+              }).catch(() => undefined);
+            },
+          },
+        });
+      }
     } catch (error: unknown) {
       setBannerNotice({
         tone: "error",
         text: getTeamErrorMessage(error, "放弃草稿失败。"),
       });
     }
-  }, []);
+  }, [activeDraft, composerText, replyTarget]);
 
   const handleCreateInvite = useCallback(async () => {
     setCreatingInvite(true);
@@ -1281,10 +1525,12 @@ export function XtworkTeamView({
 
   const handleRevokeInvite = useCallback(async (inviteId: string) => {
     setRevokingInviteId(inviteId);
+    setArmedRevokeInviteId(null);
     try {
       await revokeTeamHostInvite(inviteId);
       setInvites((prev) => prev.filter((item) => item.id !== inviteId));
       setLatestInvite((prev) => (prev?.id === inviteId ? null : prev));
+      toastManager.add({ type: "success", title: "已撤销邀请链接" });
     } catch (error: unknown) {
       setBannerNotice({
         tone: "error",
@@ -1298,6 +1544,7 @@ export function XtworkTeamView({
   const handleSavePolicy = useCallback(
     async (event: FormEvent) => {
       event.preventDefault();
+      if (!isPolicyDirty) return;
       const parseRate = (raw: string): number | null => {
         const trimmed = raw.trim();
         if (!trimmed) return null;
@@ -1316,7 +1563,7 @@ export function XtworkTeamView({
         });
         setPolicy(res.policy);
         syncPolicyForm(res.policy);
-        setBannerNotice({ tone: "info", text: "团队 AI 策略已保存。" });
+        toastManager.add({ type: "success", title: "团队 AI 策略已保存" });
       } catch (error: unknown) {
         setBannerNotice({
           tone: "error",
@@ -1327,6 +1574,7 @@ export function XtworkTeamView({
       }
     },
     [
+      isPolicyDirty,
       policyChannelRateDraft,
       policyMemberRateDraft,
       policyModeDraft,
@@ -1335,9 +1583,42 @@ export function XtworkTeamView({
     ],
   );
 
+  const handleToggleRelayEnabled = useCallback(
+    async (checked: boolean) => {
+      if (togglingRelay) return;
+      const previous = drawerRelayEnabled;
+      setDrawerRelayEnabled(checked);
+      setTogglingRelay(true);
+      setBannerNotice(null);
+      try {
+        const nextStatus = await updateTeamHostRelay({
+          enabled: checked,
+          ...(drawerRelayUrl.trim() ? { serverUrl: drawerRelayUrl.trim() } : {}),
+        });
+        setStatus(nextStatus);
+        dispatchTeamStatusChanged(nextStatus);
+        syncHostRelayAndProfileFromStatus(nextStatus);
+        toastManager.add({
+          type: "success",
+          title: checked ? "已启用公网中继" : "已关闭公网中继",
+        });
+      } catch (error: unknown) {
+        setDrawerRelayEnabled(previous);
+        setBannerNotice({
+          tone: "error",
+          text: getTeamErrorMessage(error, "切换公网中继失败。"),
+        });
+      } finally {
+        setTogglingRelay(false);
+      }
+    },
+    [drawerRelayEnabled, drawerRelayUrl, syncHostRelayAndProfileFromStatus, togglingRelay],
+  );
+
   const handleSaveRelay = useCallback(
     async (event: FormEvent) => {
       event.preventDefault();
+      if (!isRelayConfigDirty) return;
       setSavingRelay(true);
       setBannerNotice(null);
       try {
@@ -1348,10 +1629,11 @@ export function XtworkTeamView({
           ...(drawerRegenerateCode ? { regenerateCode: true } : {}),
         });
         setStatus(nextStatus);
+        dispatchTeamStatusChanged(nextStatus);
         syncHostRelayAndProfileFromStatus(nextStatus);
         setDrawerRelayToken("");
         setDrawerRegenerateCode(false);
-        setBannerNotice({ tone: "info", text: "中继连接配置已更新。" });
+        toastManager.add({ type: "success", title: "中继连接配置已更新" });
       } catch (error: unknown) {
         setBannerNotice({
           tone: "error",
@@ -1366,6 +1648,7 @@ export function XtworkTeamView({
       drawerRelayEnabled,
       drawerRelayToken,
       drawerRelayUrl,
+      isRelayConfigDirty,
       syncHostRelayAndProfileFromStatus,
     ],
   );
@@ -1373,6 +1656,7 @@ export function XtworkTeamView({
   const handleSaveProfile = useCallback(
     async (event: FormEvent) => {
       event.preventDefault();
+      if (!isProfileDirty) return;
       const trimmedName = profileNameInput.trim();
       const trimmedEmail = profileEmailInput.trim();
       if (!trimmedName && !trimmedEmail) return;
@@ -1384,13 +1668,14 @@ export function XtworkTeamView({
           ...(trimmedEmail ? { email: trimmedEmail } : {}),
         });
         setStatus(nextStatus);
+        dispatchTeamStatusChanged(nextStatus);
         syncHostRelayAndProfileFromStatus(nextStatus);
         setProfileEmailInput("");
         const updatedMembers = await fetchTeamMembers().catch(() => null);
         if (updatedMembers) {
           setMembersView(updatedMembers);
         }
-        setBannerNotice({ tone: "info", text: "个人资料已更新。" });
+        toastManager.add({ type: "success", title: "个人资料已更新" });
       } catch (error: unknown) {
         setBannerNotice({
           tone: "error",
@@ -1400,7 +1685,7 @@ export function XtworkTeamView({
         setSavingProfile(false);
       }
     },
-    [profileEmailInput, profileNameInput, syncHostRelayAndProfileFromStatus],
+    [isProfileDirty, profileEmailInput, profileNameInput, syncHostRelayAndProfileFromStatus],
   );
 
   const handleConfirmExecute = useCallback(async () => {
@@ -1414,10 +1699,14 @@ export function XtworkTeamView({
         if (updatedMembers) {
           setMembersView(updatedMembers);
         }
-        setBannerNotice({ tone: "info", text: `已移除成员 ${confirmAction.memberName}。` });
+        toastManager.add({
+          type: "success",
+          title: `已移除成员 ${confirmAction.memberName}`,
+        });
       } else if (confirmAction.kind === "disable_host") {
         const nextStatus = await disableTeamHost();
         setStatus(nextStatus);
+        dispatchTeamStatusChanged(nextStatus);
         setChannels([]);
         setMembersView(null);
         setInvites([]);
@@ -1426,6 +1715,7 @@ export function XtworkTeamView({
       } else if (confirmAction.kind === "leave_team") {
         const nextStatus = await leaveTeam();
         setStatus(nextStatus);
+        dispatchTeamStatusChanged(nextStatus);
         setChannels([]);
         setMembersView(null);
         setDrawerOpen(false);
@@ -1475,8 +1765,17 @@ export function XtworkTeamView({
 
   const totalRosterCount = activeMembers.length + (membersView?.organizer ? 1 : 0);
 
-  if (loading) {
+  if (showTeamSkeleton) {
     return <TeamLoadingSkeleton />;
+  }
+
+  if (loading) {
+    return (
+      <div className="xtwork-team-root flex h-full min-h-0 flex-1 flex-col bg-background text-foreground">
+        <TeamLoadingHeader />
+        <div className="min-h-0 flex-1" />
+      </div>
+    );
   }
 
   if (loadError && !status) {
@@ -1535,7 +1834,7 @@ export function XtworkTeamView({
                   "flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed",
                   bannerNotice.tone === "error"
                     ? "border-rose-500/30 bg-rose-500/[0.08] text-rose-700 dark:border-rose-400/30 dark:text-rose-300"
-                    : "border-border bg-muted/60 text-foreground",
+                    : "border-amber-500/30 bg-amber-500/[0.08] text-amber-800 dark:border-amber-400/30 dark:text-amber-200",
                 )}
               >
                 <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
@@ -1553,13 +1852,14 @@ export function XtworkTeamView({
 
             <div className="rounded-2xl border border-border/75 bg-card p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-none">
               <div
+                aria-label="团队配置方式"
                 className="grid grid-cols-2 gap-1 rounded-xl bg-muted/70 p-1"
                 role="tablist"
               >
                 <button
                   aria-selected={onboardingTab === "host"}
                   className={cn(
-                    "cursor-pointer rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
+                    "cursor-pointer rounded-lg px-3 py-1.5 text-sm font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     onboardingTab === "host"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
@@ -1568,7 +1868,20 @@ export function XtworkTeamView({
                     setOnboardingTab("host");
                     setBannerNotice(null);
                   }}
+                  onKeyDown={(event) =>
+                    handleRovingKeyDown(
+                      event,
+                      0,
+                      2,
+                      (nextIndex) => {
+                        setOnboardingTab(nextIndex === 0 ? "host" : "join");
+                        setBannerNotice(null);
+                      },
+                      "horizontal",
+                    )
+                  }
                   role="tab"
+                  tabIndex={onboardingTab === "host" ? 0 : -1}
                   type="button"
                 >
                   托管团队
@@ -1576,7 +1889,7 @@ export function XtworkTeamView({
                 <button
                   aria-selected={onboardingTab === "join"}
                   className={cn(
-                    "cursor-pointer rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
+                    "cursor-pointer rounded-lg px-3 py-1.5 text-sm font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     onboardingTab === "join"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
@@ -1585,7 +1898,20 @@ export function XtworkTeamView({
                     setOnboardingTab("join");
                     setBannerNotice(null);
                   }}
+                  onKeyDown={(event) =>
+                    handleRovingKeyDown(
+                      event,
+                      1,
+                      2,
+                      (nextIndex) => {
+                        setOnboardingTab(nextIndex === 0 ? "host" : "join");
+                        setBannerNotice(null);
+                      },
+                      "horizontal",
+                    )
+                  }
                   role="tab"
+                  tabIndex={onboardingTab === "join" ? 0 : -1}
                   type="button"
                 >
                   通过链接加入
@@ -1854,7 +2180,7 @@ export function XtworkTeamView({
             size="icon-sm"
             variant="ghost"
           >
-            <RefreshCwIcon className={cn("size-3.5", refreshing && "animate-spin")} />
+            <RefreshCwIcon className={cn("size-3.5", refreshing && "motion-safe:animate-spin")} />
           </Button>
 
           <Button
@@ -1869,7 +2195,7 @@ export function XtworkTeamView({
             )}
             <span>{mode === "host" ? "管理与成员" : "团队信息"}</span>
             {totalRosterCount > 0 ? (
-              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+              <span className="xtwork-tabular rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
                 {onlineCount}/{totalRosterCount}
               </span>
             ) : null}
@@ -1877,7 +2203,7 @@ export function XtworkTeamView({
         </div>
       </WorkspacePageHeader>
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <aside className="flex w-60 shrink-0 flex-col border-r border-border/60 bg-muted/20">
           <div className="border-b border-border/50 p-2.5">
             <div className="relative">
@@ -1885,6 +2211,12 @@ export function XtworkTeamView({
               <Input
                 className="pl-7"
                 onChange={(event) => setSearchQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && searchQuery.length > 0) {
+                    event.preventDefault();
+                    setSearchQuery("");
+                  }
+                }}
                 placeholder="搜索频道消息..."
                 size="compact"
                 value={searchQuery}
@@ -1906,7 +2238,11 @@ export function XtworkTeamView({
             <div className="xtwork-team-scroll flex-1 space-y-1 overflow-y-auto p-2">
               <div className="flex items-center justify-between px-1.5 py-1 text-[11px] font-medium text-muted-foreground">
                 <span>搜索结果</span>
-                {searching ? <Loader2Icon className="size-3 animate-spin" /> : <span>{searchResults.length}</span>}
+                {searching ? (
+                  <Loader2Icon className="size-3 motion-safe:animate-spin" />
+                ) : (
+                  <span className="xtwork-tabular tabular-nums">{searchResults.length}</span>
+                )}
               </div>
               {!searching && searchResults.length === 0 ? (
                 <p className="px-2 py-4 text-center text-xs text-muted-foreground">
@@ -1919,6 +2255,8 @@ export function XtworkTeamView({
                   key={`${hit.channelId}-${hit.id}`}
                   onClick={() => {
                     setActiveChannelId(hit.channelId);
+                    setShowScrollToBottom(false);
+                    setUnseenBottomCount(0);
                     setHighlightedMessageId(hit.id);
                     setSearchQuery("");
                   }}
@@ -1926,7 +2264,7 @@ export function XtworkTeamView({
                 >
                   <div className="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
                     <span className="truncate font-medium text-foreground/80">#{hit.channelName}</span>
-                    <span className="shrink-0 tabular-nums">
+                    <span className="xtwork-tabular shrink-0 tabular-nums">
                       {formatTeamRelativeTime(hit.createdAt)}
                     </span>
                   </div>
@@ -1960,6 +2298,13 @@ export function XtworkTeamView({
                   <Input
                     autoFocus
                     onChange={(event) => setNewChannelName(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        setCreatingChannel(false);
+                        setNewChannelName("");
+                      }
+                    }}
                     placeholder="频道名称，如 release"
                     size="compact"
                     value={newChannelName}
@@ -1980,7 +2325,11 @@ export function XtworkTeamView({
                       size="xs"
                       type="submit"
                     >
-                      {submittingChannel ? <Loader2Icon className="size-3 animate-spin" /> : "创建"}
+                      {submittingChannel ? (
+                        <Loader2Icon className="size-3 motion-safe:animate-spin" />
+                      ) : (
+                        "创建"
+                      )}
                     </Button>
                   </div>
                 </form>
@@ -2002,6 +2351,8 @@ export function XtworkTeamView({
                     key={channel.id}
                     onClick={() => {
                       stickToBottomRef.current = true;
+                      setShowScrollToBottom(false);
+                      setUnseenBottomCount(0);
                       setActiveChannelId(channel.id);
                     }}
                     type="button"
@@ -2009,16 +2360,16 @@ export function XtworkTeamView({
                     <HashIcon className="size-3.5 shrink-0 opacity-70" />
                     <span className="min-w-0 flex-1 truncate">{channel.name}</span>
                     {channel.generating ? (
-                      <Loader2Icon
+                      <span
                         aria-label="团队小瞳回复中"
-                        className="size-3.5 shrink-0 animate-spin text-primary"
+                        className="size-2 shrink-0 rounded-full bg-primary motion-safe:animate-pulse"
                       />
                     ) : unread > 0 ? (
-                      <span className="shrink-0 rounded-full bg-primary px-1.5 py-0.25 font-mono text-[10px] font-semibold text-primary-foreground tabular-nums">
+                      <span className="xtwork-tabular shrink-0 rounded-full bg-primary px-1.5 py-0.25 font-mono text-[10px] font-semibold text-primary-foreground tabular-nums">
                         {unread > 99 ? "99+" : unread}
                       </span>
                     ) : channel.messageCount > 0 ? (
-                      <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
+                      <span className="xtwork-tabular shrink-0 font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
                         {channel.messageCount}
                       </span>
                     ) : null}
@@ -2062,14 +2413,14 @@ export function XtworkTeamView({
                 {activeChannel?.name ?? "请选择频道"}
               </h2>
               {activeChannel ? (
-                <span className="text-xs text-muted-foreground tabular-nums">
+                <span className="xtwork-tabular text-xs text-muted-foreground tabular-nums">
                   {activeMessages.length} 条消息
                 </span>
               ) : null}
             </div>
             {activeChannel?.generating ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/25 bg-primary/[0.08] px-2.5 py-0.5 text-[11.5px] font-medium text-primary">
-                <Loader2Icon className="size-3 animate-spin" />
+                <Loader2Icon className="size-3 motion-safe:animate-spin" />
                 团队小瞳回复中
               </span>
             ) : null}
@@ -2102,8 +2453,9 @@ export function XtworkTeamView({
                 "flex items-center justify-between gap-2 border-b px-5 py-2 text-xs",
                 bannerNotice.tone === "error"
                   ? "border-rose-500/25 bg-rose-500/[0.07] text-rose-700 dark:text-rose-300"
-                  : "border-border/60 bg-muted/45 text-foreground",
+                  : "border-amber-500/25 bg-amber-500/[0.07] text-amber-800 dark:text-amber-200",
               )}
+              role="alert"
             >
               <span className="min-w-0 flex-1">{bannerNotice.text}</span>
               <button
@@ -2117,159 +2469,279 @@ export function XtworkTeamView({
             </div>
           ) : null}
 
-          <div
-            className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4"
-            onScroll={handleMessageScroll}
-            ref={messageListRef}
-          >
-            {loadingMessages && activeMessages.length === 0 ? (
-              <div className="space-y-4 py-4">
-                {[1, 2, 3].map((row) => (
-                  <div className="flex items-start gap-3" key={row}>
-                    <div className="size-8 animate-pulse rounded-lg bg-muted" />
-                    <div className="flex-1 space-y-2">
-                      <div className="h-3.5 w-32 animate-pulse rounded bg-muted" />
-                      <div className="h-4 w-3/4 animate-pulse rounded bg-muted/70" />
-                    </div>
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            <div
+              className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4"
+              onScroll={handleMessageScroll}
+              ref={messageListRef}
+            >
+              {loadingMessages && activeMessages.length === 0 ? (
+                showMessagesSkeleton ? (
+                  <div className="space-y-4 py-4">
+                    {[1, 2, 3].map((row) => (
+                      <div className="flex items-start gap-3" key={row}>
+                        <div className="size-8 animate-skeleton rounded-lg bg-muted" />
+                        <div className="flex-1 space-y-2">
+                          <div className="h-3.5 w-32 animate-skeleton rounded bg-muted" />
+                          <div className="h-4 w-3/4 animate-skeleton rounded bg-muted/70" />
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            ) : activeMessages.length === 0 && activeDeltas.length === 0 ? (
-              <div className="flex h-full min-h-56 flex-col items-center justify-center gap-2 text-center">
-                <div className="inline-flex size-10 items-center justify-center rounded-xl border border-border/70 bg-muted/40 text-muted-foreground">
-                  <HashIcon className="size-5" />
+                ) : null
+              ) : activeMessages.length === 0 &&
+                activeOptimisticMessages.length === 0 &&
+                activeDeltas.length === 0 &&
+                !activeChannel?.generating ? (
+                <div className="flex h-full min-h-56 flex-col items-center justify-center gap-2 text-center">
+                  <div className="inline-flex size-10 items-center justify-center rounded-xl border border-border/70 bg-muted/40 text-muted-foreground">
+                    <HashIcon className="size-5" />
+                  </div>
+                  <p className="text-sm font-medium text-foreground">
+                    #{activeChannel?.name ?? "general"} 还没有消息
+                  </p>
+                  <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+                    直接发消息与团队同步进度，或输入 @小瞳 / 勾选下方开关让团队小瞳参与讨论。
+                  </p>
                 </div>
-                <p className="text-sm font-medium text-foreground">
-                  #{activeChannel?.name ?? "general"} 还没有消息
-                </p>
-                <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
-                  直接发消息与团队同步进度，或输入 @小瞳 / 勾选下方开关让团队小瞳参与讨论。
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {activeMessages.map((message) => {
-                  const isAssistant = message.role === "assistant";
-                  const isOrganizer = !isAssistant && message.author.memberId === TEAM_ORGANIZER_ID;
-                  const highlighted = highlightedMessageId === message.id;
-                  return (
-                    <article
-                      className={cn(
-                        "group relative flex items-start gap-3 rounded-xl px-2.5 py-2 transition-colors hover:bg-muted/35",
-                        isAssistant && "bg-primary/[0.03] hover:bg-primary/[0.05]",
-                        highlighted && "ring-2 ring-primary/45 bg-primary/[0.06]",
-                      )}
-                      data-team-message-id={message.id}
-                      key={message.id}
-                    >
-                      <TeamAvatar
-                        avatarHash={message.author.avatar}
-                        isAssistant={isAssistant}
-                        name={message.author.name}
-                      />
+              ) : (
+                <div className="space-y-4">
+                  {activeMessages.map((message) => {
+                    const isAssistant = message.role === "assistant";
+                    const isOrganizer = !isAssistant && message.author.memberId === TEAM_ORGANIZER_ID;
+                    const highlighted = highlightedMessageId === message.id;
+                    return (
+                      <article
+                        className={cn(
+                          "group relative flex items-start gap-3 rounded-xl px-2.5 py-2 transition-colors hover:bg-muted/35",
+                          isAssistant && "bg-primary/[0.03] hover:bg-primary/[0.05]",
+                          highlighted && "ring-2 ring-primary/45 bg-primary/[0.06]",
+                        )}
+                        data-team-message-id={message.id}
+                        key={message.id}
+                      >
+                        <TeamAvatar
+                          avatarHash={message.author.avatar}
+                          isAssistant={isAssistant}
+                          name={message.author.name}
+                        />
 
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-baseline gap-2">
+                            <span className="text-[13px] font-semibold text-foreground">
+                              {isAssistant ? message.author.name || "团队小瞳" : message.author.name}
+                            </span>
+                            {isAssistant ? (
+                              <span className="rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
+                                团队小瞳
+                              </span>
+                            ) : isOrganizer ? (
+                              <span className="rounded bg-muted px-1.5 py-0.25 text-[10px] font-medium text-muted-foreground">
+                                托管者
+                              </span>
+                            ) : null}
+                            <span className="xtwork-tabular text-[11px] text-muted-foreground tabular-nums">
+                              {formatTeamMessageTime(message.createdAt)}
+                            </span>
+                          </div>
+
+                          {message.quote ? (
+                            <div className="rounded-lg border-l-2 border-border bg-muted/45 px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground">
+                              {message.quote}
+                            </div>
+                          ) : null}
+
+                          {message.text ? (
+                            <div className="xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                              {message.text}
+                            </div>
+                          ) : null}
+
+                          {message.attachments.length > 0 ? (
+                            <div className="flex flex-wrap gap-2 pt-1">
+                              {message.attachments.map((attachment) => (
+                                <TeamAttachmentImage
+                                  attachment={attachment}
+                                  key={attachment.id}
+                                  onOpen={handleOpenLightbox}
+                                />
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+
+                        {!connectionSummary.readOnly ? (
+                          <div className="absolute top-1.5 right-2 opacity-0 transition-opacity motion-reduce:transition-none group-focus-within:opacity-100 group-hover:opacity-100">
+                            <Button
+                              onClick={() => {
+                                setReplyTarget({
+                                  messageId: message.id,
+                                  authorName: isAssistant
+                                    ? message.author.name || "团队小瞳"
+                                    : message.author.name,
+                                  quote: buildQuoteSnippet(
+                                    message.text ||
+                                      (message.attachments.length > 0 ? "[图片]" : ""),
+                                  ),
+                                });
+                                composerRef.current?.focus();
+                              }}
+                              size="xs"
+                              variant="outline"
+                            >
+                              <CornerUpLeftIcon className="size-3" />
+                              引用回复
+                            </Button>
+                          </div>
+                        ) : null}
+                      </article>
+                    );
+                  })}
+
+                  {activeOptimisticMessages.map((entry) => (
+                    <article
+                      className="flex items-start gap-3 rounded-xl px-2.5 py-2"
+                      data-testid={`team-optimistic-message-${entry.localId}`}
+                      key={entry.localId}
+                    >
+                      <TeamAvatar avatarHash={selfAvatarHash} name={selfDisplayName} />
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-baseline gap-2">
                           <span className="text-[13px] font-semibold text-foreground">
-                            {isAssistant ? message.author.name || "团队小瞳" : message.author.name}
+                            {selfDisplayName}
                           </span>
-                          {isAssistant ? (
-                            <span className="rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
-                              团队小瞳
-                            </span>
-                          ) : isOrganizer ? (
-                            <span className="rounded bg-muted px-1.5 py-0.25 text-[10px] font-medium text-muted-foreground">
-                              托管者
-                            </span>
-                          ) : null}
-                          <span className="text-[11px] text-muted-foreground tabular-nums">
-                            {formatTeamMessageTime(message.createdAt)}
+                          <span className="xtwork-tabular text-[11px] text-muted-foreground tabular-nums">
+                            {formatTeamMessageTime(entry.createdAt)}
                           </span>
+                          {entry.status === "sending" ? (
+                            <span className="text-[11px] text-muted-foreground">发送中</span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-destructive">
+                              <span>发送失败</span>
+                              <span aria-hidden="true">·</span>
+                              <button
+                                className="cursor-pointer font-medium underline underline-offset-2 hover:text-destructive/80"
+                                onClick={() => handleRetryOptimisticMessage(entry.localId)}
+                                type="button"
+                              >
+                                重试
+                              </button>
+                              <button
+                                aria-label="移除发送失败消息"
+                                className="ml-0.5 inline-flex cursor-pointer items-center text-muted-foreground hover:text-foreground"
+                                onClick={() => handleDismissOptimisticMessage(entry.localId)}
+                                type="button"
+                              >
+                                <XIcon className="size-3" />
+                              </button>
+                            </span>
+                          )}
                         </div>
 
-                        {message.quote ? (
+                        {entry.quote ? (
                           <div className="rounded-lg border-l-2 border-border bg-muted/45 px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground">
-                            {message.quote}
+                            {entry.quote}
                           </div>
                         ) : null}
 
-                        {message.text ? (
-                          <div className="text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                            {message.text}
+                        {entry.text ? (
+                          <div
+                            className={cn(
+                              "xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground",
+                              entry.status === "sending" && "opacity-75",
+                            )}
+                          >
+                            {entry.text}
                           </div>
                         ) : null}
 
-                        {message.attachments.length > 0 ? (
+                        {entry.pendingImages.length > 0 ? (
                           <div className="flex flex-wrap gap-2 pt-1">
-                            {message.attachments.map((attachment) => (
-                              <TeamAttachmentImage
-                                attachment={attachment}
-                                key={attachment.id}
-                                onOpen={setLightboxImage}
-                              />
+                            {entry.pendingImages.map((img) => (
+                              <button
+                                className="xtwork-team-press relative overflow-hidden rounded-lg border border-border/70 bg-muted/30 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                key={img.localId}
+                                onClick={(event) =>
+                                  handleOpenLightbox(
+                                    {
+                                      src: img.input.dataUrl,
+                                      name: img.input.filename ?? "图片",
+                                      size: img.byteSize,
+                                    },
+                                    event.currentTarget,
+                                  )
+                                }
+                                type="button"
+                              >
+                                <img
+                                  alt={img.input.filename ?? "待发送图片"}
+                                  className="max-h-56 max-w-xs object-cover"
+                                  src={img.input.dataUrl}
+                                />
+                              </button>
                             ))}
                           </div>
                         ) : null}
                       </div>
-
-                      {!connectionSummary.readOnly ? (
-                        <div className="absolute top-1.5 right-2 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-                          <Button
-                            onClick={() => {
-                              setReplyTarget({
-                                messageId: message.id,
-                                authorName: isAssistant
-                                  ? message.author.name || "团队小瞳"
-                                  : message.author.name,
-                                quote: buildQuoteSnippet(
-                                  message.text ||
-                                    (message.attachments.length > 0 ? "[图片]" : ""),
-                                ),
-                              });
-                              composerRef.current?.focus();
-                            }}
-                            size="xs"
-                            variant="outline"
-                          >
-                            <CornerUpLeftIcon className="size-3" />
-                            引用回复
-                          </Button>
-                        </div>
-                      ) : null}
                     </article>
-                  );
-                })}
+                  ))}
 
-                {activeDeltas.map((delta) => (
-                  <article
-                    className="xtwork-team-panel-enter flex items-start gap-3 rounded-xl border border-primary/20 bg-primary/[0.04] px-3 py-2.5"
-                    key={delta.messageId}
-                  >
-                    <TeamAvatar isAssistant name="团队小瞳" />
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[13px] font-semibold text-foreground">团队小瞳</span>
-                        <span className="inline-flex items-center gap-1 rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
-                          <Loader2Icon className="size-2.5 animate-spin" />
-                          生成中
-                        </span>
+                  {activeDeltas.map((delta) => (
+                    <article
+                      className="flex items-start gap-3 rounded-xl bg-primary/[0.03] px-2.5 py-2"
+                      key={delta.messageId}
+                    >
+                      <TeamAvatar isAssistant name="团队小瞳" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-baseline gap-2">
+                          <span className="text-[13px] font-semibold text-foreground">团队小瞳</span>
+                          <span className="rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
+                            生成中
+                          </span>
+                        </div>
+                        <div className="xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                          {delta.text}
+                          <span aria-hidden="true" className="xtwork-team-stream-cursor" />
+                        </div>
                       </div>
-                      <div className="text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                        {delta.text}
-                        <span aria-hidden="true" className="xtwork-team-stream-cursor" />
-                      </div>
-                    </div>
-                  </article>
-                ))}
+                    </article>
+                  ))}
 
-                {activeChannel?.generating && activeDeltas.length === 0 ? (
-                  <div className="flex items-center gap-2.5 px-3 py-1 text-xs text-muted-foreground">
-                    <Loader2Icon className="size-3.5 animate-spin text-primary" />
-                    <span>团队小瞳正在思考回复...</span>
-                  </div>
-                ) : null}
-              </div>
-            )}
+                  {activeChannel?.generating && activeDeltas.length === 0 ? (
+                    <article className="xtwork-team-panel-enter flex items-start gap-3 rounded-xl bg-primary/[0.03] px-2.5 py-2">
+                      <TeamAvatar isAssistant name="团队小瞳" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-baseline gap-2">
+                          <span className="text-[13px] font-semibold text-foreground">团队小瞳</span>
+                          <span className="rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
+                            生成中
+                          </span>
+                        </div>
+                        <div className="text-[13.5px] leading-relaxed text-muted-foreground">
+                          <span>正在思考回复</span>
+                          <span aria-hidden="true" className="xtwork-team-stream-cursor" />
+                        </div>
+                      </div>
+                    </article>
+                  ) : null}
+                </div>
+              )}
+            </div>
+
+            {showScrollToBottom ? (
+              <Button
+                className="xtwork-panel-enter-bottom xtwork-team-press absolute right-5 bottom-4 z-10 shadow-md"
+                data-testid="team-scroll-to-bottom"
+                onClick={scrollToBottom}
+                size="xs"
+                variant="outline"
+              >
+                <ChevronDownIcon className="size-3.5" />
+                <span className="xtwork-tabular tabular-nums">
+                  {unseenBottomCount > 0 ? `回到底部 (${unseenBottomCount})` : "回到底部"}
+                </span>
+              </Button>
+            ) : null}
           </div>
 
           <div className="shrink-0 border-t border-border/60 bg-background px-4 py-3">
@@ -2338,7 +2810,7 @@ export function XtworkTeamView({
                     >
                       <XIcon className="size-3" />
                     </button>
-                    <span className="absolute inset-x-0 bottom-0 truncate bg-black/55 px-1 py-0.5 text-[9.5px] text-white tabular-nums">
+                    <span className="xtwork-tabular absolute inset-x-0 bottom-0 truncate bg-black/55 px-1 py-0.5 text-[9.5px] text-white tabular-nums">
                       {formatCompactBytes(item.byteSize)}
                     </span>
                   </div>
@@ -2348,7 +2820,7 @@ export function XtworkTeamView({
 
             <div className="space-y-2">
               <Textarea
-                disabled={connectionSummary.readOnly || !activeChannelId || submittingMessage}
+                disabled={connectionSummary.readOnly || !activeChannelId}
                 onChange={(event) => setComposerText(event.target.value)}
                 onKeyDown={handleComposerKeyDown}
                 onPaste={handleComposerPaste}
@@ -2386,11 +2858,11 @@ export function XtworkTeamView({
                     variant="outline"
                   >
                     {processingImages ? (
-                      <Loader2Icon className="size-3.5 animate-spin" />
+                      <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                     ) : (
                       <ImagePlusIcon className="size-3.5" />
                     )}
-                    <span>
+                    <span className="xtwork-tabular tabular-nums">
                       图片{pendingImages.length > 0 ? ` (${pendingImages.length}/${TEAM_MAX_IMAGES_PER_POST})` : ""}
                     </span>
                   </Button>
@@ -2409,7 +2881,7 @@ export function XtworkTeamView({
                   {composerText.length > TEAM_MAX_MESSAGE_LENGTH * 0.85 ? (
                     <span
                       className={cn(
-                        "font-mono text-[11px] tabular-nums",
+                        "xtwork-tabular font-mono text-[11px] tabular-nums",
                         composerText.length > TEAM_MAX_MESSAGE_LENGTH
                           ? "text-destructive"
                           : "text-muted-foreground",
@@ -2423,17 +2895,12 @@ export function XtworkTeamView({
                     disabled={
                       connectionSummary.readOnly ||
                       !activeChannelId ||
-                      submittingMessage ||
                       (!composerText.trim() && pendingImages.length === 0)
                     }
-                    onClick={() => void handleSubmitMessage()}
+                    onClick={handleSubmitMessage}
                     size="sm"
                   >
-                    {submittingMessage ? (
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                    ) : (
-                      <SendHorizontalIcon className="size-3.5" />
-                    )}
+                    <SendHorizontalIcon className="size-3.5" />
                     发送
                   </Button>
                 </div>
@@ -2443,84 +2910,142 @@ export function XtworkTeamView({
         </section>
 
         {drawerOpen ? (
-          <aside className="xtwork-team-panel-enter flex w-80 shrink-0 flex-col border-l border-border/60 bg-muted/15">
-            <div className="flex items-center justify-between border-b border-border/60 px-4 py-2.5">
-              <span className="text-xs font-semibold text-foreground">
-                {mode === "host" ? "团队管理" : "团队信息"}
-              </span>
-              <Button
-                aria-label="关闭侧栏"
-                onClick={() => setDrawerOpen(false)}
-                size="icon-xs"
-                variant="ghost"
-              >
-                <XIcon className="size-3.5" />
-              </Button>
-            </div>
+          <>
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 z-20 bg-black/20 lg:hidden"
+              onClick={() => setDrawerOpen(false)}
+            />
+            <aside className="xtwork-panel-enter-right flex w-80 shrink-0 flex-col border-l border-border/60 bg-background lg:bg-muted/15 max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-xl">
+              <div className="flex items-center justify-between border-b border-border/60 px-4 py-2.5">
+                <span className="text-xs font-semibold text-foreground">
+                  {mode === "host" ? "团队管理" : "团队信息"}
+                </span>
+                <Button
+                  aria-label="关闭侧栏"
+                  onClick={() => setDrawerOpen(false)}
+                  size="icon-xs"
+                  variant="ghost"
+                >
+                  <XIcon className="size-3.5" />
+                </Button>
+              </div>
 
-            {mode === "host" ? (
-              <>
-                <div className="border-b border-border/60 px-3 py-2">
-                  <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted/70 p-0.5">
-                    <button
-                      className={cn(
-                        "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors",
-                        hostDrawerTab === "members"
-                          ? "bg-background text-foreground shadow-xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => setHostDrawerTab("members")}
-                      type="button"
+              {mode === "host" ? (
+                <>
+                  <div className="border-b border-border/60 px-3 py-2">
+                    <div
+                      aria-label="团队管理视图"
+                      className="grid grid-cols-2 gap-1 rounded-lg bg-muted/70 p-0.5"
+                      role="tablist"
                     >
-                      成员与邀请
-                    </button>
-                    <button
-                      className={cn(
-                        "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors",
-                        hostDrawerTab === "settings"
-                          ? "bg-background text-foreground shadow-xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => setHostDrawerTab("settings")}
-                      type="button"
-                    >
-                      策略与连接
-                    </button>
+                      <button
+                        aria-selected={hostDrawerTab === "members"}
+                        className={cn(
+                          "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          hostDrawerTab === "members"
+                            ? "bg-background text-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                        onClick={() => {
+                          setHostDrawerTab("members");
+                          setArmedRevokeInviteId(null);
+                        }}
+                        onKeyDown={(event) =>
+                          handleRovingKeyDown(
+                            event,
+                            0,
+                            2,
+                            (nextIndex) => {
+                              setHostDrawerTab(nextIndex === 0 ? "members" : "settings");
+                              setArmedRevokeInviteId(null);
+                            },
+                            "horizontal",
+                          )
+                        }
+                        role="tab"
+                        tabIndex={hostDrawerTab === "members" ? 0 : -1}
+                        type="button"
+                      >
+                        成员与邀请
+                      </button>
+                      <button
+                        aria-selected={hostDrawerTab === "settings"}
+                        className={cn(
+                          "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          hostDrawerTab === "settings"
+                            ? "bg-background text-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                        onClick={() => {
+                          setHostDrawerTab("settings");
+                          setArmedRevokeInviteId(null);
+                        }}
+                        onKeyDown={(event) =>
+                          handleRovingKeyDown(
+                            event,
+                            1,
+                            2,
+                            (nextIndex) => {
+                              setHostDrawerTab(nextIndex === 0 ? "members" : "settings");
+                              setArmedRevokeInviteId(null);
+                            },
+                            "horizontal",
+                          )
+                        }
+                        role="tab"
+                        tabIndex={hostDrawerTab === "settings" ? 0 : -1}
+                        type="button"
+                      >
+                        策略与连接
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                <div className="xtwork-team-scroll flex-1 space-y-5 overflow-y-auto p-4">
-                  {hostDrawerTab === "members" ? (
-                    <>
-                      <section className="space-y-3">
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                          <UserPlusIcon className="size-3.5 text-muted-foreground" />
-                          <span>一次性邀请链接</span>
-                        </div>
-
-                        <div className="space-y-2 rounded-xl border border-border/70 bg-card p-3">
-                          <div className="flex gap-1.5">
-                            <Input
-                              onChange={(event) => setInviteNoteInput(event.target.value)}
-                              placeholder="备注（可选，如成员名）"
-                              size="compact"
-                              value={inviteNoteInput}
-                            />
-                            <select
-                              aria-label="邀请有效期"
-                              className="h-7 shrink-0 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                              onChange={(event) =>
-                                setInviteTtlHours(Number.parseInt(event.target.value, 10) || 168)
-                              }
-                              value={inviteTtlHours}
-                            >
-                              {INVITE_TTL_OPTIONS.map((opt) => (
-                                <option key={opt.hours} value={opt.hours}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
+                  <div className="xtwork-team-scroll flex-1 space-y-5 overflow-y-auto p-4">
+                    {hostDrawerTab === "members" ? (
+                      <>
+                        <section className="space-y-3">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                            <UserPlusIcon className="size-3.5 text-muted-foreground" />
+                            <span>一次性邀请链接</span>
                           </div>
+
+                          <div className="space-y-2 rounded-xl border border-border/70 bg-card p-3">
+                            <div className="flex gap-1.5">
+                              <Input
+                                onChange={(event) => setInviteNoteInput(event.target.value)}
+                                placeholder="备注（可选，如成员名）"
+                                size="compact"
+                                value={inviteNoteInput}
+                              />
+                              <Select
+                                onValueChange={(value) => {
+                                  if (value) {
+                                    setInviteTtlHours(Number.parseInt(value, 10) || 168);
+                                  }
+                                }}
+                                value={String(inviteTtlHours)}
+                              >
+                                <SelectTrigger
+                                  aria-label="邀请有效期"
+                                  className="w-24 shrink-0"
+                                  size="compact"
+                                >
+                                  <SelectValue>
+                                    {INVITE_TTL_OPTIONS.find((opt) => opt.hours === inviteTtlHours)
+                                      ?.label ?? "7 天"}
+                                  </SelectValue>
+                                </SelectTrigger>
+                                <SelectPopup align="end" alignItemWithTrigger={false}>
+                                  {INVITE_TTL_OPTIONS.map((opt) => (
+                                    <SelectItem key={opt.hours} value={String(opt.hours)}>
+                                      {opt.label}
+                                    </SelectItem>
+                                  ))}
+                                </SelectPopup>
+                              </Select>
+                            </div>
 
                           <Button
                             className="w-full"
@@ -2574,51 +3099,74 @@ export function XtworkTeamView({
 
                         {invites.length > 0 ? (
                           <div className="space-y-1.5">
-                            <div className="text-[11px] font-medium text-muted-foreground">
+                            <div className="xtwork-tabular text-[11px] font-medium text-muted-foreground tabular-nums">
                               邀请记录 ({invites.length})
                             </div>
-                            {invites.map((invite) => (
-                              <div
-                                className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background px-2.5 py-2 text-xs"
-                                key={invite.id}
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="truncate font-medium text-foreground">
-                                    {invite.name || `邀请 ${invite.id.slice(0, 8)}`}
+                            {invites.map((invite) => {
+                              const isArmed = armedRevokeInviteId === invite.id;
+                              return (
+                                <div
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background px-2.5 py-2 text-xs"
+                                  key={invite.id}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate font-medium text-foreground">
+                                      {invite.name || `邀请 ${invite.id.slice(0, 8)}`}
+                                    </div>
+                                    <div className="xtwork-tabular text-[10.5px] text-muted-foreground tabular-nums">
+                                      {invite.usedAt
+                                        ? `已使用 (${invite.usedBy ?? "成员"})`
+                                        : `到期：${formatTeamMessageTime(invite.expiresAt)}`}
+                                    </div>
                                   </div>
-                                  <div className="text-[10.5px] text-muted-foreground">
-                                    {invite.usedAt
-                                      ? `已使用 (${invite.usedBy ?? "成员"})`
-                                      : `到期：${formatTeamMessageTime(invite.expiresAt)}`}
-                                  </div>
-                                </div>
-                                {!invite.usedAt ? (
-                                  <Button
-                                    disabled={revokingInviteId === invite.id}
-                                    onClick={() => void handleRevokeInvite(invite.id)}
-                                    size="xs"
-                                    variant="ghost-destructive"
-                                  >
-                                    {revokingInviteId === invite.id ? (
-                                      <Loader2Icon className="size-3 animate-spin" />
+                                  {!invite.usedAt ? (
+                                    isArmed ? (
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        <Button
+                                          onClick={() => setArmedRevokeInviteId(null)}
+                                          size="xs"
+                                          variant="ghost"
+                                        >
+                                          取消
+                                        </Button>
+                                        <Button
+                                          disabled={revokingInviteId === invite.id}
+                                          onClick={() => void handleRevokeInvite(invite.id)}
+                                          size="xs"
+                                          variant="destructive"
+                                        >
+                                          确认撤销
+                                        </Button>
+                                      </div>
                                     ) : (
-                                      <Trash2Icon className="size-3" />
-                                    )}
-                                    撤销
-                                  </Button>
-                                ) : null}
-                              </div>
-                            ))}
+                                      <Button
+                                        disabled={revokingInviteId === invite.id}
+                                        onClick={() => setArmedRevokeInviteId(invite.id)}
+                                        size="xs"
+                                        variant="ghost-destructive"
+                                      >
+                                        {revokingInviteId === invite.id ? (
+                                          <Loader2Icon className="size-3 motion-safe:animate-spin" />
+                                        ) : (
+                                          <Trash2Icon className="size-3" />
+                                        )}
+                                        撤销
+                                      </Button>
+                                    )
+                                  ) : null}
+                                </div>
+                              );
+                            })}
                           </div>
                         ) : null}
                       </section>
 
                       <section className="space-y-2.5">
                         <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-foreground">
+                          <span className="xtwork-tabular text-xs font-semibold text-foreground tabular-nums">
                             成员列表 ({totalRosterCount})
                           </span>
-                          <span className="text-[11px] text-muted-foreground tabular-nums">
+                          <span className="xtwork-tabular text-[11px] text-muted-foreground tabular-nums">
                             {onlineCount} 在线
                           </span>
                         </div>
@@ -2698,7 +3246,7 @@ export function XtworkTeamView({
 
                         {revokedMembers.length > 0 ? (
                           <div className="space-y-1 pt-1">
-                            <div className="text-[11px] font-medium text-muted-foreground">
+                            <div className="xtwork-tabular text-[11px] font-medium text-muted-foreground tabular-nums">
                               已移除 ({revokedMembers.length})
                             </div>
                             {revokedMembers.map((member) => (
@@ -2740,10 +3288,7 @@ export function XtworkTeamView({
                                   checked={policyModeDraft === option.value}
                                   className="mt-0.5 accent-primary"
                                   name="team-policy-mode"
-                                  onChange={() => {
-                                    setPolicyModeDraft(option.value);
-                                    setPolicyDirty(true);
-                                  }}
+                                  onChange={() => setPolicyModeDraft(option.value)}
                                   type="radio"
                                   value={option.value}
                                 />
@@ -2769,10 +3314,7 @@ export function XtworkTeamView({
                               </label>
                               <Textarea
                                 id="team-policy-topics"
-                                onChange={(event) => {
-                                  setPolicyTopicsDraft(event.target.value);
-                                  setPolicyDirty(true);
-                                }}
+                                onChange={(event) => setPolicyTopicsDraft(event.target.value)}
                                 placeholder="例如：部署，线上故障，告警"
                                 rows={2}
                                 size="sm"
@@ -2792,10 +3334,7 @@ export function XtworkTeamView({
                               <Input
                                 font="mono"
                                 id="team-rate-member"
-                                onChange={(event) => {
-                                  setPolicyMemberRateDraft(event.target.value);
-                                  setPolicyDirty(true);
-                                }}
+                                onChange={(event) => setPolicyMemberRateDraft(event.target.value)}
                                 placeholder="不限"
                                 size="compact"
                                 type="number"
@@ -2812,10 +3351,7 @@ export function XtworkTeamView({
                               <Input
                                 font="mono"
                                 id="team-rate-channel"
-                                onChange={(event) => {
-                                  setPolicyChannelRateDraft(event.target.value);
-                                  setPolicyDirty(true);
-                                }}
+                                onChange={(event) => setPolicyChannelRateDraft(event.target.value)}
                                 placeholder="不限"
                                 size="compact"
                                 type="number"
@@ -2824,10 +3360,10 @@ export function XtworkTeamView({
                             </div>
                           </div>
 
-                          <Button className="w-full" disabled={savingPolicy} size="sm" type="submit">
+                          <Button className="w-full" disabled={savingPolicy || !isPolicyDirty} size="sm" type="submit">
                             {savingPolicy ? (
                               <>
-                                <Loader2Icon className="size-3.5 animate-spin" />
+                                <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                                 保存中...
                               </>
                             ) : (
@@ -2869,8 +3405,10 @@ export function XtworkTeamView({
                           <div className="flex items-center justify-between gap-2 pt-1">
                             <span className="text-xs font-medium text-foreground">启用公网中继</span>
                             <Switch
+                              aria-label="启用公网中继"
                               checked={drawerRelayEnabled}
-                              onCheckedChange={(checked) => setDrawerRelayEnabled(checked)}
+                              disabled={togglingRelay}
+                              onCheckedChange={(checked) => void handleToggleRelayEnabled(checked)}
                               size="sm"
                             />
                           </div>
@@ -2930,10 +3468,16 @@ export function XtworkTeamView({
                             </div>
                           ) : null}
 
-                          <Button className="w-full" disabled={savingRelay} size="sm" type="submit" variant="outline">
+                          <Button
+                            className="w-full"
+                            disabled={savingRelay || !isRelayConfigDirty || !drawerRelayEnabled}
+                            size="sm"
+                            type="submit"
+                            variant="outline"
+                          >
                             {savingRelay ? (
                               <>
-                                <Loader2Icon className="size-3.5 animate-spin" />
+                                <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                                 更新中...
                               </>
                             ) : (
@@ -2962,7 +3506,7 @@ export function XtworkTeamView({
                             type="email"
                             value={profileEmailInput}
                           />
-                          <Button className="w-full" disabled={savingProfile} size="xs" type="submit" variant="outline">
+                          <Button className="w-full" disabled={savingProfile || !isProfileDirty} size="xs" type="submit" variant="outline">
                             {savingProfile ? "保存中..." : "保存资料"}
                           </Button>
                         </form>
@@ -3043,7 +3587,7 @@ export function XtworkTeamView({
                       type="email"
                       value={profileEmailInput}
                     />
-                    <Button className="w-full" disabled={savingProfile} size="xs" type="submit" variant="outline">
+                    <Button className="w-full" disabled={savingProfile || !isProfileDirty} size="xs" type="submit" variant="outline">
                       {savingProfile ? "保存中..." : "更新资料"}
                     </Button>
                   </form>
@@ -3067,7 +3611,7 @@ export function XtworkTeamView({
                       ) : null}
                       <div className="flex items-center justify-between text-[11.5px]">
                         <span>每小时限流</span>
-                        <span className="tabular-nums">
+                        <span className="xtwork-tabular tabular-nums">
                           {policy.ratePerMemberPerHour ?? "不限"} /人 ·{" "}
                           {policy.ratePerChannelPerHour ?? "不限"} /频道
                         </span>
@@ -3078,10 +3622,10 @@ export function XtworkTeamView({
 
                 <section className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground">
+                    <span className="xtwork-tabular text-xs font-semibold text-foreground tabular-nums">
                       团队成员 ({totalRosterCount})
                     </span>
-                    <span className="text-[11px] text-muted-foreground tabular-nums">
+                    <span className="xtwork-tabular text-[11px] text-muted-foreground tabular-nums">
                       {onlineCount} 在线
                     </span>
                   </div>
@@ -3141,7 +3685,8 @@ export function XtworkTeamView({
                 </section>
               </div>
             )}
-          </aside>
+            </aside>
+          </>
         ) : null}
       </div>
 
@@ -3151,14 +3696,17 @@ export function XtworkTeamView({
         }}
         open={lightboxImage !== null}
       >
-        <DialogPopup className="max-w-3xl overflow-hidden p-0">
+        <DialogPopup
+          className="max-w-3xl overflow-hidden p-0"
+          finalFocus={lightboxTriggerRef}
+        >
           {lightboxImage ? (
             <>
               <div className="flex items-center justify-between border-b border-border/60 px-4 py-3 pr-12">
                 <span className="truncate text-sm font-medium text-foreground">
                   {lightboxImage.name}
                 </span>
-                <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+                <span className="xtwork-tabular shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
                   {formatCompactBytes(lightboxImage.size)}
                 </span>
               </div>

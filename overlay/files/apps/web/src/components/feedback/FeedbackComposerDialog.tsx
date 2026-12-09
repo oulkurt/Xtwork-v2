@@ -39,6 +39,8 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type MutableRefObject,
+  type ReactNode,
   type RefObject,
 } from "react";
 import { APP_VERSION } from "../../branding";
@@ -52,6 +54,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
+import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
 import {
   FEEDBACK_CATEGORY_LABELS,
   deleteFeedbackDraft,
@@ -101,6 +104,7 @@ interface PendingImageAttachment extends FeedbackImageUploadInput {
 }
 
 const SINGLE_LINE_TITLE_TARGET = 56;
+const PRIVACY_MODE_OPTIONS = [false, true] as const;
 
 const FEEDBACK_THREAD_PROVIDER_LABELS: Readonly<Record<string, string>> = {
   xtworkPi: "小瞳",
@@ -210,6 +214,57 @@ function formatDraftText(title: string, body: string): string {
     : trimmedTitle;
 }
 
+function CollapsibleRegion({
+  open,
+  children,
+}: {
+  readonly open: boolean;
+  readonly children: ReactNode;
+}) {
+  const [rendered, setRendered] = useState(open);
+  const [visualOpen, setVisualOpen] = useState(open);
+
+  useEffect(() => {
+    if (open) {
+      const frameId = window.requestAnimationFrame(() => {
+        if (!rendered) {
+          setRendered(true);
+        } else {
+          setVisualOpen(true);
+        }
+      });
+      return () => window.cancelAnimationFrame(frameId);
+    }
+    if (!rendered) return;
+    const frameId = window.requestAnimationFrame(() => {
+      setVisualOpen(false);
+    });
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+    }, 260);
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      window.clearTimeout(timer);
+    };
+  }, [open, rendered]);
+
+  if (!rendered) return null;
+
+  return (
+    <div
+      className="xtwork-collapse"
+      data-open={visualOpen ? "true" : "false"}
+      onTransitionEnd={(event) => {
+        if (event.target === event.currentTarget && !open) {
+          setRendered(false);
+        }
+      }}
+    >
+      <div className="xtwork-collapse-inner">{children}</div>
+    </div>
+  );
+}
+
 function FeedbackComposerForm({
   launch,
   identity,
@@ -217,7 +272,12 @@ function FeedbackComposerForm({
   recentThreads,
   isOffline,
   textareaRef,
-  onClose,
+  confirmDiscard,
+  dirtyRef,
+  submittingRef,
+  onClearConfirmDiscard,
+  onRequestClose,
+  onForceClose,
   onSubmitted,
   onDraftDeleted,
   onOpenFeedbackBoard,
@@ -228,7 +288,12 @@ function FeedbackComposerForm({
   readonly recentThreads: ReadonlyArray<FeedbackRecentThread>;
   readonly isOffline: boolean;
   readonly textareaRef: RefObject<HTMLTextAreaElement | null>;
-  readonly onClose: () => void;
+  readonly confirmDiscard: boolean;
+  readonly dirtyRef: MutableRefObject<boolean>;
+  readonly submittingRef: MutableRefObject<boolean>;
+  readonly onClearConfirmDiscard: () => void;
+  readonly onRequestClose: () => void;
+  readonly onForceClose: () => void;
   readonly onSubmitted: (response: FeedbackSubmitResponse) => void;
   readonly onDraftDeleted?: (draftId: string) => void;
   readonly onOpenFeedbackBoard?: () => void;
@@ -242,17 +307,19 @@ function FeedbackComposerForm({
     recentThreads[0]?.threadId ??
     "";
 
+  const initialText =
+    launch.initialContent ??
+    (launch.fallbackDraft
+      ? formatDraftText(launch.fallbackDraft.title, launch.fallbackDraft.body)
+      : "");
+
   const [category, setCategory] = useState<FeedbackCategory>(
     launch.initialCategory ??
       launch.fallbackDraft?.category ??
       (hasErrorOrThreadIntent ? "bug" : "improvement"),
   );
-  const [content, setContent] = useState(
-    launch.initialContent ??
-      (launch.fallbackDraft
-        ? formatDraftText(launch.fallbackDraft.title, launch.fallbackDraft.body)
-        : ""),
-  );
+  const [content, setContent] = useState(initialText);
+  const [baselineContent, setBaselineContent] = useState(initialText);
   const [images, setImages] = useState<ReadonlyArray<PendingImageAttachment>>([]);
   const [imageError, setImageError] = useState<string | null>(null);
   const [draggingImages, setDraggingImages] = useState(false);
@@ -279,6 +346,25 @@ function FeedbackComposerForm({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageSeqRef = useRef(0);
 
+  const hasUserEditedText = content.trim().length > 0 && content !== baselineContent;
+  const hasUserAttachedImages = images.some((entry) => !entry.key.startsWith("init-img-"));
+  const isDirty = hasUserEditedText || hasUserAttachedImages;
+
+  useEffect(() => {
+    dirtyRef.current = isDirty;
+  }, [dirtyRef, isDirty]);
+
+  useEffect(() => {
+    submittingRef.current = submitting;
+  }, [submitting, submittingRef]);
+
+  useEffect(() => {
+    return () => {
+      dirtyRef.current = false;
+      submittingRef.current = false;
+    };
+  }, [dirtyRef, submittingRef]);
+
   useEffect(() => {
     if (!launch.draftId) return;
     const controller = new AbortController();
@@ -287,9 +373,11 @@ function FeedbackComposerForm({
     void fetchFeedbackDraft(launch.draftId, controller.signal)
       .then(({ draft }) => {
         if (controller.signal.aborted) return;
+        const formatted = formatDraftText(draft.title, draft.body);
         setLoadedDraft(draft);
         setCategory(draft.category);
-        setContent(formatDraftText(draft.title, draft.body));
+        setContent(formatted);
+        setBaselineContent(formatted);
         if (draft.threadId) {
           setSelectedThreadId(draft.threadId);
         }
@@ -479,7 +567,7 @@ function FeedbackComposerForm({
       await deleteFeedbackDraft(loadedDraft.draftId);
       onDraftDeleted?.(loadedDraft.draftId);
       setLoadedDraft(null);
-      onClose();
+      onForceClose();
     } catch (error: unknown) {
       setDraftError(getFeedbackErrorMessage(error, "删除草稿失败。"));
     } finally {
@@ -509,6 +597,7 @@ function FeedbackComposerForm({
     }
     setSubmitting(true);
     setSubmitError(null);
+    onClearConfirmDiscard();
     try {
       const trimmedNickname = (identity.nickname || identity.effectiveName).trim();
       const uploadImages: ReadonlyArray<FeedbackImageUploadInput> = images.map(
@@ -538,9 +627,13 @@ function FeedbackComposerForm({
       };
       const response = await submitFeedback(payload);
       onSubmitted(response);
-      onClose();
+      onForceClose();
     } catch (error: unknown) {
-      setSubmitError(getFeedbackErrorMessage(error, "提交失败，请检查网络连接后重试。"));
+      setSubmitError(
+        getFeedbackErrorMessage(error, "提交失败，请检查网络连接后重试。", {
+          draftPreserved: true,
+        }),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -550,7 +643,8 @@ function FeedbackComposerForm({
     if (
       (event.metaKey || event.ctrlKey) &&
       event.key === "Enter" &&
-      !event.nativeEvent.isComposing
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229
     ) {
       event.preventDefault();
       if (canSubmit) {
@@ -567,6 +661,7 @@ function FeedbackComposerForm({
     !recentThreads.some((thread) => thread.threadId === selectedThreadId);
   const showGithubFallback = isOffline || Boolean(submitError);
   const shortcutLabel = isMacPlatform() ? "⌘ Enter" : "Ctrl Enter";
+  const hideAttachmentHint = images.length > 0 || attachSession;
 
   return (
     <>
@@ -581,7 +676,10 @@ function FeedbackComposerForm({
           <Button
             className="xtwork-feedback-press h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
             data-testid="feedback-open-board-link"
-            onClick={onOpenFeedbackBoard}
+            onClick={() => {
+              onClearConfirmDiscard();
+              onOpenFeedbackBoard();
+            }}
             size="xs"
             type="button"
             variant="ghost"
@@ -603,7 +701,7 @@ function FeedbackComposerForm({
         >
           {loadingDraft ? (
             <div className="flex items-center gap-2 rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground">
-              <Loader2Icon className="size-3.5 animate-spin" />
+              <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
               正在载入草稿...
             </div>
           ) : null}
@@ -640,13 +738,13 @@ function FeedbackComposerForm({
               className="inline-flex items-center rounded-xl border border-border/75 bg-muted/45 p-0.5 dark:bg-muted/25"
               role="radiogroup"
             >
-              {FEEDBACK_CATEGORIES.map((option) => {
+              {FEEDBACK_CATEGORIES.map((option, index) => {
                 const selected = category === option;
                 return (
                   <button
                     aria-checked={selected}
                     className={cn(
-                      "cursor-pointer rounded-[10px] px-3 py-1.5 text-xs outline-none transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] focus-visible:ring-2 focus-visible:ring-ring",
+                      "cursor-pointer rounded-[10px] px-3 py-1.5 text-xs outline-none transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
                       selected
                         ? "bg-card font-semibold text-foreground shadow-xs"
                         : "font-medium text-muted-foreground hover:text-foreground",
@@ -654,7 +752,20 @@ function FeedbackComposerForm({
                     data-testid={`feedback-compose-category-${option}`}
                     key={option}
                     onClick={() => setCategory(option)}
+                    onKeyDown={(event) =>
+                      handleRovingKeyDown(
+                        event,
+                        index,
+                        FEEDBACK_CATEGORIES.length,
+                        (nextIndex) => {
+                          const next = FEEDBACK_CATEGORIES[nextIndex];
+                          if (next) setCategory(next);
+                        },
+                        "horizontal",
+                      )
+                    }
                     role="radio"
+                    tabIndex={selected ? 0 : -1}
                     type="button"
                   >
                     {FEEDBACK_CATEGORY_LABELS[option]}
@@ -665,7 +776,7 @@ function FeedbackComposerForm({
 
             <span
               className={cn(
-                "font-mono text-xs tabular-nums",
+                "xtwork-tabular font-mono text-xs tabular-nums",
                 content.length > MAX_FEEDBACK_BODY_LENGTH - 300
                   ? "text-amber-600 dark:text-amber-400"
                   : "text-muted-foreground",
@@ -677,21 +788,22 @@ function FeedbackComposerForm({
 
           <div
             className={cn(
-              "rounded-xl border bg-background transition-[border-color,box-shadow] duration-150 focus-within:border-foreground/50 focus-within:ring-2 focus-within:ring-foreground/10 dark:bg-background/60 dark:focus-within:border-foreground/40",
-              draggingImages
-                ? "border-primary ring-2 ring-primary/15"
-                : "border-border",
+              "rounded-xl border bg-background transition-[border-color,box-shadow] duration-150 motion-reduce:transition-none focus-within:border-foreground/50 focus-within:ring-2 focus-within:ring-foreground/10 dark:bg-background/60 dark:focus-within:border-foreground/40",
+              draggingImages ? "border-primary ring-2 ring-primary/15" : "border-border",
             )}
           >
             <textarea
               aria-label="提议内容"
-              className="xtwork-feedback-scroll block min-h-[144px] max-h-[260px] w-full resize-none rounded-xl bg-transparent px-3.5 py-3 text-[14px] leading-relaxed text-foreground placeholder:text-muted-foreground/75 outline-none"
+              className="xtwork-feedback-scroll xtwork-cjk-prose block min-h-[144px] max-h-[260px] w-full resize-none rounded-xl bg-transparent px-3.5 py-3 text-[14px] leading-relaxed text-foreground placeholder:text-muted-foreground/75 outline-none"
               data-testid="feedback-content-input"
               id="feedback-content-input"
               maxLength={MAX_FEEDBACK_BODY_LENGTH}
               onChange={(event) => {
                 setContent(event.target.value);
                 if (submitError) setSubmitError(null);
+                if (confirmDiscard && event.target.value.trim().length === 0 && !hasUserAttachedImages) {
+                  onClearConfirmDiscard();
+                }
               }}
               onKeyDown={handleTextareaKeyDown}
               onPaste={handlePaste}
@@ -715,13 +827,13 @@ function FeedbackComposerForm({
               type="file"
             />
             <button
-              className="xtwork-feedback-press inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-card px-2.5 text-xs font-medium text-foreground shadow-2xs transition-[transform,border-color,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-foreground/25 hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50"
+              className="xtwork-feedback-press inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-card px-2.5 text-xs font-medium text-foreground shadow-2xs transition-[transform,border-color,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none hover:border-foreground/25 hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50"
               disabled={images.length >= MAX_FEEDBACK_IMAGES}
               onClick={() => fileInputRef.current?.click()}
               type="button"
             >
               <ImagePlusIcon className="size-3.5 text-muted-foreground" />
-              <span className="tabular-nums">
+              <span className="xtwork-tabular tabular-nums">
                 图片 {images.length}/{MAX_FEEDBACK_IMAGES}
               </span>
             </button>
@@ -729,7 +841,7 @@ function FeedbackComposerForm({
             <button
               aria-checked={attachSession}
               className={cn(
-                "xtwork-feedback-press inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-[transform,border-color,background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                "xtwork-feedback-press inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-[transform,border-color,background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 attachSession
                   ? "border-emerald-600/35 bg-emerald-500/[0.09] text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-400/[0.12] dark:text-emerald-200"
                   : "border-border/80 bg-card text-muted-foreground shadow-2xs hover:border-foreground/25 hover:text-foreground",
@@ -767,11 +879,15 @@ function FeedbackComposerForm({
               </span>
             </button>
 
-            {images.length === 0 && !attachSession ? (
-              <span className="text-[11.5px] text-muted-foreground">
-                支持粘贴或拖入（≤ 4 MB）
-              </span>
-            ) : null}
+            <span
+              aria-hidden={hideAttachmentHint}
+              className={cn(
+                "text-[11.5px] text-muted-foreground transition-opacity duration-150 motion-reduce:transition-none",
+                hideAttachmentHint && "invisible pointer-events-none select-none",
+              )}
+            >
+              支持粘贴或拖入（≤ 4 MB）
+            </span>
           </div>
 
           {imageError ? (
@@ -795,7 +911,7 @@ function FeedbackComposerForm({
                     />
                     <button
                       aria-label={`移除截图 ${image.filename}`}
-                      className="absolute top-0.5 right-0.5 inline-flex size-4.5 cursor-pointer items-center justify-center rounded-full bg-black/70 text-white transition-[background-color] duration-150 hover:bg-black"
+                      className="absolute top-0.5 right-0.5 inline-flex size-4.5 cursor-pointer items-center justify-center rounded-full bg-black/70 text-white transition-[background-color] duration-150 motion-reduce:transition-none hover:bg-black"
                       onClick={() =>
                         setImages((prev) => prev.filter((entry) => entry.key !== image.key))
                       }
@@ -804,7 +920,7 @@ function FeedbackComposerForm({
                       <XIcon className="size-2.5" />
                     </button>
                   </div>
-                  <span className="max-w-14 truncate font-mono text-[10px] text-muted-foreground tabular-nums">
+                  <span className="xtwork-tabular max-w-14 truncate font-mono text-[10px] text-muted-foreground tabular-nums">
                     {formatByteSize(image.bytes)}
                   </span>
                 </div>
@@ -812,10 +928,10 @@ function FeedbackComposerForm({
             </div>
           ) : null}
 
-          {attachSession ? (
+          <CollapsibleRegion open={attachSession}>
             <section
               aria-label="会话诊断包设置"
-              className="xtwork-feedback-tray-enter space-y-2.5 rounded-xl border border-border/70 bg-muted/30 p-3 dark:bg-muted/20"
+              className="space-y-2.5 rounded-xl border border-border/70 bg-muted/30 p-3 dark:bg-muted/20"
               data-testid="feedback-diagnostic-card"
             >
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -851,36 +967,42 @@ function FeedbackComposerForm({
                   className="inline-flex shrink-0 items-center rounded-lg border border-border/70 bg-muted/50 p-0.5 dark:bg-muted/30"
                   role="radiogroup"
                 >
-                  <button
-                    aria-checked={!includeConversationText}
-                    className={cn(
-                      "cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium outline-none transition-[background-color,color] duration-150 focus-visible:ring-2 focus-visible:ring-ring",
-                      !includeConversationText
-                        ? "bg-card text-foreground shadow-2xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    data-testid="feedback-privacy-logs-only"
-                    onClick={() => setIncludeConversationText(false)}
-                    role="radio"
-                    type="button"
-                  >
-                    仅日志
-                  </button>
-                  <button
-                    aria-checked={includeConversationText}
-                    className={cn(
-                      "cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium outline-none transition-[background-color,color] duration-150 focus-visible:ring-2 focus-visible:ring-ring",
-                      includeConversationText
-                        ? "bg-card text-foreground shadow-2xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    data-testid="feedback-privacy-full"
-                    onClick={() => setIncludeConversationText(true)}
-                    role="radio"
-                    type="button"
-                  >
-                    含脱敏对话
-                  </button>
+                  {PRIVACY_MODE_OPTIONS.map((includeFull, index) => {
+                    const selected = includeConversationText === includeFull;
+                    return (
+                      <button
+                        aria-checked={selected}
+                        className={cn(
+                          "cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium outline-none transition-[background-color,color] duration-150 motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
+                          selected
+                            ? "bg-card text-foreground shadow-2xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                        data-testid={
+                          includeFull ? "feedback-privacy-full" : "feedback-privacy-logs-only"
+                        }
+                        key={includeFull ? "full" : "logs"}
+                        onClick={() => setIncludeConversationText(includeFull)}
+                        onKeyDown={(event) =>
+                          handleRovingKeyDown(
+                            event,
+                            index,
+                            PRIVACY_MODE_OPTIONS.length,
+                            (nextIndex) => {
+                              const next = PRIVACY_MODE_OPTIONS[nextIndex];
+                              if (next !== undefined) setIncludeConversationText(next);
+                            },
+                            "horizontal",
+                          )
+                        }
+                        role="radio"
+                        tabIndex={selected ? 0 : -1}
+                        type="button"
+                      >
+                        {includeFull ? "含脱敏对话" : "仅日志"}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -906,14 +1028,14 @@ function FeedbackComposerForm({
                 ) : null}
               </div>
 
-              {previewOpen && selectedThreadId ? (
+              <CollapsibleRegion open={previewOpen && Boolean(selectedThreadId)}>
                 <div
                   className="space-y-2 rounded-lg border border-border/70 bg-card p-2.5"
                   data-testid="feedback-diagnostic-preview-panel"
                 >
                   {previewLoading ? (
                     <div className="flex items-center gap-2 py-1 text-xs text-muted-foreground">
-                      <Loader2Icon className="size-3.5 animate-spin" />
+                      <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                       正在扫描并脱敏诊断包...
                     </div>
                   ) : previewError ? (
@@ -931,19 +1053,19 @@ function FeedbackComposerForm({
                     <div className="space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span
-                          className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/[0.08] px-2 py-0.5 text-[11px] font-medium text-emerald-800 dark:border-emerald-400/25 dark:bg-emerald-400/[0.1] dark:text-emerald-200"
+                          className="xtwork-tabular inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/[0.08] px-2 py-0.5 text-[11px] font-medium text-emerald-800 tabular-nums dark:border-emerald-400/25 dark:bg-emerald-400/[0.1] dark:text-emerald-200"
                           data-testid="feedback-redacted-badge"
                         >
                           <ShieldCheckIcon className="size-3 text-emerald-600 dark:text-emerald-400" />
                           已自动脱敏 {diagnosticPreview.redactedCount} 处敏感信息，
                           {DIAGNOSTIC_RETENTION_DAYS} 天后自动销毁
                         </span>
-                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        <span className="xtwork-tabular font-mono text-[11px] text-muted-foreground tabular-nums">
                           {formatByteSize(diagnosticPreview.totalBytes)}
                         </span>
                       </div>
 
-                      <p className="text-[11px] text-muted-foreground tabular-nums">
+                      <p className="xtwork-tabular text-[11px] text-muted-foreground tabular-nums">
                         {diagnosticPreview.messageCount} 条消息 · {diagnosticPreview.turnItemCount}{" "}
                         条工具记录 · {diagnosticPreview.logLineCount} 行日志
                         {diagnosticPreview.model ? ` · ${diagnosticPreview.model}` : ""}
@@ -969,7 +1091,7 @@ function FeedbackComposerForm({
                                   <FileTextIcon className="size-3 shrink-0 text-muted-foreground" />
                                   <span className="truncate">{file.name}</span>
                                 </span>
-                                <span className="flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                                <span className="xtwork-tabular flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums">
                                   {formatByteSize(file.bytes)}
                                   {expanded ? (
                                     <ChevronUpIcon className="size-3" />
@@ -978,11 +1100,11 @@ function FeedbackComposerForm({
                                   )}
                                 </span>
                               </button>
-                              {expanded ? (
+                              <CollapsibleRegion open={expanded}>
                                 <pre className="xtwork-feedback-scroll max-h-32 overflow-auto border-t border-border/50 bg-muted/35 p-2 font-mono text-[11px] leading-relaxed text-foreground/85">
                                   {file.preview}
                                 </pre>
-                              ) : null}
+                              </CollapsibleRegion>
                             </div>
                           );
                         })}
@@ -990,8 +1112,26 @@ function FeedbackComposerForm({
                     </div>
                   ) : null}
                 </div>
-              ) : null}
+              </CollapsibleRegion>
             </section>
+          </CollapsibleRegion>
+
+          {confirmDiscard ? (
+            <div
+              className="xtwork-panel-enter-top flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-400/[0.1] dark:text-amber-100"
+              data-testid="feedback-composer-discard-confirm"
+              role="alert"
+            >
+              <span>有未提交的草稿或图片，确定放弃并关闭吗？（再按一次 Esc 确认）</span>
+              <div className="flex items-center gap-1.5">
+                <Button onClick={onClearConfirmDiscard} size="xs" variant="outline">
+                  继续编辑
+                </Button>
+                <Button onClick={onForceClose} size="xs" variant="destructive">
+                  放弃并关闭
+                </Button>
+              </div>
+            </div>
           ) : null}
 
           {showGithubFallback ? (
@@ -1032,16 +1172,16 @@ function FeedbackComposerForm({
 
         <div className="flex items-center gap-2">
           <button
-            className="xtwork-feedback-press inline-flex h-8 cursor-pointer items-center justify-center rounded-xl border border-border/80 bg-card px-4 text-xs font-medium text-foreground shadow-2xs transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-50"
+            className="xtwork-feedback-press inline-flex h-8 cursor-pointer items-center justify-center rounded-xl border border-border/80 bg-card px-4 text-xs font-medium text-foreground shadow-2xs transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-50"
             disabled={submitting}
-            onClick={onClose}
+            onClick={onRequestClose}
             type="button"
           >
             取消
           </button>
           <button
             className={cn(
-              "xtwork-feedback-press inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-medium transition-[transform,background-color,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "xtwork-feedback-press inline-flex h-8 min-w-[4.5rem] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-medium transition-[transform,background-color,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
               canSubmit
                 ? "bg-foreground text-background shadow-2xs hover:bg-foreground/90"
                 : "cursor-not-allowed bg-foreground/35 text-background/85 dark:bg-muted dark:text-muted-foreground",
@@ -1053,7 +1193,7 @@ function FeedbackComposerForm({
           >
             {submitting ? (
               <>
-                <Loader2Icon className="size-3.5 animate-spin" />
+                <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                 提交中
               </>
             ) : (
@@ -1082,9 +1222,49 @@ export function FeedbackComposerDialog({
   onOpenFeedbackBoard,
 }: FeedbackComposerDialogProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const dirtyRef = useRef(false);
+  const submittingRef = useRef(false);
+
+  const handleForceClose = () => {
+    dirtyRef.current = false;
+    setConfirmDiscard(false);
+    onOpenChange(false);
+  };
+
+  const handleRequestClose = () => {
+    if (submittingRef.current) return;
+    if (!dirtyRef.current) {
+      handleForceClose();
+      return;
+    }
+    setConfirmDiscard(true);
+  };
+
+  const handleDialogOpenChange = (
+    nextOpen: boolean,
+    eventDetails?: { readonly reason?: string },
+  ) => {
+    if (nextOpen) {
+      setConfirmDiscard(false);
+      onOpenChange(true);
+      return;
+    }
+    if (submittingRef.current) return;
+    if (!dirtyRef.current) {
+      setConfirmDiscard(false);
+      onOpenChange(false);
+      return;
+    }
+    if (confirmDiscard && eventDetails?.reason === "escape-key") {
+      handleForceClose();
+      return;
+    }
+    setConfirmDiscard(true);
+  };
 
   return (
-    <Dialog onOpenChange={onOpenChange} open={open}>
+    <Dialog onOpenChange={handleDialogOpenChange} open={open}>
       <DialogPopup
         className="max-w-[540px]"
         data-testid="feedback-composer-dialog"
@@ -1092,16 +1272,21 @@ export function FeedbackComposerDialog({
       >
         {open ? (
           <FeedbackComposerForm
+            confirmDiscard={confirmDiscard}
+            dirtyRef={dirtyRef}
             identity={identity}
             isOffline={isOffline}
             key={launch.key}
             launch={launch}
-            onClose={() => onOpenChange(false)}
+            onClearConfirmDiscard={() => setConfirmDiscard(false)}
+            onForceClose={handleForceClose}
+            onRequestClose={handleRequestClose}
             {...(onDraftDeleted ? { onDraftDeleted } : {})}
             {...(onOpenFeedbackBoard ? { onOpenFeedbackBoard } : {})}
             onSubmitted={onSubmitted}
             recentThreads={recentThreads}
             repository={repository}
+            submittingRef={submittingRef}
             textareaRef={textareaRef}
           />
         ) : null}

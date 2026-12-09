@@ -1,9 +1,11 @@
+@import "../xtwork/xtworkMotion.css";
+
 .xtwork-feedback-root {
-  --xtwork-feedback-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --xtwork-feedback-ease-out: var(--xtwork-ease-out);
 }
 
 .xtwork-feedback-press {
-  transition: transform 150ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: transform var(--xtwork-dur-press) var(--xtwork-ease-out);
 }
 
 .xtwork-feedback-press:active:not(:disabled):not([aria-disabled="true"]) {
@@ -12,9 +14,9 @@
 
 .xtwork-feedback-card {
   transition:
-    transform 180ms cubic-bezier(0.23, 1, 0.32, 1),
-    border-color 180ms ease,
-    box-shadow 180ms ease;
+    transform 180ms var(--xtwork-ease-out),
+    border-color 180ms var(--xtwork-ease-out),
+    box-shadow 180ms var(--xtwork-ease-out);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -23,7 +25,7 @@
   }
 }
 
-.xtwork-feedback-card:active {
+.xtwork-feedback-card:active:not(:has(button:active, a:active)) {
   transform: scale(0.992);
 }
 
@@ -59,11 +61,11 @@
 }
 
 .xtwork-signoff-stamp[data-just-signed="true"] {
-  animation: xtwork-feedback-stamp-reveal 380ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  animation: xtwork-feedback-stamp-reveal 380ms var(--xtwork-ease-out) both;
 }
 
 .xtwork-feedback-tray-enter {
-  animation: xtwork-feedback-tray-in 180ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  animation: xtwork-feedback-tray-in 180ms var(--xtwork-ease-out) both;
 }
 
 .xtwork-feedback-scroll {
@@ -92,7 +94,8 @@
   }
 
   .xtwork-feedback-press:active:not(:disabled):not([aria-disabled="true"]),
-  .xtwork-feedback-card:active {
+  .xtwork-feedback-card:active,
+  .xtwork-feedback-card:active:not(:has(button:active, a:active)) {
     transform: none;
   }
 

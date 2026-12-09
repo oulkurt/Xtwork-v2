@@ -942,3 +942,292 @@ it("splits single-input composer content cleanly into title and body across sing
   expect(splitOversized.title.endsWith("…")).toBe(true);
   expect(splitOversized.body).toBe(veryLongFirstLine);
 });
+
+it("protects dirty composer drafts against accidental Escape dismissal", async () => {
+  const bootstrap = makeBootstrap();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const { pathname } = parseFeedbackPath(input);
+      if (pathname === "bootstrap") return jsonResponse(bootstrap);
+      if (pathname === "board") return jsonResponse(bootstrap.board);
+      return jsonResponse({ error: "not found" }, 404);
+    }),
+  );
+
+  await page.viewport(1440, 960);
+  await using _screen = await render(<XtworkFeedbackBoard />, { router: "/settings/feedback" });
+
+  await expect.element(page.getByTestId("feedback-compose-btn")).toBeVisible();
+  await page.getByTestId("feedback-compose-btn").click();
+  await expect.element(page.getByTestId("feedback-composer-dialog")).toBeVisible();
+
+  await page.getByTestId("feedback-content-input").fill("尚未保存的意见草稿");
+  await userEvent.keyboard("{Escape}");
+
+  await expect.element(page.getByTestId("feedback-composer-discard-confirm")).toBeVisible();
+  await expect.element(page.getByTestId("feedback-composer-dialog")).toBeVisible();
+
+  await page
+    .getByTestId("feedback-composer-discard-confirm")
+    .getByRole("button", { name: "继续编辑" })
+    .click();
+  await expect.element(page.getByTestId("feedback-composer-discard-confirm")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("feedback-content-input")).toHaveValue("尚未保存的意见草稿");
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("feedback-composer-discard-confirm")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("feedback-composer-dialog")).not.toBeInTheDocument();
+});
+
+it("guards detail replies against IME composition, error-empty overlap, draft clobbering, and accidental Escape", async () => {
+  const sampleItem = { ...SAMPLE_ITEMS[0]!, replyCount: 0 };
+  const bootstrap = makeBootstrap({
+    board: makeBoard({ items: [sampleItem, ...SAMPLE_ITEMS.slice(1)] }),
+  });
+  let detailCalls = 0;
+  let replyRequests = 0;
+  let resolveReply: ((value: Response) => void) | null = null;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const { pathname } = parseFeedbackPath(input);
+      if (pathname === "bootstrap") {
+        return jsonResponse(bootstrap);
+      }
+      if (pathname === `items/${sampleItem.number}`) {
+        detailCalls += 1;
+        if (detailCalls === 1) {
+          return jsonResponse({ error: "HTTP 502 Bad Gateway" }, 502);
+        }
+        return jsonResponse({ item: { ...sampleItem, replyCount: 0, replies: [] } });
+      }
+      if (method === "POST" && pathname === "reply") {
+        replyRequests += 1;
+        return await new Promise<Response>((resolve) => {
+          resolveReply = resolve;
+        });
+      }
+      return jsonResponse({ error: `Unexpected request: ${method} ${pathname}` }, 404);
+    }),
+  );
+
+  await page.viewport(1440, 960);
+  await using _screen = await render(<XtworkFeedbackBoard />, { router: "/settings/feedback" });
+  await expect.element(page.getByTestId(`feedback-card-${sampleItem.number}`)).toBeVisible();
+  await page.getByTestId(`feedback-card-${sampleItem.number}`).click();
+
+  await expect.element(page.getByTestId("feedback-detail-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("feedback-detail-dialog").getByRole("alert")).toBeVisible();
+  await expect
+    .element(page.getByText("还没有回复，欢迎补充更多复现细节或使用体验。"))
+    .not.toBeInTheDocument();
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("feedback-detail-dialog")).not.toBeInTheDocument();
+
+  await page.getByTestId(`feedback-card-${sampleItem.number}`).click();
+  await expect.element(page.getByTestId("feedback-detail-dialog")).toBeVisible();
+  await expect.element(page.getByText("还没有回复，欢迎补充更多复现细节或使用体验。")).toBeVisible();
+
+  const replyBox = page.getByLabelText("回复内容");
+  await replyBox.fill("第一段回复");
+  const textareaEl = replyBox.element() as HTMLTextAreaElement;
+  textareaEl.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "Enter",
+      metaKey: true,
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  expect(replyRequests).toBe(0);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("feedback-reply-discard-confirm")).toBeVisible();
+  await page
+    .getByTestId("feedback-reply-discard-confirm")
+    .getByRole("button", { name: "继续编辑" })
+    .click();
+  await expect.element(page.getByTestId("feedback-reply-discard-confirm")).not.toBeInTheDocument();
+
+  await page.getByTestId("feedback-reply-submit").click();
+  await expect.poll(() => replyRequests).toBe(1);
+  await replyBox.fill("第一段回复（继续补充中）");
+
+  const nextReply: FeedbackReply = {
+    id: "rep-5001",
+    body: "第一段回复",
+    createdAt: "2026-12-02T10:15:00.000Z",
+    isMaintainer: false,
+    authorName: "Richard Lin",
+  };
+  const updatedItem = { ...sampleItem, replyCount: 1, replies: [nextReply] };
+  resolveReply?.(jsonResponse({ item: updatedItem, reply: nextReply }));
+
+  await expect.element(page.getByText("回复（1）")).toBeVisible();
+  await expect.element(replyBox).toHaveValue("第一段回复（继续补充中）");
+});
+
+it("supports roving tabindex across tabs and arrow navigation inside the screenshot lightbox", async () => {
+  const imageOne =
+    "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><rect width='40' height='40' fill='%2310b981'/></svg>";
+  const imageTwo =
+    "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><rect width='40' height='40' fill='%233b82f6'/></svg>";
+  const multiImageItem: FeedbackItem = {
+    ...SAMPLE_ITEMS[0]!,
+    images: [imageOne, imageTwo],
+  };
+  const bootstrap = makeBootstrap({
+    board: makeBoard({ items: [multiImageItem, ...SAMPLE_ITEMS.slice(1)] }),
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const { pathname } = parseFeedbackPath(input);
+      if (pathname === "bootstrap") return jsonResponse(bootstrap);
+      if (pathname === `items/${multiImageItem.number}`) {
+        return jsonResponse({ item: { ...multiImageItem, replies: [] } });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    }),
+  );
+
+  await page.viewport(1440, 960);
+  await using _screen = await render(<XtworkFeedbackBoard />, { router: "/settings/feedback" });
+
+  const allTab = page.getByTestId("feedback-filter-all");
+  await expect.element(allTab).toBeVisible();
+  (allTab.element() as HTMLElement).focus();
+  await userEvent.keyboard("{ArrowRight}");
+  await expect.element(page.getByTestId("feedback-filter-bug")).toHaveAttribute("aria-selected", "true");
+  await expect.element(page.getByTestId("feedback-filter-bug")).toHaveFocus();
+
+  await page.getByTestId("feedback-filter-all").click();
+  const rangeAll = page.getByTestId("feedback-range-all");
+  (rangeAll.element() as HTMLElement).focus();
+  await userEvent.keyboard("{ArrowRight}");
+  await expect.element(page.getByTestId("feedback-range-week")).toHaveAttribute("aria-selected", "true");
+  await expect.element(page.getByTestId("feedback-range-week")).toHaveFocus();
+
+  await page.getByLabelText("查看截图 1").click();
+  const lightbox = page.getByTestId("feedback-image-lightbox");
+  await expect.element(lightbox).toBeVisible();
+  await expect.element(lightbox.getByAltText("反馈截图 1")).toBeVisible();
+
+  await userEvent.keyboard("{ArrowRight}");
+  await expect.element(lightbox.getByAltText("反馈截图 2")).toBeVisible();
+
+  await userEvent.keyboard("{ArrowLeft}");
+  await expect.element(lightbox.getByAltText("反馈截图 1")).toBeVisible();
+});
+
+it("tracks concurrent card signoffs independently, sorts items, and translates HTTP 500 board errors", async () => {
+  const itemA: FeedbackItem = {
+    ...SAMPLE_ITEMS[0]!,
+    number: 201,
+    title: "已完成待签收意见 A",
+    status: "resolved",
+    resolvedVersion: "v1.0.21",
+    resolvedAt: "2026-12-01T08:00:00.000Z",
+    isMine: true,
+    replyCount: 3,
+    createdAt: "2026-11-28T08:00:00.000Z",
+    updatedAt: "2026-12-01T08:00:00.000Z",
+  };
+  const itemB: FeedbackItem = {
+    ...SAMPLE_ITEMS[0]!,
+    number: 202,
+    title: "已完成待签收意见 B",
+    status: "resolved",
+    resolvedVersion: "v1.0.21",
+    resolvedAt: "2026-12-02T09:00:00.000Z",
+    isMine: true,
+    replyCount: 15,
+    createdAt: "2026-12-02T09:00:00.000Z",
+    updatedAt: "2026-12-02T09:00:00.000Z",
+  };
+  const resolvers = new Map<number, (res: Response) => void>();
+  let failBootstrapOnce = false;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const { pathname } = parseFeedbackPath(input);
+      if (method === "GET" && pathname === "bootstrap") {
+        if (failBootstrapOnce) {
+          return jsonResponse({}, 500);
+        }
+        return jsonResponse(makeBootstrap({ board: makeBoard({ items: [itemA, itemB] }) }));
+      }
+      if (method === "POST" && pathname === "signoff") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { number?: number };
+        const num = Number(body.number);
+        return await new Promise<Response>((resolve) => {
+          resolvers.set(num, resolve);
+        });
+      }
+      return jsonResponse({ error: `Unexpected request: ${method} ${pathname}` }, 404);
+    }),
+  );
+
+  await page.viewport(1440, 960);
+  {
+    await using _screen = await render(<XtworkFeedbackBoard />, { router: "/settings/feedback" });
+
+    await expect.element(page.getByTestId("feedback-signoff-btn-201")).toBeVisible();
+    await expect.element(page.getByTestId("feedback-signoff-btn-202")).toBeVisible();
+
+    await page.getByTestId("feedback-signoff-btn-201").click();
+    await page.getByTestId("feedback-signoff-btn-202").click();
+
+    await expect.element(page.getByTestId("feedback-signoff-btn-201")).toBeDisabled();
+    await expect.element(page.getByTestId("feedback-signoff-btn-202")).toBeDisabled();
+
+    const signoffB = {
+      signedBy: "Richard Lin",
+      signedAt: "2026-12-02T10:30:00.000Z",
+      version: "v1.0.21",
+      ticketNumber: 202,
+    };
+    resolvers.get(202)?.(
+      jsonResponse({
+        signoff: signoffB,
+        item: { ...itemB, signoff: signoffB },
+      }),
+    );
+
+    await expect.element(page.getByTestId("feedback-signoff-stamp-202")).toBeVisible();
+    await expect.element(page.getByTestId("feedback-signoff-btn-201")).toBeDisabled();
+
+    const signoffA = {
+      signedBy: "Richard Lin",
+      signedAt: "2026-12-02T10:31:00.000Z",
+      version: "v1.0.21",
+      ticketNumber: 201,
+    };
+    resolvers.get(201)?.(
+      jsonResponse({
+        signoff: signoffA,
+        item: { ...itemA, signoff: signoffA },
+      }),
+    );
+
+    await expect.element(page.getByTestId("feedback-signoff-stamp-201")).toBeVisible();
+
+    await page.getByTestId("feedback-sort-select").click();
+    await page.getByRole("option", { name: "回复最多" }).click();
+    await expect.element(page.getByTestId("feedback-sort-select")).toHaveTextContent("回复最多");
+  }
+
+  failBootstrapOnce = true;
+  await using _errorScreen = await render(<XtworkFeedbackBoard />, { router: "/settings/feedback" });
+  await expect.element(page.getByTestId("feedback-board-error")).toBeVisible();
+  await expect.element(page.getByText("服务暂时不可用，请稍后重试。")).toBeVisible();
+});
