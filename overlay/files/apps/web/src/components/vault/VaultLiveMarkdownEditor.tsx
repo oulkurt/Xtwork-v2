@@ -20,6 +20,9 @@ import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { toastManager } from "../ui/toast";
+import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   Compartment,
   EditorSelection,
@@ -276,7 +279,10 @@ export const VaultLiveMarkdownEditor = forwardRef<
                   .catch((error) => {
                     toastManager.add({
                       type: "error",
-                      title: error instanceof Error ? error.message : "粘贴图片失败",
+                      title: formatXtworkError(error, {
+                        fallback: "粘贴图片失败",
+                        draftPreserved: true,
+                      }),
                     });
                   });
                 return true;
@@ -380,6 +386,8 @@ export const VaultLiveMarkdownEditor = forwardRef<
         event.preventDefault();
         onSaveRef.current?.();
       } else if (event.key === "Escape" && findOpen) {
+        event.preventDefault();
+        event.stopPropagation();
         setFindOpen(false);
         viewRef.current?.focus();
       }
@@ -459,23 +467,47 @@ export const VaultLiveMarkdownEditor = forwardRef<
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-muted/20 px-4 py-1.5 text-xs">
-        <div className="flex items-center gap-1">
+        <div role="tablist" aria-label="编辑模式" className="flex items-center gap-1">
           <Button
             type="button"
+            role="tab"
+            aria-selected={editMode === "live"}
+            tabIndex={editMode === "live" ? 0 : -1}
             variant={editMode === "live" ? "secondary" : "ghost"}
             size="xs"
             data-testid="vault-mode-live-btn"
             onClick={() => setEditMode("live")}
+            onKeyDown={(event) =>
+              handleRovingKeyDown(
+                event,
+                editMode === "live" ? 0 : 1,
+                2,
+                (index) => setEditMode(index === 0 ? "live" : "source"),
+                "horizontal",
+              )
+            }
           >
             <EyeIcon className="mr-1 size-3" />
             实时预览
           </Button>
           <Button
             type="button"
+            role="tab"
+            aria-selected={editMode === "source"}
+            tabIndex={editMode === "source" ? 0 : -1}
             variant={editMode === "source" ? "secondary" : "ghost"}
             size="xs"
             data-testid="vault-mode-source-btn"
             onClick={() => setEditMode("source")}
+            onKeyDown={(event) =>
+              handleRovingKeyDown(
+                event,
+                editMode === "live" ? 0 : 1,
+                2,
+                (index) => setEditMode(index === 0 ? "live" : "source"),
+                "horizontal",
+              )
+            }
           >
             <Code2Icon className="mr-1 size-3" />
             源码模式
@@ -503,6 +535,7 @@ export const VaultLiveMarkdownEditor = forwardRef<
             variant="ghost"
             size="xs"
             data-testid="vault-find-toggle-btn"
+            aria-expanded={findOpen}
             onClick={() => {
               if (findOpen) {
                 setFindOpen(false);
@@ -518,113 +551,116 @@ export const VaultLiveMarkdownEditor = forwardRef<
         </div>
       </div>
 
-      {findOpen ? (
-        <div
-          data-testid="vault-find-bar"
-          className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-muted/30 px-4 py-1.5 text-xs"
-        >
-          <Input
-            ref={findInputRef}
-            autoFocus
-            value={findQuery}
-            onChange={(event) => setFindQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                jumpToMatch(event.shiftKey ? -1 : 1);
-              } else if (event.key === "Escape") {
-                event.preventDefault();
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {findOpen ? (
+          <div
+            data-testid="vault-find-bar"
+            className="xtwork-panel-enter-top absolute top-2 right-4 z-20 flex max-w-[calc(100%-2rem)] flex-wrap items-center gap-1.5 rounded-lg border border-border bg-popover/95 px-2.5 py-1.5 text-xs shadow-lg backdrop-blur-sm"
+          >
+            <Input
+              ref={findInputRef}
+              autoFocus
+              value={findQuery}
+              onChange={(event) => setFindQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  jumpToMatch(event.shiftKey ? -1 : 1);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setFindOpen(false);
+                  viewRef.current?.focus();
+                }
+              }}
+              placeholder="在当前笔记中查找…"
+              className="h-7 max-w-48 text-xs"
+            />
+            <Button
+              type="button"
+              variant={findCaseSensitive ? "secondary" : "ghost"}
+              size="xs"
+              aria-label="区分大小写"
+              aria-pressed={findCaseSensitive}
+              onClick={() => setFindCaseSensitive((flag) => !flag)}
+            >
+              Aa
+            </Button>
+            <Button
+              type="button"
+              variant={findRegex ? "secondary" : "ghost"}
+              size="xs"
+              aria-label="正则表达式"
+              aria-pressed={findRegex}
+              onClick={() => setFindRegex((flag) => !flag)}
+            >
+              .*
+            </Button>
+            <span className="xtwork-tabular min-w-14 text-center text-muted-foreground">
+              {findQuery
+                ? matchCount > 0
+                  ? `${clampedFindIndex + 1} / ${matchCount}`
+                  : "0 处匹配"
+                : ""}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              disabled={matchCount === 0}
+              onClick={() => jumpToMatch(-1)}
+              aria-label="上一处匹配"
+            >
+              <ChevronUpIcon className="size-3.5" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              disabled={matchCount === 0}
+              onClick={() => jumpToMatch(1)}
+              aria-label="下一处匹配"
+            >
+              <ChevronDownIcon className="size-3.5" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={() => {
                 setFindOpen(false);
+                setFindQuery("");
                 viewRef.current?.focus();
-              }
-            }}
-            placeholder="在当前笔记中查找…"
-            className="h-7 max-w-xs text-xs"
-          />
-          <Button
-            type="button"
-            variant={findCaseSensitive ? "secondary" : "ghost"}
-            size="xs"
-            aria-label="区分大小写"
-            aria-pressed={findCaseSensitive}
-            onClick={() => setFindCaseSensitive((flag) => !flag)}
-          >
-            Aa
-          </Button>
-          <Button
-            type="button"
-            variant={findRegex ? "secondary" : "ghost"}
-            size="xs"
-            aria-label="正则表达式"
-            aria-pressed={findRegex}
-            onClick={() => setFindRegex((flag) => !flag)}
-          >
-            .*
-          </Button>
-          <span className="min-w-14 text-center tabular-nums text-muted-foreground">
-            {findQuery
-              ? matchCount > 0
-                ? `${clampedFindIndex + 1} / ${matchCount}`
-                : "0 处匹配"
-              : ""}
-          </span>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            disabled={matchCount === 0}
-            onClick={() => jumpToMatch(-1)}
-            aria-label="上一处匹配"
-          >
-            <ChevronUpIcon className="size-3.5" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            disabled={matchCount === 0}
-            onClick={() => jumpToMatch(1)}
-            aria-label="下一处匹配"
-          >
-            <ChevronDownIcon className="size-3.5" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            onClick={() => {
-              setFindOpen(false);
-              setFindQuery("");
-              viewRef.current?.focus();
-            }}
-            aria-label="关闭查找"
-          >
-            <XIcon className="size-3.5" />
-          </Button>
-        </div>
-      ) : null}
+              }}
+              aria-label="关闭查找"
+            >
+              <XIcon className="size-3.5" />
+            </Button>
+          </div>
+        ) : null}
 
-      <div
-        className="min-h-0 flex-1 overflow-y-auto px-6 py-4"
-        onMouseDown={(event) => {
-          if (event.target === event.currentTarget) {
-            const view = viewRef.current;
-            if (view) {
-              event.preventDefault();
-              view.dispatch({
-                selection: EditorSelection.cursor(view.state.doc.length),
-                effects: setVaultFocusedEffect.of(true),
-              });
-              view.focus();
-            }
-          }
-        }}
-      >
         <div
-          ref={hostRef}
-          data-testid="vault-cm6-host"
-          className={cn("mx-auto w-full max-w-3xl")}
-        />
+          className="min-h-0 flex-1 overflow-y-auto px-6 py-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              const view = viewRef.current;
+              if (view) {
+                event.preventDefault();
+                view.dispatch({
+                  selection: EditorSelection.cursor(view.state.doc.length),
+                  effects: setVaultFocusedEffect.of(true),
+                });
+                view.focus();
+              }
+            }
+          }}
+        >
+          <div
+            ref={hostRef}
+            data-testid="vault-cm6-host"
+            className={cn("mx-auto w-full max-w-3xl")}
+          />
+        </div>
       </div>
     </div>
   );

@@ -26,10 +26,25 @@ import {
   type DragEvent as ReactDragEvent,
 } from "react";
 import { cn } from "../../lib/utils";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { Skeleton } from "../ui/skeleton";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
+import { formatMiddleTruncatePath } from "../xtwork/formatMiddleTruncatePath";
+import { runWithMinDuration, useDelayedBusy } from "../xtwork/useDelayedBusy";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   authorizeVaultCandidate,
   createUntitledVaultFile,
@@ -82,6 +97,7 @@ export function VaultView() {
   const [candidates, setCandidates] = useState<VaultCandidate[]>([]);
   const [entries, setEntries] = useState<VaultTreeEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
@@ -93,14 +109,22 @@ export function VaultView() {
   const [creatingFolderParent, setCreatingFolderParent] = useState<string | null>(null);
   const [newFolderName, setNewFolderName] = useState("");
   const [pendingDeletePath, setPendingDeletePath] = useState<string | null>(null);
+  const [deletingFile, setDeletingFile] = useState(false);
+  const [creatingNote, setCreatingNote] = useState(false);
+  const [refreshingTree, setRefreshingTree] = useState(false);
+  const [confirmConflictReload, setConfirmConflictReload] = useState(false);
   const [dropFolderPath, setDropFolderPath] = useState<string | null>(null);
 
+  const workspaceRef = useRef<HTMLElement>(null);
   const editorRef = useRef<VaultLiveMarkdownEditorHandle>(null);
   const focusSeqRef = useRef(0);
   const openSeqRef = useRef(0);
   const renamingRef = useRef(false);
+  const skipNextRenameBlurRef = useRef(false);
+  const creatingNoteRef = useRef(false);
   const controllerRef = useRef<VaultDocumentController | null>(null);
   controllerRef.current = controller;
+  const showLoadingSkeleton = useDelayedBusy(loading, { delayMs: 300, minVisibleMs: 500 });
 
   const subscribeController = useCallback(
     (onStoreChange: () => void) => (controller ? controller.subscribe(onStoreChange) : () => {}),
@@ -118,6 +142,7 @@ export function VaultView() {
 
   const activeNote = docSnapshot?.base ?? null;
   const draftContent = docSnapshot?.draft ?? "";
+  const isDirtyNote = Boolean(docSnapshot && docSnapshot.draft !== docSnapshot.base.content);
   const saveState: "saved" | "saving" | "conflict" | "error" = docSnapshot?.conflict
     ? "conflict"
     : docSnapshot?.saving
@@ -125,6 +150,12 @@ export function VaultView() {
       : docSnapshot?.error
         ? "error"
         : "saved";
+
+  useEffect(() => {
+    if (saveState !== "conflict") {
+      setConfirmConflictReload(false);
+    }
+  }, [saveState, selectedEntry?.relativePath]);
 
   const flushController = useCallback(async (target: VaultDocumentController | null) => {
     if (!target || !target.isDirty()) return;
@@ -142,14 +173,31 @@ export function VaultView() {
     });
   }, []);
 
-  const refreshTree = useCallback(async () => {
+  const refreshTree = useCallback(async (interactive = false) => {
+    if (interactive) {
+      setRefreshingTree(true);
+    }
     try {
-      const nextEntries = await listVaultFiles();
+      const nextEntries = interactive
+        ? await runWithMinDuration(() => listVaultFiles(), 450)
+        : await listVaultFiles();
       setEntries((current) => (hasSameVaultTreeEntries(current, nextEntries) ? current : nextEntries));
-    } catch {}
+    } catch (error) {
+      if (interactive) {
+        toastManager.add({
+          type: "error",
+          title: formatXtworkError(error, { fallback: "刷新文件树失败", draftPreserved: true }),
+        });
+      }
+    } finally {
+      if (interactive) {
+        setRefreshingTree(false);
+      }
+    }
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
+    setLoadError(null);
     setLoading(true);
     try {
       const [configRes, nextCandidates] = await Promise.all([
@@ -167,10 +215,19 @@ export function VaultView() {
         controllerRef.current = null;
         setController(null);
       }
-    } catch {
-      toastManager.add({ type: "error", title: "加载 Vault 配置失败" });
+    } catch (error) {
+      const message = formatXtworkError(error, { fallback: "加载 Vault 配置失败" });
+      setLoadError(message);
+      toastManager.add({ type: "error", title: message });
     } finally {
       setLoading(false);
+    }
+  }, []);
+
+  const collapseNarrowSidebar = useCallback(() => {
+    const width = workspaceRef.current?.clientWidth ?? 0;
+    if (width > 0 && width < 680) {
+      setSidebarOpen(false);
     }
   }, []);
 
@@ -196,6 +253,7 @@ export function VaultView() {
         setSelectedEntry(entry);
         controllerRef.current = null;
         setController(null);
+        collapseNarrowSidebar();
         return;
       }
       try {
@@ -203,9 +261,11 @@ export function VaultView() {
         if (openSeqRef.current !== seq) return;
         const nextController = new VaultDocumentController(note);
         setSelectedEntry(entry);
+        setConfirmConflictReload(false);
         controllerRef.current = nextController;
         setController(nextController);
         setTitleInput(displayVaultFileLabel(entry.name, "markdown"));
+        collapseNarrowSidebar();
         if (options?.focusEditor) {
           window.requestAnimationFrame(() => {
             editorRef.current?.focusBody();
@@ -215,11 +275,11 @@ export function VaultView() {
         if (openSeqRef.current !== seq) return;
         toastManager.add({
           type: "error",
-          title: error instanceof Error ? error.message : "读取笔记失败",
+          title: formatXtworkError(error, { fallback: "读取笔记失败", draftPreserved: true }),
         });
       }
     },
-    [flushController, pushFocus],
+    [collapseNarrowSidebar, flushController, pushFocus],
   );
 
   useEffect(() => {
@@ -289,6 +349,7 @@ export function VaultView() {
     try {
       await flushController(controllerRef.current);
       const next = await selectDefaultVault();
+      setLoadError(null);
       setSummary(next);
       setSwitcherOpen(false);
       await refreshTree();
@@ -296,7 +357,7 @@ export function VaultView() {
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "初始化默认 Vault 失败",
+        title: formatXtworkError(error, { fallback: "初始化默认 Vault 失败", draftPreserved: true }),
       });
     }
   };
@@ -305,6 +366,7 @@ export function VaultView() {
     try {
       await flushController(controllerRef.current);
       const next = await authorizeVaultCandidate({ rootPath: candidate.path });
+      setLoadError(null);
       setSummary(next);
       setSwitcherOpen(false);
       setSelectedEntry(null);
@@ -315,7 +377,7 @@ export function VaultView() {
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "切换 Vault 失败",
+        title: formatXtworkError(error, { fallback: "切换 Vault 失败", draftPreserved: true }),
       });
     }
   };
@@ -333,6 +395,7 @@ export function VaultView() {
     try {
       await flushController(controllerRef.current);
       const next = await selectVaultFolder({ rootPath: picked });
+      setLoadError(null);
       setSummary(next);
       setSwitcherOpen(false);
       setSelectedEntry(null);
@@ -343,7 +406,7 @@ export function VaultView() {
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "授权 Vault 失败",
+        title: formatXtworkError(error, { fallback: "授权 Vault 失败", draftPreserved: true }),
       });
     }
   };
@@ -359,12 +422,15 @@ export function VaultView() {
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "更新写入权限失败",
+        title: formatXtworkError(error, { fallback: "更新写入权限失败", draftPreserved: true }),
       });
     }
   };
 
   const handleCreateNote = async (folderPath?: string) => {
+    if (creatingNoteRef.current) return;
+    creatingNoteRef.current = true;
+    setCreatingNote(true);
     try {
       const result = await createUntitledVaultFile(folderPath);
       if (!result.ok) return;
@@ -378,8 +444,11 @@ export function VaultView() {
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "新建笔记失败",
+        title: formatXtworkError(error, { fallback: "新建笔记失败", draftPreserved: true }),
       });
+    } finally {
+      creatingNoteRef.current = false;
+      setCreatingNote(false);
     }
   };
 
@@ -402,12 +471,16 @@ export function VaultView() {
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "创建文件夹失败",
+        title: formatXtworkError(error, { fallback: "创建文件夹失败", draftPreserved: true }),
       });
     }
   };
 
   const handleRenameCommit = async () => {
+    if (skipNextRenameBlurRef.current) {
+      skipNextRenameBlurRef.current = false;
+      return;
+    }
     const currentController = controllerRef.current;
     if (!currentController || !selectedEntry || renamingRef.current) return;
     const currentLabel = displayVaultFileLabel(selectedEntry.name, "markdown");
@@ -450,7 +523,7 @@ export function VaultView() {
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "重命名失败",
+        title: formatXtworkError(error, { fallback: "重命名失败", draftPreserved: true }),
       });
       if (controllerRef.current === currentController) {
         setTitleInput(currentLabel);
@@ -461,13 +534,14 @@ export function VaultView() {
   };
 
   const handleConfirmDelete = async () => {
-    if (!pendingDeletePath) return;
+    if (!pendingDeletePath || deletingFile) return;
     const targetPath = pendingDeletePath;
     const activeBase = controllerRef.current?.getSnapshot().base;
+    setDeletingFile(true);
     try {
       await deleteVaultFile({
         relativePath: targetPath,
-        expectedSha256: targetPath === activeBase?.relativePath ? activeBase.sha256 : undefined,
+        ...(targetPath === activeBase?.relativePath ? { expectedSha256: activeBase.sha256 } : {}),
       });
       if (selectedEntry?.relativePath === targetPath) {
         setSelectedEntry(null);
@@ -480,8 +554,10 @@ export function VaultView() {
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "删除失败",
+        title: formatXtworkError(error, { fallback: "删除失败", draftPreserved: true }),
       });
+    } finally {
+      setDeletingFile(false);
     }
   };
 
@@ -523,7 +599,10 @@ export function VaultView() {
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: error instanceof Error ? error.message : `导入 ${file.name} 失败`,
+          title: formatXtworkError(error, {
+            fallback: `导入 ${file.name} 失败`,
+            draftPreserved: true,
+          }),
         });
       }
     }
@@ -588,12 +667,13 @@ export function VaultView() {
                   )}
                   <span className="truncate font-medium">{folder.name}</span>
                 </button>
-                <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100">
+                <div className="flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100">
                   <button
                     type="button"
+                    disabled={creatingNote}
                     aria-label={`在 ${folder.name} 中新建笔记`}
                     onClick={() => void handleCreateNote(folder.relativePath)}
-                    className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                    className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:opacity-100 disabled:opacity-50"
                   >
                     <FilePlus2Icon className="size-3" />
                   </button>
@@ -604,7 +684,7 @@ export function VaultView() {
                       setCreatingFolderParent(folder.relativePath);
                       setNewFolderName("");
                     }}
-                    className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                    className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:opacity-100"
                   >
                     <FolderPlusIcon className="size-3" />
                   </button>
@@ -652,7 +732,7 @@ export function VaultView() {
                 type="button"
                 aria-label={`删除 ${label}`}
                 onClick={() => setPendingDeletePath(file.relativePath)}
-                className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-destructive group-hover:opacity-100"
+                className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-destructive focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
               >
                 <Trash2Icon className="size-3" />
               </button>
@@ -665,9 +745,75 @@ export function VaultView() {
 
   if (loading) {
     return (
-      <div className="flex h-full min-h-[480px] items-center justify-center text-sm text-muted-foreground">
-        正在加载 Obsidian 笔记库…
-      </div>
+      <section
+        data-testid="vault-workspace-loading"
+        className="flex h-full min-h-[520px] flex-col overflow-hidden bg-background text-foreground"
+      >
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="ghost" size="icon-sm" disabled aria-label="展开文件树">
+              <PanelLeftOpenIcon className="size-4" />
+            </Button>
+            <Skeleton shape="pill" className="h-8 w-36" />
+          </div>
+          <div className="flex items-center gap-3">
+            <Skeleton shape="pill" className="h-5 w-24" />
+            <Button type="button" variant="ghost" size="icon-sm" disabled aria-label="刷新文件树">
+              <RefreshCwIcon className="size-3.5" />
+            </Button>
+          </div>
+        </div>
+        {showLoadingSkeleton ? (
+          <div
+            data-testid="vault-loading-skeleton"
+            className="xtwork-panel-enter-fade flex min-h-0 flex-1 overflow-hidden"
+            aria-busy="true"
+          >
+            <div className="hidden w-64 shrink-0 flex-col gap-2 border-r border-border bg-muted/15 p-3 sm:flex">
+              <Skeleton className="h-8 w-full" />
+              <div className="flex gap-1.5">
+                <Skeleton className="h-7 flex-1" />
+                <Skeleton className="h-7 flex-1" />
+              </div>
+              <div className="mt-2 space-y-2">
+                <Skeleton className="h-5 w-4/5" />
+                <Skeleton className="h-5 w-3/5" />
+                <Skeleton className="h-5 w-5/6" />
+                <Skeleton className="h-5 w-2/3" />
+              </div>
+            </div>
+            <div className="flex flex-1 flex-col gap-4 p-6">
+              <Skeleton className="h-8 w-56" />
+              <Skeleton className="h-4 w-full max-w-xl" />
+              <Skeleton className="h-4 w-4/5 max-w-lg" />
+              <Skeleton shape="card" className="h-36 w-full max-w-xl" />
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1" aria-busy="true" />
+        )}
+      </section>
+    );
+  }
+
+  if (loadError && !summary) {
+    return (
+      <section
+        data-testid="vault-load-error"
+        className="xtwork-panel-enter-fade flex h-full min-h-[480px] flex-col items-center justify-center bg-background p-6 text-foreground"
+      >
+        <div className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-6 text-center shadow-sm">
+          <ShieldAlertIcon className="mx-auto size-8 text-destructive" />
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold">无法加载 Obsidian 笔记库</h2>
+            <p className="text-xs leading-relaxed text-muted-foreground">{loadError}</p>
+          </div>
+          <Button type="button" size="sm" onClick={() => void refreshBootstrap()}>
+            <RefreshCwIcon className="mr-1.5 size-3.5" />
+            重试
+          </Button>
+        </div>
+      </section>
     );
   }
 
@@ -697,7 +843,9 @@ export function VaultView() {
                 >
                   <div className="min-w-0">
                     <p className="truncate font-medium text-foreground">{candidate.displayName}</p>
-                    <p className="truncate text-[11px] text-muted-foreground">{candidate.path}</p>
+                    <p className="truncate text-[11px] text-muted-foreground" title={candidate.path}>
+                      {formatMiddleTruncatePath(candidate.path, 38)}
+                    </p>
                   </div>
                   <span className="ml-2 shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px]">
                     {candidate.isPromaManaged ? "自建" : candidate.isObsidianVault ? "Obsidian" : "文件夹"}
@@ -732,8 +880,9 @@ export function VaultView() {
 
   return (
     <section
+      ref={workspaceRef}
       data-testid="vault-workspace"
-      className="relative flex h-full min-h-[520px] flex-col overflow-hidden bg-background text-foreground"
+      className="@container/vault-workspace relative flex h-full min-h-[520px] flex-col overflow-hidden bg-background text-foreground"
     >
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
         <div className="flex items-center gap-2">
@@ -751,24 +900,31 @@ export function VaultView() {
             )}
           </Button>
 
-          <div className="relative">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setSwitcherOpen((open) => !open)}
-              data-testid="vault-switcher-btn"
+          <Popover open={switcherOpen} onOpenChange={setSwitcherOpen}>
+            <PopoverTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="vault-switcher-btn"
+                />
+              }
             >
-              <FolderOpenIcon className="mr-1.5 size-3.5" />
-              {summary.displayName}
-              <ChevronDownIcon className="ml-1.5 size-3.5 opacity-60" />
-            </Button>
+              <FolderOpenIcon className="mr-1.5 size-3.5 shrink-0" />
+              <span className="max-w-44 truncate whitespace-nowrap">{summary.displayName}</span>
+              <ChevronDownIcon className="ml-1.5 size-3.5 shrink-0 opacity-60" />
+            </PopoverTrigger>
 
-            {switcherOpen ? (
-              <div
-                data-testid="vault-switcher-popover"
-                className="absolute top-full left-0 z-50 mt-1.5 w-72 space-y-2 rounded-xl border border-border bg-popover p-3 text-xs text-popover-foreground shadow-xl"
-              >
+            <PopoverPopup
+              align="start"
+              side="bottom"
+              sideOffset={6}
+              padding="none"
+              data-testid="vault-switcher-popover"
+              className="w-72 max-w-[calc(100vw-2rem)] text-xs text-popover-foreground"
+            >
+              <div className="space-y-2 p-3">
                 <p className="font-medium">切换笔记库</p>
                 {candidates.map((candidate) => (
                   <button
@@ -778,8 +934,8 @@ export function VaultView() {
                     className="flex w-full flex-col rounded-md px-2 py-1.5 text-left hover:bg-muted/60"
                   >
                     <span className="truncate font-medium">{candidate.displayName}</span>
-                    <span className="truncate text-[11px] text-muted-foreground">
-                      {candidate.path}
+                    <span className="truncate text-[11px] text-muted-foreground" title={candidate.path}>
+                      {formatMiddleTruncatePath(candidate.path, 38)}
                     </span>
                   </button>
                 ))}
@@ -802,8 +958,8 @@ export function VaultView() {
                   </Button>
                 </div>
               </div>
-            ) : null}
-          </div>
+            </PopoverPopup>
+          </Popover>
         </div>
 
         <div className="flex items-center gap-3">
@@ -824,144 +980,171 @@ export function VaultView() {
             type="button"
             variant="ghost"
             size="icon-sm"
-            onClick={() => void refreshTree()}
+            disabled={refreshingTree}
+            onClick={() => void refreshTree(true)}
             aria-label="刷新文件树"
           >
-            <RefreshCwIcon className="size-3.5" />
+            <RefreshCwIcon className={cn("size-3.5", refreshingTree && "animate-spin")} />
           </Button>
         </div>
       </div>
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen ? (
-          <aside
-            data-testid="vault-sidebar"
-            onDragOver={(event) => {
-              if (event.dataTransfer.types.includes("Files")) {
-                event.preventDefault();
-                setDropFolderPath("");
-              }
-            }}
-            onDragLeave={() => setDropFolderPath(null)}
-            onDrop={(event) => void handleDropExternalImages(event, "")}
-            className={cn(
-              "flex w-64 shrink-0 flex-col border-r border-border bg-muted/15",
-              dropFolderPath === "" && "ring-2 ring-inset ring-primary/50",
-            )}
-          >
-            <div className="space-y-2 border-b border-border/60 p-2.5">
-              <div className="relative flex items-center">
-                <SearchIcon className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
-                <Input
-                  value={searchQuery}
-                  onChange={(event) => setSearchQuery(event.target.value)}
-                  placeholder="搜索笔记内容或文件名"
-                  className="h-8 pl-7 text-xs"
-                />
-                {searchQuery ? (
-                  <button
-                    type="button"
-                    onClick={() => setSearchQuery("")}
-                    aria-label="清空搜索"
-                    className="absolute right-2 text-muted-foreground hover:text-foreground"
-                  >
-                    <XIcon className="size-3.5" />
-                  </button>
-                ) : null}
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="xs"
-                  className="flex-1"
-                  onClick={() => void handleCreateNote()}
-                  data-testid="vault-new-note-btn"
-                >
-                  <FilePlus2Icon className="mr-1 size-3.5" />
-                  新建笔记
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  onClick={() => {
-                    setCreatingFolderParent("");
-                    setNewFolderName("");
-                  }}
-                  data-testid="vault-new-folder-btn"
-                >
-                  <FolderPlusIcon className="mr-1 size-3.5" />
-                  新建文件夹
-                </Button>
-              </div>
-              {creatingFolderParent !== null ? (
-                <div className="flex items-center gap-1 pt-1">
+          <>
+            <div
+              aria-hidden="true"
+              onClick={() => setSidebarOpen(false)}
+              className="xtwork-panel-enter-fade hidden @max-[680px]/vault-workspace:absolute @max-[680px]/vault-workspace:inset-0 @max-[680px]/vault-workspace:z-20 @max-[680px]/vault-workspace:block @max-[680px]/vault-workspace:bg-black/25"
+            />
+            <aside
+              data-testid="vault-sidebar"
+              onDragOver={(event) => {
+                if (event.dataTransfer.types.includes("Files")) {
+                  event.preventDefault();
+                  setDropFolderPath("");
+                }
+              }}
+              onDragLeave={() => setDropFolderPath(null)}
+              onDrop={(event) => void handleDropExternalImages(event, "")}
+              className={cn(
+                "xtwork-panel-enter-fade flex w-64 shrink-0 flex-col border-r border-border bg-muted/15",
+                "@max-[680px]/vault-workspace:absolute @max-[680px]/vault-workspace:inset-y-0 @max-[680px]/vault-workspace:left-0 @max-[680px]/vault-workspace:z-30 @max-[680px]/vault-workspace:w-[min(16rem,85%)] @max-[680px]/vault-workspace:bg-background @max-[680px]/vault-workspace:shadow-xl",
+                dropFolderPath === "" && "ring-2 ring-inset ring-primary/50",
+              )}
+            >
+              <div className="space-y-2 border-b border-border/60 p-2.5">
+                <div className="relative flex items-center">
+                  <SearchIcon className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
                   <Input
-                    autoFocus
-                    value={newFolderName}
-                    onChange={(event) => setNewFolderName(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void handleCreateFolderSubmit();
-                      if (event.key === "Escape") setCreatingFolderParent(null);
-                    }}
-                    placeholder={
-                      creatingFolderParent
-                        ? `在 ${creatingFolderParent} 下新建`
-                        : "文件夹名称"
-                    }
-                    className="h-7 flex-1 text-xs"
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    placeholder="搜索笔记内容或文件名"
+                    className="h-8 pl-7 text-xs"
                   />
+                  {searchQuery ? (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery("")}
+                      aria-label="清空搜索"
+                      className="absolute right-2 text-muted-foreground hover:text-foreground"
+                    >
+                      <XIcon className="size-3.5" />
+                    </button>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1.5">
                   <Button
                     type="button"
+                    variant="secondary"
                     size="xs"
-                    disabled={!newFolderName.trim()}
-                    onClick={() => void handleCreateFolderSubmit()}
+                    className="flex-1"
+                    disabled={creatingNote}
+                    onClick={() => void handleCreateNote()}
+                    data-testid="vault-new-note-btn"
                   >
-                    创建
+                    <FilePlus2Icon className="mr-1 size-3.5" />
+                    {creatingNote ? "创建中…" : "新建笔记"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      setCreatingFolderParent("");
+                      setNewFolderName("");
+                    }}
+                    data-testid="vault-new-folder-btn"
+                  >
+                    <FolderPlusIcon className="mr-1 size-3.5" />
+                    新建文件夹
                   </Button>
                 </div>
-              ) : null}
-            </div>
+                {creatingFolderParent !== null ? (
+                  <div className="flex items-center gap-1 pt-1">
+                    <Input
+                      autoFocus
+                      value={newFolderName}
+                      onChange={(event) => setNewFolderName(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void handleCreateFolderSubmit();
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setCreatingFolderParent(null);
+                          setNewFolderName("");
+                        }
+                      }}
+                      placeholder={
+                        creatingFolderParent
+                          ? `在 ${creatingFolderParent} 下新建`
+                          : "文件夹名称"
+                      }
+                      className="h-7 flex-1 text-xs"
+                    />
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={!newFolderName.trim()}
+                      onClick={() => void handleCreateFolderSubmit()}
+                    >
+                      创建
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="取消新建文件夹"
+                      onClick={() => {
+                        setCreatingFolderParent(null);
+                        setNewFolderName("");
+                      }}
+                    >
+                      <XIcon className="size-3.5" />
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
 
-            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-              {searchHits !== null ? (
-                <div className="space-y-1">
-                  {searchHits.length === 0 ? (
-                    <p className="py-6 text-center text-xs text-muted-foreground">未找到匹配笔记</p>
-                  ) : (
-                    searchHits.map((hit) => (
-                      <button
-                        key={hit.relativePath}
-                        type="button"
-                        onClick={() => {
-                          const found = entries.find(
-                            (entry): entry is VaultFileEntry =>
-                              entry.kind === "file" && entry.relativePath === hit.relativePath,
-                          );
-                          if (found) void openFileEntry(found);
-                        }}
-                        className="flex w-full flex-col rounded-md px-2 py-1.5 text-left text-xs hover:bg-muted/60"
-                      >
-                        <span className="truncate font-medium">
-                          {displayVaultFileLabel(hit.name, "markdown")}
-                        </span>
-                        <span className="truncate text-[11px] text-muted-foreground">
-                          L{hit.lineNumber}: {hit.snippet}
-                        </span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              ) : entries.length === 0 ? (
-                <p className="py-8 text-center text-xs text-muted-foreground">
-                  笔记库为空，点击上方新建笔记
-                </p>
-              ) : (
-                renderFolderNode(treeRoot, 0)
-              )}
-            </div>
-          </aside>
+              <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+                {searchHits !== null ? (
+                  <div className="space-y-1">
+                    {searchHits.length === 0 ? (
+                      <p className="py-6 text-center text-xs text-muted-foreground">未找到匹配笔记</p>
+                    ) : (
+                      searchHits.map((hit) => (
+                        <button
+                          key={hit.relativePath}
+                          type="button"
+                          onClick={() => {
+                            const found = entries.find(
+                              (entry): entry is VaultFileEntry =>
+                                entry.kind === "file" && entry.relativePath === hit.relativePath,
+                            );
+                            if (found) void openFileEntry(found);
+                          }}
+                          className="flex w-full flex-col rounded-md px-2 py-1.5 text-left text-xs hover:bg-muted/60"
+                        >
+                          <span className="truncate font-medium">
+                            {displayVaultFileLabel(hit.name, "markdown")}
+                          </span>
+                          <span className="xtwork-tabular truncate text-[11px] text-muted-foreground">
+                            L{hit.lineNumber}: {hit.snippet}
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                ) : entries.length === 0 ? (
+                  <p className="py-8 text-center text-xs text-muted-foreground">
+                    笔记库为空，点击上方新建笔记
+                  </p>
+                ) : (
+                  renderFolderNode(treeRoot, 0)
+                )}
+              </div>
+            </aside>
+          </>
         ) : null}
 
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -982,20 +1165,57 @@ export function VaultView() {
                     if (event.key === "Enter") {
                       event.preventDefault();
                       void handleRenameCommit().then(() => editorRef.current?.focusBody());
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const currentLabel = displayVaultFileLabel(selectedEntry.name, "markdown");
+                      skipNextRenameBlurRef.current = true;
+                      setTitleInput(currentLabel);
+                      event.currentTarget.blur();
                     }
                   }}
                   className="min-w-0 flex-1 bg-transparent text-lg font-semibold text-foreground outline-none placeholder:text-muted-foreground"
                 />
                 <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
                   {saveState === "conflict" ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() => void openFileEntry(selectedEntry)}
-                    >
-                      外部已变更 · 重新加载
-                    </Button>
+                    confirmConflictReload ? (
+                      <div className="flex items-center gap-1" data-testid="vault-conflict-confirm">
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="xs"
+                          onClick={() => {
+                            setConfirmConflictReload(false);
+                            void openFileEntry(selectedEntry);
+                          }}
+                        >
+                          确认覆盖本地草稿？
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => setConfirmConflictReload(false)}
+                        >
+                          取消
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          if (isDirtyNote) {
+                            setConfirmConflictReload(true);
+                          } else {
+                            void openFileEntry(selectedEntry);
+                          }
+                        }}
+                      >
+                        外部已变更 · 重新加载
+                      </Button>
+                    )
                   ) : saveState === "error" ? (
                     <Button
                       type="button"
@@ -1006,7 +1226,13 @@ export function VaultView() {
                       保存失败 · 重试
                     </Button>
                   ) : (
-                    <span>{saveState === "saving" ? "保存中…" : "已保存"}</span>
+                    <span>
+                      {saveState === "saving"
+                        ? "保存中…"
+                        : isDirtyNote
+                          ? "待自动保存…"
+                          : "已保存"}
+                    </span>
                   )}
                   <Button
                     type="button"
@@ -1041,49 +1267,56 @@ export function VaultView() {
             <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground">
               <FileTextIcon className="size-8 opacity-40" />
               <p>从左侧选择一篇笔记或图片，或新建空白笔记</p>
-              <Button type="button" size="sm" onClick={() => void handleCreateNote()}>
+              <Button
+                type="button"
+                size="sm"
+                disabled={creatingNote}
+                onClick={() => void handleCreateNote()}
+              >
                 <FilePlus2Icon className="mr-1.5 size-4" />
-                新建笔记
+                {creatingNote ? "创建中…" : "新建笔记"}
               </Button>
             </div>
           )}
         </main>
       </div>
 
-      {pendingDeletePath ? (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-          onClick={() => setPendingDeletePath(null)}
-        >
-          <div
-            onClick={(event) => event.stopPropagation()}
-            className="w-full max-w-sm space-y-3 rounded-xl border border-border bg-background p-4 shadow-2xl"
-          >
-            <h3 className="text-sm font-semibold">确认删除文件</h3>
-            <p className="break-all text-xs text-muted-foreground">
-              将永久删除 Vault 中的「{pendingDeletePath}」，此操作无法撤销。
-            </p>
-            <div className="flex justify-end gap-2">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => setPendingDeletePath(null)}
-              >
-                取消
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                size="sm"
-                onClick={() => void handleConfirmDelete()}
-              >
-                确认删除
-              </Button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <AlertDialog
+        open={pendingDeletePath !== null}
+        onOpenChange={(open) => {
+          if (!open && !deletingFile) {
+            setPendingDeletePath(null);
+          }
+        }}
+      >
+        <AlertDialogPopup data-testid="vault-delete-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认删除文件</AlertDialogTitle>
+            <AlertDialogDescription className="break-all">
+              {pendingDeletePath
+                ? `将永久删除 Vault 中的「${formatMiddleTruncatePath(pendingDeletePath, 48)}」，此操作无法撤销。`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose
+              disabled={deletingFile}
+              render={<Button type="button" variant="outline" size="sm" disabled={deletingFile} />}
+            >
+              取消
+            </AlertDialogClose>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={deletingFile}
+              onClick={() => void handleConfirmDelete()}
+            >
+              {deletingFile ? "删除中…" : "永久删除文件"}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
     </section>
   );
 }

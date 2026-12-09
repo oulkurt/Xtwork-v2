@@ -491,7 +491,7 @@ class VaultCodeBlockWidget extends WidgetType {
 
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
-    copyBtn.className = "cm-vault-widget-btn";
+    copyBtn.className = "cm-vault-widget-btn cm-vault-widget-btn-copy min-w-[3.75rem]";
     copyBtn.textContent = "复制";
     copyBtn.addEventListener("mousedown", (event) => {
       event.preventDefault();
@@ -501,12 +501,15 @@ class VaultCodeBlockWidget extends WidgetType {
       event.preventDefault();
       event.stopPropagation();
       if (navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(this.code).then(() => {
-          copyBtn.textContent = "已复制";
-          window.setTimeout(() => {
-            copyBtn.textContent = "复制";
-          }, 1200);
-        });
+        void navigator.clipboard
+          .writeText(this.code)
+          .then(() => {
+            copyBtn.textContent = "已复制";
+            window.setTimeout(() => {
+              copyBtn.textContent = "复制";
+            }, 1200);
+          })
+          .catch(() => {});
       }
     });
     actions.appendChild(copyBtn);
@@ -578,6 +581,26 @@ class VaultImageWidget extends WidgetType {
       container.appendChild(badge);
     };
 
+    const renderLoadingSkeleton = () => {
+      container.replaceChildren();
+      if (!this.block) {
+        renderFallback();
+        return;
+      }
+      const skeleton = document.createElement("div");
+      skeleton.className = "cm-vault-image-skeleton min-h-[160px]";
+      skeleton.dataset.testid = "vault-image-skeleton";
+      const label = document.createElement("span");
+      label.textContent = `正在加载图片：${this.alt || this.src}`;
+      skeleton.appendChild(label);
+      skeleton.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        focusEditorAt(view, this.from);
+      });
+      container.appendChild(skeleton);
+    };
+
     const renderImage = (resolvedUrl: string) => {
       container.replaceChildren();
       const frame = document.createElement(this.block ? "figure" : "span");
@@ -613,11 +636,14 @@ class VaultImageWidget extends WidgetType {
     } else if (cached === null) {
       renderFallback();
     } else {
-      renderFallback();
+      renderLoadingSkeleton();
       void this.runtime.mediaCache.resolve(notePath, this.src).then((resolved) => {
         if (!container.isConnected) return;
         if (resolved) {
           renderImage(resolved);
+          view.requestMeasure();
+        } else if (this.block) {
+          renderFallback();
           view.requestMeasure();
         }
       });
@@ -826,7 +852,7 @@ class VaultTableWidget extends WidgetType {
     toolbar.className = "cm-vault-table-toolbar";
 
     const label = document.createElement("span");
-    label.className = "cm-vault-table-label";
+    label.className = "cm-vault-table-label xtwork-tabular";
     label.textContent = `表格 · ${state.table.rows.length} 行 × ${state.table.headers.length} 列`;
     toolbar.appendChild(label);
 
@@ -2126,6 +2152,7 @@ export function createVaultEditorTheme(): Extension {
     },
     ".cm-vault-table-label": {
       fontWeight: "500",
+      fontVariantNumeric: "tabular-nums",
     },
     ".cm-vault-table-actions": {
       display: "flex",
@@ -2210,11 +2237,29 @@ export function createVaultEditorTheme(): Extension {
       lineHeight: "1.4",
       cursor: "pointer",
     },
+    ".cm-vault-widget-btn-copy": {
+      minWidth: "3.75rem",
+      textAlign: "center",
+    },
     ".cm-vault-widget-btn:hover": {
       backgroundColor: "var(--muted)",
     },
     ".cm-vault-image-block": {
       margin: "0.75rem 0",
+    },
+    ".cm-vault-image-skeleton": {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      minHeight: "160px",
+      width: "100%",
+      borderRadius: "8px",
+      border: "1px dashed color-mix(in srgb, var(--foreground) 14%, transparent)",
+      backgroundColor: "color-mix(in srgb, var(--muted) 55%, transparent)",
+      color: "var(--muted-foreground)",
+      fontSize: "12px",
+      cursor: "pointer",
+      animation: "skeleton 2.4s infinite",
     },
     ".cm-vault-image-inline": {
       display: "inline-block",

@@ -1,4 +1,5 @@
 import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 
 export const planningChangedEvent = "xtwork:planning-changed";
 export const planningRemindersDueEvent = "xtwork:planning-reminders-due";
@@ -221,12 +222,17 @@ async function requestCalendarJson<T>(
   if (options?.body !== undefined) {
     headers.set("Content-Type", "application/json");
   }
-  const response = await fetch(url, {
-    headers,
-    ...(options?.method ? { method: options.method } : {}),
-    ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-    ...(options?.signal ? { signal: options.signal } : {}),
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers,
+      ...(options?.method ? { method: options.method } : {}),
+      ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+  } catch (error) {
+    throw new Error(formatXtworkError(error, { fallback: "连接本机服务失败，请稍后重试。" }));
+  }
   let payload: unknown = null;
   try {
     payload = await response.json();
@@ -234,10 +240,13 @@ async function requestCalendarJson<T>(
   if (!response.ok) {
     const rec =
       typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>) : {};
-    const message =
+    const rawMessage =
       typeof rec.error === "string" && rec.error.trim().length > 0
-        ? rec.error
-        : `请求失败 (${response.status})`;
+        ? rec.error.trim()
+        : `HTTP ${response.status}`;
+    const message = formatXtworkError(rawMessage, {
+      fallback: formatXtworkError(`HTTP ${response.status}`),
+    });
     throw Object.assign(new Error(message), {
       status: response.status,
       code: typeof rec.code === "string" ? rec.code : undefined,

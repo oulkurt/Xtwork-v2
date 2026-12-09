@@ -10,7 +10,12 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "../ui/button";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { Skeleton } from "../ui/skeleton";
 import { toastManager } from "../ui/toast";
+import { runWithMinDuration, useDelayedBusy } from "../xtwork/useDelayedBusy";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   connectPlanningNativeConnection,
   disconnectPlanningNativeConnection,
@@ -79,6 +84,10 @@ export function PlanningNativeSyncControl({
   const [conflicts, setConflicts] = useState<PlanningNativeSyncConflict[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const showDelayedLoading = useDelayedBusy(loading && !status?.[entity], {
+    delayMs: 250,
+    minVisibleMs: 400,
+  });
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -106,8 +115,11 @@ export function PlanningNativeSyncControl({
         setConnections([]);
         setConflicts([]);
       }
-    } catch {
-      toastManager.add({ type: "error", title: "读取系统日历同步设置失败" });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: formatXtworkError(error, { fallback: "读取系统日历同步设置失败" }),
+      });
     } finally {
       setLoading(false);
     }
@@ -131,6 +143,7 @@ export function PlanningNativeSyncControl({
   if (!isMac || (status && !status.supported)) return null;
 
   const handleRequestAccess = async () => {
+    if (busy) return;
     setBusy(true);
     try {
       const result = await requestPlanningNativeSyncAccess(entity);
@@ -146,14 +159,30 @@ export function PlanningNativeSyncControl({
       } else if (result.status !== "not-determined") {
         toastManager.add({ type: "error", title: permissionMessage(result) });
       }
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: formatXtworkError(error, { fallback: "请求系统日历权限失败" }),
+      });
     } finally {
       setBusy(false);
     }
   };
 
+  const handleOpenPrivacySettings = async () => {
+    try {
+      await openPlanningNativeSyncPrivacySettings(entity);
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: formatXtworkError(error, { fallback: "打开系统隐私设置失败" }),
+      });
+    }
+  };
+
   const handleSelectProfile = async (targetId: string) => {
     const target = writableTargets.find((item) => item.id === targetId);
-    if (!target) return;
+    if (!target || busy) return;
     setBusy(true);
     try {
       await savePlanningSyncProfile({ entity, target, enabled: true });
@@ -163,7 +192,7 @@ export function PlanningNativeSyncControl({
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "保存同步目标失败",
+        title: formatXtworkError(error, { fallback: "保存同步目标失败" }),
       });
     } finally {
       setBusy(false);
@@ -172,7 +201,7 @@ export function PlanningNativeSyncControl({
 
   const handleConnect = async (targetId: string) => {
     const target = allTargets.find((item) => item.id === targetId);
-    if (!target) return;
+    if (!target || busy) return;
     setBusy(true);
     try {
       await connectPlanningNativeConnection({ entity, target });
@@ -182,7 +211,7 @@ export function PlanningNativeSyncControl({
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: error instanceof Error ? error.message : "连接系统日历失败",
+        title: formatXtworkError(error, { fallback: "连接系统日历失败" }),
       });
     } finally {
       setBusy(false);
@@ -190,12 +219,18 @@ export function PlanningNativeSyncControl({
   };
 
   const handleDisconnect = async (id: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       await disconnectPlanningNativeConnection(id);
       await refresh();
       onSynced?.();
       toastManager.add({ type: "info", title: "已断开系统日历连接（系统原数据保留）" });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: formatXtworkError(error, { fallback: "断开系统日历连接失败" }),
+      });
     } finally {
       setBusy(false);
     }
@@ -205,6 +240,7 @@ export function PlanningNativeSyncControl({
     id: string,
     resolution: "keep_proma" | "keep_system",
   ) => {
+    if (busy) return;
     setBusy(true);
     try {
       await resolvePlanningNativeSyncConflict({ id, resolution });
@@ -214,18 +250,31 @@ export function PlanningNativeSyncControl({
         type: "success",
         title: resolution === "keep_proma" ? "已保留小瞳 Work 版本" : "已保留系统日历版本",
       });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: formatXtworkError(error, { fallback: "处理同步冲突失败" }),
+      });
     } finally {
       setBusy(false);
     }
   };
 
   const handleSyncNow = async () => {
+    if (busy) return;
     setBusy(true);
     try {
-      await triggerPlanningNativeSync();
-      await refresh();
+      await runWithMinDuration(async () => {
+        await triggerPlanningNativeSync();
+        await refresh();
+      }, 600);
       onSynced?.();
       toastManager.add({ type: "success", title: "已完成系统日历同步" });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: formatXtworkError(error, { fallback: "系统日历同步失败" }),
+      });
     } finally {
       setBusy(false);
     }
@@ -238,28 +287,35 @@ export function PlanningNativeSyncControl({
   );
 
   return (
-    <div className="relative">
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        onClick={() => setOpen((current) => !current)}
-        data-testid="calendar-native-sync-trigger"
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        render={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="calendar-native-sync-trigger"
+          />
+        }
       >
         {profile ? <Settings2Icon className="mr-1.5 size-3.5" /> : <CalendarDaysIcon className="mr-1.5 size-3.5" />}
         {profile ? "系统同步设置" : "同步到系统日历"}
         {conflicts.length > 0 ? (
-          <span className="ml-1.5 rounded-full bg-amber-500/20 px-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+          <span className="xtwork-tabular ml-1.5 rounded-full bg-amber-500/20 px-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
             {conflicts.length}
           </span>
         ) : null}
-      </Button>
+      </PopoverTrigger>
 
-      {open ? (
-        <div
-          data-testid="calendar-native-sync-popover"
-          className="absolute left-0 top-full z-50 mt-2 w-84 space-y-3 rounded-xl border border-border bg-popover p-3.5 text-popover-foreground shadow-xl"
-        >
+      <PopoverPopup
+        align="start"
+        side="bottom"
+        sideOffset={8}
+        padding="none"
+        data-testid="calendar-native-sync-popover"
+        className="w-84 max-w-[calc(100vw-2rem)] text-popover-foreground"
+      >
+        <div className="space-y-3 p-3.5">
           <div className="flex items-start justify-between gap-2">
             <div>
               <p className="text-sm font-medium">macOS 系统日历同步</p>
@@ -282,11 +338,18 @@ export function PlanningNativeSyncControl({
             ) : null}
           </div>
 
-          {loading || !permission ? (
-            <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-              <Loader2Icon className="size-3.5 animate-spin" />
-              正在检查 macOS 授权状态…
-            </div>
+          {!permission ? (
+            showDelayedLoading ? (
+              <div className="xtwork-panel-enter-fade space-y-2 py-1">
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                  正在检查 macOS 授权状态…
+                </div>
+                <Skeleton className="h-8 w-full" />
+              </div>
+            ) : (
+              <div className="h-14" aria-busy={loading} />
+            )
           ) : permission.status === "full-access" ? (
             <div className="space-y-3">
               <div className="space-y-1.5">
@@ -368,7 +431,7 @@ export function PlanningNativeSyncControl({
               {conflicts.length > 0 ? (
                 <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs">
                   <p className="font-medium text-amber-800 dark:text-amber-200">
-                    {conflicts.length} 个同步冲突需要确认
+                    <span className="xtwork-tabular">{conflicts.length}</span> 个同步冲突需要确认
                   </p>
                   {conflicts.map((conflict) => (
                     <div key={conflict.id} className="space-y-1.5 border-t border-amber-500/20 pt-1.5">
@@ -429,7 +492,8 @@ export function PlanningNativeSyncControl({
                   variant="outline"
                   size="sm"
                   className="w-full"
-                  onClick={() => void openPlanningNativeSyncPrivacySettings(entity)}
+                  disabled={busy}
+                  onClick={() => void handleOpenPrivacySettings()}
                 >
                   <ExternalLinkIcon className="mr-1.5 size-3.5" />
                   前往系统设置授予完整访问权限
@@ -438,7 +502,7 @@ export function PlanningNativeSyncControl({
             </div>
           )}
         </div>
-      ) : null}
-    </div>
+      </PopoverPopup>
+    </Popover>
   );
 }
