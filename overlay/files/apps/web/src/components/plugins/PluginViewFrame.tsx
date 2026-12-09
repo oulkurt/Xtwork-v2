@@ -14,6 +14,8 @@ import {
   setPluginFolder,
 } from "./pluginClient";
 import { registerPluginContextItem, resolveAndCachePluginContext } from "./pluginContext";
+import { openAssignTaskDialog } from "../leader/leaderDirectoryStore";
+import { leaderRequest, type LeaderTaskListResponse } from "../leader/leaderTypes";
 
 const CHANNEL = "xtwork:plugin-view";
 
@@ -222,6 +224,61 @@ export function PluginViewFrame({
         return;
       }
 
+      if (request.type === "assignTask") {
+        const title = typeof request.title === "string" ? request.title.trim() : "";
+        const todoItemId = typeof request.todoItemId === "string" ? request.todoItemId.trim() : "";
+        const description = typeof request.description === "string" ? request.description.trim() : "";
+        const rawTags = Array.isArray(request.tags) ? request.tags : [];
+        const tags = rawTags
+          .filter((item: unknown): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0 && item.length <= 40)
+          .slice(0, 12);
+        if (!title || title.length > 200 || todoItemId.length > 200 || description.length > 4000) {
+          reply({ error: "Invalid task payload." });
+          return;
+        }
+        openAssignTaskDialog({
+          ...(todoItemId ? { todoItemId } : {}),
+          title,
+          ...(description ? { description } : {}),
+          ...(tags.length > 0 ? { tags } : {}),
+        });
+        reply({ value: { opened: true } });
+        return;
+      }
+
+      if (request.type === "listLeaderTasks") {
+        if (pluginId !== "todo") {
+          reply({ error: "Task status query is restricted to the todo plugin." });
+          return;
+        }
+        if (typeof window === "undefined" || !window.desktopBridge) {
+          reply({ value: { tasks: [] } });
+          return;
+        }
+        try {
+          const data = await leaderRequest<LeaderTaskListResponse>("tasks");
+          const tasks = Array.isArray(data.tasks)
+            ? data.tasks
+                .filter((task) => typeof task.todoItemId === "string" && task.todoItemId.length > 0)
+                .map((task) => ({
+                  id: task.id,
+                  todoItemId: task.todoItemId,
+                  leaderId: task.leaderId,
+                  leaderName: task.leaderName,
+                  status: task.status,
+                  blockedReason: task.blockedReason,
+                  updatedAt: task.updatedAt,
+                }))
+            : [];
+          reply({ value: { tasks } });
+        } catch {
+          reply({ value: { tasks: [] } });
+        }
+        return;
+      }
+
       if (request.type === "shortcut") {
         if (request.action === "toggleTodoDock") {
           dispatchToggleTodoDock();
@@ -245,6 +302,12 @@ export function PluginViewFrame({
       postToFrame({ type: "notify" });
     };
 
+    const onLeadersChanged = () => {
+      if (pluginId === "todo") {
+        postToFrame({ type: "notify" });
+      }
+    };
+
     const observer =
       typeof MutationObserver !== "undefined" && typeof document !== "undefined"
         ? new MutationObserver(() => {
@@ -261,12 +324,14 @@ export function PluginViewFrame({
     window.addEventListener("message", handleMessage);
     window.addEventListener(pluginViewsNotifyEvent, onViewsNotify);
     window.addEventListener(pluginsChangedEvent, onPluginsChanged);
+    window.addEventListener("xtwork:leaders-changed", onLeadersChanged);
     return () => {
       active = false;
       observer?.disconnect();
       window.removeEventListener("message", handleMessage);
       window.removeEventListener(pluginViewsNotifyEvent, onViewsNotify);
       window.removeEventListener(pluginsChangedEvent, onPluginsChanged);
+      window.removeEventListener("xtwork:leaders-changed", onLeadersChanged);
     };
   }, [pluginId, viewId, postToFrame, postThemeSync]);
 

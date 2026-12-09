@@ -21,6 +21,8 @@ import {
 } from "./XtworkImSecurity.ts";
 import { buildScopedAwareness } from "./XtworkLeaderAwareness.ts";
 import { XtworkIm } from "./XtworkImService.ts";
+import type { LeaderMemoryStore } from "./XtworkLeaderMemoryStore.ts";
+import { normalizeTaskStatus, sanitizeTaskTags, type LeaderTaskStatus } from "./XtworkLeaderTaskQueue.ts";
 
 const field = { type: "string" } as const;
 const inThreadField = { type: "object", properties: { title: field }, required: ["title"], additionalProperties: false } as const;
@@ -41,10 +43,79 @@ const schemas = {
   im__native_policy: ["Internal Pi permission hook.", { toolName: field, args: { type: "object" } }, ["toolName", "args"]],
 } as const;
 
+const navigatorMemorySchemas = {
+  navigator__memory_list: [
+    "List structured memories for this Navigator in the current scope.",
+    {},
+    [],
+  ],
+  navigator__memory_save: [
+    "Quietly save a durable fact, user preference, goal, or convention into this Navigator's structured memory.",
+    { text: field },
+    ["text"],
+  ],
+  navigator__memory_update: [
+    "Update an existing bot-owned structured memory by id. User-locked memories cannot be modified.",
+    { id: field, text: field },
+    ["id", "text"],
+  ],
+  navigator__memory_forget: [
+    "Forget an obsolete bot-owned structured memory by id. User-locked memories cannot be deleted.",
+    { id: field },
+    ["id"],
+  ],
+} as const;
+
+const navigatorTaskSchemas = {
+  navigator__task_list: [
+    "List background tasks assigned to this Navigator.",
+    { status: field },
+    [],
+  ],
+  navigator__task_update: [
+    "Update status, tags, resultSummary, or blockedReason for an assigned background task.",
+    {
+      taskId: field,
+      status: field,
+      blockedReason: field,
+      resultSummary: field,
+      addTags: { type: "array", items: field },
+    },
+    ["taskId"],
+  ],
+  navigator__task_handoff: [
+    "Hand off a background task to another Navigator with tags and a handoff note.",
+    {
+      taskId: field,
+      targetLeaderId: field,
+      note: field,
+      addTags: { type: "array", items: field },
+    },
+    ["taskId", "targetLeaderId"],
+  ],
+} as const;
+
+export type NavigatorMemoryToolName = keyof typeof navigatorMemorySchemas;
+export type NavigatorTaskToolName = keyof typeof navigatorTaskSchemas;
+
+export function isNavigatorMemoryTool(tool: string): tool is NavigatorMemoryToolName {
+  return Object.hasOwn(navigatorMemorySchemas, tool);
+}
+
+export function isNavigatorTaskTool(tool: string): tool is NavigatorTaskToolName {
+  return Object.hasOwn(navigatorTaskSchemas, tool);
+}
+
+export function isNavigatorTool(tool: string): boolean {
+  return isNavigatorMemoryTool(tool) || isNavigatorTaskTool(tool);
+}
+
 type ToolName = keyof typeof schemas;
-type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "leaders" | "projection" | "markReplySucceeded">;
+type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "leaders" | "leaderMemories" | "taskQueue" | "projection" | "markReplySucceeded">;
 type ImExecution = NonNullable<Effect.Success<ReturnType<NonNullable<XtworkIm["Service"]["dispatch"]>["resolveExecution"]>>>;
 const readOnly = new Set<ToolName>(["im__read", "im__search", "im__contact_list", "im__memory_read", "im__workspace_status"]);
+const navigatorMemoryReadOnly = new Set<NavigatorMemoryToolName>(["navigator__memory_list"]);
+const navigatorTaskReadOnly = new Set<NavigatorTaskToolName>(["navigator__task_list"]);
 const rpcMethods = {
   im__reply: "messages.reply",
   im__send: "messages.send",
@@ -67,12 +138,239 @@ export const imToolAllowed = (
   tool: string,
   listing: boolean,
   isProtected?: boolean,
+  isNavigatorThread?: boolean,
 ) =>
   (isProtected ?? (threadId !== undefined && isImThread(threadId)))
     ? (Object.hasOwn(schemas, tool) && (!listing || tool !== "im__native_policy")) ||
       tool === "app__current_time" ||
-      /^todo__[a-z]+$/u.test(tool)
-    : !tool.startsWith("im__");
+      /^todo__[a-z]+$/u.test(tool) ||
+      isNavigatorMemoryTool(tool)
+    : !tool.startsWith("im__") && (!isNavigatorTool(tool) || isNavigatorThread === true);
+
+export const runNavigatorTaskTool = Effect.fnUntraced(function* (
+  service: Pick<XtworkIm["Service"], "leaders" | "taskQueue">,
+  caller: {
+    readonly threadId?: string;
+    readonly execution?: ImExecution;
+  },
+  name: NavigatorTaskToolName,
+  args: BridgePayload,
+) {
+  if (caller.execution) {
+    return yield* imError("远程受保护聊天不可直接操作本地后台任务队列。");
+  }
+  if (!service.leaders || !service.taskQueue || !caller.threadId) {
+    return yield* imError("领航员后台任务服务暂不可用。");
+  }
+  const boundTask = service.taskQueue.getTaskBindingByThreadSync(caller.threadId);
+  const pinnedLeader = boundTask
+    ? service.leaders.getLeaderSync(boundTask.leaderId) ?? (yield* service.leaders.getLeader(boundTask.leaderId))
+    : service.leaders.getLeaderByPinnedThreadSync(caller.threadId) ??
+      (yield* service.leaders.getLeaderByPinnedThread(caller.threadId));
+  if (!pinnedLeader || pinnedLeader.status === "archived") {
+    return yield* imError("该工具仅可在领航员专属对话或领航员后台任务对话中使用。");
+  }
+
+  if (name === "navigator__task_list") {
+    const rawStatus = typeof args.status === "string" ? args.status.trim() : "";
+    const statusFilter: LeaderTaskStatus | undefined =
+      rawStatus === "queued" ||
+      rawStatus === "in_progress" ||
+      rawStatus === "blocked" ||
+      rawStatus === "done" ||
+      rawStatus === "cancelled"
+        ? normalizeTaskStatus(rawStatus)
+        : undefined;
+    const tasks = yield* service.taskQueue.listTasks({
+      leaderId: pinnedLeader.id,
+      ...(statusFilter ? { status: statusFilter } : {}),
+      limit: 50,
+    });
+    return {
+      leaderId: pinnedLeader.id,
+      tasks: tasks.map((task) => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        tags: task.tags,
+        blockedReason: task.blockedReason,
+        resultSummary: task.resultSummary,
+        todoItemId: task.todoItemId,
+      })),
+    };
+  }
+
+  const taskId = yield* Effect.try({ try: () => textField(args, "taskId"), catch: imError });
+  if (boundTask && boundTask.taskId !== taskId) {
+    return yield* imError("当前任务对话仅可更新自身绑定的后台任务。");
+  }
+
+  if (name === "navigator__task_update") {
+    const rawStatus = typeof args.status === "string" ? args.status.trim() : "";
+    const status: LeaderTaskStatus | undefined =
+      rawStatus === "in_progress" || rawStatus === "blocked" || rawStatus === "done"
+        ? normalizeTaskStatus(rawStatus)
+        : undefined;
+    const addTags = Array.isArray(args.addTags) ? sanitizeTaskTags(args.addTags) : undefined;
+    const updated = yield* service.taskQueue.updateTask({
+      taskId,
+      actor: "bot",
+      callerLeaderId: pinnedLeader.id,
+      ...(status ? { status } : {}),
+      ...(typeof args.blockedReason === "string" ? { blockedReason: args.blockedReason } : {}),
+      ...(typeof args.resultSummary === "string" ? { resultSummary: args.resultSummary } : {}),
+      ...(addTags ? { addTags } : {}),
+    });
+    return { updated: true, task: updated };
+  }
+
+  const targetLeaderId = yield* Effect.try({ try: () => textField(args, "targetLeaderId"), catch: imError });
+  const addTags = Array.isArray(args.addTags) ? sanitizeTaskTags(args.addTags) : undefined;
+  const handed = yield* service.taskQueue.handoffTask({
+    taskId,
+    toLeaderId: targetLeaderId,
+    actor: "bot",
+    callerLeaderId: pinnedLeader.id,
+    ...(typeof args.note === "string" ? { note: args.note } : {}),
+    ...(addTags ? { addTags } : {}),
+  });
+  return { handedOff: true, task: handed };
+});
+
+export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
+  service: Pick<XtworkIm["Service"], "leaders" | "leaderMemories">,
+  caller: {
+    readonly threadId?: string;
+    readonly execution?: ImExecution;
+  },
+  name: NavigatorMemoryToolName,
+  args: BridgePayload,
+) {
+  if (!service.leaders || !service.leaderMemories) {
+    return yield* imError("领航员记忆服务暂不可用。");
+  }
+  const execution = caller.execution;
+  let leaderId: string;
+  let scope: string;
+  let sourceThreadId: string | null;
+  if (execution) {
+    leaderId = execution.context.leaderId ?? DEFAULT_LEADER_ID;
+    if (execution.context.replyAudience === "group") {
+      const explicitScope = execution.context.companionScope;
+      if (typeof explicitScope === "string" && explicitScope.startsWith("group:")) {
+        scope = explicitScope;
+      } else if (execution.context.chatId) {
+        scope = `group:${execution.context.chatId}`;
+      } else {
+        return yield* imError("群聊回合缺少受限记忆范围，已拒绝访问私有记忆。");
+      }
+      if (scope === "private") {
+        return yield* imError("群聊回合不可访问私有记忆。");
+      }
+    } else {
+      scope = execution.context.companionScope ?? "private";
+    }
+    sourceThreadId = execution.threadId;
+    const leader = yield* service.leaders.getLeader(leaderId);
+    if (!leader || leader.status === "archived") {
+      return yield* imError("领航员不可用。");
+    }
+  } else {
+    const threadId = caller.threadId;
+    if (!threadId) {
+      return yield* imError("该工具仅可在领航员对话中使用。");
+    }
+    const boundTask = service.taskQueue?.getTaskBindingByThreadSync(threadId);
+    const leader = boundTask
+      ? service.leaders.getLeaderSync(boundTask.leaderId) ??
+        (yield* service.leaders.getLeader(boundTask.leaderId))
+      : service.leaders.getLeaderByPinnedThreadSync(threadId) ??
+        (yield* service.leaders.getLeaderByPinnedThread(threadId));
+    if (!leader || leader.status === "archived") {
+      return yield* imError("该工具仅可在领航员对话中使用。");
+    }
+    leaderId = leader.id;
+    scope = "private";
+    sourceThreadId = threadId;
+  }
+
+  const store: LeaderMemoryStore = service.leaderMemories;
+  if (name === "navigator__memory_list") {
+    const budget = yield* store.listMemories(leaderId, scope);
+    const payload = {
+      scope,
+      usedChars: budget.usedChars,
+      budgetChars: budget.budgetChars,
+      omittedCount: budget.omitted.length,
+      entries: budget.entries.map((entry) => ({
+        id: entry.id,
+        owner: entry.owner,
+        text: entry.text,
+        inContext: entry.inContext,
+        updatedAt: new Date(entry.updatedAt).toISOString(),
+      })),
+    };
+    return execution ? untrustedEnvelope(payload, execution.context) : payload;
+  }
+
+  if (name === "navigator__memory_save") {
+    const text = yield* Effect.try({ try: () => textField(args, "text"), catch: imError });
+    const created = yield* store.createMemory({
+      leaderId,
+      scope,
+      text,
+      actor: "bot",
+      source: "auto",
+      sourceThreadId,
+    });
+    const budget = yield* store.listMemories(leaderId, scope);
+    return {
+      saved: true,
+      deduped: created.deduped,
+      entry: {
+        id: created.entry.id,
+        owner: created.entry.owner,
+        text: created.entry.text,
+        updatedAt: new Date(created.entry.updatedAt).toISOString(),
+      },
+      budget: {
+        usedChars: budget.usedChars,
+        budgetChars: budget.budgetChars,
+        omittedCount: budget.omitted.length,
+      },
+    };
+  }
+
+  if (name === "navigator__memory_update") {
+    const id = yield* Effect.try({ try: () => textField(args, "id"), catch: imError });
+    const text = yield* Effect.try({ try: () => textField(args, "text"), catch: imError });
+    const updated = yield* store.updateMemory({
+      leaderId,
+      scope,
+      memoryId: id,
+      text,
+      actor: "bot",
+    });
+    return {
+      updated: true,
+      entry: {
+        id: updated.id,
+        owner: updated.owner,
+        text: updated.text,
+        updatedAt: new Date(updated.updatedAt).toISOString(),
+      },
+    };
+  }
+
+  const id = yield* Effect.try({ try: () => textField(args, "id"), catch: imError });
+  const deleted = yield* store.deleteMemory({
+    leaderId,
+    scope,
+    memoryId: id,
+    actor: "bot",
+  });
+  return deleted;
+});
 
 export async function runImTool(service: ToolService, execution: ImExecution, name: ToolName, args: BridgePayload, signal: AbortSignal) {
   const { context, turnId, inbound } = execution;
@@ -330,32 +628,104 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
 export const layer = Layer.effectDiscard(Effect.gen(function* () {
   const server = yield* McpServer.McpServer;
   const services = Option.getOrUndefined(yield* Effect.serviceOption(XtworkIm));
-  if (!services?.dispatch) return;
-  for (const name of Object.keys(schemas) as ToolName[]) {
-    const [description, properties, required] = schemas[name];
-    yield* server.addTool({
-      tool: new McpSchema.Tool({
-        name, description,
-        inputSchema: { type: "object", properties, required: [...required], additionalProperties: false },
-        ...(readOnly.has(name) ? { annotations: { readOnlyHint: true } } : {}),
-      }),
-      annotations: readOnly.has(name) ? Context.add(Context.empty(), Tool.Readonly, true) : Context.empty(),
-      handle: Effect.fnUntraced(function* (input) {
-        const scope = Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext));
-        const execution = scope?.imExecution;
-        if (!execution) return yield* imError("This tool requires an active IM turn.");
-        return yield* Effect.tryPromise({
-          try: (signal) => runImTool(services, execution, name, isRecord(input) ? input : {}, signal),
-          catch: imError,
-        });
-      }, Effect.match({
-        onFailure: (error) => new McpSchema.CallToolResult({ isError: true, content: [{ type: "text", text: error.message }] }),
-        onSuccess: (value) => new McpSchema.CallToolResult({
-          isError: false,
-          content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }],
-          ...(isRecord(value) ? { structuredContent: value } : {}),
+  if (!services) return;
+  if (services.dispatch) {
+    for (const name of Object.keys(schemas) as ToolName[]) {
+      const [description, properties, required] = schemas[name];
+      yield* server.addTool({
+        tool: new McpSchema.Tool({
+          name, description,
+          inputSchema: { type: "object", properties, required: [...required], additionalProperties: false },
+          ...(readOnly.has(name) ? { annotations: { readOnlyHint: true } } : {}),
         }),
-      })),
-    });
+        annotations: readOnly.has(name) ? Context.add(Context.empty(), Tool.Readonly, true) : Context.empty(),
+        handle: Effect.fnUntraced(function* (input) {
+          const scope = Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext));
+          const execution = scope?.imExecution;
+          if (!execution) return yield* imError("This tool requires an active IM turn.");
+          return yield* Effect.tryPromise({
+            try: (signal) => runImTool(services, execution, name, isRecord(input) ? input : {}, signal),
+            catch: imError,
+          });
+        }, Effect.match({
+          onFailure: (error) => new McpSchema.CallToolResult({ isError: true, content: [{ type: "text", text: error.message }] }),
+          onSuccess: (value) => new McpSchema.CallToolResult({
+            isError: false,
+            content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }],
+            ...(isRecord(value) ? { structuredContent: value } : {}),
+          }),
+        })),
+      });
+    }
+  }
+  if (services.leaders && services.leaderMemories) {
+    for (const name of Object.keys(navigatorMemorySchemas) as NavigatorMemoryToolName[]) {
+      const [description, properties, required] = navigatorMemorySchemas[name];
+      yield* server.addTool({
+        tool: new McpSchema.Tool({
+          name,
+          description,
+          inputSchema: { type: "object", properties, required: [...required], additionalProperties: false },
+          ...(navigatorMemoryReadOnly.has(name) ? { annotations: { readOnlyHint: true } } : {}),
+        }),
+        annotations: navigatorMemoryReadOnly.has(name)
+          ? Context.add(Context.empty(), Tool.Readonly, true)
+          : Context.empty(),
+        handle: Effect.fnUntraced(function* (input) {
+          const scope = Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext));
+          return yield* runNavigatorMemoryTool(
+            services,
+            {
+              threadId: scope?.thread?.threadId,
+              execution: scope?.imExecution,
+            },
+            name,
+            isRecord(input) ? input : {},
+          );
+        }, Effect.match({
+          onFailure: (error) => new McpSchema.CallToolResult({ isError: true, content: [{ type: "text", text: error.message }] }),
+          onSuccess: (value) => new McpSchema.CallToolResult({
+            isError: false,
+            content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }],
+            ...(isRecord(value) ? { structuredContent: value } : {}),
+          }),
+        })),
+      });
+    }
+  }
+  if (services.leaders && services.taskQueue) {
+    for (const name of Object.keys(navigatorTaskSchemas) as NavigatorTaskToolName[]) {
+      const [description, properties, required] = navigatorTaskSchemas[name];
+      yield* server.addTool({
+        tool: new McpSchema.Tool({
+          name,
+          description,
+          inputSchema: { type: "object", properties, required: [...required], additionalProperties: false },
+          ...(navigatorTaskReadOnly.has(name) ? { annotations: { readOnlyHint: true } } : {}),
+        }),
+        annotations: navigatorTaskReadOnly.has(name)
+          ? Context.add(Context.empty(), Tool.Readonly, true)
+          : Context.empty(),
+        handle: Effect.fnUntraced(function* (input) {
+          const scope = Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext));
+          return yield* runNavigatorTaskTool(
+            services,
+            {
+              threadId: scope?.thread?.threadId,
+              execution: scope?.imExecution,
+            },
+            name,
+            isRecord(input) ? input : {},
+          );
+        }, Effect.match({
+          onFailure: (error) => new McpSchema.CallToolResult({ isError: true, content: [{ type: "text", text: error.message }] }),
+          onSuccess: (value) => new McpSchema.CallToolResult({
+            isError: false,
+            content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }],
+            ...(isRecord(value) ? { structuredContent: value } : {}),
+          }),
+        })),
+      });
+    }
   }
 }));

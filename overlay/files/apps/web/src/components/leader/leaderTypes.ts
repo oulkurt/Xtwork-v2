@@ -15,6 +15,86 @@ export function emitNavigatorsChanged(): void {
   }
 }
 
+export function emitNavigatorCardsChanged(threadId?: string): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("xtwork:navigator-cards-changed", {
+        detail: threadId ? { threadId } : undefined,
+      }),
+    );
+  }
+}
+
+export function emitOpenNavigatorConfig(leaderId?: string): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("xtwork:open-navigator-config", {
+        detail: leaderId ? { leaderId } : undefined,
+      }),
+    );
+  }
+}
+
+export interface LeaderMemoryItem {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly scope: string;
+  readonly owner: "user" | "bot";
+  readonly text: string;
+  readonly source: "manual" | "remember_command" | "auto" | "legacy_markdown";
+  readonly sourceThreadId: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly inContext: boolean;
+}
+
+export interface LeaderMemoryListResponse {
+  readonly scope: string;
+  readonly entries: readonly LeaderMemoryItem[];
+  readonly usedChars: number;
+  readonly budgetChars: number;
+  readonly omittedCount: number;
+  readonly maxEntries?: number;
+  readonly maxEntryChars?: number;
+}
+
+export interface LeaderMentionItem {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly leaderName: string;
+  readonly leaderAvatar: string;
+  readonly originThreadId: string;
+  readonly targetThreadId: string | null;
+  readonly targetRunId: string | null;
+  readonly prompt: string;
+  readonly replyText: string | null;
+  readonly error: string | null;
+  readonly status: "queued" | "running" | "completed" | "failed";
+  readonly excerptIncluded: boolean;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly completedAt: number | null;
+}
+
+export interface LeaderMemoryReceiptItem {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly leaderName: string;
+  readonly leaderAvatar: string;
+  readonly scope: string;
+  readonly owner: "user" | "bot";
+  readonly text: string;
+  readonly source: "manual" | "remember_command" | "auto" | "legacy_markdown";
+  readonly sourceThreadId: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface NavigatorThreadCardsResponse {
+  readonly mentions: readonly LeaderMentionItem[];
+  readonly memoryReceipts: readonly LeaderMemoryReceiptItem[];
+}
+
 export interface LeaderAwarenessScope {
   readonly kind: "none" | "all_local" | "projects";
   readonly projectIds: readonly string[];
@@ -114,6 +194,83 @@ export interface LeaderBindingSummary {
   readonly claimed?: boolean;
 }
 
+export type LeaderTaskStatus = "queued" | "in_progress" | "blocked" | "done" | "cancelled";
+
+export interface LeaderTaskItem {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly leaderName: string;
+  readonly leaderAvatar: string;
+  readonly todoItemId: string | null;
+  readonly title: string;
+  readonly description: string;
+  readonly projectId: string | null;
+  readonly status: LeaderTaskStatus;
+  readonly tags: readonly string[];
+  readonly blockedReason: string | null;
+  readonly resultSummary: string | null;
+  readonly handoffNote: string | null;
+  readonly handoffFromLeaderId: string | null;
+  readonly threadId: string | null;
+  readonly runId: string | null;
+  readonly attemptCount: number;
+  readonly maxAttempts: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly startedAt: number | null;
+  readonly completedAt: number | null;
+}
+
+export interface LeaderTaskSummaryCounts {
+  readonly queuedCount: number;
+  readonly inProgressCount: number;
+  readonly blockedCount: number;
+  readonly doneCount: number;
+  readonly totalActiveCount: number;
+}
+
+export interface LeaderTaskListResponse {
+  readonly tasks: readonly LeaderTaskItem[];
+  readonly counts: LeaderTaskSummaryCounts;
+}
+
+export type LeaderInstructionUpdateStatus = "up_to_date" | "update_available" | "dismissed";
+
+export interface LeaderInstructionUpdateInfo {
+  readonly status: LeaderInstructionUpdateStatus;
+  readonly templateId: string;
+  readonly templateLabel: string;
+  readonly templateLabelEn: string;
+  readonly currentVersion: number;
+  readonly latestVersion: number;
+  readonly customized: boolean;
+  readonly currentRole: string;
+  readonly recommendedRole: string;
+  readonly recommendedRoleEn: string;
+  readonly appendSnippet: string;
+  readonly appendSnippetEn: string;
+  readonly changelog: string;
+  readonly changelogEn: string;
+  readonly canRevert: boolean;
+}
+
+export type ScheduledTaskConcurrencyPolicy = "forbid" | "forbid_unarchived" | "allow";
+
+export interface ScheduledTaskGuardItem {
+  readonly taskId: string;
+  readonly concurrencyPolicy: ScheduledTaskConcurrencyPolicy;
+  readonly consecutiveFailures: number;
+  readonly maxConsecutiveFailures: number;
+  readonly circuitOpen: boolean;
+  readonly circuitOpenedAt: string | null;
+  readonly circuitReason: string | null;
+  readonly lastSpawnedThreadId: string | null;
+  readonly lastSkippedAt: string | null;
+  readonly lastSkipReason: string | null;
+  readonly humanEnableRequired: boolean;
+  readonly updatedAt: string;
+}
+
 export interface LeaderListItem {
   readonly leader: LeaderProfile;
   readonly bindings: readonly LeaderBindingSummary[];
@@ -129,6 +286,8 @@ export interface LeaderListItem {
   readonly latestCompletedAtMs?: number | null;
   readonly pendingApprovalCount: number;
   readonly pausedPendingCount: number;
+  readonly taskCounts?: LeaderTaskSummaryCounts;
+  readonly hasInstructionUpdate?: boolean;
 }
 
 export interface LeaderScopedThread {
@@ -197,6 +356,9 @@ export interface LeaderOverview {
     readonly threads: readonly LeaderScopedThread[];
   };
   readonly approvals: readonly LeaderApprovalItem[];
+  readonly tasks?: readonly LeaderTaskItem[];
+  readonly taskCounts?: LeaderTaskSummaryCounts;
+  readonly instructionUpdate?: LeaderInstructionUpdateInfo;
 }
 
 export function navigatorChannelLabel(platform: RemoteImChannel, lang: NavigatorLang): string {

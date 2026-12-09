@@ -15,6 +15,7 @@ import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import { XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import { forkParked } from "../serverActivation.ts";
 import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
 import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
@@ -43,9 +44,38 @@ import {
 } from "./XtworkImSecurity.ts";
 import { makeLeaderStore, sanitizeBindingPlatform, type LeaderStore, type PersistedRunPolicy, type ProviderPolicyState } from "./XtworkLeaderStore.ts";
 import { buildOwnerNeedsYou, redactDiagnosticText } from "./XtworkLeaderAwareness.ts";
+import {
+  formatLeaderMemoryContextPrompt,
+  makeLeaderMemoryStore,
+  type LeaderMemoryStore,
+} from "./XtworkLeaderMemoryStore.ts";
+import {
+  makeLeaderMentionService,
+  type LeaderMentionService,
+} from "./XtworkLeaderMentions.ts";
+import {
+  makeLeaderTaskQueue,
+  normalizeTaskStatus,
+  sanitizeTaskTags,
+  summarizeTaskCounts,
+  type LeaderTaskQueue,
+  type LeaderTaskStatus,
+} from "./XtworkLeaderTaskQueue.ts";
+import {
+  makeScheduledTaskGuard,
+  normalizeConcurrencyPolicy,
+  sanitizeMaxConsecutiveFailures,
+  type ScheduledTaskGuardStore,
+} from "./XtworkScheduledTaskGuard.ts";
+import {
+  makeLeaderInstructionService,
+  type LeaderInstructionService,
+} from "./XtworkLeaderInstructions.ts";
 
 export interface XtworkPolicyHook {
   readonly isProtectedThread: (threadId: string | undefined) => boolean;
+  readonly isLeaderPinnedThread?: (threadId: string | undefined) => boolean;
+  readonly resolveNavigatorTurnContext?: (threadId: string) => Effect.Effect<string>;
   readonly resolveProviderPolicy: (
     threadId: string,
     runId?: string | null,
@@ -76,6 +106,22 @@ export function isProtectedXtworkThread(threadId: string | undefined): boolean {
   if (!threadId) return false;
   if (activePolicyHook) return activePolicyHook.isProtectedThread(threadId);
   return isImThread(threadId);
+}
+
+export function isXtworkLeaderPinnedThread(threadId: string | undefined): boolean {
+  if (!threadId) return false;
+  if (activePolicyHook?.isLeaderPinnedThread) {
+    return activePolicyHook.isLeaderPinnedThread(threadId);
+  }
+  return threadId.startsWith("xtwork-leader-");
+}
+
+export function resolveXtworkNavigatorTurnContext(threadId: string): Effect.Effect<string> {
+  if (!threadId || isProtectedXtworkThread(threadId)) return Effect.succeed("");
+  if (activePolicyHook?.resolveNavigatorTurnContext) {
+    return activePolicyHook.resolveNavigatorTurnContext(threadId).pipe(Effect.orElseSucceed(() => ""));
+  }
+  return Effect.succeed("");
 }
 
 export function resolveXtworkProviderPolicy(
@@ -123,6 +169,11 @@ export function recordXtworkNativeThreadPolicy(
 interface ImService {
   readonly host?: XtworkImBridgeHost;
   readonly memory?: XtworkImMemory;
+  readonly leaderMemories?: LeaderMemoryStore;
+  readonly mentions?: LeaderMentionService;
+  readonly taskQueue?: LeaderTaskQueue;
+  readonly scheduledTaskGuard?: ScheduledTaskGuardStore;
+  readonly leaderInstructions?: LeaderInstructionService;
   readonly dispatch?: ImDispatcher;
   readonly leaders?: LeaderStore;
   readonly projection?: ProjectionStoreV2["Service"];
@@ -657,11 +708,120 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
   const orchestrator = Option.getOrUndefined(yield* Effect.serviceOption(OrchestratorV2));
   const projects = Option.getOrUndefined(yield* Effect.serviceOption(ManagedProjectFolders));
+  const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
   const leaders = yield* makeLeaderStore().pipe(Effect.orElseSucceed(() => undefined));
+  const options = yield* Effect.try({ try: bridgeOptions, catch: imError }).pipe(Effect.orElseSucceed(() => undefined));
+  const memory = options ? new XtworkImMemory(options.companionDir) : undefined;
+  if (memory) {
+    yield* tryWork(() => memory.ensureMigrated(DEFAULT_LEADER_ID)).pipe(Effect.ignore);
+  }
+  const leaderMemories = leaders
+    ? yield* makeLeaderMemoryStore(memory).pipe(Effect.orElseSucceed(() => undefined))
+    : undefined;
+
+  const baseService: ImService = {
+    approvals,
+    pendingBindingSyncs,
+    ...(leaders ? { leaders } : {}),
+    ...(memory ? { memory } : {}),
+    ...(leaderMemories ? { leaderMemories } : {}),
+    ...(projection ? { projection } : {}),
+    ...(orchestrator ? { orchestrator } : {}),
+    ...(projects ? { projects } : {}),
+    markReplySucceeded: (turnId: string) => { repliedTurns.add(turnId); },
+    hasReplySucceeded: (turnId: string) => repliedTurns.has(turnId),
+    eventsSince: (after: number) => events.filter((item) => item.sequence > after),
+  };
+
+  const mentions = leaders
+    ? yield* makeLeaderMentionService({
+        leaders,
+        ...(orchestrator ? { orchestrator } : {}),
+        ensureLeaderThread: (targetLeaderId) => ensureLeaderDesktopThread(baseService, targetLeaderId, false),
+      }).pipe(Effect.orElseSucceed(() => undefined))
+    : undefined;
+
+  const taskQueue = leaders
+    ? yield* makeLeaderTaskQueue({
+        leaders,
+        ...(orchestrator ? { orchestrator } : {}),
+        ...(projects ? { projects } : {}),
+        onTodoSync: ({ todoItemId, status }) => {
+          if (status !== "done" || !plugins?.host) return Effect.void;
+          const host = plugins.host;
+          return tryWork((signal) =>
+            host.callView({ pluginId: "todo", method: "complete" }, { id: todoItemId, done: true }, signal),
+          ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                plugins.events.emit({ event: "plugin.viewsNotify", data: { pluginId: "todo" } });
+              }),
+            ),
+            Effect.ignore,
+          );
+        },
+      }).pipe(Effect.orElseSucceed(() => undefined))
+    : undefined;
+
+  if (mentions) {
+    yield* mentions.reconcileStaleMentions().pipe(Effect.ignore);
+  }
+  if (taskQueue) {
+    yield* taskQueue.reconcileStaleTasks().pipe(Effect.ignore);
+  }
+  const scheduledTaskGuard = yield* makeScheduledTaskGuard().pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  const leaderInstructions = leaders
+    ? yield* makeLeaderInstructionService({
+        leaders,
+        ...(memory ? { memory } : {}),
+      }).pipe(Effect.orElseSucceed(() => undefined))
+    : undefined;
 
   if (leaders) {
     const hook: XtworkPolicyHook = {
       isProtectedThread: leaders.isProtectedThreadSync,
+      isLeaderPinnedThread: (threadId) => {
+        if (!threadId) return false;
+        return (
+          Boolean(leaders.getLeaderByPinnedThreadSync(threadId)) ||
+          Boolean(taskQueue?.isLeaderTaskThreadSync(threadId)) ||
+          threadId.startsWith("xtwork-leader-")
+        );
+      },
+      resolveNavigatorTurnContext: (threadId) =>
+        Effect.gen(function* () {
+          if (leaders.isProtectedThreadSync(threadId)) return "";
+          const boundTask = taskQueue?.getTaskBindingByThreadSync(threadId);
+          const leader = boundTask
+            ? leaders.getLeaderSync(boundTask.leaderId) ??
+              (yield* leaders.getLeader(boundTask.leaderId))
+            : leaders.getLeaderByPinnedThreadSync(threadId) ??
+              (yield* leaders.getLeaderByPinnedThread(threadId));
+          if (!leader || leader.status === "archived") return "";
+          if (!leaderMemories) {
+            return leader.role.trim()
+              ? `Navigator identity (${leader.name}):\n${leader.role.trim()}`
+              : "";
+          }
+          const budget = yield* leaderMemories
+            .listMemories(leader.id, "private")
+            .pipe(Effect.orElseSucceed(() => undefined));
+          if (!budget) return "";
+          const roleFromFile = memory
+            ? yield* tryWork(() => memory.read("role", undefined, leader.id)).pipe(
+                Effect.orElseSucceed(() => ""),
+              )
+            : "";
+          return formatLeaderMemoryContextPrompt({
+            leaderName: leader.name,
+            role: roleFromFile || leader.role,
+            scope: "private",
+            budget,
+            allowSilentAutoMemory: true,
+          });
+        }).pipe(Effect.orElseSucceed(() => "")),
       resolveProviderPolicy: leaders.resolveProviderPolicySync,
       hasPersistedRunPolicy: leaders.hasRunPolicySync,
       bindRunPolicyInTxn: (commandId, threadId, runId) =>
@@ -684,21 +844,13 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   }
 
   const defaultService: ImService = {
-    approvals,
-    pendingBindingSyncs,
-    ...(leaders ? { leaders } : {}),
-    ...(projection ? { projection } : {}),
-    ...(orchestrator ? { orchestrator } : {}),
-    ...(projects ? { projects } : {}),
-    markReplySucceeded: (turnId: string) => { repliedTurns.add(turnId); },
-    hasReplySucceeded: (turnId: string) => repliedTurns.has(turnId),
-    eventsSince: (after: number) => events.filter((item) => item.sequence > after),
+    ...baseService,
+    ...(mentions ? { mentions } : {}),
+    ...(taskQueue ? { taskQueue } : {}),
+    ...(scheduledTaskGuard ? { scheduledTaskGuard } : {}),
+    ...(leaderInstructions ? { leaderInstructions } : {}),
   };
-  const options = yield* Effect.try({ try: bridgeOptions, catch: imError }).pipe(Effect.orElseSucceed(() => undefined));
-  if (options === undefined || leaders === undefined) return defaultService;
-  const memory = new XtworkImMemory(options.companionDir);
-  yield* tryWork(() => memory.ensureMigrated(DEFAULT_LEADER_ID)).pipe(Effect.ignore);
-  // Sync default Leader's role from migrated ROLE.md if database role is empty.
+  if (options === undefined || leaders === undefined || memory === undefined) return defaultService;
   const migratedRole = yield* tryWork(() => memory.read("role", undefined, DEFAULT_LEADER_ID)).pipe(
     Effect.orElseSucceed(() => ""),
   );
@@ -707,7 +859,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     yield* leaders.updateLeader(DEFAULT_LEADER_ID, { role: migratedRole });
   }
 
-  const dispatch = yield* makeDispatcher(options.dataDir, memory, leaders);
+  const dispatch = yield* makeDispatcher(options.dataDir, memory, leaders, leaderMemories);
   const queue = yield* Queue.unbounded<BridgeEvent>();
   const epoch = (yield* Clock.currentTimeMillis) * 1000;
   let sequence = epoch;
@@ -1013,6 +1165,17 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
   });
 
   const boundPlatforms = yield* service.leaders.listBoundPlatforms(latestLeader.id);
+  const leaderTasks = service.taskQueue
+    ? yield* service.taskQueue
+        .listTasks({ leaderId: latestLeader.id, limit: 100 })
+        .pipe(Effect.orElseSucceed(() => []))
+    : [];
+  const taskCounts = summarizeTaskCounts(leaderTasks);
+  const instructionUpdate = service.leaderInstructions
+    ? yield* service.leaderInstructions
+        .inspectLeader(latestLeader)
+        .pipe(Effect.orElseSucceed(() => undefined))
+    : undefined;
 
   return {
     leader: latestLeader,
@@ -1022,6 +1185,9 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
     pausedPending,
     needsYou: ownerNeedsYou.awareness,
     approvals: ownerNeedsYou.approvals,
+    tasks: leaderTasks,
+    taskCounts,
+    ...(instructionUpdate ? { instructionUpdate } : {}),
   };
 });
 
@@ -1247,21 +1413,192 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
   const rawPath = url.pathname.slice("/api/xtwork/im/".length);
   const action = rawPath.replaceAll("/", ".");
   const isLeaderPath = rawPath === "leaders" || rawPath.startsWith("leaders/");
-  if ((isLeaderPath || ["approvals", "onboarding.events", "companion.role", "contacts", "people", "access", "paused", "connections.rebind"].includes(action)) &&
+  const isThreadNavigatorPath = rawPath.startsWith("threads/");
+  const isTasksRootPath = rawPath === "tasks";
+  const isScheduledTasksGuardPath = rawPath.startsWith("scheduled-tasks/");
+  if ((isLeaderPath || isThreadNavigatorPath || isTasksRootPath || isScheduledTasksGuardPath || ["approvals", "onboarding.events", "companion.role", "contacts", "people", "access", "paused", "connections.rebind"].includes(action)) &&
       session.value.subject !== "desktop-bootstrap") {
     return failure("请从本机桌面查看此数据。", 403);
+  }
+
+  if (isScheduledTasksGuardPath) {
+    if (!service.scheduledTaskGuard) return failure("定时任务护栏服务暂不可用。", 503);
+    const segments = rawPath.split("/").filter(Boolean);
+    if (!writing && segments.length === 2 && segments[1] === "guards") {
+      const guards = yield* service.scheduledTaskGuard.listGuards().pipe(Effect.orElseSucceed(() => []));
+      return response({ guards });
+    }
+    const taskId = segments[1] ? decodeURIComponent(segments[1]) : "";
+    const verb = segments[2];
+    const body = writing
+      ? yield* request.json.pipe(
+          Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(32)),
+          Effect.option,
+        )
+      : Option.some({} as unknown);
+    const params = Option.isSome(body) && isRecord(body.value) ? body.value : {};
+    if (taskId && writing && verb === "guard") {
+      const concurrencyPolicy =
+        params.concurrencyPolicy !== undefined
+          ? normalizeConcurrencyPolicy(params.concurrencyPolicy)
+          : undefined;
+      const maxConsecutiveFailures =
+        params.maxConsecutiveFailures !== undefined
+          ? sanitizeMaxConsecutiveFailures(Number(params.maxConsecutiveFailures))
+          : undefined;
+      const guard = yield* service.scheduledTaskGuard.updateGuardPolicy({
+        taskId,
+        ...(concurrencyPolicy !== undefined ? { concurrencyPolicy } : {}),
+        ...(maxConsecutiveFailures !== undefined ? { maxConsecutiveFailures } : {}),
+      });
+      return response({ guard });
+    }
+    if (taskId && writing && verb === "reset-circuit") {
+      const guard = yield* service.scheduledTaskGuard.resetCircuitAndClearHumanGate(taskId);
+      return response({ guard });
+    }
+    return failure("找不到对应的定时任务护栏操作。", 404);
+  }
+
+  if (isTasksRootPath) {
+    if (writing) return failure("找不到对应的任务操作。", 404);
+    if (!service.taskQueue) return response({ tasks: [], counts: summarizeTaskCounts([]) });
+    const filterLeaderId = url.searchParams.get("leaderId") ?? undefined;
+    const filterTodoId = url.searchParams.get("todoItemId") ?? undefined;
+    const rawStatus = url.searchParams.get("status");
+    const filterStatus: LeaderTaskStatus | undefined =
+      rawStatus === "queued" ||
+      rawStatus === "in_progress" ||
+      rawStatus === "blocked" ||
+      rawStatus === "done" ||
+      rawStatus === "cancelled"
+        ? normalizeTaskStatus(rawStatus)
+        : undefined;
+    const tasks = yield* service.taskQueue
+      .listTasks({
+        ...(filterLeaderId ? { leaderId: filterLeaderId } : {}),
+        ...(filterTodoId ? { todoItemId: filterTodoId } : {}),
+        ...(filterStatus ? { status: filterStatus } : {}),
+      })
+      .pipe(Effect.orElseSucceed(() => []));
+    return response({ tasks, counts: summarizeTaskCounts(tasks) });
+  }
+
+  if (isThreadNavigatorPath) {
+    const segments = rawPath.split("/").filter(Boolean);
+    if (!writing && segments.length === 3 && segments[2] === "navigator-cards") {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "");
+      if (!targetThreadId) return failure("缺少对话标识。", 400);
+      const mentions = service.mentions
+        ? yield* service.mentions.listForOriginThread(targetThreadId).pipe(Effect.orElseSucceed(() => []))
+        : [];
+      const rawReceipts = service.leaderMemories
+        ? yield* service.leaderMemories.listThreadReceipts(targetThreadId).pipe(Effect.orElseSucceed(() => []))
+        : [];
+      const memoryReceipts = rawReceipts.map((entry) => {
+        const ownerLeader = service.leaders?.getLeaderSync(entry.leaderId);
+        return {
+          ...entry,
+          leaderName: ownerLeader?.name ?? entry.leaderId,
+          leaderAvatar: ownerLeader?.avatar ?? "",
+        };
+      });
+      return response({ mentions, memoryReceipts });
+    }
+    return failure("找不到对应的对话操作。", 404);
   }
 
   if (isLeaderPath) {
     if (!service.leaders) return failure("领航员服务暂不可用。", 503);
     const segments = rawPath.split("/").filter(Boolean);
-    const body = writing
+    const body = writing && request.method !== "DELETE"
       ? yield* request.json.pipe(
           Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(80)),
           Effect.option,
         )
       : Option.some({} as unknown);
     const params = Option.isSome(body) && isRecord(body.value) ? body.value : {};
+
+    if (writing && segments.length === 2 && segments[1] === "promote-thread") {
+      if (!service.orchestrator) return failure("对话编排服务暂不可用。", 503);
+      const threadIdStr = typeof params.threadId === "string" ? params.threadId.trim() : "";
+      if (!threadIdStr) return failure("缺少要转为领航员的对话标识。", 400);
+      if (service.leaders.isProtectedThreadSync(threadIdStr) || isImThread(threadIdStr)) {
+        return failure("受保护的远程 IM 对话不可转为桌面领航员。", 409);
+      }
+      const existingOwner = yield* service.leaders.getLeaderByPinnedThread(threadIdStr);
+      if (existingOwner) {
+        return failure("该对话已经是领航员的专属对话。", 409);
+      }
+      const targetThreadId = ThreadId.make(threadIdStr);
+      const shell = yield* service.orchestrator
+        .getThreadShell(targetThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (!shell || shell.deletedAt !== null || shell.archivedAt !== null) {
+        return failure("找不到目标对话或该对话已归档。", 404);
+      }
+      const activeRuns = yield* service.orchestrator
+        .getThreadRecords(targetThreadId, ["runs"], { runStatuses: activeStatuses })
+        .pipe(Effect.orElseSucceed(() => ({ runs: [] })));
+      if (activeRuns.runs.length > 0) {
+        return failure("对话正在运行中，请等待当前回合结束或停止后再转为领航员。", 409);
+      }
+      const roleText = typeof params.role === "string" ? params.role : undefined;
+      if (roleText !== undefined && Buffer.byteLength(roleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
+        return failure("角色说明不能超过 64 KiB。", 400);
+      }
+      const awarenessScope: AwarenessScope = isRecord(params.awarenessScope)
+        ? {
+            kind:
+              params.awarenessScope.kind === "none" ||
+              params.awarenessScope.kind === "projects" ||
+              params.awarenessScope.kind === "all_local"
+                ? params.awarenessScope.kind
+                : "all_local",
+            projectIds: Array.isArray(params.awarenessScope.projectIds)
+              ? params.awarenessScope.projectIds.filter((id): id is string => typeof id === "string")
+              : [],
+          }
+        : { kind: "all_local", projectIds: [] };
+      const name =
+        typeof params.name === "string" && params.name.trim().length > 0
+          ? params.name.trim()
+          : shell.title.trim() || "新领航员";
+      const newLeaderId = `leader-${randomUUID().slice(0, 8)}`;
+      if (service.memory && roleText) {
+        const writeRole = yield* tryWork(() => service.memory!.write("role", roleText, undefined, newLeaderId)).pipe(
+          Effect.result,
+        );
+        if (writeRole._tag === "Failure") {
+          return failure(writeRole.failure.message, 400);
+        }
+      }
+      const created = yield* service.leaders
+        .createLeader({
+          id: newLeaderId,
+          name,
+          ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
+          ...(roleText !== undefined ? { role: roleText } : {}),
+          pinnedThreadId: threadIdStr,
+          awarenessScope,
+        })
+        .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+      if (created._tag === "Failure") {
+        const status = created.failure.code === "THREAD_ALREADY_NAVIGATOR" ? 409 : 400;
+        return failure(created.failure.message, status);
+      }
+      if (created.success.name !== shell.title) {
+        yield* service.orchestrator
+          .dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make(`leader-promote:${created.success.id}:${Date.now()}:${randomUUID().slice(0, 6)}`),
+            threadId: targetThreadId,
+            title: created.success.name,
+          })
+          .pipe(Effect.ignore);
+      }
+      return response({ leader: created.success, threadId: threadIdStr });
+    }
 
     if (!writing && segments.length === 1) {
       yield* service.leaders.ensureDefaultLeader();
@@ -1279,16 +1616,22 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               bindings: overview.bindings,
               boundPlatforms: overview.boundPlatforms,
               connections: overview.connections,
-              needsYouCount: overview.approvals.length + overview.pausedPending.length + nonApprovalNeedsYou,
+              needsYouCount:
+                overview.approvals.length +
+                overview.pausedPending.length +
+                nonApprovalNeedsYou +
+                overview.taskCounts.blockedCount,
               startingCount: overview.needsYou.startingCount,
-              runningCount: overview.needsYou.runningCount,
-              waitingCount: overview.needsYou.waitingCount,
+              runningCount: overview.needsYou.runningCount + overview.taskCounts.inProgressCount,
+              waitingCount: overview.needsYou.waitingCount + overview.taskCounts.blockedCount,
               failedCount: overview.needsYou.failedCount,
               completedCount: overview.needsYou.completedCount,
               latestCompletedKey: overview.needsYou.latestCompletedKey,
               latestCompletedAtMs: overview.needsYou.latestCompletedAtMs,
               pendingApprovalCount: overview.approvals.length,
               pausedPendingCount: overview.pausedPending.length,
+              taskCounts: overview.taskCounts,
+              hasInstructionUpdate: overview.instructionUpdate?.status === "update_available",
             };
           }),
         ),
@@ -1674,6 +2017,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             );
             if (isRecord(listed) && Array.isArray(listed.items)) pausedPending = listed.items;
           }
+          if (!nextPaused && service.taskQueue) {
+            yield* service.taskQueue.kickLeader(updated.id).pipe(Effect.ignore);
+          }
           return response({ leader: updated, pausedPending });
         }),
       );
@@ -1718,6 +2064,329 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       }).pipe(
         Effect.match({ onSuccess: (val) => response(val), onFailure: (err) => failure(err.message, 400) }),
       );
+    }
+
+    if (subAction === "memories") {
+      if (!service.leaderMemories) return failure("领航员记忆服务暂不可用。", 503);
+      const existing = yield* service.leaders.getLeader(leaderId);
+      if (!existing || existing.status === "archived") return failure("找不到对应的领航员。", 404);
+      const requestedScope =
+        typeof params.scope === "string"
+          ? params.scope
+          : url.searchParams.get("scope") ?? "private";
+      const memoryId = segments[3] ? decodeURIComponent(segments[3]) : undefined;
+      const memoryVerb = segments[4];
+
+      if (!writing && !memoryId) {
+        const listed = yield* service.leaderMemories
+          .listMemories(existing.id, requestedScope)
+          .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+        if (listed._tag === "Failure") return failure(listed.failure.message, 400);
+        return response({
+          scope: requestedScope,
+          entries: listed.success.entries,
+          usedChars: listed.success.usedChars,
+          budgetChars: listed.success.budgetChars,
+          omittedCount: listed.success.omitted.length,
+          maxEntries: listed.success.maxEntries,
+          maxEntryChars: listed.success.maxEntryChars,
+        });
+      }
+
+      if (writing && !memoryId) {
+        const text = typeof params.text === "string" ? params.text : "";
+        const source =
+          params.source === "remember_command" ? ("remember_command" as const) : ("manual" as const);
+        const sourceThreadId =
+          typeof params.sourceThreadId === "string" && params.sourceThreadId.trim().length > 0
+            ? params.sourceThreadId.trim()
+            : null;
+        const created = yield* service.leaderMemories
+          .createMemory({
+            leaderId: existing.id,
+            scope: requestedScope,
+            text,
+            actor: "user",
+            source,
+            sourceThreadId,
+          })
+          .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+        if (created._tag === "Failure") {
+          const status = created.failure.code === "MEMORY_LIMIT_REACHED" ? 409 : 400;
+          return failure(created.failure.message, status);
+        }
+        const budget = yield* service.leaderMemories
+          .listMemories(existing.id, requestedScope)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        return response({
+          entry: created.success.entry,
+          deduped: created.success.deduped,
+          ...(budget
+            ? {
+                entries: budget.entries,
+                usedChars: budget.usedChars,
+                budgetChars: budget.budgetChars,
+                omittedCount: budget.omitted.length,
+              }
+            : {}),
+        });
+      }
+
+      if (memoryId && (request.method === "PATCH" || (request.method === "POST" && memoryVerb === "update"))) {
+        const text = typeof params.text === "string" ? params.text : "";
+        const updated = yield* service.leaderMemories
+          .updateMemory({
+            leaderId: existing.id,
+            memoryId,
+            text,
+            actor: "user",
+          })
+          .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+        if (updated._tag === "Failure") {
+          const status = updated.failure.code === "MEMORY_NOT_FOUND" ? 404 : 400;
+          return failure(updated.failure.message, status);
+        }
+        const budget = yield* service.leaderMemories
+          .listMemories(existing.id, updated.success.scope)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        return response({
+          entry: updated.success,
+          ...(budget
+            ? {
+                entries: budget.entries,
+                usedChars: budget.usedChars,
+                budgetChars: budget.budgetChars,
+                omittedCount: budget.omitted.length,
+              }
+            : {}),
+        });
+      }
+
+      if (memoryId && (request.method === "DELETE" || (request.method === "POST" && memoryVerb === "delete"))) {
+        const deleted = yield* service.leaderMemories
+          .deleteMemory({
+            leaderId: existing.id,
+            memoryId,
+            actor: "user",
+          })
+          .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+        if (deleted._tag === "Failure") {
+          const status = deleted.failure.code === "MEMORY_NOT_FOUND" ? 404 : 400;
+          return failure(deleted.failure.message, status);
+        }
+        const budget = yield* service.leaderMemories
+          .listMemories(existing.id, requestedScope)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        return response({
+          deleted: true,
+          id: deleted.success.id,
+          ...(budget
+            ? {
+                entries: budget.entries,
+                usedChars: budget.usedChars,
+                budgetChars: budget.budgetChars,
+                omittedCount: budget.omitted.length,
+              }
+            : {}),
+        });
+      }
+
+      return failure("找不到对应的记忆操作。", 404);
+    }
+
+    if (subAction === "tasks") {
+      if (!service.taskQueue) return failure("领航员后台任务服务暂不可用。", 503);
+      const existing = yield* service.leaders.getLeader(leaderId);
+      if (!existing || existing.status === "archived") return failure("找不到对应的领航员。", 404);
+      const taskId = segments[3] ? decodeURIComponent(segments[3]) : undefined;
+      const taskVerb = segments[4];
+
+      if (!writing && !taskId) {
+        const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
+        return response({ tasks, counts: summarizeTaskCounts(tasks) });
+      }
+
+      if (writing && !taskId) {
+        const title = typeof params.title === "string" ? params.title : "";
+        const description = typeof params.description === "string" ? params.description : "";
+        const todoItemId = typeof params.todoItemId === "string" ? params.todoItemId : null;
+        const projectId = typeof params.projectId === "string" ? params.projectId : null;
+        const tags = Array.isArray(params.tags) ? sanitizeTaskTags(params.tags) : undefined;
+        const queued = yield* service.taskQueue
+          .enqueueTask({
+            leaderId: existing.id,
+            title,
+            description,
+            todoItemId,
+            projectId,
+            ...(tags ? { tags } : {}),
+          })
+          .pipe(Effect.result);
+        if (queued._tag === "Failure") {
+          const status = queued.failure.code === "LEADER_NOT_FOUND" ? 404 : 400;
+          return failure(queued.failure.message, status);
+        }
+        const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
+        return response({
+          task: queued.success.task,
+          deduped: queued.success.deduped,
+          tasks,
+          counts: summarizeTaskCounts(tasks),
+        });
+      }
+
+      if (taskId && writing && taskVerb === "wake") {
+        const replyText = typeof params.replyText === "string" ? params.replyText : "";
+        const addTags = Array.isArray(params.addTags) ? sanitizeTaskTags(params.addTags) : undefined;
+        const woken = yield* service.taskQueue
+          .wakeTask({
+            taskId,
+            replyText,
+            ...(addTags ? { addTags } : {}),
+          })
+          .pipe(Effect.result);
+        if (woken._tag === "Failure") {
+          const status =
+            woken.failure.code === "TASK_NOT_FOUND" || woken.failure.code === "LEADER_NOT_FOUND"
+              ? 404
+              : 409;
+          return failure(woken.failure.message, status);
+        }
+        const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
+        return response({ task: woken.success, tasks, counts: summarizeTaskCounts(tasks) });
+      }
+
+      if (taskId && writing && taskVerb === "handoff") {
+        const targetLeaderId = typeof params.targetLeaderId === "string" ? params.targetLeaderId.trim() : "";
+        if (!targetLeaderId) return failure("请选择要转交的目标领航员。", 400);
+        const note = typeof params.note === "string" ? params.note : "";
+        const addTags = Array.isArray(params.addTags) ? sanitizeTaskTags(params.addTags) : undefined;
+        const handed = yield* service.taskQueue
+          .handoffTask({
+            taskId,
+            toLeaderId: targetLeaderId,
+            actor: "user",
+            note,
+            ...(addTags ? { addTags } : {}),
+          })
+          .pipe(Effect.result);
+        if (handed._tag === "Failure") {
+          const status =
+            handed.failure.code === "TASK_NOT_FOUND" || handed.failure.code === "LEADER_NOT_FOUND"
+              ? 404
+              : 409;
+          return failure(handed.failure.message, status);
+        }
+        const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
+        return response({ task: handed.success, tasks, counts: summarizeTaskCounts(tasks) });
+      }
+
+      if (taskId && (request.method === "PATCH" || (request.method === "POST" && taskVerb === "update"))) {
+        const rawStatus = typeof params.status === "string" ? params.status : undefined;
+        const status: LeaderTaskStatus | undefined =
+          rawStatus === "queued" ||
+          rawStatus === "in_progress" ||
+          rawStatus === "blocked" ||
+          rawStatus === "done" ||
+          rawStatus === "cancelled"
+            ? normalizeTaskStatus(rawStatus)
+            : undefined;
+        const tags = Array.isArray(params.tags) ? sanitizeTaskTags(params.tags) : undefined;
+        const addTags = Array.isArray(params.addTags) ? sanitizeTaskTags(params.addTags) : undefined;
+        const updated = yield* service.taskQueue
+          .updateTask({
+            taskId,
+            actor: "user",
+            ...(status ? { status } : {}),
+            ...(typeof params.blockedReason === "string" ? { blockedReason: params.blockedReason } : {}),
+            ...(typeof params.resultSummary === "string" ? { resultSummary: params.resultSummary } : {}),
+            ...(tags ? { tags } : {}),
+            ...(addTags ? { addTags } : {}),
+          })
+          .pipe(Effect.result);
+        if (updated._tag === "Failure") {
+          const statusCode = updated.failure.code === "TASK_NOT_FOUND" ? 404 : 400;
+          return failure(updated.failure.message, statusCode);
+        }
+        const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
+        return response({ task: updated.success, tasks, counts: summarizeTaskCounts(tasks) });
+      }
+
+      if (taskId && (request.method === "DELETE" || (request.method === "POST" && taskVerb === "cancel"))) {
+        const cancelled = yield* service.taskQueue.cancelTask(taskId).pipe(Effect.result);
+        if (cancelled._tag === "Failure") {
+          return failure(cancelled.failure.message, 404);
+        }
+        const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
+        return response({ task: cancelled.success, tasks, counts: summarizeTaskCounts(tasks) });
+      }
+
+      return failure("找不到对应的任务操作。", 404);
+    }
+
+    if (subAction === "instructions") {
+      if (!service.leaderInstructions) return failure("领航员指令升级服务暂不可用。", 503);
+      const verb = segments[3];
+      if (writing && verb === "apply") {
+        const mode = params.mode === "append" ? "append" : "replace";
+        const lang = params.lang === "en" ? "en" : "zh";
+        const applied = yield* service.leaderInstructions
+          .applyUpdate({ leaderId, mode, lang })
+          .pipe(Effect.result);
+        if (applied._tag === "Failure") {
+          const status = applied.failure.code === "LEADER_NOT_FOUND" ? 404 : 400;
+          return failure(applied.failure.message, status);
+        }
+        return response(applied.success);
+      }
+      if (writing && verb === "dismiss") {
+        const dismissed = yield* service.leaderInstructions.dismissUpdate(leaderId).pipe(Effect.result);
+        if (dismissed._tag === "Failure") {
+          const status = dismissed.failure.code === "LEADER_NOT_FOUND" ? 404 : 400;
+          return failure(dismissed.failure.message, status);
+        }
+        return response({ instructionUpdate: dismissed.success });
+      }
+      if (writing && verb === "revert") {
+        const reverted = yield* service.leaderInstructions.revertUpdate(leaderId).pipe(Effect.result);
+        if (reverted._tag === "Failure") {
+          const status =
+            reverted.failure.code === "LEADER_NOT_FOUND"
+              ? 404
+              : reverted.failure.code === "NO_REVERT_BACKUP"
+                ? 409
+                : 400;
+          return failure(reverted.failure.message, status);
+        }
+        return response(reverted.success);
+      }
+      return failure("找不到对应的领航员指令操作。", 404);
+    }
+
+    if (writing && subAction === "mention") {
+      if (!service.mentions) return failure("跨对话领航员调用服务暂不可用。", 503);
+      const originThreadId = typeof params.originThreadId === "string" ? params.originThreadId : "";
+      const prompt = typeof params.prompt === "string" ? params.prompt : "";
+      const submitted = yield* service.mentions
+        .submitMention({
+          leaderId,
+          originThreadId,
+          prompt,
+        })
+        .pipe(Effect.result);
+      if (submitted._tag === "Failure") {
+        const code = submitted.failure.code;
+        const status =
+          code === "LEADER_NOT_FOUND" || code === "ORIGIN_NOT_FOUND"
+            ? 404
+            : code === "PROTECTED_ORIGIN_FORBIDDEN"
+              ? 403
+              : code === "LEADER_PAUSED"
+                ? 409
+                : 400;
+        return failure(submitted.failure.message, status);
+      }
+      return response(submitted.success);
     }
 
     if (writing && subAction === "handoff") {
@@ -2031,4 +2700,6 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
 export const route = Layer.unwrap(Effect.map(XtworkIm, (service) => Layer.mergeAll(
   HttpRouter.add("GET", "/api/xtwork/im/*", serve(service)),
   HttpRouter.add("POST", "/api/xtwork/im/*", serve(service)),
+  HttpRouter.add("PATCH", "/api/xtwork/im/*", serve(service)),
+  HttpRouter.add("DELETE", "/api/xtwork/im/*", serve(service)),
 )));

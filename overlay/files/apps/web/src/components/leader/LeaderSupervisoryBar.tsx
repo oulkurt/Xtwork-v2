@@ -47,6 +47,10 @@ import {
 } from "./navigatorAvatarModel";
 import { NavigatorBotAvatar, useNavigatorAvatarPresentation } from "./NavigatorBotAvatar";
 import { NavigatorAvatarEditor } from "./NavigatorAvatarEditor";
+import { LeaderMemoryPanel } from "./LeaderMemoryPanel";
+import { LeaderTaskQueuePanel } from "./LeaderTaskQueuePanel";
+import { LeaderInstructionUpdateCard } from "./LeaderInstructionUpdateCard";
+import { setLeaderDirectorySnapshot } from "./leaderDirectoryStore";
 
 export interface LeaderSupervisoryBarProps {
   readonly threadId: string;
@@ -324,6 +328,7 @@ export function LeaderSupervisoryBar({
         }
         const list = Array.isArray(listRes.leaders) ? listRes.leaders : [];
         setAllLeaders(list);
+        setLeaderDirectorySnapshot(list);
         const match = list.find((item) => item.leader.pinnedThreadId === threadId);
         if (!match) {
           setMatchedLeaderId(null);
@@ -402,9 +407,24 @@ export function LeaderSupervisoryBar({
   }, [overview, configOpen]);
 
   useEffect(() => {
+    const onOpenConfig = (event: Event) => {
+      const detail = (event as CustomEvent<{ leaderId?: string }>).detail;
+      if (detail?.leaderId && overview?.leader.id && detail.leaderId !== overview.leader.id) {
+        return;
+      }
+      setExpanded(false);
+      setConfigOpen(true);
+    };
+    window.addEventListener("xtwork:open-navigator-config", onOpenConfig);
+    return () => {
+      window.removeEventListener("xtwork:open-navigator-config", onOpenConfig);
+    };
+  }, [overview?.leader.id]);
+
+  useEffect(() => {
     if (!expanded && !configOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
       if (configOpen) {
         setConfigOpen(false);
@@ -468,16 +488,23 @@ export function LeaderSupervisoryBar({
     };
   }, [expanded, configOpen, notice, error, confirmingArchive, diagnosticsFallback]);
 
-  const nonApprovalNeedsYou =
+  const nonApprovalNeedsYouThreads =
     overview?.needsYou.threads.filter(
       (t) =>
         t.pendingApprovalCount === 0 &&
         (t.phase === "waiting_for_approval" || t.phase === "waiting_for_input" || t.phase === "failed"),
-    ).length ?? 0;
+    ) ?? [];
+  const needsYouThreadIds = new Set(nonApprovalNeedsYouThreads.map((t) => t.threadId));
+  const nonOverlappingBlockedTasks = overview?.tasks
+    ? overview.tasks.filter(
+        (task) => task.status === "blocked" && (!task.threadId || !needsYouThreadIds.has(task.threadId)),
+      ).length
+    : (overview?.taskCounts?.blockedCount ?? 0);
   const totalAttention =
     (overview?.approvals.length ?? 0) +
     (overview?.pausedPending.length ?? 0) +
-    nonApprovalNeedsYou;
+    nonApprovalNeedsYouThreads.length +
+    nonOverlappingBlockedTasks;
 
   if (
     !desktop ||
@@ -975,6 +1002,13 @@ export function LeaderSupervisoryBar({
         >
           <Settings2Icon className="size-3.5 @[350px]:mr-1" aria-hidden="true" />
           <span className="hidden @[350px]:inline">{isEn ? "Manage" : "管理"}</span>
+          {overview.instructionUpdate?.status === "update_available" ? (
+            <span
+              data-testid="leader-manage-update-dot"
+              className="ml-1 size-1.5 rounded-full bg-primary"
+              aria-hidden="true"
+            />
+          ) : null}
         </Button>
       </div>
     </div>
@@ -1194,6 +1228,16 @@ export function LeaderSupervisoryBar({
         </div>
       ) : null}
 
+      <LeaderTaskQueuePanel
+        leaderId={leader.id}
+        leaderName={leader.name}
+        tasks={overview.tasks ?? []}
+        allLeaders={allLeaders}
+        lang={lang}
+        onOpenThread={jumpToThread}
+        onChanged={() => syncNowRef.current?.()}
+      />
+
       <div className="space-y-1.5">
         <h3 className="text-xs font-semibold text-foreground">
           {isEn
@@ -1266,6 +1310,12 @@ export function LeaderSupervisoryBar({
         </button>
       </div>
 
+      <LeaderMemoryPanel
+        leaderId={leader.id}
+        leaderName={leader.name}
+        lang={lang}
+      />
+
       <form className="min-w-0 space-y-4" onSubmit={(event) => void handleSaveConfig(event)}>
         <label className="grid min-w-0 gap-1 text-xs font-medium text-foreground">
           {isEn ? "Name" : "名字"}
@@ -1296,6 +1346,23 @@ export function LeaderSupervisoryBar({
                 : "所有已连接聊天都会使用这份角色介绍；私人背景请写入私有记忆"}
             </span>
           </div>
+          {overview.instructionUpdate ? (
+            <LeaderInstructionUpdateCard
+              leaderId={leader.id}
+              update={overview.instructionUpdate}
+              lang={lang}
+              onRoleUpdated={(nextRole) => {
+                setDraftRole(nextRole);
+                if (openConfigSnapshotRef.current) {
+                  openConfigSnapshotRef.current = {
+                    ...openConfigSnapshotRef.current,
+                    role: nextRole,
+                  };
+                }
+              }}
+              onChanged={() => syncNowRef.current?.()}
+            />
+          ) : null}
           <textarea
             id={`leader-role-${leader.id}`}
             rows={3}

@@ -12,6 +12,9 @@ import {
   type LeaderListItem,
   type NavigatorLang,
 } from "./leaderTypes";
+import { setLeaderDirectorySnapshot } from "./leaderDirectoryStore";
+import { AssignTaskDialog } from "./AssignTaskDialog";
+import { PromoteToNavigatorDialog } from "./PromoteToNavigatorDialog";
 import {
   extractPinnedThreadSignal,
   isLightAvatarBodyColor,
@@ -215,6 +218,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
   const createAvatarLight = isLightAvatarBodyColor(parseNavigatorAvatar(newAvatar).color);
 
   const notifyPinnedIds = (items: readonly LeaderListItem[]) => {
+    setLeaderDirectorySnapshot(items);
     if (!onPinnedThreadIdsChange) return;
     const ids = items
       .map((item) => item.leader.pinnedThreadId)
@@ -343,7 +347,15 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
     };
   }, [menuOpen]);
 
-  if (!desktop || (leaders.length === 0 && !loadError && !creating)) return null;
+  if (!desktop) return null;
+  if (leaders.length === 0 && !loadError && !creating) {
+    return (
+      <>
+        <PromoteToNavigatorDialog />
+        <AssignTaskDialog />
+      </>
+    );
+  }
 
   function openCreateForm() {
     createSubmitEpochRef.current += 1;
@@ -479,11 +491,14 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
   }
 
   return (
-    <div
-      data-testid="leader-sidebar-slot"
-      className="mb-2.5 flex flex-col gap-1.5 border-b border-sidebar-border/45 pb-3"
-      aria-label={isEn ? "Navigators" : "领航员"}
-    >
+    <>
+      <PromoteToNavigatorDialog />
+      <AssignTaskDialog />
+      <div
+        data-testid="leader-sidebar-slot"
+        className="mb-2.5 flex flex-col gap-1.5 border-b border-sidebar-border/45 pb-3"
+        aria-label={isEn ? "Navigators" : "领航员"}
+      >
       <div className="relative flex items-center justify-between gap-1 px-1" ref={menuContainerRef}>
         <span
           data-testid="sidebar-navigators-heading"
@@ -745,5 +760,6 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
         })}
       </div>
     </div>
+    </>
   );
 }

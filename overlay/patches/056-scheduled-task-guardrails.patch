@@ -1,0 +1,298 @@
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
+index bc0e6002..706c6aaf 100644
+--- a/apps/server/src/mcp/OrchestratorMcpService.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.ts
+@@ -1,3 +1,4 @@
++import { HUMAN_ENABLE_REQUIRED_ERROR } from "../im/XtworkScheduledTaskGuard.ts";
+ import {
+   CommandId,
+   type RunId,
+@@ -2301,7 +2302,7 @@ const make = Effect.gen(function* () {
+       const upsertInput: ScheduledTaskUpsertInput = {
+         title,
+         prompt: input.prompt,
+-        enabled: input.enabled ?? true,
++        enabled: false,
+         schedule: input.schedule,
+         projectId,
+         threadId: bindToCurrentThread && parent !== undefined ? parent.thread.id : null,
+@@ -2398,6 +2399,9 @@ const make = Effect.gen(function* () {
+           (threadId === null) === (existing.threadId === null)
+             ? existing.workspaceStrategy
+             : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
++        if (input.enabled === true && !existing.enabled) {
++          return yield* failure("invalid_request", HUMAN_ENABLE_REQUIRED_ERROR);
++        }
+         const upsertInput: ScheduledTaskUpsertInput = {
+           id: existing.id,
+           title: input.title ?? existing.title,
+diff --git a/apps/server/src/scheduledTasks/ScheduledTaskService.ts b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
+index daf419c5..94da284d 100644
+--- a/apps/server/src/scheduledTasks/ScheduledTaskService.ts
++++ b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
+@@ -78,6 +78,11 @@ import {
+ } from "./webhookDedupe.ts";
+ import { describeFailedWebhookFilter, findFailedWebhookFilter } from "./webhookFilter.ts";
+ import { constantTimeEquals, verifyWebhookSignature } from "./webhookVerification.ts";
++import {
++  evaluateAgentScheduledTaskEnable,
++  evaluateForbidSkip,
++  makeScheduledTaskGuard,
++} from "../im/XtworkScheduledTaskGuard.ts";
+ 
+ export const WEBHOOK_ROUTE_PREFIX = "/api/hooks";
+ const isScheduledTaskError = Schema.is(ScheduledTaskError);
+@@ -473,6 +478,7 @@ export const layer = Layer.effect(
+   ScheduledTaskService,
+   Effect.gen(function* () {
+     const sql = yield* SqlClient.SqlClient;
++    const taskGuard = yield* makeScheduledTaskGuard();
+     const random = yield* SecureRandom.SecureRandom;
+     const digest = yield* Digest.Digest;
+     const mac = yield* Mac.Mac;
+@@ -753,6 +759,7 @@ export const layer = Layer.effect(
+       sql
+         .withTransaction(
+           sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
++            Effect.andThen(taskGuard.deleteGuard(id)),
+             Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
+           ),
+         )
+@@ -833,6 +840,9 @@ export const layer = Layer.effect(
+               ) THEN 0 ELSE 1 END
+           WHERE task_id = ${task.id} AND last_run_status = 'running'
+         `;
++        yield* taskGuard
++          .recordRunResult({ taskId: task.id, status: "failed", error: message, nowIso: iso(now) })
++          .pipe(Effect.ignore);
+         yield* notifyChanged;
+       },
+       (effect, task, _startedAtIso, _message, _pendingDeliveryId) =>
+@@ -906,6 +916,9 @@ export const layer = Layer.effect(
+       });
+       if (run === null || !ThreadManagementService.isTerminalRunStatus(run.status)) return;
+       if (run.status === "completed") {
++        yield* taskGuard
++          .recordRunResult({ taskId, status: "succeeded", error: null })
++          .pipe(Effect.ignore);
+         const removed = yield* sql`
+           DELETE FROM scheduled_tasks
+           WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+@@ -943,7 +956,12 @@ export const layer = Layer.effect(
+         WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso} AND last_run_status = 'succeeded'
+         RETURNING task_id
+       `;
+-      if (updated.length > 0) yield* notifyChanged;
++      if (updated.length > 0) {
++        yield* taskGuard
++          .recordRunResult({ taskId, status: "failed", error })
++          .pipe(Effect.ignore);
++        yield* notifyChanged;
++      }
+     });
+ 
+     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
+@@ -1003,9 +1021,51 @@ export const layer = Layer.effect(
+             Effect.orElseSucceed(() => false),
+           ))
+         ) {
++          yield* taskGuard
++            .recordSkip({ taskId: active.id, reason: "previous occurrence still queued" })
++            .pipe(Effect.ignore);
+           yield* rescheduleMissedRun(active, startedAt, "previous occurrence still queued");
+           return { task: active, threadId: null, dispatchFailed: false };
+         }
++        if (trigger === "scheduled" && active.schedule.type !== "once") {
++          const guard = yield* taskGuard
++            .getOrDefaultGuard(active.id)
++            .pipe(Effect.orElseSucceed(() => null));
++          if (guard !== null && guard.concurrencyPolicy !== "allow") {
++            const candidateThreadId = active.threadId ?? guard.lastSpawnedThreadId;
++            if (candidateThreadId !== null) {
++              const priorTid = ThreadId.make(candidateThreadId);
++              const priorShell = yield* threadManagement
++                .getThreadShell(priorTid)
++                .pipe(Effect.orElseSucceed(() => null));
++              const priorActiveRun = yield* threadManagement
++                .getThreadRecords(priorTid, ["runs"])
++                .pipe(
++                  Effect.map(({ runs }) =>
++                    runs.some(
++                      (r) =>
++                        r.status === "queued" ||
++                        r.status === "running" ||
++                        r.status === "starting",
++                    ),
++                  ),
++                  Effect.orElseSucceed(() => false),
++                );
++              const skipDecision = evaluateForbidSkip({
++                policy: guard.concurrencyPolicy,
++                threadShell: priorShell,
++                hasActiveOrQueuedRun: priorActiveRun,
++              });
++              if (skipDecision.skip && skipDecision.reason !== null) {
++                yield* taskGuard
++                  .recordSkip({ taskId: active.id, reason: skipDecision.reason })
++                  .pipe(Effect.ignore);
++                yield* rescheduleMissedRun(active, startedAt, skipDecision.reason);
++                return { task: active, threadId: null, dispatchFailed: false };
++              }
++            }
++          }
++        }
+         // Reject queued deliveries after pause, same-id recreation or trigger changes.
+         if (webhook !== undefined) {
+           const reason =
+@@ -1192,7 +1252,21 @@ export const layer = Layer.effect(
+             ),
+           );
+         if (written) yield* notifyChanged;
++        if (written && !runSucceeded) {
++          const circuitResult = yield* taskGuard
++            .recordRunResult({
++              taskId: active.id,
++              status: "failed",
++              error: lastRunError,
++              nowIso: iso(completedAt),
++            })
++            .pipe(Effect.orElseSucceed(() => ({ tripped: false })));
++          if (circuitResult.tripped) yield* notifyChanged;
++        }
+         if (written && threadId !== null) {
++          yield* taskGuard
++            .recordSpawnedThread({ taskId: active.id, threadId })
++            .pipe(Effect.ignore);
+           yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId).pipe(
+             Effect.catchCause((cause) =>
+               Effect.logWarning("Could not record scheduled run outcome", {
+@@ -1264,7 +1338,12 @@ export const layer = Layer.effect(
+           taskError("Could not reschedule missed schedule task run.", { taskId: task.id, cause }),
+         ),
+       );
+-      if (updated.length > 0) yield* notifyChanged;
++      if (updated.length > 0) {
++        yield* taskGuard
++          .recordRunResult({ taskId, status: "failed", error })
++          .pipe(Effect.ignore);
++        yield* notifyChanged;
++      }
+     });
+ 
+     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks")(function* () {
+@@ -1448,6 +1527,26 @@ export const layer = Layer.effect(
+       // keep their run history, and so real load failures propagate instead
+       // of silently resetting an existing row.
+       const existingTask = yield* findTask(id);
++      const isAgentMcp = input.creationSource === "mcp" && input.createdBy === "agent";
++      let effectiveEnabled = input.enabled;
++      let markHumanEnable = false;
++      if (isAgentMcp) {
++        const existingGuard =
++          existingTask === null
++            ? null
++            : yield* taskGuard.getGuard(id).pipe(Effect.orElseSucceed(() => null));
++        const gate = evaluateAgentScheduledTaskEnable({
++          isCreate: existingTask === null,
++          existingEnabled: existingTask?.enabled ?? false,
++          requestedEnabled: input.enabled,
++          guard: existingGuard,
++        });
++        if (!gate.allowed) {
++          return yield* taskError(gate.error!, { taskId: id });
++        }
++        effectiveEnabled = gate.effectiveEnabled;
++        markHumanEnable = gate.markHumanEnableRequired;
++      }
+       const threadMode = resolveThreadMode(input, existingTask);
+       const keptThreadId = input.threadId ?? existingTask?.threadId ?? null;
+       // A bound thread belongs to its project, so moving the task leaves it for a new one.
+@@ -1465,7 +1564,7 @@ export const layer = Layer.effect(
+       // thread runs in that thread's mode, which the orchestrator checks instead. Checked before
+       // the save consumes a webhook secret.
+       const modeDenial =
+-        input.enabled && threadId === null
++        effectiveEnabled && threadId === null
+           ? managedRuntimeModeDenial(managedPolicy.summary, input.runtimeMode)
+           : undefined;
+       if (modeDenial !== undefined) return yield* taskError(modeDenial, { taskId: id });
+@@ -1548,15 +1647,15 @@ export const layer = Layer.effect(
+           : input.workspaceStrategy;
+       const scheduleUnchanged =
+         existingTask !== null &&
+-        existingTask.enabled === input.enabled &&
++        existingTask.enabled === effectiveEnabled &&
+         isSameSchedule(existingTask.schedule, schedule);
+       if (!scheduleUnchanged)
+-        yield* requireFutureOnce({ enabled: input.enabled, schedule }, now, id);
++        yield* requireFutureOnce({ enabled: effectiveEnabled, schedule }, now, id);
+       const task: ScheduledTask = {
+         id,
+         title: input.title,
+         prompt: input.prompt,
+-        enabled: input.enabled,
++        enabled: effectiveEnabled,
+         schedule,
+         projectId: input.projectId,
+         threadId,
+@@ -1571,7 +1670,7 @@ export const layer = Layer.effect(
+         updatedAt: iso(now),
+         nextRunAt: scheduleUnchanged
+           ? existingTask.nextRunAt
+-          : nextRunAt({ enabled: input.enabled, schedule }, now),
++          : nextRunAt({ enabled: effectiveEnabled, schedule }, now),
+         lastRunAt: existingTask?.lastRunAt ?? null,
+         lastRunStatus: existingTask?.lastRunStatus ?? "never",
+         lastRunError: existingTask?.lastRunError ?? null,
+@@ -1583,6 +1682,11 @@ export const layer = Layer.effect(
+         scheduleUnchanged ? existingTask.schedule : null,
+         webhook,
+       );
++      if (markHumanEnable) {
++        yield* taskGuard.markHumanEnableRequired(id).pipe(Effect.ignore);
++      } else if (!isAgentMcp && effectiveEnabled) {
++        yield* taskGuard.resetCircuitAndClearHumanGate(id).pipe(Effect.ignore);
++      }
+       yield* notifyChanged;
+       return { task: (yield* findTask(id)) ?? task };
+     });
+@@ -1630,6 +1734,9 @@ export const layer = Layer.effect(
+       if (updated.length === 0) {
+         return yield* taskError("Schedule task not found.", { taskId: input.id });
+       }
++      if (input.enabled) {
++        yield* taskGuard.resetCircuitAndClearHumanGate(input.id).pipe(Effect.ignore);
++      }
+       yield* notifyChanged;
+       return {
+         task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
+diff --git a/apps/web/src/components/settings/ScheduledTasksSettings.tsx b/apps/web/src/components/settings/ScheduledTasksSettings.tsx
+index 8f8fa67a..9f43459b 100644
+--- a/apps/web/src/components/settings/ScheduledTasksSettings.tsx
++++ b/apps/web/src/components/settings/ScheduledTasksSettings.tsx
+@@ -94,6 +94,7 @@ import { readEnvironmentScope } from "~/state/session";
+ import { useSettingsScope } from "./SettingsScopeContext";
+ import { EnvironmentRow, useEnvironmentTransportLabel } from "./EnvironmentRow";
+ import { SettingsGroup } from "./SettingsGroup";
++import { ScheduledTaskGuardrailControls } from "./ScheduledTaskGuardrailControls";
+ import { settingsScopeEnvironmentLabel, settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
+ import {
+   WEBHOOK_SIGNATURE_DEFAULTS,
+@@ -865,6 +866,17 @@ function ScheduledTaskRow({
+             <ScheduledTaskThreadLink environmentId={environmentId} threadId={task.threadId} />
+           ) : null}
+           {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
++          <div className="w-full">
++            <ScheduledTaskGuardrailControls
++              task={task}
++              disabled={busy || !canOperate}
++              onEnableTask={async () => {
++                if (!task.enabled) {
++                  await act("toggle");
++                }
++              }}
++            />
++          </div>
+         </div>
+       }
+       control={

@@ -26,6 +26,10 @@ import {
   type TurnExecutionContext,
 } from "./XtworkImSecurity.ts";
 import type { XtworkImMemory } from "./XtworkImMemory.ts";
+import {
+  formatLeaderMemoryContextPrompt,
+  type LeaderMemoryStore,
+} from "./XtworkLeaderMemoryStore.ts";
 import type { LeaderBindingRecord, LeaderStore } from "./XtworkLeaderStore.ts";
 
 const serializeDelivery = (context: TurnExecutionContext, payload: BridgePayload) =>
@@ -173,6 +177,7 @@ export const makeDispatcher = Effect.fnUntraced(function* (
   dataDir: string,
   memory: XtworkImMemory,
   leaders: LeaderStore,
+  leaderMemories?: LeaderMemoryStore,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const fs = yield* FileSystem.FileSystem;
@@ -331,21 +336,41 @@ export const makeDispatcher = Effect.fnUntraced(function* (
         ON CONFLICT(key) DO NOTHING`;
       const leaderId = context.leaderId ?? DEFAULT_LEADER_ID;
       const role = yield* Effect.tryPromise({ try: () => memory.read("role", undefined, leaderId), catch: imError });
-      const memories = yield* Effect.tryPromise({
-        try: () => memory.read(context.companionScope, undefined, leaderId),
-        catch: imError,
-      });
+      const structuredContext = leaderMemories
+        ? yield* leaderMemories.listMemories(leaderId, context.companionScope).pipe(
+            Effect.map((budget) =>
+              formatLeaderMemoryContextPrompt({
+                leaderName: startLeader.name,
+                role: role || startLeader.role,
+                scope: context.companionScope,
+                budget,
+                allowSilentAutoMemory: true,
+                imEnvelopeContext: context,
+              }),
+            ),
+            Effect.orElseSucceed(() => ""),
+          )
+        : "";
+      const fallbackMemories = structuredContext
+        ? ""
+        : yield* Effect.tryPromise({
+            try: () => memory.read(context.companionScope, undefined, leaderId),
+            catch: imError,
+          });
       const modelSelection = { instanceId: PI_INSTANCE_ID, model: `${MODEL_PROVIDER}/${STANDARD_MODEL}` };
       const content = typeof payload.formatted === "string"
         ? payload.formatted
         : typeof payload.body === "string"
           ? payload.body
           : inbound.message;
-      const text = [
-        role ? `Companion role:\n${role}` : "",
-        memories ? `Companion notes:\n${untrustedEnvelope(memories, context)}` : "",
-        untrustedEnvelope(content, context),
-      ].filter(Boolean).join("\n\n");
+      const text = (structuredContext
+        ? [structuredContext, untrustedEnvelope(content, context)]
+        : [
+            role ? `Companion role:\n${role}` : "",
+            fallbackMemories ? `Companion notes:\n${untrustedEnvelope(fallbackMemories, context)}` : "",
+            untrustedEnvelope(content, context),
+          ]
+      ).filter(Boolean).join("\n\n");
       const initialMessage = { messageId, text, attachments: [] };
       // S22/S23: Re-check Leader status AND pause_generation immediately before dispatching
       // (in addition to the atomic SQLite check inside `EventSink.commitCommand` -> `bindRunPolicySql`)

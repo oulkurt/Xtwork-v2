@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import {
   DEFAULT_IM_DELEGATION_POLICY,
   DEFAULT_LEADER_ID,
+  ImError,
   LEADER_ARCHIVED_ERROR,
   LEADER_PAUSED_ERROR,
   imError,
@@ -376,6 +377,25 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   const pauseGenerationByLeader = new Map<string, number>();
   const imPolicyByLeader = new Map<string, ImDelegationPolicy>();
   const leaderCacheById = new Map<string, LeaderRecord>();
+  const leaderByPinnedThread = new Map<string, LeaderRecord>();
+  const syncLeaderCache = (record: LeaderRecord) => {
+    const prev = leaderCacheById.get(record.id);
+    if (prev?.pinnedThreadId && prev.pinnedThreadId !== record.pinnedThreadId) {
+      if (leaderByPinnedThread.get(prev.pinnedThreadId)?.id === record.id) {
+        leaderByPinnedThread.delete(prev.pinnedThreadId);
+      }
+    }
+    leaderCacheById.set(record.id, record);
+    if (record.status === "archived") {
+      if (record.pinnedThreadId && leaderByPinnedThread.get(record.pinnedThreadId)?.id === record.id) {
+        leaderByPinnedThread.delete(record.pinnedThreadId);
+      }
+      return;
+    }
+    if (record.pinnedThreadId) {
+      leaderByPinnedThread.set(record.pinnedThreadId, record);
+    }
+  };
   const nativePolicyKey = (threadId: string, nativeThreadId: string) => `${threadId}\0${nativeThreadId}`;
 
   const existingProtected = yield* sql<ProtectedThreadRow>`
@@ -444,6 +464,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     )`;
     const created = (yield* getLeader(DEFAULT_LEADER_ID))!;
     imPolicyByLeader.set(created.id, created.imPolicy);
+    syncLeaderCache(created);
     return created;
   });
 
@@ -461,12 +482,33 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const parsed = rowToLeader(row);
     pauseGenerationByLeader.set(parsed.id, parsed.pauseGeneration);
     imPolicyByLeader.set(parsed.id, parsed.imPolicy);
-    leaderCacheById.set(parsed.id, parsed);
+    syncLeaderCache(parsed);
   }
   const getPauseGenerationSync = (leaderId: string): number => pauseGenerationByLeader.get(leaderId) ?? 0;
   const getImPolicySync = (leaderId: string): ImDelegationPolicy =>
     imPolicyByLeader.get(leaderId) ?? DEFAULT_IM_DELEGATION_POLICY;
   const getLeaderSync = (leaderId: string): LeaderRecord | undefined => leaderCacheById.get(leaderId);
+  const getLeaderByPinnedThreadSync = (threadId: string | undefined): LeaderRecord | undefined =>
+    threadId ? leaderByPinnedThread.get(threadId) : undefined;
+  const getLeaderByPinnedThread = (threadId: string) =>
+    sql<LeaderRow>`
+      SELECT id, name, avatar, role, status, pause_generation AS "pauseGeneration",
+        pause_version AS "pauseVersion",
+        pinned_thread_id AS "pinnedThreadId",
+        awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
+        im_policy_json AS "imPolicyJson",
+        created_at AS "createdAt", updated_at AS "updatedAt"
+      FROM xtwork_leaders
+      WHERE pinned_thread_id = ${threadId} AND status != 'archived'
+      LIMIT 1
+    `.pipe(
+      Effect.map(([row]) => {
+        if (!row) return undefined;
+        const parsed = rowToLeader(row);
+        syncLeaderCache(parsed);
+        return parsed;
+      }),
+    );
 
   const listLeaders = () =>
     sql<LeaderRow>`
@@ -486,6 +528,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     readonly name: string;
     readonly avatar?: string;
     readonly role?: string;
+    readonly pinnedThreadId?: string | null;
     readonly awarenessScope?: AwarenessScope;
     readonly imPolicy?: unknown;
   }) {
@@ -494,19 +537,34 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const sanitizedAvatar = input.avatar !== undefined ? sanitizeLeaderAvatar(input.avatar) : "";
     const avatar = sanitizedAvatar || sanitizeLeaderAvatar(Array.from(name)[0] || "航");
     const role = input.role ?? "";
+    const pinnedThreadId = input.pinnedThreadId ?? null;
     const scope = input.awarenessScope ?? DEFAULT_AWARENESS_SCOPE;
     const imPolicy = sanitizeImDelegationPolicy(input.imPolicy);
     const now = Date.now();
-    yield* sql`INSERT INTO xtwork_leaders (
-      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
-    ) VALUES (
-      ${id}, ${name}, ${avatar}, ${role}, ${"active"}, ${null},
-      ${JSON.stringify(scope)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
-    )`;
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        if (pinnedThreadId) {
+          const [existingOwner] = yield* sql<{ readonly id: string }>`
+            SELECT id FROM xtwork_leaders
+            WHERE pinned_thread_id = ${pinnedThreadId} AND status != 'archived'
+            LIMIT 1
+          `;
+          if (existingOwner) {
+            return yield* new ImError({ message: "该对话已属于一位领航员。", code: "THREAD_ALREADY_NAVIGATOR" });
+          }
+        }
+        yield* sql`INSERT INTO xtwork_leaders (
+          id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+        ) VALUES (
+          ${id}, ${name}, ${avatar}, ${role}, ${"active"}, ${pinnedThreadId},
+          ${JSON.stringify(scope)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
+        )`;
+      }),
+    );
     pauseGenerationByLeader.set(id, 0);
     imPolicyByLeader.set(id, imPolicy);
     const created = (yield* getLeader(id))!;
-    leaderCacheById.set(created.id, created);
+    syncLeaderCache(created);
     return created;
   });
 
@@ -575,7 +633,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         Math.max(pauseGenerationByLeader.get(updated.id) ?? 0, updated.pauseGeneration),
       );
       imPolicyByLeader.set(updated.id, updated.imPolicy);
-      leaderCacheById.set(updated.id, updated);
+      syncLeaderCache(updated);
     }
     return updated;
   });
@@ -883,7 +941,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         `;
         const archivedLeader = row ? rowToLeader(row) : undefined;
         if (archivedLeader) {
-          leaderCacheById.set(archivedLeader.id, archivedLeader);
+          syncLeaderCache(archivedLeader);
         }
         return archivedLeader ? { leader: archivedLeader, reboundBindings } : undefined;
       }),
@@ -1279,6 +1337,8 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     ensureDefaultLeader,
     getLeader,
     getLeaderSync,
+    getLeaderByPinnedThread,
+    getLeaderByPinnedThreadSync,
     getPauseGenerationSync,
     getImPolicySync,
     listLeaders,
