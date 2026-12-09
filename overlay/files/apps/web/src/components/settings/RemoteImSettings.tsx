@@ -240,14 +240,14 @@ function StatusPill({
 }) {
   const dotColor =
     tone === "connected"
-      ? "bg-emerald-500"
+      ? "bg-emerald-400"
       : tone === "warning"
-        ? "bg-amber-500"
+        ? "bg-amber-400"
         : tone === "error"
-          ? "bg-rose-500"
-          : "bg-muted-foreground/45";
+          ? "bg-rose-400"
+          : "bg-current opacity-40";
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-full border border-border/75 bg-background/80 px-2.5 py-0.5 text-[11px] font-medium text-foreground">
+    <span className="xtwork-remote-pill inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium">
       <span className={`size-1.5 rounded-full ${dotColor}`} aria-hidden="true" />
       {label}
     </span>
@@ -651,7 +651,7 @@ export function RemoteImSettings() {
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            className="inline-flex h-7 items-center gap-1 rounded-lg border border-border/75 bg-background/80 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="xtwork-press xtwork-remote-btn-primary inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => flipCardToFront(platform)}
           >
             <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
@@ -661,7 +661,7 @@ export function RemoteImSettings() {
           {meta.supportsManual ? (
             <button
               type="button"
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-border/75 bg-background/80 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="xtwork-press xtwork-remote-btn-secondary inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={() => (mode === "manual" ? openQrCard(platform) : openManualCard(platform))}
             >
               {mode === "manual" ? (
@@ -681,7 +681,7 @@ export function RemoteImSettings() {
 
         <div
           data-holo-interactive="true"
-          className="flex min-h-0 flex-1 flex-col items-center justify-center rounded-xl border border-border/70 bg-background/70 p-3.5 text-center"
+          className="xtwork-remote-well flex min-h-0 flex-1 flex-col items-center justify-center rounded-xl p-2.5 text-center"
         >
           {!desktop ? (
             <p className="text-xs leading-relaxed text-muted-foreground">请在桌面端使用远程连接功能。</p>
@@ -865,17 +865,17 @@ export function RemoteImSettings() {
               <p className="text-xs font-medium text-foreground">已扫码，请在手机上确认</p>
             </div>
           ) : session?.qr ? (
-            <div className="flex flex-col items-center gap-2">
-              <div className="rounded-xl border border-border/50 bg-white p-2 shadow-xs">
-                <QRCodeSvg size={136} marginSize={2} title={`${meta.name}连接二维码`} value={session.qr} />
+            <div className="flex flex-col items-center gap-1.5">
+              <div className="rounded-xl border border-black/8 bg-white p-1.5 shadow-xs">
+                <QRCodeSvg size={116} marginSize={2} title={`${meta.name}连接二维码`} value={session.qr} />
               </div>
-              <p className="text-[11px] font-medium text-muted-foreground">{meta.scanHint}</p>
+              <p className="xtwork-remote-subtitle text-[11px] font-medium">{meta.scanHint}</p>
               {(session.desktopLink ?? session.qr).startsWith("http") && platform === "feishu" ? (
                 <a
                   href={session.desktopLink ?? session.qr}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] text-foreground underline opacity-80 hover:opacity-100"
+                  className="xtwork-remote-back-action inline-flex items-center gap-1 text-[11px] underline opacity-85 hover:opacity-100"
                 >
                   在浏览器中打开授权
                   <ExternalLinkIcon className="size-2.5" aria-hidden="true" />
@@ -890,8 +890,8 @@ export function RemoteImSettings() {
           )}
         </div>
 
-        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-          <span className="inline-flex items-center gap-1.5">
+        <div className="xtwork-remote-back-footer flex items-center justify-between text-[11px]">
+          <span className="inline-flex items-center gap-1.5 font-medium">
             <RemoteImPlatformIcon channel={platform} size="sm" />
             {meta.name}
           </span>
@@ -899,7 +899,7 @@ export function RemoteImSettings() {
             <button
               type="button"
               disabled={busy}
-              className="inline-flex items-center gap-1 text-foreground hover:underline disabled:opacity-50"
+              className="xtwork-press xtwork-remote-back-action inline-flex cursor-pointer items-center gap-1 font-medium hover:underline disabled:opacity-50"
               onClick={() => void startOnboarding(platform)}
             >
               <RotateCcwIcon className="size-3" aria-hidden="true" />

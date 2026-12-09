@@ -1,84 +1,183 @@
 .xtwork-remote-card {
-  --holo-lx: 34%;
-  --holo-ly: 22%;
-  --holo-on: 0;
-  --holo-px: -0.32;
-  --holo-py: -0.56;
-  --holo-seal-angle: 0deg;
   position: relative;
   perspective: 1400px;
   border-radius: 16px;
+  --remote-ink: rgb(22 28 38);
+  --remote-ink-muted: rgb(66 78 96);
+  --remote-btn-bg: rgb(255 255 255 / 0.88);
+  --remote-btn-bg-hover: rgb(255 255 255 / 0.98);
+  --remote-btn-border: rgb(15 23 42 / 0.11);
+  --remote-btn-ink: rgb(22 28 38);
+  --remote-btn-sec-bg: rgb(255 255 255 / 0.48);
+  --remote-btn-sec-bg-hover: rgb(255 255 255 / 0.78);
+  --remote-btn-sec-border: rgb(15 23 42 / 0.1);
+  --remote-btn-sec-ink: rgb(56 68 86);
+  --remote-summary-bg: rgb(255 255 255 / 0.72);
+  --remote-summary-border: rgb(15 23 42 / 0.08);
+  --remote-well-bg: rgb(255 255 255 / 0.76);
+  --remote-well-border: rgb(15 23 42 / 0.08);
+  --remote-pill-bg: rgb(255 255 255 / 0.84);
+  --remote-pill-border: rgb(15 23 42 / 0.09);
+  --remote-pill-ink: rgb(32 40 52);
 }
 
 .xtwork-remote-card[data-channel="feishu"] {
-  --remote-card-accent: #14b8a6;
-  --remote-art-glow: rgb(45 212 191 / 0.38);
-  --remote-art-glow-2: rgb(74 137 255 / 0.3);
-  --remote-art-base: linear-gradient(164deg, rgb(250 253 253), rgb(232 246 250));
-  --remote-aura: rgb(45 212 191 / 0.5);
-  --remote-edge: color-mix(in oklab, #14b8a6 38%, rgb(30 41 68));
+  --remote-card-accent: #0ea5a0;
+  --remote-art-glow: rgb(45 212 191 / 0.3);
+  --remote-art-glow-2: rgb(74 137 255 / 0.24);
+  --remote-art-base: linear-gradient(162deg, rgb(252 254 254), rgb(235 246 250));
+  --remote-aura: rgb(45 212 191 / 0.44);
+  --remote-edge: color-mix(in oklab, #14b8a6 34%, rgb(206 226 232));
 }
 
 .xtwork-remote-card[data-channel="wecom"] {
   --remote-card-accent: #2563eb;
-  --remote-art-glow: rgb(96 165 250 / 0.36);
-  --remote-art-glow-2: rgb(56 120 246 / 0.28);
-  --remote-art-base: linear-gradient(164deg, rgb(250 252 255), rgb(232 240 253));
-  --remote-aura: rgb(96 165 250 / 0.5);
-  --remote-edge: color-mix(in oklab, #2563eb 42%, rgb(24 32 64));
+  --remote-art-glow: rgb(96 165 250 / 0.3);
+  --remote-art-glow-2: rgb(56 120 246 / 0.22);
+  --remote-art-base: linear-gradient(162deg, rgb(252 253 255), rgb(235 242 253));
+  --remote-aura: rgb(96 165 250 / 0.44);
+  --remote-edge: color-mix(in oklab, #2563eb 34%, rgb(208 220 240));
 }
 
 .xtwork-remote-card[data-channel="wechat"] {
   --remote-card-accent: #10b981;
-  --remote-art-glow: rgb(52 211 153 / 0.38);
-  --remote-art-glow-2: rgb(16 185 129 / 0.28);
-  --remote-art-base: linear-gradient(164deg, rgb(250 253 251), rgb(232 247 240));
-  --remote-aura: rgb(52 211 153 / 0.5);
-  --remote-edge: color-mix(in oklab, #10b981 40%, rgb(18 44 38));
+  --remote-art-glow: rgb(52 211 153 / 0.3);
+  --remote-art-glow-2: rgb(16 185 129 / 0.22);
+  --remote-art-base: linear-gradient(162deg, rgb(252 254 252), rgb(234 247 240));
+  --remote-aura: rgb(52 211 153 / 0.44);
+  --remote-edge: color-mix(in oklab, #10b981 34%, rgb(204 232 218));
+}
+
+.dark .xtwork-remote-card {
+  --remote-ink: rgb(244 247 252);
+  --remote-ink-muted: rgb(208 222 240 / 0.84);
+  --remote-btn-bg: rgb(255 255 255 / 0.14);
+  --remote-btn-bg-hover: rgb(255 255 255 / 0.22);
+  --remote-btn-border: rgb(255 255 255 / 0.22);
+  --remote-btn-ink: rgb(248 250 255);
+  --remote-btn-sec-bg: rgb(255 255 255 / 0.06);
+  --remote-btn-sec-bg-hover: rgb(255 255 255 / 0.14);
+  --remote-btn-sec-border: rgb(255 255 255 / 0.16);
+  --remote-btn-sec-ink: rgb(224 234 248);
+  --remote-summary-bg: rgb(255 255 255 / 0.1);
+  --remote-summary-border: rgb(255 255 255 / 0.16);
+  --remote-well-bg: rgb(10 15 26 / 0.42);
+  --remote-well-border: rgb(255 255 255 / 0.12);
+  --remote-pill-bg: rgb(255 255 255 / 0.13);
+  --remote-pill-border: rgb(255 255 255 / 0.22);
+  --remote-pill-ink: rgb(244 247 252);
 }
 
 .dark .xtwork-remote-card[data-channel="feishu"] {
   --remote-card-accent: #2dd4bf;
-  --remote-art-glow: rgb(45 212 191 / 0.2);
+  --remote-art-glow: rgb(45 212 191 / 0.24);
   --remote-art-glow-2: rgb(59 130 246 / 0.26);
-  --remote-art-base: linear-gradient(166deg, rgb(9 68 84) 0%, rgb(10 44 92) 52%, rgb(14 24 82) 100%);
-  --remote-aura: rgb(45 212 191 / 0.55);
-  --remote-edge: rgb(8 44 56);
+  --remote-art-base: linear-gradient(164deg, rgb(12 60 76) 0%, rgb(12 40 78) 54%, rgb(16 24 66) 100%);
+  --remote-aura: rgb(45 212 191 / 0.5);
+  --remote-edge: rgb(10 42 54);
 }
 
 .dark .xtwork-remote-card[data-channel="wecom"] {
   --remote-card-accent: #60a5fa;
-  --remote-art-glow: rgb(96 165 250 / 0.2);
+  --remote-art-glow: rgb(96 165 250 / 0.24);
   --remote-art-glow-2: rgb(56 120 246 / 0.24);
-  --remote-art-base: linear-gradient(166deg, rgb(18 76 158) 0%, rgb(15 45 118) 52%, rgb(16 28 96) 100%);
-  --remote-aura: rgb(96 165 250 / 0.55);
-  --remote-edge: rgb(12 34 84);
+  --remote-art-base: linear-gradient(164deg, rgb(18 62 128) 0%, rgb(15 40 96) 54%, rgb(14 26 74) 100%);
+  --remote-aura: rgb(96 165 250 / 0.5);
+  --remote-edge: rgb(12 32 76);
 }
 
 .dark .xtwork-remote-card[data-channel="wechat"] {
   --remote-card-accent: #34d399;
-  --remote-art-glow: rgb(52 211 153 / 0.2);
+  --remote-art-glow: rgb(52 211 153 / 0.24);
   --remote-art-glow-2: rgb(16 185 129 / 0.22);
-  --remote-art-base: linear-gradient(166deg, rgb(7 102 62) 0%, rgb(7 78 56) 52%, rgb(8 52 48) 100%);
-  --remote-aura: rgb(52 211 153 / 0.55);
-  --remote-edge: rgb(7 56 42);
+  --remote-art-base: linear-gradient(164deg, rgb(10 82 56) 0%, rgb(9 60 46) 54%, rgb(9 40 38) 100%);
+  --remote-aura: rgb(52 211 153 / 0.5);
+  --remote-edge: rgb(8 46 36);
+}
+
+.xtwork-remote-title {
+  color: var(--remote-ink);
+}
+
+.xtwork-remote-subtitle,
+.xtwork-remote-desc {
+  color: var(--remote-ink-muted);
+}
+
+.xtwork-remote-summary {
+  color: var(--remote-ink);
+  background: var(--remote-summary-bg);
+  border: 1px solid var(--remote-summary-border);
+}
+
+.xtwork-remote-pill {
+  color: var(--remote-pill-ink);
+  background: var(--remote-pill-bg);
+  border: 1px solid var(--remote-pill-border);
+}
+
+.xtwork-remote-btn-primary {
+  color: var(--remote-btn-ink);
+  background: var(--remote-btn-bg);
+  border: 1px solid var(--remote-btn-border);
+  box-shadow: 0 1px 2px rgb(15 23 42 / 0.06);
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    transform var(--xtwork-dur-press, 140ms) var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.xtwork-remote-btn-secondary {
+  color: var(--remote-btn-sec-ink);
+  background: var(--remote-btn-sec-bg);
+  border: 1px solid var(--remote-btn-sec-border);
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform var(--xtwork-dur-press, 140ms) var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.xtwork-remote-well {
+  color: var(--remote-ink);
+  background: var(--remote-well-bg);
+  border: 1px solid var(--remote-well-border);
+}
+
+.xtwork-remote-back-footer {
+  color: var(--remote-ink-muted);
+}
+
+.xtwork-remote-back-action {
+  color: var(--remote-ink);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .xtwork-remote-btn-primary:hover {
+    background: var(--remote-btn-bg-hover);
+  }
+
+  .xtwork-remote-btn-secondary:hover {
+    background: var(--remote-btn-sec-bg-hover);
+    color: var(--remote-ink);
+  }
 }
 
 .xtwork-remote-shadow {
   position: absolute;
-  left: 12%;
-  right: 12%;
-  bottom: -30px;
-  height: 46px;
+  left: 10%;
+  right: 10%;
+  bottom: -22px;
+  height: 36px;
   border-radius: 50%;
-  background: rgb(0 0 0 / 0.12);
-  filter: blur(24px);
+  background: rgb(15 23 42 / 0.1);
+  filter: blur(18px);
   pointer-events: none;
   z-index: -1;
 }
 
 .dark .xtwork-remote-shadow {
-  background: rgb(0 0 0 / 0.4);
+  background: rgb(0 0 0 / 0.42);
 }
 
 .xtwork-remote-tilt {
@@ -91,7 +190,7 @@
   display: grid;
   transform-style: preserve-3d;
   transform: rotateY(0deg);
-  transition: transform 320ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: transform 320ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .xtwork-remote-card[data-flipped="true"] .xtwork-remote-card-body {
@@ -104,7 +203,7 @@
   background: var(--remote-edge);
   backface-visibility: hidden;
   opacity: 0;
-  transition: opacity 90ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 90ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .xtwork-remote-card[data-flipping="true"] .xtwork-remote-edge {
@@ -112,32 +211,32 @@
 }
 
 .xtwork-remote-edge-left {
-  top: 3px;
-  bottom: 3px;
+  top: 4px;
+  bottom: 4px;
   left: -2px;
   width: 4px;
   transform: rotateY(90deg);
 }
 
 .xtwork-remote-edge-right {
-  top: 3px;
-  bottom: 3px;
+  top: 4px;
+  bottom: 4px;
   right: -2px;
   width: 4px;
   transform: rotateY(90deg);
 }
 
 .xtwork-remote-edge-top {
-  left: 3px;
-  right: 3px;
+  left: 4px;
+  right: 4px;
   top: -2px;
   height: 4px;
   transform: rotateX(90deg);
 }
 
 .xtwork-remote-edge-bottom {
-  left: 3px;
-  right: 3px;
+  left: 4px;
+  right: 4px;
   bottom: -2px;
   height: 4px;
   transform: rotateX(90deg);
@@ -149,15 +248,15 @@
   grid-area: 1 / 1;
   display: flex;
   flex-direction: column;
-  min-height: 320px;
+  min-height: 282px;
   padding: 18px;
   border-radius: 16px;
-  border: 1px solid color-mix(in oklab, var(--border) 82%, transparent);
+  border: 1px solid rgb(15 23 42 / 0.08);
   overflow: hidden;
   backface-visibility: hidden;
   background:
-    radial-gradient(92% 72% at 84% -8%, var(--remote-art-glow), transparent 68%),
-    radial-gradient(74% 58% at 6% 106%, var(--remote-art-glow-2), transparent 70%),
+    radial-gradient(88% 70% at 86% -6%, var(--remote-art-glow), transparent 66%),
+    radial-gradient(72% 58% at 6% 106%, var(--remote-art-glow-2), transparent 68%),
     var(--remote-art-base);
 }
 
@@ -180,58 +279,62 @@
 }
 
 .dark .xtwork-remote-face {
-  border-color: rgb(255 255 255 / 0.13);
+  border-color: rgb(255 255 255 / 0.14);
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.09),
-    inset 0 -1px 0 rgb(0 0 0 / 0.22);
+    inset 0 1px 0 rgb(255 255 255 / 0.14),
+    inset 0 -1px 0 rgb(0 0 0 / 0.28);
 }
 
 .xtwork-remote-foil {
+  --holo-lx: 34%;
+  --holo-ly: 22%;
+  --holo-on: 0;
   position: absolute;
   inset: 0;
   z-index: -1;
   pointer-events: none;
   background-image:
-    repeating-linear-gradient(125deg, transparent 0 2px, rgb(0 0 0 / 0.05) 2px 3px),
-    repeating-linear-gradient(
+    linear-gradient(
       118deg,
-      rgb(255 95 126) 0%,
-      rgb(255 184 107) 2.6%,
-      rgb(244 255 107) 5.2%,
-      rgb(107 255 181) 7.8%,
-      rgb(95 210 255) 10.4%,
-      rgb(139 123 255) 13%,
-      rgb(255 107 214) 15.6%,
-      rgb(255 95 126) 18%
+      rgb(255 186 218 / 0.85) 0%,
+      rgb(198 186 255 / 0.85) 16%,
+      rgb(144 226 255 / 0.88) 32%,
+      rgb(146 248 206 / 0.85) 48%,
+      rgb(255 234 166 / 0.85) 64%,
+      rgb(255 186 218 / 0.85) 80%,
+      rgb(174 220 255 / 0.85) 100%
     );
-  background-size:
-    auto,
-    230% 230%;
+  background-repeat: no-repeat;
+  background-size: 260% 260%;
   background-position:
-    0 0,
-    calc(var(--holo-lx) * 1.35) calc(var(--holo-ly) * 1.35);
+    calc(18% + var(--holo-lx) * 0.64) calc(18% + var(--holo-ly) * 0.64);
   mix-blend-mode: multiply;
-  filter: saturate(1.15);
-  opacity: calc(0.07 + var(--holo-on) * 0.17);
+  filter: saturate(1.12);
+  opacity: calc(0.14 + var(--holo-on) * 0.22);
   -webkit-mask-image: radial-gradient(
-    farthest-corner at var(--holo-lx) var(--holo-ly),
-    rgb(0 0 0) 4%,
-    rgb(0 0 0 / 0.08) 58%
+    75% 70% at var(--holo-lx) var(--holo-ly),
+    rgb(0 0 0) 6%,
+    rgb(0 0 0 / 0.12) 64%,
+    transparent 100%
   );
   mask-image: radial-gradient(
-    farthest-corner at var(--holo-lx) var(--holo-ly),
-    rgb(0 0 0) 4%,
-    rgb(0 0 0 / 0.08) 58%
+    75% 70% at var(--holo-lx) var(--holo-ly),
+    rgb(0 0 0) 6%,
+    rgb(0 0 0 / 0.12) 64%,
+    transparent 100%
   );
 }
 
 .dark .xtwork-remote-foil {
   mix-blend-mode: color-dodge;
-  filter: brightness(0.72) saturate(1.25);
-  opacity: calc(0.08 + var(--holo-on) * 0.26);
+  filter: brightness(0.68) saturate(1.22);
+  opacity: calc(0.12 + var(--holo-on) * 0.28);
 }
 
 .xtwork-remote-glare {
+  --holo-lx: 34%;
+  --holo-ly: 22%;
+  --holo-on: 0;
   position: absolute;
   inset: 0;
   z-index: 3;
@@ -239,20 +342,23 @@
   border-radius: inherit;
   background: radial-gradient(
     circle at var(--holo-lx) var(--holo-ly),
-    rgb(255 255 255 / 0.52) 0%,
-    rgb(255 255 255 / 0.12) 28%,
-    rgb(0 0 0 / 0.12) 96%
+    rgb(255 255 255 / 0.48) 0%,
+    rgb(255 255 255 / 0.12) 30%,
+    rgb(0 0 0 / 0.08) 95%
   );
   mix-blend-mode: soft-light;
-  opacity: calc(0.32 + var(--holo-on) * 0.34);
+  opacity: calc(0.28 + var(--holo-on) * 0.36);
 }
 
 .dark .xtwork-remote-glare {
   mix-blend-mode: overlay;
-  opacity: calc(0.24 + var(--holo-on) * 0.4);
+  opacity: calc(0.2 + var(--holo-on) * 0.36);
 }
 
 .xtwork-remote-rim {
+  --holo-lx: 34%;
+  --holo-ly: 22%;
+  --holo-on: 0;
   position: absolute;
   inset: 0;
   z-index: 4;
@@ -261,11 +367,11 @@
   padding: 1.5px;
   background:
     radial-gradient(
-      80% 80% at var(--holo-lx) var(--holo-ly),
-      rgb(255 255 255 / 0.9),
-      rgb(255 255 255 / 0) 42%
+      76% 76% at var(--holo-lx) var(--holo-ly),
+      rgb(255 255 255 / 0.92),
+      rgb(255 255 255 / 0) 44%
     ),
-    linear-gradient(rgb(255 255 255 / 0.14), rgb(255 255 255 / 0.14));
+    linear-gradient(rgb(255 255 255 / 0.22), rgb(255 255 255 / 0.06));
   -webkit-mask:
     linear-gradient(#fff 0 0) content-box,
     linear-gradient(#fff 0 0);
@@ -274,108 +380,90 @@
     linear-gradient(#fff 0 0) content-box,
     linear-gradient(#fff 0 0);
   mask-composite: exclude;
-  opacity: calc(0.5 + var(--holo-on) * 0.5);
+  opacity: calc(0.55 + var(--holo-on) * 0.45);
 }
 
 .dark .xtwork-remote-rim {
   background:
     radial-gradient(
-      80% 80% at var(--holo-lx) var(--holo-ly),
+      76% 76% at var(--holo-lx) var(--holo-ly),
       rgb(255 255 255 / 0.95),
-      rgb(255 255 255 / 0) 42%
+      rgb(255 255 255 / 0) 44%
     ),
-    linear-gradient(rgb(255 255 255 / 0.08), rgb(255 255 255 / 0.08));
-}
-
-.xtwork-remote-seal {
-  position: relative;
-  display: inline-block;
-  width: 22px;
-  height: 22px;
-  flex-shrink: 0;
-  border-radius: 999px;
-  background:
-    repeating-radial-gradient(
-      circle at 50% 50%,
-      rgb(255 255 255 / 0.35) 0 1px,
-      transparent 1px 3.5px
-    ),
-    conic-gradient(
-      from var(--holo-seal-angle),
-      rgb(255 154 200),
-      rgb(255 224 138),
-      rgb(164 255 207),
-      rgb(143 220 255),
-      rgb(183 155 255),
-      rgb(255 154 200),
-      rgb(255 224 138),
-      rgb(164 255 207),
-      rgb(143 220 255),
-      rgb(183 155 255),
-      rgb(255 154 200)
-    );
-  box-shadow:
-    inset 0 0 0 1px rgb(255 255 255 / 0.6),
-    inset 0 0 6px rgb(255 255 255 / 0.3),
-    0 1px 3px rgb(0 0 0 / 0.2);
-  opacity: 0.92;
+    linear-gradient(rgb(255 255 255 / 0.12), rgb(255 255 255 / 0.04));
 }
 
 .xtwork-remote-aura {
   position: absolute;
-  inset: -9px;
+  inset: -8px;
   border-radius: 999px;
   pointer-events: none;
   background: radial-gradient(closest-side, var(--remote-aura), transparent);
-  filter: blur(9px);
-  opacity: calc(0.42 + var(--holo-on) * 0.3);
-  transform: translate3d(calc(var(--holo-px) * 5px), calc(var(--holo-py) * 5px), 0);
+  filter: blur(8px);
+  opacity: 0.55;
 }
 
 .xtwork-remote-icon-shift {
-  transform: translate3d(calc(var(--holo-px) * -6px), calc(var(--holo-py) * -6px), 0);
+  display: inline-flex;
 }
 
 html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face {
-  backdrop-filter: blur(20px) saturate(1.6);
-  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  backdrop-filter: blur(16px) saturate(1.75) brightness(1.04);
+  -webkit-backdrop-filter: blur(16px) saturate(1.75) brightness(1.04);
+  border-color: rgb(255 255 255 / 0.65);
   box-shadow:
+    inset 1.5px 1.5px 1px -1px rgb(255 255 255 / 0.92),
+    inset -1.5px -1.5px 1px -1px rgb(255 255 255 / 0.45),
     inset 0 1px 0 rgb(255 255 255 / 0.8),
-    inset 0 -1px 0 rgb(255 255 255 / 0.16),
-    inset 1px 0 0 rgb(255 255 255 / 0.1);
-}
-
-html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="feishu"] .xtwork-remote-face,
-html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wecom"] .xtwork-remote-face,
-html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wechat"] .xtwork-remote-face {
-  background-color: rgb(255 255 255 / 0.34);
+    inset 0 -1px 0 rgb(15 23 42 / 0.06);
 }
 
 html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="feishu"] {
-  --remote-art-base: linear-gradient(164deg, rgb(45 212 191 / 0.14), rgb(74 137 255 / 0.12));
+  --remote-art-base: linear-gradient(160deg, rgb(255 255 255 / 0.68), rgb(218 244 248 / 0.52));
 }
 
 html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wecom"] {
-  --remote-art-base: linear-gradient(164deg, rgb(96 165 250 / 0.15), rgb(56 120 246 / 0.12));
+  --remote-art-base: linear-gradient(160deg, rgb(255 255 255 / 0.68), rgb(220 234 254 / 0.52));
 }
 
 html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wechat"] {
-  --remote-art-base: linear-gradient(164deg, rgb(52 211 153 / 0.15), rgb(16 185 129 / 0.12));
+  --remote-art-base: linear-gradient(160deg, rgb(255 255 255 / 0.68), rgb(218 248 234 / 0.52));
 }
 
 html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face {
+  backdrop-filter: blur(16px) saturate(1.65) brightness(0.95);
+  -webkit-backdrop-filter: blur(16px) saturate(1.65) brightness(0.95);
+  border-color: rgb(255 255 255 / 0.2);
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.28),
-    inset 0 -1px 0 rgb(255 255 255 / 0.06),
-    inset 1px 0 0 rgb(255 255 255 / 0.05);
+    inset 1.5px 1.5px 1px -1px rgb(255 255 255 / 0.34),
+    inset -1.5px -1.5px 1px -1px rgb(255 255 255 / 0.14),
+    inset 0 1px 0 rgb(255 255 255 / 0.24),
+    inset 0 -1px 0 rgb(0 0 0 / 0.3);
 }
 
-html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face {
-  background-color: rgb(12 18 30 / 0.36);
+html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="feishu"] {
+  --remote-art-base: linear-gradient(160deg, rgb(12 64 80 / 0.72), rgb(14 30 68 / 0.72));
+}
+
+html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wecom"] {
+  --remote-art-base: linear-gradient(160deg, rgb(18 64 132 / 0.72), rgb(14 28 78 / 0.72));
+}
+
+html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-channel="wechat"] {
+  --remote-art-base: linear-gradient(160deg, rgb(10 86 58 / 0.72), rgb(8 44 40 / 0.72));
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  html[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .xtwork-remote-tilt {
+  .xtwork-remote-tilt,
+  .xtwork-remote-icon-shift,
+  .xtwork-remote-aura {
     transform: none !important;
   }
 
@@ -398,14 +486,14 @@ html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-face {
   .xtwork-remote-face-hidden {
     opacity: 0;
     transition:
-      opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 160ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
       visibility 0ms linear 160ms;
   }
 
   .xtwork-remote-face-visible {
     opacity: 1;
     transition:
-      opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 160ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
       visibility 0ms linear 0ms;
   }
 }

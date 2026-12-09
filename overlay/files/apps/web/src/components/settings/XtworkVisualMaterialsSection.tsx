@@ -94,11 +94,19 @@ export function XtworkVisualMaterialsSection() {
                       : "border-border/75 bg-card/65 hover:border-border hover:bg-accent/10",
                   )}
                 >
-                  <div className="relative flex h-12 w-full items-center justify-center overflow-hidden rounded-lg border border-border/50 bg-[radial-gradient(circle_at_22%_25%,rgb(56_189_248/0.22),transparent_60%),radial-gradient(circle_at_80%_78%,rgb(16_185_129/0.2),transparent_58%)] px-2 dark:bg-[radial-gradient(circle_at_22%_25%,rgb(56_189_248/0.16),transparent_62%),radial-gradient(circle_at_80%_78%,rgb(16_185_129/0.14),transparent_60%)]">
+                  <div className="relative flex h-12 w-full items-center justify-center overflow-hidden rounded-lg border border-border/50 bg-[linear-gradient(135deg,rgb(56_189_248/0.34)_0%,rgb(99_102_241/0.24)_48%,rgb(16_185_129/0.3)_100%)] px-2 dark:bg-[linear-gradient(135deg,rgb(56_189_248/0.26)_0%,rgb(99_102_241/0.2)_48%,rgb(16_185_129/0.22)_100%)]">
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -left-2 -top-2 size-10 rounded-full bg-sky-400/35 blur-md dark:bg-sky-400/25"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -bottom-2 -right-2 size-10 rounded-full bg-emerald-400/35 blur-md dark:bg-emerald-400/25"
+                    />
                     <span
                       data-xtwork-bubble-preview="user"
                       data-material={option.id}
-                      className="inline-flex max-w-full items-center truncate rounded-2xl px-2.5 py-1 text-[11px] font-medium leading-tight"
+                      className="relative z-1 inline-flex max-w-full items-center truncate rounded-2xl px-2.5 py-1 text-[11px] font-medium leading-tight"
                     >
                       {isEn ? "Hello" : "你好"}
                     </span>
@@ -144,7 +152,7 @@ export function XtworkVisualMaterialsSection() {
               </button>
             </div>
 
-            <div className="space-y-2 bg-[radial-gradient(circle_at_12%_18%,rgb(56_189_248/0.14),transparent_48%),radial-gradient(circle_at_88%_82%,rgb(16_185_129/0.14),transparent_52%)] p-3 dark:bg-[radial-gradient(circle_at_12%_18%,rgb(56_189_248/0.11),transparent_50%),radial-gradient(circle_at_88%_82%,rgb(16_185_129/0.1),transparent_54%)]">
+            <div className="space-y-2 bg-[linear-gradient(135deg,rgb(56_189_248/0.18)_0%,rgb(99_102_241/0.1)_48%,rgb(16_185_129/0.18)_100%)] p-3 dark:bg-[linear-gradient(135deg,rgb(56_189_248/0.14)_0%,rgb(99_102_241/0.1)_48%,rgb(16_185_129/0.14)_100%)]">
               <div className="flex justify-start">
                 <div
                   data-xtwork-bubble-preview="assistant"
@@ -171,7 +179,7 @@ export function XtworkVisualMaterialsSection() {
                   data-replay-active={replayNonce > 0 ? "true" : undefined}
                   className="max-w-[78%] rounded-2xl rounded-tr-md px-3 py-2 text-xs leading-relaxed"
                 >
-                  {isEn ? "Also ping XiaoTong to confirm ✨" : "顺便发一份给小瞳确认 ✨"}
+                  {isEn ? "Also ping XiaoTong to confirm" : "顺便发一份给小瞳确认"}
                 </div>
               </div>
             </div>
@@ -239,10 +247,18 @@ export function XtworkVisualMaterialsSection() {
                     : "border-border/75 bg-card/65 hover:border-border hover:bg-accent/10",
                 )}
               >
-                <div className="relative overflow-hidden rounded-lg border border-border/55 bg-[radial-gradient(circle_at_18%_25%,rgb(59_130_246/0.32),transparent_55%),radial-gradient(circle_at_82%_20%,rgb(236_72_153/0.22),transparent_50%),radial-gradient(circle_at_60%_90%,rgb(16_185_129/0.26),transparent_58%)] p-3">
+                <div className="relative overflow-hidden rounded-lg border border-border/55 bg-[linear-gradient(125deg,rgb(56_189_248/0.46)_0%,rgb(99_102_241/0.34)_45%,rgb(244_114_182/0.38)_75%,rgb(16_185_129/0.42)_100%)] p-3 dark:bg-[linear-gradient(125deg,rgb(14_116_144/0.62)_0%,rgb(67_56_202/0.52)_45%,rgb(157_23_77/0.46)_75%,rgb(5_150_105/0.52)_100%)]">
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -left-3 -top-3 size-16 rounded-full bg-sky-400/55 blur-md"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -bottom-4 right-3 size-20 rounded-full bg-emerald-400/50 blur-md"
+                  />
                   <div
                     data-xtwork-surface-preview={option.id}
-                    className="rounded-lg border px-3 py-2"
+                    className="relative z-1 rounded-lg border px-3 py-2"
                   >
                     <div className="text-xs font-medium text-foreground">
                       {isEn ? "Floating card" : "悬浮卡片预览"}

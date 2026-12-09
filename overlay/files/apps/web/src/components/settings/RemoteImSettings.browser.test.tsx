@@ -710,9 +710,10 @@ it("drives the holographic light from the pointer and returns toward rest after 
 
   const feishuCard = page.getByTestId("holo-card-feishu");
   await expect.element(feishuCard).toBeInTheDocument();
-  const sceneEl = feishuCard.element() as HTMLElement;
+  const lightEl = feishuCard.element().querySelector<HTMLElement>('[data-holo-light="front"]');
+  expect(lightEl).not.toBeNull();
   const readLight = () => {
-    const style = getComputedStyle(sceneEl);
+    const style = getComputedStyle(lightEl!);
     return {
       lx: Number.parseFloat(style.getPropertyValue("--holo-lx")),
       ly: Number.parseFloat(style.getPropertyValue("--holo-ly")),

@@ -29,9 +29,9 @@ const SWAY_PHASES: Readonly<Record<RemoteImChannel, number>> = {
 
 const REST_LIGHT_X = 34;
 const REST_LIGHT_Y = 22;
-const MAX_TILT_DEG = 9;
-const TILT_STIFFNESS = 130;
-const TILT_DAMPING = 16;
+const MAX_TILT_DEG = 8.5;
+const TILT_STIFFNESS = 135;
+const TILT_DAMPING = 17;
 const LIGHT_STIFFNESS = 160;
 const LIGHT_DAMPING = 25.3;
 const SWAY_QUANTIZE_DEG = 0.1;
@@ -61,13 +61,12 @@ interface HoloMotionState {
   rafId: number;
   lastTime: number;
   lastTransform: string;
+  lastIconTransform: string;
+  lastAuraTransform: string;
   lastWrite: {
     lx: number;
     ly: number;
     on: number;
-    px: number;
-    py: number;
-    seal: number;
   };
   written: boolean;
   shadowTransform: string;
@@ -88,6 +87,14 @@ export function RemoteImHoloCard({
   const sceneRef = useRef<HTMLDivElement>(null);
   const tiltRef = useRef<HTMLDivElement>(null);
   const shadowRef = useRef<HTMLDivElement>(null);
+  const iconShiftRef = useRef<HTMLSpanElement>(null);
+  const auraRef = useRef<HTMLSpanElement>(null);
+  const frontFoilRef = useRef<HTMLDivElement>(null);
+  const frontGlareRef = useRef<HTMLDivElement>(null);
+  const frontRimRef = useRef<HTMLDivElement>(null);
+  const backFoilRef = useRef<HTMLDivElement>(null);
+  const backGlareRef = useRef<HTMLDivElement>(null);
+  const backRimRef = useRef<HTMLDivElement>(null);
   const frontFaceRef = useRef<HTMLDivElement>(null);
   const backFaceRef = useRef<HTMLDivElement>(null);
   const prevFlippedRef = useRef(flipped);
@@ -117,7 +124,7 @@ export function RemoteImHoloCard({
         flipAnimTimerRef.current = 0;
         const current = sceneRef.current;
         if (current) current.dataset.flipping = "false";
-      }, 420);
+      }, 360);
     }
   }, [flipped]);
 
@@ -152,8 +159,20 @@ export function RemoteImHoloCard({
     const scene = sceneRef.current;
     const tiltEl = tiltRef.current;
     const shadowEl = shadowRef.current;
+    const iconShiftEl = iconShiftRef.current;
+    const auraEl = auraRef.current;
     if (!scene || !tiltEl) return;
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const finePointer = window.matchMedia("(hover: hover) and (pointer: fine)");
+
+    const lightLayers = [
+      frontFoilRef.current,
+      frontGlareRef.current,
+      frontRimRef.current,
+      backFoilRef.current,
+      backGlareRef.current,
+      backRimRef.current,
+    ].filter((el): el is HTMLDivElement => el !== null);
 
     const motion: HoloMotionState = {
       rx: 0,
@@ -175,7 +194,9 @@ export function RemoteImHoloCard({
       rafId: 0,
       lastTime: 0,
       lastTransform: "",
-      lastWrite: { lx: NaN, ly: NaN, on: NaN, px: NaN, py: NaN, seal: NaN },
+      lastIconTransform: "",
+      lastAuraTransform: "",
+      lastWrite: { lx: NaN, ly: NaN, on: NaN },
       written: false,
       shadowTransform: "",
       wake: () => undefined,
@@ -189,33 +210,37 @@ export function RemoteImHoloCard({
       motion.visible &&
       document.visibilityState === "visible";
 
-    const writeLightVars = (
-      lightX: number,
-      lightY: number,
-      onValue: number,
-      px: number,
-      py: number,
-      sealAngle: number,
-    ) => {
+    const writeLightVars = (lightX: number, lightY: number, onValue: number) => {
       const last = motion.lastWrite;
       const changed =
         !motion.written ||
         Math.abs(lightX - last.lx) >= 0.002 ||
         Math.abs(lightY - last.ly) >= 0.002 ||
-        Math.abs(onValue - last.on) >= 0.002 ||
-        Math.abs(px - last.px) >= 0.002 ||
-        Math.abs(py - last.py) >= 0.002 ||
-        Math.abs(sealAngle - last.seal) >= 0.002;
+        Math.abs(onValue - last.on) >= 0.002;
       if (!changed) return;
       motion.written = true;
-      motion.lastWrite = { lx: lightX, ly: lightY, on: onValue, px, py, seal: sealAngle };
-      const style = scene.style;
-      style.setProperty("--holo-lx", `${lightX.toFixed(3)}%`);
-      style.setProperty("--holo-ly", `${lightY.toFixed(3)}%`);
-      style.setProperty("--holo-on", onValue.toFixed(3));
-      style.setProperty("--holo-px", px.toFixed(3));
-      style.setProperty("--holo-py", py.toFixed(3));
-      style.setProperty("--holo-seal-angle", `${sealAngle.toFixed(2)}deg`);
+      motion.lastWrite = { lx: lightX, ly: lightY, on: onValue };
+      const lxStr = `${lightX.toFixed(3)}%`;
+      const lyStr = `${lightY.toFixed(3)}%`;
+      const onStr = onValue.toFixed(3);
+      for (const layer of lightLayers) {
+        layer.style.setProperty("--holo-lx", lxStr);
+        layer.style.setProperty("--holo-ly", lyStr);
+        layer.style.setProperty("--holo-on", onStr);
+      }
+    };
+
+    const writeParallax = (px: number, py: number) => {
+      const iconTransform = `translate3d(${(-px * 5).toFixed(2)}px, ${(-py * 5).toFixed(2)}px, 0)`;
+      if (iconShiftEl && iconTransform !== motion.lastIconTransform) {
+        motion.lastIconTransform = iconTransform;
+        iconShiftEl.style.transform = iconTransform;
+      }
+      const auraTransform = `translate3d(${(px * 4).toFixed(2)}px, ${(py * 4).toFixed(2)}px, 0)`;
+      if (auraEl && auraTransform !== motion.lastAuraTransform) {
+        motion.lastAuraTransform = auraTransform;
+        auraEl.style.transform = auraTransform;
+      }
     };
 
     const tick = (now: number) => {
@@ -229,7 +254,15 @@ export function RemoteImHoloCard({
           tiltEl.style.transform = "";
           motion.lastTransform = "";
         }
-        writeLightVars(REST_LIGHT_X, REST_LIGHT_Y, 0, -0.32, -0.56, 0);
+        if (iconShiftEl && motion.lastIconTransform !== "") {
+          iconShiftEl.style.transform = "";
+          motion.lastIconTransform = "";
+        }
+        if (auraEl && motion.lastAuraTransform !== "") {
+          auraEl.style.transform = "";
+          motion.lastAuraTransform = "";
+        }
+        writeLightVars(REST_LIGHT_X, REST_LIGHT_Y, 0);
         return;
       }
 
@@ -262,8 +295,8 @@ export function RemoteImHoloCard({
       let swayRy = 0;
       if (motion.swayBlend > 0.001) {
         const t = now / 1000 + SWAY_PHASES[channel];
-        swayRx = (0.8 * Math.sin(0.9 * t + 0.6) + 0.4 * Math.sin(2.3 * t)) * motion.swayBlend;
-        swayRy = (1.15 * Math.sin(0.7 * t) + 0.65 * Math.sin(1.9 * t + 1.2)) * motion.swayBlend;
+        swayRx = (0.7 * Math.sin(0.9 * t + 0.6) + 0.35 * Math.sin(2.3 * t)) * motion.swayBlend;
+        swayRy = (1.0 * Math.sin(0.7 * t) + 0.55 * Math.sin(1.9 * t + 1.2)) * motion.swayBlend;
       }
 
       const rawRx = motion.rx + swayRx;
@@ -280,7 +313,7 @@ export function RemoteImHoloCard({
         tiltEl.style.transform = transform;
       }
 
-      const shadowTransform = `translate3d(${(-finalRy * 1.8).toFixed(2)}px, ${(finalRx * 1.2).toFixed(2)}px, 0)`;
+      const shadowTransform = `translate3d(${(-finalRy * 1.6).toFixed(2)}px, ${(finalRx * 1.1).toFixed(2)}px, 0)`;
       if (shadowEl && shadowTransform !== motion.shadowTransform) {
         motion.shadowTransform = shadowTransform;
         shadowEl.style.transform = shadowTransform;
@@ -296,8 +329,8 @@ export function RemoteImHoloCard({
       lightY = Math.max(2, Math.min(98, lightY));
       const px = (lightX - 50) / 50;
       const py = (lightY - 50) / 50;
-      const sealAngle = Math.atan2(lightY - 50, lightX - 50) * (180 / Math.PI) * 1.5 + finalRy * 6;
-      writeLightVars(lightX, lightY, motion.on, px, py, sealAngle);
+      writeLightVars(lightX, lightY, motion.on);
+      writeParallax(px, py);
 
       const tiltSettled =
         Math.abs(motion.rx - targetRx) < SETTLE_EPSILON &&
@@ -325,6 +358,7 @@ export function RemoteImHoloCard({
     motion.wake = wake;
 
     const handlePointerMove = (event: PointerEvent) => {
+      if (event.pointerType === "touch" && !finePointer.matches) return;
       const rect = scene.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
       const fx = clamp01((event.clientX - rect.left) / rect.width);
@@ -444,34 +478,38 @@ export function RemoteImHoloCard({
             onClick={handleFrontClick}
             onKeyDown={handleFrontKeyDown}
           >
-            <div className="xtwork-remote-foil" aria-hidden="true" />
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-3">
-                <span className="relative flex shrink-0 items-center justify-center">
-                  <span className="xtwork-remote-aura" aria-hidden="true" />
-                  <span className="xtwork-remote-icon-shift relative flex">
-                    <RemoteImPlatformIcon channel={channel} size="lg" />
-                  </span>
-                </span>
-                <div className="min-w-0">
-                  <h3 className="truncate text-base font-semibold tracking-tight text-foreground">
-                    {meta.name}
-                  </h3>
-                  <span className="text-[11px] text-muted-foreground">{meta.capabilityTag}</span>
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-2 pt-0.5">
-                <span className="xtwork-remote-seal" aria-hidden="true" />
-                {statusBadge}
-              </div>
-            </div>
+            <div ref={frontFoilRef} data-holo-light="front" className="xtwork-remote-foil" aria-hidden="true" />
 
-            <div className="space-y-2">
-              <p className="text-xs leading-relaxed text-muted-foreground">{meta.description}</p>
+            <div className="space-y-3.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-3">
+                  <span className="relative flex shrink-0 items-center justify-center">
+                    <span ref={auraRef} className="xtwork-remote-aura" aria-hidden="true" />
+                    <span ref={iconShiftRef} className="xtwork-remote-icon-shift relative flex">
+                      <RemoteImPlatformIcon channel={channel} size="lg" />
+                    </span>
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="xtwork-remote-title truncate text-[15px] font-semibold tracking-tight">
+                      {meta.name}
+                    </h3>
+                    <span className="xtwork-remote-subtitle text-[11px] font-medium">
+                      {meta.capabilityTag}
+                    </span>
+                  </div>
+                </div>
+                <div className="shrink-0 pt-0.5">{statusBadge}</div>
+              </div>
+
+              <p className="xtwork-remote-desc xtwork-cjk-prose text-xs leading-relaxed">
+                {meta.description}
+              </p>
+
               {connectedSummary ? (
-                <p className="truncate rounded-lg border border-border/60 bg-background/60 px-2.5 py-1.5 text-xs text-foreground">
-                  {connectedSummary}
-                </p>
+                <div className="xtwork-remote-summary inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs">
+                  <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
+                  <span className="truncate font-medium">{connectedSummary}</span>
+                </div>
               ) : null}
             </div>
 
@@ -483,9 +521,9 @@ export function RemoteImHoloCard({
                   event.stopPropagation();
                   onFlipQr();
                 }}
-                className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-border/80 bg-background/90 px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="xtwork-press xtwork-remote-btn-primary inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <QrCodeIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                <QrCodeIcon className="size-3.5 opacity-80" aria-hidden="true" />
                 扫码连接
               </button>
               {meta.supportsManual && onFlipManual ? (
@@ -498,15 +536,15 @@ export function RemoteImHoloCard({
                     event.stopPropagation();
                     onFlipManual();
                   }}
-                  className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border/70 bg-transparent px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="xtwork-press xtwork-remote-btn-secondary inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <KeyRoundIcon className="size-3.5" aria-hidden="true" />
+                  <KeyRoundIcon className="size-3.5 opacity-80" aria-hidden="true" />
                   凭据
                 </button>
               ) : null}
             </div>
-            <div className="xtwork-remote-glare" aria-hidden="true" />
-            <div className="xtwork-remote-rim" aria-hidden="true" />
+            <div ref={frontGlareRef} className="xtwork-remote-glare" aria-hidden="true" />
+            <div ref={frontRimRef} className="xtwork-remote-rim" aria-hidden="true" />
           </div>
 
           <div
@@ -519,10 +557,10 @@ export function RemoteImHoloCard({
             }`}
             onClick={handleBackClick}
           >
-            <div className="xtwork-remote-foil" aria-hidden="true" />
+            <div ref={backFoilRef} data-holo-light="back" className="xtwork-remote-foil" aria-hidden="true" />
             {backContent}
-            <div className="xtwork-remote-glare" aria-hidden="true" />
-            <div className="xtwork-remote-rim" aria-hidden="true" />
+            <div ref={backGlareRef} className="xtwork-remote-glare" aria-hidden="true" />
+            <div ref={backRimRef} className="xtwork-remote-rim" aria-hidden="true" />
           </div>
         </div>
       </div>
