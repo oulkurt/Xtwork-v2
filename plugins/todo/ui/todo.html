@@ -1527,6 +1527,7 @@
         startTime: entry.startTime || "",
         duration: entry.duration || 30,
         status: entry.status === "done" || entry.status === "skipped" ? entry.status : "open",
+        ...(typeof entry.order === "number" ? { order: entry.order } : {}),
       })),
       entriesCount: entries.length,
       timer: setTimeout(() => {
@@ -1563,13 +1564,17 @@
         }
         for (const entry of undo.entries) {
           try {
-            await call("entryCreate", {
+            const payload = {
               taskId: created.id,
               date: entry.date,
               startTime: entry.startTime,
               duration: Math.max(5, entry.duration || 30),
               status: entry.status,
-            });
+            };
+            if (typeof entry.order === "number") {
+              payload.order = entry.order;
+            }
+            await call("entryCreate", payload);
           } catch {
             partialFailure = true;
           }
