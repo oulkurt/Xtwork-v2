@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import type { EnvironmentId } from "@t3tools/contracts";
 import {
@@ -9,8 +9,11 @@ import {
   ChevronUpIcon,
   Loader2Icon,
   LockIcon,
+  RotateCwIcon,
   SparklesIcon,
 } from "lucide-react";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   emitOpenNavigatorConfig,
   leaderRequest,
@@ -35,60 +38,91 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
   const [mentions, setMentions] = useState<readonly LeaderMentionItem[]>([]);
   const [memoryReceipts, setMemoryReceipts] = useState<readonly LeaderMemoryReceiptItem[]>([]);
   const [collapsed, setCollapsed] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const reloadRef = useRef<(() => void) | null>(null);
 
   const hasActiveMention = mentions.some((m) => m.status === "queued" || m.status === "running");
 
-  useEffect(() => {
-    if (!desktop || !threadId) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    const load = async () => {
+  const runLoad = useCallback(
+    async (signal: AbortSignal, schedulePoll: (fn: () => void) => void) => {
       try {
         const res = await leaderRequest<NavigatorThreadCardsResponse>(
           `threads/${encodeURIComponent(threadId)}/navigator-cards`,
           undefined,
-          controller.signal,
+          signal,
         );
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         const nextMentions = Array.isArray(res.mentions) ? res.mentions : [];
         const nextReceipts = Array.isArray(res.memoryReceipts) ? res.memoryReceipts : [];
         setMentions(nextMentions);
         setMemoryReceipts(nextReceipts);
+        setLoadError("");
         const stillPending = nextMentions.some((m) => m.status === "queued" || m.status === "running");
-        if (stillPending && !controller.signal.aborted) {
-          timer = setTimeout(() => void load(), 1500);
+        if (stillPending && !signal.aborted) {
+          schedulePoll(() => {
+            void runLoad(signal, schedulePoll);
+          });
         }
-      } catch {}
+      } catch (cause) {
+        if (signal.aborted) return;
+        setLoadError(
+          formatXtworkError(cause, {
+            lang,
+            fallback: isEn ? "Failed to load Navigator updates." : "加载领航员动态失败。",
+          }),
+        );
+      }
+    },
+    [threadId, lang, isEn],
+  );
+
+  useEffect(() => {
+    setShowAll(false);
+    setLoadError("");
+    if (!desktop || !threadId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const schedulePoll = (fn: () => void) => {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(fn, 1500);
     };
 
-    const onRefresh = (event: Event) => {
-      const detail = (event as CustomEvent<{ threadId?: string }>).detail;
-      if (detail?.threadId && detail.threadId !== threadId) return;
+    const triggerLoad = () => {
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
       }
-      void load();
+      void runLoad(controller.signal, schedulePoll);
+    };
+
+    reloadRef.current = triggerLoad;
+
+    const onRefresh = (event: Event) => {
+      const detail = (event as CustomEvent<{ threadId?: string }>).detail;
+      if (detail?.threadId && detail.threadId !== threadId) return;
+      triggerLoad();
     };
 
     window.addEventListener("xtwork:navigator-cards-changed", onRefresh);
     window.addEventListener("xtwork:leaders-changed", onRefresh);
-    void load();
+    triggerLoad();
     return () => {
+      reloadRef.current = null;
       window.removeEventListener("xtwork:navigator-cards-changed", onRefresh);
       window.removeEventListener("xtwork:leaders-changed", onRefresh);
       controller.abort();
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [desktop, threadId]);
+  }, [desktop, threadId, runLoad]);
 
   useEffect(() => {
     if (!hasActiveMention) return;
     setCollapsed(false);
   }, [hasActiveMention]);
 
-  if (!desktop || (mentions.length === 0 && memoryReceipts.length === 0)) return null;
+  if (!desktop || (mentions.length === 0 && memoryReceipts.length === 0 && !loadError)) return null;
 
   const openTargetThread = (targetThreadId: string) => {
     if (onOpenThread) {
@@ -101,20 +135,23 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
     }
   };
 
-  const recentMentions = mentions.slice(0, 4);
-  const recentReceipts = memoryReceipts.slice(0, 4);
+  const visibleMentions = showAll ? mentions : mentions.slice(0, 4);
+  const visibleReceipts = showAll ? memoryReceipts : memoryReceipts.slice(0, 4);
+  const hasOverflowItems = mentions.length > 4 || memoryReceipts.length > 4;
+  const totalCount = mentions.length + memoryReceipts.length;
 
   return (
     <div
       data-testid="leader-thread-cards"
-      className="mx-auto mb-1.5 w-full max-w-[var(--chat-column-max-width,48rem)] px-3 sm:px-5"
+      className="xtwork-panel-enter-bottom mx-auto mb-1.5 w-full max-w-[var(--chat-column-max-width,48rem)] px-3 sm:px-5"
     >
-      <div className="rounded-2xl border border-border/75 bg-card/85 shadow-2xs backdrop-blur-xs">
+      <div className="rounded-2xl border border-border/75 bg-card/85 p-2 shadow-2xs backdrop-blur-xs">
         <button
           type="button"
           data-testid="leader-thread-cards-toggle"
+          aria-expanded={!collapsed}
           onClick={() => setCollapsed((prev) => !prev)}
-          className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground"
+          className="xtwork-press flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground"
         >
           <span className="flex items-center gap-2">
             {hasActiveMention ? (
@@ -123,17 +160,43 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
               <SparklesIcon className="size-3 text-primary" aria-hidden="true" />
             )}
             <span>
-              {recentMentions.length > 0 && recentReceipts.length > 0
-                ? isEn
-                  ? `Navigator replies (${mentions.length}) · Saved memories (${memoryReceipts.length})`
-                  : `领航员回复（${mentions.length}）· 已记录记忆（${memoryReceipts.length}）`
-                : recentMentions.length > 0
-                  ? isEn
-                    ? `Navigator @mentions (${mentions.length})`
-                    : `领航员跨对话回复（${mentions.length}）`
-                  : isEn
-                    ? `Memories saved in this chat (${memoryReceipts.length})`
-                    : `本对话已记住（${memoryReceipts.length}）`}
+              {mentions.length > 0 && memoryReceipts.length > 0 ? (
+                isEn ? (
+                  <>
+                    Navigator replies (<span className="xtwork-tabular">{mentions.length}</span>) · Saved memories (
+                    <span className="xtwork-tabular">{memoryReceipts.length}</span>)
+                  </>
+                ) : (
+                  <>
+                    领航员回复（<span className="xtwork-tabular">{mentions.length}</span>）· 已记录记忆（
+                    <span className="xtwork-tabular">{memoryReceipts.length}</span>）
+                  </>
+                )
+              ) : mentions.length > 0 ? (
+                isEn ? (
+                  <>
+                    Navigator @mentions (<span className="xtwork-tabular">{mentions.length}</span>)
+                  </>
+                ) : (
+                  <>
+                    领航员跨对话回复（<span className="xtwork-tabular">{mentions.length}</span>）
+                  </>
+                )
+              ) : memoryReceipts.length > 0 ? (
+                isEn ? (
+                  <>
+                    Memories saved in this chat (<span className="xtwork-tabular">{memoryReceipts.length}</span>)
+                  </>
+                ) : (
+                  <>
+                    本对话已记住（<span className="xtwork-tabular">{memoryReceipts.length}</span>）
+                  </>
+                )
+              ) : isEn ? (
+                "Navigator updates"
+              ) : (
+                "领航员动态"
+              )}
             </span>
           </span>
           {collapsed ? (
@@ -144,10 +207,29 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
         </button>
 
         {!collapsed ? (
-          <div className="space-y-2 border-t border-border/60 px-3 py-2">
-            {recentReceipts.length > 0 ? (
-              <div data-testid="leader-memory-receipts" className="space-y-1">
-                {recentReceipts.map((receipt) => {
+          <div className="mt-1.5 space-y-1.5 border-t border-border/60 pt-2">
+            {loadError ? (
+              <div
+                data-testid="leader-thread-cards-error"
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive"
+              >
+                <span className="min-w-0 flex-1 break-words">{loadError}</span>
+                <button
+                  type="button"
+                  data-testid="leader-thread-cards-retry"
+                  onClick={() => reloadRef.current?.()}
+                  className="xtwork-press inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-medium hover:bg-destructive/10"
+                >
+                  <RotateCwIcon className="size-3" aria-hidden="true" />
+                  {isEn ? "Retry" : "重试"}
+                </button>
+              </div>
+            ) : null}
+
+            {visibleReceipts.length > 0 ? (
+              <div data-testid="leader-memory-receipts" className="space-y-1.5">
+                {visibleReceipts.map((receipt) => {
                   const isLocked = receipt.owner === "user";
                   return (
                     <div
@@ -177,7 +259,7 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
                       <button
                         type="button"
                         onClick={() => emitOpenNavigatorConfig(receipt.leaderId)}
-                        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
+                        className="xtwork-press shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
                       >
                         {isEn ? "Manage" : "管理"}
                       </button>
@@ -187,9 +269,9 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
               </div>
             ) : null}
 
-            {recentMentions.length > 0 ? (
+            {visibleMentions.length > 0 ? (
               <div data-testid="leader-mention-cards" className="space-y-1.5">
-                {recentMentions.map((item) => {
+                {visibleMentions.map((item) => {
                   const isPending = item.status === "queued" || item.status === "running";
                   const isFailed = item.status === "failed";
                   return (
@@ -197,7 +279,7 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
                       key={item.id}
                       data-testid={`leader-mention-card-${item.id}`}
                       data-status={item.status}
-                      className="space-y-1.5 rounded-xl border border-border/70 bg-background/85 px-3 py-2 text-xs"
+                      className="space-y-1.5 rounded-lg border border-border/70 bg-background/85 px-3 py-2 text-xs"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
@@ -249,19 +331,19 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
                             type="button"
                             data-testid={`leader-mention-open-${item.id}`}
                             onClick={() => openTargetThread(item.targetThreadId!)}
-                            className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
+                            className="xtwork-press inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
                           >
                             <span>{isEn ? `Open ${item.leaderName}` : `前往「${item.leaderName}」`}</span>
                             <ArrowUpRightIcon className="size-3" aria-hidden="true" />
                           </button>
                         ) : null}
                       </div>
-                      <p className="truncate text-[11px] text-muted-foreground">
+                      <p className="xtwork-cjk-prose line-clamp-2 text-[11px] text-muted-foreground">
                         {isEn ? "Asked: " : "问题："}
                         {item.prompt}
                       </p>
                       {item.replyText ? (
-                        <p className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-muted/35 px-2.5 py-1.5 text-xs leading-relaxed text-foreground">
+                        <p className="xtwork-cjk-prose max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-muted/35 px-2.5 py-1.5 text-xs leading-relaxed text-foreground">
                           {item.replyText}
                         </p>
                       ) : item.error ? (
@@ -273,6 +355,31 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
                   );
                 })}
               </div>
+            ) : null}
+
+            {hasOverflowItems ? (
+              <button
+                type="button"
+                data-testid="leader-thread-cards-expand-all"
+                onClick={() => setShowAll((prev) => !prev)}
+                className="xtwork-press rounded-md px-2 py-1 text-[11px] font-medium text-primary hover:bg-accent"
+              >
+                {showAll ? (
+                  isEn ? (
+                    "Show fewer"
+                  ) : (
+                    "收起（仅显示最近 4 项）"
+                  )
+                ) : isEn ? (
+                  <>
+                    Show all (<span className="xtwork-tabular">{totalCount}</span>)
+                  </>
+                ) : (
+                  <>
+                    展开全部（共 <span className="xtwork-tabular">{totalCount}</span> 项）
+                  </>
+                )}
+              </button>
             ) : null}
           </div>
         ) : null}

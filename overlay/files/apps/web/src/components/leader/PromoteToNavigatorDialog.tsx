@@ -1,11 +1,21 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { Loader2Icon, ShieldAlertIcon, SparklesIcon, XIcon } from "lucide-react";
 import { useProjects } from "../../state/entities";
 import { Button } from "../ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
 import { Input } from "../ui/input";
 import { toastManager } from "../ui/toast";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkMotion.css";
 import {
   closePromoteNavigatorDialog,
   useLeaderDirectory,
@@ -20,6 +30,14 @@ import {
 } from "./leaderTypes";
 import { NavigatorAvatarEditor } from "./NavigatorAvatarEditor";
 import { parseNavigatorAvatar, pickRandomNavigatorAvatar } from "./navigatorAvatarModel";
+
+interface PromoteSnapshot {
+  readonly name: string;
+  readonly avatar: string;
+  readonly role: string;
+  readonly awarenessKind: "all_local" | "projects" | "none";
+  readonly projectIds: readonly string[];
+}
 
 export function PromoteToNavigatorDialog() {
   const target = usePromoteNavigatorDialogState();
@@ -41,38 +59,70 @@ export function PromoteToNavigatorDialog() {
   const [projectIds, setProjectIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const initialSnapshotRef = useRef<PromoteSnapshot | null>(null);
 
   useEffect(() => {
-    if (!target) return;
-    setName(target.title.trim() || (isEn ? "New Navigator" : "新领航员"));
-    setAvatar(pickRandomNavigatorAvatar({ usedShapeIds }).encoded);
+    if (!target) {
+      initialSnapshotRef.current = null;
+      setConfirmDiscard(false);
+      return;
+    }
+    const nextName = target.title.trim() || (isEn ? "New Navigator" : "新领航员");
+    const nextAvatar = pickRandomNavigatorAvatar({ usedShapeIds }).encoded;
+    const nextProjectIds = target.projectId ? [target.projectId] : [];
+    setName(nextName);
+    setAvatar(nextAvatar);
     setRole("");
     setAwarenessKind("all_local");
-    setProjectIds(target.projectId ? [target.projectId] : []);
+    setProjectIds(nextProjectIds);
     setError("");
     setSubmitting(false);
+    setConfirmDiscard(false);
+    initialSnapshotRef.current = {
+      name: nextName,
+      avatar: nextAvatar,
+      role: "",
+      awarenessKind: "all_local",
+      projectIds: nextProjectIds,
+    };
   }, [target?.threadId]);
 
-  useEffect(() => {
-    if (!target) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !submitting) {
-        event.preventDefault();
-        closePromoteNavigatorDialog();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [target, submitting]);
+  const snap = initialSnapshotRef.current;
+  const isDirty = useMemo(() => {
+    if (!target || !snap) return false;
+    if (name !== snap.name || avatar !== snap.avatar || role !== snap.role) return true;
+    if (awarenessKind !== snap.awarenessKind) return true;
+    const nextProjects = [...projectIds].sort();
+    const baseProjects = [...snap.projectIds].sort();
+    return (
+      nextProjects.length !== baseProjects.length ||
+      nextProjects.some((id, idx) => baseProjects[idx] !== id)
+    );
+  }, [target, snap, name, avatar, role, awarenessKind, projectIds]);
 
-  if (!target) return null;
+  useEffect(() => {
+    if (!isDirty && confirmDiscard) {
+      setConfirmDiscard(false);
+    }
+  }, [isDirty, confirmDiscard]);
+
+  const requestClose = () => {
+    if (submitting) return;
+    if (isDirty) {
+      setConfirmDiscard(true);
+      return;
+    }
+    setConfirmDiscard(false);
+    closePromoteNavigatorDialog();
+  };
 
   const selectableProjects = projects.filter((p) => !p.isScratch && !p.archived);
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmedName = name.trim();
-    if (!trimmedName || submitting) return;
+    if (!target || !trimmedName || submitting) return;
     setSubmitting(true);
     setError("");
     try {
@@ -90,6 +140,7 @@ export function PromoteToNavigatorDialog() {
         },
       );
       emitNavigatorsChanged();
+      setConfirmDiscard(false);
       closePromoteNavigatorDialog();
       toastManager.add({
         type: "success",
@@ -104,198 +155,248 @@ export function PromoteToNavigatorDialog() {
       });
     } catch (cause) {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : isEn
-            ? "Failed to promote thread to Navigator."
-            : "转为领航员失败。",
+        formatXtworkError(cause, {
+          lang,
+          draftPreserved: true,
+          fallback: isEn ? "Failed to promote thread to Navigator." : "转为领航员失败。",
+        }),
       );
       setSubmitting(false);
     }
   };
 
-  const modal = (
-    <div
-      data-testid="promote-navigator-dialog-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={isEn ? "Promote thread to Navigator" : "将对话转为领航员"}
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs [-webkit-app-region:no-drag]"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !submitting) {
-          closePromoteNavigatorDialog();
-        }
+  return (
+    <Dialog
+      open={Boolean(target)}
+      onOpenChange={(open) => {
+        if (!open) requestClose();
       }}
     >
-      <div
+      <DialogPopup
         data-testid="promote-navigator-dialog"
-        className="max-h-[85vh] w-full max-w-lg overflow-x-hidden overflow-y-auto rounded-2xl border border-border bg-popover p-5 shadow-xl"
+        aria-label={isEn ? "Promote thread to Navigator" : "将对话转为领航员"}
+        className="max-h-[85vh] max-w-lg"
+        showCloseButton={false}
       >
-        <div className="mb-4 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <SparklesIcon className="size-4 text-primary" aria-hidden="true" />
-            <h2 className="text-sm font-semibold text-foreground">
-              {isEn ? "Promote thread to Navigator" : "将当前对话转为领航员"}
-            </h2>
-          </div>
-          <button
-            type="button"
-            aria-label={isEn ? "Close dialog" : "关闭弹窗"}
-            disabled={submitting}
-            onClick={closePromoteNavigatorDialog}
-            className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-          >
-            <XIcon className="size-4" aria-hidden="true" />
-          </button>
-        </div>
-
-        <form className="space-y-4" onSubmit={(event) => void handleSubmit(event)}>
-          <label className="grid gap-1 text-xs font-medium text-foreground">
-            {isEn ? "Navigator name" : "领航员名字"}
-            <Input
-              data-testid="promote-navigator-name"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder={isEn ? "Name this Navigator" : "给领航员起个名字"}
-              required
-            />
-          </label>
-
-          <NavigatorAvatarEditor
-            value={avatar}
-            leaderId="promote-preview"
-            usedShapeIds={usedShapeIds}
-            lang={lang}
-            onChange={setAvatar}
-          />
-
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground" htmlFor="promote-navigator-role">
-              {isEn ? "Role & instructions (optional)" : "角色定位与职责（可选）"}
-            </label>
-            <textarea
-              id="promote-navigator-role"
-              data-testid="promote-navigator-role"
-              rows={3}
-              value={role}
-              onChange={(event) => setRole(event.target.value)}
-              placeholder={isEn ? "Describe what this Navigator owns..." : "描述它负责的方向、风格和边界..."}
-              className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-            <div className="flex flex-wrap gap-1.5">
-              {LEADER_ROLE_TEMPLATES.map((tpl) => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  onClick={() => setRole(isEn ? tpl.promptEn : tpl.prompt)}
-                  className="rounded-full border border-border bg-muted/50 px-2.5 py-0.5 text-[11px] text-foreground hover:bg-accent"
-                >
-                  {isEn ? tpl.labelEn : tpl.label}
-                </button>
-              ))}
+        <form className="flex min-h-0 flex-1 flex-col" onSubmit={(event) => void handleSubmit(event)}>
+          <DialogHeader className="flex-row items-center justify-between gap-2 border-b border-border/60 px-5 py-3.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <SparklesIcon className="size-4 shrink-0 text-primary" aria-hidden="true" />
+              <DialogTitle className="xtwork-cjk-heading text-sm font-semibold text-foreground">
+                {isEn ? "Promote thread to Navigator" : "将当前对话转为领航员"}
+              </DialogTitle>
             </div>
-          </div>
-
-          <div
-            data-testid="promote-navigator-scope-notice"
-            className="space-y-2 rounded-xl border border-amber-500/35 bg-amber-500/8 p-3 text-xs"
-          >
-            <div className="flex items-start gap-2">
-              <ShieldAlertIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="font-medium text-foreground">
-                  {isEn ? "Cross-thread visibility scope (default: All local chats)" : "跨对话感知范围提示（默认：全部本地对话）"}
-                </div>
-                <p className="text-[11px] leading-relaxed text-muted-foreground">
-                  {isEn
-                    ? "By default, this Navigator can view progress and receive @mention excerpts across all your local desktop threads. Remote IM group chats remain strictly isolated. You can narrow the scope below."
-                    : "默认开启「全部本地对话」感知：此领航员可在桌面端查看你的本地对话进展，并在其他对话被 @ 时附带最近 8 条摘录；远程 IM 群聊仍保持严格隔离。如需收窄权限，可在下方调整。"}
-                </p>
-              </div>
-            </div>
-            <select
-              data-testid="promote-navigator-scope-select"
-              aria-label={isEn ? "Awareness scope" : "跨对话感知范围"}
-              value={awarenessKind}
-              onChange={(event) => {
-                const value = event.target.value;
-                setAwarenessKind(
-                  value === "none" ? "none" : value === "projects" ? "projects" : "all_local",
-                );
-              }}
-              className="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
+            <DialogClose
+              aria-label={isEn ? "Close dialog" : "关闭弹窗"}
+              disabled={submitting}
+              className="xtwork-press shrink-0"
+              render={<Button size="icon-xs" variant="ghost" />}
             >
-              <option value="all_local">{isEn ? "All local chats (Default)" : "全部本地对话（默认）"}</option>
-              <option value="projects">{isEn ? "Selected folders only" : "仅指定文件夹"}</option>
-              <option value="none">{isEn ? "Current Navigator chat only" : "仅限当前领航员对话"}</option>
-            </select>
-            {awarenessKind === "projects" ? (
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                {selectableProjects.length === 0 ? (
-                  <span className="text-[11px] text-muted-foreground">
-                    {isEn ? "No local folders available." : "暂无可选本地文件夹。"}
-                  </span>
-                ) : (
-                  selectableProjects.map((project) => {
-                    const checked = projectIds.includes(project.id);
-                    return (
-                      <label
-                        key={project.id}
-                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setProjectIds((prev) =>
-                              prev.includes(project.id)
-                                ? prev.filter((id) => id !== project.id)
-                                : [...prev, project.id],
-                            )
-                          }
-                        />
-                        <span>{project.title}</span>
-                      </label>
-                    );
-                  })
-                )}
+              <XIcon className="size-4" aria-hidden="true" />
+            </DialogClose>
+          </DialogHeader>
+
+          <DialogPanel className="space-y-4 px-5 py-4">
+            {confirmDiscard ? (
+              <div
+                data-testid="promote-navigator-discard-guard"
+                role="alertdialog"
+                aria-label={isEn ? "Unsaved Navigator settings" : "有未保存的领航员设置"}
+                className="xtwork-panel-enter-top flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
+              >
+                <span className="xtwork-cjk-prose font-medium text-foreground">
+                  {isEn ? "Discard unsaved Navigator setup?" : "当前有未保存的编辑内容，确定放弃并关闭吗？"}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="xtwork-press"
+                    data-testid="promote-navigator-keep-editing"
+                    onClick={() => setConfirmDiscard(false)}
+                  >
+                    {isEn ? "Keep editing" : "继续编辑"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="destructive"
+                    className="xtwork-press"
+                    data-testid="promote-navigator-confirm-discard"
+                    onClick={() => {
+                      setConfirmDiscard(false);
+                      closePromoteNavigatorDialog();
+                    }}
+                  >
+                    {isEn ? "Discard" : "放弃关闭"}
+                  </Button>
+                </div>
               </div>
             ) : null}
-          </div>
 
-          {error ? (
-            <div
-              data-testid="promote-navigator-error"
-              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-            >
-              {error}
+            <label className="grid gap-1 text-xs font-medium text-foreground">
+              {isEn ? "Navigator name" : "领航员名字"}
+              <Input
+                data-testid="promote-navigator-name"
+                value={name}
+                onChange={(event) => {
+                  setName(event.target.value);
+                  setConfirmDiscard(false);
+                }}
+                placeholder={isEn ? "Name this Navigator" : "给领航员起个名字"}
+                required
+              />
+            </label>
+
+            <NavigatorAvatarEditor
+              value={avatar}
+              leaderId="promote-preview"
+              usedShapeIds={usedShapeIds}
+              lang={lang}
+              onChange={(next) => {
+                setAvatar(next);
+                setConfirmDiscard(false);
+              }}
+            />
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground" htmlFor="promote-navigator-role">
+                {isEn ? "Role & instructions (optional)" : "角色定位与职责（可选）"}
+              </label>
+              <textarea
+                id="promote-navigator-role"
+                data-testid="promote-navigator-role"
+                rows={3}
+                value={role}
+                onChange={(event) => {
+                  setRole(event.target.value);
+                  setConfirmDiscard(false);
+                }}
+                placeholder={isEn ? "Describe what this Navigator owns..." : "描述它负责的方向、风格和边界..."}
+                className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+              <div className="flex flex-wrap gap-1.5">
+                {LEADER_ROLE_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => {
+                      setRole(isEn ? tpl.promptEn : tpl.prompt);
+                      setConfirmDiscard(false);
+                    }}
+                    className="xtwork-press rounded-full border border-border bg-muted/50 px-2.5 py-0.5 text-[11px] text-foreground hover:bg-accent"
+                  >
+                    {isEn ? tpl.labelEn : tpl.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          ) : null}
 
-          <div className="flex items-center justify-end gap-2 pt-1">
+            <div
+              data-testid="promote-navigator-scope-notice"
+              className="space-y-2 rounded-xl border border-amber-500/35 bg-amber-500/8 p-3 text-xs"
+            >
+              <div className="flex items-start gap-2">
+                <ShieldAlertIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="font-medium text-foreground">
+                    {isEn ? "Cross-thread visibility scope (default: All local chats)" : "跨对话感知范围提示（默认：全部本地对话）"}
+                  </div>
+                  <p className="xtwork-cjk-prose text-[11px] leading-relaxed text-muted-foreground">
+                    {isEn
+                      ? "By default, this Navigator can view progress and receive @mention excerpts across all your local desktop threads. Remote IM group chats remain strictly isolated. You can narrow the scope below."
+                      : "默认开启「全部本地对话」感知：此领航员可在桌面端查看你的本地对话进展，并在其他对话被 @ 时附带最近 8 条摘录；远程 IM 群聊仍保持严格隔离。如需收窄权限，可在下方调整。"}
+                  </p>
+                </div>
+              </div>
+              <select
+                data-testid="promote-navigator-scope-select"
+                aria-label={isEn ? "Awareness scope" : "跨对话感知范围"}
+                value={awarenessKind}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setAwarenessKind(
+                    value === "none" ? "none" : value === "projects" ? "projects" : "all_local",
+                  );
+                  setConfirmDiscard(false);
+                }}
+                className="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
+              >
+                <option value="all_local">{isEn ? "All local chats (Default)" : "全部本地对话（默认）"}</option>
+                <option value="projects">{isEn ? "Selected folders only" : "仅指定文件夹"}</option>
+                <option value="none">{isEn ? "Current Navigator chat only" : "仅限当前领航员对话"}</option>
+              </select>
+              {awarenessKind === "projects" ? (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {selectableProjects.length === 0 ? (
+                    <span className="text-[11px] text-muted-foreground">
+                      {isEn ? "No local folders available." : "暂无可选本地文件夹。"}
+                    </span>
+                  ) : (
+                    selectableProjects.map((project) => {
+                      const checked = projectIds.includes(project.id);
+                      return (
+                        <label
+                          key={project.id}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setProjectIds((prev) =>
+                                prev.includes(project.id)
+                                  ? prev.filter((id) => id !== project.id)
+                                  : [...prev, project.id],
+                              );
+                              setConfirmDiscard(false);
+                            }}
+                          />
+                          <span>{project.title}</span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              ) : null}
+            </div>
+
+            {error ? (
+              <div
+                data-testid="promote-navigator-error"
+                role="alert"
+                className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              >
+                {error}
+              </div>
+            ) : null}
+          </DialogPanel>
+
+          <DialogFooter className="px-5 py-3">
             <Button
               type="button"
               size="sm"
               variant="outline"
+              className="xtwork-press"
               disabled={submitting}
-              onClick={closePromoteNavigatorDialog}
+              onClick={requestClose}
             >
               {isEn ? "Cancel" : "取消"}
             </Button>
             <Button
               type="submit"
               size="sm"
+              className="xtwork-press"
               data-testid="promote-navigator-confirm"
               disabled={submitting || !name.trim()}
             >
               {submitting ? <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" /> : null}
               {isEn ? "Promote to Navigator" : "确认转为领航员"}
             </Button>
-          </div>
+          </DialogFooter>
         </form>
-      </div>
-    </div>
+      </DialogPopup>
+    </Dialog>
   );
-
-  return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
 }
