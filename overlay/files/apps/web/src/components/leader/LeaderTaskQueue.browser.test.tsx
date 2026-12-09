@@ -405,6 +405,30 @@ it("supports roving tablist navigation, IME-safe Enter wake, optimistic cancel U
       startedAt: 105,
       completedAt: null,
     },
+    {
+      id: "task-queued-undo",
+      leaderId: "leader-default",
+      leaderName: "小瞳",
+      leaderAvatar: "bot:v1:s1:#111111",
+      todoItemId: null,
+      title: "可撤销取消的排队任务",
+      description: "",
+      status: "queued",
+      tags: ["queue"],
+      projectId: null,
+      threadId: null,
+      runId: null,
+      blockedReason: null,
+      resultSummary: null,
+      handoffFromLeaderId: null,
+      handoffNote: null,
+      attemptCount: 0,
+      maxAttempts: 3,
+      createdAt: 110,
+      updatedAt: 110,
+      startedAt: null,
+      completedAt: null,
+    },
   ];
 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -450,11 +474,18 @@ it("supports roving tablist navigation, IME-safe Enter wake, optimistic cancel U
   await page.getByTestId("leader-task-cancel-btn-task-blocked-ime").click();
   await page.getByTestId("leader-task-filter-all").click();
   await expect.element(page.getByTestId("leader-task-item-task-blocked-ime")).toHaveAttribute("data-status", "cancelled");
-
   await expect.element(page.getByText("已取消任务「需要输入法补充说明的任务」")).toBeVisible();
+  expect(document.querySelectorAll('button').length).toBeGreaterThan(0);
+  expect(
+    Array.from(document.querySelectorAll("button")).some((btn) => btn.textContent?.trim() === "撤销"),
+  ).toBe(false);
+
+  await page.getByTestId("leader-task-cancel-btn-task-queued-undo").click();
+  await expect.element(page.getByTestId("leader-task-item-task-queued-undo")).toHaveAttribute("data-status", "cancelled");
+  await expect.element(page.getByText("已取消任务「可撤销取消的排队任务」")).toBeVisible();
   await page.getByRole("button", { name: "撤销", exact: true }).click();
   await expect.poll(() =>
-    calls.some((c) => c.url.endsWith("/tasks/task-blocked-ime/update") && (c.body as { status?: string })?.status === "blocked"),
+    calls.some((c) => c.url.endsWith("/tasks/task-queued-undo/update") && (c.body as { status?: string })?.status === "queued"),
   ).toBe(true);
 
   setLeaderDirectorySnapshot([]);

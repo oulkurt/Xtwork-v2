@@ -475,8 +475,17 @@ export function CalendarWorkspace() {
       const wasSelected = selectedId === target.id;
       setEvents((current) => current.filter((item) => item.id !== target.id));
       if (wasSelected) setSelectedId(null);
+      const canUndoRestore = target.nativeOrigin === undefined;
       try {
         await deleteCalendarEvent(target.id);
+        if (!canUndoRestore) {
+          toastManager.add({
+            type: "info",
+            title: `已删除同步日程「${target.title}」`,
+            timeout: 4_000,
+          });
+          return;
+        }
         let undone = false;
         const toastId = toastManager.add({
           type: "info",
@@ -505,6 +514,7 @@ export function CalendarWorkspace() {
                           })),
                         }
                       : {}),
+                    ...(target.workspaceId !== undefined ? { workspaceId: target.workspaceId } : {}),
                     ...(target.todoId !== undefined ? { todoId: target.todoId } : {}),
                   });
                   setEvents((current) =>
@@ -1594,9 +1604,11 @@ function CalendarEventInspector({
   readonly onRequestDelete: () => void;
 }) {
   const isReadOnly = event.nativeOrigin?.canWrite === false;
+  const isNativeSynced = event.nativeOrigin !== undefined;
   const [draft, setDraft] = useState<EventDraft>(() => draftFromEvent(event));
   const [saveState, setSaveState] = useState<"saved" | "saving" | "conflict" | "error">("saved");
   const [confirmReloadArmed, setConfirmReloadArmed] = useState(false);
+  const [confirmNativeDeleteArmed, setConfirmNativeDeleteArmed] = useState(false);
   const [customReminderAt, setCustomReminderAt] = useState("");
   const baseUpdatedAtRef = useRef(event.updatedAt);
   const savedJsonRef = useRef(JSON.stringify(draftFromEvent(event)));
@@ -2186,16 +2198,26 @@ function CalendarEventInspector({
           {!isReadOnly ? (
             <Button
               type="button"
-              variant="ghost"
+              variant={confirmNativeDeleteArmed ? "destructive" : "ghost"}
               size="sm"
-              className="text-destructive hover:text-destructive"
+              className={
+                confirmNativeDeleteArmed ? undefined : "text-destructive hover:text-destructive"
+              }
               onClick={() => {
+                if (isNativeSynced && !confirmNativeDeleteArmed) {
+                  setConfirmNativeDeleteArmed(true);
+                  return;
+                }
                 suppressUnmountFlushRef.current = true;
+                setConfirmNativeDeleteArmed(false);
                 onRequestDelete();
+              }}
+              onBlur={() => {
+                if (confirmNativeDeleteArmed) setConfirmNativeDeleteArmed(false);
               }}
             >
               <Trash2Icon className="mr-1 size-3.5" />
-              删除
+              {confirmNativeDeleteArmed ? "确认删除同步日程" : "删除"}
             </Button>
           ) : (
             <span className="text-[11px] text-muted-foreground">只读日历不可编辑</span>

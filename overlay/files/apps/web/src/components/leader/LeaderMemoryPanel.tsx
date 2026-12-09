@@ -223,26 +223,29 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
       applyBudgetResponse(res);
       emitNavigatorsChanged();
       emitNavigatorCardsChanged();
-      const toastId = toastManager.add({
-        type: "info",
-        title:
-          entry.owner === "user"
-            ? isEn
-              ? "Locked memory deleted"
-              : "已删除锁定记忆"
-            : isEn
-              ? "Memory deleted"
-              : "已删除记忆",
-        description: entry.text.slice(0, 60),
-        timeout: 5000,
-        actionProps: {
-          children: isEn ? "Undo" : "撤销",
-          onClick: () => {
-            toastManager.close(toastId);
-            void handleRestoreDeleted(entry);
+      const canUndoRestore = entry.owner === "user";
+      if (canUndoRestore) {
+        const toastId = toastManager.add({
+          type: "info",
+          title: isEn ? "Locked memory deleted" : "已删除锁定记忆",
+          description: entry.text.slice(0, 60),
+          timeout: 5000,
+          actionProps: {
+            children: isEn ? "Undo" : "撤销",
+            onClick: () => {
+              toastManager.close(toastId);
+              void handleRestoreDeleted(entry);
+            },
           },
-        },
-      });
+        });
+      } else {
+        toastManager.add({
+          type: "info",
+          title: isEn ? "Memory deleted" : "已删除领航员记忆",
+          description: entry.text.slice(0, 60),
+          timeout: 4000,
+        });
+      }
     } catch (cause) {
       setEntries(snapshot.entries);
       setUsedChars(snapshot.usedChars);

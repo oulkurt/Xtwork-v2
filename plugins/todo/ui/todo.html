@@ -396,12 +396,6 @@
     border-color: var(--accent);
     background: var(--accent);
   }
-  @keyframes check-pop {
-    0% { transform: scale(1); }
-    40% { transform: scale(1.2); }
-    100% { transform: scale(1); }
-  }
-  .task-row.just-toggled .check-circle { animation: check-pop 240ms var(--ease-out); }
   #empty {
     margin: 24px 14px;
     padding: 28px 16px 24px;
@@ -866,7 +860,6 @@
     .task-row.drop-yield-up, .task-row.drop-yield-down { transform: none !important; }
     .sk-dot, .sk-line { animation: none; }
     .drop-indicator { animation: none; }
-    .task-row.just-toggled .check-circle { animation: none; }
   }
 </style>
 <body>
@@ -1495,6 +1488,10 @@
 
   function offerUndo(task, entries) {
     clearUndo();
+    if (state.leaderTaskByTodoId.has(task.id)) {
+      setStatus("已删除关联领航员的待办");
+      return;
+    }
     const snapshot = {
       title: task.title,
       notes: task.notes || "",
@@ -1533,16 +1530,21 @@
     renderStatus();
     await runAction(async () => {
       const created = await call("create", undo.snapshot);
+      let partialFailure = false;
       if (created && created.id) {
         if (undo.wasDone) {
           try {
             await call("complete", { id: created.id, done: true });
-          } catch {}
+          } catch {
+            partialFailure = true;
+          }
         }
         if (undo.wasArchived) {
           try {
             await call("archive", { id: created.id, archived: true });
-          } catch {}
+          } catch {
+            partialFailure = true;
+          }
         }
         for (const entry of undo.entries) {
           try {
@@ -1553,11 +1555,19 @@
               duration: Math.max(5, entry.duration || 30),
               status: entry.status,
             });
-          } catch {}
+          } catch {
+            partialFailure = true;
+          }
         }
+      } else {
+        partialFailure = true;
       }
       await loadSnapshot();
-      setStatus("已恢复删除的待办");
+      if (partialFailure) {
+        setStatus("待办已重建，但部分完成状态或排期未能恢复，请核对", true);
+      } else {
+        setStatus("已恢复删除的待办");
+      }
     });
   }
 
@@ -1888,24 +1898,24 @@
   }
 
   function toggleTaskDone(item) {
-    const li = itemsEl.querySelector(`[data-task-id="${item.id}"]`);
-    item.done = !item.done;
+    const taskId = item.id;
+    const previousDone = Boolean(item.done);
+    const targetDone = !previousDone;
+    item.done = targetDone;
+    const li = itemsEl.querySelector(`[data-task-id="${taskId}"]`);
     if (li) {
       applyRowDoneState(li, item);
-      li.classList.remove("just-toggled");
-      void li.offsetWidth;
-      li.classList.add("just-toggled");
     }
     void runAction(async () => {
       try {
-        await call("complete", { id: item.id, done: item.done });
-        await loadSnapshot();
+        await call("complete", { id: taskId, done: targetDone });
       } catch (error) {
-        item.done = !item.done;
-        const rollbackLi = itemsEl.querySelector(`[data-task-id="${item.id}"]`);
+        item.done = previousDone;
+        const rollbackLi = itemsEl.querySelector(`[data-task-id="${taskId}"]`);
         if (rollbackLi) applyRowDoneState(rollbackLi, item);
         throw error;
       }
+      await loadSnapshot();
     });
   }
 

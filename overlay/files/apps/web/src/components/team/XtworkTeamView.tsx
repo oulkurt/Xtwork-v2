@@ -532,6 +532,8 @@ export function XtworkTeamView({
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
 
   const [composerText, setComposerText] = useState("");
+  const composerTextRef = useRef("");
+  composerTextRef.current = composerText;
   const [askTeamAi, setAskTeamAi] = useState(false);
   const [replyTarget, setReplyTarget] = useState<PendingReplyTarget | null>(null);
   const [pendingImages, setPendingImages] = useState<ReadonlyArray<PendingUploadImage>>([]);
@@ -1472,21 +1474,40 @@ export function XtworkTeamView({
       setComposerText("");
       setReplyTarget(null);
       if (draftSnapshot) {
-        toastManager.add({
+        const restoredText = prevText.trim().length > 0 ? prevText : draftSnapshot.text;
+        const restoredDraft = { ...draftSnapshot, text: restoredText };
+        let undone = false;
+        const toastId = toastManager.add({
           type: "info",
           title: "已放弃 AI 回复草稿",
           actionProps: {
             children: "撤销",
             onClick: () => {
-              appliedDraftKeyRef.current = `${draftSnapshot.channelId}:${draftSnapshot.createdAt}:${draftSnapshot.text}`;
-              setStatus((prev) => (prev ? { ...prev, draft: draftSnapshot } : prev));
-              setComposerText(prevText);
+              if (undone) return;
+              undone = true;
+              toastManager.close(toastId);
+              const currentTyped = composerTextRef.current;
+              const mergedText =
+                currentTyped.trim().length > 0
+                  ? `${currentTyped}\n${restoredText}`
+                  : restoredText;
+              const mergedDraft = { ...restoredDraft, text: mergedText };
+              appliedDraftKeyRef.current = `${mergedDraft.channelId}:${mergedDraft.createdAt}:${mergedDraft.text}`;
+              setStatus((prev) => (prev ? { ...prev, draft: mergedDraft } : prev));
+              setComposerText(mergedText);
               setReplyTarget(prevReply);
               void saveTeamDraft({
                 channelId: draftSnapshot.channelId,
-                text: draftSnapshot.text,
+                text: mergedText,
                 ...(draftSnapshot.replyToId ? { replyToId: draftSnapshot.replyToId } : {}),
-              }).catch(() => undefined);
+              })
+                .then((saved) => {
+                  const savedDraft = saved.draft;
+                  if (savedDraft) {
+                    appliedDraftKeyRef.current = `${savedDraft.channelId}:${savedDraft.createdAt}:${savedDraft.text}`;
+                  }
+                })
+                .catch(() => undefined);
             },
           },
         });
@@ -2212,6 +2233,7 @@ export function XtworkTeamView({
                 className="pl-7"
                 onChange={(event) => setSearchQuery(event.target.value)}
                 onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                   if (event.key === "Escape" && searchQuery.length > 0) {
                     event.preventDefault();
                     setSearchQuery("");
@@ -2299,6 +2321,7 @@ export function XtworkTeamView({
                     autoFocus
                     onChange={(event) => setNewChannelName(event.target.value)}
                     onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                       if (event.key === "Escape") {
                         event.preventDefault();
                         setCreatingChannel(false);

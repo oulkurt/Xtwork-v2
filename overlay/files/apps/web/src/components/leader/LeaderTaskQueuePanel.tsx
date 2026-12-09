@@ -207,13 +207,13 @@ export function LeaderTaskQueuePanel({
     setBusyTaskId(null);
   };
 
-  const handleRestoreCancelled = async (taskId: string, previousStatus: LeaderTaskStatus) => {
-    setOptimisticStatusById((prev) => ({ ...prev, [taskId]: previousStatus }));
+  const handleRestoreCancelled = async (taskId: string) => {
+    setOptimisticStatusById((prev) => ({ ...prev, [taskId]: "queued" }));
     setError("");
     try {
       await leaderRequest<LeaderTaskListResponse>(
         `leaders/${leaderId}/tasks/${encodeURIComponent(taskId)}/update`,
-        { status: previousStatus },
+        { status: "queued" },
       );
       notifyAfterMutation();
     } catch (cause) {
@@ -233,7 +233,7 @@ export function LeaderTaskQueuePanel({
 
   const handleCancel = async (task: LeaderTaskItem) => {
     if (busyTaskId) return;
-    const previousStatus = task.status;
+    const canUndoRestore = task.status === "queued";
     setBusyTaskId(task.id);
     setError("");
     setOptimisticStatusById((prev) => ({ ...prev, [task.id]: "cancelled" }));
@@ -243,18 +243,26 @@ export function LeaderTaskQueuePanel({
         {},
       );
       notifyAfterMutation();
-      const toastId = toastManager.add({
-        type: "info",
-        title: isEn ? `Cancelled "${task.title}"` : `已取消任务「${task.title}」`,
-        timeout: 5000,
-        actionProps: {
-          children: isEn ? "Undo" : "撤销",
-          onClick: () => {
-            toastManager.close(toastId);
-            void handleRestoreCancelled(task.id, previousStatus);
+      if (canUndoRestore) {
+        const toastId = toastManager.add({
+          type: "info",
+          title: isEn ? `Cancelled "${task.title}"` : `已取消任务「${task.title}」`,
+          timeout: 5000,
+          actionProps: {
+            children: isEn ? "Undo" : "撤销",
+            onClick: () => {
+              toastManager.close(toastId);
+              void handleRestoreCancelled(task.id);
+            },
           },
-        },
-      });
+        });
+      } else {
+        toastManager.add({
+          type: "info",
+          title: isEn ? `Cancelled "${task.title}"` : `已取消任务「${task.title}」`,
+          timeout: 4000,
+        });
+      }
     } catch (cause) {
       setOptimisticStatusById((prev) => {
         const next = { ...prev };

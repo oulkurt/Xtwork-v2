@@ -280,6 +280,7 @@ export async function createCalendarEvent(input: {
   readonly groupId?: string;
   readonly tagIds?: ReadonlyArray<string>;
   readonly reminders?: ReadonlyArray<{ readonly triggerAt: number }>;
+  readonly workspaceId?: string;
   readonly todoId?: string;
 }): Promise<CalendarEvent> {
   const data = await requestCalendarJson<{ readonly event: CalendarEvent }>(

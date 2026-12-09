@@ -93,7 +93,7 @@
   opacity: 0;
   transition:
     grid-template-rows var(--xtwork-dur-panel) var(--xtwork-ease-out),
-    opacity var(--xtwork-dur-exit) var(--xtwork-ease-in);
+    opacity var(--xtwork-dur-exit) var(--xtwork-ease-out);
 }
 
 .xtwork-collapse[data-open="true"] {
