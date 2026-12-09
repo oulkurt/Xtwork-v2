@@ -143,7 +143,7 @@ func (cfg config) backendEnvironment() []string {
 	for _, pair := range os.Environ() {
 		key, value, _ := strings.Cut(pair, "=")
 		switch key {
-		case "XTWORK_IM_BRIDGE_ENTRY", "XTWORK_IM_DATA_DIR", "XTWORK_COMPANION_DIR", "XTWORK_BUNDLED_NODE_BIN", "T3CODE_TELEMETRY_ENABLED", "XTWORK_DATA_DIR", "XTWORK_BRAND_CONFIG", "XTWORK_SHELL_EVENTKIT_URL", "XTWORK_SHELL_EVENTKIT_TOKEN", "XTWORK_SHELL_EVENTKIT_FD":
+		case "XTWORK_IM_BRIDGE_ENTRY", "XTWORK_IM_DATA_DIR", "XTWORK_COMPANION_DIR", "XTWORK_BUNDLED_NODE_BIN", "T3CODE_TELEMETRY_ENABLED", "XTWORK_DATA_DIR", "XTWORK_BRAND_CONFIG", "XTWORK_SHELL_EVENTKIT_URL", "XTWORK_SHELL_EVENTKIT_TOKEN", "XTWORK_SHELL_EVENTKIT_FD", "XTWORK_DOCUMENTS_DIR":
 		case "PATH":
 			currentPath = value
 			hasPath = true
@@ -164,6 +164,11 @@ func (cfg config) backendEnvironment() []string {
 		"XTWORK_DATA_DIR="+cfg.dataDir,
 		"XTWORK_BRAND_CONFIG="+cfg.brandFile,
 	)
+	if docsDir := strings.TrimSpace(os.Getenv("XTWORK_DOCUMENTS_DIR")); docsDir != "" {
+		env = append(env, "XTWORK_DOCUMENTS_DIR="+filepath.Clean(docsDir))
+	} else if docsDir := userDocumentsDir(); docsDir != "" {
+		env = append(env, "XTWORK_DOCUMENTS_DIR="+docsDir)
+	}
 	for key, path := range map[string]string{
 		"XTWORK_PI_BINARY":       filepath.Join(cfg.resources, "runtime", "pi", "pi"),
 		"XTWORK_PLUGIN_HOST_BIN": filepath.Join(cfg.resources, "plugin-host", "xtwork-plugin-host"),

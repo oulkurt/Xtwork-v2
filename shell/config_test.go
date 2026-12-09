@@ -52,4 +52,21 @@ func TestBackendEnvironmentDisablesTelemetryAndIsolatesDataDir(t *testing.T) {
 	if strings.HasSuffix(filepath.Clean(dataDir), ".t3") {
 		t.Fatalf("dataDir must not point to ~/.t3: %q", dataDir)
 	}
+	if got := envValue(env, "XTWORK_DOCUMENTS_DIR"); got == "" {
+		t.Fatalf("expected non-empty XTWORK_DOCUMENTS_DIR")
+	}
+}
+
+func TestBackendEnvironmentPreservesExplicitDocumentsDir(t *testing.T) {
+	customDocs := filepath.Join(t.TempDir(), "CustomDocuments")
+	t.Setenv("XTWORK_DOCUMENTS_DIR", customDocs)
+	cfg := config{
+		resources: t.TempDir(),
+		dataDir:   filepath.Join(t.TempDir(), "Xtwork-v2"),
+		brandFile: filepath.Join(t.TempDir(), "brand.json"),
+	}
+	env := cfg.backendEnvironment()
+	if got := envValue(env, "XTWORK_DOCUMENTS_DIR"); got != filepath.Clean(customDocs) {
+		t.Fatalf("expected XTWORK_DOCUMENTS_DIR=%q, got %q", filepath.Clean(customDocs), got)
+	}
 }

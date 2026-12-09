@@ -781,15 +781,23 @@ export function validateDelegationWorkspace(input: {
   readonly parentWorktreePath?: string | null | undefined;
   readonly isScratchProject?: boolean | undefined;
   readonly scratchRoot?: string | null | undefined;
+  readonly scratchRoots?: ReadonlyArray<string> | undefined;
   readonly projectTitle?: string | undefined;
   readonly hasValidGitHead: boolean;
   readonly projectContainsHeadCommit?: boolean | undefined;
 }): DelegationWorkspaceValidation {
   const effectiveCwd = input.parentWorktreePath ?? input.projectWorkspaceRoot ?? null;
+  const candidateScratchRoots = [
+    ...(input.scratchRoot ? [input.scratchRoot] : []),
+    ...(input.scratchRoots ?? []),
+  ];
   const isScratch =
     input.isScratchProject === true ||
-    isPathInsideOrEqual(effectiveCwd, input.scratchRoot) ||
-    isPathInsideOrEqual(input.projectWorkspaceRoot, input.scratchRoot) ||
+    candidateScratchRoots.some(
+      (root) =>
+        isPathInsideOrEqual(effectiveCwd, root) ||
+        isPathInsideOrEqual(input.projectWorkspaceRoot, root),
+    ) ||
     (input.projectTitle === "No project" &&
       (looksLikeScratchWorkspacePath(input.projectWorkspaceRoot) ||
         looksLikeScratchWorkspacePath(effectiveCwd)));
@@ -1131,7 +1139,7 @@ export function buildCodingAgentDelegationInstructions(input: {
     : `target: { providerInstanceId: "${normalized.instanceId}" }`;
   const workspaceHint =
     input.workspaceKind === "scratch"
-      ? 'This thread runs in a project-less scratch/ workspace: you MUST pass isolation: "shared" (never "worktree").'
+      ? 'This thread runs in a project-less No project workspace: you MUST pass isolation: "shared" (never "worktree"). Instruct the child to put requested deliverables in outputs/, helper scripts/work files in work/, and temporary intermediates in tmp/.'
       : input.workspaceKind === "non_git"
         ? 'This thread runs in a non-Git workspace: you MUST pass isolation: "shared" (never "worktree").'
         : 'Use isolation: "shared" for non-Git or project-less scratch/ workspaces; use isolation: "worktree" only when the workspace is a Git repository with a valid HEAD and isolated checkout is needed.';

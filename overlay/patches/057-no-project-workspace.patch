@@ -1,0 +1,1699 @@
+diff --git a/apps/server/src/environment/ServerEnvironment.ts b/apps/server/src/environment/ServerEnvironment.ts
+index 04f5c908..7f9ed2d9 100644
+--- a/apps/server/src/environment/ServerEnvironment.ts
++++ b/apps/server/src/environment/ServerEnvironment.ts
+@@ -245,6 +245,7 @@ export const make = Effect.gen(function* () {
+       projectWorktreeCleanup: true,
+       settledWorktreeCleanup: true,
+       worktreesDirectory: true,
++      scratchDirectory: true,
+       ...(hostPlatform === "darwin" ? { fastWorktreeCheckout: true } : {}),
+       threadAutoSettlementScope: true,
+       threadRestartContinuation: true,
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
+index 706c6aaf..3d60cc61 100644
+--- a/apps/server/src/mcp/OrchestratorMcpService.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.ts
+@@ -3046,12 +3046,18 @@ const make = Effect.gen(function* () {
+               ),
+             )
+           : undefined;
++        const scratchRoots = Option.isSome(managedProjects) && managedProjects.value.allScratchRoots !== undefined
++          ? yield* managedProjects.value.allScratchRoots.pipe(
++              Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
++            )
++          : [];
+         const preGitCheck = validateDelegationWorkspace({
+           isolation: input.isolation,
+           projectWorkspaceRoot: project.workspaceRoot,
+           parentWorktreePath: parent.thread.worktreePath,
+           isScratchProject,
+           scratchRoot,
++          scratchRoots,
+           projectTitle: project.title,
+           hasValidGitHead: true,
+         });
+@@ -3071,6 +3077,7 @@ const make = Effect.gen(function* () {
+             parentWorktreePath: parent.thread.worktreePath,
+             isScratchProject,
+             scratchRoot,
++            scratchRoots,
+             projectTitle: project.title,
+             hasValidGitHead: false,
+           });
+@@ -3096,6 +3103,7 @@ const make = Effect.gen(function* () {
+               parentWorktreePath: parent.thread.worktreePath,
+               isScratchProject,
+               scratchRoot,
++              scratchRoots,
+               projectTitle: project.title,
+               hasValidGitHead: true,
+               projectContainsHeadCommit: false,
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+index 0eca8c34..87ad7e80 100644
+--- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -12,6 +12,10 @@ import {
+   resolveCodingAgentDisplayName,
+   validateDelegationWorkspace,
+ } from "../xtwork/codingAgentDelegation.ts";
++import {
++  buildScratchWorkspacePrompt,
++  hasScratchScaffold,
++} from "../xtwork/scratchDirectory.ts";
+ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+ import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+ import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+@@ -1052,6 +1056,12 @@ export const layer: Layer.Layer<
+               ),
+             )
+           : undefined;
++        const scratchRoots =
++          Option.isSome(managedProjects) && managedProjects.value.allScratchRoots !== undefined
++            ? yield* managedProjects.value.allScratchRoots.pipe(
++                Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
++              )
++            : [];
+         const hasGitMarker =
+           projection.thread.branch !== null ||
+           (resolvedRuntimePolicy.cwd !== null &&
+@@ -1064,6 +1074,7 @@ export const layer: Layer.Layer<
+           parentWorktreePath: projection.thread.worktreePath,
+           isScratchProject,
+           scratchRoot,
++          scratchRoots,
+           projectTitle: project?.title,
+           hasValidGitHead: hasGitMarker,
+         });
+@@ -1081,6 +1092,47 @@ export const layer: Layer.Layer<
+           workspaceKind: workspaceCheck.workspaceKind,
+         });
+       });
++      const noProjectWorkspaceInstructions = yield* Effect.gen(function* () {
++        const activeCwd = resolvedRuntimePolicy.cwd;
++        if (
++          activeCwd === null ||
++          session.driver === "pi" ||
++          goalCommand ||
++          isCompactionCommandMessage(providerMessage) ||
++          providerMessage.text.trimStart().startsWith("/") ||
++          (manualResume && unsentResumeMessage === undefined)
++        ) {
++          return "";
++        }
++        const hasGitMarker =
++          projection.thread.branch !== null ||
++          (yield* fileSystem
++            .exists(path.join(activeCwd, ".git"))
++            .pipe(Effect.orElseSucceed(() => false)));
++        if (hasGitMarker) return "";
++        const isScratchProject = Option.isSome(managedProjects)
++          ? yield* managedProjects.value
++              .isScratchProject(projection.thread.projectId)
++              .pipe(Effect.orElseSucceed(() => false))
++          : false;
++        const hasScaffold = yield* hasScratchScaffold(activeCwd, fileSystem, path).pipe(
++          Effect.orElseSucceed(() => false),
++        );
++        if (!isScratchProject && !hasScaffold) return "";
++        const scratchRoot = Option.isSome(managedProjects)
++          ? Option.getOrUndefined(
++              yield* managedProjects.value.scratchRoot.pipe(
++                Effect.orElseSucceed(() => Option.none<string>()),
++              ),
++            )
++          : undefined;
++        return buildScratchWorkspacePrompt({
++          cwd: activeCwd,
++          scratchRoot,
++          hasScaffold,
++          path,
++        });
++      });
+       const tokenCap = yield* handoffTokenCapConfig.pipe(
+         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
+       );
+@@ -2042,6 +2094,7 @@ export const layer: Layer.Layer<
+             delivery.context,
+             sideChatContext,
+             restartNote,
++            noProjectWorkspaceInstructions,
+             codingAgentInstructions,
+             compact || goalCommand ? "" : navigatorInstructions,
+           ]
+@@ -2136,6 +2189,7 @@ export const layer: Layer.Layer<
+         retryHandoff.attachments.length === 0 &&
+         sideChatHandoff === undefined &&
+         restartNote === "" &&
++        noProjectWorkspaceInstructions === "" &&
+         codingAgentInstructions === "" &&
+         navigatorInstructions === "" &&
+         !noteContinuation
+diff --git a/apps/server/src/project/ManagedProjectFolders.test.ts b/apps/server/src/project/ManagedProjectFolders.test.ts
+index 07da49c7..a1be2c2c 100644
+--- a/apps/server/src/project/ManagedProjectFolders.test.ts
++++ b/apps/server/src/project/ManagedProjectFolders.test.ts
+@@ -304,9 +304,13 @@ it.effect("gives each Scratch thread its own folder, named from its message", ()
+ 
+       assert.equal(new Set([first, second, third]).size, 3);
+       for (const folder of [first, second, third]) {
+-        assert.equal(path.dirname(folder), root);
+-        assert.match(path.basename(folder), /^\d{4}-\d{2}-\d{2}-convert-these-pngs-to-webp-/);
++        assert.match(path.basename(path.dirname(folder)), /^\d{4}-\d{2}-\d{2}$/);
++        assert.equal(path.dirname(path.dirname(folder)), root);
++        assert.match(path.basename(folder), /^convert-these-pngs-to-we-/);
+         assert.isTrue(yield* fileSystem.exists(folder));
++        assert.isTrue(yield* fileSystem.exists(path.join(folder, "outputs")));
++        assert.isTrue(yield* fileSystem.exists(path.join(folder, "work")));
++        assert.isTrue(yield* fileSystem.exists(path.join(folder, "tmp")));
+       }
+ 
+       const pasted = Option.getOrThrow(
+@@ -316,7 +320,7 @@ it.effect("gives each Scratch thread its own folder, named from its message", ()
+           text: `${"word ".repeat(10_000)}../../etc`,
+         }),
+       );
+-      assert.equal(path.dirname(pasted), root);
++      assert.equal(path.dirname(path.dirname(pasted)), root);
+       assert.isAtMost(path.basename(pasted).length, 80);
+ 
+       const accented = Option.getOrThrow(
+@@ -326,7 +330,19 @@ it.effect("gives each Scratch thread its own folder, named from its message", ()
+           text: "tìm kiếm skill",
+         }),
+       );
+-      assert.match(path.basename(accented), /^\d{4}-\d{2}-\d{2}-tim-kiem-skill-/);
++      assert.match(path.basename(accented), /^tim-kiem-skill-/);
++
++      const chinese = Option.getOrThrow(
++        yield* scratch.folderForThread({
++          projectId,
++          threadId: ThreadId.make("thread-chinese"),
++          text: "帮我整理Q4周报",
++        }),
++      );
++      assert.match(path.basename(chinese), /^帮我整理q4周报-/);
++      assert.isTrue(yield* fileSystem.exists(path.join(chinese, "outputs")));
++      assert.isTrue(yield* fileSystem.exists(path.join(chinese, "work")));
++      assert.isTrue(yield* fileSystem.exists(path.join(chinese, "tmp")));
+     }),
+   ),
+ );
+diff --git a/apps/server/src/project/ManagedProjectFolders.ts b/apps/server/src/project/ManagedProjectFolders.ts
+index d526c381..8f1ca127 100644
+--- a/apps/server/src/project/ManagedProjectFolders.ts
++++ b/apps/server/src/project/ManagedProjectFolders.ts
+@@ -6,12 +6,13 @@ import {
+   type ThreadId,
+   VcsProcessSpawnError,
+ } from "@t3tools/contracts";
+-import { foldLatinDiacritics, newProjectFolderName } from "@t3tools/shared/path";
++import * as HostProcess from "@t3tools/shared/HostProcess";
++import { newProjectFolderName } from "@t3tools/shared/path";
+ import * as Cause from "effect/Cause";
++import * as Clock from "effect/Clock";
+ import * as Context from "effect/Context";
+ import * as SecureRandom from "effect/crypto/SecureRandom";
+ import * as DateTime from "effect/DateTime";
+-import * as Duration from "effect/Duration";
+ import * as Effect from "effect/Effect";
+ import * as Exit from "effect/Exit";
+ import * as FileSystem from "effect/FileSystem";
+@@ -24,7 +25,17 @@ import * as Schema from "effect/Schema";
+ 
+ import * as ServerConfig from "../config.ts";
+ import * as GitWorkflow from "../git/GitWorkflowService.ts";
++import * as ServerSettings from "../serverSettings.ts";
+ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
++import {
++  buildScratchThreadFolderName,
++  ensureScratchScaffold,
++  formatLocalDateFolder,
++  legacyScratchDirectory,
++  managedScratchDirectories,
++  resolveDefaultScratchDirectory,
++  resolveScratchDirectory,
++} from "../xtwork/scratchDirectory.ts";
+ import * as ProjectService from "./ProjectService.ts";
+ 
+ export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailableError>()(
+@@ -32,9 +43,13 @@ export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailab
+   {
+     baseDir: Schema.String,
+     repositoryRoot: Schema.optional(Schema.String),
++    detail: Schema.optional(Schema.String),
+   },
+ ) {
+   override get message(): string {
++    if (this.detail !== undefined) {
++      return this.detail;
++    }
+     if (this.repositoryRoot === undefined) {
+       return "Threads without a project are not available on this environment.";
+     }
+@@ -112,6 +127,9 @@ export class ManagedProjectFolders extends Context.Service<
+   ManagedProjectFolders,
+   {
+     readonly scratchRoot: Effect.Effect<Option.Option<string>>;
++    readonly defaultScratchRoot?: Effect.Effect<string>;
++    readonly allScratchRoots?: Effect.Effect<ReadonlyArray<string>>;
++    readonly syncScratchProjectRoot?: Effect.Effect<void>;
+     readonly ensureScratchProject: Effect.Effect<{ readonly projectId: ProjectId }, ScratchError>;
+     readonly isScratchProject: (projectId: ProjectId) => Effect.Effect<boolean>;
+     readonly folderForThread: (input: {
+@@ -132,16 +150,6 @@ export class ManagedProjectFolders extends Context.Service<
+   }
+ >()("t3/project/ManagedProjectFolders") {}
+ 
+-const folderWords = (text: string) =>
+-  foldLatinDiacritics(text)
+-    .toLowerCase()
+-    .split(/[^a-z0-9]+/)
+-    .filter(Boolean)
+-    .slice(0, 5)
+-    .join("-")
+-    .slice(0, 48)
+-    .replace(/-+$/, "");
+-
+ const ICON_BACKGROUNDS = [
+   "#dc2626",
+   "#ea580c",
+@@ -231,8 +239,8 @@ const make = Effect.gen(function* () {
+   const git = yield* GitVcsDriver.GitVcsDriver;
+   const projects = yield* ProjectService.ProjectService;
+   const random = yield* SecureRandom.SecureRandom;
++  const serverSettings = yield* ServerSettings.ServerSettingsService;
+ 
+-  // Non-recursive mkdir atomically claims a name; racers move on after AlreadyExists.
+   const claimFreeFolder = Effect.fnUntraced(function* <E>(
+     folderFor: (attempt: number) => Effect.Effect<Option.Option<string>, E>,
+     onError: (folder: string, cause: PlatformError.PlatformError) => E,
+@@ -252,46 +260,149 @@ const make = Effect.gen(function* () {
+     }
+   });
+ 
+-  // Scratch inside a checkout would inherit its git status and checkpoints; require a data dir outside work trees.
+-  const [probe, invalidate] = yield* Effect.cachedInvalidateWithTTL(
+-    gitWorkflow.repositoryRoot(config.baseDir).pipe(
+-      Effect.catchIf(isGitMissing, () => Effect.succeed(null)),
+-      Effect.flatMap(
+-        (repositoryRoot): Effect.Effect<Result.Result<string, ScratchUnavailableError>> => {
+-          if (repositoryRoot === null) {
+-            return Effect.succeed(Result.succeed(scratchFolderRoot(config.baseDir, path)));
+-          }
+-          const unavailable = new ScratchUnavailableError({
+-            baseDir: config.baseDir,
+-            repositoryRoot,
+-          });
+-          return Effect.logWarning(unavailable.message).pipe(Effect.as(Result.fail(unavailable)));
+-        },
+-      ),
+-    ),
+-    // A failed git check (say, a timeout on a busy machine) is not an answer; ask again next time.
+-    Exit.match({ onSuccess: () => Duration.infinity, onFailure: () => Duration.zero }),
+-  );
+-  const scratchProbe = probe.pipe(
+-    Effect.catchCause((cause) =>
+-      Cause.hasInterrupts(cause)
+-        ? Effect.interrupt
+-        : Effect.succeed(Result.fail(new ScratchUnavailableError({ baseDir: config.baseDir }))),
+-    ),
+-    Effect.onInterrupt(() => invalidate),
++  const readScratchSettings = serverSettings.getSettings.pipe(
++    Effect.map((settings) => ({
++      scratchDirectory: settings.scratchDirectory,
++      previousScratchDirectories: settings.previousScratchDirectories,
++    })),
++    Effect.orElseSucceed(() => ({
++      scratchDirectory: "",
++      previousScratchDirectories: [] as ReadonlyArray<string>,
++    })),
+   );
+-  // A symlinked scratch folder lets the No project live at either the link or its target.
++
++  const defaultScratchRoot = Effect.gen(function* () {
++    const home = yield* HostProcess.HomeDirectory;
++    const env = yield* HostProcess.Environment;
++    return resolveDefaultScratchDirectory({
++      baseDir: config.baseDir,
++      mode: config.mode,
++      home,
++      documentsDir: env.XTWORK_DOCUMENTS_DIR,
++      path,
++    });
++  });
++
++  const legacyRoot = legacyScratchDirectory(config.baseDir, path);
++
++  const nearestExistingAncestor = (target: string): Effect.Effect<string | null> =>
++    Effect.gen(function* () {
++      let current = path.resolve(target);
++      while (true) {
++        const exists = yield* fileSystem.exists(current).pipe(Effect.orElseSucceed(() => false));
++        if (exists) return current;
++        const parent = path.dirname(current);
++        if (parent === current) return null;
++        current = parent;
++      }
++    });
++
++  const probeCache = new Map<string, Result.Result<string, ScratchUnavailableError>>();
++
++  const probeCandidate = (
++    candidate: string,
++    isCustom: boolean,
++  ): Effect.Effect<Result.Result<string, ScratchUnavailableError>> =>
++    Effect.gen(function* () {
++      const cached = probeCache.get(candidate);
++      if (cached !== undefined) return cached;
++      const probeTarget = isCustom
++        ? (yield* nearestExistingAncestor(candidate)) ?? config.baseDir
++        : candidate === legacyRoot
++          ? config.baseDir
++          : (yield* nearestExistingAncestor(candidate)) ?? config.baseDir;
++      const outcome = yield* gitWorkflow.repositoryRoot(probeTarget).pipe(
++        Effect.catchIf(isGitMissing, () => Effect.succeed(null)),
++        Effect.flatMap(
++          (repositoryRoot): Effect.Effect<Result.Result<string, ScratchUnavailableError>> => {
++            if (repositoryRoot === null) {
++              const success = Result.succeed(candidate);
++              probeCache.set(candidate, success);
++              return Effect.succeed(success);
++            }
++            const unavailable = new ScratchUnavailableError({
++              baseDir: isCustom ? candidate : config.baseDir,
++              repositoryRoot,
++              ...(isCustom
++                ? {
++                    detail: `No project workspace "${candidate}" is inside the Git repository ${repositoryRoot}. Choose a folder outside any Git repository in Settings.`,
++                  }
++                : {}),
++            });
++            probeCache.set(candidate, Result.fail(unavailable));
++            return Effect.logWarning(unavailable.message).pipe(
++              Effect.as(Result.fail(unavailable)),
++            );
++          },
++        ),
++        Effect.catchCause((cause) =>
++          Cause.hasInterrupts(cause)
++            ? Effect.interrupt
++            : Effect.succeed(
++                Result.fail(new ScratchUnavailableError({ baseDir: config.baseDir })),
++              ),
++        ),
++      );
++      return outcome;
++    });
++
++  const scratchProbe = Effect.gen(function* () {
++    const settings = yield* readScratchSettings;
++    const defaultDir = yield* defaultScratchRoot;
++    const home = yield* HostProcess.HomeDirectory;
++    const configured = settings.scratchDirectory.trim();
++    const resolved = resolveScratchDirectory(configured, defaultDir, path, home);
++    if (resolved === null) {
++      return Result.fail(
++        new ScratchUnavailableError({
++          baseDir: configured || config.baseDir,
++          detail: `No project workspace "${configured}" must be an absolute folder path, not a drive root. Update it in Settings.`,
++        }),
++      );
++    }
++    return yield* probeCandidate(resolved, configured !== "");
++  });
++
++  const findProjectMatchingRealPath = Effect.fn("findProjectMatchingRealPath")(function* (
++    targetRealPath: string,
++  ) {
++      const shells = yield* projects.listShells().pipe(Effect.orElseSucceed(() => []));
++      const resolvedTarget = path.resolve(targetRealPath);
++      for (const shell of shells) {
++        const shellRoot = path.resolve(shell.workspaceRoot);
++        if (shellRoot === resolvedTarget) {
++          return yield* projects.getById(shell.id).pipe(Effect.orElseSucceed(() => Option.none()));
++        }
++        const shellReal = yield* fileSystem
++          .realPath(shellRoot)
++          .pipe(Effect.orElseSucceed(() => shellRoot));
++        if (path.resolve(shellReal) === resolvedTarget) {
++          return yield* projects.getById(shell.id).pipe(Effect.orElseSucceed(() => Option.none()));
++        }
++      }
++      return Option.none();
++    });
++
+   const scratchProjectRoot = (root: string) =>
+     fileSystem.realPath(root).pipe(
+       Effect.flatMap((target) =>
+         target === root
+           ? Effect.succeed(root)
+-          : projects
+-              .getByWorkspaceRoot(target)
+-              .pipe(Effect.map((project) => (Option.isSome(project) ? target : root))),
++          : projects.getByWorkspaceRoot(target).pipe(
++              Effect.flatMap((project) =>
++                Option.isSome(project)
++                  ? Effect.succeed(project.value.workspaceRoot)
++                  : findProjectMatchingRealPath(target).pipe(
++                      Effect.map((matched) =>
++                        Option.isSome(matched) ? matched.value.workspaceRoot : root,
++                      ),
++                    ),
++              ),
++            ),
+       ),
+       Effect.orElseSucceed(() => root),
+     );
++
+   const scratchRoot = scratchProbe.pipe(
+     Effect.flatMap((probed) =>
+       Result.isSuccess(probed)
+@@ -300,16 +411,95 @@ const make = Effect.gen(function* () {
+     ),
+   );
+ 
++  const allScratchRoots = Effect.gen(function* () {
++    const settings = yield* readScratchSettings;
++    const defaultDir = yield* defaultScratchRoot;
++    const home = yield* HostProcess.HomeDirectory;
++    const raw = managedScratchDirectories({
++      settings,
++      defaultDir,
++      legacyDir: legacyRoot,
++      path,
++      home,
++    });
++    const unique = new Set<string>();
++    for (const root of raw) {
++      unique.add(path.resolve(root));
++      const real = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
++      unique.add(path.resolve(real));
++    }
++    return [...unique];
++  });
++
++  const findExistingScratchProject = Effect.gen(function* () {
++    const roots = yield* allScratchRoots;
++    for (const root of roots) {
++      const existing = yield* projects
++        .getByWorkspaceRoot(root)
++        .pipe(Effect.orElseSucceed(() => Option.none()));
++      if (Option.isSome(existing)) return existing;
++    }
++    const rootSet = new Set(roots.map((root) => path.resolve(root)));
++    const shells = yield* projects.listShells().pipe(Effect.orElseSucceed(() => []));
++    for (const shell of shells) {
++      const shellRoot = path.resolve(shell.workspaceRoot);
++      const shellReal = yield* fileSystem
++        .realPath(shellRoot)
++        .pipe(Effect.orElseSucceed(() => shellRoot));
++      if (rootSet.has(shellRoot) || rootSet.has(path.resolve(shellReal))) {
++        return yield* projects.getById(shell.id).pipe(Effect.orElseSucceed(() => Option.none()));
++      }
++    }
++    return Option.none();
++  });
++
+   const makeScratchFolder = (folder: string) =>
+     fileSystem
+       .makeDirectory(folder, { recursive: true })
+       .pipe(Effect.mapError((cause) => new ScratchFolderError({ folder, cause })));
+ 
++  const syncScratchProjectRoot = Effect.gen(function* () {
++    const probed = yield* scratchProbe;
++    if (!Result.isSuccess(probed)) return;
++    const existing = yield* findExistingScratchProject;
++    if (Option.isNone(existing)) return;
++    yield* fileSystem
++      .makeDirectory(probed.success, { recursive: true })
++      .pipe(Effect.orElseSucceed(() => undefined));
++    const targetRoot = yield* scratchProjectRoot(probed.success);
++    if (path.resolve(existing.value.workspaceRoot) === path.resolve(targetRoot)) return;
++    const nowMillis = yield* Clock.currentTimeMillis;
++    const id = yield* random.uuidV4().pipe(Effect.orElseSucceed(() => String(nowMillis)));
++    yield* projects
++      .update({
++        commandId: CommandId.make(`scratch-project-root:${id}`),
++        projectId: existing.value.id,
++        workspaceRoot: targetRoot,
++      })
++      .pipe(Effect.ignore);
++  });
++
+   const ensureScratchProject: ManagedProjectFolders["Service"]["ensureScratchProject"] = Effect.gen(
+     function* () {
+       const probedRoot = yield* scratchProbe.pipe(Effect.flatMap(Effect.fromResult));
+       yield* makeScratchFolder(probedRoot);
+       const workspaceRoot = yield* scratchProjectRoot(probedRoot);
++      const existing = yield* findExistingScratchProject;
++      if (Option.isSome(existing)) {
++        if (path.resolve(existing.value.workspaceRoot) !== path.resolve(workspaceRoot)) {
++          const updateId = yield* random
++            .uuidV4()
++            .pipe(Effect.mapError((cause) => new ScratchProjectError({ workspaceRoot, cause })));
++          yield* projects
++            .update({
++              commandId: CommandId.make(`scratch-project-root:${updateId}`),
++              projectId: existing.value.id,
++              workspaceRoot,
++            })
++            .pipe(Effect.catchTags({ ProjectConflictError: () => Effect.succeed(existing.value) }), Effect.mapError((cause) => new ScratchProjectError({ workspaceRoot, cause })));
++        }
++        return { projectId: existing.value.id };
++      }
+       const id = yield* random
+         .uuidV4()
+         .pipe(Effect.mapError((cause) => new ScratchProjectError({ workspaceRoot, cause })));
+@@ -321,7 +511,6 @@ const make = Effect.gen(function* () {
+           workspaceRoot,
+         })
+         .pipe(
+-          // bootstrap reads before locking; racing creates return the winner in a conflict.
+           Effect.catchTags({
+             ProjectConflictError: (conflict) =>
+               Effect.succeed({
+@@ -332,7 +521,6 @@ const make = Effect.gen(function* () {
+           Effect.mapError((cause) => new ScratchProjectError({ workspaceRoot, cause })),
+         );
+       if (bootstrapped.created) {
+-        // Set once at create, so a user's own icon choice is never overwritten.
+         yield* projects
+           .update({
+             commandId: CommandId.make(`scratch-project-icon:${id}`),
+@@ -345,38 +533,43 @@ const make = Effect.gen(function* () {
+     },
+   );
+ 
+-  const isScratchRoot = (projectId: ProjectId, root: string) =>
+-    projects.getById(projectId).pipe(
+-      Effect.map(
+-        Option.exists((project) => path.resolve(project.workspaceRoot) === path.resolve(root)),
+-      ),
+-      Effect.orElseSucceed(() => false),
+-    );
+-
+-  const isScratchProject: ManagedProjectFolders["Service"]["isScratchProject"] = (projectId) =>
+-    scratchRoot.pipe(
+-      Effect.flatMap(
+-        Option.match({
+-          onNone: () => Effect.succeed(false),
+-          onSome: (root) => isScratchRoot(projectId, root),
+-        }),
+-      ),
+-    );
++  const isScratchProject: ManagedProjectFolders["Service"]["isScratchProject"] = Effect.fn(
++    "isScratchProject",
++  )(function* (projectId) {
++      const probed = yield* scratchProbe;
++      if (!Result.isSuccess(probed)) {
++        const settings = yield* readScratchSettings;
++        if (settings.scratchDirectory.trim() === "" && settings.previousScratchDirectories.length === 0) {
++          return false;
++        }
++      }
++      const project = yield* projects.getById(projectId).pipe(Effect.orElseSucceed(() => Option.none()));
++      if (Option.isNone(project)) return false;
++      const roots = yield* allScratchRoots;
++      const projectRoot = path.resolve(project.value.workspaceRoot);
++      const realProjectRoot = yield* fileSystem
++        .realPath(projectRoot)
++        .pipe(Effect.orElseSucceed(() => projectRoot));
++      return roots.some(
++        (root) =>
++          path.resolve(root) === projectRoot || path.resolve(root) === path.resolve(realProjectRoot),
++      );
++    });
+ 
+   const folderForThread: ManagedProjectFolders["Service"]["folderForThread"] = Effect.fn(
+     "ManagedProjectFolders.folderForThread",
+   )(function* (input) {
+     const root = yield* scratchRoot;
+     if (Option.isNone(root)) return Option.none();
+-    if (!(yield* isScratchRoot(input.projectId, root.value))) return Option.none();
+-    const date = DateTime.formatIso(yield* DateTime.now).slice(0, 10);
+-    const words = folderWords(input.text);
++    if (!(yield* isScratchProject(input.projectId))) return Option.none();
++    const now = yield* DateTime.now;
++    const dateDir = path.join(root.value, formatLocalDateFolder(now));
+     const id = input.threadId.toLowerCase().replace(/[^a-z0-9]/g, "");
+     const folderFor = (idPart: string) =>
+-      path.join(root.value, [date, words, idPart].filter(Boolean).join("-"));
+-    yield* makeScratchFolder(root.value);
++      path.join(dateDir, buildScratchThreadFolderName(input.text, idPart));
++    yield* makeScratchFolder(dateDir);
+     const fullFolder = folderFor(id);
+-    return yield* claimFreeFolder(
++    const claimed = yield* claimFreeFolder(
+       (attempt) =>
+         attempt === 1
+           ? Effect.succeedSome(folderFor(id.slice(-8)))
+@@ -388,6 +581,12 @@ const make = Effect.gen(function* () {
+               ),
+       (folder, cause) => new ScratchFolderError({ folder, cause }),
+     );
++    if (Option.isSome(claimed)) {
++      yield* ensureScratchScaffold(claimed.value, fileSystem, path).pipe(
++        Effect.mapError((cause) => new ScratchFolderError({ folder: claimed.value, cause })),
++      );
++    }
++    return claimed;
+   });
+ 
+   const namedProjectsRoot = path.resolve(config.baseDir, "projects");
+@@ -510,6 +709,9 @@ const make = Effect.gen(function* () {
+ 
+   return ManagedProjectFolders.of({
+     scratchRoot,
++    defaultScratchRoot,
++    allScratchRoots,
++    syncScratchProjectRoot,
+     ensureScratchProject,
+     isScratchProject,
+     folderForThread,
+diff --git a/apps/server/src/project/ScratchThreadPromotion.ts b/apps/server/src/project/ScratchThreadPromotion.ts
+index 91ef48ad..73278768 100644
+--- a/apps/server/src/project/ScratchThreadPromotion.ts
++++ b/apps/server/src/project/ScratchThreadPromotion.ts
+@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
+ import { threadHasUnfinishedWork } from "../orchestration-v2/Orchestrator.ts";
+ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
++import { isScratchThreadFolder } from "../xtwork/scratchDirectory.ts";
+ import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
+ import * as ProjectService from "./ProjectService.ts";
+ 
+@@ -73,14 +74,22 @@ const make = Effect.gen(function* () {
+       .pipe(Effect.mapError(fail("Could not read the thread's project.")));
+     const folder = thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot;
+     const scratchRoot = Option.getOrUndefined(yield* managedFolders.scratchRoot);
++    const knownScratchRoots =
++      managedFolders.allScratchRoots !== undefined
++        ? yield* managedFolders.allScratchRoots
++        : scratchRoot !== undefined
++          ? [scratchRoot]
++          : [];
++    const realScratchRoots = yield* Effect.forEach(knownScratchRoots, realPath);
++    const realFolder = folder === undefined ? undefined : yield* realPath(folder);
+     const isScratch = yield* managedFolders.isScratchProject(thread.projectId);
+-    // A thread already rooted at its folder is a partial earlier promotion; finish it.
+     const alreadyPromoted =
+       Option.isSome(project) && project.value.workspaceRoot === folder && !isScratch;
+     if (
+       folder === undefined ||
+-      scratchRoot === undefined ||
+-      (yield* realPath(path.dirname(folder))) !== (yield* realPath(scratchRoot)) ||
++      realFolder === undefined ||
++      realScratchRoots.length === 0 ||
++      !isScratchThreadFolder(realFolder, realScratchRoots, path) ||
+       !(isScratch || alreadyPromoted)
+     ) {
+       return yield* new ScratchThreadPromotionError({
+diff --git a/apps/server/src/storageCleanup.test.ts b/apps/server/src/storageCleanup.test.ts
+index cf56bde0..f73cdb2e 100644
+--- a/apps/server/src/storageCleanup.test.ts
++++ b/apps/server/src/storageCleanup.test.ts
+@@ -2727,6 +2727,53 @@ describe("storage cleanup reports and local file policies", () => {
+         }),
+       ),
+   );
++  it.effect("removes empty dated outputs/work/tmp scaffold folders and protects non-empty outputs", () =>
++    runCleanupTest(
++      Effect.gen(function* () {
++        yield* TestClock.setTime(NOW_MS);
++        const fixture = yield* cleanupFixture();
++        const customRoot = `${fixture.config.baseDir}/custom-xtwork`;
++        const emptyDated = `${customRoot}/2026-12-08/empty-session-11111111`;
++        const nonEmptyDated = `${customRoot}/2026-12-07/report-session-22222222`;
++        for (const sub of ["outputs", "work", "tmp"]) {
++          yield* fixture.fs.makeDirectory(`${emptyDated}/${sub}`, { recursive: true });
++          yield* fixture.fs.makeDirectory(`${nonEmptyDated}/${sub}`, { recursive: true });
++        }
++        yield* fixture.fs.writeFileString(`${nonEmptyDated}/outputs/final.md`, "# Deliverable\n");
++        fixture.setSettings({ scratchDirectory: customRoot });
++        fixture.setProjectRoots([customRoot]);
++        fixture.setStoredWorktreePaths([]);
++        fixture.setThreads([
++          shell({
++            id: ThreadId.make("thread-empty-dated"),
++            worktreePath: emptyDated,
++            settledAt: at(-20 * DAY_MS),
++            status: "completed",
++          }),
++          shell({
++            id: ThreadId.make("thread-nonempty-dated"),
++            worktreePath: nonEmptyDated,
++            settledAt: at(-20 * DAY_MS),
++            status: "completed",
++          }),
++        ]);
++        const report = yield* fixture.service.runNow;
++        expect(
++          report.entries.map(({ path, outcome, reason }) => ({ path, outcome, reason })),
++        ).toEqual([
++          expect.objectContaining({ path: emptyDated, outcome: "removed" }),
++          expect.objectContaining({
++            path: nonEmptyDated,
++            outcome: "kept",
++            reason: "Has local files (outputs/final.md)",
++          }),
++        ]);
++        expect(yield* fixture.fs.exists(emptyDated)).toBe(false);
++        expect(yield* fixture.fs.exists(`${customRoot}/2026-12-08`)).toBe(false);
++        expect(yield* fixture.fs.exists(`${nonEmptyDated}/outputs/final.md`)).toBe(true);
++      }),
++    ),
++  );
+   it.effect("keeps a thread's worktree folder that lost its .git link", () =>
+     runCleanupTest(
+       Effect.gen(function* () {
+diff --git a/apps/server/src/storageCleanup.ts b/apps/server/src/storageCleanup.ts
+index 43ff8254..747f7c5e 100644
+--- a/apps/server/src/storageCleanup.ts
++++ b/apps/server/src/storageCleanup.ts
+@@ -44,7 +44,14 @@ import * as ServerConfig from "./config.ts";
+ import * as GitManager from "./git/GitManager.ts";
+ import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+ import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
+-import { scratchFolderRoot } from "./project/ManagedProjectFolders.ts";
++import {
++  findScratchLocalFile,
++  isDateFolderName,
++  isScratchThreadFolder,
++  legacyScratchDirectory,
++  managedScratchDirectories,
++  resolveDefaultScratchDirectory,
++} from "./xtwork/scratchDirectory.ts";
+ import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+ import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
+ import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
+@@ -518,7 +525,7 @@ const make = Effect.gen(function* () {
+     roots: ReadonlyArray<string>,
+     projects: ReadonlyArray<{ readonly workspaceRoot: string }>,
+     entries: StorageCleanupReportEntry[],
+-    scratchRoot: string | null,
++    scratchRoots: ReadonlyArray<string>,
+   ) {
+     const rows = yield* sql<{ worktreePath: string }>`
+       SELECT DISTINCT json_extract(payload_json, '$.worktreePath') AS "worktreePath"
+@@ -657,8 +664,15 @@ const make = Effect.gen(function* () {
+         }).pipe(Effect.orElseSucceed(() => undefined));
+       }
+     }
+-    if (scratchRoot !== null)
+-      for (const folder of yield* directories(scratchRoot, null)) yield* report(folder, true);
++    for (const scratchRoot of scratchRoots) {
++      for (const folder of yield* directories(scratchRoot, null)) {
++        if (isDateFolderName(path.basename(folder))) {
++          for (const nested of yield* directories(folder, null)) yield* report(nested, true);
++        } else {
++          yield* report(folder, true);
++        }
++      }
++    }
+     for (const key of orphanSizes.keys()) {
+       if (!reported.has(key)) orphanSizes.delete(key);
+     }
+@@ -1034,24 +1048,41 @@ const make = Effect.gen(function* () {
+     // copied settings can point at the developer's real worktrees.
+     const isWorktreeDevHome =
+       (yield* resolveWorktreeT3Home(config.baseDir)) === path.resolve(config.baseDir);
++    const home = yield* HostProcess.HomeDirectory;
+     for (const directory of isWorktreeDevHome
+       ? [config.worktreesDir]
+-      : managedWorktreesDirectories(
+-          serverSettings,
+-          config.worktreesDir,
+-          path,
+-          yield* HostProcess.HomeDirectory,
+-        )) {
++      : managedWorktreesDirectories(serverSettings, config.worktreesDir, path, home)) {
+       const root = yield* fs.exists(directory).pipe(
+         Effect.flatMap((exists) => (exists ? fs.realPath(directory) : Effect.succeed(null))),
+         Effect.orElseSucceed(() => null),
+       );
+       if (root !== null && !isFilesystemRoot(root, path)) roots.push(root);
+     }
+-    const scratchRoot = yield* fs
+-      .realPath(scratchFolderRoot(config.baseDir, path))
+-      .pipe(Effect.orElseSucceed(() => null));
+-    // Nothing can bring a scratch folder's files back, so these hold whatever the retention says.
++    const env = yield* HostProcess.Environment;
++    const defaultScratch = resolveDefaultScratchDirectory({
++      baseDir: config.baseDir,
++      mode: config.mode,
++      home,
++      documentsDir: env.XTWORK_DOCUMENTS_DIR,
++      path,
++    });
++    const configuredScratchRoots = managedScratchDirectories({
++      settings: serverSettings,
++      defaultDir: defaultScratch,
++      legacyDir: legacyScratchDirectory(config.baseDir, path),
++      path,
++      home,
++    });
++    const scratchRoots: string[] = [];
++    for (const directory of configuredScratchRoots) {
++      const resolved = yield* fs.exists(directory).pipe(
++        Effect.flatMap((exists) => (exists ? fs.realPath(directory) : Effect.succeed(null))),
++        Effect.orElseSucceed(() => null),
++      );
++      if (resolved !== null && !isFilesystemRoot(resolved, path) && !scratchRoots.includes(resolved)) {
++        scratchRoots.push(resolved);
++      }
++    }
+     const scratchKeepReason = Effect.fn("StorageCleanup.scratchKeepReason")(function* (
+       folder: string,
+       threadIds: ReadonlyArray<string>,
+@@ -1060,9 +1091,8 @@ const make = Effect.gen(function* () {
+       const realParent = yield* fs.realPath(path.dirname(folder));
+       if ((yield* fs.realPath(folder)) !== path.join(realParent, path.basename(folder)))
+         return "folder is a symbolic link";
+-      // Every file here is untracked, and only "tracked-changes" lets cleanup delete those.
+       if (rules.worktreeKeepWhen !== "tracked-changes") {
+-        const file = (yield* fs.readDirectory(folder)).find((name) => name !== "node_modules");
++        const file = yield* findScratchLocalFile(folder, fs, path);
+         if (file !== undefined) return `has local files (${file})`;
+       }
+       // Each run of a scheduled task works on what its earlier runs left in the folder.
+@@ -1174,11 +1204,10 @@ const make = Effect.gen(function* () {
+       const worktreeKey = yield* canonical(worktreePath);
+       const worktreePaths = [worktreePath, worktreeKey];
+       const group = groups.get(worktreeKey) ?? [];
+-      // No project threads have no branch; their folders sit directly in the scratch root.
+       const scratch =
+         thread.branch === null &&
+-        scratchRoot !== null &&
+-        pathKey(path.dirname(worktreeKey)) === pathKey(scratchRoot);
++        scratchRoots.length > 0 &&
++        isScratchThreadFolder(worktreeKey, scratchRoots, path, process.platform === "win32");
+       const activityAt = Math.max(...group.map(storageCleanupActivityAt));
+       const deleted = "workspaceRoot" in thread;
+       const settlementChain = deleted
+@@ -1410,6 +1439,15 @@ const make = Effect.gen(function* () {
+               if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
+               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+               yield* fs.remove(worktreePath, { recursive: true });
++              const parentDir = path.dirname(worktreePath);
++              if (isDateFolderName(path.basename(parentDir))) {
++                const siblings = yield* fs
++                  .readDirectory(parentDir)
++                  .pipe(Effect.orElseSucceed(() => ["keep"]));
++                if (siblings.length === 0) {
++                  yield* fs.remove(parentDir, { recursive: true }).pipe(Effect.ignore);
++                }
++              }
+               entries.push({
+                 ...entry,
+                 outcome: "removed",
+@@ -1605,7 +1643,7 @@ const make = Effect.gen(function* () {
+       roots,
+       yield* projectStore.list({ includeDeleted: true }),
+       entries,
+-      scratchRoot,
++      scratchRoots,
+     );
+     return { waiting, kept };
+   });
+diff --git a/apps/server/src/workspace/KnownWorkspaces.ts b/apps/server/src/workspace/KnownWorkspaces.ts
+index f442e4ce..46d9945e 100644
+--- a/apps/server/src/workspace/KnownWorkspaces.ts
++++ b/apps/server/src/workspace/KnownWorkspaces.ts
+@@ -14,6 +14,11 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+ import * as ServerSettings from "../serverSettings.ts";
+ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+ import { isFilesystemRoot, managedWorktreesDirectories } from "../worktreesDirectory.ts";
++import {
++  legacyScratchDirectory,
++  managedScratchDirectories,
++  resolveDefaultScratchDirectory,
++} from "../xtwork/scratchDirectory.ts";
+ 
+ export class UnknownWorkspaceError extends Schema.TaggedError<UnknownWorkspaceError>()(
+   "UnknownWorkspaceError",
+@@ -72,15 +77,32 @@ export const make = Effect.gen(function* () {
+     function* (realPath) {
+       const within = (root: string | null) => root !== null && isWithinRoot(path, realPath, root);
+       const worktreeSettings = yield* settings.getSettings.pipe(
+-        Effect.orElseSucceed(() => ({ worktreesDirectory: "", previousWorktreesDirectories: [] })),
++        Effect.orElseSucceed(() => ({
++          worktreesDirectory: "",
++          previousWorktreesDirectories: [] as ReadonlyArray<string>,
++          scratchDirectory: "",
++          previousScratchDirectories: [] as ReadonlyArray<string>,
++        })),
+       );
+       const home = yield* HostProcess.HomeDirectory;
+-      const managedDirectories = managedWorktreesDirectories(
+-        worktreeSettings,
+-        config.worktreesDir,
+-        path,
++      const env = yield* HostProcess.Environment;
++      const defaultScratch = resolveDefaultScratchDirectory({
++        baseDir: config.baseDir,
++        mode: config.mode,
+         home,
+-      );
++        documentsDir: env.XTWORK_DOCUMENTS_DIR,
++        path,
++      });
++      const managedDirectories = [
++        ...managedWorktreesDirectories(worktreeSettings, config.worktreesDir, path, home),
++        ...managedScratchDirectories({
++          settings: worktreeSettings,
++          defaultDir: defaultScratch,
++          legacyDir: legacyScratchDirectory(config.baseDir, path),
++          path,
++          home,
++        }),
++      ];
+       const managed = (yield* Effect.forEach(managedDirectories, resolveRoot)).filter(
+         (root) => root !== null,
+       );
+diff --git a/apps/server/src/workspace/restoreMissingWorktree.ts b/apps/server/src/workspace/restoreMissingWorktree.ts
+index c2c3c00e..ecef8092 100644
+--- a/apps/server/src/workspace/restoreMissingWorktree.ts
++++ b/apps/server/src/workspace/restoreMissingWorktree.ts
+@@ -11,6 +11,15 @@ import * as ServerConfig from "../config.ts";
+ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+ import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
+ import * as ProjectService from "../project/ProjectService.ts";
++import * as HostProcess from "@t3tools/shared/HostProcess";
++import * as ServerSettings from "../serverSettings.ts";
++import {
++  ensureScratchScaffold,
++  isScratchThreadFolder,
++  legacyScratchDirectory,
++  managedScratchDirectories,
++  resolveDefaultScratchDirectory,
++} from "../xtwork/scratchDirectory.ts";
+ import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
+ import { isWithinRoot } from "./KnownWorkspaces.ts";
+ import { withWorkspaceLease } from "./workspaceLease.ts";
+@@ -55,25 +64,50 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
+   const projects = yield* ProjectService.ProjectService;
+   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
+   const serverConfig = yield* ServerConfig.ServerConfig;
++  const serverSettings = yield* ServerSettings.ServerSettingsService;
+ 
+-  // Storage cleanup prunes idle No project folders, which have no branch to restore from.
+-  // An empty folder, only directly inside the No project's own root, lets the thread run again.
+   const recreateScratchFolder = Effect.fn("restoreMissingWorktree.recreateScratchFolder")(
+     function* (thread: WorktreeThread, folder: string) {
+       if (path.resolve(folder) !== folder || (yield* fileSystem.exists(folder))) return;
+       const project = Option.getOrUndefined(yield* projects.getById(thread.projectId));
+-      if (project === undefined || path.dirname(folder) !== path.resolve(project.workspaceRoot))
+-        return;
+-      const root = scratchFolderRoot(serverConfig.baseDir, path);
+-      const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
+-      if (path.dirname(folder) !== root && path.dirname(folder) !== realRoot) return;
++      if (project === undefined) return;
++      const settings = yield* serverSettings.getSettings.pipe(
++        Effect.orElseSucceed(() => ({
++          scratchDirectory: "",
++          previousScratchDirectories: [] as ReadonlyArray<string>,
++        })),
++      );
++      const home = yield* HostProcess.HomeDirectory;
++      const env = yield* HostProcess.Environment;
++      const defaultDir = resolveDefaultScratchDirectory({
++        baseDir: serverConfig.baseDir,
++        mode: serverConfig.mode,
++        home,
++        documentsDir: env.XTWORK_DOCUMENTS_DIR,
++        path,
++      });
++      const legacyDir = legacyScratchDirectory(serverConfig.baseDir, path);
++      const configuredRoots = managedScratchDirectories({
++        settings,
++        defaultDir,
++        legacyDir,
++        path,
++        home,
++      });
++      const allRoots = new Set<string>([path.resolve(project.workspaceRoot), ...configuredRoots]);
++      for (const candidate of [...allRoots]) {
++        const real = yield* fileSystem
++          .realPath(candidate)
++          .pipe(Effect.orElseSucceed(() => candidate));
++        allRoots.add(path.resolve(real));
++      }
++      if (!isScratchThreadFolder(folder, [...allRoots], path)) return;
+       yield* Effect.logWarning("recreating missing scratch folder", {
+         threadId: thread.id,
+         folder,
+       });
+-      yield* fileSystem.makeDirectory(folder, { recursive: true });
++      yield* ensureScratchScaffold(folder, fileSystem, path);
+     },
+-    // Turn start reports a folder that is still missing.
+     Effect.orElseSucceed(() => undefined),
+   );
+ 
+diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
+index 14642587..518302ca 100644
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -1845,7 +1845,40 @@ export const layerWsRpc = (
+         );
+         const environment = yield* serverEnvironment.getDescriptor;
+         const auth = yield* serverAuth.getDescriptor();
+-        const scratchWorkspaceRoot = yield* managedFolders.scratchRoot;
++        const readScratchConfig = Effect.gen(function* () {
++          const scratchWorkspaceRoot = yield* managedFolders.scratchRoot.pipe(
++            Effect.catchCause(() => Effect.succeed(Option.none<string>())),
++          );
++          const scratchWorkspaceRoots =
++            managedFolders.allScratchRoots !== undefined
++              ? yield* managedFolders.allScratchRoots.pipe(
++                  Effect.catchCause(() =>
++                    Effect.succeed(
++                      Option.match(scratchWorkspaceRoot, {
++                        onNone: () => [] as ReadonlyArray<string>,
++                        onSome: (root) => [root],
++                      }),
++                    ),
++                  ),
++                )
++              : Option.match(scratchWorkspaceRoot, {
++                  onNone: () => [] as ReadonlyArray<string>,
++                  onSome: (root) => [root],
++                });
++          const defaultScratchDirectory =
++            managedFolders.defaultScratchRoot !== undefined
++              ? yield* managedFolders.defaultScratchRoot.pipe(
++                  Effect.catchCause(() => Effect.undefined),
++                )
++              : undefined;
++          return {
++            scratchWorkspaceRoot,
++            scratchWorkspaceRoots,
++            defaultScratchDirectory,
++          };
++        });
++        const { scratchWorkspaceRoot, scratchWorkspaceRoots, defaultScratchDirectory } =
++          yield* readScratchConfig;
+         const lastEventLoopStall = yield* eventLoopMonitor.latestNoticeableStall;
+         const discovery = yield* resolveOpenDiscoveryForConfig({
+           editors: externalLauncher.resolveAvailableEditors(),
+@@ -1915,6 +1948,8 @@ export const layerWsRpc = (
+             onNone: () => ({}),
+             onSome: (root) => ({ scratchWorkspaceRoot: root }),
+           }),
++          ...(scratchWorkspaceRoots.length > 0 ? { scratchWorkspaceRoots } : {}),
++          ...(defaultScratchDirectory !== undefined ? { defaultScratchDirectory } : {}),
+           newProjectsRoot: managedFolders.namedProjectsRoot,
+           ...(lastEventLoopStall === undefined ? {} : { lastEventLoopStall }),
+           serverTime: DateTime.formatIso(yield* DateTime.now),
+@@ -2794,6 +2829,9 @@ export const layerWsRpc = (
+             const settings = yield* providerInstanceMutation === undefined
+               ? serverSettings.updateSettings(nextPatch)
+               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
++            if (patch.scratchDirectory !== undefined && managedFolders.syncScratchProjectRoot !== undefined) {
++              yield* managedFolders.syncScratchProjectRoot.pipe(Effect.ignoreCause);
++            }
+             return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
+           }),
+         [WS_METHODS.serverDiscoverSourceControl]: (_input) => sourceControlDiscovery.discover,
+@@ -3527,14 +3565,52 @@ export const layerWsRpc = (
+                     )
+                   : Stream.empty;
+               const settingsUpdates = settingsChanges.pipe(
+-                Stream.map((settings) =>
+-                  ServerSettings.redactServerSettingsForClient(settings, settingsClient),
++                Stream.mapEffect((settings) =>
++                  Effect.gen(function* () {
++                    const nextScratchRoot = yield* managedFolders.scratchRoot.pipe(
++                      Effect.catchCause(() => Effect.succeed(Option.none<string>())),
++                    );
++                    const nextScratchRoots =
++                      managedFolders.allScratchRoots !== undefined
++                        ? yield* managedFolders.allScratchRoots.pipe(
++                            Effect.catchCause(() =>
++                              Effect.succeed(
++                                Option.match(nextScratchRoot, {
++                                  onNone: () => [] as ReadonlyArray<string>,
++                                  onSome: (root) => [root],
++                                }),
++                              ),
++                            ),
++                          )
++                        : Option.match(nextScratchRoot, {
++                            onNone: () => [] as ReadonlyArray<string>,
++                            onSome: (root) => [root],
++                          });
++                    const nextDefaultScratch =
++                      managedFolders.defaultScratchRoot !== undefined
++                        ? yield* managedFolders.defaultScratchRoot.pipe(
++                            Effect.catchCause(() => Effect.undefined),
++                          )
++                        : undefined;
++                    return {
++                      version: 1 as const,
++                      type: "settingsUpdated" as const,
++                      payload: {
++                        settings: ServerSettings.redactServerSettingsForClient(
++                          settings,
++                          settingsClient,
++                        ),
++                        scratchWorkspaceRoot: Option.getOrNull(nextScratchRoot),
++                        ...(nextScratchRoots.length > 0
++                          ? { scratchWorkspaceRoots: nextScratchRoots }
++                          : {}),
++                        ...(nextDefaultScratch !== undefined
++                          ? { defaultScratchDirectory: nextDefaultScratch }
++                          : {}),
++                      },
++                    };
++                  }),
+                 ),
+-                Stream.map((settings) => ({
+-                  version: 1 as const,
+-                  type: "settingsUpdated" as const,
+-                  payload: { settings },
+-                })),
+               );
+ 
+               const liveUpdates = Stream.merge(
+diff --git a/apps/web/src/components/chat/DraftHeroHeadline.tsx b/apps/web/src/components/chat/DraftHeroHeadline.tsx
+index e785cbd7..453353f5 100644
+--- a/apps/web/src/components/chat/DraftHeroHeadline.tsx
++++ b/apps/web/src/components/chat/DraftHeroHeadline.tsx
+@@ -33,6 +33,7 @@ import { ProjectEnvironmentBadge } from "../ProjectEnvironmentBadge";
+ import { ProjectFavicon } from "../ProjectFavicon";
+ import { isProjectPinShortcut, ProjectPinButton } from "../ProjectPinButton";
+ import { useSortedProjectGroups } from "../CommandPaletteLookups";
++import { XtworkNoProjectDirectoryBanner } from "./XtworkNoProjectDirectoryBanner";
+ import {
+   Combobox,
+   ComboboxEmpty,
+@@ -381,6 +382,12 @@ export function DraftHeroHeadline({
+           {isScratchDraft ? projectSelector : orStartWithoutProject}
+         </p>
+       )}
++      {isScratchDraft && activeProject !== null ? (
++        <XtworkNoProjectDirectoryBanner
++          environmentId={activeProject.environmentId}
++          isScratchDraft={isScratchDraft}
++        />
++      ) : null}
+     </div>
+   );
+ }
+diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
+index 921c92ee..db6c2f70 100644
+--- a/apps/web/src/components/settings/SettingsPanels.tsx
++++ b/apps/web/src/components/settings/SettingsPanels.tsx
+@@ -125,6 +125,7 @@ import { BackgroundActivitySettingsRow } from "./BackgroundActivitySettings";
+ import { AdvancedSettings } from "./AdvancedSettings";
+ import { PullRequestLinksOpenInAppSetting } from "./IntegrationsSettings";
+ import { StorageCleanupSections } from "./StorageSettings";
++import { XtworkScratchDirectoryRow } from "./XtworkScratchDirectoryRow";
+ import { UpdateTrackSwitchDialog } from "./UpdateTrackSwitchDialog";
+ import { environmentIdsKey } from "~/state/environmentAtomList";
+ import { environmentSessionStatesAtom } from "~/state/session";
+@@ -841,6 +842,9 @@ export function GeneralSettingsPanel() {
+   return (
+     <SettingsPageContainer>
+       <DeveloperFeaturesSettings />
++      <SettingsSection id="no-project-workspace" title={gt("No project workspace")}>
++        <XtworkScratchDirectoryRow />
++      </SettingsSection>
+       <SettingsSection id="notifications" title={gt("Notifications")}>
+         <NotificationSettings />
+         <SettingsRow
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index 03df32cb..903658a8 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -294,6 +294,15 @@ export const SETTINGS_SEARCH_ITEMS = [
+     scope: "environment-defaults",
+     searchTerms: [msg("worktree location folder directory path drive external disk")],
+   },
++  {
++    id: "storage-scratch-location",
++    title: msg("No project workspace location"),
++    to: "/settings/general",
++    scope: "environment-defaults",
++    searchTerms: [
++      msg("no project scratch default workspace folder directory path drive disk outputs work tmp 无项目 默认目录 文件夹 盘符 产物"),
++    ],
++  },
+   {
+     id: "storage-artifacts",
+     title: msg("Artifacts and logs"),
+diff --git a/packages/client-runtime/src/state/projectEntities.ts b/packages/client-runtime/src/state/projectEntities.ts
+index 313f8457..490ad705 100644
+--- a/packages/client-runtime/src/state/projectEntities.ts
++++ b/packages/client-runtime/src/state/projectEntities.ts
+@@ -24,7 +24,7 @@ export function createEnvironmentProjectAtoms(input: {
+   ) => Atom.Atom<OrchestrationV2ShellSnapshot | null>;
+   readonly serverConfigValueAtom?: (
+     environmentId: EnvironmentId,
+-  ) => Atom.Atom<Pick<ServerConfig, "scratchWorkspaceRoot"> | null>;
++  ) => Atom.Atom<Pick<ServerConfig, "scratchWorkspaceRoot" | "scratchWorkspaceRoots"> | null>;
+ }) {
+   const environmentProjectsAtom = Atom.family((environmentId: EnvironmentId) =>
+     Atom.make(
+@@ -65,13 +65,15 @@ export function createEnvironmentProjectAtoms(input: {
+     let previousValue: EnvironmentProject | null = null;
+     return Atom.make((get) => {
+       const source = get(environmentProjectIndexAtom(ref.environmentId)).get(ref.projectId) ?? null;
++      const serverConfig = input.serverConfigValueAtom
++        ? get(input.serverConfigValueAtom(ref.environmentId))
++        : null;
+       const scratch =
+         source !== null &&
+         isScratchProject(
+           source,
+-          input.serverConfigValueAtom
+-            ? get(input.serverConfigValueAtom(ref.environmentId))?.scratchWorkspaceRoot
+-            : null,
++          serverConfig?.scratchWorkspaceRoot,
++          serverConfig?.scratchWorkspaceRoots,
+         );
+       if (source === previousSource && scratch === previousIsScratch) {
+         return previousValue;
+diff --git a/packages/client-runtime/src/state/projects.ts b/packages/client-runtime/src/state/projects.ts
+index 1ec4d28b..b3a9af64 100644
+--- a/packages/client-runtime/src/state/projects.ts
++++ b/packages/client-runtime/src/state/projects.ts
+@@ -138,11 +138,14 @@ export function findProjectByPath<T extends { workspaceRoot?: string; cwd?: stri
+ export function isScratchProject(
+   project: { readonly workspaceRoot: string; readonly isScratch?: true },
+   scratchWorkspaceRoot: string | null | undefined,
++  scratchWorkspaceRoots?: ReadonlyArray<string> | null | undefined,
+ ): boolean {
+   return (
+     project.isScratch === true ||
+     (scratchWorkspaceRoot != null &&
+-      findProjectByPath([project], scratchWorkspaceRoot) !== undefined)
++      findProjectByPath([project], scratchWorkspaceRoot) !== undefined) ||
++    (scratchWorkspaceRoots != null &&
++      scratchWorkspaceRoots.some((root) => findProjectByPath([project], root) !== undefined))
+   );
+ }
+ 
+diff --git a/packages/client-runtime/src/state/serverConfigProjection.ts b/packages/client-runtime/src/state/serverConfigProjection.ts
+index 5c04a704..52cfdb7e 100644
+--- a/packages/client-runtime/src/state/serverConfigProjection.ts
++++ b/packages/client-runtime/src/state/serverConfigProjection.ts
+@@ -153,11 +153,37 @@ export function applyServerConfigProjection(
+     case "settingsUpdated":
+       return Option.map(current, (projection) => {
+         const settings = reuseUnchanged(projection.config.settings, event.payload.settings);
++        const hasRootUpdate = event.payload.scratchWorkspaceRoot !== undefined;
++        const hasRootsUpdate = event.payload.scratchWorkspaceRoots !== undefined;
++        const hasDefaultUpdate = event.payload.defaultScratchDirectory !== undefined;
++        if (
++          settings === projection.config.settings &&
++          !hasRootUpdate &&
++          !hasRootsUpdate &&
++          !hasDefaultUpdate
++        ) {
++          return {
++            config: projection.config,
++            latestEvent: event,
++            source: "live",
++          };
++        }
++        const nextConfig = { ...projection.config, settings };
++        if (hasRootUpdate) {
++          if (event.payload.scratchWorkspaceRoot === null) {
++            delete nextConfig.scratchWorkspaceRoot;
++          } else {
++            nextConfig.scratchWorkspaceRoot = event.payload.scratchWorkspaceRoot;
++          }
++        }
++        if (hasRootsUpdate) {
++          nextConfig.scratchWorkspaceRoots = event.payload.scratchWorkspaceRoots;
++        }
++        if (hasDefaultUpdate) {
++          nextConfig.defaultScratchDirectory = event.payload.defaultScratchDirectory;
++        }
+         return {
+-          config:
+-            settings === projection.config.settings
+-              ? projection.config
+-              : { ...projection.config, settings },
++          config: nextConfig,
+           latestEvent: event,
+           source: "live",
+         };
+diff --git a/packages/contracts/src/environment.ts b/packages/contracts/src/environment.ts
+index f95b7f8c..c74881f6 100644
+--- a/packages/contracts/src/environment.ts
++++ b/packages/contracts/src/environment.ts
+@@ -115,6 +115,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
+   projectWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
+   settledWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
+   worktreesDirectory: Schema.optionalKey(Schema.Boolean),
++  scratchDirectory: Schema.optionalKey(Schema.Boolean),
+   /** Sent by macOS servers, which honor the fastWorktreeCheckout setting. */
+   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
+   threadAutoSettlementScope: Schema.optionalKey(Schema.Boolean),
+diff --git a/packages/contracts/src/server.ts b/packages/contracts/src/server.ts
+index 6ba3a09f..9d751fec 100644
+--- a/packages/contracts/src/server.ts
++++ b/packages/contracts/src/server.ts
+@@ -732,6 +732,8 @@ export const ServerConfig = Schema.Struct({
+   /** A secret request card may be answered with a secret provider reference. */
+   secretRequestReferences: Schema.optionalKey(Schema.Boolean),
+   scratchWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString),
++  scratchWorkspaceRoots: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
++  defaultScratchDirectory: Schema.optionalKey(TrimmedNonEmptyString),
+   newProjectsRoot: Schema.optionalKey(TrimmedNonEmptyString),
+   /**
+    * The latest stall long enough to notice, sent only for a few minutes after
+@@ -819,6 +821,9 @@ export type ServerConfigProviderStatusDeltasPayload =
+ 
+ export const ServerConfigSettingsUpdatedPayload = Schema.Struct({
+   settings: ServerSettings,
++  scratchWorkspaceRoot: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
++  scratchWorkspaceRoots: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
++  defaultScratchDirectory: Schema.optionalKey(TrimmedNonEmptyString),
+ });
+ export type ServerConfigSettingsUpdatedPayload = typeof ServerConfigSettingsUpdatedPayload.Type;
+ 
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 08a6c36c..cbeaa784 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -1389,6 +1389,13 @@ export const ServerSettings = Schema.Struct({
+   ),
+ 
+   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
++  scratchDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
++  previousScratchDirectories: Schema.Array(TrimmedString).pipe(
++    Schema.withDecodingDefault(Effect.succeed([])),
++  ),
++  scratchDirectoryPromptDismissed: Schema.Boolean.pipe(
++    Schema.withDecodingDefault(Effect.succeed(false)),
++  ),
+   /** macOS only, Labs beta: clone new worktrees from a cached checkout instead of writing every file. */
+   fastWorktreeCheckout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
+@@ -1871,6 +1878,8 @@ export const ServerSettingsPatch = Schema.Struct({
+     }),
+   ),
+   worktreesDirectory: Schema.optionalKey(TrimmedString),
++  scratchDirectory: Schema.optionalKey(TrimmedString),
++  scratchDirectoryPromptDismissed: Schema.optionalKey(Schema.Boolean),
+   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
+   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
+   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
+diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
+index 9e7e5dd0..17af1d6b 100644
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -556,11 +556,36 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+       const startConnection = Effect.fnUntraced(function* (sessionPath?: string) {
+         const connectionScope = yield* Scope.fork(scope, "sequential");
+         return yield* Effect.gen(function* () {
++          const isNoProjectScaffold = yield* Effect.gen(function* () {
++            const hasGit = yield* fileSystem
++              .exists(path.join(cwd, ".git"))
++              .pipe(Effect.orElseSucceed(() => false));
++            if (hasGit) return false;
++            for (const sub of ["outputs", "work", "tmp"]) {
++              const info = yield* fileSystem
++                .stat(path.join(cwd, sub))
++                .pipe(Effect.orElseSucceed(() => null));
++              if (info === null || info.type !== "Directory") return false;
++            }
++            return true;
++          });
++          const noProjectEnv: Record<string, string> = isNoProjectScaffold
++            ? {
++                TMPDIR: path.join(cwd, "tmp"),
++                TMP: path.join(cwd, "tmp"),
++                TEMP: path.join(cwd, "tmp"),
++                XTWORK_WORKSPACE_DIR: cwd,
++                XTWORK_OUTPUTS_DIR: path.join(cwd, "outputs"),
++                XTWORK_WORK_DIR: path.join(cwd, "work"),
++                XTWORK_TMP_DIR: path.join(cwd, "tmp"),
++                XTWORK_NO_PROJECT_SESSION: "1",
++              }
++            : {};
+           const launch = buildPiRpcLaunch({
+             launchArgs: imSession ? [...resolvedLaunchArgs.args, "--no-context-files"] : resolvedLaunchArgs.args,
+-            // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
+             environment: {
+               ...options.environment,
++              ...noProjectEnv,
+               T3CODE_THREAD_ID: input.threadId,
+               ...(imSession
+                 ? {
+diff --git a/packages/provider-pi/src/server/mcpBridge.testkit.ts b/packages/provider-pi/src/server/mcpBridge.testkit.ts
+index 799cfd92..e0fafefa 100644
+--- a/packages/provider-pi/src/server/mcpBridge.testkit.ts
++++ b/packages/provider-pi/src/server/mcpBridge.testkit.ts
+@@ -1,5 +1,6 @@
+ // @effect-diagnostics nodeBuiltinImport:off -- Executes the shipped Pi extension at its native JavaScript boundary.
+ import * as NodeCrypto from "node:crypto";
++import * as NodeFSP from "node:fs/promises";
+ import * as NodeModule from "node:module";
+ import * as NodePath from "node:path";
+ import * as NodeVM from "node:vm";
+@@ -36,6 +37,7 @@ type AgentStartHook = (
+     systemPromptOptions?: { sections?: Record<string, string> | null; forceSystemPrompt?: string };
+   },
+   ctx: {
++    cwd?: string;
+     model?: { api: string };
+     ui: { notify: (message: string, severity: string) => void };
+   },
+@@ -102,6 +104,7 @@ export async function loadMcpBridge(
+     },
+     AbortSignal,
+     NodeCrypto,
++    NodeFSP,
+     NodePath,
+     Type: { Unsafe: (schema: unknown) => schema },
+     fetch: async (
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
+index 9429885c..3dc830ca 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
+@@ -649,3 +649,49 @@ describe("Pi skill references", () => {
+     }
+   });
+ });
++
++describe("Pi no-project workspace system prompt injection", () => {
++  it("injects outputs/work/tmp workspace instructions in before_agent_start and skips git repos", async () => {
++    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-noproject-prompt-"));
++    try {
++      const sessionDir = NodePath.join(directory, "2026-12-08", "demo-abcd1234");
++      await NodeFSP.mkdir(NodePath.join(sessionDir, "outputs"), { recursive: true });
++      await NodeFSP.mkdir(NodePath.join(sessionDir, "work"), { recursive: true });
++      await NodeFSP.mkdir(NodePath.join(sessionDir, "tmp"), { recursive: true });
++
++      const bridge = await loadMcpBridge({ modern: true });
++      const hook = bridge.handlers.get("before_agent_start")!;
++
++      const forced = await hook(
++        {
++          systemPrompt: "forced",
++          systemPromptOptions: { sections: {}, forceSystemPrompt: "forced" },
++        },
++        { cwd: sessionDir, ui: { notify: assert.fail } },
++      );
++      assert.isDefined(forced);
++      assert.include(forced!.systemPrompt, "<no_project_workspace>");
++      assert.include(forced!.systemPrompt, NodePath.join(sessionDir, "outputs"));
++      assert.include(forced!.systemPrompt, NodePath.join(sessionDir, "work"));
++      assert.include(forced!.systemPrompt, NodePath.join(sessionDir, "tmp"));
++
++      const sections: Record<string, string> = {};
++      const sectioned = await hook(
++        { systemPrompt: "base", systemPromptOptions: { sections } },
++        { cwd: sessionDir, ui: { notify: assert.fail } },
++      );
++      assert.isUndefined(sectioned);
++      assert.include(sections.workspace_context ?? "", "<no_project_workspace>");
++
++      await NodeFSP.mkdir(NodePath.join(sessionDir, ".git"), { recursive: true });
++      const gitSections: Record<string, string> = {};
++      await hook(
++        { systemPrompt: "base", systemPromptOptions: { sections: gitSections } },
++        { cwd: sessionDir, ui: { notify: assert.fail } },
++      );
++      assert.isUndefined(gitSections.workspace_context);
++    } finally {
++      await NodeFSP.rm(directory, { recursive: true });
++    }
++  });
++});
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 04f1fb68..760d7715 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -55,6 +55,68 @@ function env(name: string): string | undefined {
+   return value && value.length > 0 ? value : undefined;
+ }
+ 
++async function isDirectoryPath(target: string): Promise<boolean> {
++  try {
++    return (await NodeFSP.stat(target)).isDirectory();
++  } catch {
++    return false;
++  }
++}
++
++async function pathExists(target: string): Promise<boolean> {
++  try {
++    await NodeFSP.stat(target);
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++async function resolveNoProjectWorkspaceInstructions(cwd: string | undefined): Promise<string> {
++  const targetCwd = (cwd && cwd.trim().length > 0 ? cwd : env("XTWORK_WORKSPACE_DIR")) ?? "";
++  if (targetCwd.length === 0) return "";
++  const explicitSession = env("XTWORK_NO_PROJECT_SESSION") === "1";
++  if (!explicitSession && (await pathExists(NodePath.join(targetCwd, ".git")))) {
++    return "";
++  }
++  const outputsDir = NodePath.join(targetCwd, "outputs");
++  const workDir = NodePath.join(targetCwd, "work");
++  const tmpDir = NodePath.join(targetCwd, "tmp");
++  const hasScaffold =
++    (await isDirectoryPath(outputsDir)) &&
++    (await isDirectoryPath(workDir)) &&
++    (await isDirectoryPath(tmpDir));
++  if (!hasScaffold && !explicitSession) return "";
++  const scratchRoot = env("XTWORK_SCRATCH_ROOT");
++  const lines = [
++    "<no_project_workspace>",
++    "当前会话处于「无项目（No project）」独立工作区。",
++    \`- 会话工作目录（cwd）：\${targetCwd}\`,
++    ...(scratchRoot ? [\`- 无项目默认根目录：\${scratchRoot}\`] : []),
++  ];
++  if (hasScaffold) {
++    lines.push(
++      \`- 交付产物目录：\${outputsDir}\`,
++      \`- 脚本与工作草稿目录：\${workDir}\`,
++      \`- 临时文件目录：\${tmpDir}（TMPDIR/TMP/TEMP 已指向此目录）\`,
++      "",
++      "目录使用规范：",
++      "1. 仅当用户要求生成、导出或修改文件时才写入磁盘；所有新建文件都必须留在当前会话工作目录内，禁止写入用户主目录（~）、系统 /tmp 或应用数据目录，除非用户显式指定其他路径。",
++      "2. 最终交付给用户的文件（文档、表格、PPT、报告、导出结果、最终代码包等）统一放入 \`outputs/\`，完成后在回复中明确给出文件路径。",
++      "3. 临时编写的辅助脚本（Python/Node/Shell）、工作源代码、中间草稿放入 \`work/\`。",
++      "4. 临时缓存、下载素材、解压或转换中间产物放入 \`tmp/\`。",
++      "5. 防滥用约束：这些目录的存在不代表默认授权创建文件。对于纯问答、阅读、核查、讨论或总结任务，直接在对话中回答，不要擅自创建报告、计划书或临时脚本。",
++      "6. 目录整洁：交付前清理自己放在 \`outputs/\` 里的编译中间产物、测试脚手架或临时文件，确保 \`outputs/\` 只保留最终交付物。",
++    );
++  } else {
++    lines.push(
++      "所有新建文件都必须留在当前会话工作目录内，禁止写入用户主目录（~）或系统 /tmp，除非用户显式指定其他路径。纯问答与只读任务不要擅自创建文件。",
++    );
++  }
++  lines.push("</no_project_workspace>");
++  return lines.join("\\n");
++}
++
+ function runtimeMode(): RuntimeMode {
+   const value = env(RUNTIME_MODE_ENV);
+   return value === "approval-required" ||
+@@ -258,14 +320,35 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+   // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
+   // so check each session's first turn. An explicit --no-approve is deliberate and stays quiet.
+   let projectTrustChecked = false;
+-  pi.on("before_agent_start", (_event, ctx) => {
+-    if (projectTrustChecked) return;
+-    projectTrustChecked = true;
+-    if (ctx.isProjectTrusted() || process.argv.some((arg) => arg === "--no-approve" || arg === "-na")) return;
+-    ctx.ui.notify(
+-      \`小瞳 Agent did not load project settings, extensions, skills, prompts, MCP servers or system prompt files for \${ctx.cwd} because the folder is not trusted. To trust every project, add --approve to 小瞳 Agent launch arguments in T3 Code settings; to keep them off without this notice, add --no-approve.\`,
+-      "warning",
+-    );
++  pi.on("before_agent_start", async (event, ctx) => {
++    if (!projectTrustChecked) {
++      projectTrustChecked = true;
++      if (
++        typeof ctx.isProjectTrusted === "function" &&
++        !ctx.isProjectTrusted() &&
++        !process.argv.some((arg) => arg === "--no-approve" || arg === "-na")
++      ) {
++        ctx.ui.notify(
++          \`小瞳 Agent did not load project settings, extensions, skills, prompts, MCP servers or system prompt files for \${ctx.cwd} because the folder is not trusted. To trust every project, add --approve to 小瞳 Agent launch arguments in T3 Code settings; to keep them off without this notice, add --no-approve.\`,
++          "warning",
++        );
++      }
++    }
++    if (endpoint !== undefined && token !== undefined && client !== undefined) {
++      return undefined;
++    }
++    const workspaceInstructions = await resolveNoProjectWorkspaceInstructions(ctx?.cwd);
++    if (workspaceInstructions === "") return undefined;
++    const sections = event.systemPromptOptions?.sections;
++    if (
++      sections &&
++      typeof sections === "object" &&
++      event.systemPromptOptions?.forceSystemPrompt === undefined
++    ) {
++      sections.workspace_context = workspaceInstructions;
++      return undefined;
++    }
++    return { systemPrompt: event.systemPrompt + "\\n\\n" + workspaceInstructions };
+   });
+ 
+   // Keep skill chips in the request. Pi expands only one leading /skill:
+@@ -555,16 +638,21 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     }
+   });
+ 
+-  // Keep guidance in the system prompt so leading slash commands still expand.
+-  pi.on("before_agent_start", (event, ctx) => {
++  pi.on("before_agent_start", async (event, ctx) => {
+     reconcileDiscovery(ctx);
++    const workspaceInstructions = await resolveNoProjectWorkspaceInstructions(ctx?.cwd);
+     const sections = event.systemPromptOptions?.sections;
+     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
+-      // A full prompt override bypasses Pi's later section rendering.
+       sections.workspace_orchestration = ORCHESTRATION_INSTRUCTIONS;
++      if (workspaceInstructions !== "") {
++        sections.workspace_context = workspaceInstructions;
++      }
+       return undefined;
+     }
+-    return { systemPrompt: event.systemPrompt + "\\n\\n" + ORCHESTRATION_INSTRUCTIONS };
++    const appended = workspaceInstructions !== ""
++      ? ORCHESTRATION_INSTRUCTIONS + "\\n\\n" + workspaceInstructions
++      : ORCHESTRATION_INSTRUCTIONS;
++    return { systemPrompt: event.systemPrompt + "\\n\\n" + appended };
+   });
+ }
+ `;
+diff --git a/packages/shared/src/serverSettings.ts b/packages/shared/src/serverSettings.ts
+index 8fe569cb..fc216300 100644
+--- a/packages/shared/src/serverSettings.ts
++++ b/packages/shared/src/serverSettings.ts
+@@ -573,6 +573,23 @@ export function applyServerSettingsPatch(
+           ],
+         }
+       : {}),
++    ...(patch.scratchDirectory !== undefined &&
++    patch.scratchDirectory !== current.scratchDirectory
++      ? {
++          previousScratchDirectories: [
++            ...current.previousScratchDirectories.filter(
++              (directory) => directory !== patch.scratchDirectory,
++            ),
++            ...(current.scratchDirectory !== "" &&
++            !current.previousScratchDirectories.includes(current.scratchDirectory)
++              ? [current.scratchDirectory]
++              : []),
++          ],
++          ...(patch.scratchDirectory !== "" && patch.scratchDirectoryPromptDismissed === undefined
++            ? { scratchDirectoryPromptDismissed: true }
++            : {}),
++        }
++      : {}),
+     // Per host, a patched field replaces the saved one: deepMerge would keep a cleared account pin.
+     ...(sourceControlHostsPatch !== undefined
+       ? {
