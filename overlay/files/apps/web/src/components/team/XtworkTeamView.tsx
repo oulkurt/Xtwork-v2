@@ -1540,11 +1540,6 @@ export function XtworkTeamView({
                 ...pendingUndoDraftsRef.current.slice(-7),
                 pendingEntry,
               ];
-              window.setTimeout(() => {
-                pendingUndoDraftsRef.current = pendingUndoDraftsRef.current.filter(
-                  (entry) => entry.epoch !== saveEpoch,
-                );
-              }, 15_000);
               appliedDraftKeyRef.current = `${mergedDraft.channelId}:${mergedDraft.createdAt}:${mergedDraft.text}`;
               setStatus((prev) => (prev ? { ...prev, draft: mergedDraft } : prev));
               void saveTeamDraft({
