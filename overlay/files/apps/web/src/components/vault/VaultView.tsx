@@ -22,6 +22,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type DragEvent as ReactDragEvent,
 } from "react";
 import { cn } from "../../lib/utils";
@@ -50,11 +51,11 @@ import {
   writeVaultFile,
   type VaultCandidate,
   type VaultFileEntry,
-  type VaultReadResult,
   type VaultSearchHit,
   type VaultSummary,
   type VaultTreeEntry,
 } from "./vaultClient";
+import { VaultDocumentController } from "./vaultDocumentController";
 import {
   encodeVaultImageDragPayload,
   VAULT_IMAGE_DRAG_MIME,
@@ -85,10 +86,8 @@ export function VaultView() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [selectedEntry, setSelectedEntry] = useState<VaultFileEntry | null>(null);
-  const [activeNote, setActiveNote] = useState<VaultReadResult | null>(null);
-  const [draftContent, setDraftContent] = useState("");
+  const [controller, setController] = useState<VaultDocumentController | null>(null);
   const [titleInput, setTitleInput] = useState("");
-  const [saveState, setSaveState] = useState<"saved" | "saving" | "conflict" | "error">("saved");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<VaultSearchHit[] | null>(null);
   const [creatingFolderParent, setCreatingFolderParent] = useState<string | null>(null);
@@ -99,15 +98,40 @@ export function VaultView() {
   const editorRef = useRef<VaultLiveMarkdownEditorHandle>(null);
   const focusSeqRef = useRef(0);
   const openSeqRef = useRef(0);
-  const activeShaRef = useRef<string | undefined>(undefined);
-  const activePathRef = useRef<string | null>(null);
-  const lastSavedContentRef = useRef<string>("");
-  const draftContentRef = useRef<string>("");
-  const saveStateRef = useRef<"saved" | "saving" | "conflict" | "error">("saved");
-  const savingRef = useRef(false);
+  const renamingRef = useRef(false);
+  const controllerRef = useRef<VaultDocumentController | null>(null);
+  controllerRef.current = controller;
 
-  draftContentRef.current = draftContent;
-  saveStateRef.current = saveState;
+  const subscribeController = useCallback(
+    (onStoreChange: () => void) => (controller ? controller.subscribe(onStoreChange) : () => {}),
+    [controller],
+  );
+  const getControllerSnapshot = useCallback(
+    () => controller?.getSnapshot() ?? null,
+    [controller],
+  );
+  const docSnapshot = useSyncExternalStore(
+    subscribeController,
+    getControllerSnapshot,
+    getControllerSnapshot,
+  );
+
+  const activeNote = docSnapshot?.base ?? null;
+  const draftContent = docSnapshot?.draft ?? "";
+  const saveState: "saved" | "saving" | "conflict" | "error" = docSnapshot?.conflict
+    ? "conflict"
+    : docSnapshot?.saving
+      ? "saving"
+      : docSnapshot?.error
+        ? "error"
+        : "saved";
+
+  const flushController = useCallback(async (target: VaultDocumentController | null) => {
+    if (!target || !target.isDirty()) return;
+    try {
+      await target.flush((request) => writeVaultFile(request));
+    } catch {}
+  }, []);
 
   const pushFocus = useCallback((kind: "file" | "folder", relativePath: string) => {
     focusSeqRef.current += 1;
@@ -140,7 +164,8 @@ export function VaultView() {
       } else {
         setEntries([]);
         setSelectedEntry(null);
-        setActiveNote(null);
+        controllerRef.current = null;
+        setController(null);
       }
     } catch {
       toastManager.add({ type: "error", title: "加载 Vault 配置失败" });
@@ -149,56 +174,18 @@ export function VaultView() {
     }
   }, []);
 
-  const persistCurrentNote = useCallback(async (contentToSave: string) => {
-    const path = activePathRef.current;
-    if (!path || savingRef.current || saveStateRef.current === "conflict") return;
-    if (contentToSave === lastSavedContentRef.current) return;
-    const expectedSha = activeShaRef.current;
-    savingRef.current = true;
-    setSaveState("saving");
-    try {
-      const result = await writeVaultFile({
-        relativePath: path,
-        content: contentToSave,
-        expectedSha256: expectedSha,
-      });
-      if (activePathRef.current !== path) {
-        return;
-      }
-      if (!result.ok) {
-        setSaveState("conflict");
-        return;
-      }
-      activeShaRef.current = result.sha256;
-      lastSavedContentRef.current = contentToSave;
-      setActiveNote((current) =>
-        current && current.relativePath === path
-          ? { ...current, content: contentToSave, sha256: result.sha256, modifiedAt: result.modifiedAt }
-          : current,
-      );
-      setSaveState("saved");
-    } catch {
-      if (activePathRef.current === path) {
-        setSaveState("error");
-      }
-    } finally {
-      savingRef.current = false;
-    }
-  }, []);
-
   const openFileEntry = useCallback(
-    async (entry: VaultFileEntry) => {
-      if (
-        activePathRef.current &&
-        activePathRef.current !== entry.relativePath &&
-        draftContentRef.current !== lastSavedContentRef.current &&
-        saveStateRef.current !== "conflict"
-      ) {
-        await persistCurrentNote(draftContentRef.current);
-      }
+    async (entry: VaultFileEntry, options?: { readonly focusEditor?: boolean }) => {
       const seq = openSeqRef.current + 1;
       openSeqRef.current = seq;
-      setSelectedEntry(entry);
+      const currentController = controllerRef.current;
+      if (
+        currentController &&
+        currentController.getSnapshot().base.relativePath !== entry.relativePath
+      ) {
+        await flushController(currentController);
+        if (openSeqRef.current !== seq) return;
+      }
       setExpandedFolders((current) => {
         const next = new Set(current);
         for (const ancestor of getVaultFolderAncestors(entry.relativePath)) next.add(ancestor);
@@ -206,21 +193,24 @@ export function VaultView() {
       });
       pushFocus("file", entry.relativePath);
       if (entry.fileKind === "image") {
-        setActiveNote(null);
-        activePathRef.current = null;
-        activeShaRef.current = undefined;
+        setSelectedEntry(entry);
+        controllerRef.current = null;
+        setController(null);
         return;
       }
       try {
         const note = await readVaultFile(entry.relativePath);
         if (openSeqRef.current !== seq) return;
-        setActiveNote(note);
-        setDraftContent(note.content);
+        const nextController = new VaultDocumentController(note);
+        setSelectedEntry(entry);
+        controllerRef.current = nextController;
+        setController(nextController);
         setTitleInput(displayVaultFileLabel(entry.name, "markdown"));
-        activePathRef.current = note.relativePath;
-        activeShaRef.current = note.sha256;
-        lastSavedContentRef.current = note.content;
-        setSaveState("saved");
+        if (options?.focusEditor) {
+          window.requestAnimationFrame(() => {
+            editorRef.current?.focusBody();
+          });
+        }
       } catch (error) {
         if (openSeqRef.current !== seq) return;
         toastManager.add({
@@ -229,37 +219,34 @@ export function VaultView() {
         });
       }
     },
-    [persistCurrentNote, pushFocus],
+    [flushController, pushFocus],
   );
 
   useEffect(() => {
     void refreshBootstrap();
     return () => {
+      if (controllerRef.current?.isDirty()) {
+        void flushController(controllerRef.current);
+      }
       void setVaultFocus(VAULT_SESSION_ID, null);
     };
-  }, [refreshBootstrap]);
+  }, [flushController, refreshBootstrap]);
 
   useEffect(() => {
     const onVaultChanged = () => {
       void refreshTree();
-      const path = activePathRef.current;
-      if (path && !savingRef.current) {
-        void readVaultFile(path)
-          .then((latest) => {
-            if (activePathRef.current !== path) return;
-            if (latest.sha256 === activeShaRef.current) return;
-            if (draftContentRef.current === lastSavedContentRef.current) {
-              setActiveNote(latest);
-              setDraftContent(latest.content);
-              activeShaRef.current = latest.sha256;
-              lastSavedContentRef.current = latest.content;
-              setSaveState("saved");
-            } else {
-              setSaveState("conflict");
-            }
-          })
-          .catch(() => {});
-      }
+      const currentController = controllerRef.current;
+      if (!currentController) return;
+      const snap = currentController.getSnapshot();
+      if (snap.saving) return;
+      const path = snap.base.relativePath;
+      void readVaultFile(path)
+        .then((latest) => {
+          if (controllerRef.current !== currentController) return;
+          if (currentController.getSnapshot().saving) return;
+          currentController.observeRemote(latest);
+        })
+        .catch(() => {});
     };
     window.addEventListener(vaultChangedEvent, onVaultChanged);
     return () => {
@@ -268,14 +255,21 @@ export function VaultView() {
   }, [refreshTree]);
 
   useEffect(() => {
-    if (!activeNote || draftContent === lastSavedContentRef.current || saveState === "conflict") {
+    if (
+      !controller ||
+      !docSnapshot ||
+      docSnapshot.draft === docSnapshot.base.content ||
+      docSnapshot.conflict ||
+      docSnapshot.saving ||
+      docSnapshot.error
+    ) {
       return;
     }
     const timer = window.setTimeout(() => {
-      void persistCurrentNote(draftContent);
-    }, 500);
+      void flushController(controller);
+    }, 450);
     return () => window.clearTimeout(timer);
-  }, [activeNote, draftContent, persistCurrentNote, saveState]);
+  }, [controller, docSnapshot, flushController]);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -293,6 +287,7 @@ export function VaultView() {
 
   const handleSelectDefault = async () => {
     try {
+      await flushController(controllerRef.current);
       const next = await selectDefaultVault();
       setSummary(next);
       setSwitcherOpen(false);
@@ -308,11 +303,13 @@ export function VaultView() {
 
   const handleAuthorizeCandidate = async (candidate: VaultCandidate) => {
     try {
+      await flushController(controllerRef.current);
       const next = await authorizeVaultCandidate({ rootPath: candidate.path });
       setSummary(next);
       setSwitcherOpen(false);
       setSelectedEntry(null);
-      setActiveNote(null);
+      controllerRef.current = null;
+      setController(null);
       await refreshTree();
       toastManager.add({ type: "success", title: `已切换到「${next.displayName}」` });
     } catch (error) {
@@ -334,11 +331,13 @@ export function VaultView() {
     const picked = await bridge.pickFolder();
     if (!picked) return;
     try {
+      await flushController(controllerRef.current);
       const next = await selectVaultFolder({ rootPath: picked });
       setSummary(next);
       setSwitcherOpen(false);
       setSelectedEntry(null);
-      setActiveNote(null);
+      controllerRef.current = null;
+      setController(null);
       await refreshTree();
       toastManager.add({ type: "success", title: `已授权文件夹「${next.displayName}」` });
     } catch (error) {
@@ -375,7 +374,7 @@ export function VaultView() {
         (entry): entry is VaultFileEntry =>
           entry.kind === "file" && entry.relativePath === result.relativePath,
       );
-      if (created) await openFileEntry(created);
+      if (created) await openFileEntry(created, { focusEditor: true });
     } catch (error) {
       toastManager.add({
         type: "error",
@@ -409,32 +408,42 @@ export function VaultView() {
   };
 
   const handleRenameCommit = async () => {
-    if (!activeNote || !selectedEntry) return;
+    const currentController = controllerRef.current;
+    if (!currentController || !selectedEntry || renamingRef.current) return;
     const currentLabel = displayVaultFileLabel(selectedEntry.name, "markdown");
     const nextName = titleInput.trim();
     if (!nextName || nextName === currentLabel) {
       setTitleInput(currentLabel);
       return;
     }
+    renamingRef.current = true;
     try {
-      if (draftContent !== lastSavedContentRef.current) {
-        await persistCurrentNote(draftContent);
-      }
+      await flushController(currentController);
+      if (controllerRef.current !== currentController) return;
+      const latestBase = currentController.getSnapshot().base;
       const renamed = await renameVaultFile({
-        relativePath: activeNote.relativePath,
+        relativePath: latestBase.relativePath,
         name: nextName,
-        expectedSha256: activeShaRef.current,
+        expectedSha256: latestBase.sha256,
       });
-      activePathRef.current = renamed.relativePath;
-      activeShaRef.current = renamed.sha256;
-      setActiveNote(renamed);
+      if (controllerRef.current !== currentController) {
+        await refreshTree();
+        return;
+      }
+      const inFlightDraft = currentController.getSnapshot().draft;
+      const nextController = new VaultDocumentController(renamed);
+      if (inFlightDraft !== latestBase.content) {
+        nextController.setDraft(inFlightDraft);
+      }
+      controllerRef.current = nextController;
+      setController(nextController);
       const nextEntries = await listVaultFiles();
       setEntries(nextEntries);
       const nextSelected = nextEntries.find(
         (entry): entry is VaultFileEntry =>
           entry.kind === "file" && entry.relativePath === renamed.relativePath,
       );
-      if (nextSelected) {
+      if (nextSelected && controllerRef.current === nextController) {
         setSelectedEntry(nextSelected);
         setTitleInput(displayVaultFileLabel(nextSelected.name, "markdown"));
       }
@@ -443,23 +452,27 @@ export function VaultView() {
         type: "error",
         title: error instanceof Error ? error.message : "重命名失败",
       });
-      setTitleInput(currentLabel);
+      if (controllerRef.current === currentController) {
+        setTitleInput(currentLabel);
+      }
+    } finally {
+      renamingRef.current = false;
     }
   };
 
   const handleConfirmDelete = async () => {
     if (!pendingDeletePath) return;
     const targetPath = pendingDeletePath;
+    const activeBase = controllerRef.current?.getSnapshot().base;
     try {
       await deleteVaultFile({
         relativePath: targetPath,
-        expectedSha256: targetPath === activePathRef.current ? activeShaRef.current : undefined,
+        expectedSha256: targetPath === activeBase?.relativePath ? activeBase.sha256 : undefined,
       });
       if (selectedEntry?.relativePath === targetPath) {
         setSelectedEntry(null);
-        setActiveNote(null);
-        activePathRef.current = null;
-        activeShaRef.current = undefined;
+        controllerRef.current = null;
+        setController(null);
       }
       setPendingDeletePath(null);
       await refreshTree();
@@ -983,14 +996,17 @@ export function VaultView() {
                     >
                       外部已变更 · 重新加载
                     </Button>
+                  ) : saveState === "error" ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => void flushController(controller)}
+                    >
+                      保存失败 · 重试
+                    </Button>
                   ) : (
-                    <span>
-                      {saveState === "saving"
-                        ? "保存中…"
-                        : saveState === "error"
-                          ? "保存失败"
-                          : "已保存"}
-                    </span>
+                    <span>{saveState === "saving" ? "保存中…" : "已保存"}</span>
                   )}
                   <Button
                     type="button"
@@ -1009,7 +1025,8 @@ export function VaultView() {
                 ref={editorRef}
                 noteRelativePath={activeNote.relativePath}
                 value={draftContent}
-                onChange={setDraftContent}
+                onChange={(nextValue) => controller?.setDraft(nextValue)}
+                onSave={() => void flushController(controller)}
                 onOpenWikiLink={handleOpenWikiLink}
                 onQuoteSelection={(text) => {
                   dispatchVaultQuoteToChat({

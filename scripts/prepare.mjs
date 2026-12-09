@@ -46,6 +46,18 @@ for (const dir of ["files", "packages"]) {
   if (existsSync(from)) cpSync(from, dir === "files" ? t3 : join(t3, dir), { recursive: true });
 }
 
+const vaultEditorDir = join(root, "vault-editor");
+if (existsSync(join(vaultEditorDir, "package.json"))) {
+  if (!existsSync(join(vaultEditorDir, "node_modules", "esbuild"))) {
+    run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: vaultEditorDir });
+  }
+  run(process.execPath, [join(vaultEditorDir, "build.mjs")], { cwd: vaultEditorDir });
+  const vendorTarget = join(t3, "apps/web/src/components/vault/vendor");
+  mkdirSync(vendorTarget, { recursive: true });
+  cpSync(join(vaultEditorDir, "dist", "cm6.mjs"), join(vendorTarget, "cm6.mjs"));
+  cpSync(join(vaultEditorDir, "src", "cm6.d.ts"), join(vendorTarget, "cm6.d.ts"));
+}
+
 const runtimeDir = join(root, "runtime");
 if (existsSync(join(runtimeDir, "gateway.ts"))) {
   const target = join(t3, "apps/server/src/xtwork");

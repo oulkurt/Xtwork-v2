@@ -19,14 +19,16 @@
 3. **桌面端第一方视图（`overlay/files/apps/web/src/components/`）**
    - `planning/CalendarWorkspace.tsx`：周 24 小时时间格与月视图切换、多栏并发日程排布、15 分钟粒度拖拽新建/移动/底部调时、右侧浮动详情面板（`expectedUpdatedAt` 并发冲突提示与重载、分组、标签、多提醒、备注、可选关联待办 ID）及 macOS EventKit 同步弹窗。
    - `planning/PlanningReminderRail.tsx`：挂载在应用全局的常驻到期提醒条，支持确认关闭、推迟（5/10/30/60 分钟）与一键跳转对应日程。
-   - `vault/VaultView.tsx` 与 `vault/VaultLiveMarkdownEditor.tsx`：支持默认自建 Vault 与已发现 Obsidian Vault 切换、Vault 级 `allowAgentWrites` 开关（默认关闭）、折叠目录树、全文搜索、外部图片拖拽导入与侧栏图片拖入编辑区、基于 `@tiptap/react` 的实时 Markdown 编辑与源码视图切换、平铺 YAML 属性栏、可点击 `[[双链]]`、剪贴板粘贴图片、页内查找（`Cmd+F`）以及选中文本“引用到对话”。
+   - `vault/VaultView.tsx`、`vault/VaultLiveMarkdownEditor.tsx`、`vault/vaultCm6Preview.ts` 与 `vault/vaultDocumentController.ts`：支持默认自建 Vault 与已发现 Obsidian Vault 切换、Vault 级 `allowAgentWrites` 开关（默认关闭）、折叠目录树、全文搜索、外部图片拖拽导入与侧栏图片拖入编辑区。Markdown 编辑器采用基于独立打包子包 `vault-editor/`（CodeMirror 6 与 Lezer GFM，构建产物由 `scripts/prepare.mjs` 同步至 `apps/web/src/components/vault/vendor/`，不改动上游 `pnpm-lock.yaml`）的单源缓冲区实时预览引擎：同一 `EditorView` 实例通过 `Compartment` 原地切换实时预览与源码模式（快捷键 `Cmd/Ctrl+E`），保留光标、选区与撤销栈，并保持 CRLF 与未触碰 Markdown 行逐字节无损。内置平铺 YAML 属性栏（复杂嵌套 YAML 保持原始文本）、活动行语法显现与中文 IME 组合态保护、可点击任务复选框、交互式 GFM 表格、代码块语言标识与复制、KaTeX 行内与块级公式（经 `DOMPurify` 清洗）、可点击与 `Alt+Click` 编辑的 `[[双链]]`、鉴权 Vault 图片内联加载与剪贴板粘贴、实时高亮页内查找（`Cmd+F`）、选中文本“引用到对话”，以及基于 `VaultDocumentController` 的串行 SHA-256 乐观锁保存与外部变更冲突检测。
    - `plugins/PluginRuntimeSync.tsx`、`plugins/PluginSidebarSlots.tsx` 与 `settings/XtworkPluginsSettings.tsx`：拦截 `calendar` 与 `obsidian` 面板渲染至第一方组件，并在设置页提供 Vault 写入权限开关与“从 Electron 旧版手动导入”入口。
 
 ## 界面预览
 
 ![日程周视图与右侧详情面板](screenshots/calendar-obsidian/calendar-panel-light.png)
 
-![Obsidian 笔记工作区](screenshots/calendar-obsidian/obsidian-panel-light.png)
+![Obsidian 笔记工作区（浅色实时预览）](screenshots/calendar-obsidian/obsidian-panel-light.png)
+
+![Obsidian 笔记工作区（深色实时预览）](screenshots/calendar-obsidian/obsidian-panel-dark.png)
 
 ![插件设置与旧版手动导入](screenshots/calendar-obsidian/plugins-settings-light.png)
 

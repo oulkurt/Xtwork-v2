@@ -1,14 +1,3 @@
-import { Node, mergeAttributes } from "@tiptap/core";
-import TaskItem from "@tiptap/extension-task-item";
-import TaskList from "@tiptap/extension-task-list";
-import {
-  EditorContent,
-  NodeViewWrapper,
-  ReactNodeViewRenderer,
-  useEditor,
-  type NodeViewProps,
-} from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
 import {
   ChevronDownIcon,
   ChevronUpIcon,
@@ -26,26 +15,54 @@ import {
   useMemo,
   useRef,
   useState,
-  type ClipboardEvent as ReactClipboardEvent,
-  type DragEvent as ReactDragEvent,
 } from "react";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { toastManager } from "../ui/toast";
-import { fetchVaultMediaBlobUrl, savePastedVaultImageBlob } from "./vaultClient";
 import {
-  joinFrontmatterAndBody,
-  serializeFlatLeadingFrontmatter,
-  splitFrontmatterAndBody,
-  type VaultPropertyEntry,
-} from "./vaultFrontmatter";
+  Compartment,
+  EditorSelection,
+  EditorState,
+  EditorView,
+  GFM,
+  Prec,
+  bracketMatching,
+  defaultKeymap,
+  drawSelection,
+  dropCursor,
+  highlightActiveLine,
+  history,
+  historyKeymap,
+  indentOnInput,
+  indentWithTab,
+  keymap,
+  markdown,
+  markdownKeymap,
+  markdownLanguage,
+  placeholder,
+  type Extension,
+} from "./vendor/cm6.mjs";
+import { savePastedVaultImageBlob } from "./vaultClient";
+import {
+  VaultMediaCache,
+  createVaultEditorTheme,
+  createVaultHighlightExtension,
+  createVaultInteractionExtension,
+  createVaultLivePreviewExtension,
+  createVaultSourceModeExtension,
+  setVaultFindEffect,
+  setVaultFocusedEffect,
+  vaultFindField,
+  type VaultEditorMode,
+  type VaultPreviewRuntime,
+} from "./vaultCm6Preview";
 import {
   createVaultImageMarkup,
   hasVaultImageDragPayload,
   readVaultImageDragPayload,
 } from "./vaultImageDrag";
-import { markdownBodyToTiptapHtml, tiptapJsonToMarkdown } from "./vaultMarkdownCodec";
+import { findVaultDocumentMatches } from "./vaultLiveLifecycle";
 
 export interface VaultLiveMarkdownEditorHandle {
   readonly focusBody: () => void;
@@ -57,400 +74,389 @@ export interface VaultLiveMarkdownEditorProps {
   readonly onChange: (nextValue: string) => void;
   readonly onOpenWikiLink: (target: string) => void;
   readonly onQuoteSelection: (selectedText: string) => void;
+  readonly onSave?: () => void;
 }
 
 const PASTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const EMPTY_CONTINUATION_LINE_RE = /^[ \t]*(?:[-*+][ \t]+\[[ xX]\][ \t]*|[-*+][ \t]+|[0-9]+\.[ \t]+|>[ \t]*)$/;
 
-function createVaultWikiLinkExtension(onOpenRef: { current: (target: string) => void }) {
-  function WikiLinkComponent({ node }: NodeViewProps) {
-    const target = String(node.attrs.target ?? "");
-    const label = String(node.attrs.label ?? target);
-    return (
-      <NodeViewWrapper as="span" className="inline">
-        <button
-          type="button"
-          data-vault-wikilink={target}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={(event) => {
-            event.preventDefault();
-            onOpenRef.current(target);
-          }}
-          className="cursor-pointer rounded px-0.5 text-violet-600 underline decoration-violet-400/70 underline-offset-2 hover:bg-violet-500/10 dark:text-violet-400"
-        >
-          [{label}]
-        </button>
-      </NodeViewWrapper>
-    );
-  }
-
-  return Node.create({
-    name: "vaultWikiLink",
-    group: "inline",
-    inline: true,
-    atom: true,
-    addAttributes() {
-      return {
-        target: {
-          default: "",
-          parseHTML: (el) => el.getAttribute("data-vault-wikilink") ?? "",
-        },
-        label: {
-          default: "",
-          parseHTML: (el) => el.getAttribute("data-vault-label") ?? "",
-        },
-      };
-    },
-    parseHTML() {
-      return [{ tag: "span[data-vault-wikilink]" }];
-    },
-    renderHTML({ HTMLAttributes }) {
-      const target = String(HTMLAttributes.target ?? "");
-      const label = String(HTMLAttributes.label ?? target);
-      return [
-        "span",
-        mergeAttributes({
-          "data-vault-wikilink": target,
-          "data-vault-label": label,
-        }),
-        `[${label}]`,
-      ];
-    },
-    addNodeView() {
-      return ReactNodeViewRenderer(WikiLinkComponent);
-    },
-  });
+function detectLineSeparator(docValue: string): "\r\n" | "\n" {
+  return docValue.includes("\r\n") ? "\r\n" : "\n";
 }
 
-function createVaultImageExtension(notePathRef: { current: string }) {
-  function VaultImageComponent({ node }: NodeViewProps) {
-    const rawSrc = String(node.attrs.src ?? "");
-    const alt = String(node.attrs.alt ?? "");
-    const [resolvedUrl, setResolvedUrl] = useState<string | null>(() =>
-      /^https?:\/\//i.test(rawSrc) ? rawSrc : null,
-    );
-
-    const currentNotePath = notePathRef.current;
-
-    useEffect(() => {
-      if (!rawSrc) {
-        setResolvedUrl(null);
-        return;
-      }
-      if (/^https?:\/\//i.test(rawSrc) || rawSrc.startsWith("data:")) {
-        setResolvedUrl(rawSrc);
-        return;
-      }
-      const controller = new AbortController();
-      let blobUrl: string | null = null;
-      void fetchVaultMediaBlobUrl(currentNotePath, rawSrc, controller.signal).then((url) => {
-        if (controller.signal.aborted) {
-          if (url) URL.revokeObjectURL(url);
-          return;
-        }
-        blobUrl = url;
-        setResolvedUrl(url);
-      });
-      return () => {
-        controller.abort();
-        if (blobUrl) URL.revokeObjectURL(blobUrl);
-      };
-    }, [rawSrc, currentNotePath]);
-
-    return (
-      <NodeViewWrapper className="my-2">
-        {resolvedUrl ? (
-          <img
-            src={resolvedUrl}
-            alt={alt}
-            className="max-h-96 max-w-full rounded-lg border border-border/60 object-contain"
-          />
-        ) : (
-          <div className="inline-flex items-center rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-            图片：{alt || rawSrc}
-          </div>
-        )}
-      </NodeViewWrapper>
-    );
-  }
-
-  return Node.create({
-    name: "vaultImage",
-    group: "block",
-    atom: true,
-    draggable: true,
-    addAttributes() {
-      return {
-        src: {
-          default: "",
-          parseHTML: (el) => el.getAttribute("data-vault-src") ?? el.getAttribute("src") ?? "",
-        },
-        alt: {
-          default: "",
-          parseHTML: (el) => el.getAttribute("alt") ?? "",
-        },
-      };
-    },
-    parseHTML() {
-      return [{ tag: "img[data-vault-image]" }, { tag: "img[src]" }];
-    },
-    renderHTML({ HTMLAttributes }) {
-      return [
-        "img",
-        mergeAttributes({
-          "data-vault-image": "true",
-          "data-vault-src": String(HTMLAttributes.src ?? ""),
-          alt: String(HTMLAttributes.alt ?? ""),
-        }),
-      ];
-    },
-    addNodeView() {
-      return ReactNodeViewRenderer(VaultImageComponent);
-    },
-  });
+function serializeEditorState(state: EditorState, lineSep: "\r\n" | "\n"): string {
+  return state.doc.sliceString(0, state.doc.length, lineSep);
 }
 
 export const VaultLiveMarkdownEditor = forwardRef<
   VaultLiveMarkdownEditorHandle,
   VaultLiveMarkdownEditorProps
 >(function VaultLiveMarkdownEditor(
-  { noteRelativePath, value, onChange, onOpenWikiLink, onQuoteSelection },
+  { noteRelativePath, value, onChange, onOpenWikiLink, onQuoteSelection, onSave },
   ref,
 ) {
-  const [editMode, setEditMode] = useState<"live" | "source">("live");
+  const [editMode, setEditMode] = useState<VaultEditorMode>("live");
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findRegex, setFindRegex] = useState(false);
   const [findIndex, setFindIndex] = useState(0);
-  const [selectionQuote, setSelectionQuote] = useState<string>("");
+  const [selectionQuote, setSelectionQuote] = useState("");
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const modeCompartmentRef = useRef<Compartment>(new Compartment());
+  const mediaCacheRef = useRef<VaultMediaCache | null>(null);
+  const mountedPathRef = useRef<string>(noteRelativePath);
+  const lineSepRef = useRef<"\r\n" | "\n">(detectLineSeparator(value));
+  const syncingFromPropsRef = useRef(false);
 
   const notePathRef = useRef(noteRelativePath);
   notePathRef.current = noteRelativePath;
-  const openWikiLinkRef = useRef(onOpenWikiLink);
-  openWikiLinkRef.current = onOpenWikiLink;
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const editModeRef = useRef(editMode);
+  editModeRef.current = editMode;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
-  const latestValueRef = useRef(value);
-  latestValueRef.current = value;
-  const syncingFromPropsRef = useRef(false);
-  const sourceTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const openWikiLinkRef = useRef(onOpenWikiLink);
+  openWikiLinkRef.current = onOpenWikiLink;
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
 
-  const split = useMemo(() => splitFrontmatterAndBody(value), [value]);
-  const splitRef = useRef(split);
-  splitRef.current = split;
+  if (!mediaCacheRef.current) {
+    mediaCacheRef.current = new VaultMediaCache();
+  }
 
-  const extensions = useMemo(
-    () => [
-      StarterKit.configure({
-        heading: { levels: [1, 2, 3, 4, 5, 6] },
-      }),
-      TaskList,
-      TaskItem.configure({ nested: true }),
-      createVaultWikiLinkExtension(openWikiLinkRef),
-      createVaultImageExtension(notePathRef),
-    ],
+  const runtime = useMemo<VaultPreviewRuntime>(
+    () => ({
+      getNotePath: () => notePathRef.current,
+      onOpenWikiLink: (target: string) => openWikiLinkRef.current(target),
+      mediaCache: mediaCacheRef.current!,
+    }),
     [],
   );
 
-  const editor = useEditor({
-    extensions,
-    content: markdownBodyToTiptapHtml(split.body),
-    editorProps: {
-      attributes: {
-        class:
-          "prose prose-sm dark:prose-invert max-w-none min-h-[360px] px-1 py-2 outline-none focus:outline-none [&_ul[data-type='taskList']]:list-none [&_ul[data-type='taskList']]:pl-0 [&_li[data-type='taskItem']]:flex [&_li[data-type='taskItem']]:items-start [&_li[data-type='taskItem']]:gap-2",
-        "data-testid": "vault-live-editor-content",
-      },
+  const focusFindBar = useCallback(() => {
+    setFindOpen(true);
+    window.requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, []);
+
+  const buildModeExtension = useCallback(
+    (mode: VaultEditorMode): Extension =>
+      mode === "live"
+        ? createVaultLivePreviewExtension(runtime)
+        : createVaultSourceModeExtension(),
+    [runtime],
+  );
+
+  const buildEditorState = useCallback(
+    (docValue: string, mode: VaultEditorMode): EditorState => {
+      lineSepRef.current = detectLineSeparator(docValue);
+      return EditorState.create({
+        doc: docValue,
+        extensions: [
+          EditorView.lineWrapping,
+          EditorView.contentAttributes.of({
+            "data-testid": "vault-live-editor-content",
+            "aria-label": "Markdown 笔记正文",
+            spellcheck: "false",
+          }),
+          drawSelection(),
+          dropCursor(),
+          highlightActiveLine(),
+          bracketMatching(),
+          indentOnInput(),
+          history(),
+          placeholder("开始编写 Markdown 笔记…"),
+          markdown({ base: markdownLanguage, extensions: GFM, addKeymap: false }),
+          createVaultHighlightExtension(),
+          createVaultEditorTheme(),
+          createVaultInteractionExtension(),
+          vaultFindField,
+          modeCompartmentRef.current.of(buildModeExtension(mode)),
+          Prec.high(
+            keymap.of([
+              {
+                key: "Enter",
+                run: (view) => {
+                  const sel = view.state.selection.main;
+                  if (!sel.empty) return false;
+                  const line = view.state.doc.lineAt(sel.head);
+                  if (sel.head !== line.to || !EMPTY_CONTINUATION_LINE_RE.test(line.text)) {
+                    return false;
+                  }
+                  view.dispatch({
+                    changes: { from: line.from, to: line.to, insert: "\n" },
+                    selection: EditorSelection.cursor(line.from + 1),
+                    userEvent: "delete",
+                  });
+                  return true;
+                },
+              },
+              {
+                key: "Mod-f",
+                run: () => {
+                  focusFindBar();
+                  return true;
+                },
+              },
+              {
+                key: "Mod-e",
+                run: () => {
+                  setEditMode((current) => (current === "live" ? "source" : "live"));
+                  return true;
+                },
+              },
+              {
+                key: "Mod-s",
+                run: () => {
+                  onSaveRef.current?.();
+                  return true;
+                },
+              },
+            ]),
+          ),
+          keymap.of([indentWithTab, ...markdownKeymap, ...historyKeymap, ...defaultKeymap]),
+          EditorView.updateListener.of((update) => {
+            if (update.docChanged && !syncingFromPropsRef.current && !update.view.composing) {
+              const serialized = serializeEditorState(update.state, lineSepRef.current);
+              if (serialized !== valueRef.current) {
+                valueRef.current = serialized;
+                onChangeRef.current(serialized);
+              }
+            }
+            if (update.selectionSet || update.docChanged) {
+              const main = update.state.selection.main;
+              if (!main.empty) {
+                const selected = update.state.doc.sliceString(main.from, main.to).trim();
+                setSelectionQuote(selected);
+              } else {
+                setSelectionQuote("");
+              }
+            }
+          }),
+          EditorView.domEventHandlers({
+            compositionend(_event, view) {
+              window.queueMicrotask(() => {
+                if (syncingFromPropsRef.current || viewRef.current !== view) return;
+                const serialized = serializeEditorState(view.state, lineSepRef.current);
+                if (serialized !== valueRef.current) {
+                  valueRef.current = serialized;
+                  onChangeRef.current(serialized);
+                }
+              });
+            },
+            paste(event, view) {
+              const items = event.clipboardData?.items;
+              if (!items) return false;
+              for (const item of Array.from(items)) {
+                if (!PASTED_IMAGE_MIMES.has(item.type)) continue;
+                const blob = item.getAsFile();
+                if (!blob) continue;
+                event.preventDefault();
+                const currentPath = notePathRef.current;
+                void savePastedVaultImageBlob(currentPath, blob, item.type)
+                  .then((saved) => {
+                    if (notePathRef.current !== currentPath || viewRef.current !== view) return;
+                    const markup = `![pasted-image](<${saved.src}>)`;
+                    const pos = view.state.selection.main.head;
+                    view.dispatch({
+                      changes: { from: pos, to: pos, insert: markup },
+                      selection: EditorSelection.cursor(pos + markup.length),
+                      userEvent: "input.paste",
+                    });
+                    toastManager.add({ type: "success", title: "已粘贴图片并保存到 Vault" });
+                  })
+                  .catch((error) => {
+                    toastManager.add({
+                      type: "error",
+                      title: error instanceof Error ? error.message : "粘贴图片失败",
+                    });
+                  });
+                return true;
+              }
+              return false;
+            },
+            dragover(event) {
+              if (!hasVaultImageDragPayload(event.dataTransfer)) return false;
+              event.preventDefault();
+              if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+              return true;
+            },
+            drop(event, view) {
+              const imageRelativePath = readVaultImageDragPayload(event.dataTransfer);
+              if (!imageRelativePath) return false;
+              const markup = createVaultImageMarkup(notePathRef.current, imageRelativePath);
+              if (!markup) return false;
+              event.preventDefault();
+              const dropPos =
+                view.posAtCoords({ x: event.clientX, y: event.clientY }) ??
+                view.state.selection.main.head;
+              view.dispatch({
+                changes: { from: dropPos, to: dropPos, insert: markup },
+                selection: EditorSelection.cursor(dropPos + markup.length),
+                userEvent: "input.drop",
+              });
+              view.focus();
+              return true;
+            },
+          }),
+        ],
+      });
     },
-    onUpdate: ({ editor: instance }) => {
-      if (syncingFromPropsRef.current) return;
-      const bodyMd = tiptapJsonToMarkdown(instance.getJSON());
-      const nextDoc = joinFrontmatterAndBody(
-        splitRef.current.frontmatterBlock,
-        bodyMd,
-        splitRef.current.newline,
-      );
-      if (nextDoc !== latestValueRef.current) {
-        latestValueRef.current = nextDoc;
-        onChangeRef.current(nextDoc);
-      }
-    },
-    onSelectionUpdate: ({ editor: instance }) => {
-      const { from, to } = instance.state.selection;
-      if (to > from) {
-        const text = instance.state.doc.textBetween(from, to, "\n").trim();
-        setSelectionQuote(text);
-      } else {
-        setSelectionQuote("");
-      }
-    },
-  });
+    [buildModeExtension, focusFindBar],
+  );
 
   useEffect(() => {
-    if (!editor || editMode !== "live") return;
-    const currentMd = tiptapJsonToMarkdown(editor.getJSON());
-    if (currentMd === split.body) return;
+    const host = hostRef.current;
+    if (!host) return;
+    mountedPathRef.current = notePathRef.current;
+    const view = new EditorView({
+      state: buildEditorState(valueRef.current, editModeRef.current),
+      parent: host,
+    });
+    viewRef.current = view;
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+      mediaCacheRef.current?.clear();
+    };
+  }, [buildEditorState]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || mountedPathRef.current === noteRelativePath) return;
+    mountedPathRef.current = noteRelativePath;
+    mediaCacheRef.current?.clear();
     syncingFromPropsRef.current = true;
-    editor.commands.setContent(markdownBodyToTiptapHtml(split.body), { emitUpdate: false });
+    view.setState(buildEditorState(value, editModeRef.current));
     syncingFromPropsRef.current = false;
-  }, [editor, editMode, noteRelativePath, split.body]);
+    setSelectionQuote("");
+    setFindIndex(0);
+  }, [buildEditorState, noteRelativePath, value]);
 
   useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const currentSerialized = serializeEditorState(view.state, lineSepRef.current);
+    if (currentSerialized === value) return;
+    syncingFromPropsRef.current = true;
+    lineSepRef.current = detectLineSeparator(value);
+    const prevHead = view.state.selection.main.head;
+    const nextDocLen = value.replace(/\r\n?/g, "\n").length;
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: value },
+      selection: EditorSelection.cursor(Math.min(prevHead, nextDocLen)),
+    });
+    syncingFromPropsRef.current = false;
+  }, [value]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: modeCompartmentRef.current.reconfigure(buildModeExtension(editMode)),
+    });
+  }, [buildModeExtension, editMode]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
-        setFindOpen(true);
-      }
-      if (event.key === "Escape" && findOpen) {
+        focusFindBar();
+      } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "e") {
+        event.preventDefault();
+        setEditMode((current) => (current === "live" ? "source" : "live"));
+      } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        onSaveRef.current?.();
+      } else if (event.key === "Escape" && findOpen) {
         setFindOpen(false);
+        viewRef.current?.focus();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [findOpen]);
+    container.addEventListener("keydown", onKeyDown);
+    return () => container.removeEventListener("keydown", onKeyDown);
+  }, [findOpen, focusFindBar]);
 
   useImperativeHandle(
     ref,
     () => ({
       focusBody: () => {
-        if (editMode === "source") {
-          sourceTextareaRef.current?.focus();
-        } else {
-          editor?.commands.focus("start");
-        }
+        const view = viewRef.current;
+        if (!view) return;
+        view.dispatch({ effects: setVaultFocusedEffect.of(true) });
+        view.focus();
       },
     }),
-    [editMode, editor],
+    [],
   );
 
-  const insertImageAtCursor = useCallback(
-    (src: string, alt: string) => {
-      if (editMode === "source") {
-        const textarea = sourceTextareaRef.current;
-        const markup = `![${alt}](<${src}>)`;
-        if (textarea) {
-          const start = textarea.selectionStart ?? value.length;
-          const end = textarea.selectionEnd ?? value.length;
-          const next = `${value.slice(0, start)}${markup}${value.slice(end)}`;
-          onChange(next);
-          return;
-        }
-        onChange(`${value}\n${markup}\n`);
-        return;
-      }
-      if (editor) {
-        editor.chain().focus().insertContent({ type: "vaultImage", attrs: { src, alt } }).run();
-      }
-    },
-    [editMode, editor, onChange, value],
-  );
-
-  const handlePaste = async (event: ReactClipboardEvent<HTMLDivElement>) => {
-    const items = event.clipboardData?.items;
-    if (!items) return;
-    for (const item of Array.from(items)) {
-      if (!PASTED_IMAGE_MIMES.has(item.type)) continue;
-      const blob = item.getAsFile();
-      if (!blob) continue;
-      event.preventDefault();
-      try {
-        const saved = await savePastedVaultImageBlob(noteRelativePath, blob, item.type);
-        insertImageAtCursor(saved.src, "pasted-image");
-        toastManager.add({ type: "success", title: "已粘贴图片并保存到 Vault" });
-      } catch (error) {
-        toastManager.add({
-          type: "error",
-          title: error instanceof Error ? error.message : "粘贴图片失败",
-        });
-      }
-      return;
-    }
-  };
-
-  const handleDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
-    if (!hasVaultImageDragPayload(event.dataTransfer)) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
-  };
-
-  const handleDrop = (event: ReactDragEvent<HTMLDivElement>) => {
-    const imageRelativePath = readVaultImageDragPayload(event.dataTransfer);
-    if (!imageRelativePath) return;
-    const markup = createVaultImageMarkup(noteRelativePath, imageRelativePath);
-    if (!markup) return;
-    event.preventDefault();
-    const match = markup.match(/^!\[([^\]]*)\]\(<([^>]+)>\)$/);
-    const alt = match?.[1] ?? "image";
-    const src = match?.[2] ?? imageRelativePath;
-    insertImageAtCursor(src, alt);
-  };
-
-  const handlePropertyChange = (index: number, nextValue: string) => {
-    if (!split.properties) return;
-    const nextEntries: VaultPropertyEntry[] = split.properties.map((entry, idx) =>
-      idx === index ? { ...entry, value: nextValue } : entry,
-    );
-    const updated = serializeFlatLeadingFrontmatter(value, nextEntries);
-    if (updated !== value) onChange(updated);
-  };
+  const normalizedDocForFind = useMemo(() => value.replace(/\r\n?/g, "\n"), [value]);
 
   const findMatches = useMemo(() => {
-    const q = findQuery.trim().toLowerCase();
-    if (!q) return [] as Array<{ from: number; to: number }>;
-    if (editMode === "source" || !editor) {
-      const ranges: Array<{ from: number; to: number }> = [];
-      const haystack = value.toLowerCase();
-      let idx = haystack.indexOf(q);
-      while (idx >= 0) {
-        ranges.push({ from: idx, to: idx + q.length });
-        idx = haystack.indexOf(q, idx + q.length);
-      }
-      return ranges;
-    }
-    const ranges: Array<{ from: number; to: number }> = [];
-    editor.state.doc.descendants((node, pos) => {
-      if (!node.isText || !node.text) return;
-      const lower = node.text.toLowerCase();
-      let idx = lower.indexOf(q);
-      while (idx >= 0) {
-        ranges.push({ from: pos + idx, to: pos + idx + q.length });
-        idx = lower.indexOf(q, idx + q.length);
-      }
+    if (!findOpen || !findQuery) return [];
+    return findVaultDocumentMatches(normalizedDocForFind, findQuery, {
+      caseSensitive: findCaseSensitive,
+      wholeWord: false,
+      regex: findRegex,
     });
-    return ranges;
-  }, [editMode, editor, findQuery, value]);
+  }, [findCaseSensitive, findOpen, findQuery, findRegex, normalizedDocForFind]);
 
   const matchCount = findMatches.length;
+  const clampedFindIndex = matchCount > 0 ? Math.min(findIndex, matchCount - 1) : 0;
 
   useEffect(() => {
     setFindIndex(0);
-  }, [findQuery, editMode, noteRelativePath]);
+  }, [findCaseSensitive, findQuery, findRegex, noteRelativePath]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: setVaultFindEffect.of({
+        matches: findOpen ? findMatches : [],
+        activeIndex: clampedFindIndex,
+      }),
+    });
+  }, [clampedFindIndex, findMatches, findOpen, noteRelativePath]);
 
   const jumpToMatch = useCallback(
     (delta: number) => {
       if (findMatches.length === 0) return;
-      const nextIdx = (findIndex + delta + findMatches.length) % findMatches.length;
+      const nextIdx = (clampedFindIndex + delta + findMatches.length) % findMatches.length;
       setFindIndex(nextIdx);
       const range = findMatches[nextIdx]!;
-      if (editMode === "source") {
-        const textarea = sourceTextareaRef.current;
-        if (textarea) {
-          textarea.focus();
-          textarea.setSelectionRange(range.from, range.to);
-        }
-        return;
-      }
-      if (editor) {
-        editor.chain().focus().setTextSelection({ from: range.from, to: range.to }).scrollIntoView().run();
-      }
+      const view = viewRef.current;
+      if (!view) return;
+      const maxLen = view.state.doc.length;
+      const from = Math.max(0, Math.min(range.from, maxLen));
+      const to = Math.max(from, Math.min(range.to, maxLen));
+      view.dispatch({
+        selection: EditorSelection.range(from, to),
+        effects: [
+          setVaultFindEffect.of({ matches: findMatches, activeIndex: nextIdx }),
+          EditorView.scrollIntoView(from, { y: "center" }),
+        ],
+      });
     },
-    [editMode, editor, findIndex, findMatches],
+    [clampedFindIndex, findMatches],
   );
 
   return (
     <div
+      ref={containerRef}
+      data-vault-mode={editMode}
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
-      onPaste={(event) => void handlePaste(event)}
-      onDragOver={handleDragOver}
-      onDrop={handleDrop}
     >
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-muted/20 px-4 py-1.5 text-xs">
         <div className="flex items-center gap-1">
@@ -458,19 +464,21 @@ export const VaultLiveMarkdownEditor = forwardRef<
             type="button"
             variant={editMode === "live" ? "secondary" : "ghost"}
             size="xs"
+            data-testid="vault-mode-live-btn"
             onClick={() => setEditMode("live")}
           >
             <EyeIcon className="mr-1 size-3" />
-            实时编辑
+            实时预览
           </Button>
           <Button
             type="button"
             variant={editMode === "source" ? "secondary" : "ghost"}
             size="xs"
+            data-testid="vault-mode-source-btn"
             onClick={() => setEditMode("source")}
           >
             <Code2Icon className="mr-1 size-3" />
-            Markdown 源码
+            源码模式
           </Button>
         </div>
 
@@ -494,7 +502,15 @@ export const VaultLiveMarkdownEditor = forwardRef<
             type="button"
             variant="ghost"
             size="xs"
-            onClick={() => setFindOpen((open) => !open)}
+            data-testid="vault-find-toggle-btn"
+            onClick={() => {
+              if (findOpen) {
+                setFindOpen(false);
+                viewRef.current?.focus();
+              } else {
+                focusFindBar();
+              }
+            }}
             aria-label="页内查找"
           >
             <SearchIcon className="size-3.5" />
@@ -505,9 +521,10 @@ export const VaultLiveMarkdownEditor = forwardRef<
       {findOpen ? (
         <div
           data-testid="vault-find-bar"
-          className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/30 px-4 py-1.5 text-xs"
+          className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-muted/30 px-4 py-1.5 text-xs"
         >
           <Input
+            ref={findInputRef}
             autoFocus
             value={findQuery}
             onChange={(event) => setFindQuery(event.target.value)}
@@ -515,15 +532,39 @@ export const VaultLiveMarkdownEditor = forwardRef<
               if (event.key === "Enter") {
                 event.preventDefault();
                 jumpToMatch(event.shiftKey ? -1 : 1);
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                setFindOpen(false);
+                viewRef.current?.focus();
               }
             }}
             placeholder="在当前笔记中查找…"
             className="h-7 max-w-xs text-xs"
           />
-          <span className="tabular-nums text-muted-foreground">
-            {findQuery.trim()
+          <Button
+            type="button"
+            variant={findCaseSensitive ? "secondary" : "ghost"}
+            size="xs"
+            aria-label="区分大小写"
+            aria-pressed={findCaseSensitive}
+            onClick={() => setFindCaseSensitive((flag) => !flag)}
+          >
+            Aa
+          </Button>
+          <Button
+            type="button"
+            variant={findRegex ? "secondary" : "ghost"}
+            size="xs"
+            aria-label="正则表达式"
+            aria-pressed={findRegex}
+            onClick={() => setFindRegex((flag) => !flag)}
+          >
+            .*
+          </Button>
+          <span className="min-w-14 text-center tabular-nums text-muted-foreground">
+            {findQuery
               ? matchCount > 0
-                ? `${Math.min(findIndex + 1, matchCount)} / ${matchCount}`
+                ? `${clampedFindIndex + 1} / ${matchCount}`
                 : "0 处匹配"
               : ""}
           </span>
@@ -554,6 +595,7 @@ export const VaultLiveMarkdownEditor = forwardRef<
             onClick={() => {
               setFindOpen(false);
               setFindQuery("");
+              viewRef.current?.focus();
             }}
             aria-label="关闭查找"
           >
@@ -562,52 +604,27 @@ export const VaultLiveMarkdownEditor = forwardRef<
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-        <div className="mx-auto w-full max-w-3xl space-y-4">
-          {split.properties && split.properties.length > 0 ? (
-            <div
-              data-testid="vault-properties-bar"
-              className="rounded-lg border border-border/70 bg-muted/25 p-3 text-xs"
-            >
-              <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                属性
-              </p>
-              <div className="space-y-1.5">
-                {split.properties.map((entry, index) => (
-                  <div key={entry.key} className="grid grid-cols-[120px_1fr] items-center gap-2">
-                    <span className="truncate font-medium text-muted-foreground">{entry.key}</span>
-                    <input
-                      value={entry.value}
-                      onChange={(event) => handlePropertyChange(index, event.target.value)}
-                      aria-label={`属性 ${entry.key}`}
-                      className="h-7 rounded border border-transparent bg-transparent px-2 text-xs text-foreground hover:border-border focus:border-ring focus:bg-background focus:outline-none"
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {editMode === "source" ? (
-            <textarea
-              ref={sourceTextareaRef}
-              data-testid="vault-source-editor"
-              value={value}
-              onChange={(event) => onChange(event.target.value)}
-              onSelect={(event) => {
-                const el = event.currentTarget;
-                const selected = el.value.slice(el.selectionStart, el.selectionEnd).trim();
-                setSelectionQuote(selected);
-              }}
-              placeholder="开始编写 Markdown 笔记…"
-              className={cn(
-                "min-h-[420px] w-full resize-none rounded-lg border border-border/60 bg-background p-3 font-mono text-sm leading-relaxed text-foreground outline-none focus:border-ring",
-              )}
-            />
-          ) : (
-            <EditorContent editor={editor} />
-          )}
-        </div>
+      <div
+        className="min-h-0 flex-1 overflow-y-auto px-6 py-4"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) {
+            const view = viewRef.current;
+            if (view) {
+              event.preventDefault();
+              view.dispatch({
+                selection: EditorSelection.cursor(view.state.doc.length),
+                effects: setVaultFocusedEffect.of(true),
+              });
+              view.focus();
+            }
+          }
+        }}
+      >
+        <div
+          ref={hostRef}
+          data-testid="vault-cm6-host"
+          className={cn("mx-auto w-full max-w-3xl")}
+        />
       </div>
     </div>
   );

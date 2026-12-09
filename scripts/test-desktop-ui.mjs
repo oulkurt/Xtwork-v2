@@ -670,6 +670,48 @@ try {
   await page.getByRole("button", { name: "打开面板", exact: true }).nth(1).click();
   await page.locator('[data-testid="vault-workspace"]').waitFor({ state: "visible" });
   await page.locator('[data-testid="vault-new-note-btn"]').waitFor({ state: "visible" });
+  await page.locator('[data-testid="vault-new-note-btn"]').click();
+  const vaultEditor = page.locator('[data-testid="vault-live-editor-content"]');
+  await vaultEditor.waitFor({ state: "visible" });
+  await vaultEditor.click();
+  await page.keyboard.type("# 桌面端实时预览验证");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("- [ ] 完成 Obsidian 实时编辑器替换");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("> 这是实时渲染的引用块");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("支持 **加粗**、*斜体*、`cm6` 与公式 $E=mc^2$");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("| 模块 | 状态 |");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("| :--- | ---: |");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("| 编辑器 | 已就绪 |");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("正文编辑与自动保存验证完成。");
+  await page.locator('[data-testid="vault-table-widget"]').waitFor({ state: "visible" });
+  const vaultComputed = await page.evaluate(() => {
+    const h1 = document.querySelector(".cm-vault-h1");
+    const bq = document.querySelector(".cm-vault-blockquote");
+    const math = document.querySelector(".cm-vault-inline-math .katex");
+    return {
+      h1Text: h1?.textContent ?? "",
+      h1Size: h1 ? Number.parseFloat(getComputedStyle(h1).fontSize) : 0,
+      bqBorder: bq ? Number.parseFloat(getComputedStyle(bq).borderLeftWidth) : 0,
+      hasMath: Boolean(math),
+    };
+  });
+  assert.equal(vaultComputed.h1Text, "桌面端实时预览验证");
+  assert.ok(vaultComputed.h1Size >= 24, `Expected H1 >= 24px, got ${vaultComputed.h1Size}`);
+  assert.ok(vaultComputed.bqBorder > 0, `Expected blockquote border > 0, got ${vaultComputed.bqBorder}`);
+  assert.equal(vaultComputed.hasMath, true);
+  await page.getByRole("checkbox", { name: "标记为已完成" }).click();
+  await page.getByRole("checkbox", { name: "标记为未完成" }).waitFor({ state: "visible" });
+  await delay(650);
   const obsidianText = await page.locator('[data-testid="vault-workspace"]').innerText();
   assert.equal(obsidianText.includes("Pandoc"), false);
   assert.equal(obsidianText.includes("导出 Word"), false);
@@ -699,6 +741,14 @@ try {
   await settingsNav("plugins").click();
   await page.getByText("待办", { exact: true }).first().waitFor({ state: "visible" });
   await page.screenshot({ path: join(testOutput, "plugins-settings-dark.png") });
+  await page.getByRole("button", { name: "打开面板", exact: true }).nth(1).click();
+  await page.locator('[data-testid="vault-workspace"]').waitFor({ state: "visible" });
+  await page.getByPlaceholder("搜索笔记内容或文件名").fill("桌面端实时预览验证");
+  await page.locator('[data-testid="vault-sidebar"] button').filter({ hasText: "Untitled" }).first().click();
+  await page.locator('[data-testid="vault-table-widget"]').waitFor({ state: "visible" });
+  await page.screenshot({ path: join(testOutput, "obsidian-panel-dark.png") });
+  await page.keyboard.press("Escape");
+  await page.locator('[data-testid="vault-workspace"]').waitFor({ state: "hidden" });
 
   await go(conversationPath);
   await page.locator("[data-chat-composer-form]").waitFor({ state: "visible" });

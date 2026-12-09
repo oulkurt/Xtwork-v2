@@ -1,0 +1,24 @@
+{
+  "name": "xtwork-vault-editor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Standalone CodeMirror 6 runtime bundle for the Xtwork v2 Obsidian Vault live Markdown editor.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@codemirror/commands": "6.8.1",
+    "@codemirror/lang-markdown": "6.3.2",
+    "@codemirror/language": "6.11.0",
+    "@codemirror/state": "6.5.2",
+    "@codemirror/view": "6.36.5",
+    "@lezer/common": "1.2.3",
+    "@lezer/highlight": "1.2.1",
+    "@lezer/markdown": "1.4.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

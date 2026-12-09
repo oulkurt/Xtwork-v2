@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { VaultDocumentController } from "./vaultDocumentController";
 import {
   getLeadingFrontmatter,
   serializeFlatLeadingFrontmatter,
@@ -9,7 +10,22 @@ import {
   encodeVaultImageDragPayload,
   isVaultImageDragPath,
 } from "./vaultImageDrag";
-import { markdownBodyToTiptapHtml, tiptapJsonToMarkdown } from "./vaultMarkdownCodec";
+import {
+  findInlineVaultPreviews,
+  findVaultDocumentMatches,
+  getDisplayMathClosingDelimiter,
+  shouldRebuildSyntaxDecorations,
+} from "./vaultLiveLifecycle";
+import {
+  addVaultTableColumn,
+  addVaultTableRow,
+  isVaultTableSeparator,
+  parseVaultGfmTable,
+  removeVaultTableColumn,
+  removeVaultTableRow,
+  serializeVaultGfmTable,
+  updateVaultTableCell,
+} from "./vaultTableModel";
 import {
   buildVaultTree,
   displayVaultFileLabel,
@@ -89,9 +105,9 @@ describe("vaultImageDrag", () => {
   });
 });
 
-describe("vaultFrontmatter & vaultMarkdownCodec", () => {
-  it("edits flat frontmatter safely while rejecting nested YAML and round-trips core Markdown", () => {
-    const doc = "---\ntitle: Spec\nstatus: draft\n---\n\n# Heading\n\nSee [[Target|Alias]]";
+describe("vaultFrontmatter", () => {
+  it("edits flat frontmatter safely while preserving CRLF and rejecting nested YAML", () => {
+    const doc = "---\r\ntitle: Spec\r\nstatus: draft\r\n---\r\n\r\n# Heading\r\n";
     const split = splitFrontmatterAndBody(doc);
     expect(split.properties).toEqual([
       { key: "title", value: "Spec" },
@@ -101,33 +117,161 @@ describe("vaultFrontmatter & vaultMarkdownCodec", () => {
       { key: "title", value: "Spec" },
       { key: "status", value: "done" },
     ]);
-    expect(updated).toContain("status: done");
+    expect(updated).toBe("---\r\ntitle: Spec\r\nstatus: done\r\n---\r\n\r\n# Heading\r\n");
 
     const nested = "---\ntags:\n  - a\n---\nBody";
     expect(getLeadingFrontmatter(nested.split("\n"))).toBeNull();
+  });
+});
 
-    const html = markdownBodyToTiptapHtml("# Title\n\n- [x] Done\n\nSee [[Spec|设计稿]]");
-    expect(html).toContain("<h1>Title</h1>");
-    expect(html).toContain('data-checked="true"');
-    expect(html).toContain('data-vault-wikilink="Spec"');
+describe("vaultLiveLifecycle", () => {
+  it("rebuilds decorations on syntaxTree or composing changes and extracts inline previews safely", () => {
+    expect(
+      shouldRebuildSyntaxDecorations({
+        documentChanged: false,
+        selectionChanged: false,
+        focusChanged: false,
+        syntaxTreeChanged: true,
+        modeChanged: false,
+        composingChanged: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldRebuildSyntaxDecorations({
+        documentChanged: false,
+        selectionChanged: false,
+        focusChanged: false,
+        syntaxTreeChanged: false,
+        modeChanged: false,
+        composingChanged: false,
+      }),
+    ).toBe(false);
 
-    const roundTripped = tiptapJsonToMarkdown({
-      type: "doc",
-      content: [
-        { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Plan" }] },
-        {
-          type: "paragraph",
-          content: [
-            { type: "text", text: "Open " },
-            { type: "vaultWikiLink", attrs: { target: "Spec", label: "设计稿" } },
-          ],
-        },
-      ],
+    expect(getDisplayMathClosingDelimiter("  $$  ")).toBe("$$");
+    expect(getDisplayMathClosingDelimiter("\\[")).toBe("\\]");
+    expect(getDisplayMathClosingDelimiter("$$x$$")).toBeNull();
+
+    const line =
+      "Inline `$ignored$` then $E=mc^2$ and \\(a+b\\) and ![alt](<pic.png>) and <https://example.com>";
+    const previews = findInlineVaultPreviews(line);
+    expect(previews.map((p) => p.kind)).toEqual(["math", "math", "image", "autolink"]);
+    expect(previews[0]).toMatchObject({ kind: "math", content: "E=mc^2" });
+    expect(previews[2]).toMatchObject({ kind: "image", src: "pic.png", alt: "alt" });
+    expect(previews[3]).toMatchObject({ kind: "autolink", content: "https://example.com" });
+
+    expect(findVaultDocumentMatches("Alpha alpha ALPHA", "alpha")).toHaveLength(3);
+    expect(
+      findVaultDocumentMatches("Alpha alpha ALPHA", "alpha", {
+        caseSensitive: true,
+        wholeWord: false,
+        regex: false,
+      }),
+    ).toEqual([{ from: 6, to: 11 }]);
+    expect(
+      findVaultDocumentMatches("a1 b2", "[a-z]\\d", {
+        caseSensitive: false,
+        wholeWord: false,
+        regex: true,
+      }),
+    ).toHaveLength(2);
+    expect(
+      findVaultDocumentMatches("abc", "[", {
+        caseSensitive: false,
+        wholeWord: false,
+        regex: true,
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe("vaultTableModel", () => {
+  it("parses, edits, and serializes GFM tables with alignments and escaped pipes", () => {
+    expect(isVaultTableSeparator("| :--- | :---: | ---: |")).toBe(true);
+    expect(isVaultTableSeparator("| a | b |")).toBe(false);
+
+    const src = "| Name | Score |\n| :--- | ---: |\n| A \\| B | 99 |";
+    const parsed = parseVaultGfmTable(src);
+    expect(parsed).toEqual({
+      headers: ["Name", "Score"],
+      alignments: ["left", "right"],
+      rows: [["A | B", "99"]],
     });
-    expect(roundTripped).toBe("## Plan\n\nOpen [[Spec|设计稿]]");
 
-    const dollarHtml = markdownBodyToTiptapHtml("Code `$& $$ $'` and nested:\n\n- parent\n  - child");
-    expect(dollarHtml).toContain("<code>$&amp; $$ $'</code>");
-    expect(dollarHtml).toContain("<ul><li><p>parent</p><ul><li><p>child</p></li></ul></li></ul>");
+    const edited = updateVaultTableCell(parsed!, 0, 1, "100");
+    const withRow = addVaultTableRow(edited);
+    const withCol = addVaultTableColumn(withRow);
+    const trimmed = removeVaultTableColumn(removeVaultTableRow(withCol, 1), 2);
+    expect(serializeVaultGfmTable(trimmed, "\r\n")).toBe(
+      "| Name | Score |\r\n| :--- | ---: |\r\n| A \\| B | 100 |",
+    );
+  });
+});
+
+describe("VaultDocumentController", () => {
+  it("serializes mid-flight edits with updated SHA-256 and detects remote conflicts", async () => {
+    const controller = new VaultDocumentController({
+      relativePath: "Note.md",
+      content: "v1",
+      sha256: "sha-1",
+      modifiedAt: 100,
+    });
+
+    const calls: Array<{ content: string; expectedSha256: string }> = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    controller.setDraft("v2");
+    const flushPromise = controller.flush(async (req) => {
+      calls.push({ content: req.content, expectedSha256: req.expectedSha256 });
+      if (calls.length === 1) {
+        await firstGate;
+        return { ok: true, relativePath: req.relativePath, sha256: "sha-2", modifiedAt: 200 };
+      }
+      return { ok: true, relativePath: req.relativePath, sha256: "sha-3", modifiedAt: 300 };
+    });
+
+    controller.setDraft("v3");
+    releaseFirst();
+    const result = await flushPromise;
+
+    expect(result.ok).toBe(true);
+    expect(calls).toEqual([
+      { content: "v2", expectedSha256: "sha-1" },
+      { content: "v3", expectedSha256: "sha-2" },
+    ]);
+    expect(controller.getSnapshot().base.sha256).toBe("sha-3");
+    expect(controller.isDirty()).toBe(false);
+
+    expect(
+      controller.observeRemote({
+        relativePath: "Note.md",
+        content: "v4-remote",
+        sha256: "sha-4",
+        modifiedAt: 400,
+      }),
+    ).toBe("adopted");
+    expect(controller.getSnapshot().draft).toBe("v4-remote");
+
+    controller.setDraft("v5-local");
+    expect(
+      controller.observeRemote({
+        relativePath: "Note.md",
+        content: "v5-remote",
+        sha256: "sha-5",
+        modifiedAt: 500,
+      }),
+    ).toBe("conflict");
+    expect(controller.getSnapshot().conflict).toBe(true);
+
+    controller.replaceWithRemote({
+      relativePath: "Note.md",
+      content: "v5-remote",
+      sha256: "sha-5",
+      modifiedAt: 500,
+    });
+    expect(controller.getSnapshot().conflict).toBe(false);
+    expect(controller.getSnapshot().draft).toBe("v5-remote");
   });
 });
