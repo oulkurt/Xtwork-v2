@@ -1466,16 +1466,15 @@ export function XtworkTeamView({
 
   const handleDiscardDraft = useCallback(async () => {
     const draftSnapshot = activeDraft;
-    const prevText = composerText;
+    const prevText = composerTextRef.current;
     const prevReply = replyTarget;
+    setStatus((prev) => (prev ? { ...prev, draft: null } : prev));
+    setComposerText("");
+    setReplyTarget(null);
     try {
       await clearTeamDraft();
-      setStatus((prev) => (prev ? { ...prev, draft: null } : prev));
-      setComposerText("");
-      setReplyTarget(null);
       if (draftSnapshot) {
-        const restoredText = prevText.trim().length > 0 ? prevText : draftSnapshot.text;
-        const restoredDraft = { ...draftSnapshot, text: restoredText };
+        const restoredText = prevText;
         let undone = false;
         const toastId = toastManager.add({
           type: "info",
@@ -1488,14 +1487,21 @@ export function XtworkTeamView({
               toastManager.close(toastId);
               const currentTyped = composerTextRef.current;
               const mergedText =
-                currentTyped.trim().length > 0
+                currentTyped.trim().length > 0 && restoredText.trim().length > 0
                   ? `${currentTyped}\n${restoredText}`
-                  : restoredText;
-              const mergedDraft = { ...restoredDraft, text: mergedText };
-              appliedDraftKeyRef.current = `${mergedDraft.channelId}:${mergedDraft.createdAt}:${mergedDraft.text}`;
-              setStatus((prev) => (prev ? { ...prev, draft: mergedDraft } : prev));
+                  : currentTyped.trim().length > 0
+                    ? currentTyped
+                    : restoredText;
               setComposerText(mergedText);
               setReplyTarget(prevReply);
+              if (mergedText.trim().length === 0) {
+                appliedDraftKeyRef.current = null;
+                setStatus((prev) => (prev ? { ...prev, draft: null } : prev));
+                return;
+              }
+              const mergedDraft = { ...draftSnapshot, text: mergedText };
+              appliedDraftKeyRef.current = `${mergedDraft.channelId}:${mergedDraft.createdAt}:${mergedDraft.text}`;
+              setStatus((prev) => (prev ? { ...prev, draft: mergedDraft } : prev));
               void saveTeamDraft({
                 channelId: draftSnapshot.channelId,
                 text: mergedText,
@@ -1505,6 +1511,7 @@ export function XtworkTeamView({
                   const savedDraft = saved.draft;
                   if (savedDraft) {
                     appliedDraftKeyRef.current = `${savedDraft.channelId}:${savedDraft.createdAt}:${savedDraft.text}`;
+                    setStatus((prev) => (prev ? { ...prev, draft: savedDraft } : prev));
                   }
                 })
                 .catch(() => undefined);
@@ -1513,12 +1520,20 @@ export function XtworkTeamView({
         });
       }
     } catch (error: unknown) {
+      if (draftSnapshot) {
+        appliedDraftKeyRef.current = `${draftSnapshot.channelId}:${draftSnapshot.createdAt}:${draftSnapshot.text}`;
+        setStatus((prev) => (prev ? { ...prev, draft: draftSnapshot } : prev));
+      }
+      if (composerTextRef.current === "") {
+        setComposerText(prevText);
+        setReplyTarget(prevReply);
+      }
       setBannerNotice({
         tone: "error",
         text: getTeamErrorMessage(error, "放弃草稿失败。"),
       });
     }
-  }, [activeDraft, composerText, replyTarget]);
+  }, [activeDraft, replyTarget]);
 
   const handleCreateInvite = useCallback(async () => {
     setCreatingInvite(true);
