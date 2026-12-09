@@ -6,181 +6,1116 @@
 <style>
   :root {
     color-scheme: light dark;
-    font: 13.5px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
     --bg: #ffffff;
-    --ink: #292929;
-    --surface: color-mix(in srgb, var(--ink) 5%, var(--bg));
-    --muted: #686d76;
-    --line: rgba(41, 41, 41, 0.12);
-    --faint: rgba(41, 41, 41, 0.05);
-    --accent: #466fbd;
+    --ink: #1f2328;
+    --surface: color-mix(in srgb, var(--ink) 4.5%, var(--bg));
+    --surface-2: color-mix(in srgb, var(--ink) 7.5%, var(--bg));
+    --muted: #656d76;
+    --line: color-mix(in srgb, var(--ink) 11%, transparent);
+    --line-soft: color-mix(in srgb, var(--ink) 6%, transparent);
+    --faint: color-mix(in srgb, var(--ink) 4.5%, transparent);
+    --hover: color-mix(in srgb, var(--ink) 6.5%, transparent);
+    --accent: #3b82f6;
     --accent-fg: #ffffff;
-    --danger: #c43c4b;
+    --danger: #d1242f;
     --radius: 10px;
+    --hour-h: 52px;
     color: var(--ink);
     background: var(--bg);
   }
   :root[data-theme="dark"] {
-    --bg: #232323;
-    --ink: #e4e4e4;
+    --bg: #1c1d20;
+    --ink: #eceef2;
     --surface: color-mix(in srgb, var(--ink) 6%, var(--bg));
-    --muted: #a1a1aa;
-    --line: rgba(255, 255, 255, 0.12);
-    --faint: rgba(255, 255, 255, 0.06);
-    --accent: #7daafd;
+    --surface-2: color-mix(in srgb, var(--ink) 10%, var(--bg));
+    --muted: #9aa0aa;
+    --line: color-mix(in srgb, var(--ink) 12%, transparent);
+    --line-soft: color-mix(in srgb, var(--ink) 6%, transparent);
+    --faint: color-mix(in srgb, var(--ink) 5.5%, transparent);
+    --hover: color-mix(in srgb, var(--ink) 8%, transparent);
+    --accent: #82b1ff;
     --accent-fg: #0b1324;
     --danger: #f87171;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 18px 20px 28px; background: var(--bg); color: var(--ink); }
-  #create-form { display: grid; gap: 10px; }
-  .create-bar { display: flex; gap: 8px; align-items: center; }
-  .create-bar > input { flex: 1 1 auto; }
-  .create-bar > button { flex: 0 0 auto; }
-  #create-options { padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); display: grid; gap: 10px; }
-  #create-options[hidden], #editor[hidden], #more[hidden], #empty[hidden] { display: none; }
-  input, textarea, select, button { box-sizing: border-box; font: inherit; border-radius: 8px; }
-  input, textarea, select { min-width: 0; width: 100%; color: var(--ink); background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; font-size: 13px; }
-  input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
-  textarea { min-height: 70px; resize: vertical; }
-  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; font-size: 13px; transition: opacity 140ms ease; }
-  button:hover { background: var(--faint); }
-  button:disabled { cursor: progress; opacity: .58; }
-  .primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); font-weight: 500; }
-  .primary:hover { filter: brightness(0.95); background: var(--accent); }
-  .ghost-toggle[aria-expanded="true"] { background: var(--faint); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
-  .toolbar-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 0 8px; }
-  .filters { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+  html, body { height: 100%; margin: 0; padding: 0; background: var(--bg); color: var(--ink); overflow: hidden; }
+  [hidden] { display: none !important; }
+  button, input, textarea, select { font: inherit; color: inherit; }
+  button {
+    border: 1px solid transparent;
+    background: transparent;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
+    padding: 4px 8px;
+    line-height: 1.2;
+  }
+  button:hover:not(:disabled) { background: var(--hover); }
+  button:disabled { opacity: 0.5; cursor: progress; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+    outline-offset: 1px;
+  }
+  button.outline { border-color: var(--line); background: var(--bg); }
+  button.outline:hover:not(:disabled) { background: var(--faint); }
+  button.primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 550;
+  }
+  button.primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--accent); }
+  button.danger { color: var(--danger); }
+  button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+  button.icon-btn { width: 28px; height: 28px; padding: 0; flex-shrink: 0; color: var(--muted); }
+  button.icon-btn:hover:not(:disabled) { color: var(--ink); }
+  button.icon-xs { width: 24px; height: 24px; padding: 0; border-radius: 6px; border-color: var(--line); color: var(--muted); background: var(--bg); }
+  button.icon-xs:hover:not(:disabled) { color: var(--ink); background: var(--faint); }
+  button.icon-xs.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
+  svg.ico { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  svg.ico-sm { width: 12.5px; height: 12.5px; }
+  input[type="text"], input[type="search"], input[type="date"], input[type="time"], input[type="datetime-local"], input[type="number"], textarea, select {
+    min-width: 0;
+    width: 100%;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--ink);
+    padding: 6px 9px;
+    font-size: 12.5px;
+  }
+  textarea { resize: vertical; min-height: 76px; }
+  .shell { display: flex; width: 100%; height: 100%; overflow: hidden; position: relative; }
+  .shell.stacked { flex-direction: column-reverse; }
+  .pane-list {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+    position: relative;
+    flex-shrink: 0;
+  }
+  .shell.wide .pane-list { width: var(--list-w, 390px); min-width: 280px; max-width: calc(100% - 320px); border-right: 1px solid var(--line); }
+  .shell.wide.week-hidden .pane-list { flex: 1 1 auto; width: auto; max-width: none; border-right: 0; }
+  .shell.stacked .pane-list { flex: 1 1 auto; width: 100%; }
+  .pane-week {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    flex: 1 1 auto;
+    background: var(--bg);
+    position: relative;
+  }
+  .shell.week-hidden .pane-week { display: none; }
+  .shell.stacked .pane-week { flex: 0 0 auto; height: var(--stacked-h, 38%); border-bottom: 1px solid var(--line); }
+  .shell.stacked.week-collapsed .pane-week { height: 44px; overflow: hidden; }
+  .v-splitter {
+    position: absolute;
+    top: 0;
+    right: -3px;
+    width: 6px;
+    height: 100%;
+    cursor: ew-resize;
+    z-index: 15;
+    touch-action: none;
+  }
+  .v-splitter:hover::after, .v-splitter.dragging::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 2px;
+    width: 2px;
+    background: var(--accent);
+    opacity: 0.65;
+  }
+  .shell.stacked .v-splitter, .shell.week-hidden .v-splitter { display: none; }
+  .h-handle {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    height: 16px;
+    flex-shrink: 0;
+    cursor: ns-resize;
+    background: var(--bg);
+    touch-action: none;
+    position: relative;
+    z-index: 12;
+  }
+  .shell.stacked .h-handle { display: flex; }
+  .shell.stacked.week-hidden .h-handle { display: none; }
+  .h-handle-pill {
+    width: 38px;
+    height: 4px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--ink) 18%, transparent);
+    transition: background-color 120ms ease, width 120ms ease;
+  }
+  .h-handle:hover .h-handle-pill { width: 52px; background: color-mix(in srgb, var(--ink) 32%, transparent); }
+  .pane-header {
+    height: 44px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .segmented {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--line-soft);
+    gap: 2px;
+  }
+  .segmented button {
+    padding: 3px 9px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+    border-radius: 6px;
+    border: 0;
+    white-space: nowrap;
+  }
+  .segmented button[aria-pressed="true"] {
+    background: var(--bg);
+    color: var(--ink);
+    box-shadow: 0 1px 2px color-mix(in srgb, #000 10%, transparent);
+  }
+  :root[data-theme="dark"] .segmented button[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--ink) 14%, var(--bg));
+    color: var(--ink);
+    box-shadow: none;
+  }
+  .spacer { flex: 1 1 auto; }
+  .capture-wrap { padding: 10px 12px 8px; border-bottom: 1px solid var(--line-soft); display: grid; gap: 8px; flex-shrink: 0; }
+  .capture-row { display: flex; align-items: center; gap: 6px; }
+  .capture-row input { flex: 1 1 auto; height: 32px; }
+  .capture-row button { height: 32px; padding: 0 10px; font-size: 12.5px; white-space: nowrap; }
+  .capture-options {
+    display: grid;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--surface);
+  }
+  .opt-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .opt-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .field { display: grid; gap: 3px; min-width: 0; }
+  .field label { font-size: 11px; color: var(--muted); font-weight: 500; }
+  .filter-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 12px 6px;
+    border-bottom: 1px solid var(--line-soft);
+    flex-shrink: 0;
+  }
+  .filter-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .filters { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-width: 0; }
   .filters::-webkit-scrollbar { display: none; }
-  .filters button { white-space: nowrap; border-color: transparent; color: var(--muted); padding: 5px 10px; font-size: 12.5px; }
-  .filters button[aria-pressed="true"] { color: var(--ink); background: color-mix(in srgb, var(--accent) 16%, var(--bg)); border-color: color-mix(in srgb, var(--accent) 36%, transparent); font-weight: 550; }
-  #status { margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .filters button {
+    white-space: nowrap;
+    padding: 3px 6.5px;
+    font-size: 11.5px;
+    color: var(--muted);
+    border-radius: 6px;
+    border: 1px solid transparent;
+  }
+  .filters button[aria-pressed="true"] {
+    color: var(--ink);
+    background: color-mix(in srgb, var(--accent) 16%, var(--bg));
+    border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+    font-weight: 550;
+  }
+  .filter-sub { display: flex; align-items: center; gap: 6px; }
+  .filter-sub input[type="search"] { height: 27px; padding: 3px 8px; font-size: 12px; flex: 1 1 auto; }
+  .filter-sub select { height: 27px; padding: 2px 6px; font-size: 12px; width: auto; max-width: 120px; flex-shrink: 0; }
+  #status { margin: 0; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
   #status.error { color: var(--danger); }
-  ul { list-style: none; margin: 4px 0 0; padding: 0; }
-  li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 11px 8px; border-top: 1px solid var(--line); border-radius: 8px; transition: background-color 120ms ease; }
-  li:first-child { border-top: 0; }
-  li:hover { background: var(--faint); }
-  .check { width: 22px; height: 22px; padding: 0; border-radius: 50%; margin-top: 2px; display: inline-flex; align-items: center; justify-content: center; }
-  .check.done { color: var(--accent-fg); border-color: var(--accent); background: var(--accent); }
-  .check.done::after { content: ""; display: inline-block; width: 7px; height: 4px; border-left: 1.8px solid currentColor; border-bottom: 1.8px solid currentColor; transform: translateY(-1px) rotate(-45deg); }
-  .content { min-width: 0; }
-  .title { font-weight: 550; overflow-wrap: anywhere; line-height: 1.45; }
-  .done .title { color: var(--muted); text-decoration: line-through; }
-  .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); }
-  .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
-  .dot-high { background: #ef4444; }
-  .dot-medium { background: #f59e0b; }
-  .dot-low { background: #64748b; }
-  .notes { margin: 6px 0 0; color: var(--muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .actions { display: flex; gap: 4px; }
-  .actions button { border-color: transparent; color: var(--muted); padding: 4px 8px; font-size: 12px; }
-  .actions .delete:hover { color: var(--danger); }
-  #more { display: block; width: 100%; margin-top: 10px; }
-  #empty { padding: 38px 12px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); margin-top: 8px; }
-  #editor { margin: 8px 0 14px; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
-  #editor h2 { margin: 0 0 10px; font-size: 13.5px; font-weight: 600; }
-  .field { display: grid; gap: 4px; }
-  label { color: var(--muted); font-size: 12px; }
-  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-  .editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
-  @media (max-width: 480px) {
-    body { padding-inline: 14px; }
-    .row, .row-3 { grid-template-columns: 1fr; }
-    .toolbar-meta { flex-direction: column; align-items: flex-start; gap: 6px; }
+  .bulk-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+    border-bottom: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+    font-size: 12px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .list-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 6px 0 18px; }
+  #items { list-style: none; margin: 0; padding: 0; }
+  .task-row {
+    margin: 2px 8px;
+    padding: 9px 11px;
+    border-radius: 11px;
+    transition: background-color 120ms ease, opacity 120ms ease;
+    cursor: grab;
+    position: relative;
+  }
+  .task-row:hover { background: var(--faint); }
+  .task-row.dragging { opacity: 0.45; }
+  .task-row.selected { background: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
+  .task-head { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+  .task-title-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: left;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    display: block;
+    font-size: 13.5px;
+    font-weight: 520;
+    line-height: 1.4;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+    cursor: text;
+  }
+  .task-title-btn:hover { background: transparent; }
+  .task-row.done .task-title-btn { color: var(--muted); text-decoration: line-through; }
+  .inline-title-input {
+    width: 100%;
+    padding: 2px 6px;
+    font-size: 13.5px;
+    font-weight: 520;
+    height: 26px;
+  }
+  .prio-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 6px; flex-shrink: 0; }
+  .prio-high { background: #ef4444; }
+  .prio-medium { background: #f59e0b; }
+  .prio-low { background: #64748b; }
+  .task-notes-preview {
+    margin: 3px 0 0;
+    font-size: 11.5px;
+    color: var(--muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+  .task-chips {
+    margin-top: 7px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .group-chip {
+    height: 24px;
+    padding: 0 7px 0 4px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    font-size: 11.5px;
+    color: var(--muted);
+    max-width: 130px;
+  }
+  .group-chip:hover { color: var(--ink); background: var(--faint); }
+  .group-badge {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    font-size: 9.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--chip-fg, var(--muted));
+    background: var(--chip-bg, var(--surface));
+  }
+  .group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta-pill {
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    font-size: 11.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .meta-pill.overdue { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
+  .meta-pill.nav-queued { color: var(--muted); border-color: var(--line); }
+  .meta-pill.nav-in_progress { color: #0284c7; border-color: color-mix(in srgb, #0284c7 35%, var(--line)); background: color-mix(in srgb, #0284c7 10%, var(--bg)); }
+  .meta-pill.nav-blocked { color: #d97706; border-color: color-mix(in srgb, #d97706 45%, var(--line)); background: color-mix(in srgb, #d97706 12%, var(--bg)); }
+  .meta-pill.nav-done { color: #059669; border-color: color-mix(in srgb, #059669 35%, var(--line)); background: color-mix(in srgb, #059669 10%, var(--bg)); }
+  .meta-pill.progress-pill { cursor: pointer; }
+  .meta-pill.progress-pill:hover { color: var(--ink); background: var(--faint); }
+  .check-circle {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    color: var(--muted);
+  }
+  .check-circle:hover { color: var(--ink); background: var(--faint); }
+  .check-circle.done {
+    color: var(--accent-fg);
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+  #empty {
+    margin: 24px 14px;
+    padding: 32px 16px;
+    text-align: center;
+    color: var(--muted);
+    border: 1px dashed var(--line);
+    border-radius: var(--radius);
+    font-size: 12.5px;
+  }
+  .week-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+  .nav-group { display: inline-flex; align-items: center; gap: 2px; }
+  .nav-group button { height: 26px; padding: 0 6px; font-size: 12px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+  .nav-group button.today-btn { padding: 0 9px; font-weight: 500; }
+  .week-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .queue-grid {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .queue-col {
+    flex: 1 1 0;
+    min-width: 170px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-right: 1px solid var(--line);
+    background: color-mix(in srgb, var(--ink) 2%, var(--bg));
+    transition: background-color 120ms ease;
+  }
+  .queue-col:last-child { border-right: 0; }
+  .queue-col.is-today { background: var(--bg); }
+  .queue-col.drop-over { background: color-mix(in srgb, var(--accent) 8%, var(--bg)); }
+  .day-hdr {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 0 8px;
+    border-bottom: 1px solid var(--line);
+    cursor: pointer;
+    position: relative;
+    user-select: none;
+  }
+  .day-hdr:hover { background: var(--faint); }
+  .day-weekday { font-size: 12px; font-weight: 600; color: var(--ink); }
+  .day-num {
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: var(--muted);
+  }
+  .day-hdr.marked .day-num {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+  .day-hdr-actions {
+    position: absolute;
+    right: 4px;
+    display: flex;
+    gap: 2px;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+  .day-hdr:hover .day-hdr-actions, .day-hdr:focus-within .day-hdr-actions { opacity: 1; }
+  .day-hdr-actions button { width: 22px; height: 22px; padding: 0; color: var(--muted); }
+  .queue-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .queue-empty-hint {
+    margin: auto 0;
+    padding: 18px 8px;
+    text-align: center;
+    font-size: 11.5px;
+    color: color-mix(in srgb, var(--muted) 72%, transparent);
+  }
+  .entry-card {
+    position: relative;
+    border-radius: 8px;
+    padding: 7px 9px 7px 13px;
+    cursor: grab;
+    transition: opacity 120ms ease, filter 120ms ease;
+    background: color-mix(in srgb, var(--tint, var(--muted)) 13%, var(--bg));
+    user-select: none;
+  }
+  :root[data-theme="dark"] .entry-card {
+    background: color-mix(in srgb, var(--tint, var(--muted)) 19%, var(--bg));
+  }
+  .entry-card.classic {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    padding-left: 10px;
+  }
+  .entry-card.muted {
+    background: var(--surface);
+  }
+  .entry-card.dragging { opacity: 0.4; }
+  .entry-stripe {
+    position: absolute;
+    left: 4px;
+    top: 5px;
+    bottom: 5px;
+    width: 3px;
+    border-radius: 999px;
+    background: var(--tint, color-mix(in srgb, var(--muted) 55%, transparent));
+  }
+  .entry-card.muted .entry-stripe { background: color-mix(in srgb, var(--muted) 35%, transparent); }
+  .entry-card.classic .entry-stripe { display: none; }
+  .entry-title {
+    font-size: 12.5px;
+    font-weight: 540;
+    line-height: 1.3;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  .entry-card.muted .entry-title { color: var(--muted); }
+  .entry-card.struck .entry-title { text-decoration: line-through; }
+  .entry-meta {
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .entry-hover-actions {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 1px 2px;
+    border-radius: 6px;
+    background: inherit;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 110ms ease;
+  }
+  .entry-card:hover .entry-hover-actions, .entry-card:focus-within .entry-hover-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .entry-hover-actions button { width: 22px; height: 22px; padding: 0; color: var(--ink); }
+  .cal-wrap { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .cal-head-row {
+    display: flex;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .cal-gutter-head { width: 52px; flex-shrink: 0; border-right: 1px solid var(--line); }
+  .cal-head-cols { flex: 1 1 auto; display: flex; min-width: 0; }
+  .cal-head-col { flex: 1 1 0; min-width: 140px; border-right: 1px solid var(--line); display: flex; flex-direction: column; }
+  .cal-head-col:last-child { border-right: 0; }
+  .cal-untimed {
+    padding: 4px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 86px;
+    overflow-y: auto;
+    border-top: 1px solid var(--line-soft);
+    background: color-mix(in srgb, var(--ink) 1.5%, var(--bg));
+  }
+  .cal-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
+  .cal-body { display: flex; position: relative; height: calc(24 * var(--hour-h)); min-width: 100%; }
+  .cal-gutter { width: 52px; flex-shrink: 0; position: relative; border-right: 1px solid var(--line); background: var(--bg); }
+  .cal-hour-label {
+    position: absolute;
+    right: 7px;
+    transform: translateY(-50%);
+    font-size: 10.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+  }
+  .cal-cols { flex: 1 1 auto; display: flex; position: relative; min-width: 0; }
+  .cal-col {
+    flex: 1 1 0;
+    min-width: 140px;
+    position: relative;
+    border-right: 1px solid var(--line);
+    background: color-mix(in srgb, var(--ink) 1.5%, var(--bg));
+  }
+  .cal-col:last-child { border-right: 0; }
+  .cal-col.is-today { background: var(--bg); }
+  .cal-col.drop-over { background: color-mix(in srgb, var(--accent) 7%, var(--bg)); }
+  .cal-hour-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: var(--hour-h);
+    border-bottom: 1px solid var(--line-soft);
+    pointer-events: none;
+  }
+  .now-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 1.5px;
+    background: var(--danger);
+    z-index: 25;
+    pointer-events: none;
+  }
+  .now-line::before {
+    content: "";
+    position: absolute;
+    left: -4px;
+    top: -3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--danger);
+  }
+  .cal-block {
+    position: absolute;
+    border-radius: 7px;
+    padding: 4px 7px 4px 11px;
+    overflow: hidden;
+    cursor: grab;
+    z-index: 10;
+    background: color-mix(in srgb, var(--tint, var(--muted)) 15%, var(--bg));
+    user-select: none;
+  }
+  :root[data-theme="dark"] .cal-block {
+    background: color-mix(in srgb, var(--tint, var(--muted)) 22%, var(--bg));
+  }
+  .cal-block.classic { background: var(--bg); border: 1px solid var(--line); padding-left: 8px; }
+  .cal-block.muted { background: var(--surface); }
+  .cal-block .entry-title { font-size: 11.5px; }
+  .cal-block.compact .entry-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cal-block.compact .entry-meta { display: none; }
+  .cal-resize {
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    bottom: 0;
+    height: 7px;
+    cursor: ns-resize;
+    touch-action: none;
+  }
+  .cal-block:hover .entry-hover-actions, .cal-block:focus-within .entry-hover-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .popover-menu {
+    position: fixed;
+    z-index: 90;
+    min-width: 176px;
+    max-width: 260px;
+    padding: 5px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    box-shadow: 0 10px 30px color-mix(in srgb, #000 18%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .popover-menu button {
+    width: 100%;
+    justify-content: flex-start;
+    padding: 6px 8px;
+    font-size: 12.5px;
+    border-radius: 6px;
+  }
+  .popover-sep { height: 1px; background: var(--line); margin: 4px 2px; }
+  .popover-label { padding: 4px 8px 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  .popover-row { padding: 4px 6px; display: grid; gap: 5px; }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    background: color-mix(in srgb, #000 38%, transparent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal-card {
+    width: min(560px, 100%);
+    max-height: min(640px, 92vh);
+    display: flex;
+    flex-direction: column;
+    border-radius: 14px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    box-shadow: 0 20px 50px color-mix(in srgb, #000 28%, transparent);
+    overflow: hidden;
+  }
+  .modal-hdr {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .modal-hdr h2 { margin: 0; font-size: 14px; font-weight: 600; flex: 1 1 auto; }
+  .modal-body { padding: 14px; overflow-y: auto; display: grid; gap: 11px; }
+  .modal-ftr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--line);
+    background: var(--surface);
+  }
+  .sched-list { display: grid; gap: 6px; }
+  .sched-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .sched-item-main { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .dur-presets { display: flex; flex-wrap: wrap; gap: 5px; }
+  .dur-presets button { padding: 3px 8px; font-size: 12px; border: 1px solid var(--line); }
+  .dur-presets button[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent) 16%, var(--bg));
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    color: var(--ink);
+    font-weight: 550;
+  }
+  @media (max-width: 560px) {
+    .opt-grid-2, .opt-grid-3 { grid-template-columns: 1fr; }
+    .pane-header { padding: 0 8px; gap: 5px; }
+  }
+  .week-nav button, #nav-today, .week-month { white-space: nowrap; }
+  @media (max-width: 430px) {
+    #nav-prev-page, #nav-next-page { display: none; }
+    .pane-week .pane-header { padding: 0 6px; gap: 4px; }
+    .pane-week .segmented button { padding: 3px 6.5px; font-size: 11.5px; }
+    .week-month { font-size: 12px; }
   }
 </style>
 <body>
-  <form id="create-form">
-    <div class="create-bar">
-      <input id="new-title" name="title" aria-label="待办内容" required maxlength="200" placeholder="接下来要做什么？">
-      <button id="toggle-options" class="ghost-toggle" type="button" aria-expanded="false" aria-controls="create-options">更多选项</button>
-      <button class="primary" type="submit">添加</button>
-    </div>
-    <div id="create-options" hidden>
-      <div class="row-3">
-        <div class="field"><label for="new-due">截止日期</label><input id="new-due" name="due" type="date"></div>
-        <div class="field"><label for="new-time">时间</label><input id="new-time" name="time" type="time"></div>
-        <div class="field"><label for="new-priority">优先级</label><select id="new-priority" name="priority"><option value="none">无</option><option value="low">低优先级</option><option value="medium">中优先级</option><option value="high">高优先级</option></select></div>
-      </div>
-      <div class="row">
-        <div class="field"><label for="new-group">分组</label><input id="new-group" name="group" maxlength="40" placeholder="例如：工作、生活"></div>
-        <div class="field"><label for="new-reminder">提醒时间</label><input id="new-reminder" name="reminderAt" type="datetime-local"></div>
-      </div>
-    </div>
-  </form>
+  <div id="shell" class="shell wide">
+    <section class="pane-list" aria-label="任务清单">
+      <header class="pane-header">
+        <div class="segmented" role="group" aria-label="类型切换">
+          <button type="button" data-kind="task" aria-pressed="true">待办</button>
+          <button type="button" data-kind="routine" aria-pressed="false">习惯</button>
+        </div>
+        <div class="spacer"></div>
+        <button id="btn-select-mode" class="icon-btn" type="button" title="批量选择" aria-label="批量选择"></button>
+        <button id="btn-layout-mode" class="icon-btn" type="button" title="切换并排/上下布局" aria-label="切换布局"></button>
+        <button id="btn-toggle-week" class="icon-btn" type="button" title="隐藏或显示周规划栏" aria-label="切换周规划栏"></button>
+      </header>
 
-  <div class="toolbar-meta">
-    <nav class="filters" aria-label="待办筛选">
-      <button type="button" data-filter="all" aria-pressed="true">未完成</button>
-      <button type="button" data-filter="today" aria-pressed="false">今天</button>
-      <button type="button" data-filter="week" aria-pressed="false">本周</button>
-      <button type="button" data-filter="overdue" aria-pressed="false">逾期</button>
-      <button type="button" data-filter="done" aria-pressed="false">已完成</button>
-    </nav>
-    <p id="status" role="status">正在读取待办…</p>
+      <form id="create-form" class="capture-wrap">
+        <div class="capture-row">
+          <input id="new-title" name="title" type="text" aria-label="待办内容" required maxlength="200" placeholder="接下来要做什么？按 Enter 创建">
+          <button id="toggle-options" class="outline" type="button" aria-expanded="false" aria-controls="create-options">选项</button>
+          <button class="primary" type="submit">添加</button>
+        </div>
+        <div id="create-options" class="capture-options" hidden>
+          <div class="opt-grid-3">
+            <div class="field"><label for="new-group">分组</label><input id="new-group" name="group" type="text" list="group-suggestions" maxlength="40" placeholder="如：工作、健康"></div>
+            <div class="field"><label for="new-priority">优先级</label><select id="new-priority" name="priority"><option value="none">无</option><option value="low">低优先级</option><option value="medium">中优先级</option><option value="high">高优先级</option></select></div>
+            <div class="field"><label for="new-duration">预计时长(分)</label><input id="new-duration" name="duration" type="number" min="5" max="720" step="5" placeholder="30"></div>
+          </div>
+          <div class="opt-grid-3">
+            <div class="field"><label for="new-due">截止日期</label><input id="new-due" name="due" type="date"></div>
+            <div class="field"><label for="new-time">时间</label><input id="new-time" name="time" type="time"></div>
+            <div class="field"><label for="new-reminder">提醒时间</label><input id="new-reminder" name="reminderAt" type="datetime-local"></div>
+          </div>
+        </div>
+      </form>
+
+      <div class="filter-bar">
+        <div class="filter-top">
+          <nav class="filters" aria-label="待办筛选">
+            <button type="button" data-filter="all" aria-pressed="true">未完成</button>
+            <button type="button" data-filter="today" aria-pressed="false">今天</button>
+            <button type="button" data-filter="week" aria-pressed="false">本周</button>
+            <button type="button" data-filter="overdue" aria-pressed="false">逾期</button>
+            <button type="button" data-filter="done" aria-pressed="false">已完成</button>
+            <button type="button" data-filter="archived" aria-pressed="false">已归档</button>
+          </nav>
+          <p id="status" role="status">正在读取待办…</p>
+        </div>
+        <div class="filter-sub">
+          <input id="search-input" type="search" aria-label="搜索待办" placeholder="搜索标题、备注或分组…">
+          <select id="group-filter" aria-label="按分组筛选"><option value="">全部分组</option></select>
+        </div>
+      </div>
+
+      <div id="bulk-bar" class="bulk-bar" hidden>
+        <span id="bulk-count">已选 0 项</span>
+        <button id="bulk-done" class="outline" type="button">完成</button>
+        <button id="bulk-archive" class="outline" type="button">归档</button>
+        <button id="bulk-queue" class="outline" type="button">排入目标日</button>
+        <button id="bulk-delete" class="outline danger" type="button">删除</button>
+        <div class="spacer"></div>
+        <button id="bulk-exit" type="button">退出</button>
+      </div>
+
+      <div class="list-scroll">
+        <ul id="items" aria-label="待办列表"></ul>
+        <p id="empty" hidden></p>
+      </div>
+      <div id="v-splitter" class="v-splitter" role="separator" aria-orientation="vertical" aria-label="调整列表宽度"></div>
+    </section>
+
+    <div id="h-handle" class="h-handle" role="separator" aria-orientation="horizontal" aria-label="拖拽调整日程规划区高度">
+      <div class="h-handle-pill"></div>
+    </div>
+
+    <section class="pane-week" aria-label="日程时间块规划器">
+      <header class="pane-header">
+        <span id="week-month" class="week-title"></span>
+        <div class="spacer"></div>
+        <div class="nav-group" role="group" aria-label="日期翻页">
+          <button id="nav-prev-page" type="button" title="向前翻页" aria-label="向前翻页"></button>
+          <button id="nav-prev-day" type="button" title="前一天" aria-label="前一天"></button>
+          <button id="nav-today" class="today-btn" type="button">今天</button>
+          <button id="nav-next-day" type="button" title="后一天" aria-label="后一天"></button>
+          <button id="nav-next-page" type="button" title="向后翻页" aria-label="向后翻页"></button>
+        </div>
+        <div class="segmented" role="group" aria-label="视图模式">
+          <button type="button" data-week-mode="queue" aria-pressed="true">队列</button>
+          <button type="button" data-week-mode="calendar" aria-pressed="false">时间轴</button>
+        </div>
+        <button id="btn-week-options" class="icon-btn outline" type="button" title="规划器视图选项" aria-label="视图选项"></button>
+      </header>
+      <div id="week-body" class="week-body"></div>
+    </section>
   </div>
 
-  <section id="editor" hidden aria-labelledby="editor-title">
-    <h2 id="editor-title">编辑待办</h2>
-    <form id="edit-form">
-      <div class="field"><label for="edit-title">标题</label><input id="edit-title" name="title" required maxlength="200"></div>
-      <div class="row" style="margin-top:8px">
-        <div class="field"><label for="edit-due">截止日期</label><input id="edit-due" name="due" type="date"></div>
-        <div class="field"><label for="edit-time">时间</label><input id="edit-time" name="time" type="time"></div>
-      </div>
-      <div class="row-3" style="margin-top:8px">
-        <div class="field"><label for="edit-priority">优先级</label><select id="edit-priority" name="priority"><option value="none">无</option><option value="low">低优先级</option><option value="medium">中优先级</option><option value="high">高优先级</option></select></div>
-        <div class="field"><label for="edit-group">分组</label><input id="edit-group" name="group" maxlength="40"></div>
-        <div class="field"><label for="edit-reminder">提醒时间</label><input id="edit-reminder" name="reminderAt" type="datetime-local"></div>
-      </div>
-      <div class="field" style="margin-top:8px"><label for="edit-notes">备注</label><textarea id="edit-notes" name="notes" maxlength="2000" placeholder="补充说明（可选）"></textarea></div>
-      <div class="editor-actions"><button id="cancel-edit" type="button">取消</button><button class="primary" type="submit">保存</button></div>
-    </form>
-  </section>
+  <datalist id="group-suggestions"></datalist>
+  <div id="popover-layer" class="popover-menu" hidden></div>
 
-  <ul id="items" aria-label="待办列表"></ul>
-  <p id="empty" hidden></p>
-  <button type="button" id="more" hidden>加载更多</button>
+  <div id="detail-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="detail-heading">
+      <div class="modal-hdr">
+        <h2 id="detail-heading">待办详情</h2>
+        <div class="segmented" role="tablist">
+          <button type="button" data-detail-tab="info" aria-pressed="true">详情</button>
+          <button type="button" data-detail-tab="schedule" aria-pressed="false">排期</button>
+        </div>
+        <button id="detail-close" class="icon-btn" type="button" aria-label="关闭"></button>
+      </div>
+      <div id="detail-body" class="modal-body">
+        <form id="detail-form" style="display:grid;gap:10px">
+          <div class="field"><label for="edit-title">标题</label><input id="edit-title" type="text" required maxlength="200"></div>
+          <div class="opt-grid-3">
+            <div class="field"><label for="edit-kind">类型</label><select id="edit-kind"><option value="task">待办</option><option value="routine">习惯</option></select></div>
+            <div class="field"><label for="edit-group">分组</label><input id="edit-group" type="text" list="group-suggestions" maxlength="40" placeholder="收件箱"></div>
+            <div class="field"><label for="edit-priority">优先级</label><select id="edit-priority"><option value="none">无</option><option value="low">低优先级</option><option value="medium">中优先级</option><option value="high">高优先级</option></select></div>
+          </div>
+          <div class="opt-grid-3">
+            <div class="field"><label for="edit-due">截止日期</label><input id="edit-due" type="date"></div>
+            <div class="field"><label for="edit-time">截止时间</label><input id="edit-time" type="time"></div>
+            <div class="field"><label for="edit-duration">默认时长(分)</label><input id="edit-duration" type="number" min="0" max="720" step="5"></div>
+          </div>
+          <div class="field"><label for="edit-reminder">单独提醒时间</label><input id="edit-reminder" type="datetime-local"></div>
+          <div class="field"><label for="edit-notes">备注</label><textarea id="edit-notes" maxlength="2000" placeholder="补充说明、步骤或链接…"></textarea></div>
+        </form>
+        <div id="detail-schedule-panel" hidden style="display:grid;gap:10px">
+          <form id="add-entry-form" class="capture-options">
+            <div class="opt-grid-3">
+              <div class="field"><label for="entry-date">排期日期</label><input id="entry-date" type="date" required></div>
+              <div class="field"><label for="entry-start">开始时间(可选)</label><input id="entry-start" type="time"></div>
+              <div class="field"><label for="entry-dur">时长(分钟)</label><input id="entry-dur" type="number" min="5" max="720" step="5" value="30"></div>
+            </div>
+            <div style="display:flex;justify-content:flex-end">
+              <button class="primary" type="submit">添加到日程规划</button>
+            </div>
+          </form>
+          <div id="detail-entries-list" class="sched-list"></div>
+        </div>
+      </div>
+      <div class="modal-ftr">
+        <div style="display:flex;gap:6px">
+          <button id="detail-archive" class="outline" type="button">归档</button>
+          <button id="detail-delete" class="outline danger" type="button">删除</button>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button id="detail-cancel" class="outline" type="button">取消</button>
+          <button id="detail-save" class="primary" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="time-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" style="width:min(380px,100%)" role="dialog" aria-modal="true" aria-labelledby="time-modal-heading">
+      <div class="modal-hdr">
+        <h2 id="time-modal-heading">设置排期时间与时长</h2>
+        <button id="time-close" class="icon-btn" type="button" aria-label="关闭"></button>
+      </div>
+      <form id="time-form" class="modal-body">
+        <div class="opt-grid-2">
+          <div class="field"><label for="tm-date">日期</label><input id="tm-date" type="date" required></div>
+          <div class="field"><label for="tm-start">开始时间(留空为不限时)</label><input id="tm-start" type="time"></div>
+        </div>
+        <div class="field">
+          <label for="tm-dur">时长(分钟)</label>
+          <input id="tm-dur" type="number" min="5" max="720" step="5" value="30">
+        </div>
+        <div id="tm-presets" class="dur-presets"></div>
+        <div style="display:flex;justify-content:space-between;padding-top:4px">
+          <button id="tm-clear-time" class="outline" type="button">清除时刻</button>
+          <div style="display:flex;gap:6px">
+            <button id="tm-cancel" class="outline" type="button">取消</button>
+            <button class="primary" type="submit">保存</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
 
 <script>
   const CHANNEL = "xtwork:plugin-view";
-  const PRIORITY_LABELS = { high: "高优先级", medium: "中优先级", low: "低优先级" };
+  const HOUR_HEIGHT = 52;
+  const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  const GROUP_COLORS = [
+    "#10b981",
+    "#3b82f6",
+    "#6366f1",
+    "#ec4899",
+    "#f59e0b",
+    "#14b8a6",
+    "#f97316",
+    "#06b6d4",
+  ];
+  const DURATION_PRESETS = [15, 20, 30, 45, 60, 90, 120];
+  const ICONS = {
+    check: '<svg class="ico" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>',
+    circleCheck: '<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>',
+    circle: '<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>',
+    archive: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>',
+    restore: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/></svg>',
+    queuePlus: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/></svg>',
+    calendar: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>',
+    expand: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>',
+    more: '<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>',
+    plus: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg>',
+    arrowRight: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>',
+    chevLeft: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>',
+    chevRight: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
+    chevsLeft: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg>',
+    chevsRight: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m6 17 5-5-5-5"/><path d="m13 17 5-5-5-5"/></svg>',
+    close: '<svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
+    inbox: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>',
+    select: '<svg class="ico" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 12 2 2 4-4"/></svg>',
+    panelRight: '<svg class="ico" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>',
+    layoutSplit: '<svg class="ico" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/></svg>',
+    quote: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 7v6"/><path d="M9 10h6"/></svg>',
+    navigator: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2 19 21l-7-4-7 4 7-19z"/></svg>',
+    trash: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>',
+  };
 
-  const form = document.querySelector("#create-form");
-  const field = document.querySelector("#new-title");
+  const shell = document.querySelector("#shell");
+  const createForm = document.querySelector("#create-form");
+  const newTitle = document.querySelector("#new-title");
   const toggleOptionsBtn = document.querySelector("#toggle-options");
   const createOptions = document.querySelector("#create-options");
+  const newGroup = document.querySelector("#new-group");
+  const newPriority = document.querySelector("#new-priority");
+  const newDuration = document.querySelector("#new-duration");
   const newDue = document.querySelector("#new-due");
   const newTime = document.querySelector("#new-time");
-  const newPriority = document.querySelector("#new-priority");
-  const newGroup = document.querySelector("#new-group");
   const newReminder = document.querySelector("#new-reminder");
-  const status = document.querySelector("#status");
-  const items = document.querySelector("#items");
-  const empty = document.querySelector("#empty");
-  const more = document.querySelector("#more");
-  const editor = document.querySelector("#editor");
-  const editForm = document.querySelector("#edit-form");
-  const editTitle = document.querySelector("#edit-title");
-  const editDue = document.querySelector("#edit-due");
-  const editTime = document.querySelector("#edit-time");
-  const editPriority = document.querySelector("#edit-priority");
-  const editGroup = document.querySelector("#edit-group");
-  const editReminder = document.querySelector("#edit-reminder");
-  const editNotes = document.querySelector("#edit-notes");
+  const searchInput = document.querySelector("#search-input");
+  const groupFilter = document.querySelector("#group-filter");
+  const statusEl = document.querySelector("#status");
+  const itemsEl = document.querySelector("#items");
+  const emptyEl = document.querySelector("#empty");
+  const bulkBar = document.querySelector("#bulk-bar");
+  const bulkCount = document.querySelector("#bulk-count");
+  const weekMonthEl = document.querySelector("#week-month");
+  const weekBodyEl = document.querySelector("#week-body");
+  const popoverLayer = document.querySelector("#popover-layer");
+  const groupSuggestions = document.querySelector("#group-suggestions");
+  const detailModal = document.querySelector("#detail-modal");
+  const detailForm = document.querySelector("#detail-form");
+  const detailSchedulePanel = document.querySelector("#detail-schedule-panel");
+  const detailEntriesList = document.querySelector("#detail-entries-list");
+  const detailDeleteBtn = document.querySelector("#detail-delete");
+  const detailArchiveBtn = document.querySelector("#detail-archive");
+  const timeModal = document.querySelector("#time-modal");
+  const timeForm = document.querySelector("#time-form");
 
-  let nextOffset = null;
-  let totalCount = 0;
-  let nextId = 0;
-  let activeFilter = "all";
-  let editingId = null;
-  let deleteId = null;
-  let busy = false;
-  let pendingRefresh = false;
-  let loadedItems = [];
-  const pending = new Map();
+  document.querySelector("#btn-select-mode").innerHTML = ICONS.select;
+  document.querySelector("#btn-layout-mode").innerHTML = ICONS.layoutSplit;
+  document.querySelector("#btn-toggle-week").innerHTML = ICONS.panelRight;
+  document.querySelector("#nav-prev-page").innerHTML = ICONS.chevsLeft;
+  document.querySelector("#nav-prev-day").innerHTML = ICONS.chevLeft;
+  document.querySelector("#nav-next-day").innerHTML = ICONS.chevRight;
+  document.querySelector("#nav-next-page").innerHTML = ICONS.chevsRight;
+  document.querySelector("#btn-week-options").innerHTML = ICONS.more;
+  document.querySelector("#detail-close").innerHTML = ICONS.close;
+  document.querySelector("#time-close").innerHTML = ICONS.close;
+
+  const state = {
+    today: localDateKey(new Date()),
+    anchorDate: localDateKey(new Date()),
+    markedDate: localDateKey(new Date()),
+    items: [],
+    entries: [],
+    groups: [],
+    leaderTaskByTodoId: new Map(),
+    preferences: {
+      weekViewMode: "queue",
+      dayCount: 2,
+      cardStyle: "modern",
+      showProgress: true,
+      defaultTaskDuration: 30,
+      defaultRoutineDuration: 30,
+      remindersEnabled: true,
+      reminderLeadMinutes: 10,
+      listWidth: 390,
+      weekHidden: false,
+      layoutMode: "auto",
+    },
+    activeKind: "task",
+    activeFilter: "all",
+    searchQuery: "",
+    selectedGroup: "",
+    selectMode: false,
+    selectedIds: new Set(),
+    inlineEditId: null,
+    detailTaskId: null,
+    detailTab: "info",
+    detailDeleteArmed: false,
+    timeEntryId: null,
+    stackedHeightPct: 38,
+    weekCollapsed: false,
+    lastNarrowBucket: "",
+    dragPayload: null,
+    calScrolledOnce: false,
+    busy: false,
+    pendingRefresh: false,
+  };
+
+  let nextRpcId = 0;
+  const pendingRpc = new Map();
+
+  function localDateKey(date) {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  }
+
+  function parseDateKey(str) {
+    const [y, m, d] = str.split("-").map(Number);
+    return new Date(y, m - 1, d);
+  }
+
+  function addDays(str, delta) {
+    const date = parseDateKey(str);
+    date.setDate(date.getDate() + delta);
+    return localDateKey(date);
+  }
+
+  function formatMonthLabel(str) {
+    const date = parseDateKey(str);
+    if (window.innerWidth < 430) {
+      return `${date.getMonth() + 1}月`;
+    }
+    return `${date.getFullYear()}年${date.getMonth() + 1}月`;
+  }
+
+  function formatDurationLabel(mins) {
+    if (!mins) return "";
+    if (mins < 60) return `${mins}分钟`;
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m ? `${h}小时${m}分` : `${h}小时`;
+  }
+
+  function formatEntryTiming(entry) {
+    const parts = [];
+    if (entry.startTime) parts.push(entry.startTime);
+    if (entry.duration) parts.push(formatDurationLabel(entry.duration));
+    return parts.join(" · ");
+  }
+
+  function toDateTimeLocal(iso) {
+    if (!iso) return "";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function toLocalIsoWithOffset(localValue) {
+    if (!localValue) return "";
+    const date = new Date(localValue);
+    if (Number.isNaN(date.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    const offsetMin = -date.getTimezoneOffset();
+    const sign = offsetMin >= 0 ? "+" : "-";
+    const abs = Math.abs(offsetMin);
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:00${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  }
+
+  function groupColor(name) {
+    if (!name) return "";
+    let hash = 0;
+    for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)) % 997;
+    return GROUP_COLORS[Math.abs(hash) % GROUP_COLORS.length];
+  }
+
+  function groupMonogram(name) {
+    const chars = Array.from(String(name || "").trim());
+    if (!chars.length) return "";
+    if (/^[a-z0-9]/i.test(chars[0])) {
+      return chars.slice(0, 2).join("").toUpperCase();
+    }
+    return chars[0];
+  }
+
+  function minutesFromTime(hhmm) {
+    const [h, m] = hhmm.split(":").map(Number);
+    return h * 60 + m;
+  }
+
+  function timeFromMinutes(mins) {
+    const clamped = Math.max(0, Math.min(23 * 60 + 45, mins));
+    const h = Math.floor(clamped / 60);
+    const m = clamped % 60;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
 
   function applyHostTokens(theme, tokens) {
     if (theme === "dark" || theme === "light") {
@@ -202,203 +1137,1493 @@
   }
 
   function call(method, input) {
-    const id = ++nextId;
+    const id = ++nextRpcId;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      pendingRpc.set(id, { resolve, reject });
       parent.postMessage({ channel: CHANNEL, id, type: "call", method, input: input || {} }, "*");
     });
   }
 
-  function setStatus(message, error = false) {
-    status.textContent = message;
-    status.classList.toggle("error", error);
+  function quoteTaskToChat(task) {
+    const id = ++nextRpcId;
+    const req = new Promise((resolve, reject) => {
+      pendingRpc.set(id, { resolve, reject });
+      parent.postMessage(
+        {
+          channel: CHANNEL,
+          id,
+          type: "insertContext",
+          kind: "todo-item",
+          itemId: task.id,
+          label: task.title,
+        },
+        "*",
+      );
+    });
+    void req
+      .then(() => {
+        setStatus("已引用到当前对话");
+      })
+      .catch((error) => {
+        setStatus(error instanceof Error ? error.message : "引用失败", true);
+      });
   }
 
-  async function perform(action) {
-    if (busy) return;
-    busy = true;
-    document.querySelectorAll("button, input, textarea, select").forEach((element) => { element.disabled = true; });
-    try { await action(); }
-    catch (error) { setStatus(error instanceof Error ? error.message : "操作失败", true); }
-    finally {
-      busy = false;
-      document.querySelectorAll("button, input, textarea, select").forEach((element) => { element.disabled = false; });
-      if (pendingRefresh) {
-        pendingRefresh = false;
-        void perform(() => load());
+  function assignTaskToNavigator(task) {
+    const id = ++nextRpcId;
+    const tags = task.group ? ["todo", task.group] : ["todo"];
+    const req = new Promise((resolve, reject) => {
+      pendingRpc.set(id, { resolve, reject });
+      parent.postMessage(
+        {
+          channel: CHANNEL,
+          id,
+          type: "assignTask",
+          todoItemId: task.id,
+          title: task.title,
+          description: task.notes || "",
+          tags,
+        },
+        "*",
+      );
+    });
+    void req
+      .then(() => {
+        setStatus("已打开领航员派发窗口");
+      })
+      .catch((error) => {
+        setStatus(error instanceof Error ? error.message : "派发失败", true);
+      });
+  }
+
+  function leaderTaskRank(status) {
+    if (status === "blocked") return 4;
+    if (status === "in_progress") return 3;
+    if (status === "queued") return 2;
+    if (status === "done") return 1;
+    return 0;
+  }
+
+  function leaderTaskStatusLabel(status) {
+    if (status === "blocked") return "待确认";
+    if (status === "in_progress") return "执行中";
+    if (status === "queued") return "排队中";
+    if (status === "done") return "已完成";
+    return "";
+  }
+
+  async function loadLeaderTaskStatuses() {
+    const id = ++nextRpcId;
+    let timer;
+    try {
+      const value = await new Promise((resolve) => {
+        pendingRpc.set(id, {
+          resolve: (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+          reject: () => {
+            clearTimeout(timer);
+            resolve(null);
+          },
+        });
+        timer = setTimeout(() => {
+          pendingRpc.delete(id);
+          resolve(null);
+        }, 1200);
+        parent.postMessage({ channel: CHANNEL, id, type: "listLeaderTasks" }, "*");
+      });
+      const next = new Map();
+      const tasks = Array.isArray(value?.tasks) ? value.tasks : [];
+      for (const task of tasks) {
+        if (!task || typeof task.todoItemId !== "string" || !task.todoItemId) continue;
+        if (task.status === "cancelled") continue;
+        const prev = next.get(task.todoItemId);
+        const rank = leaderTaskRank(task.status);
+        const prevRank = prev ? leaderTaskRank(prev.status) : -1;
+        if (!prev || rank > prevRank || (rank === prevRank && (task.updatedAt || 0) > (prev.updatedAt || 0))) {
+          next.set(task.todoItemId, task);
+        }
       }
+      state.leaderTaskByTodoId = next;
+    } catch {
+      clearTimeout(timer);
     }
   }
 
-  function formatDue(item) {
-    if (!item.due) return "";
-    return [item.due, item.time].filter(Boolean).join(" ");
+  function hasActiveInlineEditor() {
+    if (state.inlineEditId !== null) return true;
+    return !popoverLayer.hidden && popoverLayer.querySelector("input, textarea") !== null;
   }
 
-  function formatReminder(iso) {
-    if (!iso) return "";
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return iso;
-    const pad = (n) => String(n).padStart(2, "0");
-    return `提醒 ${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  function flushPendingRefresh() {
+    if (!state.pendingRefresh || state.busy || hasActiveInlineEditor()) return;
+    state.pendingRefresh = false;
+    void runAction(() => loadSnapshot());
   }
 
-  function toDateTimeLocal(iso) {
-    if (!iso) return "";
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return "";
-    const pad = (n) => String(n).padStart(2, "0");
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  function setStatus(text, isError = false) {
+    statusEl.textContent = text;
+    statusEl.classList.toggle("error", isError);
   }
 
-  function toLocalIsoWithOffset(localValue) {
-    if (!localValue) return "";
-    const date = new Date(localValue);
-    if (Number.isNaN(date.getTime())) return "";
-    const pad = (n) => String(n).padStart(2, "0");
-    const offsetMin = -date.getTimezoneOffset();
-    const sign = offsetMin >= 0 ? "+" : "-";
-    const abs = Math.abs(offsetMin);
-    const hh = pad(Math.floor(abs / 60));
-    const mm = pad(abs % 60);
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:00${sign}${hh}:${mm}`;
+  let actionChain = Promise.resolve();
+  let activeActions = 0;
+
+  function runAction(fn) {
+    activeActions += 1;
+    state.busy = true;
+    const next = actionChain
+      .then(() => fn())
+      .catch((error) => {
+        setStatus(error instanceof Error ? error.message : "操作失败", true);
+      })
+      .finally(() => {
+        activeActions -= 1;
+        if (activeActions === 0) {
+          state.busy = false;
+          if (state.pendingRefresh && !hasActiveInlineEditor()) {
+            state.pendingRefresh = false;
+            void runAction(() => loadSnapshot());
+          }
+        }
+      });
+    actionChain = next;
+    return next;
   }
 
-  function render() {
-    items.replaceChildren(...loadedItems.map((item) => {
-      const row = document.createElement("li");
-      if (item.done) row.classList.add("done");
-      const check = document.createElement("button");
-      check.className = `check${item.done ? " done" : ""}`;
-      check.type = "button";
-      check.setAttribute("aria-label", item.done ? "重新打开" : "标记完成");
-      check.addEventListener("click", () => perform(async () => { await call("complete", { id: item.id, done: !item.done }); await load(); }));
-      const content = document.createElement("div");
-      content.className = "content";
-      const title = document.createElement("div");
-      title.className = "title";
-      title.textContent = item.title;
-      content.append(title);
+  function closePopover() {
+    popoverLayer.hidden = true;
+    popoverLayer.replaceChildren();
+    flushPendingRefresh();
+  }
+
+  function openPopoverAt(x, y, buildContent) {
+    popoverLayer.replaceChildren();
+    buildContent(popoverLayer);
+    popoverLayer.hidden = false;
+    const rect = popoverLayer.getBoundingClientRect();
+    const left = Math.max(8, Math.min(window.innerWidth - rect.width - 8, x));
+    const top = Math.max(8, Math.min(window.innerHeight - rect.height - 8, y));
+    popoverLayer.style.left = `${left}px`;
+    popoverLayer.style.top = `${top}px`;
+  }
+
+  function openPopoverBelow(element, buildContent) {
+    const rect = element.getBoundingClientRect();
+    openPopoverAt(rect.left, rect.bottom + 4, buildContent);
+  }
+
+  function updateLayoutClasses() {
+    const mode = state.preferences.layoutMode || "auto";
+    const isWide = mode === "split" ? true : mode === "stacked" ? false : window.innerWidth >= 760;
+    shell.classList.toggle("wide", isWide);
+    shell.classList.toggle("stacked", !isWide);
+    shell.classList.toggle("week-hidden", Boolean(state.preferences.weekHidden));
+    shell.classList.toggle("week-collapsed", !isWide && state.weekCollapsed);
+    shell.style.setProperty("--list-w", `${state.preferences.listWidth || 390}px`);
+    shell.style.setProperty("--stacked-h", `${state.stackedHeightPct}%`);
+    document.querySelector("#btn-select-mode").classList.toggle("active", state.selectMode);
+  }
+
+  function filteredTasks() {
+    const today = state.today;
+    const weekEnd = addDays(today, 6);
+    const q = state.searchQuery.trim().toLowerCase();
+    return state.items.filter((item) => {
+      if ((item.kind || "task") !== state.activeKind) return false;
+      if (state.selectedGroup && item.group !== state.selectedGroup) return false;
+      if (q) {
+        const hay = `${item.title} ${item.notes || ""} ${item.group || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (state.activeFilter === "archived") return Boolean(item.archived);
+      if (item.archived) return false;
+      if (state.activeFilter === "done") return Boolean(item.done);
+      if (item.done) return false;
+      if (state.activeFilter === "all") return true;
+      if (state.activeFilter === "today") {
+        if (item.due === today) return true;
+        return state.entries.some((entry) => entry.taskId === item.id && entry.date === today);
+      }
+      if (state.activeFilter === "week") {
+        if (item.due && item.due >= today && item.due <= weekEnd) return true;
+        return state.entries.some((entry) => entry.taskId === item.id && entry.date >= today && entry.date <= weekEnd);
+      }
+      if (state.activeFilter === "overdue") {
+        return Boolean(item.due && item.due < today);
+      }
+      return true;
+    });
+  }
+
+  function progressForTask(taskId) {
+    const list = state.entries.filter((entry) => entry.taskId === taskId);
+    if (!list.length) return null;
+    const done = list.filter((entry) => entry.status === "done").length;
+    return { done, total: list.length };
+  }
+
+  function entriesForDate(dateStr, taskMap) {
+    const explicit = state.entries.filter((entry) => entry.date === dateStr && taskMap.has(entry.taskId));
+    const explicitTaskIds = new Set(explicit.map((entry) => entry.taskId));
+    const derived = [];
+    for (const item of state.items) {
+      if (item.archived || item.due !== dateStr || explicitTaskIds.has(item.id)) continue;
+      derived.push({
+        id: `due:${item.id}`,
+        taskId: item.id,
+        date: dateStr,
+        startTime: item.time || "",
+        duration: item.duration || (item.kind === "routine" ? state.preferences.defaultRoutineDuration : state.preferences.defaultTaskDuration),
+        status: item.done ? "done" : "open",
+        derived: true,
+      });
+    }
+    return [...explicit, ...derived].sort((a, b) => {
+      const at = a.startTime ? 0 : 1;
+      const bt = b.startTime ? 0 : 1;
+      if (at !== bt) return at - bt;
+      if (a.startTime && b.startTime && a.startTime !== b.startTime) {
+        return a.startTime.localeCompare(b.startTime);
+      }
+      return (a.order ?? 9999) - (b.order ?? 9999);
+    });
+  }
+
+  function renderGroupControls() {
+    groupSuggestions.replaceChildren(
+      ...state.groups.map((g) => {
+        const opt = document.createElement("option");
+        opt.value = g;
+        return opt;
+      }),
+    );
+    const prev = state.selectedGroup;
+    groupFilter.replaceChildren();
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = "全部分组";
+    groupFilter.append(allOpt);
+    for (const g of state.groups) {
+      const opt = document.createElement("option");
+      opt.value = g;
+      opt.textContent = g;
+      groupFilter.append(opt);
+    }
+    groupFilter.value = state.groups.includes(prev) ? prev : "";
+    if (groupFilter.value !== prev) state.selectedGroup = "";
+  }
+
+  function openGroupPicker(task, anchor) {
+    openPopoverBelow(anchor, (menu) => {
+      const label = document.createElement("div");
+      label.className = "popover-label";
+      label.textContent = "选择分组";
+      menu.append(label);
+      const inboxBtn = document.createElement("button");
+      inboxBtn.type = "button";
+      inboxBtn.innerHTML = `${ICONS.inbox}<span>收件箱</span>`;
+      inboxBtn.addEventListener("click", () => {
+        closePopover();
+        void runAction(async () => {
+          await call("update", { id: task.id, group: "" });
+          await loadSnapshot();
+        });
+      });
+      menu.append(inboxBtn);
+      for (const g of state.groups) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const color = groupColor(g);
+        const badge = document.createElement("span");
+        badge.className = "group-badge";
+        badge.textContent = groupMonogram(g);
+        badge.style.setProperty("--chip-fg", color);
+        badge.style.setProperty("--chip-bg", `color-mix(in srgb, ${color} 16%, transparent)`);
+        const span = document.createElement("span");
+        span.textContent = g;
+        btn.append(badge, span);
+        btn.addEventListener("click", () => {
+          closePopover();
+          void runAction(async () => {
+            await call("update", { id: task.id, group: g });
+            await loadSnapshot();
+          });
+        });
+        menu.append(btn);
+      }
+      const sep = document.createElement("div");
+      sep.className = "popover-sep";
+      menu.append(sep);
+      const row = document.createElement("form");
+      row.className = "popover-row";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.maxLength = 40;
+      input.placeholder = "新建分组名称…";
+      row.append(input);
+      row.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const name = input.value.trim();
+        if (!name) return;
+        closePopover();
+        void runAction(async () => {
+          await call("update", { id: task.id, group: name });
+          await loadSnapshot();
+        });
+      });
+      menu.append(row);
+      setTimeout(() => input.focus(), 0);
+    });
+  }
+
+  function openTaskContextMenu(task, x, y) {
+    openPopoverAt(x, y, (menu) => {
+      const addItem = (text, fn, cls = "") => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        if (cls) btn.className = cls;
+        btn.textContent = text;
+        btn.addEventListener("click", () => {
+          closePopover();
+          void fn();
+        });
+        menu.append(btn);
+      };
+      addItem("引用到当前对话", async () => {
+        quoteTaskToChat(task);
+      });
+      if (!task.done && !task.archived) {
+        addItem("派给领航员后台执行", async () => {
+          assignTaskToNavigator(task);
+        });
+      }
+      addItem(task.done ? "重新打开" : "标记为已完成", () =>
+        runAction(async () => {
+          await call("complete", { id: task.id, done: !task.done });
+          await loadSnapshot();
+        }),
+      );
+      addItem(task.archived ? "从归档恢复" : "归档", () =>
+        runAction(async () => {
+          await call("archive", { id: task.id, archived: !task.archived });
+          await loadSnapshot();
+        }),
+      );
+      addItem(task.kind === "routine" ? "转为普通待办" : "转为日常习惯", () =>
+        runAction(async () => {
+          await call("update", { id: task.id, kind: task.kind === "routine" ? "task" : "routine" });
+          await loadSnapshot();
+        }),
+      );
+      const sep1 = document.createElement("div");
+      sep1.className = "popover-sep";
+      menu.append(sep1);
+      addItem("排入今天", () =>
+        runAction(async () => {
+          await call("entryCreate", { taskId: task.id, date: state.today });
+          await loadSnapshot();
+        }),
+      );
+      addItem("排入明天", () =>
+        runAction(async () => {
+          await call("entryCreate", { taskId: task.id, date: addDays(state.today, 1) });
+          await loadSnapshot();
+        }),
+      );
+      addItem("打开详情与排期…", async () => openDetailModal(task.id, "info"));
+      const sep2 = document.createElement("div");
+      sep2.className = "popover-sep";
+      menu.append(sep2);
+      addItem(
+        "删除",
+        () =>
+          runAction(async () => {
+            await call("delete", { id: task.id });
+            await loadSnapshot();
+          }),
+        "danger",
+      );
+    });
+  }
+
+  function renderTaskList() {
+    const visible = filteredTasks();
+    bulkBar.hidden = !state.selectMode;
+    bulkCount.textContent = `已选 ${state.selectedIds.size} 项`;
+    newTitle.placeholder =
+      state.activeKind === "routine"
+        ? "添加习惯（例如：晨跑、英语练习），按 Enter 创建"
+        : "接下来要做什么？按 Enter 创建";
+
+    itemsEl.replaceChildren(
+      ...visible.map((item) => {
+        const li = document.createElement("li");
+        li.className = `task-row${item.done ? " done" : ""}${state.selectedIds.has(item.id) ? " selected" : ""}`;
+        li.draggable = state.inlineEditId !== item.id;
+        li.dataset.taskId = item.id;
+
+        li.addEventListener("dragstart", (event) => {
+          state.dragPayload = { type: "task", taskId: item.id };
+          li.classList.add("dragging");
+          event.dataTransfer?.setData("text/plain", item.id);
+        });
+        li.addEventListener("dragend", () => {
+          li.classList.remove("dragging");
+          state.dragPayload = null;
+          document.querySelectorAll(".drop-over").forEach((el) => el.classList.remove("drop-over"));
+        });
+        li.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          openTaskContextMenu(item, event.clientX, event.clientY);
+        });
+
+        const head = document.createElement("div");
+        head.className = "task-head";
+        if (item.priority && item.priority !== "none") {
+          const dot = document.createElement("span");
+          dot.className = `prio-dot prio-${item.priority}`;
+          dot.title = item.priority === "high" ? "高优先级" : item.priority === "medium" ? "中优先级" : "低优先级";
+          head.append(dot);
+        }
+
+        if (state.inlineEditId === item.id) {
+          const input = document.createElement("input");
+          input.type = "text";
+          input.className = "inline-title-input";
+          input.value = item.title;
+          input.maxLength = 200;
+          let finished = false;
+          const commit = () => {
+            if (finished) return;
+            finished = true;
+            const nextTitle = input.value.trim();
+            state.inlineEditId = null;
+            if (nextTitle && nextTitle !== item.title) {
+              void runAction(async () => {
+                await call("update", { id: item.id, title: nextTitle });
+                await loadSnapshot();
+              });
+            } else {
+              renderTaskList();
+              flushPendingRefresh();
+            }
+          };
+          input.addEventListener("keydown", (event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              commit();
+            } else if (event.key === "Escape") {
+              event.stopPropagation();
+              finished = true;
+              state.inlineEditId = null;
+              renderTaskList();
+              flushPendingRefresh();
+            }
+          });
+          input.addEventListener("blur", commit);
+          head.append(input);
+          setTimeout(() => {
+            input.focus();
+            input.select();
+          }, 0);
+        } else {
+          const titleBtn = document.createElement("button");
+          titleBtn.type = "button";
+          titleBtn.className = "task-title-btn";
+          titleBtn.textContent = item.title;
+          titleBtn.title = "点击编辑标题";
+          titleBtn.addEventListener("click", () => {
+            if (state.selectMode) {
+              toggleSelectTask(item.id);
+              return;
+            }
+            state.inlineEditId = item.id;
+            renderTaskList();
+          });
+          head.append(titleBtn);
+        }
+        li.append(head);
+
+        if (item.notes) {
+          const notes = document.createElement("p");
+          notes.className = "task-notes-preview";
+          notes.textContent = item.notes;
+          li.append(notes);
+        }
+
+        const chips = document.createElement("div");
+        chips.className = "task-chips";
+
+        const groupBtn = document.createElement("button");
+        groupBtn.type = "button";
+        groupBtn.className = "group-chip";
+        groupBtn.title = "切换分组";
+        if (item.group) {
+          const color = groupColor(item.group);
+          const badge = document.createElement("span");
+          badge.className = "group-badge";
+          badge.textContent = groupMonogram(item.group);
+          badge.style.setProperty("--chip-fg", color);
+          badge.style.setProperty("--chip-bg", `color-mix(in srgb, ${color} 16%, transparent)`);
+          const label = document.createElement("span");
+          label.className = "group-name";
+          label.textContent = item.group;
+          groupBtn.append(badge, label);
+        } else {
+          groupBtn.innerHTML = `${ICONS.inbox}<span class="group-name">收件箱</span>`;
+        }
+        groupBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          openGroupPicker(item, groupBtn);
+        });
+        chips.append(groupBtn);
+
+        const checkBtn = document.createElement("button");
+        checkBtn.type = "button";
+        checkBtn.className = `check-circle${item.done ? " done" : ""}`;
+        checkBtn.setAttribute("aria-label", item.done ? "重新打开" : "标记完成");
+        checkBtn.title = item.done ? "重新打开" : "标记完成";
+        checkBtn.innerHTML = item.done ? ICONS.check : ICONS.circleCheck;
+        checkBtn.addEventListener("click", () =>
+          runAction(async () => {
+            await call("complete", { id: item.id, done: !item.done });
+            await loadSnapshot();
+          }),
+        );
+        chips.append(checkBtn);
+
+        const archiveBtn = document.createElement("button");
+        archiveBtn.type = "button";
+        archiveBtn.className = "icon-xs";
+        archiveBtn.setAttribute("aria-label", item.archived ? "恢复" : "归档");
+        archiveBtn.title = item.archived ? "从归档恢复" : "归档";
+        archiveBtn.innerHTML = item.archived ? ICONS.restore : ICONS.archive;
+        archiveBtn.addEventListener("click", () =>
+          runAction(async () => {
+            await call("archive", { id: item.id, archived: !item.archived });
+            await loadSnapshot();
+          }),
+        );
+        chips.append(archiveBtn);
+
+        if (!item.archived && !state.preferences.weekHidden) {
+          const queueBtn = document.createElement("button");
+          queueBtn.type = "button";
+          queueBtn.className = "icon-xs";
+          queueBtn.setAttribute("aria-label", `排入 ${state.markedDate}`);
+          queueBtn.title = `排入目标日 ${state.markedDate}`;
+          queueBtn.innerHTML = ICONS.queuePlus;
+          queueBtn.addEventListener("click", () =>
+            runAction(async () => {
+              await call("entryCreate", { taskId: item.id, date: state.markedDate });
+              await loadSnapshot();
+            }),
+          );
+          chips.append(queueBtn);
+        }
+
+        const prog = progressForTask(item.id);
+        const schedBtn = document.createElement("button");
+        schedBtn.type = "button";
+        schedBtn.className = prog && state.preferences.showProgress ? "meta-pill progress-pill" : "icon-xs";
+        schedBtn.title = prog ? `已排期 ${prog.done}/${prog.total}` : "设置排期";
+        schedBtn.setAttribute("aria-label", "排期");
+        schedBtn.innerHTML =
+          prog && state.preferences.showProgress
+            ? `${ICONS.calendar}<span>${prog.done}/${prog.total}</span>`
+            : ICONS.calendar;
+        schedBtn.addEventListener("click", () => openDetailModal(item.id, "schedule"));
+        chips.append(schedBtn);
+
+        if (item.due) {
+          const dueEl = document.createElement("span");
+          dueEl.className = `meta-pill${!item.done && item.due < state.today ? " overdue" : ""}`;
+          dueEl.textContent = item.time ? `${item.due.slice(5)} ${item.time}` : item.due.slice(5);
+          chips.append(dueEl);
+        }
+
+        const linkedNavTask = state.leaderTaskByTodoId.get(item.id);
+        if (linkedNavTask) {
+          const statusLabel = leaderTaskStatusLabel(linkedNavTask.status);
+          if (statusLabel) {
+            const navPill = document.createElement("span");
+            navPill.className = `meta-pill nav-${linkedNavTask.status}`;
+            navPill.dataset.navStatus = linkedNavTask.status;
+            navPill.textContent = `${linkedNavTask.leaderName || "领航员"} · ${statusLabel}`;
+            if (linkedNavTask.status === "blocked" && linkedNavTask.blockedReason) {
+              navPill.title = `需要你的确认：${linkedNavTask.blockedReason}`;
+            } else {
+              navPill.title = `已交由 ${linkedNavTask.leaderName || "领航员"} 后台处理（${statusLabel}）`;
+            }
+            chips.append(navPill);
+          }
+        }
+
+        if (state.selectMode) {
+          const selBtn = document.createElement("button");
+          selBtn.type = "button";
+          selBtn.className = `icon-xs${state.selectedIds.has(item.id) ? " active" : ""}`;
+          selBtn.innerHTML = state.selectedIds.has(item.id) ? ICONS.circleCheck : ICONS.circle;
+          selBtn.addEventListener("click", () => toggleSelectTask(item.id));
+          chips.append(selBtn);
+        } else {
+          if (!item.done && !item.archived) {
+            const assignBtn = document.createElement("button");
+            assignBtn.type = "button";
+            assignBtn.className = "icon-xs";
+            assignBtn.dataset.action = "assign-navigator";
+            assignBtn.title = "派给领航员后台执行";
+            assignBtn.setAttribute("aria-label", "派给领航员后台执行");
+            assignBtn.innerHTML = ICONS.navigator;
+            assignBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              assignTaskToNavigator(item);
+            });
+            chips.append(assignBtn);
+          }
+
+          const quoteBtn = document.createElement("button");
+          quoteBtn.type = "button";
+          quoteBtn.className = "icon-xs";
+          quoteBtn.dataset.action = "quote";
+          quoteBtn.title = "引用到当前对话";
+          quoteBtn.setAttribute("aria-label", "引用到当前对话");
+          quoteBtn.innerHTML = ICONS.quote;
+          quoteBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            quoteTaskToChat(item);
+          });
+          chips.append(quoteBtn);
+
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "icon-xs";
+          openBtn.title = "展开详情";
+          openBtn.setAttribute("aria-label", "编辑");
+          openBtn.innerHTML = ICONS.expand;
+          openBtn.addEventListener("click", () => openDetailModal(item.id, "info"));
+          chips.append(openBtn);
+
+          const moreBtn = document.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "icon-xs";
+          moreBtn.title = "更多操作";
+          moreBtn.setAttribute("aria-label", "更多操作");
+          moreBtn.innerHTML = ICONS.more;
+          moreBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            const rect = moreBtn.getBoundingClientRect();
+            openTaskContextMenu(item, rect.left, rect.bottom + 4);
+          });
+          chips.append(moreBtn);
+        }
+
+        li.append(chips);
+        return li;
+      }),
+    );
+
+    emptyEl.hidden = visible.length !== 0;
+    if (!visible.length) {
+      const label = state.activeKind === "routine" ? "习惯" : "待办";
+      emptyEl.textContent =
+        state.activeFilter === "done"
+          ? `还没有已完成的${label}`
+          : state.activeFilter === "archived"
+            ? `暂无已归档的${label}`
+            : `当前筛选下暂无${label}，在上方输入即可快速创建`;
+    }
+    const kindText = state.activeKind === "routine" ? "习惯" : "待办";
+    setStatus(visible.length ? `${visible.length} 项${kindText}` : `0 项${kindText}`);
+  }
+
+  function toggleSelectTask(taskId) {
+    if (state.selectedIds.has(taskId)) state.selectedIds.delete(taskId);
+    else state.selectedIds.add(taskId);
+    renderTaskList();
+  }
+
+  async function toggleEntryStatus(entry, task) {
+    if (entry.derived) {
+      await call("complete", { id: task.id, done: !task.done });
+    } else {
+      const nextStatus = entry.status === "done" ? "open" : "done";
+      await call("entryUpdate", { id: entry.id, status: nextStatus });
+    }
+    await loadSnapshot();
+  }
+
+  async function moveOrCopyEntryNextDay(entry, task, copy) {
+    if (entry.derived) {
+      const nextDate = addDays(entry.date, 1);
+      if (copy) {
+        await call("entryCreate", {
+          taskId: task.id,
+          date: nextDate,
+          startTime: entry.startTime || "",
+          duration: entry.duration || 30,
+        });
+      } else {
+        await call("update", { id: task.id, due: nextDate });
+      }
+    } else {
+      await call("entryMoveNextDay", { id: entry.id, copy });
+    }
+    await loadSnapshot();
+  }
+
+  function openEntryContextMenu(entry, task, x, y) {
+    openPopoverAt(x, y, (menu) => {
+      const addItem = (text, fn, cls = "") => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        if (cls) btn.className = cls;
+        btn.textContent = text;
+        btn.addEventListener("click", () => {
+          closePopover();
+          void fn();
+        });
+        menu.append(btn);
+      };
+      addItem(entry.status === "done" ? "标记为未完成" : "标记为已完成", () =>
+        runAction(() => toggleEntryStatus(entry, task)),
+      );
+      if (!entry.derived) {
+        addItem(entry.status === "skipped" ? "取消跳过" : "标记为跳过", () =>
+          runAction(async () => {
+            await call("entryUpdate", {
+              id: entry.id,
+              status: entry.status === "skipped" ? "open" : "skipped",
+            });
+            await loadSnapshot();
+          }),
+        );
+      }
+      const sep1 = document.createElement("div");
+      sep1.className = "popover-sep";
+      menu.append(sep1);
+      addItem("移到下一天", () => runAction(() => moveOrCopyEntryNextDay(entry, task, false)));
+      addItem("复制到下一天", () => runAction(() => moveOrCopyEntryNextDay(entry, task, true)));
+      addItem("设置时间与时长…", async () => openTimeModal(entry, task));
+      addItem("打开待办详情…", async () => openDetailModal(task.id, "info"));
+      if (!entry.derived) {
+        const sep2 = document.createElement("div");
+        sep2.className = "popover-sep";
+        menu.append(sep2);
+        addItem(
+          "移出日程排期",
+          () =>
+            runAction(async () => {
+              await call("entryDelete", { id: entry.id });
+              await loadSnapshot();
+            }),
+          "danger",
+        );
+      }
+    });
+  }
+
+  function buildEntryCard(entry, task, extraClass = "") {
+    const card = document.createElement("div");
+    const isHandled = entry.status !== "open";
+    const isTaskDone = Boolean(task.done || task.archived);
+    const isClassic = state.preferences.cardStyle === "classic";
+    const tint = groupColor(task.group);
+    card.className = `entry-card${isClassic ? " classic" : ""}${isHandled || isTaskDone ? " muted" : ""}${isTaskDone || entry.status === "done" ? " struck" : ""} ${extraClass}`;
+    if (tint && !isHandled && !isTaskDone) {
+      card.style.setProperty("--tint", tint);
+    }
+    card.draggable = true;
+    card.addEventListener("dragstart", (event) => {
+      state.dragPayload = {
+        type: entry.derived ? "task" : "entry",
+        entryId: entry.id,
+        taskId: task.id,
+        fromDate: entry.date,
+      };
+      card.classList.add("dragging");
+      event.dataTransfer?.setData("text/plain", entry.id);
+    });
+    card.addEventListener("dragend", () => {
+      card.classList.remove("dragging");
+      state.dragPayload = null;
+      document.querySelectorAll(".drop-over").forEach((el) => el.classList.remove("drop-over"));
+    });
+    card.addEventListener("click", () => openDetailModal(task.id, "info"));
+    card.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      openEntryContextMenu(entry, task, event.clientX, event.clientY);
+    });
+
+    const stripe = document.createElement("span");
+    stripe.className = "entry-stripe";
+    card.append(stripe);
+
+    const title = document.createElement("div");
+    title.className = "entry-title";
+    title.textContent = task.title;
+    card.append(title);
+
+    const timing = formatEntryTiming(entry);
+    if (timing || entry.derived || entry.status === "skipped") {
       const meta = document.createElement("div");
-      meta.className = "meta";
-      if (item.priority && item.priority !== "none" && PRIORITY_LABELS[item.priority]) {
-        const pill = document.createElement("span");
-        pill.className = "pill";
-        const dot = document.createElement("span");
-        dot.className = `dot dot-${item.priority}`;
-        dot.setAttribute("aria-hidden", "true");
-        pill.append(dot, document.createTextNode(PRIORITY_LABELS[item.priority]));
-        meta.append(pill);
-      }
-      const due = formatDue(item);
-      if (due) {
-        const pill = document.createElement("span");
-        pill.className = "pill";
-        pill.textContent = `截止 ${due}`;
-        meta.append(pill);
-      }
-      const reminder = formatReminder(item.reminderAt);
-      if (reminder) {
-        const pill = document.createElement("span");
-        pill.className = "pill";
-        pill.textContent = reminder;
-        meta.append(pill);
-      }
-      if (item.group) {
-        const pill = document.createElement("span");
-        pill.className = "pill";
-        pill.textContent = item.group;
-        meta.append(pill);
-      }
-      if (meta.childElementCount) content.append(meta);
-      if (item.notes) {
-        const notes = document.createElement("p");
-        notes.className = "notes";
-        notes.textContent = item.notes;
-        content.append(notes);
-      }
-      const actions = document.createElement("div");
-      actions.className = "actions";
-      const edit = document.createElement("button");
-      edit.type = "button";
-      edit.textContent = "编辑";
-      edit.addEventListener("click", () => openEditor(item));
-      actions.append(edit);
-      if (deleteId === item.id) {
-        const confirmDelete = document.createElement("button");
-        confirmDelete.type = "button";
-        confirmDelete.className = "delete";
-        confirmDelete.textContent = "确认删除";
-        confirmDelete.addEventListener("click", () => perform(async () => { await call("delete", { id: item.id }); await load(); }));
-        const cancelDelete = document.createElement("button");
-        cancelDelete.type = "button";
-        cancelDelete.textContent = "取消";
-        cancelDelete.addEventListener("click", () => { deleteId = null; render(); });
-        actions.append(confirmDelete, cancelDelete);
-      } else {
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.className = "delete";
-        remove.textContent = "删除";
-        remove.addEventListener("click", () => { deleteId = item.id; render(); });
-        actions.append(remove);
-      }
-      row.append(check, content, actions);
-      return row;
-    }));
-    empty.hidden = loadedItems.length !== 0;
-    if (!loadedItems.length) {
-      empty.textContent = activeFilter === "done" ? "还没有已完成的待办" : "当前视图暂无待办事项";
+      meta.className = "entry-meta";
+      const parts = [];
+      if (timing) parts.push(timing);
+      if (entry.derived) parts.push("截止");
+      if (entry.status === "skipped") parts.push("已跳过");
+      meta.textContent = parts.join(" · ");
+      card.append(meta);
     }
-    const count = totalCount || loadedItems.length;
-    setStatus(count ? (activeFilter === "done" ? `已完成 ${count} 项` : `共 ${count} 项`) : "");
+
+    const actions = document.createElement("div");
+    actions.className = "entry-hover-actions";
+    const doneBtn = document.createElement("button");
+    doneBtn.type = "button";
+    doneBtn.title = entry.status === "done" ? "标记未完成" : "标记完成";
+    doneBtn.innerHTML = entry.status === "done" ? ICONS.check : ICONS.circleCheck;
+    doneBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void runAction(() => toggleEntryStatus(entry, task));
+    });
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.title = "移到下一天";
+    nextBtn.innerHTML = ICONS.arrowRight;
+    nextBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void runAction(() => moveOrCopyEntryNextDay(entry, task, false));
+    });
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.title = "更多";
+    moreBtn.innerHTML = ICONS.more;
+    moreBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const rect = moreBtn.getBoundingClientRect();
+      openEntryContextMenu(entry, task, rect.left, rect.bottom + 4);
+    });
+    actions.append(doneBtn, nextBtn, moreBtn);
+    card.append(actions);
+
+    return card;
   }
 
-  async function load(offset = 0) {
-    if (offset === 0) deleteId = null;
-    const result = await call("list", { filter: activeFilter, offset, fullNotes: true });
-    loadedItems = offset === 0 ? result.items : loadedItems.concat(result.items);
-    totalCount = typeof result.total === "number" ? result.total : loadedItems.length;
-    nextOffset = result.nextOffset;
-    more.hidden = nextOffset === null;
-    render();
-  }
-
-  function openEditor(item) {
-    editingId = item.id;
-    editTitle.value = item.title;
-    editDue.value = item.due || "";
-    editTime.value = item.time || "";
-    editPriority.value = item.priority || "none";
-    editGroup.value = item.group || "";
-    editReminder.value = toDateTimeLocal(item.reminderAt);
-    editNotes.value = item.notes || "";
-    editor.hidden = false;
-    editTitle.focus();
-    editor.scrollIntoView({ block: "nearest" });
-  }
-
-  function closeEditor() { editingId = null; editor.hidden = true; editForm.reset(); }
-
-  window.addEventListener("message", (event) => {
-    const payload = event.data;
-    if (event.source !== parent || payload?.channel !== CHANNEL) return;
-    if (payload.theme || payload.tokens) {
-      applyHostTokens(payload.theme, payload.tokens);
+  function visibleDates() {
+    const preferred = state.preferences.dayCount || 2;
+    const count = window.innerWidth < 400 ? 1 : preferred;
+    const out = [];
+    for (let i = 0; i < count; i += 1) {
+      out.push(addDays(state.anchorDate, i));
     }
-    if (payload.type === "notify" || payload.event === "views.notify") {
-      if (busy) {
-        pendingRefresh = true;
+    return out;
+  }
+
+  function makeDayHeader(dateStr, dayEntries, taskMap) {
+    const d = parseDateKey(dateStr);
+    const hdr = document.createElement("div");
+    hdr.className = `day-hdr${state.markedDate === dateStr ? " marked" : ""}`;
+    hdr.addEventListener("click", () => {
+      state.markedDate = dateStr;
+      renderAll();
+    });
+    const wd = document.createElement("span");
+    wd.className = "day-weekday";
+    wd.textContent = WEEKDAY_NAMES[d.getDay()];
+    const num = document.createElement("span");
+    num.className = "day-num";
+    num.textContent = String(d.getDate());
+    hdr.append(wd, num);
+
+    const actions = document.createElement("div");
+    actions.className = "day-hdr-actions";
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.title = `在 ${dateStr} 快速新建待办`;
+    addBtn.innerHTML = ICONS.plus;
+    addBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openQuickDayCreatePopover(dateStr, "", addBtn);
+    });
+    const menuBtn = document.createElement("button");
+    menuBtn.type = "button";
+    menuBtn.title = "当日操作";
+    menuBtn.innerHTML = ICONS.more;
+    menuBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openPopoverBelow(menuBtn, (menu) => {
+        const carryBtn = document.createElement("button");
+        carryBtn.type = "button";
+        carryBtn.textContent = "将未完成排期顺延到下一天";
+        carryBtn.addEventListener("click", () => {
+          closePopover();
+          void runAction(async () => {
+            const openEntries = dayEntries.filter((e) => !e.derived && e.status === "open");
+            for (const entry of openEntries) {
+              await call("entryMoveNextDay", { id: entry.id, copy: false });
+            }
+            await loadSnapshot();
+          });
+        });
+        menu.append(carryBtn);
+        const clearDoneBtn = document.createElement("button");
+        clearDoneBtn.type = "button";
+        clearDoneBtn.className = "danger";
+        clearDoneBtn.textContent = "清空当日已完成排期";
+        clearDoneBtn.addEventListener("click", () => {
+          closePopover();
+          void runAction(async () => {
+            const doneIds = dayEntries.filter((e) => !e.derived && e.status !== "open").map((e) => e.id);
+            if (doneIds.length) {
+              await call("entryBatchDelete", { ids: doneIds });
+              await loadSnapshot();
+            }
+          });
+        });
+        menu.append(clearDoneBtn);
+      });
+    });
+    actions.append(addBtn, menuBtn);
+    hdr.append(actions);
+    return hdr;
+  }
+
+  function openQuickDayCreatePopover(dateStr, startTime, anchorOrPoint) {
+    const build = (menu) => {
+      const label = document.createElement("div");
+      label.className = "popover-label";
+      label.textContent = startTime ? `安排到 ${dateStr} ${startTime}` : `添加到 ${dateStr}`;
+      menu.append(label);
+      const form = document.createElement("form");
+      form.className = "popover-row";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.placeholder = "新建待办并直接排入…";
+      input.maxLength = 200;
+      const submit = document.createElement("button");
+      submit.type = "submit";
+      submit.className = "primary";
+      submit.style.justifyContent = "center";
+      submit.textContent = "创建并排期";
+      form.append(input, submit);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const title = input.value.trim();
+        if (!title) return;
+        closePopover();
+        void runAction(async () => {
+          const created = await call("create", {
+            title,
+            kind: state.activeKind,
+            ...(state.selectedGroup ? { group: state.selectedGroup } : {}),
+          });
+          await call("entryCreate", {
+            taskId: created.id,
+            date: dateStr,
+            ...(startTime ? { startTime } : {}),
+          });
+          await loadSnapshot();
+        });
+      });
+      menu.append(form);
+      setTimeout(() => input.focus(), 0);
+    };
+    if (anchorOrPoint instanceof HTMLElement) {
+      openPopoverBelow(anchorOrPoint, build);
+    } else {
+      openPopoverAt(anchorOrPoint.x, anchorOrPoint.y, build);
+    }
+  }
+
+  function computeLanes(timedEntries) {
+    const sorted = [...timedEntries].sort((a, b) => {
+      const diff = minutesFromTime(a.startTime) - minutesFromTime(b.startTime);
+      return diff !== 0 ? diff : (b.duration || 30) - (a.duration || 30);
+    });
+    const clusters = [];
+    let currentCluster = [];
+    let clusterEnd = -1;
+    for (const entry of sorted) {
+      const start = minutesFromTime(entry.startTime);
+      const end = start + Math.max(15, entry.duration || 30);
+      if (currentCluster.length === 0 || start < clusterEnd) {
+        currentCluster.push({ entry, start, end });
+        clusterEnd = Math.max(clusterEnd, end);
       } else {
-        void perform(() => load());
+        clusters.push(currentCluster);
+        currentCluster = [{ entry, start, end }];
+        clusterEnd = end;
       }
+    }
+    if (currentCluster.length) clusters.push(currentCluster);
+
+    const positioned = [];
+    for (const cluster of clusters) {
+      const laneEnds = [];
+      const placed = [];
+      for (const item of cluster) {
+        let lane = laneEnds.findIndex((endMin) => endMin <= item.start);
+        if (lane === -1) {
+          lane = laneEnds.length;
+          laneEnds.push(item.end);
+        } else {
+          laneEnds[lane] = item.end;
+        }
+        placed.push({ ...item, lane });
+      }
+      const totalLanes = Math.max(1, laneEnds.length);
+      for (const item of placed) {
+        positioned.push({
+          entry: item.entry,
+          top: (item.start / 60) * HOUR_HEIGHT,
+          height: Math.max(22, ((item.end - item.start) / 60) * HOUR_HEIGHT),
+          leftPct: (item.lane / totalLanes) * 100,
+          widthPct: 100 / totalLanes,
+          lane: item.lane,
+        });
+      }
+    }
+    return positioned;
+  }
+
+  function renderQueueView(dates, taskMap) {
+    const grid = document.createElement("div");
+    grid.className = "queue-grid";
+    for (const dateStr of dates) {
+      const dayEntries = entriesForDate(dateStr, taskMap);
+      const col = document.createElement("div");
+      col.className = `queue-col${dateStr === state.today ? " is-today" : ""}`;
+      col.dataset.date = dateStr;
+
+      col.addEventListener("dragover", (event) => {
+        if (!state.dragPayload) return;
+        event.preventDefault();
+        col.classList.add("drop-over");
+      });
+      col.addEventListener("dragleave", (event) => {
+        if (!col.contains(event.relatedTarget)) col.classList.remove("drop-over");
+      });
+      col.addEventListener("drop", (event) => {
+        event.preventDefault();
+        col.classList.remove("drop-over");
+        const payload = state.dragPayload;
+        state.dragPayload = null;
+        if (!payload) return;
+        void runAction(async () => {
+          if (payload.type === "task") {
+            await call("entryCreate", { taskId: payload.taskId, date: dateStr });
+          } else if (payload.type === "entry" && payload.fromDate !== dateStr) {
+            await call("entryUpdate", { id: payload.entryId, date: dateStr });
+          }
+          await loadSnapshot();
+        });
+      });
+
+      col.append(makeDayHeader(dateStr, dayEntries, taskMap));
+      const list = document.createElement("div");
+      list.className = "queue-list";
+      if (!dayEntries.length) {
+        const hint = document.createElement("div");
+        hint.className = "queue-empty-hint";
+        hint.textContent = "拖入任务或点 + 安排";
+        list.append(hint);
+      } else {
+        for (const entry of dayEntries) {
+          const task = taskMap.get(entry.taskId);
+          if (!task) continue;
+          list.append(buildEntryCard(entry, task));
+        }
+      }
+      col.append(list);
+      grid.append(col);
+    }
+    weekBodyEl.replaceChildren(grid);
+  }
+
+  function renderCalendarView(dates, taskMap) {
+    const wrap = document.createElement("div");
+    wrap.className = "cal-wrap";
+
+    const headRow = document.createElement("div");
+    headRow.className = "cal-head-row";
+    const gutterHead = document.createElement("div");
+    gutterHead.className = "cal-gutter-head";
+    const headCols = document.createElement("div");
+    headCols.className = "cal-head-cols";
+
+    const scroll = document.createElement("div");
+    scroll.className = "cal-scroll";
+    const body = document.createElement("div");
+    body.className = "cal-body";
+    const gutter = document.createElement("div");
+    gutter.className = "cal-gutter";
+    for (let h = 0; h < 24; h += 1) {
+      const lbl = document.createElement("div");
+      lbl.className = "cal-hour-label";
+      lbl.style.top = `${h * HOUR_HEIGHT}px`;
+      lbl.textContent = h === 0 ? "" : `${String(h).padStart(2, "0")}:00`;
+      gutter.append(lbl);
+    }
+
+    const cols = document.createElement("div");
+    cols.className = "cal-cols";
+    const now = new Date();
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+
+    for (const dateStr of dates) {
+      const dayEntries = entriesForDate(dateStr, taskMap);
+      const untimed = dayEntries.filter((e) => !e.startTime);
+      const timed = dayEntries.filter((e) => Boolean(e.startTime));
+
+      const headCol = document.createElement("div");
+      headCol.className = "cal-head-col";
+      headCol.append(makeDayHeader(dateStr, dayEntries, taskMap));
+      if (untimed.length) {
+        const tray = document.createElement("div");
+        tray.className = "cal-untimed";
+        for (const entry of untimed) {
+          const task = taskMap.get(entry.taskId);
+          if (!task) continue;
+          tray.append(buildEntryCard(entry, task));
+        }
+        headCol.append(tray);
+      }
+      headCols.append(headCol);
+
+      const col = document.createElement("div");
+      col.className = `cal-col${dateStr === state.today ? " is-today" : ""}`;
+      for (let h = 0; h < 24; h += 1) {
+        const line = document.createElement("div");
+        line.className = "cal-hour-line";
+        line.style.top = `${h * HOUR_HEIGHT}px`;
+        col.append(line);
+      }
+      if (dateStr === state.today) {
+        const nowLine = document.createElement("div");
+        nowLine.className = "now-line";
+        nowLine.style.top = `${(nowMinutes / 60) * HOUR_HEIGHT}px`;
+        col.append(nowLine);
+      }
+
+      col.addEventListener("dragover", (event) => {
+        if (!state.dragPayload) return;
+        event.preventDefault();
+        col.classList.add("drop-over");
+      });
+      col.addEventListener("dragleave", (event) => {
+        if (!col.contains(event.relatedTarget)) col.classList.remove("drop-over");
+      });
+      col.addEventListener("drop", (event) => {
+        event.preventDefault();
+        col.classList.remove("drop-over");
+        const payload = state.dragPayload;
+        state.dragPayload = null;
+        if (!payload) return;
+        const rect = col.getBoundingClientRect();
+        const y = Math.max(0, event.clientY - rect.top);
+        const rawMins = Math.round(((y / HOUR_HEIGHT) * 60) / 15) * 15;
+        const startTime = timeFromMinutes(rawMins);
+        void runAction(async () => {
+          if (payload.type === "task") {
+            await call("entryCreate", { taskId: payload.taskId, date: dateStr, startTime });
+          } else if (payload.type === "entry") {
+            await call("entryUpdate", { id: payload.entryId, date: dateStr, startTime });
+          }
+          await loadSnapshot();
+        });
+      });
+
+      col.addEventListener("dblclick", (event) => {
+        if (event.target !== col) return;
+        const rect = col.getBoundingClientRect();
+        const y = Math.max(0, event.clientY - rect.top);
+        const rawMins = Math.round(((y / HOUR_HEIGHT) * 60) / 15) * 15;
+        openQuickDayCreatePopover(dateStr, timeFromMinutes(rawMins), {
+          x: event.clientX,
+          y: event.clientY,
+        });
+      });
+
+      for (const placed of computeLanes(timed)) {
+        const { entry } = placed;
+        const task = taskMap.get(entry.taskId);
+        if (!task) continue;
+        const block = buildEntryCard(entry, task, `cal-block${placed.height < 34 ? " compact" : ""}`);
+        block.style.top = `${placed.top}px`;
+        block.style.height = `${placed.height}px`;
+        block.style.left = `calc(${placed.leftPct}% + 2px)`;
+        block.style.width = `calc(${placed.widthPct}% - 4px)`;
+        block.style.zIndex = String(10 + placed.lane);
+
+        if (!entry.derived) {
+          const handle = document.createElement("div");
+          handle.className = "cal-resize";
+          handle.title = "拖拽调整时长";
+          handle.addEventListener("click", (e) => e.stopPropagation());
+          handle.addEventListener("pointerdown", (event) => {
+            event.stopPropagation();
+            event.preventDefault();
+            handle.setPointerCapture(event.pointerId);
+            const startY = event.clientY;
+            const initialDur = entry.duration || 30;
+            let nextDur = initialDur;
+            const metaEl = block.querySelector(".entry-meta");
+            const onMove = (moveEvent) => {
+              const deltaMins = Math.round((((moveEvent.clientY - startY) / HOUR_HEIGHT) * 60) / 15) * 15;
+              nextDur = Math.max(15, Math.min(720, initialDur + deltaMins));
+              block.style.height = `${Math.max(22, (nextDur / 60) * HOUR_HEIGHT)}px`;
+              if (metaEl) metaEl.textContent = `${entry.startTime} · ${formatDurationLabel(nextDur)}`;
+            };
+            const onUp = () => {
+              handle.removeEventListener("pointermove", onMove);
+              handle.removeEventListener("pointerup", onUp);
+              handle.removeEventListener("pointercancel", onUp);
+              if (nextDur !== initialDur) {
+                void runAction(async () => {
+                  await call("entryUpdate", { id: entry.id, duration: nextDur });
+                  await loadSnapshot();
+                });
+              }
+            };
+            handle.addEventListener("pointermove", onMove);
+            handle.addEventListener("pointerup", onUp);
+            handle.addEventListener("pointercancel", onUp);
+          });
+          block.append(handle);
+        }
+        col.append(block);
+      }
+
+      cols.append(col);
+    }
+
+    headRow.append(gutterHead, headCols);
+    body.append(gutter, cols);
+    scroll.append(body);
+    wrap.append(headRow, scroll);
+    weekBodyEl.replaceChildren(wrap);
+
+    if (!state.calScrolledOnce) {
+      state.calScrolledOnce = true;
+      const targetHour = Math.max(6, Math.min(18, now.getHours() - 1));
+      scroll.scrollTop = targetHour * HOUR_HEIGHT;
+    }
+  }
+
+  function renderWeekPane() {
+    const dates = visibleDates();
+    weekMonthEl.textContent = formatMonthLabel(dates[0]);
+    document.querySelectorAll("[data-week-mode]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.weekMode === state.preferences.weekViewMode));
+    });
+    const taskMap = new Map(state.items.map((item) => [item.id, item]));
+    if (state.preferences.weekViewMode === "calendar") {
+      renderCalendarView(dates, taskMap);
+    } else {
+      renderQueueView(dates, taskMap);
+    }
+  }
+
+  function renderAll() {
+    updateLayoutClasses();
+    renderGroupControls();
+    renderTaskList();
+    renderWeekPane();
+    if (state.detailTaskId) {
+      renderDetailEntries();
+    }
+  }
+
+  async function loadSnapshot() {
+    const data = await call("plannerSnapshot", {});
+    state.today = data.today || localDateKey(new Date());
+    state.items = Array.isArray(data.items) ? data.items : [];
+    state.entries = Array.isArray(data.entries) ? data.entries : [];
+    state.groups = Array.isArray(data.groups) ? data.groups : [];
+    if (data.preferences && typeof data.preferences === "object") {
+      state.preferences = { ...state.preferences, ...data.preferences };
+    }
+    const existingIds = new Set(state.items.map((item) => item.id));
+    for (const id of [...state.selectedIds]) {
+      if (!existingIds.has(id)) state.selectedIds.delete(id);
+    }
+    if (state.detailTaskId && !existingIds.has(state.detailTaskId)) {
+      closeDetailModal();
+    }
+    renderAll();
+    void loadLeaderTaskStatuses().then(() => {
+      renderTaskList();
+    });
+  }
+
+  function savePrefs(patch) {
+    state.preferences = { ...state.preferences, ...patch };
+    renderAll();
+    void call("savePreferences", patch).catch(() => {});
+  }
+
+  function openDetailModal(taskId, tab = "info") {
+    const task = state.items.find((item) => item.id === taskId);
+    if (!task) return;
+    state.detailTaskId = task.id;
+    state.detailTab = tab;
+    state.detailDeleteArmed = false;
+    detailDeleteBtn.textContent = "删除";
+    detailArchiveBtn.textContent = task.archived ? "恢复" : "归档";
+    document.querySelector("#edit-title").value = task.title;
+    document.querySelector("#edit-kind").value = task.kind || "task";
+    document.querySelector("#edit-group").value = task.group || "";
+    document.querySelector("#edit-priority").value = task.priority || "none";
+    document.querySelector("#edit-due").value = task.due || "";
+    document.querySelector("#edit-time").value = task.time || "";
+    document.querySelector("#edit-duration").value = task.duration ? String(task.duration) : "";
+    document.querySelector("#edit-reminder").value = toDateTimeLocal(task.reminderAt);
+    document.querySelector("#edit-notes").value = task.notes || "";
+    document.querySelector("#entry-date").value = state.markedDate || state.today;
+    document.querySelector("#entry-start").value = "";
+    document.querySelector("#entry-dur").value = String(
+      task.duration ||
+        (task.kind === "routine"
+          ? state.preferences.defaultRoutineDuration
+          : state.preferences.defaultTaskDuration),
+    );
+    switchDetailTab(tab);
+    renderDetailEntries();
+    detailModal.hidden = false;
+    if (tab === "info") document.querySelector("#edit-title").focus();
+  }
+
+  function switchDetailTab(tab) {
+    state.detailTab = tab;
+    detailForm.hidden = tab !== "info";
+    detailSchedulePanel.hidden = tab !== "schedule";
+    document.querySelector("#detail-save").hidden = tab !== "info";
+    document.querySelectorAll("[data-detail-tab]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.detailTab === tab));
+    });
+  }
+
+  function renderDetailEntries() {
+    if (!state.detailTaskId) return;
+    const list = state.entries.filter((entry) => entry.taskId === state.detailTaskId);
+    if (!list.length) {
+      const p = document.createElement("p");
+      p.style.cssText = "margin:4px 0;color:var(--muted);font-size:12px;text-align:center;padding:14px 0";
+      p.textContent = "暂未安排到具体日期，可在上方添加排期时间块。";
+      detailEntriesList.replaceChildren(p);
       return;
     }
-    const request = pending.get(payload.id);
-    if (!request) return;
-    pending.delete(payload.id);
-    if (payload.error) request.reject(new Error(typeof payload.error === "string" ? payload.error : payload.error.message || "操作失败"));
-    else request.resolve(payload.value);
+    detailEntriesList.replaceChildren(
+      ...list.map((entry) => {
+        const row = document.createElement("div");
+        row.className = "sched-item";
+        const main = document.createElement("div");
+        main.className = "sched-item-main";
+        const dateText = document.createElement("strong");
+        dateText.textContent = entry.date;
+        const timingText = document.createElement("span");
+        timingText.style.color = "var(--muted)";
+        timingText.textContent = formatEntryTiming(entry) || "队列排期";
+        const statusPill = document.createElement("span");
+        statusPill.className = "meta-pill";
+        statusPill.textContent =
+          entry.status === "done" ? "已完成" : entry.status === "skipped" ? "已跳过" : "计划中";
+        main.append(dateText, timingText, statusPill);
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "outline";
+        toggleBtn.textContent = entry.status === "done" ? "重开" : "完成";
+        toggleBtn.addEventListener("click", () =>
+          runAction(async () => {
+            await call("entryUpdate", {
+              id: entry.id,
+              status: entry.status === "done" ? "open" : "done",
+            });
+            await loadSnapshot();
+          }),
+        );
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "icon-btn danger";
+        delBtn.title = "删除排期";
+        delBtn.innerHTML = ICONS.trash;
+        delBtn.addEventListener("click", () =>
+          runAction(async () => {
+            await call("entryDelete", { id: entry.id });
+            await loadSnapshot();
+          }),
+        );
+        row.append(main, toggleBtn, delBtn);
+        return row;
+      }),
+    );
+  }
+
+  function closeDetailModal() {
+    state.detailTaskId = null;
+    state.detailDeleteArmed = false;
+    detailModal.hidden = true;
+  }
+
+  function openTimeModal(entry, task) {
+    state.timeEntryId = entry.derived ? `new:${task.id}` : entry.id;
+    document.querySelector("#tm-date").value = entry.date;
+    document.querySelector("#tm-start").value = entry.startTime || "";
+    const durInput = document.querySelector("#tm-dur");
+    durInput.value = String(entry.duration || 30);
+    const presetsEl = document.querySelector("#tm-presets");
+    presetsEl.replaceChildren(
+      ...DURATION_PRESETS.map((mins) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = formatDurationLabel(mins);
+        btn.setAttribute("aria-pressed", String(Number(durInput.value) === mins));
+        btn.addEventListener("click", () => {
+          durInput.value = String(mins);
+          presetsEl.querySelectorAll("button").forEach((b) =>
+            b.setAttribute("aria-pressed", String(b === btn)),
+          );
+        });
+        return btn;
+      }),
+    );
+    timeModal.hidden = false;
+  }
+
+  function closeTimeModal() {
+    state.timeEntryId = null;
+    timeModal.hidden = true;
+  }
+
+  document.querySelectorAll("[data-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeKind = btn.dataset.kind;
+      document.querySelectorAll("[data-kind]").forEach((b) =>
+        b.setAttribute("aria-pressed", String(b === btn)),
+      );
+      renderTaskList();
+    });
+  });
+
+  document.querySelectorAll("[data-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeFilter = btn.dataset.filter;
+      document.querySelectorAll("[data-filter]").forEach((b) =>
+        b.setAttribute("aria-pressed", String(b === btn)),
+      );
+      renderTaskList();
+    });
+  });
+
+  document.querySelectorAll("[data-week-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.weekMode;
+      if (mode === "calendar") state.calScrolledOnce = false;
+      savePrefs({ weekViewMode: mode });
+    });
   });
 
   toggleOptionsBtn.addEventListener("click", () => {
@@ -407,66 +2632,459 @@
     toggleOptionsBtn.setAttribute("aria-expanded", String(expanded));
   });
 
-  document.querySelectorAll("[data-filter]").forEach((button) => button.addEventListener("click", () => {
-    if (activeFilter === button.dataset.filter) return;
-    activeFilter = button.dataset.filter;
-    document.querySelectorAll("[data-filter]").forEach((item) => item.setAttribute("aria-pressed", String(item === button)));
-    closeEditor();
-    void perform(() => load());
-  }));
+  searchInput.addEventListener("input", () => {
+    state.searchQuery = searchInput.value;
+    renderTaskList();
+  });
 
-  more.addEventListener("click", () => { if (nextOffset !== null) void perform(() => load(nextOffset)); });
-  document.querySelector("#cancel-edit").addEventListener("click", closeEditor);
+  groupFilter.addEventListener("change", () => {
+    state.selectedGroup = groupFilter.value;
+    renderTaskList();
+  });
 
-  form.addEventListener("submit", (event) => {
+  document.querySelector("#btn-select-mode").addEventListener("click", () => {
+    state.selectMode = !state.selectMode;
+    if (!state.selectMode) state.selectedIds.clear();
+    renderAll();
+  });
+
+  document.querySelector("#btn-layout-mode").addEventListener("click", () => {
+    const isCurrentlyWide = shell.classList.contains("wide");
+    savePrefs({ layoutMode: isCurrentlyWide ? "stacked" : "split", weekHidden: false });
+  });
+
+  document.querySelector("#btn-toggle-week").addEventListener("click", () => {
+    savePrefs({ weekHidden: !state.preferences.weekHidden });
+  });
+
+  document.querySelector("#nav-prev-page").addEventListener("click", () => {
+    state.anchorDate = addDays(state.anchorDate, -(state.preferences.dayCount || 2));
+    renderWeekPane();
+  });
+  document.querySelector("#nav-prev-day").addEventListener("click", () => {
+    state.anchorDate = addDays(state.anchorDate, -1);
+    renderWeekPane();
+  });
+  document.querySelector("#nav-today").addEventListener("click", () => {
+    state.anchorDate = state.today;
+    state.markedDate = state.today;
+    renderAll();
+  });
+  document.querySelector("#nav-next-day").addEventListener("click", () => {
+    state.anchorDate = addDays(state.anchorDate, 1);
+    renderWeekPane();
+  });
+  document.querySelector("#nav-next-page").addEventListener("click", () => {
+    state.anchorDate = addDays(state.anchorDate, state.preferences.dayCount || 2);
+    renderWeekPane();
+  });
+
+  document.querySelector("#btn-week-options").addEventListener("click", (event) => {
+    event.stopPropagation();
+    const trigger = event.currentTarget;
+    openPopoverBelow(trigger, (menu) => {
+      const goLabel = document.createElement("div");
+      goLabel.className = "popover-label";
+      goLabel.textContent = "跳转到日期";
+      const goRow = document.createElement("div");
+      goRow.className = "popover-row";
+      const goInput = document.createElement("input");
+      goInput.type = "date";
+      goInput.value = state.anchorDate;
+      goInput.addEventListener("change", () => {
+        if (!goInput.value) return;
+        state.anchorDate = goInput.value;
+        state.markedDate = goInput.value;
+        closePopover();
+        renderAll();
+      });
+      goRow.append(goInput);
+      menu.append(goLabel, goRow);
+
+      const daysLabel = document.createElement("div");
+      daysLabel.className = "popover-label";
+      daysLabel.textContent = "显示天数";
+      const daysRow = document.createElement("div");
+      daysRow.className = "popover-row";
+      const daysSeg = document.createElement("div");
+      daysSeg.className = "segmented";
+      for (const count of [1, 2, 3, 7]) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.style.flex = "1";
+        b.textContent = `${count}天`;
+        b.setAttribute("aria-pressed", String(state.preferences.dayCount === count));
+        b.addEventListener("click", () => {
+          closePopover();
+          savePrefs({ dayCount: count });
+        });
+        daysSeg.append(b);
+      }
+      daysRow.append(daysSeg);
+      menu.append(daysLabel, daysRow);
+
+      const styleLabel = document.createElement("div");
+      styleLabel.className = "popover-label";
+      styleLabel.textContent = "卡片风格";
+      const styleRow = document.createElement("div");
+      styleRow.className = "popover-row";
+      const styleSeg = document.createElement("div");
+      styleSeg.className = "segmented";
+      for (const [val, txt] of [["modern", "现代色块"], ["classic", "经典边框"]]) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.style.flex = "1";
+        b.textContent = txt;
+        b.setAttribute("aria-pressed", String(state.preferences.cardStyle === val));
+        b.addEventListener("click", () => {
+          closePopover();
+          savePrefs({ cardStyle: val });
+        });
+        styleSeg.append(b);
+      }
+      styleRow.append(styleSeg);
+      menu.append(styleLabel, styleRow);
+
+      const sep = document.createElement("div");
+      sep.className = "popover-sep";
+      menu.append(sep);
+
+      const progBtn = document.createElement("button");
+      progBtn.type = "button";
+      progBtn.textContent = `${state.preferences.showProgress ? "✓ " : ""}显示排期进度 (0/1)`;
+      progBtn.addEventListener("click", () => {
+        closePopover();
+        savePrefs({ showProgress: !state.preferences.showProgress });
+      });
+      const remBtn = document.createElement("button");
+      remBtn.type = "button";
+      remBtn.textContent = `${state.preferences.remindersEnabled ? "✓ " : ""}开始前 ${state.preferences.reminderLeadMinutes} 分钟提醒`;
+      remBtn.addEventListener("click", () => {
+        closePopover();
+        savePrefs({ remindersEnabled: !state.preferences.remindersEnabled });
+      });
+      menu.append(progBtn, remBtn);
+    });
+  });
+
+  createForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    const title = field.value.trim();
+    const title = newTitle.value.trim();
     if (!title) return;
     const due = newDue.value;
     const time = due ? newTime.value : "";
     const priority = newPriority.value;
-    const group = newGroup.value.trim();
+    const group = newGroup.value.trim() || state.selectedGroup;
+    const durationVal = Number(newDuration.value);
     const reminderAt = toLocalIsoWithOffset(newReminder.value);
-    void perform(async () => {
+    void runAction(async () => {
       await call("create", {
         title,
+        kind: state.activeKind,
         ...(due ? { due } : {}),
         ...(time ? { time } : {}),
+        ...(Number.isInteger(durationVal) && durationVal >= 5 ? { duration: durationVal } : {}),
         ...(priority && priority !== "none" ? { priority } : {}),
         ...(group ? { group } : {}),
         ...(reminderAt ? { reminderAt } : {}),
       });
-      form.reset();
+      createForm.reset();
       createOptions.hidden = true;
       toggleOptionsBtn.setAttribute("aria-expanded", "false");
-      activeFilter = "all";
-      document.querySelectorAll("[data-filter]").forEach((item) => item.setAttribute("aria-pressed", String(item.dataset.filter === "all")));
-      await load();
-      field.focus();
+      if (state.activeFilter === "done" || state.activeFilter === "archived") {
+        state.activeFilter = "all";
+        document.querySelectorAll("[data-filter]").forEach((b) =>
+          b.setAttribute("aria-pressed", String(b.dataset.filter === "all")),
+        );
+      }
+      await loadSnapshot();
+      newTitle.focus();
     });
   });
 
-  editForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (!editingId) return;
-    void perform(async () => {
+  document.querySelector("#bulk-done").addEventListener("click", () => {
+    const ids = [...state.selectedIds];
+    if (!ids.length) return;
+    void runAction(async () => {
+      await call("taskBatchUpdate", { ids, patch: { done: true } });
+      state.selectedIds.clear();
+      state.selectMode = false;
+      await loadSnapshot();
+    });
+  });
+  document.querySelector("#bulk-archive").addEventListener("click", () => {
+    const ids = [...state.selectedIds];
+    if (!ids.length) return;
+    void runAction(async () => {
+      await call("taskBatchUpdate", { ids, patch: { archived: true } });
+      state.selectedIds.clear();
+      state.selectMode = false;
+      await loadSnapshot();
+    });
+  });
+  document.querySelector("#bulk-queue").addEventListener("click", () => {
+    const ids = [...state.selectedIds];
+    if (!ids.length) return;
+    void runAction(async () => {
+      for (const taskId of ids) {
+        await call("entryCreate", { taskId, date: state.markedDate });
+      }
+      state.selectedIds.clear();
+      state.selectMode = false;
+      await loadSnapshot();
+    });
+  });
+  document.querySelector("#bulk-delete").addEventListener("click", () => {
+    const ids = [...state.selectedIds];
+    if (!ids.length) return;
+    void runAction(async () => {
+      await call("taskBatchDelete", { ids });
+      state.selectedIds.clear();
+      state.selectMode = false;
+      await loadSnapshot();
+    });
+  });
+  document.querySelector("#bulk-exit").addEventListener("click", () => {
+    state.selectedIds.clear();
+    state.selectMode = false;
+    renderAll();
+  });
+
+  document.querySelectorAll("[data-detail-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchDetailTab(btn.dataset.detailTab));
+  });
+  document.querySelector("#detail-close").addEventListener("click", closeDetailModal);
+  document.querySelector("#detail-cancel").addEventListener("click", closeDetailModal);
+  detailModal.addEventListener("click", (event) => {
+    if (event.target === detailModal) closeDetailModal();
+  });
+
+  document.querySelector("#detail-save").addEventListener("click", () => {
+    if (!state.detailTaskId) return;
+    const title = document.querySelector("#edit-title").value.trim();
+    if (!title) return;
+    const due = document.querySelector("#edit-due").value;
+    const time = due ? document.querySelector("#edit-time").value : "";
+    const durRaw = document.querySelector("#edit-duration").value;
+    const duration = durRaw === "" ? 0 : Number(durRaw);
+    void runAction(async () => {
       await call("update", {
-        id: editingId,
-        title: editTitle.value.trim(),
-        due: editDue.value,
-        time: editDue.value ? editTime.value : "",
-        priority: editPriority.value,
-        group: editGroup.value.trim(),
-        reminderAt: toLocalIsoWithOffset(editReminder.value),
-        notes: editNotes.value,
+        id: state.detailTaskId,
+        title,
+        kind: document.querySelector("#edit-kind").value,
+        group: document.querySelector("#edit-group").value.trim(),
+        priority: document.querySelector("#edit-priority").value,
+        due,
+        time,
+        duration: Number.isInteger(duration) && duration >= 0 ? duration : 0,
+        reminderAt: toLocalIsoWithOffset(document.querySelector("#edit-reminder").value),
+        notes: document.querySelector("#edit-notes").value,
       });
-      closeEditor();
-      await load();
+      closeDetailModal();
+      await loadSnapshot();
     });
   });
 
-  parent.postMessage({ channel: CHANNEL, id: ++nextId, type: "hello" }, "*");
-  void perform(() => load());
+  detailArchiveBtn.addEventListener("click", () => {
+    if (!state.detailTaskId) return;
+    const task = state.items.find((item) => item.id === state.detailTaskId);
+    if (!task) return;
+    void runAction(async () => {
+      await call("archive", { id: task.id, archived: !task.archived });
+      closeDetailModal();
+      await loadSnapshot();
+    });
+  });
+
+  detailDeleteBtn.addEventListener("click", () => {
+    if (!state.detailTaskId) return;
+    if (!state.detailDeleteArmed) {
+      state.detailDeleteArmed = true;
+      detailDeleteBtn.textContent = "确认删除";
+      return;
+    }
+    const id = state.detailTaskId;
+    void runAction(async () => {
+      await call("delete", { id });
+      closeDetailModal();
+      await loadSnapshot();
+    });
+  });
+
+  document.querySelector("#add-entry-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!state.detailTaskId) return;
+    const date = document.querySelector("#entry-date").value;
+    const startTime = document.querySelector("#entry-start").value;
+    const duration = Number(document.querySelector("#entry-dur").value) || 30;
+    if (!date) return;
+    void runAction(async () => {
+      await call("entryCreate", {
+        taskId: state.detailTaskId,
+        date,
+        ...(startTime ? { startTime } : {}),
+        duration,
+      });
+      document.querySelector("#entry-start").value = "";
+      await loadSnapshot();
+    });
+  });
+
+  document.querySelector("#time-close").addEventListener("click", closeTimeModal);
+  document.querySelector("#tm-cancel").addEventListener("click", closeTimeModal);
+  timeModal.addEventListener("click", (event) => {
+    if (event.target === timeModal) closeTimeModal();
+  });
+  document.querySelector("#tm-clear-time").addEventListener("click", () => {
+    document.querySelector("#tm-start").value = "";
+  });
+  timeForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!state.timeEntryId) return;
+    const date = document.querySelector("#tm-date").value;
+    const startTime = document.querySelector("#tm-start").value;
+    const duration = Number(document.querySelector("#tm-dur").value) || 30;
+    const entryRef = state.timeEntryId;
+    void runAction(async () => {
+      if (entryRef.startsWith("new:")) {
+        await call("entryCreate", {
+          taskId: entryRef.slice(4),
+          date,
+          ...(startTime ? { startTime } : {}),
+          duration,
+        });
+      } else {
+        await call("entryUpdate", { id: entryRef, date, startTime, duration });
+      }
+      closeTimeModal();
+      await loadSnapshot();
+    });
+  });
+
+  const vSplitter = document.querySelector("#v-splitter");
+  vSplitter.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    vSplitter.setPointerCapture(event.pointerId);
+    vSplitter.classList.add("dragging");
+    const startX = event.clientX;
+    const startWidth = state.preferences.listWidth || 390;
+    let width = startWidth;
+    const onMove = (e) => {
+      width = Math.max(280, Math.min(window.innerWidth - 320, startWidth + e.clientX - startX));
+      shell.style.setProperty("--list-w", `${width}px`);
+    };
+    const onUp = () => {
+      vSplitter.classList.remove("dragging");
+      vSplitter.removeEventListener("pointermove", onMove);
+      vSplitter.removeEventListener("pointerup", onUp);
+      vSplitter.removeEventListener("pointercancel", onUp);
+      savePrefs({ listWidth: Math.round(width) });
+    };
+    vSplitter.addEventListener("pointermove", onMove);
+    vSplitter.addEventListener("pointerup", onUp);
+    vSplitter.addEventListener("pointercancel", onUp);
+  });
+
+  const hHandle = document.querySelector("#h-handle");
+  hHandle.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    hHandle.setPointerCapture(event.pointerId);
+    const startY = event.clientY;
+    const startPct = state.weekCollapsed ? 8 : state.stackedHeightPct;
+    let moved = false;
+    let pct = startPct;
+    const onMove = (e) => {
+      if (Math.abs(e.clientY - startY) > 4) moved = true;
+      pct = Math.max(12, Math.min(82, startPct + ((e.clientY - startY) / window.innerHeight) * 100));
+      state.weekCollapsed = pct < 16;
+      state.stackedHeightPct = pct;
+      updateLayoutClasses();
+    };
+    const onUp = () => {
+      hHandle.removeEventListener("pointermove", onMove);
+      hHandle.removeEventListener("pointerup", onUp);
+      hHandle.removeEventListener("pointercancel", onUp);
+      if (!moved) {
+        if (state.weekCollapsed) {
+          state.weekCollapsed = false;
+          state.stackedHeightPct = 38;
+        } else if (state.stackedHeightPct < 65) {
+          state.stackedHeightPct = 76;
+        } else {
+          state.weekCollapsed = true;
+        }
+        updateLayoutClasses();
+      }
+    };
+    hHandle.addEventListener("pointermove", onMove);
+    hHandle.addEventListener("pointerup", onUp);
+    hHandle.addEventListener("pointercancel", onUp);
+  });
+
+  document.addEventListener("click", (event) => {
+    if (!popoverLayer.hidden && !popoverLayer.contains(event.target)) {
+      closePopover();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      event.altKey &&
+      !event.shiftKey &&
+      (event.code === "KeyK" || event.key.toLowerCase() === "k")
+    ) {
+      event.preventDefault();
+      parent.postMessage({ channel: CHANNEL, type: "shortcut", action: "toggleTodoDock" }, "*");
+      return;
+    }
+    if (event.key === "Escape") {
+      if (!popoverLayer.hidden) closePopover();
+      else if (!timeModal.hidden) closeTimeModal();
+      else if (!detailModal.hidden) closeDetailModal();
+      else if (state.inlineEditId === null) {
+        const active = document.activeElement;
+        const editing =
+          active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT");
+        if (!editing) {
+          parent.postMessage({ channel: CHANNEL, type: "escape" }, "*");
+        }
+      }
+    }
+  });
+  window.addEventListener("resize", () => {
+    updateLayoutClasses();
+    const bucket = window.innerWidth < 400 ? "xs" : window.innerWidth < 430 ? "sm" : "md";
+    if (bucket !== state.lastNarrowBucket) {
+      state.lastNarrowBucket = bucket;
+      renderWeekPane();
+    }
+  });
+
+  window.addEventListener("message", (event) => {
+    const payload = event.data;
+    if (event.source !== parent || payload?.channel !== CHANNEL) return;
+    if (payload.theme || payload.tokens) {
+      applyHostTokens(payload.theme, payload.tokens);
+    }
+    if (payload.type === "notify" || payload.event === "views.notify") {
+      if (state.busy || hasActiveInlineEditor()) state.pendingRefresh = true;
+      else void runAction(() => loadSnapshot());
+      return;
+    }
+    const request = pendingRpc.get(payload.id);
+    if (!request) return;
+    pendingRpc.delete(payload.id);
+    if (payload.error) {
+      request.reject(
+        new Error(typeof payload.error === "string" ? payload.error : payload.error.message || "操作失败"),
+      );
+    } else {
+      request.resolve(payload.value);
+    }
+  });
+
+  parent.postMessage({ channel: CHANNEL, id: ++nextRpcId, type: "hello" }, "*");
+  void runAction(() => loadSnapshot());
 </script>
 </body>
 </html>

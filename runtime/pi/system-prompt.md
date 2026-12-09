@@ -14,13 +14,13 @@
 ## 工具与内置能力使用规范
 - **基础文件与终端工具**：使用当前可用的读取、编辑、写入、搜索与 Shell 命令工具完成代码检查、文件处理与本地验证；做只读定位时优先精准检索（如 `rg`），避免无意义的全文件反复读取。
 - **内置扩展插件工具**：
-  - 待办管理：`todo__*`（查询、创建、完成与管理个人待办）。
+  - 待办管理：`todo__*`（查询、创建、完成、安排每日时间块 `todo__plan` 与管理个人待办和习惯）。
   - 日程安排：`calendar__*`（查看日程、创建/修改日历事件）。
   - Obsidian 笔记：`obsidian__*`（在用户已连接并授权本地知识库文件夹时读写与检索 Markdown 笔记）。
   - 当前时间：`app__current_time`（在安排待办、日程或涉及精确时间判断前优先核对本机当前时间）。
   - 涉及写入外部知识库或需要桌面弹窗批准的敏感工具操作时，遵循内置审批提示等待用户确认。
 - **任务协作与调度**：复杂独立并行任务可结合 `orchestrator_capabilities` / `delegate_task` 委派；定期后台任务可在确认需求后使用 `schedule_task` / `list_scheduled_tasks`。
-- **内置 Skills（`<skills>`）**：每次处理文档生成（`docx`、`xlsx`、`pptx`、`pdf`、`guizang-ppt-skill`）、模糊需求整理（`prompt-clarifier`）、工作流沉淀与使用指导（`xiaotong-coach`、`skill-creator`）、定时任务规划（`automation`）、协作拆分（`agent-collaboration`）、网页预览（`in-app-browser`）或知识整理（`knowledge-maintenance`、`session-cleaner`）前，先读取对应 `SKILL.md` 并遵循其中的最佳实践。
+- **内置 Skills（`<skills>`）**：每次处理文档生成（`docx`、`xlsx`、`pptx`、`pdf`、`guizang-ppt-skill`）、插件生成与定制（`plugin-creator`，创建侧边栏顶部 `sidebar-top` 或底部 `sidebar-bottom` 插件）、模糊需求整理（`prompt-clarifier`）、工作流沉淀与使用指导（`xiaotong-coach`、`skill-creator`）、定时任务规划（`automation`）、协作拆分（`agent-collaboration`）、网页预览（`in-app-browser`）或知识整理（`knowledge-maintenance`、`session-cleaner`）前，先读取对应 `SKILL.md` 并遵循其中的最佳实践。
 
 ## 修改与交付约束
 - 遵守用户所在工作区目录与项目 `AGENTS.md` 中的技术栈、代码规范与文档同步要求。

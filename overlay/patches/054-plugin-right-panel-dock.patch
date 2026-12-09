@@ -1,0 +1,350 @@
+diff --git a/apps/web/src/routes/_chat.tsx b/apps/web/src/routes/_chat.tsx
+index b5207b0..769f7bd 100644
+--- a/apps/web/src/routes/_chat.tsx
++++ b/apps/web/src/routes/_chat.tsx
+@@ -1,3 +1,4 @@
++import { useState } from "react";
+ import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
+ 
+ import { ThreadRouteView } from "../components/ThreadRouteView";
+@@ -7,25 +8,33 @@ import { SidebarInset } from "../components/ui/sidebar";
+ import { resolveThreadRouteTarget } from "../threadRoutes";
+ import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
+ import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
++import { PluginDockHost } from "../components/plugins/PluginDockHost";
+ import { PluginRuntimeSync } from "../components/plugins/PluginRuntimeSync";
+ import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
+ 
+ function ChatRouteLayout() {
+   // Render both routes here so draft promotion keeps the same ChatView mounted.
+   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
++  const [dockRowElement, setDockRowElement] = useState<HTMLDivElement | null>(null);
+   return (
+     <>
+       <PluginRuntimeSync />
+       {shownTarget?.kind === "server" && !modalOpen ? (
+         <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
+       ) : null}
+-      {shownTarget ? (
+-        <ThreadRouteView target={shownTarget} background={modalOpen} />
+-      ) : modalOpen ? (
+-        <SidebarInset className="h-dvh" />
+-      ) : (
+-        <Outlet />
+-      )}
++      <div
++        ref={setDockRowElement}
++        className="flex h-svh min-h-0 min-w-0 flex-1 overflow-hidden md:h-dvh"
++      >
++        {shownTarget ? (
++          <ThreadRouteView target={shownTarget} background={modalOpen} />
++        ) : modalOpen ? (
++          <SidebarInset className="h-dvh" />
++        ) : (
++          <Outlet />
++        )}
++        <PluginDockHost container={dockRowElement} available={!modalOpen && shownTarget !== null} />
++      </div>
+       {modalOpen ? <Outlet /> : null}
+       <GlobalVoiceInputIndicator hidden={modalOpen} />
+     </>
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 5e1e6c2..3f63291 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -8,6 +8,9 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { useGT, useMessages } from "gt-react";
+ import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
+ import { PluginApprovalBanner } from "./plugins/PluginApprovalBanner";
++import { pluginInsertContextEvent, type PluginInsertContextDetail } from "./plugins/pluginClient";
++import { pluginContextReference } from "./plugins/pluginContext";
++import { usePluginDockStore } from "./plugins/pluginDockStore";
+ import type { ReactNode } from "react";
+ import { LeaderSupervisoryBar } from "./leader/LeaderSupervisoryBar";
+ import { workspaceAreaProps } from "../lib/workspaceFocus";
+@@ -1130,7 +1133,13 @@ export default function ChatView(props: ChatViewProps) {
+     visibleRightPanelSurfaces.find((surface) => surface.id === activeRightPanelSurface?.id) ??
+     visibleRightPanelSurfaces.at(-1) ??
+     null;
+-  const rightPanelOpen = rightPanelState.isOpen;
++  const pluginDockOpen = usePluginDockStore((state) => state.dockOpen);
++  const pluginDockActivationTick = usePluginDockStore((state) => state.dockActivationTick);
++  const pluginDockCatalog = usePluginDockStore((state) => state.catalog);
++  const rightPanelUserActionRevision = useRightPanelStore((state) =>
++    activeThreadKey ? (state.userActionRevisionByThreadKey[activeThreadKey] ?? 0) : 0,
++  );
++  const rightPanelOpen = rightPanelState.isOpen && !pluginDockOpen;
+   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
+     usePanelAnimationSettings();
+   const rightPanelPresenceValue = {
+@@ -1159,6 +1168,7 @@ export default function ChatView(props: ChatViewProps) {
+   const rightPanelMaximized =
+     !embedded && canMaximizeRightPanel && rightPanelState.maximized === true;
+   const inlineRightPanelOwnsTitleBar = rightPanelOpen && !shouldUsePlanSidebarSheet;
++  const inlinePluginDockOwnsTitleBar = pluginDockOpen && !shouldUsePlanSidebarSheet;
+   const [threadPanelPopoverHandle] = useState(PopoverCreateHandle);
+   const [chatCanvasStore] = useState(createChatCanvasStore);
+ 
+@@ -2916,6 +2926,65 @@ export default function ChatView(props: ChatViewProps) {
+     },
+   });
+ 
++  const lastPluginDockTickRef = useRef(pluginDockActivationTick);
++  useEffect(() => {
++    if (pluginDockActivationTick === lastPluginDockTickRef.current) return;
++    lastPluginDockTickRef.current = pluginDockActivationTick;
++    if (
++      !embedded &&
++      !backgroundThread &&
++      activeThreadRef &&
++      usePluginDockStore.getState().dockOpen &&
++      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, activeThreadRef).isOpen
++    ) {
++      useRightPanelStore.getState().close(activeThreadRef);
++    }
++  }, [pluginDockActivationTick, embedded, backgroundThread, activeThreadRef]);
++
++  const lastRightPanelActionRef = useRef({
++    threadKey: activeThreadKey,
++    revision: rightPanelUserActionRevision,
++  });
++  useEffect(() => {
++    const previous = lastRightPanelActionRef.current;
++    lastRightPanelActionRef.current = {
++      threadKey: activeThreadKey,
++      revision: rightPanelUserActionRevision,
++    };
++    if (
++      !embedded &&
++      !backgroundThread &&
++      previous.threadKey === activeThreadKey &&
++      rightPanelUserActionRevision > previous.revision &&
++      rightPanelState.isOpen
++    ) {
++      usePluginDockStore.getState().yieldDockToThreadPanel();
++    }
++  }, [
++    activeThreadKey,
++    rightPanelUserActionRevision,
++    rightPanelState.isOpen,
++    embedded,
++    backgroundThread,
++  ]);
++
++  useEffect(() => {
++    if (embedded || backgroundThread) return;
++    const onInsertContext = (event: Event) => {
++      const detail = (event as CustomEvent<PluginInsertContextDetail | undefined>).detail;
++      if (!detail?.kind || !detail.id || !detail.label) return;
++      const reference = pluginContextReference(detail.kind, detail.id, detail.label);
++      const inserted = composerRef.current?.insertTextAtEnd(`${reference} `, {
++        ensureLeadingBoundary: true,
++      });
++      if (inserted) {
++        focusComposerStable();
++      }
++    };
++    window.addEventListener(pluginInsertContextEvent, onInsertContext);
++    return () => window.removeEventListener(pluginInsertContextEvent, onInsertContext);
++  }, [embedded, backgroundThread, composerRef, focusComposerStable]);
++
+   // A focused desktop browser page forwards these chords as menu actions.
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to desktop bridge menu actions that toggle the right panel
+   useEffect(() => {
+@@ -3477,8 +3546,12 @@ export default function ChatView(props: ChatViewProps) {
+           className="pointer-events-none fixed top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] h-[var(--workspace-topbar-height)] w-28 [-webkit-app-region:no-drag]"
+         />
+       ) : null}
+-      {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
+-      {showThreadDetails && inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
++      {!rightPanelControlsAtRoot && !rightPanelControlsInPanel && !inlinePluginDockOwnsTitleBar
++        ? panelLayoutControls
++        : null}
++      {showThreadDetails && (inlineRightPanelOwnsTitleBar || inlinePluginDockOwnsTitleBar)
++        ? threadPanelHeaderControl
++        : null}
+       {headerContent}
+     </header>
+   );
+@@ -3514,7 +3587,9 @@ export default function ChatView(props: ChatViewProps) {
+           state={deviceState}
+         />
+       )}
+-      {rightPanelControlsAtRoot && !embedded ? panelLayoutControls : null}
++      {rightPanelControlsAtRoot && !embedded && !inlinePluginDockOwnsTitleBar
++        ? panelLayoutControls
++        : null}
+       <div
+         className={cn(
+           "flex min-h-0 min-w-0 flex-col overflow-x-hidden",
+@@ -4209,6 +4284,19 @@ export default function ChatView(props: ChatViewProps) {
+           deviceAvailable={!isXtworkDesktop() && activeThreadRef !== null}
+           sideChatAvailable={sideChat.available}
+           sideChatDisabledReason={sideChatDisabledReason}
++          pluginSurfaces={pluginDockCatalog}
++          onAddPlugin={(pluginId, viewId) => {
++            const matched = pluginDockCatalog.find(
++              (entry) => entry.pluginId === pluginId && entry.viewId === viewId,
++            );
++            if (!matched) return;
++            usePluginDockStore.getState().openInDock({
++              pluginId: matched.pluginId,
++              viewId: matched.viewId,
++              title: matched.title,
++              iconKey: matched.iconKey,
++            });
++          }}
+         >
+           {rightPanelContent}
+         </ChatRightPanel>
+diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/components/RightPanelTabs.tsx
+index d799576..2e9c8d4 100644
+--- a/apps/web/src/components/RightPanelTabs.tsx
++++ b/apps/web/src/components/RightPanelTabs.tsx
+@@ -83,12 +83,15 @@ import {
+   Menu,
+   MenuItem,
+   MenuPopup,
++  MenuSeparator,
+   MenuShortcut,
+   MenuSub,
+   MenuSubPopup,
+   MenuSubTrigger,
+   MenuTrigger,
+ } from "~/components/ui/menu";
++import { PluginIcon } from "./plugins/PluginSidebarSlots";
++import type { SidebarPluginEntry } from "./plugins/pluginSidebarModel";
+ import { useBrowserDefaults } from "~/browser/browserDefaults";
+ import { ScrollArea } from "~/components/ui/scroll-area";
+ import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
+@@ -153,6 +156,8 @@ export interface RightPanelTabsProps {
+   onAddDevice: () => void;
+   /** Absent where side chats are not offered. */
+   onAddSideChat?: (() => void) | undefined;
++  pluginSurfaces?: ReadonlyArray<SidebarPluginEntry> | undefined;
++  onAddPlugin?: ((pluginId: string, viewId: string) => void) | undefined;
+   browserAvailable: boolean;
+   terminalAvailable: boolean;
+   diffAvailable: boolean;
+@@ -345,6 +350,8 @@ function RightPanelEmptyState(props: {
+   onAddDevice: () => void;
+   /** Absent where side chats are not offered. */
+   onAddSideChat?: (() => void) | undefined;
++  pluginSurfaces?: ReadonlyArray<SidebarPluginEntry> | undefined;
++  onAddPlugin?: ((pluginId: string, viewId: string) => void) | undefined;
+   browserAvailable: boolean;
+   terminalAvailable: boolean;
+   diffAvailable: boolean;
+@@ -441,8 +448,24 @@ function RightPanelEmptyState(props: {
+   const highlightIndex =
+     availableActions.length === 0 ? -1 : Math.min(highlight, availableActions.length - 1);
+ 
++  const pluginLauncherActions = (props.pluginSurfaces ?? []).map((entry) => ({
++    key: `${entry.pluginId}:${entry.viewId}`,
++    entry,
++    shortcut: entry.pluginId === "todo" ? "K" : "",
++    available: Boolean(props.onAddPlugin),
++    onClick: () => props.onAddPlugin?.(entry.pluginId, entry.viewId),
++  }));
++
+   const handleShortcut = useEffectEvent((event: KeyboardEvent) => {
+-    const action = surfaceShortcutActionForKey(availableActions, event);
++    const coreAction = surfaceShortcutActionForKey(availableActions, event);
++    const pluginAction =
++      coreAction === null
++        ? surfaceShortcutActionForKey(
++            pluginLauncherActions.filter((item) => item.shortcut.length > 0),
++            event,
++          )
++        : null;
++    const action = coreAction ?? pluginAction;
+     if (!action) return;
+     if (document.querySelector(LAUNCHER_SHORTCUT_BLOCKING_LAYERS)) return;
+     const target = event.composedPath()[0] ?? event.target;
+@@ -589,6 +612,25 @@ function RightPanelEmptyState(props: {
+               />
+             ),
+           )}
++          {pluginLauncherActions.map((item) => (
++            <div key={item.key} className="group relative">
++              <button
++                type="button"
++                onClick={item.onClick}
++                className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60"
++              >
++                <span className="relative inline-flex shrink-0">
++                  <PluginIcon
++                    pluginId={item.entry.pluginId}
++                    iconKey={item.entry.iconKey}
++                    className="size-4"
++                  />
++                </span>
++                <span className="min-w-0 flex-1 truncate">{item.entry.title}</span>
++                {item.shortcut ? <Kbd>{item.shortcut}</Kbd> : null}
++              </button>
++            </div>
++          ))}
+         </div>
+       </div>
+     </div>
+@@ -1257,8 +1299,24 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
+     showSurfaceAction(action, developerFeatures),
+   );
+ 
++  const pluginMenuActions = (props.pluginSurfaces ?? []).map((entry) => ({
++    key: `${entry.pluginId}:${entry.viewId}`,
++    entry,
++    shortcut: entry.pluginId === "todo" ? "K" : "",
++    available: Boolean(props.onAddPlugin),
++    onClick: () => props.onAddPlugin?.(entry.pluginId, entry.viewId),
++  }));
++
+   const handleAddSurfaceMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+-    const action = surfaceShortcutActionForKey(addSurfaceActions, event.nativeEvent);
++    const coreAction = surfaceShortcutActionForKey(addSurfaceActions, event.nativeEvent);
++    const pluginAction =
++      coreAction === null
++        ? surfaceShortcutActionForKey(
++            pluginMenuActions.filter((item) => item.shortcut.length > 0),
++            event.nativeEvent,
++          )
++        : null;
++    const action = coreAction ?? pluginAction;
+     if (!action) return;
+     event.preventDefault();
+     event.stopPropagation();
+@@ -1589,6 +1647,25 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
+                       </SurfaceMenuItem>
+                     );
+                   })}
++                  {pluginMenuActions.length > 0 ? (
++                    <>
++                      <MenuSeparator />
++                      {pluginMenuActions.map((item) => (
++                        <MenuItem
++                          key={item.key}
++                          onClick={item.onClick}
++                          {...(item.shortcut ? { "aria-keyshortcuts": item.shortcut } : {})}
++                        >
++                          <PluginIcon
++                            pluginId={item.entry.pluginId}
++                            iconKey={item.entry.iconKey}
++                          />
++                          {item.entry.title}
++                          {item.shortcut ? <MenuShortcut>{item.shortcut}</MenuShortcut> : null}
++                        </MenuItem>
++                      ))}
++                    </>
++                  ) : null}
+                 </MenuPopup>
+               </Menu>
+             ) : null}
+@@ -1667,6 +1744,8 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
+             onAddPullRequests={props.onAddPullRequests}
+             onAddDevice={props.onAddDevice}
+             onAddSideChat={props.onAddSideChat}
++            pluginSurfaces={props.pluginSurfaces}
++            onAddPlugin={props.onAddPlugin}
+             browserAvailable={props.browserAvailable}
+             terminalAvailable={props.terminalAvailable}
+             diffAvailable={props.diffAvailable}

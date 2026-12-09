@@ -42,7 +42,7 @@ function basePlugins(): PluginSnapshot[] {
       pendingCapabilities: [],
       tools: ["todo__create"],
       view: true,
-      views: [{ id: "todo", title: "待办", placement: "panel", entry: "ui/todo.html" }],
+      views: [{ id: "todo", title: "待办", placement: "sidebar-top", entry: "ui/todo.html" }],
     },
     {
       pluginId: "obsidian",
@@ -197,6 +197,8 @@ it("manages functional, fs.folder, appearance plugins, and audit logs while hidi
     await using screen = await render(<XtworkPluginsSettings />);
 
     await expect.element(screen.getByText("待办").first()).toBeVisible();
+    await expect.element(screen.getByText("边栏顶部").first()).toBeVisible();
+    await expect.element(screen.getByText("边栏底部").first()).toBeVisible();
     await expect.element(screen.getByText("在对话中检索与引用上下文 (@)").first()).toBeVisible();
     await expect.element(screen.getByText("云端模型出站隐私说明")).toBeVisible();
     await expect.element(screen.getByText("todo__create")).toBeVisible();

@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { toKindScopedComposerContextId } from "@t3tools/shared/composerContextReferences";
+import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import {
   callPluginView,
+  dispatchPluginInsertContext,
   dispatchPluginsChanged,
+  dispatchToggleTodoDock,
   fetchPluginViewHtml,
   pluginsChangedEvent,
   pluginViewsNotifyEvent,
   setPluginEnabled,
   setPluginFolder,
 } from "./pluginClient";
+import { registerPluginContextItem, resolveAndCachePluginContext } from "./pluginContext";
 
 const CHANNEL = "xtwork:plugin-view";
 
@@ -90,12 +95,18 @@ export function PluginViewFrame({
   pluginId,
   viewId,
   title,
+  pointerEventsDisabled = false,
+  onEscape,
 }: {
   readonly pluginId: string;
   readonly viewId: string;
   readonly title: string;
+  readonly pointerEventsDisabled?: boolean | undefined;
+  readonly onEscape?: (() => void) | undefined;
 }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
   const [html, setHtml] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
@@ -189,6 +200,37 @@ export function PluginViewFrame({
         } catch (cause) {
           reply({ error: cause instanceof Error ? cause.message : "文件夹授权失败" });
         }
+        return;
+      }
+
+      if (request.type === "insertContext") {
+        const kind = typeof request.kind === "string" ? request.kind.trim() : "";
+        const itemId = typeof request.itemId === "string" ? request.itemId.trim() : "";
+        const label = typeof request.label === "string" ? request.label.trim() : "";
+        if (!kind || !itemId || !label || kind.length > 48 || itemId.length > 200 || label.length > 240) {
+          reply({ error: "Invalid context payload." });
+          return;
+        }
+        registerPluginContextItem({ pluginId, kind, id: itemId, label });
+        void resolveAndCachePluginContext(
+          kind,
+          toKindScopedComposerContextId(kind, itemId),
+          label,
+        );
+        dispatchPluginInsertContext({ pluginId, kind, id: itemId, label });
+        reply({ value: { inserted: true } });
+        return;
+      }
+
+      if (request.type === "shortcut") {
+        if (request.action === "toggleTodoDock") {
+          dispatchToggleTodoDock();
+        }
+        return;
+      }
+
+      if (request.type === "escape") {
+        onEscapeRef.current?.();
       }
     }
 
@@ -255,7 +297,10 @@ export function PluginViewFrame({
       title={title}
       sandbox="allow-scripts allow-forms"
       srcDoc={withInitialHostTheme(html)}
-      className="min-h-0 w-full flex-1 border-0"
+      className={cn(
+        "min-h-0 w-full flex-1 border-0",
+        pointerEventsDisabled && "pointer-events-none",
+      )}
       onLoad={postThemeSync}
     />
   );

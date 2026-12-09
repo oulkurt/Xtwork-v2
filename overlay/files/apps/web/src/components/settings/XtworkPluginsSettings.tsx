@@ -39,6 +39,11 @@ import {
   type PluginDiagnostic,
   type PluginSnapshot,
 } from "../plugins/pluginClient";
+import {
+  defaultSurfaceLabel,
+  primaryInteractiveViewForPlugin,
+  sidebarPlacementLabel,
+} from "../plugins/pluginSidebarModel";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import {
   AlertDialog,
@@ -94,14 +99,21 @@ function formatAuditTime(ts: string): string {
 }
 
 function hasPanelView(plugin: PluginSnapshot): boolean {
-  return (
-    Boolean(plugin.views?.some((view) => view.placement === "panel")) ||
-    (plugin.view && (!plugin.views || plugin.views.length === 0))
-  );
+  return primaryInteractiveViewForPlugin(plugin) !== null;
 }
 
 function panelViewId(plugin: PluginSnapshot): string {
-  return plugin.views?.find((view) => view.placement === "panel")?.id ?? plugin.pluginId;
+  return primaryInteractiveViewForPlugin(plugin)?.id ?? plugin.pluginId;
+}
+
+function pluginPlacementBadgeLabel(plugin: PluginSnapshot): string | null {
+  const view = primaryInteractiveViewForPlugin(plugin);
+  return view ? sidebarPlacementLabel(view.placement) : null;
+}
+
+function pluginDefaultSurfaceBadgeLabel(plugin: PluginSnapshot): string | null {
+  const view = primaryInteractiveViewForPlugin(plugin);
+  return view ? defaultSurfaceLabel(view.defaultSurface) : null;
 }
 
 function themeSwatchColors(plugin: PluginSnapshot): ReadonlyArray<string> {
@@ -538,6 +550,8 @@ export function XtworkPluginsSettings() {
             const pluginError = pluginErrors[plugin.pluginId];
             const errorMessage = pluginError?.message ?? plugin.error ?? null;
             const usesFolder = plugin.capabilities.includes("fs.folder");
+            const placementLabel = pluginPlacementBadgeLabel(plugin);
+            const surfaceLabel = pluginDefaultSurfaceBadgeLabel(plugin);
             const busy = busyPluginId === plugin.pluginId;
             return (
               <SettingsRow
@@ -546,6 +560,16 @@ export function XtworkPluginsSettings() {
                   <span className="flex flex-wrap items-center gap-2">
                     <span>{plugin.name}</span>
                     <span className="text-xs font-normal text-muted-foreground">v{plugin.version}</span>
+                    {placementLabel ? (
+                      <Badge variant="outline" size="sm">
+                        {placementLabel}
+                      </Badge>
+                    ) : null}
+                    {surfaceLabel ? (
+                      <Badge variant="outline" size="sm">
+                        {surfaceLabel}
+                      </Badge>
+                    ) : null}
                     {plugin.source === "local" ? (
                       <Badge variant="secondary" size="sm">
                         本地

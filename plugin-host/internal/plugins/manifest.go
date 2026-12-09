@@ -61,10 +61,11 @@ type Tool struct {
 	Surface     string          `json:"surface,omitempty"`
 }
 type View struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Placement string `json:"placement"`
-	Entry     string `json:"entry"`
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	Placement      string `json:"placement"`
+	DefaultSurface string `json:"defaultSurface,omitempty"`
+	Entry          string `json:"entry"`
 }
 
 type noNetwork struct{}

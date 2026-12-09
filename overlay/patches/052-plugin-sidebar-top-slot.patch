@@ -1,0 +1,18 @@
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -1,5 +1,6 @@
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { LeaderSidebarSlot } from "./leader/LeaderSidebarSlot";
++import { PluginSidebarTopSlot } from "./plugins/PluginSidebarSlots";
+ import { msg, T, useGT, useMessages } from "gt-react";
+ import { m } from "../i18n/messages";
+ import { attachSidebarTree } from "../lib/sidebarTree";
+@@ -3010,6 +3011,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         className="min-h-full"
+         fixedHeader={
+           <SidebarGroup className="z-[1]">
++            <PluginSidebarTopSlot />
+             <LeaderSidebarSlot onPinnedThreadIdsChange={setLeaderPinnedThreadIds} />
+             <SidebarThreadHeader
+               hasProjects={projectGroups.length > 0}

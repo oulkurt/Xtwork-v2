@@ -1,11 +1,11 @@
 {
   "id": "todo",
   "name": "待办",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "api": 2,
   "kind": "functional",
-  "description": "管理待办事项。",
-  "icon": "plugin-addon-puzzle",
+  "description": "个人待办、习惯与每日时间块规划器。",
+  "icon": "list-todo",
   "worker": "worker.js",
   "capabilities": [
     "storage",
@@ -19,7 +19,7 @@
       {
         "name": "create",
         "title": "新建待办",
-        "description": "Create a todo with a title and optional notes, group, local due date, time, priority, and reminder timestamp.",
+        "description": "Create a todo or routine with a title and optional notes, group, kind, local due date, time, duration in minutes, priority, and reminder timestamp.",
         "surface": "chip",
         "inputSchema": {
           "type": "object",
@@ -38,6 +38,13 @@
               "type": "string",
               "maxLength": 40
             },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "task",
+                "routine"
+              ]
+            },
             "due": {
               "type": "string",
               "description": "User local timezone date YYYY-MM-DD, or empty to clear."
@@ -45,6 +52,12 @@
             "time": {
               "type": "string",
               "description": "User local timezone time HH:MM; requires due, or empty to clear."
+            },
+            "duration": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 720,
+              "description": "Estimated duration in minutes."
             },
             "priority": {
               "type": "string",
@@ -70,7 +83,7 @@
       {
         "name": "list",
         "title": "列出待办",
-        "description": "List todos by filter, optional group or title query, or read one todo by ID. Today and week use the user local timezone; week includes today and the following six days.",
+        "description": "List todos or routines by filter, optional group, kind, or title query, or read one item by ID. Today and week use the user local timezone; week includes today and the following six days.",
         "readOnly": true,
         "inputSchema": {
           "type": "object",
@@ -82,7 +95,16 @@
                 "today",
                 "week",
                 "done",
-                "overdue"
+                "overdue",
+                "archived"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "all",
+                "task",
+                "routine"
               ]
             },
             "group": {
@@ -105,13 +127,13 @@
             "query": {
               "type": "string",
               "maxLength": 200,
-              "description": "Search todo titles."
+              "description": "Search todo titles, notes, and groups."
             },
             "id": {
               "type": "string",
               "minLength": 1,
               "maxLength": 200,
-              "description": "Read one referenced todo by its exact ID, including completed todos."
+              "description": "Read one referenced todo by its exact ID, including completed and archived todos."
             },
             "fullNotes": {
               "type": "boolean",
@@ -126,7 +148,7 @@
       {
         "name": "update",
         "title": "修改待办",
-        "description": "Update an existing todo. Only supplied fields are changed.",
+        "description": "Update an existing todo or routine. Only supplied fields are changed.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -134,10 +156,13 @@
             "title": { "type": "string", "minLength": 1, "maxLength": 200 },
             "notes": { "type": "string", "maxLength": 2000 },
             "group": { "type": "string", "maxLength": 40 },
+            "kind": { "type": "string", "enum": ["task", "routine"] },
             "due": { "type": "string", "description": "User local timezone date YYYY-MM-DD, or empty to clear." },
             "time": { "type": "string", "description": "User local timezone time HH:MM; requires due, or empty to clear." },
+            "duration": { "type": "integer", "minimum": 0, "maximum": 720 },
             "priority": { "type": "string", "enum": ["none", "low", "medium", "high"] },
-            "reminderAt": { "type": "string", "description": "ISO 8601 timestamp with timezone offset for reminder, or empty string to clear." }
+            "reminderAt": { "type": "string", "description": "ISO 8601 timestamp with timezone offset for reminder, or empty string to clear." },
+            "archived": { "type": "boolean" }
           },
           "additionalProperties": false,
           "required": ["id"]
@@ -162,7 +187,7 @@
       {
         "name": "delete",
         "title": "删除待办",
-        "description": "Delete an existing todo.",
+        "description": "Delete an existing todo and its planned schedule entries.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -171,6 +196,23 @@
           },
           "additionalProperties": false,
           "required": ["id"]
+        },
+        "confirm": false
+      },
+      {
+        "name": "plan",
+        "title": "安排待办时间块",
+        "description": "Schedule an existing todo or routine onto a local date with optional start time HH:MM and duration in minutes.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "taskId": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "date": { "type": "string", "description": "Local date in YYYY-MM-DD format." },
+            "startTime": { "type": "string", "description": "Optional local start time in HH:MM format." },
+            "duration": { "type": "integer", "minimum": 5, "maximum": 720 }
+          },
+          "additionalProperties": false,
+          "required": ["taskId", "date"]
         },
         "confirm": false
       }
@@ -186,7 +228,8 @@
       {
         "id": "todo",
         "title": "待办",
-        "placement": "panel",
+        "placement": "sidebar-top",
+        "defaultSurface": "right-panel",
         "entry": "ui/todo.html"
       }
     ]

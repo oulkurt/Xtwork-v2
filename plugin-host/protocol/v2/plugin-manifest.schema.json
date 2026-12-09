@@ -43,7 +43,8 @@
                 "properties": {
                   "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
                   "title": { "type": "string", "minLength": 1 },
-                  "placement": { "enum": ["panel", "sidebar", "settings"] },
+                  "placement": { "enum": ["panel", "sidebar", "sidebar-top", "sidebar-bottom", "settings"] },
+                  "defaultSurface": { "enum": ["modal", "right-panel"] },
                   "entry": { "type": "string", "pattern": "^ui/[^\\\\]+\\.html$", "not": { "pattern": "(^|/)\\.\\.?(/|$)" } }
                 },
                 "required": ["id", "title", "placement", "entry"],

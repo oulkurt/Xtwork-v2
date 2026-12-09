@@ -3,6 +3,17 @@ import { readDesktopPrimaryBearerToken } from "../../environments/primary/deskto
 export const pluginsChangedEvent = "xtwork:plugins-changed";
 export const openPluginPanelEvent = "xtwork:open-plugin-panel";
 export const pluginViewsNotifyEvent = "xtwork:plugin-views-notify";
+export const pluginInsertContextEvent = "xtwork:plugin-insert-context";
+export const toggleTodoDockEvent = "xtwork:toggle-todo-dock";
+
+export type PluginOpenSurface = "auto" | "modal" | "right-panel";
+
+export interface PluginInsertContextDetail {
+  readonly pluginId: string;
+  readonly kind: string;
+  readonly id: string;
+  readonly label: string;
+}
 
 export interface PluginToolDetail {
   readonly name: string;
@@ -17,6 +28,7 @@ export interface PluginViewDescriptor {
   readonly id: string;
   readonly title: string;
   readonly placement: string;
+  readonly defaultSurface?: "modal" | "right-panel";
   readonly entry: string;
 }
 
@@ -165,13 +177,33 @@ export function dispatchPluginsChanged(plugins?: ReadonlyArray<PluginSnapshot>):
   );
 }
 
-export function openPluginPanel(pluginId: string, viewId?: string): void {
+export function openPluginPanel(
+  pluginId: string,
+  viewId?: string,
+  surface: PluginOpenSurface = "auto",
+  toggle = false,
+): void {
   if (typeof window === "undefined") return;
   window.dispatchEvent(
     new CustomEvent(openPluginPanelEvent, {
-      detail: { pluginId, ...(viewId !== undefined ? { viewId } : {}) },
+      detail: {
+        pluginId,
+        ...(viewId !== undefined ? { viewId } : {}),
+        surface,
+        toggle,
+      },
     }),
   );
+}
+
+export function dispatchPluginInsertContext(detail: PluginInsertContextDetail): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(pluginInsertContextEvent, { detail }));
+}
+
+export function dispatchToggleTodoDock(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(toggleTodoDockEvent));
 }
 
 export function dispatchPluginViewsNotify(pluginId?: string): void {

@@ -1,126 +1,95 @@
-import { BookOpenIcon, CalendarIcon, ListTodoIcon, PuzzleIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { CalendarWorkspace } from "../planning/CalendarWorkspace";
-import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
+import {
+  BarChart3Icon,
+  BookOpenIcon,
+  CalendarIcon,
+  ClockIcon,
+  FolderIcon,
+  GlobeIcon,
+  InboxIcon,
+  ListTodoIcon,
+  PuzzleIcon,
+  SparklesIcon,
+  TerminalIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { isMacPlatform } from "../../lib/utils";
+import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { vaultQuoteToChatEvent } from "../vault/vaultClient";
-import { VaultView } from "../vault/VaultView";
 import {
   listPlugins,
-  openPluginPanelEvent,
+  openPluginPanel,
   pluginsChangedEvent,
   type PluginSnapshot,
-  type PluginViewDescriptor,
 } from "./pluginClient";
-import { PluginModalHost } from "./PluginModalHost";
-import { PluginViewFrame } from "./PluginViewFrame";
+import {
+  pluginPanelKey,
+  todoDockShortcutLabel,
+  usePluginDockStore,
+} from "./pluginDockStore";
+import {
+  partitionSidebarPlugins,
+  type PluginSidebarPosition,
+  type SidebarPluginEntry,
+} from "./pluginSidebarModel";
 
-interface PanelPluginEntry {
+export function PluginIcon({
+  pluginId,
+  iconKey,
+  className,
+}: {
   readonly pluginId: string;
-  readonly viewId: string;
-  readonly title: string;
-  readonly iconKey: string | undefined;
-}
-
-const BUILTIN_ORDER = ["todo", "calendar", "obsidian"];
-const BUILTIN_TITLES: Readonly<Record<string, string>> = {
-  todo: "待办",
-  calendar: "日程",
-  obsidian: "Obsidian 笔记",
-};
-
-function pluginOrder(pluginId: string): number {
-  const index = BUILTIN_ORDER.indexOf(pluginId);
-  return index === -1 ? BUILTIN_ORDER.length : index;
-}
-
-function panelViewForPlugin(plugin: PluginSnapshot): PluginViewDescriptor | null {
-  if (!plugin.enabled) return null;
-  const panelView = plugin.views?.find((view) => view.placement === "panel");
-  if (panelView) return panelView;
-  if (plugin.view && (!plugin.views || plugin.views.length === 0)) {
-    return {
-      id: plugin.pluginId,
-      title: plugin.name,
-      placement: "panel",
-      entry: "",
-    };
-  }
-  return null;
-}
-
-function PluginIcon({ pluginId, iconKey }: { readonly pluginId: string; readonly iconKey?: string | undefined }) {
-  if (pluginId === "todo" || iconKey === "todo" || iconKey === "list-todo") {
-    return <ListTodoIcon />;
+  readonly iconKey?: string | undefined;
+  readonly className?: string | undefined;
+}) {
+  if (
+    pluginId === "todo" ||
+    iconKey === "todo" ||
+    iconKey === "list-todo" ||
+    iconKey === "check-square"
+  ) {
+    return <ListTodoIcon className={className} />;
   }
   if (pluginId === "calendar" || iconKey === "calendar") {
-    return <CalendarIcon />;
+    return <CalendarIcon className={className} />;
   }
   if (pluginId === "obsidian" || iconKey === "book-open" || iconKey === "obsidian") {
-    return <BookOpenIcon />;
+    return <BookOpenIcon className={className} />;
   }
-  return <PuzzleIcon />;
+  if (iconKey === "inbox") return <InboxIcon className={className} />;
+  if (iconKey === "sparkles") return <SparklesIcon className={className} />;
+  if (iconKey === "bar-chart" || iconKey === "chart") return <BarChart3Icon className={className} />;
+  if (iconKey === "clock") return <ClockIcon className={className} />;
+  if (iconKey === "folder") return <FolderIcon className={className} />;
+  if (iconKey === "globe") return <GlobeIcon className={className} />;
+  if (iconKey === "terminal") return <TerminalIcon className={className} />;
+  return <PuzzleIcon className={className} />;
 }
 
-function toPanelEntries(plugins: ReadonlyArray<PluginSnapshot>): ReadonlyArray<PanelPluginEntry> {
-  return plugins
-    .toSorted((left, right) => {
-      const orderDiff = pluginOrder(left.pluginId) - pluginOrder(right.pluginId);
-      return orderDiff !== 0 ? orderDiff : left.name.localeCompare(right.name);
-    })
-    .flatMap((plugin) => {
-      const view = panelViewForPlugin(plugin);
-      if (!view) return [];
-      return [
-        {
-          pluginId: plugin.pluginId,
-          viewId: view.id,
-          title: view.title || plugin.name,
-          iconKey: plugin.icon,
-        },
-      ];
-    });
-}
+function useSidebarPluginEntries(
+  position: PluginSidebarPosition,
+): ReadonlyArray<SidebarPluginEntry> {
+  const [entries, setEntries] = useState<ReadonlyArray<SidebarPluginEntry>>([]);
 
-function insertQuoteIntoActiveComposer(noteRelativePath: string, text: string): void {
-  const snippet = `> 引用自 ${noteRelativePath}:\n> ${text.replace(/\r?\n/g, "\n> ")}\n\n`;
-  const composer = document.querySelector<HTMLElement>(".composer-tiptap[contenteditable='true']");
-  if (!composer) {
-    void navigator.clipboard?.writeText(snippet).catch(() => {});
-    return;
-  }
-  composer.focus();
-  const selection = window.getSelection();
-  if (selection) {
-    const range = document.createRange();
-    range.selectNodeContents(composer);
-    range.collapse(false);
-    selection.removeAllRanges();
-    selection.addRange(range);
-  }
-  document.execCommand("insertText", false, snippet);
-}
+  const applyPlugins = useCallback(
+    (plugins: ReadonlyArray<PluginSnapshot>) => {
+      const partitioned = partitionSidebarPlugins(plugins);
+      setEntries(position === "top" ? partitioned.top : partitioned.bottom);
+    },
+    [position],
+  );
 
-export function PluginSidebarSlots() {
-  const [entries, setEntries] = useState<ReadonlyArray<PanelPluginEntry>>([]);
-  const entriesRef = useRef(entries);
-  const [activePanel, setActivePanel] = useState<PanelPluginEntry | null>(null);
-
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    if (typeof window === "undefined" || !window.desktopBridge) return;
-    try {
-      const plugins = await listPlugins(signal);
-      if (!signal?.aborted) {
-        const nextEntries = toPanelEntries(plugins);
-        entriesRef.current = nextEntries;
-        setEntries(nextEntries);
-        setActivePanel((current) => {
-          if (!current) return null;
-          return nextEntries.find((entry) => entry.pluginId === current.pluginId) ?? null;
-        });
-      }
-    } catch {}
-  }, []);
+  const refresh = useCallback(
+    async (signal?: AbortSignal) => {
+      if (typeof window === "undefined" || !window.desktopBridge) return;
+      try {
+        const plugins = await listPlugins(signal);
+        if (!signal?.aborted) {
+          applyPlugins(plugins);
+        }
+      } catch {}
+    },
+    [applyPlugins],
+  );
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.desktopBridge) return;
@@ -131,109 +100,123 @@ export function PluginSidebarSlots() {
       const detail = (event as CustomEvent<{ plugins?: ReadonlyArray<PluginSnapshot> } | undefined>)
         .detail;
       if (Array.isArray(detail?.plugins)) {
-        const nextEntries = toPanelEntries(detail.plugins);
-        entriesRef.current = nextEntries;
-        setEntries(nextEntries);
-        setActivePanel((current) => {
-          if (!current) return null;
-          return nextEntries.find((entry) => entry.pluginId === current.pluginId) ?? null;
-        });
+        applyPlugins(detail.plugins);
         return;
       }
       void refresh();
     };
 
-    const onOpenPanel = (event: Event) => {
-      const detail = (event as CustomEvent<{ pluginId?: string; viewId?: string } | undefined>)
-        .detail;
-      const targetPluginId = detail?.pluginId;
-      if (!targetPluginId) return;
-      const found = entriesRef.current.find(
-        (entry) =>
-          entry.pluginId === targetPluginId &&
-          (detail?.viewId === undefined || entry.viewId === detail.viewId),
-      );
-      if (found) {
-        setActivePanel(found);
-      } else {
-        setActivePanel({
-          pluginId: targetPluginId,
-          viewId: detail?.viewId ?? targetPluginId,
-          title: BUILTIN_TITLES[targetPluginId] ?? targetPluginId,
-          iconKey: targetPluginId,
-        });
-      }
-    };
-
-    const onVaultQuote = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{ noteRelativePath?: string; text?: string } | undefined>
-      ).detail;
-      if (!detail?.noteRelativePath || !detail.text) return;
-      setActivePanel(null);
-      window.setTimeout(() => {
-        insertQuoteIntoActiveComposer(detail.noteRelativePath!, detail.text!);
-      }, 60);
-    };
-
     window.addEventListener(pluginsChangedEvent, onChanged);
-    window.addEventListener(openPluginPanelEvent, onOpenPanel);
-    window.addEventListener(vaultQuoteToChatEvent, onVaultQuote);
     return () => {
       controller.abort();
       window.removeEventListener(pluginsChangedEvent, onChanged);
-      window.removeEventListener(openPluginPanelEvent, onOpenPanel);
-      window.removeEventListener(vaultQuoteToChatEvent, onVaultQuote);
     };
-  }, [refresh]);
+  }, [applyPlugins, refresh]);
 
-  if (typeof window === "undefined" || !window.desktopBridge) {
+  return entries;
+}
+
+function tooltipForPluginEntry(entry: SidebarPluginEntry, isMac: boolean): string {
+  if (entry.pluginId === "todo") {
+    return `${entry.title} (${todoDockShortcutLabel(isMac)})`;
+  }
+  return entry.title;
+}
+
+export function PluginSidebarTopSlot() {
+  const entries = useSidebarPluginEntries("top");
+  const { isMobile, setOpenMobile } = useSidebar();
+  const dockOpen = usePluginDockStore((state) => state.dockOpen);
+  const activeDockKey = usePluginDockStore((state) => state.activeDockKey);
+  const modalPanel = usePluginDockStore((state) => state.modalPanel);
+  const isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.platform);
+
+  if (typeof window === "undefined" || !window.desktopBridge || entries.length === 0) {
+    return null;
+  }
+
+  return (
+    <div
+      data-testid="plugin-sidebar-top-slot"
+      className="mb-2 border-b border-sidebar-border/45 pb-2"
+    >
+      <SidebarMenu>
+        {entries.map((entry) => {
+          const entryKey = pluginPanelKey(entry.pluginId, entry.viewId);
+          const isActive =
+            (dockOpen && activeDockKey === entryKey) ||
+            (modalPanel !== null &&
+              pluginPanelKey(modalPanel.pluginId, modalPanel.viewId) === entryKey);
+          return (
+            <SidebarMenuItem key={entryKey}>
+              <SidebarMenuButton
+                data-testid={`plugin-sidebar-top-${entry.pluginId}`}
+                isActive={isActive}
+                tooltip={tooltipForPluginEntry(entry, isMac)}
+                onClick={() => {
+                  if (isMobile) setOpenMobile(false);
+                  openPluginPanel(entry.pluginId, entry.viewId, "auto", true);
+                }}
+              >
+                <PluginIcon pluginId={entry.pluginId} iconKey={entry.iconKey} />
+                <span className="min-w-0 flex-1 truncate">{entry.title}</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          );
+        })}
+      </SidebarMenu>
+    </div>
+  );
+}
+
+export function PluginSidebarBottomSlot() {
+  const entries = useSidebarPluginEntries("bottom");
+  const { isMobile, setOpenMobile } = useSidebar();
+  const dockOpen = usePluginDockStore((state) => state.dockOpen);
+  const activeDockKey = usePluginDockStore((state) => state.activeDockKey);
+  const modalPanel = usePluginDockStore((state) => state.modalPanel);
+  const isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.platform);
+
+  if (typeof window === "undefined" || !window.desktopBridge || entries.length === 0) {
     return null;
   }
 
   return (
     <>
-      {entries.map((entry) => (
-        <SidebarMenuItem key={`${entry.pluginId}:${entry.viewId}`} className="shrink-0">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <SidebarMenuButton
-                  aria-label={entry.title}
-                  size="icon"
-                  onClick={() => setActivePanel(entry)}
-                >
-                  <PluginIcon pluginId={entry.pluginId} iconKey={entry.iconKey} />
-                </SidebarMenuButton>
-              }
-            />
-            <TooltipPopup side="top">{entry.title}</TooltipPopup>
-          </Tooltip>
-        </SidebarMenuItem>
-      ))}
-      <PluginModalHost
-        open={activePanel !== null}
-        label={activePanel?.title ?? ""}
-        title={activePanel?.title ?? ""}
-        onOpenChange={(open) => {
-          if (!open) setActivePanel(null);
-        }}
-      >
-        {activePanel ? (
-          activePanel.pluginId === "calendar" ? (
-            <CalendarWorkspace />
-          ) : activePanel.pluginId === "obsidian" ? (
-            <VaultView />
-          ) : (
-            <PluginViewFrame
-              key={`${activePanel.pluginId}:${activePanel.viewId}`}
-              pluginId={activePanel.pluginId}
-              viewId={activePanel.viewId}
-              title={activePanel.title}
-            />
-          )
-        ) : null}
-      </PluginModalHost>
+      {entries.map((entry) => {
+        const entryKey = pluginPanelKey(entry.pluginId, entry.viewId);
+        const isActive =
+          (dockOpen && activeDockKey === entryKey) ||
+          (modalPanel !== null &&
+            pluginPanelKey(modalPanel.pluginId, modalPanel.viewId) === entryKey);
+        return (
+          <SidebarMenuItem key={entryKey} className="shrink-0">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <SidebarMenuButton
+                    data-testid={`plugin-sidebar-bottom-${entry.pluginId}`}
+                    aria-label={entry.title}
+                    isActive={isActive}
+                    size="icon"
+                    onClick={() => {
+                      if (isMobile) setOpenMobile(false);
+                      openPluginPanel(entry.pluginId, entry.viewId);
+                    }}
+                  >
+                    <PluginIcon pluginId={entry.pluginId} iconKey={entry.iconKey} />
+                  </SidebarMenuButton>
+                }
+              />
+              <TooltipPopup side="top">{tooltipForPluginEntry(entry, isMac)}</TooltipPopup>
+            </Tooltip>
+          </SidebarMenuItem>
+        );
+      })}
     </>
   );
+}
+
+export function PluginSidebarSlots() {
+  return <PluginSidebarBottomSlot />;
 }

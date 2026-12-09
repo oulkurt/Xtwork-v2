@@ -145,6 +145,102 @@ func TestValidateV2ContextAndToolFields(t *testing.T) {
 	}
 }
 
+func TestValidateV2SidebarPlacements(t *testing.T) {
+	for _, placement := range []string{"sidebar-top", "sidebar-bottom", "panel", "sidebar", "settings"} {
+		manifest, err := Validate(fstest.MapFS{
+			"plugin.json": {Data: []byte(`{
+				"id":"sample-view",
+				"name":"Sample View",
+				"version":"1.0.0",
+				"api":2,
+				"kind":"functional",
+				"description":"View placement test",
+				"icon":"list-todo",
+				"worker":"worker.js",
+				"capabilities":[],
+				"contributes":{"views":[{"id":"main","title":"Main","placement":"` + placement + `","entry":"ui/main.html"}]}
+			}`)},
+			"worker.js":    {Data: []byte("export const onView = () => ({});\n")},
+			"ui/main.html": {Data: []byte("<!doctype html><html><body>ok</body></html>")},
+		})
+		if err != nil {
+			t.Fatalf("placement %q failed validation: %v", placement, err)
+		}
+		if len(manifest.Contributes.Views) != 1 || manifest.Contributes.Views[0].Placement != placement {
+			t.Fatalf("unexpected view placement for %q: %+v", placement, manifest.Contributes.Views)
+		}
+	}
+
+	_, err := Validate(fstest.MapFS{
+		"plugin.json": {Data: []byte(`{
+			"id":"bad-view",
+			"name":"Bad View",
+			"version":"1.0.0",
+			"api":2,
+			"kind":"functional",
+			"description":"Invalid placement",
+			"icon":"puzzle",
+			"worker":"worker.js",
+			"capabilities":[],
+			"contributes":{"views":[{"id":"main","title":"Main","placement":"sidebar-middle","entry":"ui/main.html"}]}
+		}`)},
+		"worker.js":    {Data: []byte("export const onView = () => ({});\n")},
+		"ui/main.html": {Data: []byte("<!doctype html><html><body>ok</body></html>")},
+	})
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected diagnostics for unsupported placement, got %v", err)
+	}
+}
+
+func TestValidateV2DefaultSurface(t *testing.T) {
+	for _, surface := range []string{"modal", "right-panel"} {
+		manifest, err := Validate(fstest.MapFS{
+			"plugin.json": {Data: []byte(`{
+				"id":"sample-dock",
+				"name":"Sample Dock",
+				"version":"1.0.0",
+				"api":2,
+				"kind":"functional",
+				"description":"View default surface test",
+				"icon":"list-todo",
+				"worker":"worker.js",
+				"capabilities":[],
+				"contributes":{"views":[{"id":"main","title":"Main","placement":"sidebar-top","defaultSurface":"` + surface + `","entry":"ui/main.html"}]}
+			}`)},
+			"worker.js":    {Data: []byte("export const onView = () => ({});\n")},
+			"ui/main.html": {Data: []byte("<!doctype html><html><body>ok</body></html>")},
+		})
+		if err != nil {
+			t.Fatalf("defaultSurface %q failed validation: %v", surface, err)
+		}
+		if len(manifest.Contributes.Views) != 1 || manifest.Contributes.Views[0].DefaultSurface != surface {
+			t.Fatalf("unexpected view defaultSurface for %q: %+v", surface, manifest.Contributes.Views)
+		}
+	}
+
+	_, err := Validate(fstest.MapFS{
+		"plugin.json": {Data: []byte(`{
+			"id":"bad-surface",
+			"name":"Bad Surface",
+			"version":"1.0.0",
+			"api":2,
+			"kind":"functional",
+			"description":"Invalid defaultSurface",
+			"icon":"puzzle",
+			"worker":"worker.js",
+			"capabilities":[],
+			"contributes":{"views":[{"id":"main","title":"Main","placement":"sidebar-top","defaultSurface":"floating","entry":"ui/main.html"}]}
+		}`)},
+		"worker.js":    {Data: []byte("export const onView = () => ({});\n")},
+		"ui/main.html": {Data: []byte("<!doctype html><html><body>ok</body></html>")},
+	})
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected diagnostics for unsupported defaultSurface, got %v", err)
+	}
+}
+
 func TestValidateV2RejectsInvalidContextKinds(t *testing.T) {
 	_, err := Validate(fstest.MapFS{
 		"plugin.json": {Data: []byte(`{

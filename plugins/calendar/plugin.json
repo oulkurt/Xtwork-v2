@@ -167,7 +167,7 @@
       {
         "id": "calendar",
         "title": "日程",
-        "placement": "panel",
+        "placement": "sidebar-bottom",
         "entry": "ui/calendar.html"
       }
     ]

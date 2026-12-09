@@ -113,7 +113,7 @@
       {
         "id": "obsidian",
         "title": "Obsidian 笔记",
-        "placement": "panel",
+        "placement": "sidebar-bottom",
         "entry": "ui/obsidian.html"
       }
     ]

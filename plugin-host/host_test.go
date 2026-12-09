@@ -670,3 +670,104 @@ func TestBuiltinTodoCalendarAndObsidianIntegration(t *testing.T) {
 		t.Fatalf("expected conflict with current sha256, got %s (%v)", string(obsWriteConflict.Result.(json.RawMessage)), err)
 	}
 }
+
+func TestTodoPlannerScheduleEntriesRoutinesAndArchive(t *testing.T) {
+	pluginsDir, err := filepath.Abs("../plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := newHost(pluginsDir, t.TempDir(), "", "Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+
+	call := func(method, params string, target any) {
+		t.Helper()
+		resp := h.dispatch(t.Context(), request{Method: method, Params: json.RawMessage(params)})
+		if resp.Error != nil {
+			t.Fatalf("%s(%s) failed: %+v", method, params, resp.Error)
+		}
+		if target != nil {
+			if err := json.Unmarshal(resp.Result.(json.RawMessage), target); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	var task struct {
+		ID   string `json:"id"`
+		Kind string `json:"kind"`
+	}
+	call("tools.invoke", `{"name":"todo__create","input":{"title":"Morning run","kind":"routine","group":"Health","duration":45},"context":{"threadId":"t-plan"}}`, &task)
+	if task.ID == "" || task.Kind != "routine" {
+		t.Fatalf("unexpected routine created: %+v", task)
+	}
+
+	var entry struct {
+		ID        string `json:"id"`
+		TaskID    string `json:"taskId"`
+		Date      string `json:"date"`
+		StartTime string `json:"startTime"`
+		Duration  int    `json:"duration"`
+		Status    string `json:"status"`
+	}
+	call("tools.invoke", fmt.Sprintf(`{"name":"todo__plan","input":{"taskId":%q,"date":"2030-06-10","startTime":"07:30","duration":45},"context":{"threadId":"t-plan"}}`, task.ID), &entry)
+	if entry.ID == "" || entry.TaskID != task.ID || entry.Date != "2030-06-10" || entry.StartTime != "07:30" || entry.Duration != 45 || entry.Status != "open" {
+		t.Fatalf("unexpected planned entry: %+v", entry)
+	}
+
+	var copied struct {
+		ID   string `json:"id"`
+		Date string `json:"date"`
+	}
+	call("views.call", fmt.Sprintf(`{"pluginId":"todo","method":"entryMoveNextDay","input":{"id":%q,"copy":true}}`, entry.ID), &copied)
+	if copied.ID == "" || copied.ID == entry.ID || copied.Date != "2030-06-11" {
+		t.Fatalf("unexpected copied entry: %+v", copied)
+	}
+
+	var prefs struct {
+		WeekViewMode string `json:"weekViewMode"`
+		DayCount     int    `json:"dayCount"`
+	}
+	call("views.call", `{"pluginId":"todo","method":"savePreferences","input":{"weekViewMode":"calendar","dayCount":3}}`, &prefs)
+	if prefs.WeekViewMode != "calendar" || prefs.DayCount != 3 {
+		t.Fatalf("unexpected saved preferences: %+v", prefs)
+	}
+
+	var snap struct {
+		Items   []struct{ ID string } `json:"items"`
+		Entries []struct{ ID string } `json:"entries"`
+		Groups  []string              `json:"groups"`
+		Preferences struct {
+			WeekViewMode string `json:"weekViewMode"`
+			DayCount     int    `json:"dayCount"`
+		} `json:"preferences"`
+	}
+	call("views.call", `{"pluginId":"todo","method":"plannerSnapshot","input":{}}`, &snap)
+	if len(snap.Items) != 1 || len(snap.Entries) != 2 || len(snap.Groups) != 1 || snap.Groups[0] != "Health" || snap.Preferences.WeekViewMode != "calendar" {
+		t.Fatalf("unexpected planner snapshot: %+v", snap)
+	}
+
+	call("views.call", fmt.Sprintf(`{"pluginId":"todo","method":"archive","input":{"id":%q,"archived":true}}`, task.ID), nil)
+	var activeList struct {
+		Total int `json:"total"`
+	}
+	call("tools.invoke", `{"name":"todo__list","input":{"filter":"all","kind":"routine"}}`, &activeList)
+	if activeList.Total != 0 {
+		t.Fatalf("archived routine still appeared in active list: %+v", activeList)
+	}
+	var archivedList struct {
+		Total int `json:"total"`
+	}
+	call("tools.invoke", `{"name":"todo__list","input":{"filter":"archived"}}`, &archivedList)
+	if archivedList.Total != 1 {
+		t.Fatalf("archived routine missing from archived list: %+v", archivedList)
+	}
+
+	call("tools.invoke", fmt.Sprintf(`{"name":"todo__delete","input":{"id":%q}}`, task.ID), nil)
+	call("views.call", `{"pluginId":"todo","method":"plannerSnapshot","input":{}}`, &snap)
+	if len(snap.Items) != 0 || len(snap.Entries) != 0 {
+		t.Fatalf("deleting task did not remove its schedule entries: %+v", snap)
+	}
+}
