@@ -91,6 +91,12 @@ it.layer(NodeServices.layer)("feedbackMcp", (it) => {
       const env = yield* Layer.build(mcpLayer);
       const server = Context.get(env, McpServer.McpServer);
 
+      const feedbackTool = server.tools.find(
+        (entry) => entry.tool.name === FeedbackMcp.FEEDBACK_DRAFT_TOOL_NAME,
+      );
+      expect(feedbackTool?.tool.annotations?.readOnlyHint).toBe(true);
+      expect(feedbackTool?.tool.description).toContain("意见箱");
+
       const longBody = "复现步骤：".repeat(80);
       const callResult = yield* server
         .callTool({

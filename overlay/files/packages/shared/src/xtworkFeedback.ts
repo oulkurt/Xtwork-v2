@@ -190,6 +190,16 @@ export type FeedbackFilterState = {
   readonly sort: FeedbackSort;
 };
 
+export type FeedbackSlashCommandName = "feedback" | "fd";
+
+export type ParsedFeedbackSlashCommand = {
+  readonly command: FeedbackSlashCommandName;
+  readonly category?: FeedbackCategory;
+  readonly explicitCategory: boolean;
+  readonly content: string;
+  readonly rawContent: string;
+};
+
 const AVATAR_PALETTE = [
   "#b45309",
   "#15803d",
@@ -839,5 +849,76 @@ export function parseFeedbackBoardSnapshot(
     changelog,
     syncedAt,
     ...(warningParsed.value !== undefined ? { warning: warningParsed.value } : {}),
+  };
+}
+
+const FEEDBACK_SLASH_COMMAND_PATTERN = /^\/(feedback|fd)(?:(?:\s+|[:：]\s*)([\s\S]*))?$/iu;
+
+const EXPLICIT_CATEGORY_PREFIXES: ReadonlyArray<{
+  readonly category: FeedbackCategory;
+  readonly pattern: RegExp;
+}> = [
+  {
+    category: "bug",
+    pattern: /^(?:bug|缺陷|故障|报错|问题)(?=$|\s|[:：])/iu,
+  },
+  {
+    category: "feature",
+    pattern: /^(?:feature|feat|新功能|功能请求|需求)(?=$|\s|[:：])/iu,
+  },
+  {
+    category: "improvement",
+    pattern: /^(?:improvement|improve|suggestion|suggest|意见|建议|优化|改进)(?=$|\s|[:：])/iu,
+  },
+];
+
+const BUG_SIGNAL_PATTERN =
+  /\bbug\b|\bcrash(?:es|ed|ing)?\b|\berror\b|\bfreeze\b|\bbroken\b|崩溃|白屏|闪退|卡死|报错|异常|失败|打不开|失灵|没反应|无响应|无法/iu;
+
+const FEATURE_SIGNAL_PATTERN =
+  /\bfeature\s+request\b|新功能|希望(?:能)?支持|能否支持|能不能支持|想要一个|建议新增|增加一个|新增.{0,12}功能|支持.{0,12}功能/iu;
+
+export function inferFeedbackCategoryFromText(text: string): FeedbackCategory {
+  const trimmed = text.trim();
+  if (BUG_SIGNAL_PATTERN.test(trimmed)) return "bug";
+  if (FEATURE_SIGNAL_PATTERN.test(trimmed)) return "feature";
+  return "improvement";
+}
+
+export function parseFeedbackSlashCommand(text: string): ParsedFeedbackSlashCommand | null {
+  const trimmed = text.trim();
+  const match = FEEDBACK_SLASH_COMMAND_PATTERN.exec(trimmed);
+  if (!match) return null;
+  const command = match[1]?.toLowerCase() === "fd" ? "fd" : "feedback";
+  const rawContent = (match[2] ?? "").trim();
+
+  if (rawContent.length === 0) {
+    return {
+      command,
+      explicitCategory: false,
+      content: "",
+      rawContent: "",
+    };
+  }
+
+  for (const entry of EXPLICIT_CATEGORY_PREFIXES) {
+    const prefixMatch = entry.pattern.exec(rawContent);
+    if (!prefixMatch) continue;
+    const remainder = rawContent.slice(prefixMatch[0].length).replace(/^(?:[:：]\s*|\s+)/u, "").trim();
+    return {
+      command,
+      category: entry.category,
+      explicitCategory: true,
+      content: remainder,
+      rawContent,
+    };
+  }
+
+  return {
+    command,
+    category: inferFeedbackCategoryFromText(rawContent),
+    explicitCategory: false,
+    content: rawContent,
+    rawContent,
   };
 }

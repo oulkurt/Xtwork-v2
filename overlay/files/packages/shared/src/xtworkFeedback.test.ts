@@ -9,6 +9,7 @@ import {
   computeContributorBuckets,
   deriveAvatarColor,
   filterAndSortFeedbackItems,
+  inferFeedbackCategoryFromText,
   isContributorRange,
   isFeedbackCategory,
   isFeedbackSort,
@@ -17,6 +18,7 @@ import {
   normalizeContributorKey,
   parseFeedbackBoardSnapshot,
   parseFeedbackItem,
+  parseFeedbackSlashCommand,
   type FeedbackItem,
 } from "./xtworkFeedback.ts";
 
@@ -643,5 +645,111 @@ describe("parseFeedbackItem and parseFeedbackBoardSnapshot", () => {
         fallback,
       ),
     ).toBeNull();
+  });
+});
+
+describe("parseFeedbackSlashCommand", () => {
+  it("parses bare /feedback and /fd commands case-insensitively", () => {
+    expect(parseFeedbackSlashCommand("/feedback")).toEqual({
+      command: "feedback",
+      explicitCategory: false,
+      content: "",
+      rawContent: "",
+    });
+    expect(parseFeedbackSlashCommand("  /FD   ")).toEqual({
+      command: "fd",
+      explicitCategory: false,
+      content: "",
+      rawContent: "",
+    });
+  });
+
+  it("extracts explicit category prefixes in English and Chinese with spaces or colons", () => {
+    expect(parseFeedbackSlashCommand("/fd bug 打包后启动白屏")).toEqual({
+      command: "fd",
+      category: "bug",
+      explicitCategory: true,
+      content: "打包后启动白屏",
+      rawContent: "bug 打包后启动白屏",
+    });
+    expect(parseFeedbackSlashCommand("/feedback 缺陷：切换页签闪烁")).toEqual({
+      command: "feedback",
+      category: "bug",
+      explicitCategory: true,
+      content: "切换页签闪烁",
+      rawContent: "缺陷：切换页签闪烁",
+    });
+    expect(parseFeedbackSlashCommand("/fd feature: 支持导出 Markdown")).toEqual({
+      command: "fd",
+      category: "feature",
+      explicitCategory: true,
+      content: "支持导出 Markdown",
+      rawContent: "feature: 支持导出 Markdown",
+    });
+    expect(parseFeedbackSlashCommand("/fd 新功能 增加全局快捷键")).toEqual({
+      command: "fd",
+      category: "feature",
+      explicitCategory: true,
+      content: "增加全局快捷键",
+      rawContent: "新功能 增加全局快捷键",
+    });
+    expect(parseFeedbackSlashCommand("/fd 建议：侧边栏宽度可调")).toEqual({
+      command: "fd",
+      category: "improvement",
+      explicitCategory: true,
+      content: "侧边栏宽度可调",
+      rawContent: "建议：侧边栏宽度可调",
+    });
+    expect(parseFeedbackSlashCommand("/fd bug")).toEqual({
+      command: "fd",
+      category: "bug",
+      explicitCategory: true,
+      content: "",
+      rawContent: "bug",
+    });
+  });
+
+  it("supports colon after slash command, multiline text, and preserves natural sentences", () => {
+    expect(parseFeedbackSlashCommand("/fd: 按钮点击没反应")).toEqual({
+      command: "fd",
+      category: "bug",
+      explicitCategory: false,
+      content: "按钮点击没反应",
+      rawContent: "按钮点击没反应",
+    });
+    expect(parseFeedbackSlashCommand("/feedback：希望支持自定义主题")).toEqual({
+      command: "feedback",
+      category: "feature",
+      explicitCategory: false,
+      content: "希望支持自定义主题",
+      rawContent: "希望支持自定义主题",
+    });
+    expect(parseFeedbackSlashCommand("/fd 问题在于切页会卡顿")).toEqual({
+      command: "fd",
+      category: "improvement",
+      explicitCategory: false,
+      content: "问题在于切页会卡顿",
+      rawContent: "问题在于切页会卡顿",
+    });
+    expect(parseFeedbackSlashCommand("/fd 第一行标题\n第二行详细复现")).toEqual({
+      command: "fd",
+      category: "improvement",
+      explicitCategory: false,
+      content: "第一行标题\n第二行详细复现",
+      rawContent: "第一行标题\n第二行详细复现",
+    });
+  });
+
+  it("infers categories from content signals and rejects non-command inputs", () => {
+    expect(inferFeedbackCategoryFromText("打开设置直接报错崩溃")).toBe("bug");
+    expect(inferFeedbackCategoryFromText("App crashes when switching models")).toBe("bug");
+    expect(inferFeedbackCategoryFromText("能否支持批量导出聊天记录")).toBe("feature");
+    expect(inferFeedbackCategoryFromText("意见箱按钮位置可以更显眼")).toBe("improvement");
+
+    expect(parseFeedbackSlashCommand("")).toBeNull();
+    expect(parseFeedbackSlashCommand("/fdisk /dev/sda")).toBeNull();
+    expect(parseFeedbackSlashCommand("/fd/logs")).toBeNull();
+    expect(parseFeedbackSlashCommand("/feedback2 test")).toBeNull();
+    expect(parseFeedbackSlashCommand("请帮我看看 /fd 的实现")).toBeNull();
   });
 });

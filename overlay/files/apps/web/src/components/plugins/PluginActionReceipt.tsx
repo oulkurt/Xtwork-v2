@@ -1,12 +1,23 @@
 import type { PluginActionReceipt as PluginActionReceiptData } from "@t3tools/shared/xtworkPluginReceipt";
 import { useRouter } from "@tanstack/react-router";
-import { BookOpenIcon, CalendarIcon, LightbulbIcon, ListTodoIcon, ShieldCheckIcon } from "lucide-react";
+import {
+  BookOpenIcon,
+  CalendarIcon,
+  CheckCircle2Icon,
+  LightbulbIcon,
+  ListTodoIcon,
+  ShieldCheckIcon,
+} from "lucide-react";
 import { useState } from "react";
 import { cn } from "~/lib/utils";
 import {
   FEEDBACK_CATEGORY_BADGE_CLASSES,
   FEEDBACK_CATEGORY_LABELS,
 } from "../feedback/feedbackClient";
+import {
+  isFeedbackComposerHostMounted,
+  openFeedbackComposer,
+} from "../feedback/feedbackComposerHost";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { callPluginView, dispatchPluginViewsNotify, openPluginPanel } from "./pluginClient";
@@ -206,14 +217,45 @@ function FeedbackDraftReceipt({
   readonly item: Extract<PluginActionReceiptData, { kind: "app__prepare_feedback" }>;
 }) {
   const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
+  const [submittedNumber, setSubmittedNumber] = useState<number | null>(null);
   const bodyPreview = item.bodyPreview.trim();
+  const canOpenComposer = isFeedbackComposerHostMounted() || Boolean(router);
+
+  const handleOpenFeedback = () => {
+    const openedInPlace = openFeedbackComposer({
+      draftId: item.draftId,
+      ...(item.threadId !== undefined ? { threadId: item.threadId } : {}),
+      fallbackDraft: {
+        category: item.category,
+        title: item.title,
+        body: item.bodyPreview,
+        ...(item.threadId !== undefined ? { threadId: item.threadId } : {}),
+      },
+      onSubmitted: (response) => {
+        setSubmittedNumber(response.item.number);
+      },
+    });
+    if (!openedInPlace && router) {
+      void router.navigate({
+        to: "/settings/feedback",
+        search: { draftId: item.draftId, compose: "1" },
+      });
+    }
+  };
 
   return (
     <div
       data-testid="feedback-draft-receipt"
       className="flex flex-wrap items-start gap-x-2.5 gap-y-2 rounded-xl border border-border/80 bg-card/85 px-3 py-2.5 text-sm shadow-2xs"
     >
-      <LightbulbIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+      {submittedNumber !== null ? (
+        <CheckCircle2Icon
+          aria-hidden
+          className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+        />
+      ) : (
+        <LightbulbIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+      )}
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-1.5" role="status">
           <span
@@ -225,7 +267,9 @@ function FeedbackDraftReceipt({
             {FEEDBACK_CATEGORY_LABELS[item.category]}
           </span>
           <span className="min-w-0 break-words font-medium text-foreground">
-            {`已整理反馈草稿：${item.title}`}
+            {submittedNumber !== null
+              ? `已提交至意见箱 #${submittedNumber}：${item.title}`
+              : `已整理反馈草稿：${item.title}`}
           </span>
         </div>
         {bodyPreview.length > 0 ? (
@@ -233,25 +277,33 @@ function FeedbackDraftReceipt({
             {bodyPreview}
           </p>
         ) : null}
-        {item.attachSession ? (
+        {item.attachSession && submittedNumber === null ? (
           <div className="flex items-center gap-1 text-xs text-muted-foreground">
             <ShieldCheckIcon aria-hidden className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
             <span>已关联当前对话（提交时可手动勾选脱敏附带，仅开发者可见）</span>
           </div>
         ) : null}
       </div>
-      {router ? (
+      {submittedNumber !== null ? (
+        router ? (
+          <div className="ms-auto flex shrink-0 items-center self-center">
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() =>
+                void router.navigate({
+                  to: "/settings/feedback",
+                  search: { item: String(submittedNumber) },
+                })
+              }
+            >
+              {`查看 #${submittedNumber}`}
+            </Button>
+          </div>
+        ) : null
+      ) : canOpenComposer ? (
         <div className="ms-auto flex shrink-0 items-center self-center">
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() =>
-              void router.navigate({
-                to: "/settings/feedback",
-                search: { draftId: item.draftId, compose: "1" },
-              })
-            }
-          >
+          <Button variant="outline" size="xs" onClick={handleOpenFeedback}>
             查看并提交反馈
           </Button>
         </div>

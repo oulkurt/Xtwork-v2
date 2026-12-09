@@ -76,6 +76,7 @@ import {
   signoffFeedback,
   updateFeedbackProfile,
 } from "./feedbackClient";
+import { FEEDBACK_SUBMITTED_EVENT } from "./feedbackComposerHost";
 import "./feedbackStyles.css";
 
 export interface FeedbackBoardIntent {
@@ -350,6 +351,19 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
     });
     setActionBannerError(null);
   }, []);
+
+  useEffect(() => {
+    const onGlobalSubmitted = (event: Event) => {
+      const detail = (event as CustomEvent<FeedbackSubmitResponse>).detail;
+      if (detail?.item) {
+        handleSubmitted(detail);
+      }
+    };
+    window.addEventListener(FEEDBACK_SUBMITTED_EVENT, onGlobalSubmitted);
+    return () => {
+      window.removeEventListener(FEEDBACK_SUBMITTED_EVENT, onGlobalSubmitted);
+    };
+  }, [handleSubmitted]);
 
   const handleSignoff = useCallback(
     async (item: FeedbackItem) => {

@@ -3,7 +3,7 @@ import {
   MAX_FEEDBACK_BODY_LENGTH,
   MAX_FEEDBACK_TITLE_LENGTH,
 } from "@t3tools/shared/xtworkFeedback";
-import { McpSchema, McpServer } from "effect/ai";
+import { McpSchema, McpServer, Tool } from "effect/ai";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -86,7 +86,8 @@ export const layer = Layer.effectDiscard(
         name: FEEDBACK_DRAFT_TOOL_NAME,
         title: "Prepare Feedback Draft",
         description:
-          "Create a local feedback draft for the desktop user to review and manually submit. Never submits remotely or uploads session diagnostics automatically.",
+          "Create a local feedback draft card for the desktop user to review and manually submit to the 小瞳 Work 意见箱 (Feedback Board). Call this whenever the user reports a bug in 小瞳 Work, gives feedback on an existing feature, or suggests a new feature for 小瞳 Work. Never submits remotely or uploads session diagnostics automatically.",
+        annotations: { readOnlyHint: true },
         inputSchema: {
           type: "object",
           properties: {
@@ -119,7 +120,7 @@ export const layer = Layer.effectDiscard(
           additionalProperties: false,
         },
       }),
-      annotations: Context.empty(),
+      annotations: Context.add(Context.empty(), Tool.Readonly, true),
       handle: Effect.fnUntraced(function* (input) {
         const invocation = Option.getOrUndefined(
           yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),

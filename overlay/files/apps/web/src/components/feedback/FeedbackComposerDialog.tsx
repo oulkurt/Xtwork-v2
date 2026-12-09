@@ -64,11 +64,22 @@ import {
   submitFeedback,
 } from "./feedbackClient";
 
+export interface FeedbackComposerFallbackDraft {
+  readonly category: FeedbackCategory;
+  readonly title: string;
+  readonly body: string;
+  readonly threadId?: string;
+}
+
 export interface FeedbackComposerLaunch {
   readonly key: number;
   readonly draftId?: string;
   readonly threadId?: string;
   readonly fromError?: boolean;
+  readonly initialCategory?: FeedbackCategory;
+  readonly initialContent?: string;
+  readonly initialImageFiles?: ReadonlyArray<File>;
+  readonly fallbackDraft?: FeedbackComposerFallbackDraft;
 }
 
 interface FeedbackComposerDialogProps {
@@ -81,6 +92,7 @@ interface FeedbackComposerDialogProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly onSubmitted: (response: FeedbackSubmitResponse) => void;
   readonly onDraftDeleted?: (draftId: string) => void;
+  readonly onOpenFeedbackBoard?: () => void;
 }
 
 interface PendingImageAttachment extends FeedbackImageUploadInput {
@@ -189,6 +201,15 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+function formatDraftText(title: string, body: string): string {
+  const trimmedTitle = title.trim();
+  const trimmedBody = body.trim();
+  if (!trimmedTitle) return trimmedBody;
+  return trimmedBody && trimmedBody !== trimmedTitle
+    ? `${trimmedTitle}\n\n${trimmedBody}`
+    : trimmedTitle;
+}
+
 function FeedbackComposerForm({
   launch,
   identity,
@@ -199,6 +220,7 @@ function FeedbackComposerForm({
   onClose,
   onSubmitted,
   onDraftDeleted,
+  onOpenFeedbackBoard,
 }: {
   readonly launch: FeedbackComposerLaunch;
   readonly identity: FeedbackIdentityState;
@@ -209,19 +231,28 @@ function FeedbackComposerForm({
   readonly onClose: () => void;
   readonly onSubmitted: (response: FeedbackSubmitResponse) => void;
   readonly onDraftDeleted?: (draftId: string) => void;
+  readonly onOpenFeedbackBoard?: () => void;
 }) {
   const hasErrorOrThreadIntent = Boolean(launch.threadId || launch.fromError);
   const latestErrorThreadId = recentThreads.find((thread) => thread.hasError)?.threadId;
   const defaultThreadId =
     launch.threadId ??
+    launch.fallbackDraft?.threadId ??
     (launch.fromError ? latestErrorThreadId : undefined) ??
     recentThreads[0]?.threadId ??
     "";
 
   const [category, setCategory] = useState<FeedbackCategory>(
-    hasErrorOrThreadIntent ? "bug" : "improvement",
+    launch.initialCategory ??
+      launch.fallbackDraft?.category ??
+      (hasErrorOrThreadIntent ? "bug" : "improvement"),
   );
-  const [content, setContent] = useState("");
+  const [content, setContent] = useState(
+    launch.initialContent ??
+      (launch.fallbackDraft
+        ? formatDraftText(launch.fallbackDraft.title, launch.fallbackDraft.body)
+        : ""),
+  );
   const [images, setImages] = useState<ReadonlyArray<PendingImageAttachment>>([]);
   const [imageError, setImageError] = useState<string | null>(null);
   const [draggingImages, setDraggingImages] = useState(false);
@@ -258,18 +289,18 @@ function FeedbackComposerForm({
         if (controller.signal.aborted) return;
         setLoadedDraft(draft);
         setCategory(draft.category);
-        const draftTitle = draft.title.trim();
-        const draftBody = draft.body.trim();
-        setContent(
-          draftBody && draftBody !== draftTitle ? `${draftTitle}\n\n${draftBody}` : draftTitle,
-        );
+        setContent(formatDraftText(draft.title, draft.body));
         if (draft.threadId) {
           setSelectedThreadId(draft.threadId);
         }
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
-        setDraftError(getFeedbackErrorMessage(error, "加载预填草稿失败，仍可直接输入提交。"));
+        if (launch.fallbackDraft) {
+          setDraftError("草稿缓存已过期，已保留对话中的反馈摘要，可直接修改后提交。");
+        } else {
+          setDraftError(getFeedbackErrorMessage(error, "加载预填草稿失败，仍可直接输入提交。"));
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -277,7 +308,54 @@ function FeedbackComposerForm({
         }
       });
     return () => controller.abort();
-  }, [launch.draftId]);
+  }, [launch.draftId, launch.fallbackDraft]);
+
+  useEffect(() => {
+    const initialFiles = launch.initialImageFiles;
+    if (!initialFiles || initialFiles.length === 0) return;
+    let active = true;
+    void (async () => {
+      const nextAttachments: PendingImageAttachment[] = [];
+      let rejectedMessage: string | null = null;
+      for (const file of initialFiles) {
+        if (nextAttachments.length >= MAX_FEEDBACK_IMAGES) {
+          rejectedMessage = `至多上传 ${MAX_FEEDBACK_IMAGES} 张图片，超出部分已忽略。`;
+          break;
+        }
+        if (!file.type.startsWith("image/")) {
+          continue;
+        }
+        if (file.size > MAX_FEEDBACK_IMAGE_BYTES) {
+          rejectedMessage = `单张图片不能超过 ${formatByteSize(MAX_FEEDBACK_IMAGE_BYTES)}。`;
+          continue;
+        }
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          if (!active) return;
+          imageSeqRef.current += 1;
+          nextAttachments.push({
+            key: `init-img-${imageSeqRef.current}-${file.name}`,
+            filename: file.name || `screenshot-${imageSeqRef.current}.png`,
+            mimeType: file.type || "image/png",
+            dataUrl,
+            bytes: file.size,
+          });
+        } catch (error: unknown) {
+          rejectedMessage = getFeedbackErrorMessage(error, "读取图片失败。");
+        }
+      }
+      if (!active) return;
+      if (nextAttachments.length > 0) {
+        setImages(nextAttachments.slice(0, MAX_FEEDBACK_IMAGES));
+      }
+      if (rejectedMessage) {
+        setImageError(rejectedMessage);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [launch.initialImageFiles]);
 
   useEffect(() => {
     if (!previewOpen || !attachSession || !selectedThreadId) {
@@ -492,11 +570,25 @@ function FeedbackComposerForm({
 
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 border-b border-border/60 px-5 py-3.5 pr-12">
-        <LightbulbIcon className="size-4 shrink-0 text-muted-foreground" />
-        <DialogTitle className="text-[15px] font-semibold tracking-[-0.015em] text-foreground">
-          提议
-        </DialogTitle>
+      <DialogHeader className="flex-row items-center justify-between gap-2 border-b border-border/60 px-5 py-3.5 pr-12">
+        <div className="flex min-w-0 items-center gap-2">
+          <LightbulbIcon className="size-4 shrink-0 text-muted-foreground" />
+          <DialogTitle className="text-[15px] font-semibold tracking-[-0.015em] text-foreground">
+            提议
+          </DialogTitle>
+        </div>
+        {onOpenFeedbackBoard ? (
+          <Button
+            className="xtwork-feedback-press h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+            data-testid="feedback-open-board-link"
+            onClick={onOpenFeedbackBoard}
+            size="xs"
+            type="button"
+            variant="ghost"
+          >
+            打开意见箱
+          </Button>
+        ) : null}
       </DialogHeader>
 
       <DialogPanel className="p-0" scrollFade={false}>
@@ -987,6 +1079,7 @@ export function FeedbackComposerDialog({
   onOpenChange,
   onSubmitted,
   onDraftDeleted,
+  onOpenFeedbackBoard,
 }: FeedbackComposerDialogProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -1005,6 +1098,7 @@ export function FeedbackComposerDialog({
             launch={launch}
             onClose={() => onOpenChange(false)}
             {...(onDraftDeleted ? { onDraftDeleted } : {})}
+            {...(onOpenFeedbackBoard ? { onOpenFeedbackBoard } : {})}
             onSubmitted={onSubmitted}
             recentThreads={recentThreads}
             repository={repository}

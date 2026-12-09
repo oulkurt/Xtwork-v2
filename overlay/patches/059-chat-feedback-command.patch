@@ -1,0 +1,296 @@
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 75b2bc30..59cc8ed2 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -61,6 +61,7 @@ import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } fro
+ import { splitTransferredFiles } from "./workspaceFileDrop";
+ import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
+ import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
++import { parseFeedbackSlashCommand } from "@t3tools/shared/xtworkFeedback";
+ import {
+   memo,
+   use,
+@@ -1942,12 +1943,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     submissionBlocked,
+   );
+   // The pending Submit button follows the answer's own blockers, matching submitComposer.
++  const isFeedbackSlashDraft =
++    !isEditingQueuedMessage && parseFeedbackSlashCommand(prompt) !== null;
+   const primaryActionSendDisabledReason =
+     (activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
+     (speechInput.preparing ? gt("Preparing voice input") : null);
+   const primaryActionEnvironmentUnavailable =
+-    environmentUnavailable !== null ||
+-    (!activePendingProgress && (noProviderAvailable || projectSelectionRequired));
++    !isFeedbackSlashDraft &&
++    (environmentUnavailable !== null ||
++      (!activePendingProgress && (noProviderAvailable || projectSelectionRequired)));
+   const dictationShortcutLabel = useDictationShortcut({
+     keybindings,
+     speech: speechInput,
+@@ -2080,6 +2084,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+         if (applied) setComposerHighlightedItemId(null);
+         return;
+       }
++      if (item.command === "feedback" || item.command === "fd") {
++        const applied = applyPromptReplacement(
++          trigger.rangeStart,
++          trigger.rangeEnd,
++          `/${item.command} `,
++          { expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd) },
++        );
++        if (applied) setComposerHighlightedItemId(null);
++        return;
++      }
+       return;
+     }
+     if (item.type === "provider-slash-command") {
+@@ -2625,21 +2639,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   // An open question owns the space above the composer. Only a machine problem,
+   // which is why an answer could not go through, stays beside it.
+   const replyTo = composerDraft?.replyTo ?? null;
+-  const draftRunsLocally = composerRunsDraftLocally({
+-    text: prompt,
+-    holdsOnlyText:
+-      composerImages.length + composerFiles.length === 0 &&
+-      composerSendState.sendableTerminalContexts.length === 0 &&
+-      composerPreviewAnnotations.length === 0 &&
+-      composerReviewComments.length === 0 &&
+-      composerThreadContexts.length === 0 &&
+-      composerEnvironmentContexts.length === 0 &&
+-      replyTo === null,
+-    sideChat: props.sideChatAvailable === true || (props.sideChatDisabledReason ?? null) !== null,
+-    usageLimits: props.onUsageLimitsCommand !== undefined,
+-    codexFeedback: selectedProvider === "codex" && multipleModelSelections === null,
+-    freshSession: props.onFreshSession !== undefined,
+-  });
++  const draftRunsLocally =
++    isFeedbackSlashDraft ||
++    composerRunsDraftLocally({
++      text: prompt,
++      holdsOnlyText:
++        composerImages.length + composerFiles.length === 0 &&
++        composerSendState.sendableTerminalContexts.length === 0 &&
++        composerPreviewAnnotations.length === 0 &&
++        composerReviewComments.length === 0 &&
++        composerThreadContexts.length === 0 &&
++        composerEnvironmentContexts.length === 0 &&
++        replyTo === null,
++      sideChat: props.sideChatAvailable === true || (props.sideChatDisabledReason ?? null) !== null,
++      usageLimits: props.onUsageLimitsCommand !== undefined,
++      codexFeedback: selectedProvider === "codex" && multipleModelSelections === null,
++      freshSession: props.onFreshSession !== undefined,
++    });
+   const replyBannerItems: readonly ComposerBannerStackItem[] = replyTo
+     ? [
+         {
+diff --git a/apps/web/src/components/chat/composerSlashCommandSearch.ts b/apps/web/src/components/chat/composerSlashCommandSearch.ts
+index ba1aacb8..9fcb6323 100644
+--- a/apps/web/src/components/chat/composerSlashCommandSearch.ts
++++ b/apps/web/src/components/chat/composerSlashCommandSearch.ts
+@@ -26,7 +26,9 @@ export function slashCommandItemsForPromptPosition(
+       (item.type === "slash-command" &&
+         item.command !== "side" &&
+         item.command !== "btw" &&
+-        item.command !== "clear"),
++        item.command !== "clear" &&
++        item.command !== "feedback" &&
++        item.command !== "fd"),
+   );
+ }
+ 
+diff --git a/apps/web/src/components/chat/useComposerMenuItems.ts b/apps/web/src/components/chat/useComposerMenuItems.ts
+index 9a211126..ad6144f3 100644
+--- a/apps/web/src/components/chat/useComposerMenuItems.ts
++++ b/apps/web/src/components/chat/useComposerMenuItems.ts
+@@ -309,6 +309,20 @@ export function useComposerMenuItems({
+               },
+             ] as const)
+           : []),
++        {
++          id: "slash:feedback",
++          type: "slash-command",
++          command: "feedback",
++          label: "/feedback",
++          description: gt("Submit a bug, feedback, or suggestion to the Feedback Board"),
++        },
++        {
++          id: "slash:fd",
++          type: "slash-command",
++          command: "fd",
++          label: "/fd",
++          description: gt("Same as /feedback"),
++        },
+       ] satisfies ReadonlyArray<Extract<ComposerCommandItem, { type: "slash-command" }>>;
+       const slashMenuSkills = getProviderSkillsForSlashMenu(
+         selectedProviderSkills,
+@@ -341,7 +355,9 @@ export function useComposerMenuItems({
+       const visibleProviderSlashCommandItems = providerSlashCommandItems.filter(
+         (item) =>
+           (item.command.name !== "compact" || compactSlashCommandAvailable) &&
+-          (item.command.name !== "clear" || !freshSessionAvailable),
++          (item.command.name !== "clear" || !freshSessionAvailable) &&
++          item.command.name !== "feedback" &&
++          item.command.name !== "fd",
+       );
+       const slashCommandItems = slashCommandItemsForPromptPosition(
+         [...builtInSlashCommandItems, ...visibleProviderSlashCommandItems, ...skillItems],
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index a07d2657..01d654ee 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -7,6 +7,8 @@ import { msg } from "gt-react";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { m } from "~/i18n/messages";
+ import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
++import { parseFeedbackSlashCommand } from "@t3tools/shared/xtworkFeedback";
++import { openFeedbackComposer } from "../feedback/feedbackComposerHost";
+ import { armFreshSession, disarmFreshSession, readFreshSessionArm } from "./freshSessionArms";
+ import {
+   mergeDirectPreviewAnnotation,
+@@ -390,6 +392,9 @@ export function useComposerSend(input: ComposerSendInput) {
+   });
+   const setComposerDraftPrompt = useComposerDraftStore((store) => store.setPrompt);
+   const clearComposerDraftContent = useComposerDraftStore((store) => store.clearComposerContent);
++  const clearComposerPromptAndImages = useComposerDraftStore(
++    (store) => store.clearComposerPromptAndImages,
++  );
+   const sendToMultipleModels = useMultipleModelSend({
+     environmentId,
+     routeThreadKey,
+@@ -462,6 +467,39 @@ export function useComposerSend(input: ComposerSendInput) {
+       return;
+     }
+ 
++    if (!directAnnotation && !queuedRunEdit.isEditing && !startsSideChat && !answeringQuestion) {
++      const xtworkFeedbackCommand = parseFeedbackSlashCommand(promptAtSend);
++      if (xtworkFeedbackCommand !== null) {
++        const initialImages = composerImagesRef.current;
++        const initialImageFiles = initialImages.map((image) => image.file);
++        clearComposerPromptAndImages(composerDraftTarget);
++        if (initialImages.length > 0) {
++          releaseDraftAttachments(initialImages);
++        }
++        const nextPrompt =
++          useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "";
++        promptRef.current = nextPrompt;
++        composerRef.current?.resetCursorState(nextPrompt ? { prompt: nextPrompt } : undefined);
++        const threadIdForFeedback = isServerThread ? activeThread?.id : undefined;
++        const opened = openFeedbackComposer({
++          ...(threadIdForFeedback !== undefined ? { threadId: threadIdForFeedback } : {}),
++          initialCategory: xtworkFeedbackCommand.category ?? "improvement",
++          initialContent: xtworkFeedbackCommand.content,
++          ...(initialImageFiles.length > 0 ? { initialImageFiles } : {}),
++        });
++        if (!opened) {
++          void navigate({
++            to: "/settings/feedback",
++            search: {
++              compose: "1",
++              ...(threadIdForFeedback !== undefined ? { threadId: threadIdForFeedback } : {}),
++            },
++          });
++        }
++        return;
++      }
++    }
++
+     if (
+       !directAnnotation &&
+       !queuedRunEdit.isEditing &&
+@@ -823,6 +861,18 @@ export function useComposerSend(input: ComposerSendInput) {
+     const promptForSend = withReplyReference(draftPrompt, replyTo);
+     if (warnStrandedThreadContext(promptForSend, composerThreadContexts)) return;
+     if (queuedRunEdit.isEditing) {
++      if (!directAnnotation && parseFeedbackSlashCommand(promptAtSend) !== null) {
++        toastManager.add(
++          stackedThreadToast({
++            type: "warning",
++            title: m(msg("Queued message not updated")),
++            description: m(
++              msg("A queued message can't submit feedback. Remove /feedback or /fd to save it."),
++            ),
++          }),
++        );
++        return;
++      }
+       // A queued message stays in its thread, so saving `/side` would send it to main.
+       if (!directAnnotation && parseSideChatCommand(promptAtSend)) {
+         toastManager.add(
+diff --git a/apps/web/src/composer-logic.ts b/apps/web/src/composer-logic.ts
+index 0a6de3de..d32c7dd1 100644
+--- a/apps/web/src/composer-logic.ts
++++ b/apps/web/src/composer-logic.ts
+@@ -26,7 +26,7 @@ import {
+ } from "./keybindings";
+ 
+ export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill";
+-export type ComposerSlashCommand = "model" | "side" | "btw" | "clear";
++export type ComposerSlashCommand = "model" | "side" | "btw" | "clear" | "feedback" | "fd";
+ export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
+ 
+ export interface ComposerTrigger {
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index 9e7600ea..ee940a0e 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -6,6 +6,9 @@
+   "81cd4e150d2a29be": "意见箱",
+   "7fd3b8d8de343567": "反馈此问题",
+   "66709ec03236840e": "反馈此对话",
++  "5a35687caed5582e": "向意见箱提交 Bug、功能意见或新功能建议",
++  "2d6e2d7e165cd75b": "同 /feedback，快速提交 Bug 或建议",
++  "51c7bceb8114a03f": "排队消息不支持提交意见。请先移除 /feedback 或 /fd 后再保存。",
+   "d7e7974a9dfe58e5": "选择文件夹（按住 Shift 点击）",
+   "cf2e3864206551a5": "开发者功能",
+   "029c28229b003dbc": "显示开发者功能",
+diff --git a/apps/web/src/routes/_chat.tsx b/apps/web/src/routes/_chat.tsx
+index 769f7bd5..076fbabd 100644
+--- a/apps/web/src/routes/_chat.tsx
++++ b/apps/web/src/routes/_chat.tsx
+@@ -3,6 +3,7 @@ import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
+ 
+ import { ThreadRouteView } from "../components/ThreadRouteView";
+ import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
++import { GlobalFeedbackComposerHost } from "../components/feedback/GlobalFeedbackComposerHost";
+ import { isAppModalPage } from "../components/sidebar/mainAppLocation";
+ import { SidebarInset } from "../components/ui/sidebar";
+ import { resolveThreadRouteTarget } from "../threadRoutes";
+@@ -37,6 +38,7 @@ function ChatRouteLayout() {
+       </div>
+       {modalOpen ? <Outlet /> : null}
+       <GlobalVoiceInputIndicator hidden={modalOpen} />
++      <GlobalFeedbackComposerHost />
+     </>
+   );
+ }
+diff --git a/packages/provider-core/src/server/orchestrationInstructions.ts b/packages/provider-core/src/server/orchestrationInstructions.ts
+index 8b0d3276..50fb50cf 100644
+--- a/packages/provider-core/src/server/orchestrationInstructions.ts
++++ b/packages/provider-core/src/server/orchestrationInstructions.ts
+@@ -17,6 +17,7 @@ Ordinary coding tasks need no workspace tools.
+ - Unlinked ("delegate this to my vps"): \`t3_environment_link\` with a \`hint\` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+ - In your reply, mention a thread by its \`link\`, verbatim, never a plain title or bare id.
+ - A login, token, PIN, pairing code or sudo password only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have. Sudo: if \`sudo -n <cmd>\` needs a password, use \`delivery: "file"\` and run \`sudo -S -p '' <cmd> < "$file"\`; the password takes stdin, so give other input as a file argument. Asked only to schedule: \`schedule_task\` without running its prompt.
++- Product feedback for T3 Code: when the user reports a bug in T3 Code itself or gives suggestions or feature requests for it, call \`app__prepare_feedback\` (\`category\`: \`bug\` | \`improvement\` | \`feature\`, concise \`title\`, clear \`body\`, \`attachCurrentThread: true\` for bugs) to create a local review draft card; never claim it was submitted remotely automatically.
+ - Workspace tools may load late. Try the name once before you call it absent.`,
+   `### Visuals and preview
+ 
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 423359ac..92a58ad4 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -541,7 +541,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+   // Tool exposure arrived with registerMcpServer in Pi 0.99. Keep the HTTP
+   // bridge as the credential owner: mcp.json overrides native registrations.
+   const supportsExposure = "registerMcpServer" in pi && typeof pi.registerMcpServer === "function";
+-  const directTools = new Set(["orchestrator_capabilities", "delegate_task", "task_status"]);
++  const directTools = new Set([
++    "orchestrator_capabilities",
++    "delegate_task",
++    "task_status",
++    "app__prepare_feedback",
++  ]);
+   let deferOptionalTools = supportsExposure;
+ 
+   let started: Promise<void> | undefined;
