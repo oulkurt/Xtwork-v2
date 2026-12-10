@@ -56,6 +56,7 @@ test("buildBrandedMessageKeys remaps all upstream T3 Code, T3 thread, and bare T
   assert.equal(brandedEn["1b8c5c84222ed138"], "List threads");
   assert.equal(overlayZh["1b8c5c84222ed138"], "列出对话");
   assert.equal(overlayZh["55cb2eb842d7b91b"], "列出对话");
+  assert.equal(overlayZh[gtHashSource({ source: "Skills", dataFormat: "ICU" })], "技能");
   assert.equal(overlayZh["1f9cf5bf4b81c465"].includes("已知的小瞳 Work 操作"), true);
   assert.equal(overlayZh["207267a58d3542ba"].includes("小瞳 Work 会请求不保留数据"), true);
   assert.equal(overlayZh["207267a58d3542ba"].includes("OpenRouter"), true);

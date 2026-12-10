@@ -208,8 +208,8 @@ it("renders catalog counts, filters by source chips and search query across name
 
   await expect.element(screen.getByTestId("skills-total-count")).toHaveTextContent("4 个技能可用");
   await expect.element(screen.getByTestId("skills-enabled-count")).toHaveTextContent("已启用 3");
-  await expect.element(screen.getByTestId("skills-category-workbuddy")).toHaveTextContent("WorkBuddy");
-  await expect.element(screen.getByTestId("skills-category-workbuddy")).toHaveTextContent("1");
+  await expect.element(screen.getByTestId("skills-category-workbuddy")).toMatchTextContent("WorkBuddy");
+  await expect.element(screen.getByTestId("skills-category-workbuddy")).toMatchTextContent("1");
 
   await screen.getByTestId("skills-category-workbuddy").click();
   await expect.element(screen.getByTestId("skill-card-workbuddy:deploy-checker")).toBeVisible();
@@ -382,7 +382,7 @@ it("lazily loads and caches skill content, refreshes and opens personal folder, 
 
   const viewBtn = screen.getByTestId("skill-view-content-personal:weekly-report");
   await viewBtn.click();
-  await expect.element(screen.getByTestId("skill-content-personal:weekly-report")).toHaveTextContent(
+  await expect.element(screen.getByTestId("skill-content-personal:weekly-report")).toMatchTextContent(
     "Summarize commits and milestones.",
   );
   expect(detailRequests).toEqual(["personal:weekly-report"]);

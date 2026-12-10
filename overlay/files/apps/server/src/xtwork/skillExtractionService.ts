@@ -26,7 +26,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { isProtectedXtworkThread } from "../im/XtworkImService.ts";
-import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { OrchestratorV2, type OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -112,7 +112,7 @@ export interface MakeSkillExtractionServiceOptions {
   readonly loadThreadData?: (
     threadId: string,
   ) => Effect.Effect<LoadedThreadExtractionData | null>;
-  readonly eventStream?: Stream.Stream<OrchestrationV2DomainEvent, unknown>;
+  readonly eventStream?: Stream.Stream<OrchestrationV2DomainEvent, OrchestratorV2Error>;
   readonly isThreadProtected?: (threadId: string) => boolean;
   readonly startWatcher?: boolean;
 }
@@ -840,7 +840,7 @@ function defaultProtectedThreadCheck(threadId: string): boolean {
 
 export const startSkillExtractionWatcher = (input: {
   readonly service: SkillExtractionService;
-  readonly eventStream: Stream.Stream<OrchestrationV2DomainEvent, unknown>;
+  readonly eventStream: Stream.Stream<OrchestrationV2DomainEvent, OrchestratorV2Error>;
 }): Effect.Effect<void, never, Scope.Scope> =>
   forkParked(
     Stream.runForEach(input.eventStream, (event) => {
@@ -938,8 +938,9 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
       ),
     );
 
-  const evaluateCompletedRun: SkillExtractionService["evaluateCompletedRun"] = (input) =>
-    Effect.gen(function* () {
+  const evaluateCompletedRun: SkillExtractionService["evaluateCompletedRun"] = Effect.fn(
+    "evaluateCompletedRun",
+  )(function* (input) {
       const config = yield* skills.getConfig();
       if (!config.extraction.enabled) {
         return { status: "skipped", reason: "disabled" } satisfies SkillExtractionOutcome;

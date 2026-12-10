@@ -1,0 +1,268 @@
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 0e24fc27..233889e1 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -98,6 +98,7 @@ import * as XtworkFeedbackRoutes from "./xtwork/feedbackRoutes.ts";
+ import * as XtworkFeedbackService from "./xtwork/feedbackService.ts";
+ import * as XtworkTeamRoutes from "./xtwork/teamRoutes.ts";
+ import * as XtworkTeamService from "./xtwork/teamService.ts";
++import * as XtworkSkillsRoutes from "./xtwork/skillsRoutes.ts";
+ import * as PeerForwarding from "./peer/PeerForwarding.ts";
+ import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
+ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+@@ -880,6 +881,7 @@ const layerMakeRoutes = Layer.mergeAll(
+     XtworkModelChannels.route,
+     XtworkFeedbackRoutes.route,
+     XtworkTeamRoutes.route,
++    XtworkSkillsRoutes.route,
+     GuestHttp.layer,
+     DeviceHubProxy.layer,
+     ServerBrowserStream.routeLayer,
+@@ -940,6 +942,7 @@ const layerMakeRoutes = Layer.mergeAll(
+ ).pipe(
+   Layer.provide(XtworkFeedbackService.layer),
+   Layer.provide(XtworkTeamService.layer),
++  Layer.provide(XtworkSkillsRoutes.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
+   Layer.provide(XtworkModelChannels.layer),
+ );
+ 
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 9f3da0ca..3e211144 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -3,6 +3,7 @@ import { useOpenInPreferredEditor } from "../editorPreferences";
+ import { useDesktopDeveloperFeatures } from "../hooks/useDeveloperFeatures";
+ import { isXtworkDesktop, resolveVisibleProviderStatuses } from "../desktopFeatureVisibility";
+ import { isXtworkZeroChannelStatus } from "./chat/XtworkZeroChannelBanner";
++import { XtworkSkillSuggestionCard } from "./chat/XtworkSkillSuggestionCard";
+ import { m } from "../i18n/messages";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { useGT, useMessages } from "gt-react";
+@@ -3341,12 +3342,14 @@ export default function ChatView(props: ChatViewProps) {
+       .join(" · ") || null;
+   // The end of the timeline holds the thread's present and next turns: what it is doing now,
+   // its lifecycle status, guest messages awaiting you, then your queued messages.
++  const showSkillSuggestionCard = isServerThread && activeThread != null;
+   const timelineFooter =
+     pendingHandoff === null &&
+     !hasThreadNow &&
+     threadStatusLine === null &&
+     pendingGuestMessageCount === 0 &&
+-    !hasQueuedTurns ? null : (
++    !hasQueuedTurns &&
++    !showSkillSuggestionCard ? null : (
+       <>
+         {pendingHandoff === null ? null : (
+           <div className="chat-content-lane">
+@@ -3374,6 +3377,11 @@ export default function ChatView(props: ChatViewProps) {
+           />
+         ) : null}
+         {hasQueuedTurns ? queuedRunsControl : null}
++        {showSkillSuggestionCard ? (
++          <div className="chat-content-lane">
++            <XtworkSkillSuggestionCard threadId={activeThread.id} />
++          </div>
++        ) : null}
+       </>
+     );
+ 
+diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+index 47be0931..56a0e71c 100644
+--- a/apps/web/src/components/settings/SettingsScopeSentence.tsx
++++ b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+@@ -56,6 +56,7 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
+   "/settings/snap-shot",
+   "/settings/channels",
+   "/settings/plugins",
++  "/settings/skills",
+   "/settings/remote-connections",
+   "/settings/connections",
+   // Access picks its environment on the page itself.
+diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+index f5f73cce..bd50ebdd 100644
+--- a/apps/web/src/components/settings/SettingsSidebarNav.tsx
++++ b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+@@ -36,6 +36,7 @@ import {
+   Settings2Icon,
+   ShieldCheckIcon,
+   SmartphoneIcon,
++  SparklesIcon,
+   WrenchIcon,
+   XIcon,
+ } from "lucide-react";
+@@ -106,6 +107,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
+   "/settings/snap-shot": SnapShotIcon,
+   "/settings/channels": CpuIcon,
+   "/settings/plugins": PuzzleIcon,
++  "/settings/skills": SparklesIcon,
+   "/settings/providers": BotIcon,
+   "/settings/threads": MessagesSquareIcon,
+   "/settings/browser": GlobeIcon,
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index 1608c27f..e9a931ec 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -29,6 +29,7 @@ export type SettingsPath =
+   | "/settings/snap-shot"
+   | "/settings/channels"
+   | "/settings/plugins"
++  | "/settings/skills"
+   | "/settings/providers"
+   | "/settings/threads"
+   | "/settings/browser"
+@@ -108,6 +109,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
+   "/settings/snap-shot": msg("SnapShots"),
+   "/settings/channels": msg("Model channels"),
+   "/settings/plugins": msg("Plugins"),
++  "/settings/skills": msg("Skills"),
+   "/settings/providers": msg("Providers"),
+   "/settings/threads": msg("Threads"),
+   "/settings/browser": msg("Browser"),
+@@ -160,6 +162,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
+     paths: [
+       "/settings/channels",
+       "/settings/plugins",
++      "/settings/skills",
+       "/settings/providers",
+       "/settings/threads",
+       "/settings/browser",
+@@ -1448,6 +1451,14 @@ export const SETTINGS_SEARCH_ITEMS = [
+     to: "/settings/plugins",
+     searchTerms: ["plugins todo calendar obsidian appearance vault 扩展 插件 待办 日程 笔记 主题"],
+   },
++  {
++    id: "skills",
++    title: msg("Skills"),
++    to: "/settings/skills",
++    searchTerms: [
++      "skills agent skills skill.md workbuddy codebuddy claude code codex auto extract 技能 自动技能提取 工作流 规范",
++    ],
++  },
+   {
+     id: "feedback",
+     title: msg("Feedback"),
+@@ -1480,6 +1491,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
+   "/settings/keybindings": null,
+   "/settings/channels": null,
+   "/settings/plugins": null,
++  "/settings/skills": null,
+   "/settings/providers": null,
+   "/settings/threads": null,
+   "/settings/browser": null,
+diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
+index d8a68a3c..74013218 100644
+--- a/apps/web/src/routeTree.gen.ts
++++ b/apps/web/src/routeTree.gen.ts
+@@ -31,6 +31,7 @@ import { Route as ChatSettingsThreadsRouteImport } from './routes/_chat.settings
+ import { Route as ChatSettingsStorageRouteImport } from './routes/_chat.settings.storage'
+ import { Route as ChatSettingsSourceControlRouteImport } from './routes/_chat.settings.source-control'
+ import { Route as ChatSettingsSnapShotRouteImport } from './routes/_chat.settings.snap-shot'
++import { Route as ChatSettingsSkillsRouteImport } from './routes/_chat.settings.skills'
+ import { Route as ChatSettingsSecretsRouteImport } from './routes/_chat.settings.secrets'
+ import { Route as ChatSettingsScheduledTasksRouteImport } from './routes/_chat.settings.scheduled-tasks'
+ import { Route as ChatSettingsRemoteConnectionsRouteImport } from './routes/_chat.settings.remote-connections'
+@@ -170,6 +171,11 @@ const ChatSettingsSnapShotRoute = ChatSettingsSnapShotRouteImport.update({
+   path: '/snap-shot',
+   getParentRoute: () => ChatSettingsRoute,
+ } as any)
++const ChatSettingsSkillsRoute = ChatSettingsSkillsRouteImport.update({
++  id: '/skills',
++  path: '/skills',
++  getParentRoute: () => ChatSettingsRoute,
++} as any)
+ const ChatSettingsSecretsRoute = ChatSettingsSecretsRouteImport.update({
+   id: '/secrets',
+   path: '/secrets',
+@@ -353,6 +359,7 @@ export interface FileRoutesByFullPath {
+   '/settings/remote-connections': typeof ChatSettingsRemoteConnectionsRoute
+   '/settings/scheduled-tasks': typeof ChatSettingsScheduledTasksRoute
+   '/settings/secrets': typeof ChatSettingsSecretsRoute
++  '/settings/skills': typeof ChatSettingsSkillsRoute
+   '/settings/snap-shot': typeof ChatSettingsSnapShotRoute
+   '/settings/source-control': typeof ChatSettingsSourceControlRoute
+   '/settings/storage': typeof ChatSettingsStorageRoute
+@@ -403,6 +410,7 @@ export interface FileRoutesByTo {
+   '/settings/remote-connections': typeof ChatSettingsRemoteConnectionsRoute
+   '/settings/scheduled-tasks': typeof ChatSettingsScheduledTasksRoute
+   '/settings/secrets': typeof ChatSettingsSecretsRoute
++  '/settings/skills': typeof ChatSettingsSkillsRoute
+   '/settings/snap-shot': typeof ChatSettingsSnapShotRoute
+   '/settings/source-control': typeof ChatSettingsSourceControlRoute
+   '/settings/storage': typeof ChatSettingsStorageRoute
+@@ -455,6 +463,7 @@ export interface FileRoutesById {
+   '/_chat/settings/remote-connections': typeof ChatSettingsRemoteConnectionsRoute
+   '/_chat/settings/scheduled-tasks': typeof ChatSettingsScheduledTasksRoute
+   '/_chat/settings/secrets': typeof ChatSettingsSecretsRoute
++  '/_chat/settings/skills': typeof ChatSettingsSkillsRoute
+   '/_chat/settings/snap-shot': typeof ChatSettingsSnapShotRoute
+   '/_chat/settings/source-control': typeof ChatSettingsSourceControlRoute
+   '/_chat/settings/storage': typeof ChatSettingsStorageRoute
+@@ -507,6 +516,7 @@ export interface FileRouteTypes {
+     | '/settings/remote-connections'
+     | '/settings/scheduled-tasks'
+     | '/settings/secrets'
++    | '/settings/skills'
+     | '/settings/snap-shot'
+     | '/settings/source-control'
+     | '/settings/storage'
+@@ -557,6 +567,7 @@ export interface FileRouteTypes {
+     | '/settings/remote-connections'
+     | '/settings/scheduled-tasks'
+     | '/settings/secrets'
++    | '/settings/skills'
+     | '/settings/snap-shot'
+     | '/settings/source-control'
+     | '/settings/storage'
+@@ -608,6 +619,7 @@ export interface FileRouteTypes {
+     | '/_chat/settings/remote-connections'
+     | '/_chat/settings/scheduled-tasks'
+     | '/_chat/settings/secrets'
++    | '/_chat/settings/skills'
+     | '/_chat/settings/snap-shot'
+     | '/_chat/settings/source-control'
+     | '/_chat/settings/storage'
+@@ -785,6 +797,13 @@ declare module '@tanstack/react-router' {
+       preLoaderRoute: typeof ChatSettingsSnapShotRouteImport
+       parentRoute: typeof ChatSettingsRoute
+     }
++    '/_chat/settings/skills': {
++      id: '/_chat/settings/skills'
++      path: '/skills'
++      fullPath: '/settings/skills'
++      preLoaderRoute: typeof ChatSettingsSkillsRouteImport
++      parentRoute: typeof ChatSettingsRoute
++    }
+     '/_chat/settings/secrets': {
+       id: '/_chat/settings/secrets'
+       path: '/secrets'
+@@ -1003,6 +1022,7 @@ interface ChatSettingsRouteChildren {
+   ChatSettingsRemoteConnectionsRoute: typeof ChatSettingsRemoteConnectionsRoute
+   ChatSettingsScheduledTasksRoute: typeof ChatSettingsScheduledTasksRoute
+   ChatSettingsSecretsRoute: typeof ChatSettingsSecretsRoute
++  ChatSettingsSkillsRoute: typeof ChatSettingsSkillsRoute
+   ChatSettingsSnapShotRoute: typeof ChatSettingsSnapShotRoute
+   ChatSettingsSourceControlRoute: typeof ChatSettingsSourceControlRoute
+   ChatSettingsStorageRoute: typeof ChatSettingsStorageRoute
+@@ -1037,6 +1057,7 @@ const ChatSettingsRouteChildren: ChatSettingsRouteChildren = {
+   ChatSettingsRemoteConnectionsRoute: ChatSettingsRemoteConnectionsRoute,
+   ChatSettingsScheduledTasksRoute: ChatSettingsScheduledTasksRoute,
+   ChatSettingsSecretsRoute: ChatSettingsSecretsRoute,
++  ChatSettingsSkillsRoute: ChatSettingsSkillsRoute,
+   ChatSettingsSnapShotRoute: ChatSettingsSnapShotRoute,
+   ChatSettingsSourceControlRoute: ChatSettingsSourceControlRoute,
+   ChatSettingsStorageRoute: ChatSettingsStorageRoute,
+diff --git a/packages/shared/package.json b/packages/shared/package.json
+index 7d310903..961646a3 100644
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -155,6 +155,10 @@
+       "types": "./src/xtworkFeedback.ts",
+       "import": "./src/xtworkFeedback.ts"
+     },
++    "./xtworkSkills": {
++      "types": "./src/xtworkSkills.ts",
++      "import": "./src/xtworkSkills.ts"
++    },
+     "./xtworkTeam": {
+       "types": "./src/xtworkTeam.ts",
+       "import": "./src/xtworkTeam.ts"
