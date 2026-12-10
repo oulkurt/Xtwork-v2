@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalJsonInEffect:off
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
@@ -1021,6 +1021,17 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
           return { status: "error", message: error.message } satisfies SkillExtractionOutcome;
         }
 
+        const afterAnalysisConfig = yield* skills.getConfig();
+        if (!afterAnalysisConfig.extraction.enabled) {
+          yield* emitProgress({
+            threadId: input.threadId,
+            runId: input.runId,
+            stage: "skipped",
+            message: "自动技能提取已关闭。",
+          });
+          return { status: "skipped", reason: "disabled" } satisfies SkillExtractionOutcome;
+        }
+
         const analyzedAt = yield* nowIso;
         yield* skills
           .recordExtractionCursor({
@@ -1064,6 +1075,17 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
           if (Option.isSome(detailOpt)) {
             existingSkillContent = detailOpt.value.fullContent;
           }
+        }
+
+        const beforeAuthorConfig = yield* skills.getConfig();
+        if (!beforeAuthorConfig.extraction.enabled) {
+          yield* emitProgress({
+            threadId: input.threadId,
+            runId: input.runId,
+            stage: "skipped",
+            message: "自动技能提取已关闭。",
+          });
+          return { status: "skipped", reason: "disabled" } satisfies SkillExtractionOutcome;
         }
 
         yield* emitProgress({
@@ -1114,6 +1136,15 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
         }
 
         const latestConfig = yield* skills.getConfig();
+        if (!latestConfig.extraction.enabled) {
+          yield* emitProgress({
+            threadId: input.threadId,
+            runId: input.runId,
+            stage: "skipped",
+            message: "自动技能提取已关闭。",
+          });
+          return { status: "skipped", reason: "disabled" } satisfies SkillExtractionOutcome;
+        }
         const suggestionId = `sug_${randomBytes(8).toString("hex")}`;
         const skillName = normalizedMarkdown.parsed.name;
         const skillDescription = normalizedMarkdown.parsed.description;

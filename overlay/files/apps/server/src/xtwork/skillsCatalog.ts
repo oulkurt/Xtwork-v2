@@ -1,6 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off extendsNativeError:off
 import { createHash, randomBytes } from "node:crypto";
+import { constants } from "node:fs";
 import {
+  chmod,
+  copyFile,
   lstat,
   mkdir,
   readdir,
@@ -11,9 +14,11 @@ import {
   rm,
   stat,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import * as DateTime from "effect/DateTime";
 import {
   EXTERNAL_SKILL_FOLDER_SPECS,
   HIGH_ENABLED_SKILLS_WARNING_THRESHOLD,
@@ -37,10 +42,12 @@ export const SKILL_GROUP_DEPTH = 3;
 export const MAX_STORED_SUGGESTIONS = 200;
 export const SKILLS_CONFIG_FILENAME = "config.json";
 export const SKILLS_SUGGESTIONS_FILENAME = "suggestions.json";
+export const ACTIVE_SKILLS_REVISION_FILENAME = "active-skills-revision.json";
 
 export type SkillsCatalogErrorCode =
   | "INVALID_SLUG"
   | "INVALID_FRONTMATTER"
+  | "SKILL_ALREADY_EXISTS"
   | "PATH_TRAVERSAL"
   | "FORBIDDEN_DELETE"
   | "VERIFY_FAILED"
@@ -92,12 +99,16 @@ export interface ReconcileActiveSkillsResult {
   readonly added: readonly string[];
   readonly removed: readonly string[];
   readonly kept: readonly string[];
+  readonly revision: string;
 }
 
 export interface WritePersonalSkillInput {
   readonly personalDir: string;
   readonly slug: string;
   readonly content: string;
+  readonly failIfExists?: boolean;
+  readonly targetDirPath?: string;
+  readonly companionSourceDir?: string;
   readonly verifyReadBack?: (filePath: string) => Promise<string>;
 }
 
@@ -522,34 +533,107 @@ export async function readSkillDetail(entry: SkillCatalogEntry): Promise<SkillDe
   };
 }
 
-function buildDesiredActiveLinks(
+function buildDesiredActiveEntries(
   enabledEntries: readonly SkillCatalogEntry[],
-): Map<string, string> {
-  const desired = new Map<string, string>();
+): Map<string, SkillCatalogEntry> {
+  const desired = new Map<string, SkillCatalogEntry>();
   for (const entry of enabledEntries) {
     const baseSlug =
       normalizeSkillSlug(entry.summary.name) ||
       normalizeSkillSlug(basename(entry.dirPath)) ||
       "skill";
-    let linkName = baseSlug;
-    if (desired.has(linkName)) {
-      const suffix = sha256Hex(entry.summary.id).slice(0, 8);
-      const prefix = baseSlug.slice(0, 54).replace(/-+$/, "") || "skill";
-      linkName = `${prefix}-${suffix}`;
+    let candidate = baseSlug;
+    let attempt = 0;
+    while (desired.has(candidate)) {
+      attempt += 1;
+      const hashInput = attempt === 1 ? entry.summary.id : `${entry.summary.id}#${attempt}`;
+      const suffix =
+        attempt <= 2
+          ? sha256Hex(hashInput).slice(0, 8)
+          : `${sha256Hex(entry.summary.id).slice(0, 6)}-${attempt}`;
+      const maxPrefixLen = Math.max(1, 63 - suffix.length - 1);
+      const prefix = baseSlug.slice(0, maxPrefixLen).replace(/-+$/, "") || "skill";
+      candidate = `${prefix}-${suffix}`;
     }
-    desired.set(linkName, resolve(entry.dirPath));
+    desired.set(candidate, entry);
   }
   return desired;
+}
+
+async function ensureRealActiveSkillsDir(activeSkillsDir: string): Promise<string> {
+  const resolvedActiveDir = resolve(activeSkillsDir);
+  let existingStat = null;
+  try {
+    existingStat = await lstat(resolvedActiveDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      throw new SkillsCatalogError("PATH_TRAVERSAL", "生效技能目录路径不可访问。");
+    }
+  }
+
+  if (existingStat !== null && (existingStat.isSymbolicLink() || !existingStat.isDirectory())) {
+    try {
+      await unlink(resolvedActiveDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        await rm(resolvedActiveDir, { force: true });
+      }
+    }
+  }
+
+  await mkdir(resolvedActiveDir, { recursive: true });
+  const verifiedStat = await lstat(resolvedActiveDir).catch(() => null);
+  if (verifiedStat === null || !verifiedStat.isDirectory() || verifiedStat.isSymbolicLink()) {
+    throw new SkillsCatalogError("PATH_TRAVERSAL", "生效技能目录必须是真实目录，不能是符号链接。");
+  }
+  return resolvedActiveDir;
+}
+
+async function computeActiveSkillsRevision(
+  desiredEntries: ReadonlyMap<string, SkillCatalogEntry>,
+): Promise<string> {
+  const sortedNames = [...desiredEntries.keys()].sort((a, b) => a.localeCompare(b));
+  const parts: string[] = [];
+  for (const linkName of sortedNames) {
+    const entry = desiredEntries.get(linkName)!;
+    const rawContent = await readFile(entry.filePath, "utf8").catch(() => null);
+    const contentDigest =
+      rawContent !== null ? sha256Hex(rawContent) : sha256Hex(entry.summary.updatedAt);
+    parts.push(`${linkName}\0${resolve(entry.dirPath)}\0${contentDigest}`);
+  }
+  return sha256Hex(parts.join("\n"));
+}
+
+async function removeActiveEntrySafely(entryPath: string): Promise<void> {
+  let info = null;
+  try {
+    info = await lstat(entryPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") return;
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    await unlink(entryPath).catch(async (error: unknown) => {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        await rm(entryPath, { force: true });
+      }
+    });
+    return;
+  }
+  await rm(entryPath, { recursive: true, force: true });
 }
 
 export async function reconcileActiveSkillsDir(
   activeSkillsDir: string,
   enabledEntries: readonly SkillCatalogEntry[],
 ): Promise<ReconcileActiveSkillsResult> {
-  const resolvedActiveDir = resolve(activeSkillsDir);
-  await mkdir(resolvedActiveDir, { recursive: true });
+  const resolvedActiveDir = await ensureRealActiveSkillsDir(activeSkillsDir);
 
-  const desired = buildDesiredActiveLinks(enabledEntries);
+  const desiredEntries = buildDesiredActiveEntries(enabledEntries);
   const existingNames = await readdir(resolvedActiveDir).catch(() => [] as string[]);
   const linkType = process.platform === "win32" ? "junction" : "dir";
 
@@ -560,13 +644,14 @@ export async function reconcileActiveSkillsDir(
 
   for (const existingName of existingNames) {
     const linkPath = join(resolvedActiveDir, existingName);
-    const desiredTarget = desired.get(existingName);
-    if (desiredTarget === undefined) {
-      await rm(linkPath, { recursive: true, force: true });
+    const desiredEntry = desiredEntries.get(existingName);
+    if (desiredEntry === undefined) {
+      await removeActiveEntrySafely(linkPath);
       removed.push(existingName);
       continue;
     }
 
+    const desiredTarget = resolve(desiredEntry.dirPath);
     let existingStat;
     try {
       existingStat = await lstat(linkPath);
@@ -587,22 +672,33 @@ export async function reconcileActiveSkillsDir(
       }
     }
 
-    await rm(linkPath, { recursive: true, force: true });
+    await removeActiveEntrySafely(linkPath);
     removed.push(existingName);
   }
 
-  for (const [linkName, targetDir] of desired.entries()) {
+  for (const [linkName, entry] of desiredEntries.entries()) {
     if (satisfied.has(linkName)) continue;
     const linkPath = join(resolvedActiveDir, linkName);
-    await symlink(targetDir, linkPath, linkType);
+    await symlink(resolve(entry.dirPath), linkPath, linkType);
     added.push(linkName);
   }
 
+  const revision = await computeActiveSkillsRevision(desiredEntries);
+  const revisionPath = join(dirname(resolvedActiveDir), ACTIVE_SKILLS_REVISION_FILENAME);
+  const previousRevision = await readJsonFileSafe<{ readonly revision?: unknown }>(revisionPath);
+  if (previousRevision?.revision !== revision) {
+    await writeJsonAtomic(revisionPath, {
+      revision,
+      updatedAt: DateTime.formatIso(DateTime.nowUnsafe()),
+    });
+  }
+
   return {
-    activeCount: desired.size,
+    activeCount: desiredEntries.size,
     added,
     removed,
     kept,
+    revision,
   };
 }
 
@@ -765,17 +861,222 @@ async function writeTextAtomic(filePath: string, content: string): Promise<void>
   }
 }
 
-export async function writePersonalSkill(
-  input: WritePersonalSkillInput,
-): Promise<WritePersonalSkillResult> {
-  const slug = input.slug.trim();
-  if (!isValidSkillSlug(slug)) {
+async function copyCompanionFileIfMissing(
+  srcFile: string,
+  dstFile: string,
+  mode: number,
+): Promise<void> {
+  const existingDst = await lstat(dstFile).catch(() => null);
+  if (existingDst !== null) return;
+  await mkdir(dirname(dstFile), { recursive: true });
+  try {
+    await copyFile(srcFile, dstFile, constants.COPYFILE_EXCL);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "EEXIST") return;
+    throw error;
+  }
+  await chmod(dstFile, mode & 0o777).catch(() => undefined);
+}
+
+async function copySkillCompanionFiles(sourceDir: string, targetDir: string): Promise<void> {
+  const resolvedSource = resolve(sourceDir);
+  const resolvedTarget = resolve(targetDir);
+  if (normalizePathForCompare(resolvedSource) === normalizePathForCompare(resolvedTarget)) {
+    return;
+  }
+  const realSourceRoot = await realpath(resolvedSource).catch(() => null);
+  if (realSourceRoot === null) return;
+  const rootStat = await stat(realSourceRoot).catch(() => null);
+  if (rootStat === null || !rootStat.isDirectory()) return;
+
+  const walkCopy = async (
+    currentSrcDir: string,
+    relDir: string,
+    ancestors: ReadonlySet<string>,
+  ): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(currentSrcDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    const currentDstDir = relDir.length > 0 ? join(resolvedTarget, relDir) : resolvedTarget;
+    for (const entry of entries) {
+      if (relDir.length === 0 && entry.name === "SKILL.md") continue;
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
+
+      const srcPath = join(currentSrcDir, entry.name);
+      const dstPath = join(currentDstDir, entry.name);
+      const nextRel = relDir.length > 0 ? join(relDir, entry.name) : entry.name;
+
+      let entryLstat;
+      try {
+        entryLstat = await lstat(srcPath);
+      } catch {
+        continue;
+      }
+
+      if (entryLstat.isSymbolicLink()) {
+        const resolvedLink = await realpath(srcPath).catch(() => null);
+        if (resolvedLink === null || !isPathStrictlyInsideDir(realSourceRoot, resolvedLink)) {
+          continue;
+        }
+        const linkedStat = await stat(resolvedLink).catch(() => null);
+        if (linkedStat === null) continue;
+        if (linkedStat.isDirectory()) {
+          if (ancestors.has(resolvedLink)) continue;
+          const dstLstat = await lstat(dstPath).catch(() => null);
+          if (dstLstat !== null && (dstLstat.isSymbolicLink() || !dstLstat.isDirectory())) continue;
+          if (dstLstat === null) {
+            await mkdir(dstPath, { recursive: true });
+          }
+          const nextAncestors = new Set(ancestors);
+          nextAncestors.add(resolvedLink);
+          await walkCopy(resolvedLink, nextRel, nextAncestors);
+        } else if (linkedStat.isFile()) {
+          await copyCompanionFileIfMissing(resolvedLink, dstPath, linkedStat.mode);
+        }
+        continue;
+      }
+
+      if (entryLstat.isDirectory()) {
+        const realChildDir = await realpath(srcPath).catch(() => null);
+        if (
+          realChildDir === null ||
+          !isPathStrictlyInsideDir(realSourceRoot, realChildDir) ||
+          ancestors.has(realChildDir)
+        ) {
+          continue;
+        }
+        const dstLstat = await lstat(dstPath).catch(() => null);
+        if (dstLstat !== null && (dstLstat.isSymbolicLink() || !dstLstat.isDirectory())) continue;
+        if (dstLstat === null) {
+          await mkdir(dstPath, { recursive: true });
+        }
+        const nextAncestors = new Set(ancestors);
+        nextAncestors.add(realChildDir);
+        await walkCopy(srcPath, nextRel, nextAncestors);
+        continue;
+      }
+
+      if (entryLstat.isFile()) {
+        await copyCompanionFileIfMissing(srcPath, dstPath, entryLstat.mode);
+      }
+    }
+  };
+
+  await walkCopy(realSourceRoot, "", new Set([realSourceRoot]));
+}
+
+async function inspectPersonalShadowSlot(input: {
+  readonly resolvedPersonalDir: string;
+  readonly realPersonalDir: string | null;
+  readonly slug: string;
+  readonly expectedLowerName: string;
+}): Promise<"available" | "reuse" | "occupied"> {
+  const dirPath = resolve(input.resolvedPersonalDir, input.slug);
+  if (!isPathStrictlyInsideDir(input.resolvedPersonalDir, dirPath)) {
+    return "occupied";
+  }
+
+  let dirStat;
+  try {
+    dirStat = await lstat(dirPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return code === "ENOENT" ? "available" : "occupied";
+  }
+
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    return "occupied";
+  }
+
+  if (input.realPersonalDir !== null) {
+    const realDir = await realpath(dirPath).catch(() => null);
+    if (realDir === null || !isPathStrictlyInsideDir(input.realPersonalDir, realDir)) {
+      return "occupied";
+    }
+  }
+
+  const skillMdPath = join(dirPath, "SKILL.md");
+  const skillMdStat = await lstat(skillMdPath).catch(() => null);
+  if (skillMdStat === null || skillMdStat.isSymbolicLink() || !skillMdStat.isFile()) {
+    return "occupied";
+  }
+
+  const raw = await readFile(skillMdPath, "utf8").catch(() => null);
+  if (raw === null) return "occupied";
+  const existingParsed = parseSkillFrontmatter(raw);
+  if (!existingParsed.ok) return "occupied";
+  return existingParsed.name.trim().toLowerCase() === input.expectedLowerName
+    ? "reuse"
+    : "occupied";
+}
+
+export async function resolvePersonalShadowSlug(input: {
+  readonly personalDir: string;
+  readonly candidateSlug: string;
+  readonly expectedSkillName: string;
+}): Promise<string> {
+  const baseSlug = input.candidateSlug.trim();
+  if (!isValidSkillSlug(baseSlug)) {
     throw new SkillsCatalogError(
       "INVALID_SLUG",
       "技能目录名只能包含小写字母、数字和单个连字符，且不能以连字符开头或结尾。",
     );
   }
 
+  const resolvedPersonalDir = resolve(input.personalDir);
+  const realPersonalDir = await realpath(resolvedPersonalDir).catch(() => null);
+  const expectedLowerName = input.expectedSkillName.trim().toLowerCase();
+
+  const initialStatus = await inspectPersonalShadowSlot({
+    resolvedPersonalDir,
+    realPersonalDir,
+    slug: baseSlug,
+    expectedLowerName,
+  });
+  if (initialStatus === "available" || initialStatus === "reuse") {
+    return baseSlug;
+  }
+
+  for (let suffixNum = 2; suffixNum < 10_000; suffixNum += 1) {
+    const suffix = String(suffixNum);
+    const maxPrefixLen = Math.max(1, 63 - suffix.length - 1);
+    const prefix = baseSlug.slice(0, maxPrefixLen).replace(/-+$/, "") || "skill";
+    const nextSlug = `${prefix}-${suffix}`;
+    if (!isValidSkillSlug(nextSlug)) continue;
+    const status = await inspectPersonalShadowSlot({
+      resolvedPersonalDir,
+      realPersonalDir,
+      slug: nextSlug,
+      expectedLowerName,
+    });
+    if (status === "available" || status === "reuse") {
+      return nextSlug;
+    }
+  }
+
+  throw new SkillsCatalogError("IO_ERROR", "无法为个人技能分配不冲突的目录名。");
+}
+
+function assertDirWithinPersonalBoundary(realPersonalDir: string, realCandidateParent: string): void {
+  const normalizedPersonal = normalizePathForCompare(realPersonalDir);
+  const normalizedParent = normalizePathForCompare(realCandidateParent);
+  if (
+    normalizedParent !== normalizedPersonal &&
+    !isPathStrictlyInsideDir(realPersonalDir, realCandidateParent)
+  ) {
+    throw new SkillsCatalogError("PATH_TRAVERSAL", "技能目标路径超出了个人技能目录。");
+  }
+}
+
+export async function writePersonalSkill(
+  input: WritePersonalSkillInput,
+): Promise<WritePersonalSkillResult> {
   const parsed = parseSkillFrontmatter(input.content);
   if (!parsed.ok) {
     throw new SkillsCatalogError(
@@ -785,31 +1086,97 @@ export async function writePersonalSkill(
   }
 
   const resolvedPersonalDir = resolve(input.personalDir);
-  const targetDir = resolve(resolvedPersonalDir, slug);
-  if (!isPathStrictlyInsideDir(resolvedPersonalDir, targetDir)) {
-    throw new SkillsCatalogError("PATH_TRAVERSAL", "非法的技能保存路径。");
+  let targetDir: string;
+  let slug: string;
+
+  if (input.targetDirPath !== undefined) {
+    targetDir = resolve(input.targetDirPath);
+    slug = basename(targetDir);
+    if (!isPathStrictlyInsideDir(resolvedPersonalDir, targetDir)) {
+      throw new SkillsCatalogError("PATH_TRAVERSAL", "非法的技能保存路径。");
+    }
+  } else {
+    slug = input.slug.trim();
+    if (!isValidSkillSlug(slug)) {
+      throw new SkillsCatalogError(
+        "INVALID_SLUG",
+        "技能目录名只能包含小写字母、数字和单个连字符，且不能以连字符开头或结尾。",
+      );
+    }
+    targetDir = resolve(resolvedPersonalDir, slug);
+    if (!isPathStrictlyInsideDir(resolvedPersonalDir, targetDir)) {
+      throw new SkillsCatalogError("PATH_TRAVERSAL", "非法的技能保存路径。");
+    }
   }
 
   await mkdir(resolvedPersonalDir, { recursive: true });
-  const realPersonalDir = await realpath(resolvedPersonalDir).catch(() => resolvedPersonalDir);
+  const realPersonalDir = await realpath(resolvedPersonalDir);
 
-  const existingDirStat = await lstat(targetDir).catch(() => null);
-  if (existingDirStat !== null) {
-    if (existingDirStat.isSymbolicLink()) {
-      throw new SkillsCatalogError("PATH_TRAVERSAL", "禁止写入符号链接技能目录。");
+  let realParentDir: string;
+  try {
+    realParentDir = await realpath(dirname(targetDir));
+  } catch {
+    throw new SkillsCatalogError("PATH_TRAVERSAL", "技能父目录不存在或不可访问。");
+  }
+  assertDirWithinPersonalBoundary(realPersonalDir, realParentDir);
+
+  let existingDirStat = null;
+  try {
+    existingDirStat = await lstat(targetDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      throw new SkillsCatalogError("IO_ERROR", "检查技能目录状态失败。");
     }
-    const realTargetDir = await realpath(targetDir).catch(() => targetDir);
+  }
+
+  if (existingDirStat !== null) {
+    if (input.failIfExists) {
+      throw new SkillsCatalogError(
+        "SKILL_ALREADY_EXISTS",
+        `个人技能「${slug}」已存在，请更换名称或编辑现有技能。`,
+      );
+    }
+    if (existingDirStat.isSymbolicLink() || !existingDirStat.isDirectory()) {
+      throw new SkillsCatalogError("PATH_TRAVERSAL", "禁止写入符号链接或非目录技能路径。");
+    }
+    const realTargetDir = await realpath(targetDir);
     if (!isPathStrictlyInsideDir(realPersonalDir, realTargetDir)) {
       throw new SkillsCatalogError("PATH_TRAVERSAL", "技能目标路径超出了个人技能目录。");
     }
   }
 
-  const skillMdPath = join(targetDir, "SKILL.md");
   const existedBefore = existingDirStat !== null;
-  const previousContent = await readFile(skillMdPath, "utf8").catch(() => null);
+  if (input.failIfExists) {
+    try {
+      await mkdir(targetDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "EEXIST") {
+        throw new SkillsCatalogError(
+          "SKILL_ALREADY_EXISTS",
+          `个人技能「${slug}」已存在，请更换名称或编辑现有技能。`,
+        );
+      }
+      throw new SkillsCatalogError(
+        "IO_ERROR",
+        error instanceof Error ? error.message : "创建技能目录失败。",
+      );
+    }
+  }
+
+  const skillMdPath = join(targetDir, "SKILL.md");
+  const previousContent = existedBefore
+    ? await readFile(skillMdPath, "utf8").catch(() => null)
+    : null;
 
   try {
-    await mkdir(targetDir, { recursive: true });
+    if (!input.failIfExists) {
+      await mkdir(targetDir, { recursive: true });
+    }
+    if (input.companionSourceDir !== undefined) {
+      await copySkillCompanionFiles(input.companionSourceDir, targetDir);
+    }
     await writeTextAtomic(skillMdPath, input.content);
     const readBack = input.verifyReadBack
       ? await input.verifyReadBack(skillMdPath)
@@ -819,7 +1186,7 @@ export async function writePersonalSkill(
       throw new SkillsCatalogError("VERIFY_FAILED", `写入校验失败：${verified.error}`);
     }
     return {
-      id: `personal:${slug}`,
+      id: buildStableSkillId("personal", targetDir, resolvedPersonalDir),
       slug,
       dirPath: targetDir,
       filePath: skillMdPath,
@@ -853,18 +1220,54 @@ export async function deletePersonalSkill(input: {
     throw new SkillsCatalogError("FORBIDDEN_DELETE", "只允许删除个人技能目录内的技能。");
   }
 
-  const targetLstat = await lstat(resolvedTarget).catch(() => null);
-  if (targetLstat === null) return;
-
-  if (!targetLstat.isSymbolicLink()) {
-    const [realPersonal, realTarget] = await Promise.all([
-      realpath(resolvedPersonalDir).catch(() => resolvedPersonalDir),
-      realpath(resolvedTarget).catch(() => resolvedTarget),
-    ]);
-    if (!isPathStrictlyInsideDir(realPersonal, realTarget)) {
-      throw new SkillsCatalogError("FORBIDDEN_DELETE", "只允许删除个人技能目录内的技能。");
-    }
+  let realPersonalDir: string;
+  try {
+    realPersonalDir = await realpath(resolvedPersonalDir);
+  } catch {
+    throw new SkillsCatalogError("FORBIDDEN_DELETE", "只允许删除个人技能目录内的技能。");
   }
 
-  await rm(resolvedTarget, { recursive: true, force: true });
+  let realParentDir: string;
+  try {
+    realParentDir = await realpath(dirname(resolvedTarget));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") return;
+    throw new SkillsCatalogError("FORBIDDEN_DELETE", "只允许删除个人技能目录内的技能。");
+  }
+
+  const normalizedPersonal = normalizePathForCompare(realPersonalDir);
+  const normalizedParent = normalizePathForCompare(realParentDir);
+  if (
+    normalizedParent !== normalizedPersonal &&
+    !isPathStrictlyInsideDir(realPersonalDir, realParentDir)
+  ) {
+    throw new SkillsCatalogError("FORBIDDEN_DELETE", "只允许删除个人技能目录内的技能。");
+  }
+
+  let targetLstat = null;
+  try {
+    targetLstat = await lstat(resolvedTarget);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") return;
+    throw new SkillsCatalogError("FORBIDDEN_DELETE", "只允许删除个人技能目录内的技能。");
+  }
+
+  if (targetLstat.isSymbolicLink()) {
+    await unlink(resolvedTarget);
+    return;
+  }
+
+  let realTargetDir: string;
+  try {
+    realTargetDir = await realpath(resolvedTarget);
+  } catch {
+    throw new SkillsCatalogError("FORBIDDEN_DELETE", "只允许删除个人技能目录内的技能。");
+  }
+  if (!isPathStrictlyInsideDir(realPersonalDir, realTargetDir)) {
+    throw new SkillsCatalogError("FORBIDDEN_DELETE", "只允许删除个人技能目录内的技能。");
+  }
+
+  await rm(resolvedTarget, { recursive: true, force: false });
 }

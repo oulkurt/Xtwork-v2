@@ -2,7 +2,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import { access, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { createZstdDecompress } from "node:zlib";
@@ -1907,7 +1907,7 @@ export async function startBundledPi(
   const skillsDir = join(bundledPiDir, "skills");
   const activeSkillsDir = join(agentDir, "active-skills");
   const skillsConfigPath = join(dataDir, "skills", "config.json");
-  await mkdir(activeSkillsDir, { recursive: true });
+  await ensureRealActiveSkillsDir(activeSkillsDir);
   const [hasSystemPrompt, hasSkills, hasSkillsConfig] = await Promise.all([
     pathExists(systemPromptPath),
     pathExists(skillsDir),
@@ -1951,6 +1951,31 @@ export async function startBundledPi(
     updateChannels,
     close: closeGateway,
   };
+}
+
+async function ensureRealActiveSkillsDir(activeSkillsDir: string) {
+  let existing = null;
+  try {
+    existing = await lstat(activeSkillsDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") throw error;
+  }
+  if (existing !== null && (existing.isSymbolicLink() || !existing.isDirectory())) {
+    try {
+      await unlink(activeSkillsDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        await rm(activeSkillsDir, { force: true });
+      }
+    }
+  }
+  await mkdir(activeSkillsDir, { recursive: true });
+  const verified = await lstat(activeSkillsDir);
+  if (!verified.isDirectory() || verified.isSymbolicLink()) {
+    throw new Error(`Active skills directory must be a real directory: ${activeSkillsDir}`);
+  }
 }
 
 async function seedActiveSkillsDirIfEmpty(skillsDir: string, activeSkillsDir: string) {

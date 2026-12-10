@@ -251,6 +251,375 @@ index d8a68a3c..74013218 100644
    ChatSettingsSnapShotRoute: ChatSettingsSnapShotRoute,
    ChatSettingsSourceControlRoute: ChatSettingsSourceControlRoute,
    ChatSettingsStorageRoute: ChatSettingsStorageRoute,
+diff --git a/packages/provider-pi/src/server/adapter.test.ts b/packages/provider-pi/src/server/adapter.test.ts
+index be549f0b..4bab60fa 100644
+--- a/packages/provider-pi/src/server/adapter.test.ts
++++ b/packages/provider-pi/src/server/adapter.test.ts
+@@ -59,6 +59,7 @@ import { loadMcpBridge } from "./mcpBridge.testkit.ts";
+ import {
+   PI_T3_SERVICE_TIER_COMMAND,
+   PI_XTWORK_RELOAD_MODELS_COMMAND,
++  PI_XTWORK_RELOAD_SKILLS_COMMAND,
+ } from "./mcpExtensionSource.ts";
+ import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
+ 
+@@ -264,6 +265,7 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
+   let currentModel = "default";
+   const serviceTierCommand = `/${PI_T3_SERVICE_TIER_COMMAND}`;
+   const reloadModelsCommand = `/${PI_XTWORK_RELOAD_MODELS_COMMAND}`;
++  const reloadSkillsCommand = `/${PI_XTWORK_RELOAD_SKILLS_COMMAND}`;
+ 
+   const emit = (record: PiRpcRecord, chunkBytes?: number) =>
+     Effect.gen(function* () {
+@@ -333,6 +335,14 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
+           }
+           return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
+         }
++        if (String(record["message"]) === reloadSkillsCommand) {
++          if (failReload) {
++            failReload = false;
++            return { ...base, success: false, error: "skills reload unavailable" };
++          }
++          serviceTier = null;
++          return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
++        }
+         if (isCompacting) {
+           return { ...base, success: false, error: PI_COMPACTING_PROMPT_ERROR };
+         }
+@@ -403,7 +413,8 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
+         if (
+           record["type"] === "prompt" &&
+           !String(record["message"]).startsWith(serviceTierCommand) &&
+-          String(record["message"]) !== reloadModelsCommand
++          String(record["message"]) !== reloadModelsCommand &&
++          String(record["message"]) !== reloadSkillsCommand
+         ) {
+           promptThinkingLevels.push(thinkingLevel);
+           promptModels.push(currentModel);
+@@ -7537,3 +7548,130 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+   );
+ });
++
++describe("Xtwork live skills refresh", () => {
++  it.effect(
++    "reloads active skills via /xtwork-reload-skills when active-skills-revision.json changes and preserves model, thinking, and serviceTier",
++    () =>
++      Effect.gen(function* () {
++        const fileSystem = yield* FileSystem.FileSystem;
++        const agentDir = yield* fileSystem.makeTempDirectoryScoped();
++        const modelsPath = `${agentDir}/models.json`;
++        const settingsPath = `${agentDir}/settings.json`;
++        const revisionPath = `${agentDir}/active-skills-revision.json`;
++        yield* fileSystem.writeFileString(
++          modelsPath,
++          JSON.stringify({ providers: { "chan-a": { models: [{ id: "model-a" }] } } }),
++        );
++        yield* fileSystem.writeFileString(
++          settingsPath,
++          JSON.stringify({ defaultProvider: "chan-a", defaultModel: "model-a" }),
++        );
++        yield* fileSystem.writeFileString(
++          revisionPath,
++          JSON.stringify({ revision: "rev-1", updatedAt: "2026-01-01T00:00:00.000Z" }),
++        );
++
++        const fake = yield* makeFakePi;
++        fake.queueModels([{ provider: "chan-a", id: "model-a", contextWindow: 128000 }]);
++
++        const adapter = yield* makePiAdapterV2({
++          instanceId: PI_INSTANCE_ID,
++          settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
++          environment: { PI_CODING_AGENT_DIR: agentDir },
++        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner));
++
++        const selectedModel: ModelSelection = {
++          instanceId: PI_INSTANCE_ID,
++          model: "chan-a/model-a",
++          options: [
++            { id: "thinking", value: "high" },
++            { id: "serviceTier", value: "priority" },
++          ],
++        };
++
++        const runtime = yield* adapter.openSession({
++          threadId: THREAD_ID,
++          providerSessionId: SESSION_ID,
++          modelSelection: selectedModel,
++          runtimePolicy,
++        });
++        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
++        yield* runtime.events.pipe(
++          Stream.runForEach((event) => Queue.offer(emitted, event)),
++          Effect.forkScoped,
++        );
++        const takeEvent = (
++          predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean,
++        ) =>
++          Effect.gen(function* () {
++            while (true) {
++              const event = yield* Queue.take(emitted);
++              if (predicate(event)) return event;
++            }
++          });
++        const providerThread = yield* runtime.ensureThread({
++          threadId: THREAD_ID,
++          modelSelection: selectedModel,
++          runtimePolicy,
++        });
++
++        const completeTurn = (ordinal: number) =>
++          Effect.gen(function* () {
++            yield* startTurn(
++              runtime,
++              providerThread,
++              "chan-a/model-a",
++              [],
++              `turn-${ordinal}`,
++              selectedModel,
++              ordinal,
++            );
++            while (true) {
++              const promptReq = yield* fake.takeRequest("prompt");
++              const msg = String(promptReq["message"]);
++              if (
++                msg !== `/${PI_XTWORK_RELOAD_SKILLS_COMMAND}` &&
++                msg !== `/${PI_XTWORK_RELOAD_MODELS_COMMAND}` &&
++                !msg.startsWith(`/${PI_T3_SERVICE_TIER_COMMAND}`)
++              ) {
++                break;
++              }
++            }
++            yield* fake.emit({ type: "agent_settled" });
++            yield* takeEvent((event) => event.type === "turn.terminal");
++          });
++
++        const countSkillReloads = () =>
++          fake
++            .allRequests()
++            .filter(
++              (r) =>
++                r["type"] === "prompt" && r["message"] === `/${PI_XTWORK_RELOAD_SKILLS_COMMAND}`,
++            ).length;
++
++        yield* completeTurn(1);
++        assert.equal(countSkillReloads(), 0);
++        assert.equal(fake.promptModels[0], "chan-a/model-a");
++        assert.equal(fake.promptThinkingLevels[0], "high");
++        assert.equal(fake.promptServiceTiers[0], "priority");
++
++        yield* fileSystem.writeFileString(
++          revisionPath,
++          JSON.stringify({ revision: "rev-2", updatedAt: "2026-01-01T00:01:00.000Z" }),
++        );
++        fake.failNextReload();
++        yield* completeTurn(2);
++        assert.equal(countSkillReloads(), 1);
++
++        yield* completeTurn(3);
++        assert.equal(countSkillReloads(), 2);
++        assert.equal(fake.promptModels[2], "chan-a/model-a");
++        assert.equal(fake.promptThinkingLevels[2], "high");
++        assert.equal(fake.promptServiceTiers[2], "priority");
++
++        yield* completeTurn(4);
++        assert.equal(countSkillReloads(), 2);
++      }).pipe(Effect.scoped, Effect.provide(layerTest)),
++  );
++});
+diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
+index aedc8f74..62a77593 100644
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -87,6 +87,7 @@ import {
+   PI_FILE_CHANGE_TOOLS,
+   PI_T3_SERVICE_TIER_COMMAND,
+   PI_XTWORK_RELOAD_MODELS_COMMAND,
++  PI_XTWORK_RELOAD_SKILLS_COMMAND,
+ } from "./mcpExtensionSource.ts";
+ import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
+ 
+@@ -757,6 +758,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+           : null;
+       const modelsJsonPath = agentDir !== null ? path.join(agentDir, "models.json") : null;
+       const settingsJsonPath = agentDir !== null ? path.join(agentDir, "settings.json") : null;
++      const skillsRevisionPath =
++        agentDir !== null ? path.join(agentDir, "active-skills-revision.json") : null;
+       const readModelsJsonSnapshot = () =>
+         modelsJsonPath === null
+           ? Effect.succeed(null)
+@@ -764,6 +767,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+       const decodeUnknownJsonOption = Schema.decodeUnknownOption(
+         Schema.fromJsonString(Schema.Unknown),
+       );
++      const readSkillsRevisionSnapshot = () =>
++        skillsRevisionPath === null
++          ? Effect.succeed(null)
++          : fileSystem.readFileString(skillsRevisionPath).pipe(
++              Effect.map((raw) => {
++                const parsedOption = decodeUnknownJsonOption(raw);
++                if (Option.isNone(parsedOption)) return raw;
++                const parsed = parsedOption.value;
++                if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
++                  const revision = recordString(parsed, "revision");
++                  if (revision !== undefined) return revision;
++                }
++                return raw;
++              }),
++              Effect.orElseSucceed(() => null),
++            );
+       const readPreferredDefaultModel = Effect.fnUntraced(function* () {
+         if (settingsJsonPath === null) return null;
+         const raw = yield* fileSystem
+@@ -780,6 +799,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+         return { provider, modelId };
+       });
+       let appliedModelsJsonSnapshot: string | null = yield* readModelsJsonSnapshot();
++      let appliedSkillsRevision: string | null = yield* readSkillsRevisionSnapshot();
+       let nextPromptId = 0;
+       const pendingPromptResponses: Array<PiPromptSend & { readonly id: string }> = [];
+       const pendingCompactResponses: Array<{
+@@ -3307,6 +3327,24 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+         return null;
+       });
+ 
++      const reloadLiveSkills = Effect.fnUntraced(function* () {
++        const result = yield* request({
++          type: "prompt",
++          message: `/${PI_XTWORK_RELOAD_SKILLS_COMMAND}`,
++        }).pipe(Effect.orElseSucceed(() => undefined));
++        if (recordString(result, "disposition") !== "handled") {
++          return false;
++        }
++        const previousContextWindows = new Map(modelContextWindows);
++        modelContextWindows.clear();
++        const discovered = yield* discoverModels();
++        if (!discovered) {
++          for (const [k, v] of previousContextWindows) modelContextWindows.set(k, v);
++          return false;
++        }
++        return true;
++      });
++
+       const reloadLiveModels = Effect.fnUntraced(function* () {
+         const result = yield* request({
+           type: "prompt",
+@@ -3327,6 +3365,26 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+ 
+       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
+         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
++        const latestSkillsRevision = yield* readSkillsRevisionSnapshot();
++        let skillsReloaded = false;
++        if (
++          latestSkillsRevision !== null &&
++          latestSkillsRevision !== appliedSkillsRevision
++        ) {
++          skillsReloaded = yield* reloadLiveSkills();
++          if (skillsReloaded) {
++            appliedSkillsRevision = latestSkillsRevision;
++            if (
++              baselineModel !== null &&
++              findReportedPiModel(
++                `${baselineModel.provider}/${baselineModel.modelId}`,
++                discoveredModels,
++              ) === undefined
++            ) {
++              baselineModel = null;
++            }
++          }
++        }
+         const latestModelsJsonSnapshot = yield* readModelsJsonSnapshot();
+         let modelsReloaded = false;
+         if (
+@@ -3356,10 +3414,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+         // Confirm cached selections against Pi before skipping them.
+         const modelCached =
+           !modelsReloaded &&
++          !skillsReloaded &&
+           modelSelection.model !== PI_INHERIT_MODEL_SLUG &&
+           modelSelection.model === appliedModel;
+         let modelDrifted = false;
+-        if (modelCached || (thinking !== undefined && thinking === appliedThinking)) {
++        if (modelCached || skillsReloaded || (thinking !== undefined && thinking === appliedThinking)) {
+           const state = yield* request({ type: "get_state" });
+           const stateModel = recordField(state, "model");
+           const piModel = `${recordString(stateModel, "provider")}/${recordString(stateModel, "id")}`;
+@@ -3386,7 +3445,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+             !baselineRestored &&
+             (modelsReloaded ||
+               (latestModelsJsonSnapshot !== null &&
+-                (appliedModel !== null ||
++                (skillsReloaded ||
++                  appliedModel !== null ||
+                   (Array.isArray(discoveredModels) && discoveredModels.length === 0))));
+           if (needsFallbackCheck) {
+             const state = yield* request({ type: "get_state" });
+@@ -3437,7 +3497,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+             yield* request({ type: "set_thinking_level", level: baselineThinking });
+             appliedThinking = baselineThinking;
+           }
+-        } else if (modelsReloaded || modelDrifted || modelSelection.model !== appliedModel) {
++        } else if (
++          modelsReloaded ||
++          skillsReloaded ||
++          modelDrifted ||
++          modelSelection.model !== appliedModel
++        ) {
+           // Extensions and models.json edits can add providers after the first discovery.
+           if (findReportedPiModel(modelSelection.model, discoveredModels) === undefined) {
+             yield* discoverModels();
+@@ -3468,14 +3533,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+           }
+           // If a stale explicit selection reconciled to the previously applied fallback slug,
+           // check Pi's LIVE current model state so any native Pi model drift still triggers set_model.
+-          if (!modelDrifted && !modelsReloaded && effectiveModelSlug === appliedModel) {
++          if (!modelDrifted && !modelsReloaded && !skillsReloaded && effectiveModelSlug === appliedModel) {
+             const liveState = yield* request({ type: "get_state" });
+             const liveModel = recordField(liveState, "model");
+             const livePiModel = `${recordString(liveModel, "provider")}/${recordString(liveModel, "id")}`;
+             modelDrifted = livePiModel !== effectiveModelSlug;
+             appliedThinking = recordString(liveState, "thinkingLevel") ?? null;
+           }
+-          if (modelDrifted || modelsReloaded || effectiveModelSlug !== appliedModel) {
++          if (modelDrifted || modelsReloaded || skillsReloaded || effectiveModelSlug !== appliedModel) {
+             const selectedModel = yield* request({
+               type: "set_model",
+               provider: parsed.provider,
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 92a58ad4..1dba76f7 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -9,6 +9,7 @@ export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
+ export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
+ export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
+ export const PI_XTWORK_RELOAD_MODELS_COMMAND = "xtwork-reload-models";
++export const PI_XTWORK_RELOAD_SKILLS_COMMAND = "xtwork-reload-skills";
+ 
+ // These tools trigger file-change approvals, bypassed by Auto-accept edits.
+ export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
+@@ -27,6 +28,7 @@ const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
+ const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
+ const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
+ const RELOAD_MODELS_COMMAND = ${JSON.stringify(PI_XTWORK_RELOAD_MODELS_COMMAND)};
++const RELOAD_SKILLS_COMMAND = ${JSON.stringify(PI_XTWORK_RELOAD_SKILLS_COMMAND)};
+ const PROTOCOL = "2025-06-18";
+ const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+ const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
+@@ -415,6 +417,14 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     },
+   });
+ 
++  pi.registerCommand(RELOAD_SKILLS_COMMAND, {
++    description: "Reload active skills into the running Pi session",
++    handler: async (_args, ctx) => {
++      if (!ctx.isIdle()) return;
++      await ctx.reload();
++    },
++  });
++
+   pi.on("before_provider_request", (event, ctx) => {
+     const payload = event.payload;
+     if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return;
 diff --git a/packages/shared/package.json b/packages/shared/package.json
 index 7d310903..961646a3 100644
 --- a/packages/shared/package.json

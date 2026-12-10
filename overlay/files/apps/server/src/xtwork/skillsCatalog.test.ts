@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -18,6 +19,7 @@ import {
 } from "@t3tools/shared/xtworkSkills";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
+  ACTIVE_SKILLS_REVISION_FILENAME,
   MAX_STORED_SUGGESTIONS,
   SkillsCatalogError,
   deletePersonalSkill,
@@ -395,5 +397,168 @@ describe("skillsCatalog", () => {
       cursors: {},
       suggestions: [],
     });
+  });
+
+  it("unlinks a symlinked active-skills root without deleting files inside its external target", async () => {
+    const root = makeTempDir("xtwork-skills-symlink-root-");
+    const externalDir = join(root, "external-user-data");
+    mkdirSync(join(externalDir, "nested"), { recursive: true });
+    writeFileSync(join(externalDir, "keep-me.txt"), "precious-data", "utf8");
+    writeFileSync(join(externalDir, "nested", "notes.md"), "do-not-delete", "utf8");
+
+    const piDir = join(root, "runtime", "pi");
+    mkdirSync(piDir, { recursive: true });
+    const activeDir = join(piDir, "active-skills");
+    symlinkSync(externalDir, activeDir, process.platform === "win32" ? "junction" : "dir");
+
+    const skillDir = join(root, "src", "safe-skill");
+    writeSkill(skillDir, "safe-skill", "Safe skill");
+    const entry = {
+      dirPath: skillDir,
+      filePath: join(skillDir, "SKILL.md"),
+      summary: {
+        id: "personal:safe-skill",
+        name: "safe-skill",
+        description: "Safe skill",
+        path: skillDir,
+        filePath: join(skillDir, "SKILL.md"),
+        source: "personal" as const,
+        enabled: true,
+        editable: true,
+        deletable: true,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    };
+
+    const result = await reconcileActiveSkillsDir(activeDir, [entry]);
+    expect(result.activeCount).toBe(1);
+    const activeStats = lstatSync(activeDir);
+    expect(activeStats.isDirectory()).toBe(true);
+    expect(activeStats.isSymbolicLink()).toBe(false);
+    expect(readdirSync(activeDir)).toEqual(["safe-skill"]);
+    expect(readFileSync(join(externalDir, "keep-me.txt"), "utf8")).toBe("precious-data");
+    expect(readFileSync(join(externalDir, "nested", "notes.md"), "utf8")).toBe("do-not-delete");
+
+    const revFile = JSON.parse(
+      readFileSync(join(piDir, ACTIVE_SKILLS_REVISION_FILENAME), "utf8"),
+    ) as { revision: string };
+    expect(revFile.revision).toBe(result.revision);
+  });
+
+  it("refuses deleting through an ancestor symlink inside personalDir while safely unlinking direct symlinks", async () => {
+    const root = makeTempDir("xtwork-skills-ancestor-del-");
+    const personalDir = join(root, "personal");
+    const externalGroup = join(root, "external-group");
+    const externalTarget = join(root, "external-target");
+    mkdirSync(personalDir, { recursive: true });
+    mkdirSync(externalGroup, { recursive: true });
+    writeSkill(externalTarget, "alias-skill", "External target skill");
+
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(externalTarget, join(externalGroup, "alias-skill"), linkType);
+    symlinkSync(externalGroup, join(personalDir, "group"), linkType);
+
+    let caughtError: unknown = null;
+    try {
+      await deletePersonalSkill({
+        personalDir,
+        dirPath: join(personalDir, "group", "alias-skill"),
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+    expect(caughtError).toBeInstanceOf(SkillsCatalogError);
+    expect((caughtError as SkillsCatalogError).code).toBe("FORBIDDEN_DELETE");
+    expect(lstatSync(join(externalGroup, "alias-skill")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(externalTarget, "SKILL.md"))).toBe(true);
+
+    symlinkSync(externalTarget, join(personalDir, "direct-alias"), linkType);
+    await deletePersonalSkill({
+      personalDir,
+      dirPath: join(personalDir, "direct-alias"),
+    });
+    expect(existsSync(join(personalDir, "direct-alias"))).toBe(false);
+    expect(existsSync(join(externalTarget, "SKILL.md"))).toBe(true);
+  });
+
+  it("preserves all 3 skills when 63/64-char names collide with a pre-occupied hash fallback name", async () => {
+    const root = makeTempDir("xtwork-skills-collide-3-");
+    const activeDir = join(root, "active-skills");
+    const base63 = "a".repeat(63);
+    const name1 = `${base63}1`;
+    const name2 = `${base63}2`;
+    const id2 = "workbuddy:collide-id-2";
+    const hash2 = createHash("sha256").update(id2).digest("hex").slice(0, 8);
+    const name3 = `${"a".repeat(54)}-${hash2}`;
+
+    const dir1 = join(root, "s1");
+    const dir2 = join(root, "s2");
+    const dir3 = join(root, "s3");
+    writeSkill(dir1, name1, "First 64-char colliding skill");
+    writeSkill(dir2, name2, "Second 64-char colliding skill");
+    writeSkill(dir3, name3, "Third skill occupying second skill first hash fallback");
+
+    const makeEntry = (id: string, name: string, dirPath: string) => ({
+      dirPath,
+      filePath: join(dirPath, "SKILL.md"),
+      summary: {
+        id,
+        name,
+        description: `Desc ${name}`,
+        path: dirPath,
+        filePath: join(dirPath, "SKILL.md"),
+        source: "personal" as const,
+        enabled: true,
+        editable: true,
+        deletable: true,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+
+    const result = await reconcileActiveSkillsDir(activeDir, [
+      makeEntry("personal:s1", name1, dir1),
+      makeEntry("personal:s3", name3, dir3),
+      makeEntry(id2, name2, dir2),
+    ]);
+
+    expect(result.activeCount).toBe(3);
+    const links = readdirSync(activeDir);
+    expect(links.length).toBe(3);
+    const loadedNames = links
+      .map((link) => readFileSync(join(activeDir, link, "SKILL.md"), "utf8"))
+      .map((raw) => /name:\s*(.+)/.exec(raw)?.[1]?.trim())
+      .sort();
+    expect(loadedNames).toEqual([name1, name2, name3].sort());
+  });
+
+  it("loads skills with single-quoted and double-quoted YAML frontmatter keys into catalog and active-skills", async () => {
+    const root = makeTempDir("xtwork-skills-quoted-keys-");
+    const homeDir = join(root, "home");
+    const personalDir = join(root, "base", "skills");
+    const activeDir = join(root, "runtime", "pi", "active-skills");
+    const quotedDir = join(personalDir, "quoted-yaml");
+    mkdirSync(quotedDir, { recursive: true });
+    writeFileSync(
+      join(quotedDir, "SKILL.md"),
+      '---\n"name": quoted-yaml\n\'description\': Quoted YAML key skill\n"allowed-tools":\n  - bash\n\'always-inject\': true\n---\n\nRun checks.\n',
+      "utf8",
+    );
+
+    const scan = await scanSkillsCatalog({
+      personalDir,
+      homeDir,
+      config: DEFAULT_XTWORK_SKILLS_CONFIG,
+    });
+    expect(scan.snapshot.totalCount).toBe(1);
+    const summary = scan.snapshot.skills[0];
+    expect(summary?.name).toBe("quoted-yaml");
+    expect(summary?.description).toBe("Quoted YAML key skill");
+    expect(summary?.allowedTools).toEqual(["bash"]);
+    expect(summary?.alwaysInject).toBe(true);
+
+    const entry = scan.entriesById.get(summary!.id)!;
+    const reconciled = await reconcileActiveSkillsDir(activeDir, [entry]);
+    expect(reconciled.activeCount).toBe(1);
+    expect(readdirSync(activeDir)).toEqual(["quoted-yaml"]);
   });
 });

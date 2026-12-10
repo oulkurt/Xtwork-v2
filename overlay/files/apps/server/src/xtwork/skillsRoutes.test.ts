@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -346,5 +346,61 @@ it.layer(NodeServices.layer)("skillsRoutes", (it) => {
         rmSync(root, { recursive: true, force: true });
       }
     }).pipe(Effect.scoped),
+  );
+
+  it.effect("returns 409 on duplicate skill creation and 403 when DELETE targets a symlink inside an ancestor symlink", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-routes-sec-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const personalDir = join(baseDir, "skills");
+        const externalGroup = join(root, "external-group");
+        const externalSkill = join(root, "external-skill");
+        mkdirSync(personalDir, { recursive: true });
+        mkdirSync(externalGroup, { recursive: true });
+        writeSkill(externalSkill, "alias-skill", "External alias skill");
+
+        const linkType = process.platform === "win32" ? "junction" : "dir";
+        symlinkSync(externalSkill, join(externalGroup, "alias-skill"), linkType);
+        symlinkSync(externalGroup, join(personalDir, "group"), linkType);
+
+        const service = yield* makeSkillsService({ baseDir, homeDir });
+
+        const firstCreate = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills",
+          token: "desktop",
+          body: {
+            name: "unique-flow",
+            content: "---\nname: unique-flow\ndescription: First version\n---\n\nV1.\n",
+          },
+        });
+        expect(firstCreate.status).toBe(200);
+
+        const secondCreate = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills",
+          token: "desktop",
+          body: {
+            name: "unique-flow",
+            content: "---\nname: unique-flow\ndescription: Overwrite attempt\n---\n\nV2.\n",
+          },
+        });
+        expect(secondCreate.status).toBe(409);
+        expect(secondCreate.body.code).toBe("SKILL_ALREADY_EXISTS");
+
+        const deleteAncestorEscape = yield* invokeRoute(service, {
+          method: "DELETE",
+          path: "/api/xtwork/skills/personal%3Agroup%2Falias-skill",
+          token: "desktop",
+        });
+        expect(deleteAncestorEscape.status).toBe(403);
+        expect(lstatSync(join(externalGroup, "alias-skill")).isSymbolicLink()).toBe(true);
+        expect(existsSync(join(externalSkill, "SKILL.md"))).toBe(true);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
   );
 });

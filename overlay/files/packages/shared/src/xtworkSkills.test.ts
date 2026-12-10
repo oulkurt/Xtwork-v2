@@ -409,6 +409,55 @@ describe("parseSkillFrontmatter", () => {
     expect(parseSkillFrontmatter("---\nname: only-name\n---\nBody").ok).toBe(false);
     expect(parseSkillFrontmatter('---\nname: "   "\ndescription: ok\n---\nBody').ok).toBe(false);
     expect(parseSkillFrontmatter('---\nname: ok\ndescription: ""\n---\nBody').ok).toBe(false);
+    expect(parseSkillFrontmatter('---\n"name\': bad\ndescription: ok\n---\nBody').ok).toBe(false);
+  });
+
+  it("parses single-quoted and double-quoted YAML frontmatter keys identically to unquoted keys", () => {
+    const doubleQuoted = parseSkillFrontmatter(
+      [
+        "---",
+        '"name": "quoted-double"',
+        '"description": "Double quoted keys"',
+        '"license": "MIT"',
+        '"allowed-tools": [bash, read]',
+        '"always-inject": true',
+        "---",
+        "",
+        "Double quoted body.",
+      ].join("\n"),
+    );
+    expect(doubleQuoted).toEqual({
+      ok: true,
+      name: "quoted-double",
+      description: "Double quoted keys",
+      license: "MIT",
+      allowedTools: ["bash", "read"],
+      alwaysInject: true,
+      body: "Double quoted body.",
+    });
+
+    const singleQuoted = parseSkillFrontmatter(
+      [
+        "---",
+        "'name': 'quoted-single'",
+        "'description': 'Single quoted keys'",
+        "'allowed-tools':",
+        "  - grep",
+        "  - edit",
+        "'always-inject': false",
+        "---",
+        "",
+        "Single quoted body.",
+      ].join("\n"),
+    );
+    expect(singleQuoted).toEqual({
+      ok: true,
+      name: "quoted-single",
+      description: "Single quoted keys",
+      allowedTools: ["grep", "edit"],
+      alwaysInject: false,
+      body: "Single quoted body.",
+    });
   });
 });
 

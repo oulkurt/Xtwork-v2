@@ -265,3 +265,55 @@ it("reveals a new suggestion card live via SSE suggestion_updated and ignores ot
   await expect.element(screen.getByText("live-extracted-skill")).toBeVisible();
   await expect.element(screen.getByText("由后台自动提取并在当前对话实时推送的新技能")).toBeVisible();
 });
+
+it("discards a stale delayed empty GET response after SSE already delivered a newer suggestion_updated", async () => {
+  let sseController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let resolveDelayedGet!: (response: Response) => void;
+  const delayedGetPromise = new Promise<Response>((resolve) => {
+    resolveDelayedGet = resolve;
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/skills/events") {
+        return createHoldOpenSseResponse(init?.signal, (controller) => {
+          sseController = controller;
+        });
+      }
+      if (url.pathname === "/api/xtwork/skills/suggestions") {
+        return delayedGetPromise;
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkSkillSuggestionCard threadId="thread-race" />);
+
+  await vi.waitFor(() => {
+    expect(sseController).not.toBeNull();
+  });
+
+  const liveSuggestion = makeSuggestion({
+    id: "sug-race-live",
+    threadId: "thread-race",
+    skillName: "sse-first-skill",
+    skillDescription: "SSE 先到达的新建议不应被滞后的空 GET 覆盖",
+  });
+  sseController!.enqueue(
+    new TextEncoder().encode(
+      `data: ${JSON.stringify({ type: "suggestion_updated", timestamp: "2026-12-10T10:05:00.000Z", suggestion: liveSuggestion })}\n\n`,
+    ),
+  );
+
+  await expect.element(screen.getByTestId("xtwork-skill-suggestion-card")).toBeVisible();
+  await expect.element(screen.getByText("sse-first-skill")).toBeVisible();
+
+  resolveDelayedGet(Response.json({ suggestion: null, suggestions: [] }));
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  await expect.element(screen.getByTestId("xtwork-skill-suggestion-card")).toBeVisible();
+  await expect.element(screen.getByText("sse-first-skill")).toBeVisible();
+  await expect.element(screen.getByText("SSE 先到达的新建议不应被滞后的空 GET 覆盖")).toBeVisible();
+});

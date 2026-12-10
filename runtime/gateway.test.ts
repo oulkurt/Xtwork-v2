@@ -2486,4 +2486,47 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("replaces a symlinked active-skills root without writing into or deleting external target files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-symlink-root-"));
+    try {
+      const piDir = join(dir, "pi");
+      const binaryPath = join(piDir, "pi");
+      const shellPath = join(piDir, "pi-shell");
+      const skillsDir = join(piDir, "skills");
+      const bundledSkillDir = join(skillsDir, "xiaotong-coach");
+      const externalTargetDir = join(dir, "external-target");
+      mkdirSync(bundledSkillDir, { recursive: true });
+      mkdirSync(externalTargetDir, { recursive: true });
+      writeFileSync(join(bundledSkillDir, "SKILL.md"), "---\nname: xiaotong-coach\ndescription: Coach\n---\n");
+      writeFileSync(join(externalTargetDir, "keep.txt"), "external-intact");
+      writeFileSync(binaryPath, "#!/bin/sh\nexit 0\n");
+      writeFileSync(shellPath, "#!/bin/sh\nexit 0\n");
+      chmodSync(binaryPath, 0o755);
+      chmodSync(shellPath, 0o755);
+
+      const dataDir = join(dir, "data");
+      const agentDir = join(dataDir, "runtime", "pi");
+      mkdirSync(agentDir, { recursive: true });
+      symlinkSync(
+        externalTargetDir,
+        join(agentDir, "active-skills"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+
+      const runtime = await startBundledPi(binaryPath, dataDir, {});
+      try {
+        const activeStats = lstatSync(runtime.activeSkillsDir);
+        assert.equal(activeStats.isSymbolicLink(), false);
+        assert.equal(activeStats.isDirectory(), true);
+        assert.deepEqual(readdirSync(runtime.activeSkillsDir), ["xiaotong-coach"]);
+        assert.deepEqual(readdirSync(externalTargetDir), ["keep.txt"]);
+        assert.equal(readFileSync(join(externalTargetDir, "keep.txt"), "utf8"), "external-intact");
+      } finally {
+        await runtime.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

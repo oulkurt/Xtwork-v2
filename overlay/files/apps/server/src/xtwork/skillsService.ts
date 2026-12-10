@@ -7,6 +7,7 @@ import {
   isValidSkillSlug,
   normalizeSkillSlug,
   normalizeXtworkSkillsConfig,
+  parseSkillFrontmatter,
   type ExternalSkillFolderKey,
   type SkillDetail,
   type SkillExtractionSuggestion,
@@ -36,6 +37,7 @@ import {
   readSkillsConfig,
   readSuggestionsStore,
   reconcileActiveSkillsDir,
+  resolvePersonalShadowSlug,
   scanSkillsCatalog,
   writePersonalSkill,
   writeSkillsConfig,
@@ -178,11 +180,13 @@ function mapCatalogError(error: unknown, fallbackMessage: string): SkillsService
     const status =
       error.code === "FORBIDDEN_DELETE"
         ? 403
-        : error.code === "INVALID_SLUG" ||
-            error.code === "INVALID_FRONTMATTER" ||
-            error.code === "PATH_TRAVERSAL"
-          ? 400
-          : 500;
+        : error.code === "SKILL_ALREADY_EXISTS"
+          ? 409
+          : error.code === "INVALID_SLUG" ||
+              error.code === "INVALID_FRONTMATTER" ||
+              error.code === "PATH_TRAVERSAL"
+            ? 400
+            : 500;
     return new SkillsServiceError({
       status,
       message: error.message,
@@ -206,14 +210,13 @@ function resolveRequestedPersonalSlug(rawName: string): string | null {
   return isValidSkillSlug(normalized) ? normalized : null;
 }
 
-function resolveCopyOnWriteSlug(
+function resolveCopyOnWriteCandidateSlug(
+  parsedName: string,
   skillName: string,
   targetEntry: SkillCatalogEntry | undefined,
 ): string | null {
-  if (targetEntry !== undefined && targetEntry.summary.source === "personal") {
-    const existingSlug = basename(targetEntry.dirPath);
-    if (isValidSkillSlug(existingSlug)) return existingSlug;
-  }
+  const normalizedFromParsed = normalizeSkillSlug(parsedName);
+  if (isValidSkillSlug(normalizedFromParsed)) return normalizedFromParsed;
   const normalizedFromName = normalizeSkillSlug(skillName);
   if (isValidSkillSlug(normalizedFromName)) return normalizedFromName;
   if (targetEntry !== undefined) {
@@ -451,6 +454,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
               personalDir,
               slug,
               content: input.content,
+              failIfExists: true,
             }),
           catch: (error) => mapCatalogError(error, "保存个人技能失败。"),
         });
@@ -551,33 +555,79 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   });
 
   const saveSkillCopyOnWrite = Effect.fnUntraced(function* (input: {
+    readonly action: "create" | "update";
     readonly skillName: string;
     readonly content: string;
     readonly targetSkillId?: string;
   }) {
+    const parsed = parseSkillFrontmatter(input.content);
+    if (!parsed.ok) {
+      return yield* new SkillsServiceError({
+        status: 400,
+        message: `SKILL.md 格式无效：${parsed.error}`,
+        code: "INVALID_FRONTMATTER",
+      });
+    }
+
     return yield* catalogLock.withPermits(1)(
       Effect.gen(function* () {
         const targetEntry =
           input.targetSkillId !== undefined
             ? catalogState.entriesById.get(input.targetSkillId)
             : undefined;
-        const slug = resolveCopyOnWriteSlug(input.skillName, targetEntry);
-        if (slug === null) {
-          return yield* new SkillsServiceError({
-            status: 400,
-            message: "无法为提取的技能生成合法目录名。",
-            code: "INVALID_SLUG",
+        let written;
+        if (
+          input.action === "update" &&
+          targetEntry !== undefined &&
+          targetEntry.summary.source === "personal"
+        ) {
+          written = yield* Effect.tryPromise({
+            try: () =>
+              writePersonalSkill({
+                personalDir,
+                slug: basename(targetEntry.dirPath),
+                targetDirPath: targetEntry.dirPath,
+                content: input.content,
+              }),
+            catch: (error) => mapCatalogError(error, "写入个人技能失败。"),
+          });
+        } else {
+          const candidateSlug = resolveCopyOnWriteCandidateSlug(
+            parsed.name,
+            input.skillName,
+            targetEntry,
+          );
+          if (candidateSlug === null) {
+            return yield* new SkillsServiceError({
+              status: 400,
+              message: "无法为提取的技能生成合法目录名。",
+              code: "INVALID_SLUG",
+            });
+          }
+          const resolvedSlug = yield* Effect.tryPromise({
+            try: () =>
+              resolvePersonalShadowSlug({
+                personalDir,
+                candidateSlug,
+                expectedSkillName: parsed.name,
+              }),
+            catch: (error) => mapCatalogError(error, "分配个人技能目录失败。"),
+          });
+          const companionSourceDir =
+            targetEntry !== undefined && targetEntry.summary.source !== "personal"
+              ? targetEntry.dirPath
+              : undefined;
+          written = yield* Effect.tryPromise({
+            try: () =>
+              writePersonalSkill({
+                personalDir,
+                slug: resolvedSlug,
+                content: input.content,
+                ...(companionSourceDir !== undefined ? { companionSourceDir } : {}),
+              }),
+            catch: (error) => mapCatalogError(error, "写入个人技能失败。"),
           });
         }
-        const written = yield* Effect.tryPromise({
-          try: () =>
-            writePersonalSkill({
-              personalDir,
-              slug,
-              content: input.content,
-            }),
-          catch: (error) => mapCatalogError(error, "写入个人技能失败。"),
-        });
         const nextState = yield* scanAndReconcileUnsafe(currentConfig);
         return {
           savedPath: written.filePath,
@@ -638,6 +688,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     }
     const contentToSave = overrideContent !== undefined ? overrideContent : existing.content;
     const savedSkill = yield* saveSkillCopyOnWrite({
+      action: existing.action,
       skillName: existing.skillName,
       content: contentToSave,
       ...(existing.targetSkillId !== undefined ? { targetSkillId: existing.targetSkillId } : {}),
@@ -723,6 +774,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     input: AutoSaveExtractedSkillInput,
   ) {
     const savedSkill = yield* saveSkillCopyOnWrite({
+      action: input.action,
       skillName: input.skillName,
       content: input.content,
       ...(input.targetSkillId !== undefined ? { targetSkillId: input.targetSkillId } : {}),

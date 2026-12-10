@@ -453,4 +453,128 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
       }
     }).pipe(Effect.scoped),
   );
+
+  it.effect("aborts without saving or suggesting when extraction.enabled is toggled off mid-flight", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-extract-disable-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const skills = yield* makeSkillsService({ baseDir, homeDir });
+        yield* skills.updateConfig({ extraction: { enabled: true, autoSave: true } });
+
+        const authorStarted = yield* Deferred.make<void>();
+        const authorRelease = yield* Deferred.make<void>();
+        const progressStages: string[] = [];
+
+        const progressFiber = yield* skills
+          .subscribeEvents()
+          .pipe(
+            Stream.filter((event) => event.type === "extraction_progress"),
+            Stream.runForEach((event) =>
+              Effect.sync(() => {
+                if (event.type === "extraction_progress") {
+                  progressStages.push(event.stage);
+                }
+              }),
+            ),
+            Effect.forkScoped,
+          );
+        yield* Effect.yieldNow;
+
+        const extraction = yield* makeSkillExtractionService({
+          skills,
+          startWatcher: false,
+          modelRunner: ({ systemPrompt }) =>
+            Effect.gen(function* () {
+              if (systemPrompt.includes("selective skill analyst")) {
+                return JSON.stringify({
+                  worthy: true,
+                  skillName: "midflight-skill",
+                  skillDescription: "Should not be saved after disable",
+                  reasoning: "Testing disable race",
+                  existingSkillToUpdate: null,
+                });
+              }
+              yield* Deferred.succeed(authorStarted, undefined);
+              yield* Deferred.await(authorRelease);
+              return "---\nname: midflight-skill\ndescription: Should not be saved\n---\n\nBody.\n";
+            }),
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(6),
+              totalToolCalls: 6,
+            }),
+        });
+
+        const runFiber = yield* extraction
+          .evaluateCompletedRun({ threadId: "thread-disable-race", runId: "run-disable-1" })
+          .pipe(Effect.forkScoped);
+
+        yield* Deferred.await(authorStarted);
+        yield* skills.updateConfig({ extraction: { enabled: false } });
+        yield* Deferred.succeed(authorRelease, undefined);
+
+        const outcome = yield* Fiber.join(runFiber);
+        expect(outcome).toEqual({ status: "skipped", reason: "disabled" });
+
+        const snapshot = yield* skills.getSnapshot();
+        expect(snapshot.skills.some((item) => item.name === "midflight-skill")).toBe(false);
+        expect(yield* skills.listSuggestions("thread-disable-race")).toEqual([]);
+        expect(existsSync(join(skills.personalDir, "midflight-skill"))).toBe(false);
+
+        yield* Effect.yieldNow;
+        yield* Fiber.interrupt(progressFiber);
+        expect(progressStages).toContain("skipped");
+
+        yield* skills.updateConfig({ extraction: { enabled: true, autoSave: false } });
+        const stage1Started = yield* Deferred.make<void>();
+        const stage1Release = yield* Deferred.make<void>();
+        let stage2Called = false;
+
+        const stage1Extraction = yield* makeSkillExtractionService({
+          skills,
+          startWatcher: false,
+          modelRunner: ({ systemPrompt }) =>
+            Effect.gen(function* () {
+              if (systemPrompt.includes("selective skill analyst")) {
+                yield* Deferred.succeed(stage1Started, undefined);
+                yield* Deferred.await(stage1Release);
+                return JSON.stringify({
+                  worthy: true,
+                  skillName: "stage1-aborted-skill",
+                  skillDescription: "Should never enter Stage 2",
+                  reasoning: "Testing stage1 disable race",
+                  existingSkillToUpdate: null,
+                });
+              }
+              stage2Called = true;
+              return "---\nname: stage1-aborted-skill\ndescription: Never\n---\n\nBody.\n";
+            }),
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(6),
+              totalToolCalls: 6,
+            }),
+        });
+
+        const stage1Fiber = yield* stage1Extraction
+          .evaluateCompletedRun({ threadId: "thread-disable-stage1", runId: "run-disable-2" })
+          .pipe(Effect.forkScoped);
+
+        yield* Deferred.await(stage1Started);
+        yield* skills.updateConfig({ extraction: { enabled: false } });
+        yield* Deferred.succeed(stage1Release, undefined);
+
+        const stage1Outcome = yield* Fiber.join(stage1Fiber);
+        expect(stage1Outcome).toEqual({ status: "skipped", reason: "disabled" });
+        expect(stage2Called).toBe(false);
+        expect(yield* skills.listSuggestions("thread-disable-stage1")).toEqual([]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }).pipe(Effect.scoped),
+  );
 });

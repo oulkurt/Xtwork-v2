@@ -238,7 +238,8 @@ export type SkillExtractionTriggerInput = {
 };
 
 const SKILL_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
-const FRONTMATTER_KEY_PATTERN = /^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/;
+const FRONTMATTER_KEY_PATTERN =
+  /^(?:"([^"\r\n\\]+)"|'([^'\r\n]+)'|([A-Za-z0-9_-]+))[ \t]*:[ \t]*(.*)$/;
 const BLOCK_SCALAR_HEADER_PATTERN = /^([|>])([+-]?\d*|\d*[+-]?)(?:[ \t]+#.*)?$/;
 const LIST_ITEM_PATTERN = /^[ \t]*-[ \t]+(.*)$/;
 
@@ -648,8 +649,8 @@ export function parseSkillFrontmatter(markdown: string): ParsedSkillFrontmatter 
       continue;
     }
 
-    const key = (keyMatch[1] ?? "").toLowerCase();
-    const rawValue = (keyMatch[2] ?? "").trim();
+    const key = (keyMatch[1] ?? keyMatch[2] ?? keyMatch[3] ?? "").trim().toLowerCase();
+    const rawValue = (keyMatch[4] ?? "").trim();
 
     const blockMatch = BLOCK_SCALAR_HEADER_PATTERN.exec(rawValue);
     if (blockMatch) {

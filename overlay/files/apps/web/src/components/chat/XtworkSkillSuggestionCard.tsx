@@ -33,6 +33,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
   const [locallyHidden, setLocallyHidden] = useState(false);
 
   const mountedRef = useRef(true);
+  const liveVersionRef = useRef(0);
   const currentSuggestionRef = useRef<SkillExtractionSuggestion | null>(null);
   currentSuggestionRef.current = suggestion;
 
@@ -59,9 +60,12 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
 
   const loadSuggestion = useCallback(
     async (signal?: AbortSignal) => {
+      const fetchVersion = liveVersionRef.current;
       try {
         const result = await fetchThreadSkillSuggestion(threadId, signal);
-        if (!mountedRef.current || signal?.aborted) return;
+        if (!mountedRef.current || signal?.aborted || liveVersionRef.current !== fetchVersion) {
+          return;
+        }
         applySuggestion(result.suggestion);
       } catch {
         return;
@@ -79,6 +83,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
       if (!mountedRef.current) return;
       if (event.type === "suggestion_updated") {
         if (event.suggestion.threadId !== threadId) return;
+        liveVersionRef.current += 1;
         applySuggestion(event.suggestion);
         return;
       }
@@ -87,7 +92,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
         if (event.stage === "suggested" || event.stage === "done") {
           const current = currentSuggestionRef.current;
           if (!event.suggestionId || current?.id !== event.suggestionId) {
-            void loadSuggestion();
+            void loadSuggestion(controller.signal);
           }
         }
       }
@@ -154,6 +159,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
     try {
       const result = await acceptSkillSuggestion(suggestion.id, editedContent);
       if (!mountedRef.current) return;
+      liveVersionRef.current += 1;
       setSuggestion(result.suggestion);
       setPreviewOpen(false);
     } catch (cause) {
@@ -179,6 +185,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
     try {
       const result = await dismissSkillSuggestion(suggestion.id);
       if (!mountedRef.current) return;
+      liveVersionRef.current += 1;
       setSuggestion(result.suggestion);
     } catch (cause) {
       if (!mountedRef.current) return;
