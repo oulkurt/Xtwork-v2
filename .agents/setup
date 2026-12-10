@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+run_step() {
+  local label="$1"
+  shift
+  local started_at
+  started_at="$(date +%s)"
+  printf '[orb-setup] %s...\n' "$label"
+  "$@"
+  local elapsed=$(( $(date +%s) - started_at ))
+  printf '[orb-setup] %s done (%ss)\n' "$label" "$elapsed"
+}
+
+ensure_path_dir() {
+  local dir="$1"
+  case ":$PATH:" in
+    *":$dir:"*) ;;
+    *) export PATH="$dir:$PATH" ;;
+  esac
+  local line="export PATH=\"${dir}:\$PATH\""
+  local profile_file
+  for profile_file in "$HOME/.bash_profile" "$HOME/.profile" "$HOME/.bashrc"; do
+    touch "$profile_file"
+    if ! grep -qxF "$line" "$profile_file"; then
+      printf '\n%s\n' "$line" >> "$profile_file"
+    fi
+  done
+}
+
+ensure_system_packages() {
+  if [ "$(uname -s)" != "Linux" ]; then
+    return 0
+  fi
+  local missing=()
+  command -v curl >/dev/null 2>&1 || missing+=(curl)
+  command -v git >/dev/null 2>&1 || missing+=(git)
+  command -v gcc >/dev/null 2>&1 || missing+=(build-essential)
+  command -v xz >/dev/null 2>&1 || missing+=(xz-utils)
+  if [ "${#missing[@]}" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+  else
+    echo "Missing system packages (${missing[*]}) and no root/sudo access" >&2
+    exit 1
+  fi
+}
+
+ensure_node() {
+  local node_version
+  node_version="$(sed -n 's/.*"node"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' upstream.lock | head -n 1)"
+  if [ -z "$node_version" ]; then
+    echo "Could not read Node version from upstream.lock" >&2
+    exit 1
+  fi
+
+  if [ "$(uname -s)" = "Linux" ]; then
+    local node_dir="$HOME/.local/node-v${node_version}"
+    if [ -x "$node_dir/bin/node" ] && [ "$("$node_dir/bin/node" -v)" = "v${node_version}" ]; then
+      ensure_path_dir "$node_dir/bin"
+    elif ! command -v node >/dev/null 2>&1 || [ "$(node -v)" != "v${node_version}" ]; then
+      local arch node_arch
+      arch="$(uname -m)"
+      case "$arch" in
+        x86_64) node_arch="x64" ;;
+        aarch64|arm64) node_arch="arm64" ;;
+        *)
+          echo "Unsupported Linux architecture: $arch" >&2
+          exit 1
+          ;;
+      esac
+      mkdir -p "$HOME/.local"
+      rm -rf "$node_dir" "${node_dir}.tmp"
+      mkdir -p "${node_dir}.tmp"
+      curl -fsSL --compressed "https://nodejs.org/dist/v${node_version}/node-v${node_version}-linux-${node_arch}.tar.xz" \
+        | tar -xJ -C "${node_dir}.tmp" --strip-components=1
+      mv "${node_dir}.tmp" "$node_dir"
+      ensure_path_dir "$node_dir/bin"
+    fi
+  fi
+
+  if ! command -v pnpm >/dev/null 2>&1; then
+    npm install -g pnpm --no-audit --no-fund
+  fi
+}
+
+ensure_go() {
+  local go_version
+  go_version="$(awk '$1 == "go" { print $2; exit }' plugin-host/go.mod)"
+  if [ -z "$go_version" ]; then
+    echo "Could not read Go version from plugin-host/go.mod" >&2
+    exit 1
+  fi
+
+  if [ "$(uname -s)" = "Linux" ]; then
+    local go_dir="$HOME/.local/go-${go_version}"
+    local go_pattern="go${go_version}([[:space:]]|$)"
+    if [ -x "$go_dir/bin/go" ] && "$go_dir/bin/go" version | grep -Eq "$go_pattern"; then
+      ensure_path_dir "$HOME/go/bin"
+      ensure_path_dir "$go_dir/bin"
+    elif ! command -v go >/dev/null 2>&1 || ! go version | grep -Eq "$go_pattern"; then
+      local arch go_arch
+      arch="$(uname -m)"
+      case "$arch" in
+        x86_64) go_arch="amd64" ;;
+        aarch64|arm64) go_arch="arm64" ;;
+        *)
+          echo "Unsupported Linux architecture: $arch" >&2
+          exit 1
+          ;;
+      esac
+      mkdir -p "$HOME/.local"
+      rm -rf "$go_dir" "${go_dir}.tmp"
+      mkdir -p "${go_dir}.tmp"
+      curl -fsSL --compressed "https://dl.google.com/go/go${go_version}.linux-${go_arch}.tar.gz" \
+        | tar -xz -C "${go_dir}.tmp" --strip-components=1
+      mv "${go_dir}.tmp" "$go_dir"
+      ensure_path_dir "$HOME/go/bin"
+      ensure_path_dir "$go_dir/bin"
+    else
+      ensure_path_dir "$HOME/go/bin"
+    fi
+  fi
+}
+
+sync_npm_dir() {
+  local target_dir="$1"
+  local lock_file="$2"
+  shift 2
+  local lock_hash stamp_file
+  lock_hash="$(sha256sum "$lock_file" | awk '{ print $1 }')"
+  stamp_file="$target_dir/node_modules/.orb-lock.sha256"
+  if [ -d "$target_dir/node_modules" ] && [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$lock_hash" ]; then
+    return 0
+  fi
+  (cd "$target_dir" && npm ci --no-audit --no-fund "$@")
+  printf '%s\n' "$lock_hash" > "$stamp_file"
+}
+
+sync_npm_packages() {
+  sync_npm_dir im-bridge im-bridge/package-lock.json --ignore-scripts
+  sync_npm_dir vault-editor vault-editor/package-lock.json
+  sync_npm_dir kubai-icons-kit kubai-icons-kit/package-lock.json
+  sync_npm_dir feedback-worker feedback-worker/package-lock.json --ignore-scripts
+  sync_npm_dir relay-worker relay-worker/package-lock.json --ignore-scripts
+  mkdir -p .build/pi-probe
+  cp -- runtime/pi/package.json runtime/pi/package-lock.json .build/pi-probe/
+  sync_npm_dir .build/pi-probe runtime/pi/package-lock.json --omit=dev --ignore-scripts
+}
+
+download_go_modules() {
+  (cd plugin-host && go mod download)
+  (cd shell && go mod download)
+}
+
+prepare_t3_workspace() {
+  node scripts/prepare.mjs
+}
+
+install_t3_dependencies() {
+  (cd .build/t3code && CI=true pnpm --filter . --filter t3... --filter @t3tools/web... install --frozen-lockfile)
+}
+
+install_playwright_chromium() {
+  (cd .build/t3code && pnpm --filter @t3tools/web exec playwright install chromium --only-shell)
+}
+
+run_step "system packages" ensure_system_packages
+run_step "Node.js and pnpm" ensure_node
+run_step "Go toolchain" ensure_go
+run_step "Go modules" download_go_modules
+run_step "local npm packages" sync_npm_packages
+run_step "prepare T3 workspace" prepare_t3_workspace
+run_step "T3 pnpm dependencies" install_t3_dependencies
+run_step "Playwright Chromium headless shell" install_playwright_chromium

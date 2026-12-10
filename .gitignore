@@ -1,5 +1,6 @@
 .DS_Store
 /.build/
+.amp/portals/*
 /shell/resources/
 /shell/Xtwork-v2
 *.local
