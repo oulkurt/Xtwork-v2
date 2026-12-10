@@ -28,19 +28,29 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
   const [suggestion, setSuggestion] = useState<SkillExtractionSuggestion | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [editedContent, setEditedContent] = useState("");
-  const [submittingAction, setSubmittingAction] = useState<"accept" | "dismiss" | null>(null);
+  const [submitting, setSubmitting] = useState<{
+    readonly suggestionId: string;
+    readonly action: "accept" | "dismiss";
+  } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [locallyHidden, setLocallyHidden] = useState(false);
 
   const mountedRef = useRef(true);
   const liveVersionRef = useRef(0);
   const currentSuggestionRef = useRef<SkillExtractionSuggestion | null>(null);
+  const currentSuggestionIdRef = useRef<string | null>(null);
   currentSuggestionRef.current = suggestion;
+  currentSuggestionIdRef.current = suggestion?.id ?? null;
 
   const applySuggestion = useCallback((next: SkillExtractionSuggestion | null) => {
     const previous = currentSuggestionRef.current;
+    currentSuggestionRef.current = next;
+    currentSuggestionIdRef.current = next?.id ?? null;
     setSuggestion(next);
-    if (!next) return;
+    if (!next) {
+      setSubmitting(null);
+      return;
+    }
     const isNewSuggestion = previous === null || previous.id !== next.id;
     const contentChanged = previous === null || previous.content !== next.content;
     if (isNewSuggestion) {
@@ -48,6 +58,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
       setPreviewOpen(false);
       setActionError(null);
       setEditedContent(next.content);
+      setSubmitting((current) => (current?.suggestionId === next.id ? current : null));
       return;
     }
     if (next.status === "pending" && previous.status !== "pending") {
@@ -149,21 +160,36 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
   }
 
   const isUpdate = suggestion.action === "update";
+  const submittingAction = submitting?.suggestionId === suggestion.id ? submitting.action : null;
   const isBusy = submittingAction !== null;
   const isModified = editedContent !== suggestion.content;
 
   const handleAccept = async () => {
     if (isBusy) return;
-    setSubmittingAction("accept");
+    const actedId = suggestion.id;
+    const actionVersion = liveVersionRef.current;
+    setSubmitting({ suggestionId: actedId, action: "accept" });
     setActionError(null);
     try {
-      const result = await acceptSkillSuggestion(suggestion.id, editedContent);
-      if (!mountedRef.current) return;
+      const result = await acceptSkillSuggestion(actedId, editedContent);
+      if (
+        !mountedRef.current ||
+        liveVersionRef.current !== actionVersion ||
+        currentSuggestionIdRef.current !== actedId
+      ) {
+        return;
+      }
       liveVersionRef.current += 1;
-      setSuggestion(result.suggestion);
+      applySuggestion(result.suggestion);
       setPreviewOpen(false);
     } catch (cause) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        liveVersionRef.current !== actionVersion ||
+        currentSuggestionIdRef.current !== actedId
+      ) {
+        return;
+      }
       const message = getSkillsErrorMessage(cause, isUpdate ? "更新技能失败" : "创建技能失败");
       setActionError(message);
       toastManager.add({
@@ -173,22 +199,36 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
       });
     } finally {
       if (mountedRef.current) {
-        setSubmittingAction(null);
+        setSubmitting((current) => (current?.suggestionId === actedId ? null : current));
       }
     }
   };
 
   const handleDismiss = async () => {
     if (isBusy) return;
-    setSubmittingAction("dismiss");
+    const actedId = suggestion.id;
+    const actionVersion = liveVersionRef.current;
+    setSubmitting({ suggestionId: actedId, action: "dismiss" });
     setActionError(null);
     try {
-      const result = await dismissSkillSuggestion(suggestion.id);
-      if (!mountedRef.current) return;
+      const result = await dismissSkillSuggestion(actedId);
+      if (
+        !mountedRef.current ||
+        liveVersionRef.current !== actionVersion ||
+        currentSuggestionIdRef.current !== actedId
+      ) {
+        return;
+      }
       liveVersionRef.current += 1;
-      setSuggestion(result.suggestion);
+      applySuggestion(result.suggestion);
     } catch (cause) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        liveVersionRef.current !== actionVersion ||
+        currentSuggestionIdRef.current !== actedId
+      ) {
+        return;
+      }
       const message = getSkillsErrorMessage(cause, "关闭技能建议失败");
       setActionError(message);
       toastManager.add({
@@ -198,7 +238,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
       });
     } finally {
       if (mountedRef.current) {
-        setSubmittingAction(null);
+        setSubmitting((current) => (current?.suggestionId === actedId ? null : current));
       }
     }
   };

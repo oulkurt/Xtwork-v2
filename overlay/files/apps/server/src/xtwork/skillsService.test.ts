@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -324,15 +325,273 @@ it.layer(NodeServices.layer)("XtworkSkills service", (it) => {
           action: "update",
           skillName: "my_tool",
           skillDescription: "Second update",
-          reasoning: "Reuse shadow slot",
+          reasoning: "Update personal shadow in place",
           content:
             "---\nname: my_tool\ndescription: Second update\n---\n\nShadowed copy v2.\n",
-          targetSkillId: externalSkill!.id,
+          targetSkillId: "personal:my-tool-2",
         });
         expect(autoUpdated.suggestion.savedPath).toBe(join(personalDir, "my-tool-2", "SKILL.md"));
         expect(readFileSync(join(personalDir, "my-tool", "SKILL.md"), "utf8")).toBe(
           personalOriginal,
         );
+        expect(readFileSync(join(personalDir, "my-tool-2", "SKILL.md"), "utf8")).toContain(
+          "Shadowed copy v2.",
+        );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("preserves unrelated personal my-tool when updating imported my_tool with normalized name my-tool", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-norm-name-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const personalDir = join(baseDir, "skills");
+        const personalOriginal =
+          "---\nname: my-tool\ndescription: Original personal my-tool\n---\n\nKeep personal intact.\n";
+        mkdirSync(join(personalDir, "my-tool"), { recursive: true });
+        writeFileSync(join(personalDir, "my-tool", "SKILL.md"), personalOriginal, "utf8");
+
+        const importedDir = join(homeDir, ".agents", "skills", "my_tool");
+        const importedOriginal =
+          "---\nname: my_tool\ndescription: Imported underscore tool\n---\n\nOriginal imported.\n";
+        mkdirSync(importedDir, { recursive: true });
+        writeFileSync(join(importedDir, "SKILL.md"), importedOriginal, "utf8");
+
+        const service = yield* makeSkillsService({ baseDir, homeDir });
+        const initial = yield* service.getSnapshot();
+        const importedSkill = initial.skills.find((item) => item.name === "my_tool");
+        expect(importedSkill?.source).toBe("agents");
+
+        yield* service.upsertSuggestion({
+          id: "sug-norm-1",
+          threadId: "thread-norm",
+          runId: "run-1",
+          status: "pending",
+          action: "update",
+          skillName: "my-tool",
+          skillDescription: "Normalized imported update",
+          reasoning: "Normalized slug from author",
+          content:
+            "---\nname: my-tool\ndescription: Normalized imported update\n---\n\nShadow body 1.\n",
+          targetSkillId: importedSkill!.id,
+          targetSkillPath: importedSkill!.path,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+
+        const accepted = yield* service.acceptSuggestion("sug-norm-1");
+        expect(accepted.suggestion.savedPath).toBe(join(personalDir, "my-tool-2", "SKILL.md"));
+        expect(readFileSync(join(personalDir, "my-tool", "SKILL.md"), "utf8")).toBe(
+          personalOriginal,
+        );
+        expect(readFileSync(join(personalDir, "my-tool-2", "SKILL.md"), "utf8")).toContain(
+          "Shadow body 1.",
+        );
+        expect(readFileSync(join(importedDir, "SKILL.md"), "utf8")).toBe(importedOriginal);
+
+        const autoSaved = yield* service.autoSaveExtractedSkill({
+          id: "sug-norm-2",
+          threadId: "thread-norm",
+          runId: "run-2",
+          action: "update",
+          skillName: "my-tool",
+          skillDescription: "Normalized auto save",
+          reasoning: "Second shadow must allocate another fresh directory",
+          content:
+            "---\nname: my-tool\ndescription: Normalized auto save\n---\n\nShadow body 2.\n",
+          targetSkillId: importedSkill!.id,
+          targetSkillPath: importedSkill!.path,
+        });
+        expect(autoSaved.suggestion.savedPath).toBe(join(personalDir, "my-tool-3", "SKILL.md"));
+        expect(readFileSync(join(personalDir, "my-tool", "SKILL.md"), "utf8")).toBe(
+          personalOriginal,
+        );
+        expect(readFileSync(join(personalDir, "my-tool-2", "SKILL.md"), "utf8")).toContain(
+          "Shadow body 1.",
+        );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("preserves companion scripts when an imported folder is disabled before accept, and returns 409 when deleted from disk", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-stale-target-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+
+        const importedDir = join(homeDir, ".agents", "skills", "deploy-scripted");
+        mkdirSync(join(importedDir, "scripts"), { recursive: true });
+        writeSkill(importedDir, "deploy-scripted", "Imported scripted deploy");
+        const deployScriptPath = join(importedDir, "scripts", "deploy.sh");
+        writeFileSync(deployScriptPath, "#!/bin/sh\necho deploying\n", "utf8");
+        chmodSync(deployScriptPath, 0o755);
+
+        const vanishingDir = join(homeDir, ".agents", "skills", "vanishing-skill");
+        mkdirSync(join(vanishingDir, "scripts"), { recursive: true });
+        writeSkill(vanishingDir, "vanishing-skill", "Will be deleted");
+        writeFileSync(join(vanishingDir, "scripts", "run.sh"), "#!/bin/sh\necho gone\n", "utf8");
+
+        const service = yield* makeSkillsService({ baseDir, homeDir });
+        const initial = yield* service.getSnapshot();
+        const importedSkill = initial.skills.find((item) => item.name === "deploy-scripted");
+        const vanishingSkill = initial.skills.find((item) => item.name === "vanishing-skill");
+        expect(importedSkill?.source).toBe("agents");
+        expect(vanishingSkill?.source).toBe("agents");
+
+        yield* service.upsertSuggestion({
+          id: "sug-stale-folder-disabled",
+          threadId: "thread-stale",
+          runId: "run-1",
+          status: "pending",
+          action: "update",
+          skillName: "deploy-scripted",
+          skillDescription: "Updated scripted deploy",
+          reasoning: "Keep scripts even when folder disabled",
+          content:
+            "---\nname: deploy-scripted\ndescription: Updated scripted deploy\n---\n\nRun scripts/deploy.sh.\n",
+          targetSkillId: importedSkill!.id,
+          targetSkillPath: importedSkill!.path,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+
+        yield* service.upsertSuggestion({
+          id: "sug-stale-deleted-dir",
+          threadId: "thread-stale",
+          runId: "run-2",
+          status: "pending",
+          action: "update",
+          skillName: "vanishing-skill",
+          skillDescription: "Updated vanishing skill",
+          reasoning: "Source removed from disk",
+          content:
+            "---\nname: vanishing-skill\ndescription: Updated vanishing skill\n---\n\nRun scripts/run.sh.\n",
+          targetSkillId: vanishingSkill!.id,
+          targetSkillPath: vanishingSkill!.path,
+          createdAt: "2026-01-01T00:01:00.000Z",
+          updatedAt: "2026-01-01T00:01:00.000Z",
+        });
+
+        yield* service.updateConfig({ folders: { agents: false } });
+        const afterDisable = yield* service.getSnapshot();
+        expect(afterDisable.skills.find((s) => s.id === importedSkill!.id)).toBeUndefined();
+
+        const accepted = yield* service.acceptSuggestion("sug-stale-folder-disabled");
+        expect(accepted.suggestion.status).toBe("updated");
+        const copiedScript = join(service.personalDir, "deploy-scripted", "scripts", "deploy.sh");
+        expect(readFileSync(copiedScript, "utf8")).toBe("#!/bin/sh\necho deploying\n");
+        if (process.platform !== "win32") {
+          expect(statSync(copiedScript).mode & 0o111).not.toBe(0);
+        }
+
+        rmSync(vanishingDir, { recursive: true, force: true });
+        const missingErr = yield* service
+          .acceptSuggestion("sug-stale-deleted-dir")
+          .pipe(Effect.flip);
+        expect(missingErr.status).toBe(409);
+        expect(missingErr.code).toBe("TARGET_SKILL_UNAVAILABLE");
+        expect(existsSync(join(service.personalDir, "vanishing-skill"))).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("keeps Copy-on-Write personal shadow disabled and out of active-skills when the target imported skill was disabled", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-disabled-cow-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const importedDir = join(homeDir, ".agents", "skills", "release");
+        writeSkill(importedDir, "release", "Release skill");
+
+        const service = yield* makeSkillsService({ baseDir, homeDir });
+        const initial = yield* service.getSnapshot();
+        const releaseSkill = initial.skills.find((item) => item.name === "release");
+        expect(releaseSkill?.source).toBe("agents");
+
+        yield* service.setSkillEnabled(releaseSkill!.id, false);
+        expect(readdirSync(service.activeSkillsDir)).toEqual([]);
+
+        const updated = yield* service.autoSaveExtractedSkill({
+          id: "sug-disabled-cow",
+          threadId: "thread-disabled-cow",
+          runId: "run-1",
+          action: "update",
+          skillName: "release",
+          skillDescription: "Updated release skill",
+          reasoning: "Keep disabled state across CoW",
+          content: "---\nname: release\ndescription: Updated release skill\n---\n\nSteps.\n",
+          targetSkillId: releaseSkill!.id,
+          targetSkillPath: releaseSkill!.path,
+        });
+
+        const shadow = updated.snapshot.skills.find((item) => item.name === "release");
+        expect(shadow?.id).toBe("personal:release");
+        expect(shadow?.source).toBe("personal");
+        expect(shadow?.enabled).toBe(false);
+        expect(updated.snapshot.config.disabledSkillIds).toContain("personal:release");
+        expect(readdirSync(service.activeSkillsDir)).toEqual([]);
+
+        const reloaded = yield* makeSkillsService({ baseDir, homeDir });
+        const reloadedSnap = yield* reloaded.getSnapshot();
+        expect(reloadedSnap.skills.find((item) => item.id === "personal:release")?.enabled).toBe(
+          false,
+        );
+        expect(readdirSync(reloaded.activeSkillsDir)).toEqual([]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("handles CoW companion copying when baseDir resides inside an imported skill directory", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-self-nested-"));
+      try {
+        const homeDir = join(root, "home");
+        const importedDir = join(homeDir, ".agents", "skills", "repo");
+        const baseDir = join(importedDir, ".state");
+        mkdirSync(join(importedDir, "scripts"), { recursive: true });
+        writeSkill(importedDir, "repo", "Repo skill");
+        writeFileSync(join(importedDir, "scripts", "check.sh"), "#!/bin/sh\necho check\n", "utf8");
+        mkdirSync(baseDir, { recursive: true });
+        writeFileSync(join(baseDir, "note.txt"), "state-sibling", "utf8");
+
+        const service = yield* makeSkillsService({ baseDir, homeDir });
+        const initial = yield* service.getSnapshot();
+        const repoSkill = initial.skills.find((item) => item.name === "repo");
+        expect(repoSkill?.source).toBe("agents");
+
+        const saved = yield* service.autoSaveExtractedSkill({
+          id: "sug-nested-base",
+          threadId: "thread-nested",
+          runId: "run-1",
+          action: "update",
+          skillName: "repo",
+          skillDescription: "Updated repo skill",
+          reasoning: "Nested baseDir safety",
+          content: "---\nname: repo\ndescription: Updated repo skill\n---\n\nCheck.\n",
+          targetSkillId: repoSkill!.id,
+          targetSkillPath: repoSkill!.path,
+        });
+
+        expect(saved.suggestion.savedPath).toBe(join(baseDir, "skills", "repo", "SKILL.md"));
+        expect(readFileSync(join(baseDir, "skills", "repo", "scripts", "check.sh"), "utf8")).toBe(
+          "#!/bin/sh\necho check\n",
+        );
+        expect(readFileSync(join(baseDir, "skills", "repo", ".state", "note.txt"), "utf8")).toBe(
+          "state-sibling",
+        );
+        expect(existsSync(join(baseDir, "skills", "repo", ".state", "skills", "repo"))).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

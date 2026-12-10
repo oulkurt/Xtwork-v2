@@ -32,13 +32,15 @@ import {
   SKILLS_CONFIG_FILENAME,
   SKILLS_SUGGESTIONS_FILENAME,
   SkillsCatalogError,
+  allocateFreshPersonalSlug,
+  buildStableSkillId,
   deletePersonalSkill,
   readSkillDetail,
   readSkillsConfig,
   readSuggestionsStore,
   reconcileActiveSkillsDir,
-  resolvePersonalShadowSlug,
   scanSkillsCatalog,
+  verifySkillSourceDirOnDisk,
   writePersonalSkill,
   writeSkillsConfig,
   writeSuggestionsStore,
@@ -80,7 +82,17 @@ export interface AutoSaveExtractedSkillInput {
   readonly reasoning: string;
   readonly content: string;
   readonly targetSkillId?: string;
+  readonly targetSkillPath?: string;
 }
+
+export type CommitExtractionOutcomeResult =
+  | { readonly status: "skipped"; readonly reason: "disabled" }
+  | { readonly status: "suggested"; readonly suggestion: SkillExtractionSuggestion }
+  | {
+      readonly status: "saved";
+      readonly suggestion: SkillExtractionSuggestion;
+      readonly snapshot: SkillsCatalogSnapshot;
+    };
 
 export interface SkillsService {
   readonly personalDir: string;
@@ -138,6 +150,9 @@ export interface SkillsService {
     { readonly suggestion: SkillExtractionSuggestion; readonly snapshot: SkillsCatalogSnapshot },
     SkillsServiceError
   >;
+  readonly commitExtractionOutcome: (
+    input: AutoSaveExtractedSkillInput,
+  ) => Effect.Effect<CommitExtractionOutcomeResult, SkillsServiceError>;
   readonly getExtractionCursor: (
     threadId: string,
   ) => Effect.Effect<ThreadExtractionCursor | null>;
@@ -164,6 +179,7 @@ export interface MakeSkillsServiceOptions {
   readonly activeSkillsDir?: string;
   readonly homeDir?: string;
   readonly externalLauncher?: ExternalLauncher["Service"];
+  readonly reconcileActiveSkills?: typeof reconcileActiveSkillsDir;
 }
 
 function normalizeNonEmpty(value: unknown): string | undefined {
@@ -214,6 +230,7 @@ function resolveCopyOnWriteCandidateSlug(
   parsedName: string,
   skillName: string,
   targetEntry: SkillCatalogEntry | undefined,
+  targetSkillPath?: string,
 ): string | null {
   const normalizedFromParsed = normalizeSkillSlug(parsedName);
   if (isValidSkillSlug(normalizedFromParsed)) return normalizedFromParsed;
@@ -222,6 +239,10 @@ function resolveCopyOnWriteCandidateSlug(
   if (targetEntry !== undefined) {
     const normalizedFromTarget = normalizeSkillSlug(targetEntry.summary.name);
     if (isValidSkillSlug(normalizedFromTarget)) return normalizedFromTarget;
+  }
+  if (targetSkillPath !== undefined && targetSkillPath.trim().length > 0) {
+    const normalizedFromPath = normalizeSkillSlug(basename(targetSkillPath));
+    if (isValidSkillSlug(normalizedFromPath)) return normalizedFromPath;
   }
   return null;
 }
@@ -263,6 +284,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
           : undefined;
 
   const externalLauncher = options?.externalLauncher ?? Option.getOrUndefined(launcherOpt);
+  const reconcileActiveSkillsFn = options?.reconcileActiveSkills ?? reconcileActiveSkillsDir;
   const configPath = join(personalDir, SKILLS_CONFIG_FILENAME);
   const suggestionsPath = join(personalDir, SKILLS_SUGGESTIONS_FILENAME);
 
@@ -311,7 +333,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   };
 
   yield* Effect.tryPromise({
-    try: () => reconcileActiveSkillsDir(activeSkillsDir, collectEnabledEntries(catalogState)),
+    try: () => reconcileActiveSkillsFn(activeSkillsDir, collectEnabledEntries(catalogState)),
     catch: (error) => mapCatalogError(error, "初始化技能目录映射失败。"),
   }).pipe(Effect.ignore);
 
@@ -327,7 +349,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
       catch: (error) => mapCatalogError(error, "扫描技能目录失败。"),
     });
     yield* Effect.tryPromise({
-      try: () => reconcileActiveSkillsDir(activeSkillsDir, collectEnabledEntries(nextState)),
+      try: () => reconcileActiveSkillsFn(activeSkillsDir, collectEnabledEntries(nextState)),
       catch: (error) => mapCatalogError(error, "同步生效技能目录失败。"),
     });
     currentConfig = config;
@@ -396,6 +418,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
           try: () => writeSkillsConfig(configPath, merged),
           catch: (error) => mapCatalogError(error, "保存技能配置失败。"),
         });
+        currentConfig = saved;
         const nextState = yield* scanAndReconcileUnsafe(saved);
         return nextState.snapshot;
       }),
@@ -428,6 +451,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
           try: () => writeSkillsConfig(configPath, nextConfig),
           catch: (error) => mapCatalogError(error, "保存技能启用状态失败。"),
         });
+        currentConfig = saved;
         const nextState = yield* scanAndReconcileUnsafe(saved);
         return nextState.snapshot;
       }),
@@ -515,6 +539,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
               }),
             catch: (error) => mapCatalogError(error, "清理技能配置失败。"),
           });
+          currentConfig = nextConfig;
         }
         const nextState = yield* scanAndReconcileUnsafe(nextConfig);
         return nextState.snapshot;
@@ -554,11 +579,12 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     return { opened: true as const, path: personalDir };
   });
 
-  const saveSkillCopyOnWrite = Effect.fnUntraced(function* (input: {
+  const saveSkillCopyOnWriteUnsafe = Effect.fnUntraced(function* (input: {
     readonly action: "create" | "update";
     readonly skillName: string;
     readonly content: string;
     readonly targetSkillId?: string;
+    readonly targetSkillPath?: string;
   }) {
     const parsed = parseSkillFrontmatter(input.content);
     if (!parsed.ok) {
@@ -569,73 +595,149 @@ export const makeSkillsService = Effect.fnUntraced(function* (
       });
     }
 
-    return yield* catalogLock.withPermits(1)(
-      Effect.gen(function* () {
-        const targetEntry =
-          input.targetSkillId !== undefined
-            ? catalogState.entriesById.get(input.targetSkillId)
-            : undefined;
-        let written;
-        if (
-          input.action === "update" &&
-          targetEntry !== undefined &&
-          targetEntry.summary.source === "personal"
-        ) {
-          written = yield* Effect.tryPromise({
-            try: () =>
-              writePersonalSkill({
-                personalDir,
-                slug: basename(targetEntry.dirPath),
-                targetDirPath: targetEntry.dirPath,
-                content: input.content,
-              }),
-            catch: (error) => mapCatalogError(error, "写入个人技能失败。"),
-          });
-        } else {
-          const candidateSlug = resolveCopyOnWriteCandidateSlug(
-            parsed.name,
-            input.skillName,
-            targetEntry,
-          );
-          if (candidateSlug === null) {
-            return yield* new SkillsServiceError({
-              status: 400,
-              message: "无法为提取的技能生成合法目录名。",
-              code: "INVALID_SLUG",
-            });
-          }
-          const resolvedSlug = yield* Effect.tryPromise({
-            try: () =>
-              resolvePersonalShadowSlug({
-                personalDir,
-                candidateSlug,
-                expectedSkillName: parsed.name,
-              }),
-            catch: (error) => mapCatalogError(error, "分配个人技能目录失败。"),
-          });
-          const companionSourceDir =
-            targetEntry !== undefined && targetEntry.summary.source !== "personal"
-              ? targetEntry.dirPath
-              : undefined;
-          written = yield* Effect.tryPromise({
-            try: () =>
-              writePersonalSkill({
-                personalDir,
-                slug: resolvedSlug,
-                content: input.content,
-                ...(companionSourceDir !== undefined ? { companionSourceDir } : {}),
-              }),
-            catch: (error) => mapCatalogError(error, "写入个人技能失败。"),
+    const targetEntry =
+      input.targetSkillId !== undefined
+        ? catalogState.entriesById.get(input.targetSkillId)
+        : undefined;
+    let written;
+    let configForReconcile = currentConfig;
+
+    if (
+      input.action === "update" &&
+      targetEntry !== undefined &&
+      targetEntry.summary.source === "personal"
+    ) {
+      written = yield* Effect.tryPromise({
+        try: () =>
+          writePersonalSkill({
+            personalDir,
+            slug: basename(targetEntry.dirPath),
+            targetDirPath: targetEntry.dirPath,
+            content: input.content,
+          }),
+        catch: (error) => mapCatalogError(error, "写入个人技能失败。"),
+      });
+    } else {
+      const isNonPersonalUpdate =
+        input.action === "update" &&
+        input.targetSkillId !== undefined &&
+        !input.targetSkillId.startsWith("personal:");
+
+      let verifiedCompanionDir: string | undefined;
+      if (isNonPersonalUpdate) {
+        const companionCandidateDir =
+          targetEntry !== undefined && targetEntry.summary.source !== "personal"
+            ? targetEntry.dirPath
+            : input.targetSkillPath;
+        const verified =
+          companionCandidateDir !== undefined
+            ? yield* Effect.promise(() => verifySkillSourceDirOnDisk(companionCandidateDir))
+            : null;
+        if (verified === null) {
+          return yield* new SkillsServiceError({
+            status: 409,
+            message: "目标技能目录已不可用，无法保留附属文件，请刷新后重试。",
+            code: "TARGET_SKILL_UNAVAILABLE",
           });
         }
-        const nextState = yield* scanAndReconcileUnsafe(currentConfig);
-        return {
-          savedPath: written.filePath,
-          savedSkillId: written.id,
-          snapshot: nextState.snapshot,
-        };
-      }),
-    );
+        verifiedCompanionDir = verified;
+      }
+
+      const candidateSlug = resolveCopyOnWriteCandidateSlug(
+        parsed.name,
+        input.skillName,
+        targetEntry,
+        input.targetSkillPath,
+      );
+      if (candidateSlug === null) {
+        return yield* new SkillsServiceError({
+          status: 400,
+          message: "无法为提取的技能生成合法目录名。",
+          code: "INVALID_SLUG",
+        });
+      }
+
+      const resolvedSlug = yield* Effect.tryPromise({
+        try: () => allocateFreshPersonalSlug(personalDir, candidateSlug),
+        catch: (error) => mapCatalogError(error, "分配个人技能目录失败。"),
+      });
+
+      const targetWasDisabled =
+        input.targetSkillId !== undefined &&
+        !input.targetSkillId.startsWith("personal:") &&
+        currentConfig.disabledSkillIds.includes(input.targetSkillId);
+
+      const previousConfig = currentConfig;
+      let disabledShadowPersisted = false;
+      if (targetWasDisabled) {
+        const shadowSkillId = buildStableSkillId(
+          "personal",
+          resolve(personalDir, resolvedSlug),
+          personalDir,
+        );
+        if (!currentConfig.disabledSkillIds.includes(shadowSkillId)) {
+          const nextDisabledConfig = normalizeXtworkSkillsConfig({
+            ...currentConfig,
+            disabledSkillIds: [...currentConfig.disabledSkillIds, shadowSkillId],
+          });
+          configForReconcile = yield* Effect.tryPromise({
+            try: () => writeSkillsConfig(configPath, nextDisabledConfig),
+            catch: (error) => mapCatalogError(error, "保存技能停用状态失败。"),
+          });
+          currentConfig = configForReconcile;
+          disabledShadowPersisted = true;
+        }
+      }
+
+      const writeResult = yield* Effect.tryPromise({
+        try: () =>
+          writePersonalSkill({
+            personalDir,
+            slug: resolvedSlug,
+            content: input.content,
+            failIfExists: true,
+            ...(verifiedCompanionDir !== undefined
+              ? { companionSourceDir: verifiedCompanionDir }
+              : {}),
+          }),
+        catch: (error) => mapCatalogError(error, "写入个人技能失败。"),
+      }).pipe(Effect.result);
+
+      if (writeResult._tag === "Failure") {
+        if (disabledShadowPersisted) {
+          yield* Effect.tryPromise({
+            try: () => writeSkillsConfig(configPath, previousConfig),
+            catch: () => undefined,
+          }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                currentConfig = previousConfig;
+              }),
+            ),
+            Effect.ignore,
+          );
+        }
+        return yield* writeResult.failure;
+      }
+      written = writeResult.success;
+    }
+
+    const nextState = yield* scanAndReconcileUnsafe(configForReconcile);
+    return {
+      savedPath: written.filePath,
+      savedSkillId: written.id,
+      snapshot: nextState.snapshot,
+    };
+  });
+
+  const saveSkillCopyOnWrite = Effect.fnUntraced(function* (input: {
+    readonly action: "create" | "update";
+    readonly skillName: string;
+    readonly content: string;
+    readonly targetSkillId?: string;
+    readonly targetSkillPath?: string;
+  }) {
+    return yield* catalogLock.withPermits(1)(saveSkillCopyOnWriteUnsafe(input));
   });
 
   const getLatestSuggestionForThread = Effect.fnUntraced(function* (threadId: string) {
@@ -692,6 +794,9 @@ export const makeSkillsService = Effect.fnUntraced(function* (
       skillName: existing.skillName,
       content: contentToSave,
       ...(existing.targetSkillId !== undefined ? { targetSkillId: existing.targetSkillId } : {}),
+      ...(existing.targetSkillPath !== undefined
+        ? { targetSkillPath: existing.targetSkillPath }
+        : {}),
     });
 
     const timestamp = yield* nowIso;
@@ -778,6 +883,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
       skillName: input.skillName,
       content: input.content,
       ...(input.targetSkillId !== undefined ? { targetSkillId: input.targetSkillId } : {}),
+      ...(input.targetSkillPath !== undefined ? { targetSkillPath: input.targetSkillPath } : {}),
     });
 
     const timestamp = yield* nowIso;
@@ -792,6 +898,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
       reasoning: input.reasoning,
       content: input.content,
       ...(input.targetSkillId !== undefined ? { targetSkillId: input.targetSkillId } : {}),
+      ...(input.targetSkillPath !== undefined ? { targetSkillPath: input.targetSkillPath } : {}),
       savedPath: savedSkill.savedPath,
       createdAt: timestamp,
       updatedAt: timestamp,
@@ -823,6 +930,147 @@ export const makeSkillsService = Effect.fnUntraced(function* (
       suggestion: persistedSuggestion,
       snapshot: savedSkill.snapshot,
     };
+  });
+
+  const commitExtractionOutcome = Effect.fnUntraced(function* (
+    input: AutoSaveExtractedSkillInput,
+  ) {
+    const lockedOutcome = yield* catalogLock.withPermits(1)(
+      Effect.gen(function* () {
+        if (!currentConfig.extraction.enabled) {
+          return {
+            kind: "skipped" as const,
+            reason: "disabled" as const,
+          };
+        }
+
+        if (currentConfig.extraction.autoSave) {
+          const savedSkill = yield* saveSkillCopyOnWriteUnsafe({
+            action: input.action,
+            skillName: input.skillName,
+            content: input.content,
+            ...(input.targetSkillId !== undefined ? { targetSkillId: input.targetSkillId } : {}),
+            ...(input.targetSkillPath !== undefined
+              ? { targetSkillPath: input.targetSkillPath }
+              : {}),
+          });
+          const timestamp = yield* nowIso;
+          const savedSuggestion: SkillExtractionSuggestion = {
+            id: input.id,
+            threadId: input.threadId,
+            runId: input.runId,
+            status: input.action === "update" ? "updated" : "created",
+            action: input.action,
+            skillName: input.skillName,
+            skillDescription: input.skillDescription,
+            reasoning: input.reasoning,
+            content: input.content,
+            ...(input.targetSkillId !== undefined ? { targetSkillId: input.targetSkillId } : {}),
+            ...(input.targetSkillPath !== undefined
+              ? { targetSkillPath: input.targetSkillPath }
+              : {}),
+            savedPath: savedSkill.savedPath,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          };
+          const persistedSuggestion = yield* suggestionsLock.withPermits(1)(
+            Effect.gen(function* () {
+              const persisted = yield* Effect.tryPromise({
+                try: () =>
+                  writeSuggestionsStore(suggestionsPath, {
+                    version: 1,
+                    cursors: suggestionsStore.cursors,
+                    suggestions: upsertSuggestionRecord(
+                      suggestionsStore.suggestions,
+                      savedSuggestion,
+                    ),
+                  }),
+                catch: (error) => mapCatalogError(error, "保存自动提取技能记录失败。"),
+              });
+              suggestionsStore = persisted;
+              return savedSuggestion;
+            }),
+          );
+          return {
+            kind: "saved" as const,
+            timestamp,
+            suggestion: persistedSuggestion,
+            snapshot: savedSkill.snapshot,
+          };
+        }
+
+        const timestamp = yield* nowIso;
+        const pendingSuggestion: SkillExtractionSuggestion = {
+          id: input.id,
+          threadId: input.threadId,
+          runId: input.runId,
+          status: "pending",
+          action: input.action,
+          skillName: input.skillName,
+          skillDescription: input.skillDescription,
+          reasoning: input.reasoning,
+          content: input.content,
+          ...(input.targetSkillId !== undefined ? { targetSkillId: input.targetSkillId } : {}),
+          ...(input.targetSkillPath !== undefined
+            ? { targetSkillPath: input.targetSkillPath }
+            : {}),
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        };
+        const persistedSuggestion = yield* suggestionsLock.withPermits(1)(
+          Effect.gen(function* () {
+            const persisted = yield* Effect.tryPromise({
+              try: () =>
+                writeSuggestionsStore(suggestionsPath, {
+                  version: 1,
+                  cursors: suggestionsStore.cursors,
+                  suggestions: upsertSuggestionRecord(
+                    suggestionsStore.suggestions,
+                    pendingSuggestion,
+                  ),
+                }),
+              catch: (error) => mapCatalogError(error, "保存技能建议失败。"),
+            });
+            suggestionsStore = persisted;
+            return (
+              persisted.suggestions.find((item) => item.id === pendingSuggestion.id) ??
+              pendingSuggestion
+            );
+          }),
+        );
+        return {
+          kind: "suggested" as const,
+          timestamp,
+          suggestion: persistedSuggestion,
+        };
+      }),
+    );
+
+    if (lockedOutcome.kind === "skipped") {
+      return { status: "skipped", reason: lockedOutcome.reason } satisfies CommitExtractionOutcomeResult;
+    }
+    if (lockedOutcome.kind === "saved") {
+      yield* emitSkillsChanged("skill_auto_saved");
+      yield* emitEvent({
+        type: "suggestion_updated",
+        timestamp: lockedOutcome.timestamp,
+        suggestion: lockedOutcome.suggestion,
+      });
+      return {
+        status: "saved",
+        suggestion: lockedOutcome.suggestion,
+        snapshot: lockedOutcome.snapshot,
+      } satisfies CommitExtractionOutcomeResult;
+    }
+    yield* emitEvent({
+      type: "suggestion_updated",
+      timestamp: lockedOutcome.timestamp,
+      suggestion: lockedOutcome.suggestion,
+    });
+    return {
+      status: "suggested",
+      suggestion: lockedOutcome.suggestion,
+    } satisfies CommitExtractionOutcomeResult;
   });
 
   const getExtractionCursor = Effect.fnUntraced(function* (threadId: string) {
@@ -871,6 +1119,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     acceptSuggestion,
     dismissSuggestion,
     autoSaveExtractedSkill,
+    commitExtractionOutcome,
     getExtractionCursor,
     recordExtractionCursor,
     emitEvent,

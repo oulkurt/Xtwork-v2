@@ -252,7 +252,7 @@ index d8a68a3c..74013218 100644
    ChatSettingsSourceControlRoute: ChatSettingsSourceControlRoute,
    ChatSettingsStorageRoute: ChatSettingsStorageRoute,
 diff --git a/packages/provider-pi/src/server/adapter.test.ts b/packages/provider-pi/src/server/adapter.test.ts
-index be549f0b..4bab60fa 100644
+index be549f0b..ac2804a9 100644
 --- a/packages/provider-pi/src/server/adapter.test.ts
 +++ b/packages/provider-pi/src/server/adapter.test.ts
 @@ -59,6 +59,7 @@ import { loadMcpBridge } from "./mcpBridge.testkit.ts";
@@ -263,7 +263,25 @@ index be549f0b..4bab60fa 100644
  } from "./mcpExtensionSource.ts";
  import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
  
-@@ -264,6 +265,7 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
+@@ -176,6 +177,8 @@ interface FakePi {
+   readonly failNextState: (skip?: number) => void;
+   readonly failNextThinking: () => void;
+   readonly failNextReload: () => void;
++  readonly skipNextSkillReloadAck: () => void;
++  readonly setSkillReloadAck: (handler: ((nonce: string) => Effect.Effect<void>) | null) => void;
+   readonly failNextAvailableModels: () => void;
+   readonly deferNextLifecycle: (
+     type: "switch_session" | "new_session" | "fork" | "prompt" | "abort",
+@@ -243,6 +246,8 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
+   let failStateAfter: number | null = null;
+   let failThinking = false;
+   let failReload = false;
++  let skipSkillReloadAck = false;
++  let skillReloadAckHandler: ((nonce: string) => Effect.Effect<void>) | null = null;
+   let failAvailableModels = false;
+   let vetoSwitch = false;
+   let failFork = false;
+@@ -264,6 +269,7 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
    let currentModel = "default";
    const serviceTierCommand = `/${PI_T3_SERVICE_TIER_COMMAND}`;
    const reloadModelsCommand = `/${PI_XTWORK_RELOAD_MODELS_COMMAND}`;
@@ -271,32 +289,84 @@ index be549f0b..4bab60fa 100644
  
    const emit = (record: PiRpcRecord, chunkBytes?: number) =>
      Effect.gen(function* () {
-@@ -333,6 +335,14 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
+@@ -333,6 +339,19 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
            }
            return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
          }
-+        if (String(record["message"]) === reloadSkillsCommand) {
++        if (
++          String(record["message"]) === reloadSkillsCommand ||
++          String(record["message"]).startsWith(`${reloadSkillsCommand} `)
++        ) {
 +          if (failReload) {
 +            failReload = false;
 +            return { ...base, success: false, error: "skills reload unavailable" };
 +          }
-+          serviceTier = null;
++          if (!skipSkillReloadAck) {
++            serviceTier = null;
++          }
 +          return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
 +        }
          if (isCompacting) {
            return { ...base, success: false, error: PI_COMPACTING_PROMPT_ERROR };
          }
-@@ -403,7 +413,8 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
+@@ -403,7 +422,9 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
          if (
            record["type"] === "prompt" &&
            !String(record["message"]).startsWith(serviceTierCommand) &&
 -          String(record["message"]) !== reloadModelsCommand
 +          String(record["message"]) !== reloadModelsCommand &&
-+          String(record["message"]) !== reloadSkillsCommand
++          String(record["message"]) !== reloadSkillsCommand &&
++          !String(record["message"]).startsWith(`${reloadSkillsCommand} `)
          ) {
            promptThinkingLevels.push(thinkingLevel);
            promptModels.push(currentModel);
-@@ -7537,3 +7548,130 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+@@ -425,6 +446,20 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
+           continue;
+         }
+         const response = respondTo(record);
++        if (
++          response !== null &&
++          response["success"] === true &&
++          record["type"] === "prompt" &&
++          (String(record["message"]) === reloadSkillsCommand ||
++            String(record["message"]).startsWith(`${reloadSkillsCommand} `))
++        ) {
++          const nonce = String(record["message"]).slice(reloadSkillsCommand.length).trim();
++          if (skipSkillReloadAck) {
++            skipSkillReloadAck = false;
++          } else if (skillReloadAckHandler !== null) {
++            yield* skillReloadAckHandler(nonce);
++          }
++        }
+         if (response !== null) yield* emit(response);
+       }
+     });
+@@ -473,6 +508,12 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
+     failNextReload: () => {
+       failReload = true;
+     },
++    skipNextSkillReloadAck: () => {
++      skipSkillReloadAck = true;
++    },
++    setSkillReloadAck: (handler) => {
++      skillReloadAckHandler = handler;
++    },
+     failNextAvailableModels: () => {
+       failAvailableModels = true;
+     },
+@@ -7230,6 +7271,11 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+ 
+         const fake = yield* makeFakePi;
+         fake.queueModels([{ provider: "chan-a", id: "model-a", contextWindow: 128000 }]);
++        fake.setSkillReloadAck((nonce) =>
++          fileSystem.writeFileString(`${agentDir}/.skills-reload-ack-${nonce}`, nonce).pipe(
++            Effect.ignore,
++          ),
++        );
+ 
+         const adapter = yield* makePiAdapterV2({
+           instanceId: PI_INSTANCE_ID,
+@@ -7537,3 +7583,272 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
        }).pipe(Effect.scoped, Effect.provide(layerTest)),
    );
  });
@@ -326,6 +396,11 @@ index be549f0b..4bab60fa 100644
 +
 +        const fake = yield* makeFakePi;
 +        fake.queueModels([{ provider: "chan-a", id: "model-a", contextWindow: 128000 }]);
++        fake.setSkillReloadAck((nonce) =>
++          fileSystem.writeFileString(`${agentDir}/.skills-reload-ack-${nonce}`, nonce).pipe(
++            Effect.ignore,
++          ),
++        );
 +
 +        const adapter = yield* makePiAdapterV2({
 +          instanceId: PI_INSTANCE_ID,
@@ -384,6 +459,7 @@ index be549f0b..4bab60fa 100644
 +              const msg = String(promptReq["message"]);
 +              if (
 +                msg !== `/${PI_XTWORK_RELOAD_SKILLS_COMMAND}` &&
++                !msg.startsWith(`/${PI_XTWORK_RELOAD_SKILLS_COMMAND} `) &&
 +                msg !== `/${PI_XTWORK_RELOAD_MODELS_COMMAND}` &&
 +                !msg.startsWith(`/${PI_T3_SERVICE_TIER_COMMAND}`)
 +              ) {
@@ -399,7 +475,9 @@ index be549f0b..4bab60fa 100644
 +            .allRequests()
 +            .filter(
 +              (r) =>
-+                r["type"] === "prompt" && r["message"] === `/${PI_XTWORK_RELOAD_SKILLS_COMMAND}`,
++                r["type"] === "prompt" &&
++                (String(r["message"]) === `/${PI_XTWORK_RELOAD_SKILLS_COMMAND}` ||
++                  String(r["message"]).startsWith(`/${PI_XTWORK_RELOAD_SKILLS_COMMAND} `)),
 +            ).length;
 +
 +        yield* completeTurn(1);
@@ -416,22 +494,164 @@ index be549f0b..4bab60fa 100644
 +        yield* completeTurn(2);
 +        assert.equal(countSkillReloads(), 1);
 +
++        fake.skipNextSkillReloadAck();
 +        yield* completeTurn(3);
 +        assert.equal(countSkillReloads(), 2);
-+        assert.equal(fake.promptModels[2], "chan-a/model-a");
-+        assert.equal(fake.promptThinkingLevels[2], "high");
-+        assert.equal(fake.promptServiceTiers[2], "priority");
 +
 +        yield* completeTurn(4);
++        assert.equal(countSkillReloads(), 3);
++        assert.equal(fake.promptModels[3], "chan-a/model-a");
++        assert.equal(fake.promptThinkingLevels[3], "high");
++        assert.equal(fake.promptServiceTiers[3], "priority");
++
++        const remainingAckFiles = (yield* fileSystem.readDirectory(agentDir)).filter((name) =>
++          name.startsWith(".skills-reload-ack-"),
++        );
++        assert.deepEqual(remainingAckFiles, []);
++
++        yield* completeTurn(5);
++        assert.equal(countSkillReloads(), 3);
++      }).pipe(Effect.scoped, Effect.provide(layerTest)),
++  );
++
++  it.effect(
++    "does not consume appliedSkillsRevision when ack content mismatches and retries on the next turn",
++    () =>
++      Effect.gen(function* () {
++        const fileSystem = yield* FileSystem.FileSystem;
++        const agentDir = yield* fileSystem.makeTempDirectoryScoped();
++        const modelsPath = `${agentDir}/models.json`;
++        const settingsPath = `${agentDir}/settings.json`;
++        const revisionPath = `${agentDir}/active-skills-revision.json`;
++        yield* fileSystem.writeFileString(
++          modelsPath,
++          JSON.stringify({ providers: { "chan-a": { models: [{ id: "model-a" }] } } }),
++        );
++        yield* fileSystem.writeFileString(
++          settingsPath,
++          JSON.stringify({ defaultProvider: "chan-a", defaultModel: "model-a" }),
++        );
++        yield* fileSystem.writeFileString(
++          revisionPath,
++          JSON.stringify({ revision: "rev-a", updatedAt: "2026-01-01T00:00:00.000Z" }),
++        );
++
++        const fake = yield* makeFakePi;
++        fake.queueModels([{ provider: "chan-a", id: "model-a", contextWindow: 128000 }]);
++        let writeWrongOnce = true;
++        fake.setSkillReloadAck((nonce) => {
++          const content = writeWrongOnce ? "wrong-nonce" : nonce;
++          writeWrongOnce = false;
++          return fileSystem
++            .writeFileString(`${agentDir}/.skills-reload-ack-${nonce}`, content)
++            .pipe(Effect.ignore);
++        });
++
++        const adapter = yield* makePiAdapterV2({
++          instanceId: PI_INSTANCE_ID,
++          settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
++          environment: { PI_CODING_AGENT_DIR: agentDir },
++        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner));
++
++        const selectedModel: ModelSelection = {
++          instanceId: PI_INSTANCE_ID,
++          model: "chan-a/model-a",
++          options: [],
++        };
++        const runtime = yield* adapter.openSession({
++          threadId: THREAD_ID,
++          providerSessionId: SESSION_ID,
++          modelSelection: selectedModel,
++          runtimePolicy,
++        });
++        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
++        yield* runtime.events.pipe(
++          Stream.runForEach((event) => Queue.offer(emitted, event)),
++          Effect.forkScoped,
++        );
++        const takeEvent = (
++          predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean,
++        ) =>
++          Effect.gen(function* () {
++            while (true) {
++              const event = yield* Queue.take(emitted);
++              if (predicate(event)) return event;
++            }
++          });
++        const providerThread = yield* runtime.ensureThread({
++          threadId: THREAD_ID,
++          modelSelection: selectedModel,
++          runtimePolicy,
++        });
++
++        const completeTurn = (ordinal: number) =>
++          Effect.gen(function* () {
++            yield* startTurn(
++              runtime,
++              providerThread,
++              "chan-a/model-a",
++              [],
++              `turn-mismatch-${ordinal}`,
++              selectedModel,
++              ordinal,
++            );
++            while (true) {
++              const promptReq = yield* fake.takeRequest("prompt");
++              const msg = String(promptReq["message"]);
++              if (
++                !msg.startsWith(`/${PI_XTWORK_RELOAD_SKILLS_COMMAND}`) &&
++                msg !== `/${PI_XTWORK_RELOAD_MODELS_COMMAND}` &&
++                !msg.startsWith(`/${PI_T3_SERVICE_TIER_COMMAND}`)
++              ) {
++                break;
++              }
++            }
++            yield* fake.emit({ type: "agent_settled" });
++            yield* takeEvent((event) => event.type === "turn.terminal");
++          });
++
++        const countSkillReloads = () =>
++          fake
++            .allRequests()
++            .filter(
++              (r) =>
++                r["type"] === "prompt" &&
++                String(r["message"]).startsWith(`/${PI_XTWORK_RELOAD_SKILLS_COMMAND} `),
++            ).length;
++
++        yield* fileSystem.writeFileString(
++          revisionPath,
++          JSON.stringify({ revision: "rev-b", updatedAt: "2026-01-01T00:01:00.000Z" }),
++        );
++        yield* completeTurn(1);
++        assert.equal(countSkillReloads(), 1);
++
++        yield* completeTurn(2);
++        assert.equal(countSkillReloads(), 2);
++
++        const remainingAckFiles = (yield* fileSystem.readDirectory(agentDir)).filter((name) =>
++          name.startsWith(".skills-reload-ack-"),
++        );
++        assert.deepEqual(remainingAckFiles, []);
++
++        yield* completeTurn(3);
 +        assert.equal(countSkillReloads(), 2);
 +      }).pipe(Effect.scoped, Effect.provide(layerTest)),
 +  );
 +});
 diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
-index aedc8f74..62a77593 100644
+index aedc8f74..c8839011 100644
 --- a/packages/provider-pi/src/server/adapter.ts
 +++ b/packages/provider-pi/src/server/adapter.ts
-@@ -87,6 +87,7 @@ import {
+@@ -43,6 +43,7 @@ import * as Exit from "effect/Exit";
+ import * as Scope from "effect/Scope";
+ import * as Fiber from "effect/Fiber";
+ import * as Queue from "effect/Queue";
++import * as Random from "effect/Random";
+ import * as Schema from "effect/Schema";
+ import * as Semaphore from "effect/Semaphore";
+ import * as Stream from "effect/Stream";
+@@ -87,6 +88,7 @@ import {
    PI_FILE_CHANGE_TOOLS,
    PI_T3_SERVICE_TIER_COMMAND,
    PI_XTWORK_RELOAD_MODELS_COMMAND,
@@ -439,7 +659,7 @@ index aedc8f74..62a77593 100644
  } from "./mcpExtensionSource.ts";
  import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
  
-@@ -757,6 +758,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -757,6 +759,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
            : null;
        const modelsJsonPath = agentDir !== null ? path.join(agentDir, "models.json") : null;
        const settingsJsonPath = agentDir !== null ? path.join(agentDir, "settings.json") : null;
@@ -448,7 +668,7 @@ index aedc8f74..62a77593 100644
        const readModelsJsonSnapshot = () =>
          modelsJsonPath === null
            ? Effect.succeed(null)
-@@ -764,6 +767,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -764,6 +768,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
        const decodeUnknownJsonOption = Schema.decodeUnknownOption(
          Schema.fromJsonString(Schema.Unknown),
        );
@@ -471,7 +691,7 @@ index aedc8f74..62a77593 100644
        const readPreferredDefaultModel = Effect.fnUntraced(function* () {
          if (settingsJsonPath === null) return null;
          const raw = yield* fileSystem
-@@ -780,6 +799,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -780,6 +800,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
          return { provider, modelId };
        });
        let appliedModelsJsonSnapshot: string | null = yield* readModelsJsonSnapshot();
@@ -479,32 +699,52 @@ index aedc8f74..62a77593 100644
        let nextPromptId = 0;
        const pendingPromptResponses: Array<PiPromptSend & { readonly id: string }> = [];
        const pendingCompactResponses: Array<{
-@@ -3307,6 +3327,24 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -3307,6 +3328,44 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
          return null;
        });
  
++      const nextSkillsReloadNonce = () =>
++        Effect.forEach(Array.from({ length: 16 }), () =>
++          Random.nextIntBetween(0, 256, { halfOpen: true }),
++        ).pipe(
++          Effect.map((bytes) => bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("")),
++        );
++
 +      const reloadLiveSkills = Effect.fnUntraced(function* () {
-+        const result = yield* request({
-+          type: "prompt",
-+          message: `/${PI_XTWORK_RELOAD_SKILLS_COMMAND}`,
-+        }).pipe(Effect.orElseSucceed(() => undefined));
-+        if (recordString(result, "disposition") !== "handled") {
-+          return false;
-+        }
-+        const previousContextWindows = new Map(modelContextWindows);
-+        modelContextWindows.clear();
-+        const discovered = yield* discoverModels();
-+        if (!discovered) {
-+          for (const [k, v] of previousContextWindows) modelContextWindows.set(k, v);
-+          return false;
-+        }
-+        return true;
++        if (agentDir === null) return false;
++        const nonce = yield* nextSkillsReloadNonce();
++        const ackPath = path.join(agentDir, `.skills-reload-ack-${nonce}`);
++        return yield* Effect.gen(function* () {
++          const result = yield* request({
++            type: "prompt",
++            message: `/${PI_XTWORK_RELOAD_SKILLS_COMMAND} ${nonce}`,
++          }).pipe(Effect.orElseSucceed(() => undefined));
++          if (recordString(result, "disposition") !== "handled") {
++            return false;
++          }
++          const ackContent = yield* fileSystem
++            .readFileString(ackPath)
++            .pipe(Effect.orElseSucceed(() => null));
++          if (ackContent === null || ackContent.trim() !== nonce) {
++            return false;
++          }
++          const previousContextWindows = new Map(modelContextWindows);
++          modelContextWindows.clear();
++          const discovered = yield* discoverModels();
++          if (!discovered) {
++            for (const [k, v] of previousContextWindows) modelContextWindows.set(k, v);
++            return false;
++          }
++          return true;
++        }).pipe(
++          Effect.ensuring(fileSystem.remove(ackPath, { force: true }).pipe(Effect.ignore)),
++        );
 +      });
 +
        const reloadLiveModels = Effect.fnUntraced(function* () {
          const result = yield* request({
            type: "prompt",
-@@ -3327,6 +3365,26 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -3327,6 +3386,26 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
  
        const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
          const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
@@ -531,7 +771,7 @@ index aedc8f74..62a77593 100644
          const latestModelsJsonSnapshot = yield* readModelsJsonSnapshot();
          let modelsReloaded = false;
          if (
-@@ -3356,10 +3414,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -3356,10 +3435,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
          // Confirm cached selections against Pi before skipping them.
          const modelCached =
            !modelsReloaded &&
@@ -544,7 +784,7 @@ index aedc8f74..62a77593 100644
            const state = yield* request({ type: "get_state" });
            const stateModel = recordField(state, "model");
            const piModel = `${recordString(stateModel, "provider")}/${recordString(stateModel, "id")}`;
-@@ -3386,7 +3445,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -3386,7 +3466,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
              !baselineRestored &&
              (modelsReloaded ||
                (latestModelsJsonSnapshot !== null &&
@@ -554,7 +794,7 @@ index aedc8f74..62a77593 100644
                    (Array.isArray(discoveredModels) && discoveredModels.length === 0))));
            if (needsFallbackCheck) {
              const state = yield* request({ type: "get_state" });
-@@ -3437,7 +3497,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -3437,7 +3518,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
              yield* request({ type: "set_thinking_level", level: baselineThinking });
              appliedThinking = baselineThinking;
            }
@@ -568,7 +808,7 @@ index aedc8f74..62a77593 100644
            // Extensions and models.json edits can add providers after the first discovery.
            if (findReportedPiModel(modelSelection.model, discoveredModels) === undefined) {
              yield* discoverModels();
-@@ -3468,14 +3533,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -3468,14 +3554,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
            }
            // If a stale explicit selection reconciled to the previously applied fallback slug,
            // check Pi's LIVE current model state so any native Pi model drift still triggers set_model.
@@ -586,7 +826,7 @@ index aedc8f74..62a77593 100644
                type: "set_model",
                provider: parsed.provider,
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
-index 92a58ad4..1dba76f7 100644
+index 92a58ad4..8706d1a4 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
 @@ -9,6 +9,7 @@ export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
@@ -605,15 +845,24 @@ index 92a58ad4..1dba76f7 100644
  const PROTOCOL = "2025-06-18";
  const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
  const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
-@@ -415,6 +417,14 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -415,6 +417,23 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      },
    });
  
 +  pi.registerCommand(RELOAD_SKILLS_COMMAND, {
 +    description: "Reload active skills into the running Pi session",
-+    handler: async (_args, ctx) => {
++    handler: async (args, ctx) => {
 +      if (!ctx.isIdle()) return;
 +      await ctx.reload();
++      const nonce = typeof args === "string" ? args.trim() : "";
++      const agentDir = env("PI_CODING_AGENT_DIR");
++      if (/^[a-f0-9]{16,64}$/.test(nonce) && agentDir) {
++        await NodeFSP.writeFile(
++          NodePath.join(agentDir, \`.skills-reload-ack-\${nonce}\`),
++          nonce,
++          "utf8",
++        );
++      }
 +    },
 +  });
 +

@@ -782,6 +782,10 @@ function normalizeSuggestion(raw: unknown): SkillExtractionSuggestion | null {
     typeof raw.targetSkillId === "string" && raw.targetSkillId.trim().length > 0
       ? raw.targetSkillId.trim()
       : undefined;
+  const targetSkillPath =
+    typeof raw.targetSkillPath === "string" && raw.targetSkillPath.trim().length > 0
+      ? raw.targetSkillPath.trim()
+      : undefined;
   const savedPath =
     typeof raw.savedPath === "string" && raw.savedPath.trim().length > 0
       ? raw.savedPath.trim()
@@ -798,6 +802,7 @@ function normalizeSuggestion(raw: unknown): SkillExtractionSuggestion | null {
     reasoning: raw.reasoning,
     content: raw.content,
     ...(targetSkillId !== undefined ? { targetSkillId } : {}),
+    ...(targetSkillPath !== undefined ? { targetSkillPath } : {}),
     ...(savedPath !== undefined ? { savedPath } : {}),
     createdAt,
     updatedAt,
@@ -879,6 +884,18 @@ async function copyCompanionFileIfMissing(
   await chmod(dstFile, mode & 0o777).catch(() => undefined);
 }
 
+export async function verifySkillSourceDirOnDisk(dirPath: string): Promise<string | null> {
+  const trimmed = dirPath.trim();
+  if (trimmed.length === 0) return null;
+  const realDir = await realpath(resolve(trimmed)).catch(() => null);
+  if (realDir === null) return null;
+  const dirInfo = await stat(realDir).catch(() => null);
+  if (dirInfo === null || !dirInfo.isDirectory()) return null;
+  const skillMdInfo = await stat(join(realDir, "SKILL.md")).catch(() => null);
+  if (skillMdInfo === null || !skillMdInfo.isFile()) return null;
+  return realDir;
+}
+
 async function copySkillCompanionFiles(sourceDir: string, targetDir: string): Promise<void> {
   const resolvedSource = resolve(sourceDir);
   const resolvedTarget = resolve(targetDir);
@@ -889,6 +906,24 @@ async function copySkillCompanionFiles(sourceDir: string, targetDir: string): Pr
   if (realSourceRoot === null) return;
   const rootStat = await stat(realSourceRoot).catch(() => null);
   if (rootStat === null || !rootStat.isDirectory()) return;
+
+  await mkdir(resolvedTarget, { recursive: true });
+  const realTargetRoot = await realpath(resolvedTarget).catch(() => resolvedTarget);
+  const normalizedResolvedTarget = normalizePathForCompare(resolvedTarget);
+  const normalizedRealTarget = normalizePathForCompare(realTargetRoot);
+  if (normalizePathForCompare(realSourceRoot) === normalizedRealTarget) {
+    return;
+  }
+
+  const isTargetOrInsideTarget = (candidatePath: string): boolean => {
+    const normalized = normalizePathForCompare(candidatePath);
+    return (
+      normalized === normalizedResolvedTarget ||
+      normalized === normalizedRealTarget ||
+      isPathStrictlyInsideDir(resolvedTarget, candidatePath) ||
+      isPathStrictlyInsideDir(realTargetRoot, candidatePath)
+    );
+  };
 
   const walkCopy = async (
     currentSrcDir: string,
@@ -909,6 +944,7 @@ async function copySkillCompanionFiles(sourceDir: string, targetDir: string): Pr
       if (entry.name === ".git" || entry.name === "node_modules") continue;
 
       const srcPath = join(currentSrcDir, entry.name);
+      if (isTargetOrInsideTarget(srcPath)) continue;
       const dstPath = join(currentDstDir, entry.name);
       const nextRel = relDir.length > 0 ? join(relDir, entry.name) : entry.name;
 
@@ -921,7 +957,11 @@ async function copySkillCompanionFiles(sourceDir: string, targetDir: string): Pr
 
       if (entryLstat.isSymbolicLink()) {
         const resolvedLink = await realpath(srcPath).catch(() => null);
-        if (resolvedLink === null || !isPathStrictlyInsideDir(realSourceRoot, resolvedLink)) {
+        if (
+          resolvedLink === null ||
+          !isPathStrictlyInsideDir(realSourceRoot, resolvedLink) ||
+          isTargetOrInsideTarget(resolvedLink)
+        ) {
           continue;
         }
         const linkedStat = await stat(resolvedLink).catch(() => null);
@@ -947,6 +987,7 @@ async function copySkillCompanionFiles(sourceDir: string, targetDir: string): Pr
         if (
           realChildDir === null ||
           !isPathStrictlyInsideDir(realSourceRoot, realChildDir) ||
+          isTargetOrInsideTarget(realChildDir) ||
           ancestors.has(realChildDir)
         ) {
           continue;
@@ -971,57 +1012,29 @@ async function copySkillCompanionFiles(sourceDir: string, targetDir: string): Pr
   await walkCopy(realSourceRoot, "", new Set([realSourceRoot]));
 }
 
-async function inspectPersonalShadowSlot(input: {
-  readonly resolvedPersonalDir: string;
-  readonly realPersonalDir: string | null;
-  readonly slug: string;
-  readonly expectedLowerName: string;
-}): Promise<"available" | "reuse" | "occupied"> {
-  const dirPath = resolve(input.resolvedPersonalDir, input.slug);
-  if (!isPathStrictlyInsideDir(input.resolvedPersonalDir, dirPath)) {
-    return "occupied";
+async function isPersonalSlugAvailable(
+  resolvedPersonalDir: string,
+  slug: string,
+): Promise<boolean> {
+  const dirPath = resolve(resolvedPersonalDir, slug);
+  if (!isPathStrictlyInsideDir(resolvedPersonalDir, dirPath)) {
+    return false;
   }
 
-  let dirStat;
   try {
-    dirStat = await lstat(dirPath);
+    await lstat(dirPath);
+    return false;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
-    return code === "ENOENT" ? "available" : "occupied";
+    return code === "ENOENT";
   }
-
-  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-    return "occupied";
-  }
-
-  if (input.realPersonalDir !== null) {
-    const realDir = await realpath(dirPath).catch(() => null);
-    if (realDir === null || !isPathStrictlyInsideDir(input.realPersonalDir, realDir)) {
-      return "occupied";
-    }
-  }
-
-  const skillMdPath = join(dirPath, "SKILL.md");
-  const skillMdStat = await lstat(skillMdPath).catch(() => null);
-  if (skillMdStat === null || skillMdStat.isSymbolicLink() || !skillMdStat.isFile()) {
-    return "occupied";
-  }
-
-  const raw = await readFile(skillMdPath, "utf8").catch(() => null);
-  if (raw === null) return "occupied";
-  const existingParsed = parseSkillFrontmatter(raw);
-  if (!existingParsed.ok) return "occupied";
-  return existingParsed.name.trim().toLowerCase() === input.expectedLowerName
-    ? "reuse"
-    : "occupied";
 }
 
-export async function resolvePersonalShadowSlug(input: {
-  readonly personalDir: string;
-  readonly candidateSlug: string;
-  readonly expectedSkillName: string;
-}): Promise<string> {
-  const baseSlug = input.candidateSlug.trim();
+export async function allocateFreshPersonalSlug(
+  personalDir: string,
+  candidateSlug: string,
+): Promise<string> {
+  const baseSlug = candidateSlug.trim();
   if (!isValidSkillSlug(baseSlug)) {
     throw new SkillsCatalogError(
       "INVALID_SLUG",
@@ -1029,17 +1042,8 @@ export async function resolvePersonalShadowSlug(input: {
     );
   }
 
-  const resolvedPersonalDir = resolve(input.personalDir);
-  const realPersonalDir = await realpath(resolvedPersonalDir).catch(() => null);
-  const expectedLowerName = input.expectedSkillName.trim().toLowerCase();
-
-  const initialStatus = await inspectPersonalShadowSlot({
-    resolvedPersonalDir,
-    realPersonalDir,
-    slug: baseSlug,
-    expectedLowerName,
-  });
-  if (initialStatus === "available" || initialStatus === "reuse") {
+  const resolvedPersonalDir = resolve(personalDir);
+  if (await isPersonalSlugAvailable(resolvedPersonalDir, baseSlug)) {
     return baseSlug;
   }
 
@@ -1049,13 +1053,7 @@ export async function resolvePersonalShadowSlug(input: {
     const prefix = baseSlug.slice(0, maxPrefixLen).replace(/-+$/, "") || "skill";
     const nextSlug = `${prefix}-${suffix}`;
     if (!isValidSkillSlug(nextSlug)) continue;
-    const status = await inspectPersonalShadowSlot({
-      resolvedPersonalDir,
-      realPersonalDir,
-      slug: nextSlug,
-      expectedLowerName,
-    });
-    if (status === "available" || status === "reuse") {
+    if (await isPersonalSlugAvailable(resolvedPersonalDir, nextSlug)) {
       return nextSlug;
     }
   }

@@ -22,6 +22,7 @@ import {
   ACTIVE_SKILLS_REVISION_FILENAME,
   MAX_STORED_SUGGESTIONS,
   SkillsCatalogError,
+  allocateFreshPersonalSlug,
   deletePersonalSkill,
   readSkillDetail,
   readSkillsConfig,
@@ -560,5 +561,44 @@ describe("skillsCatalog", () => {
     const reconciled = await reconcileActiveSkillsDir(activeDir, [entry]);
     expect(reconciled.activeCount).toBe(1);
     expect(readdirSync(activeDir)).toEqual(["quoted-yaml"]);
+  });
+
+  it("allocates a fresh unused personal directory even when an existing directory shares the same frontmatter name", async () => {
+    const root = makeTempDir("xtwork-skills-fresh-slug-");
+    const personalDir = join(root, "personal");
+    writeSkill(join(personalDir, "my-tool"), "my-tool", "Existing personal skill");
+    writeSkill(join(personalDir, "my-tool-2"), "my-tool", "Second existing personal skill");
+
+    const allocated = await allocateFreshPersonalSlug(personalDir, "my-tool");
+    expect(allocated).toBe("my-tool-3");
+  });
+
+  it("copies companion files without recursing when targetDir lives inside sourceDir", async () => {
+    const root = makeTempDir("xtwork-skills-nested-dest-");
+    const sourceDir = join(root, "imported-repo");
+    const baseDir = join(sourceDir, ".state");
+    const personalDir = join(baseDir, "skills");
+    mkdirSync(join(sourceDir, "scripts"), { recursive: true });
+    mkdirSync(baseDir, { recursive: true });
+    writeSkill(sourceDir, "repo", "Source repo skill");
+    writeFileSync(join(sourceDir, "scripts", "deploy.sh"), "#!/bin/sh\necho ok\n", "utf8");
+    writeFileSync(join(baseDir, "sibling.txt"), "keep-sibling", "utf8");
+
+    const written = await writePersonalSkill({
+      personalDir,
+      slug: "repo",
+      content: "---\nname: repo\ndescription: Shadowed repo skill\n---\n\nUpdated body.\n",
+      failIfExists: true,
+      companionSourceDir: sourceDir,
+    });
+
+    expect(written.dirPath).toBe(join(personalDir, "repo"));
+    expect(readFileSync(join(written.dirPath, "scripts", "deploy.sh"), "utf8")).toBe(
+      "#!/bin/sh\necho ok\n",
+    );
+    expect(readFileSync(join(written.dirPath, ".state", "sibling.txt"), "utf8")).toBe(
+      "keep-sibling",
+    );
+    expect(existsSync(join(written.dirPath, ".state", "skills", "repo"))).toBe(false);
   });
 });

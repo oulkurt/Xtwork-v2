@@ -1157,81 +1157,64 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
             suggestionId,
             skillName,
           });
-          const savedResult = yield* skills
-            .autoSaveExtractedSkill({
-              id: suggestionId,
-              threadId: input.threadId,
-              runId: input.runId,
-              action,
-              skillName,
-              skillDescription,
-              reasoning: analysis.reasoning,
-              content: normalizedMarkdown.markdown,
-              ...(matchedSkill !== undefined ? { targetSkillId: matchedSkill.id } : {}),
-            })
-            .pipe(Effect.result);
-
-          if (savedResult._tag === "Failure") {
-            yield* emitProgress({
-              threadId: input.threadId,
-              runId: input.runId,
-              stage: "error",
-              suggestionId,
-              skillName,
-              message: savedResult.failure.message,
-            });
-            return {
-              status: "error",
-              message: savedResult.failure.message,
-            } satisfies SkillExtractionOutcome;
-          }
-
-          yield* emitProgress({
-            threadId: input.threadId,
-            runId: input.runId,
-            stage: "done",
-            suggestionId,
-            skillName: savedResult.success.suggestion.skillName,
-            ...(savedResult.success.suggestion.savedPath !== undefined
-              ? { savedPath: savedResult.success.suggestion.savedPath }
-              : {}),
-          });
-          return {
-            status: "saved",
-            suggestion: savedResult.success.suggestion,
-          } satisfies SkillExtractionOutcome;
         }
 
-        const now = yield* nowIso;
-        const pendingResult = yield* skills
-          .upsertSuggestion({
+        const commitResult = yield* skills
+          .commitExtractionOutcome({
             id: suggestionId,
             threadId: input.threadId,
             runId: input.runId,
-            status: "pending",
             action,
             skillName,
             skillDescription,
             reasoning: analysis.reasoning,
             content: normalizedMarkdown.markdown,
-            ...(matchedSkill !== undefined ? { targetSkillId: matchedSkill.id } : {}),
-            createdAt: now,
-            updatedAt: now,
+            ...(matchedSkill !== undefined
+              ? { targetSkillId: matchedSkill.id, targetSkillPath: matchedSkill.path }
+              : {}),
           })
           .pipe(Effect.result);
 
-        if (pendingResult._tag === "Failure") {
+        if (commitResult._tag === "Failure") {
           yield* emitProgress({
             threadId: input.threadId,
             runId: input.runId,
             stage: "error",
             suggestionId,
             skillName,
-            message: pendingResult.failure.message,
+            message: commitResult.failure.message,
           });
           return {
             status: "error",
-            message: pendingResult.failure.message,
+            message: commitResult.failure.message,
+          } satisfies SkillExtractionOutcome;
+        }
+
+        const committed = commitResult.success;
+        if (committed.status === "skipped") {
+          yield* emitProgress({
+            threadId: input.threadId,
+            runId: input.runId,
+            stage: "skipped",
+            message: "自动技能提取已关闭。",
+          });
+          return { status: "skipped", reason: committed.reason } satisfies SkillExtractionOutcome;
+        }
+
+        if (committed.status === "saved") {
+          yield* emitProgress({
+            threadId: input.threadId,
+            runId: input.runId,
+            stage: "done",
+            suggestionId,
+            skillName: committed.suggestion.skillName,
+            ...(committed.suggestion.savedPath !== undefined
+              ? { savedPath: committed.suggestion.savedPath }
+              : {}),
+          });
+          return {
+            status: "saved",
+            suggestion: committed.suggestion,
           } satisfies SkillExtractionOutcome;
         }
 
@@ -1240,11 +1223,11 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
           runId: input.runId,
           stage: "suggested",
           suggestionId,
-          skillName: pendingResult.success.skillName,
+          skillName: committed.suggestion.skillName,
         });
         return {
           status: "suggested",
-          suggestion: pendingResult.success,
+          suggestion: committed.suggestion,
         } satisfies SkillExtractionOutcome;
       }).pipe(
         Effect.ensuring(

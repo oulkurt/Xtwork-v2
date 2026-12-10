@@ -178,6 +178,7 @@ export type SkillExtractionSuggestion = {
   readonly reasoning: string;
   readonly content: string;
   readonly targetSkillId?: string;
+  readonly targetSkillPath?: string;
   readonly savedPath?: string;
   readonly createdAt: string;
   readonly updatedAt: string;

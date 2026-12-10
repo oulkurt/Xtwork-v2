@@ -317,3 +317,187 @@ it("discards a stale delayed empty GET response after SSE already delivered a ne
   await expect.element(screen.getByText("sse-first-skill")).toBeVisible();
   await expect.element(screen.getByText("SSE 先到达的新建议不应被滞后的空 GET 覆盖")).toBeVisible();
 });
+
+it("keeps newer SSE suggestion visible and interactive when an earlier accept response resolves late", async () => {
+  let sseController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let resolveDelayedAccept!: (response: Response) => void;
+  const delayedAcceptPromise = new Promise<Response>((resolve) => {
+    resolveDelayedAccept = resolve;
+  });
+  const acceptedIds: string[] = [];
+
+  const suggestionA = makeSuggestion({
+    id: "sug-race-a",
+    threadId: "thread-accept-race",
+    skillName: "older-skill-a",
+    skillDescription: "旧建议 A",
+    content: "---\nname: older-skill-a\ndescription: 旧建议 A\n---\n\nA.\n",
+  });
+  const suggestionB = makeSuggestion({
+    id: "sug-race-b",
+    threadId: "thread-accept-race",
+    skillName: "newer-skill-b",
+    skillDescription: "SSE 推送的新建议 B",
+    content: "---\nname: newer-skill-b\ndescription: SSE 推送的新建议 B\n---\n\nB.\n",
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/skills/events") {
+        return createHoldOpenSseResponse(init?.signal, (controller) => {
+          sseController = controller;
+        });
+      }
+      if (url.pathname === "/api/xtwork/skills/suggestions") {
+        return Response.json({ suggestion: suggestionA, suggestions: [suggestionA] });
+      }
+      if (
+        url.pathname === "/api/xtwork/skills/suggestions/sug-race-a/accept" &&
+        init?.method === "POST"
+      ) {
+        acceptedIds.push("sug-race-a");
+        return delayedAcceptPromise;
+      }
+      if (
+        url.pathname === "/api/xtwork/skills/suggestions/sug-race-b/accept" &&
+        init?.method === "POST"
+      ) {
+        acceptedIds.push("sug-race-b");
+        return Response.json({
+          suggestion: { ...suggestionB, status: "created" },
+          snapshot: EMPTY_SNAPSHOT,
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkSkillSuggestionCard threadId="thread-accept-race" />);
+
+  await expect.element(screen.getByText("older-skill-a")).toBeVisible();
+  await vi.waitFor(() => {
+    expect(sseController).not.toBeNull();
+  });
+
+  await screen.getByTestId("skill-suggestion-accept").click();
+  await vi.waitFor(() => {
+    expect(acceptedIds).toEqual(["sug-race-a"]);
+  });
+
+  sseController!.enqueue(
+    new TextEncoder().encode(
+      `data: ${JSON.stringify({ type: "suggestion_updated", timestamp: "2026-12-10T10:10:00.000Z", suggestion: suggestionB })}\n\n`,
+    ),
+  );
+
+  await expect.element(screen.getByText("newer-skill-b")).toBeVisible();
+  await expect.element(screen.getByTestId("skill-suggestion-accept")).toBeEnabled();
+
+  resolveDelayedAccept(
+    Response.json({
+      suggestion: { ...suggestionA, status: "created" },
+      snapshot: EMPTY_SNAPSHOT,
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  await expect.element(screen.getByTestId("xtwork-skill-suggestion-saved")).not.toBeInTheDocument();
+  await expect.element(screen.getByTestId("xtwork-skill-suggestion-card")).toBeVisible();
+  await expect.element(screen.getByText("newer-skill-b")).toBeVisible();
+
+  await screen.getByTestId("skill-suggestion-preview-toggle").click();
+  await expect.element(screen.getByTestId("skill-suggestion-editor")).toHaveValue(
+    suggestionB.content,
+  );
+  await screen.getByTestId("skill-suggestion-accept").click();
+  await vi.waitFor(() => {
+    expect(acceptedIds).toEqual(["sug-race-a", "sug-race-b"]);
+  });
+  await expect.element(screen.getByText("已保存技能：newer-skill-b")).toBeVisible();
+});
+
+it("keeps newer SSE suggestion visible and interactive when an earlier dismiss response resolves late", async () => {
+  let sseController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let resolveDelayedDismiss!: (response: Response) => void;
+  const delayedDismissPromise = new Promise<Response>((resolve) => {
+    resolveDelayedDismiss = resolve;
+  });
+  const dismissedIds: string[] = [];
+
+  const suggestionA = makeSuggestion({
+    id: "sug-dismiss-race-a",
+    threadId: "thread-dismiss-race",
+    skillName: "dismissed-skill-a",
+    skillDescription: "被忽略的旧建议 A",
+    content: "---\nname: dismissed-skill-a\ndescription: 被忽略的旧建议 A\n---\n\nA.\n",
+  });
+  const suggestionB = makeSuggestion({
+    id: "sug-dismiss-race-b",
+    threadId: "thread-dismiss-race",
+    skillName: "fresh-skill-b",
+    skillDescription: "SSE 推送的新建议 B 不应被滞后 dismiss 隐藏",
+    content: "---\nname: fresh-skill-b\ndescription: 新建议 B\n---\n\nB.\n",
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/skills/events") {
+        return createHoldOpenSseResponse(init?.signal, (controller) => {
+          sseController = controller;
+        });
+      }
+      if (url.pathname === "/api/xtwork/skills/suggestions") {
+        return Response.json({ suggestion: suggestionA, suggestions: [suggestionA] });
+      }
+      if (
+        url.pathname === "/api/xtwork/skills/suggestions/sug-dismiss-race-a/dismiss" &&
+        init?.method === "POST"
+      ) {
+        dismissedIds.push("sug-dismiss-race-a");
+        return delayedDismissPromise;
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkSkillSuggestionCard threadId="thread-dismiss-race" />);
+
+  await expect.element(screen.getByText("dismissed-skill-a")).toBeVisible();
+  await vi.waitFor(() => {
+    expect(sseController).not.toBeNull();
+  });
+
+  await screen.getByTestId("skill-suggestion-dismiss").click();
+  await vi.waitFor(() => {
+    expect(dismissedIds).toEqual(["sug-dismiss-race-a"]);
+  });
+
+  sseController!.enqueue(
+    new TextEncoder().encode(
+      `data: ${JSON.stringify({ type: "suggestion_updated", timestamp: "2026-12-10T10:15:00.000Z", suggestion: suggestionB })}\n\n`,
+    ),
+  );
+
+  await expect.element(screen.getByText("fresh-skill-b")).toBeVisible();
+  await expect.element(screen.getByTestId("skill-suggestion-dismiss")).toBeEnabled();
+
+  resolveDelayedDismiss(
+    Response.json({
+      suggestion: { ...suggestionA, status: "dismissed" },
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  await expect.element(screen.getByTestId("xtwork-skill-suggestion-card")).toBeVisible();
+  await expect.element(screen.getByText("fresh-skill-b")).toBeVisible();
+  await expect.element(screen.getByText("SSE 推送的新建议 B 不应被滞后 dismiss 隐藏")).toBeVisible();
+
+  await screen.getByTestId("skill-suggestion-preview-toggle").click();
+  await expect.element(screen.getByTestId("skill-suggestion-editor")).toHaveValue(
+    suggestionB.content,
+  );
+});

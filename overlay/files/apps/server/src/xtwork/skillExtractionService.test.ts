@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -34,7 +35,8 @@ import {
   type ExtractionTranscriptToolCall,
   type SkillExtractionModelRunner,
 } from "./skillExtractionService.ts";
-import { makeSkillsService } from "./skillsService.ts";
+import { reconcileActiveSkillsDir } from "./skillsCatalog.ts";
+import { makeSkillsService, type SkillsService } from "./skillsService.ts";
 
 function makeToolCalls(count: number, runId = "run-1"): ExtractionTranscriptToolCall[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -572,6 +574,216 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
         expect(stage1Outcome).toEqual({ status: "skipped", reason: "disabled" });
         expect(stage2Called).toBe(false);
         expect(yield* skills.listSuggestions("thread-disable-stage1")).toEqual([]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("linearizes extraction commit behind updateConfig catalogLock for both enabled=false and autoSave=false races", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-extract-lock-race-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+
+        let pauseNextReconcile = false;
+        let signalReconcileEntered: () => void = () => {};
+        let waitReconcileEntered = Promise.resolve();
+        let releaseReconcile: () => void = () => {};
+        let waitReleaseReconcile = Promise.resolve();
+
+        const armReconcilePause = () => {
+          waitReconcileEntered = new Promise<void>((resolve) => {
+            signalReconcileEntered = resolve;
+          });
+          waitReleaseReconcile = new Promise<void>((resolve) => {
+            releaseReconcile = resolve;
+          });
+          pauseNextReconcile = true;
+        };
+
+        const skills = yield* makeSkillsService({
+          baseDir,
+          homeDir,
+          reconcileActiveSkills: async (activeDir, entries) => {
+            if (pauseNextReconcile) {
+              pauseNextReconcile = false;
+              signalReconcileEntered();
+              await waitReleaseReconcile;
+            }
+            return reconcileActiveSkillsDir(activeDir, entries);
+          },
+        });
+
+        yield* skills.updateConfig({ extraction: { enabled: true, autoSave: true } });
+        const staleEnabledAutoSaveConfig = yield* skills.getConfig();
+
+        armReconcilePause();
+
+        const disableFiber = yield* skills
+          .updateConfig({ extraction: { enabled: false } })
+          .pipe(Effect.forkScoped);
+        yield* Effect.promise(() => waitReconcileEntered);
+
+        const staleSkillsForDisable: SkillsService = {
+          ...skills,
+          getConfig: () => Effect.succeed(staleEnabledAutoSaveConfig),
+        };
+        const disableExtraction = yield* makeSkillExtractionService({
+          skills: staleSkillsForDisable,
+          startWatcher: false,
+          modelRunner: ({ systemPrompt }) =>
+            Effect.succeed(
+              systemPrompt.includes("selective skill analyst")
+                ? JSON.stringify({
+                    worthy: true,
+                    skillName: "raced-disable-skill",
+                    skillDescription: "Must not save after disable returns",
+                    reasoning: "Lock linearization test",
+                    existingSkillToUpdate: null,
+                  })
+                : "---\nname: raced-disable-skill\ndescription: Must not save after disable returns\n---\n\nSteps.\n",
+            ),
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(6),
+              totalToolCalls: 6,
+            }),
+        });
+
+        const disableExtractFiber = yield* disableExtraction
+          .evaluateCompletedRun({ threadId: "thread-lock-disable", runId: "run-lock-1" })
+          .pipe(Effect.forkScoped);
+
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        releaseReconcile();
+
+        const disableSnapshot = yield* Fiber.join(disableFiber);
+        expect(disableSnapshot.config.extraction.enabled).toBe(false);
+
+        const disableOutcome = yield* Fiber.join(disableExtractFiber);
+        expect(disableOutcome).toEqual({ status: "skipped", reason: "disabled" });
+        expect(existsSync(join(skills.personalDir, "raced-disable-skill"))).toBe(false);
+        expect(readdirSync(skills.activeSkillsDir)).toEqual([]);
+        expect(yield* skills.listSuggestions("thread-lock-disable")).toEqual([]);
+
+        yield* skills.updateConfig({ extraction: { enabled: true, autoSave: true } });
+
+        armReconcilePause();
+
+        const autoSaveOffFiber = yield* skills
+          .updateConfig({ extraction: { autoSave: false } })
+          .pipe(Effect.forkScoped);
+        yield* Effect.promise(() => waitReconcileEntered);
+
+        const staleSkillsForAutoSaveOff: SkillsService = {
+          ...skills,
+          getConfig: () => Effect.succeed(staleEnabledAutoSaveConfig),
+        };
+        const autoSaveOffExtraction = yield* makeSkillExtractionService({
+          skills: staleSkillsForAutoSaveOff,
+          startWatcher: false,
+          modelRunner: ({ systemPrompt }) =>
+            Effect.succeed(
+              systemPrompt.includes("selective skill analyst")
+                ? JSON.stringify({
+                    worthy: true,
+                    skillName: "raced-autosave-off",
+                    skillDescription: "Must downgrade to pending suggestion",
+                    reasoning: "Auto-save toggle race test",
+                    existingSkillToUpdate: null,
+                  })
+                : "---\nname: raced-autosave-off\ndescription: Must downgrade to pending suggestion\n---\n\nSteps.\n",
+            ),
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(6),
+              totalToolCalls: 6,
+            }),
+        });
+
+        const autoSaveOffExtractFiber = yield* autoSaveOffExtraction
+          .evaluateCompletedRun({ threadId: "thread-lock-autosave", runId: "run-lock-2" })
+          .pipe(Effect.forkScoped);
+
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        releaseReconcile();
+
+        const autoSaveOffSnapshot = yield* Fiber.join(autoSaveOffFiber);
+        expect(autoSaveOffSnapshot.config.extraction.autoSave).toBe(false);
+
+        const autoSaveOffOutcome = yield* Fiber.join(autoSaveOffExtractFiber);
+        expect(autoSaveOffOutcome.status).toBe("suggested");
+        if (autoSaveOffOutcome.status === "suggested") {
+          expect(autoSaveOffOutcome.suggestion.status).toBe("pending");
+          expect(autoSaveOffOutcome.suggestion.skillName).toBe("raced-autosave-off");
+        }
+        expect(existsSync(join(skills.personalDir, "raced-autosave-off"))).toBe(false);
+        expect(readdirSync(skills.activeSkillsDir)).toEqual([]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("records targetSkillPath on pending update suggestions so disabling an external folder before accept preserves companion scripts", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-extract-target-path-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const importedDir = join(homeDir, ".agents", "skills", "ops-deploy");
+        mkdirSync(join(importedDir, "scripts"), { recursive: true });
+        writeFileSync(
+          join(importedDir, "SKILL.md"),
+          "---\nname: ops-deploy\ndescription: Ops deploy\n---\n\nRun scripts/deploy.sh.\n",
+          "utf8",
+        );
+        writeFileSync(join(importedDir, "scripts", "deploy.sh"), "#!/bin/sh\necho ops\n", "utf8");
+
+        const skills = yield* makeSkillsService({ baseDir, homeDir });
+        const extraction = yield* makeSkillExtractionService({
+          skills,
+          startWatcher: false,
+          modelRunner: ({ systemPrompt }) =>
+            Effect.succeed(
+              systemPrompt.includes("selective skill analyst")
+                ? JSON.stringify({
+                    worthy: true,
+                    skillName: "ops-deploy",
+                    skillDescription: "Improved ops deploy",
+                    reasoning: "Added pre-flight step",
+                    existingSkillToUpdate: "ops-deploy",
+                  })
+                : "---\nname: ops-deploy\ndescription: Improved ops deploy\n---\n\nRun pre-flight then scripts/deploy.sh.\n",
+            ),
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(5),
+              totalToolCalls: 5,
+            }),
+        });
+
+        const outcome = yield* extraction.evaluateCompletedRun({
+          threadId: "thread-target-path",
+          runId: "run-1",
+        });
+        expect(outcome.status).toBe("suggested");
+        if (outcome.status !== "suggested") return;
+        expect(outcome.suggestion.targetSkillPath).toBe(importedDir);
+
+        yield* skills.updateConfig({ folders: { agents: false } });
+        const accepted = yield* skills.acceptSuggestion(outcome.suggestion.id);
+        expect(accepted.suggestion.status).toBe("updated");
+        expect(
+          readFileSync(join(skills.personalDir, "ops-deploy", "scripts", "deploy.sh"), "utf8"),
+        ).toBe("#!/bin/sh\necho ops\n");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

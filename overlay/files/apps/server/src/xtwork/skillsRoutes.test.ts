@@ -398,6 +398,30 @@ it.layer(NodeServices.layer)("skillsRoutes", (it) => {
         expect(deleteAncestorEscape.status).toBe(403);
         expect(lstatSync(join(externalGroup, "alias-skill")).isSymbolicLink()).toBe(true);
         expect(existsSync(join(externalSkill, "SKILL.md"))).toBe(true);
+
+        yield* service.upsertSuggestion({
+          id: "sug-route-missing-target",
+          threadId: "thread-missing",
+          runId: "run-1",
+          status: "pending",
+          action: "update",
+          skillName: "vanished-ext",
+          skillDescription: "Vanished external skill",
+          reasoning: "Test 409 on missing target dir",
+          content: "---\nname: vanished-ext\ndescription: Vanished\n---\n\nSteps.\n",
+          targetSkillId: "agents:deadbeef12345678",
+          targetSkillPath: join(root, "does-not-exist-ext"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+        const missingTargetAccept = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/suggestions/sug-route-missing-target/accept",
+          token: "desktop",
+          body: {},
+        });
+        expect(missingTargetAccept.status).toBe(409);
+        expect(missingTargetAccept.body.code).toBe("TARGET_SKILL_UNAVAILABLE");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
