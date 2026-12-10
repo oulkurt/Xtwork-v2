@@ -150,6 +150,7 @@ sync_npm_packages() {
   sync_npm_dir im-bridge im-bridge/package-lock.json --ignore-scripts
   sync_npm_dir vault-editor vault-editor/package-lock.json
   sync_npm_dir kubai-icons-kit kubai-icons-kit/package-lock.json
+  sync_npm_dir brand-assets-kit brand-assets-kit/package-lock.json
   sync_npm_dir feedback-worker feedback-worker/package-lock.json --ignore-scripts
   sync_npm_dir relay-worker relay-worker/package-lock.json --ignore-scripts
   mkdir -p .build/pi-probe

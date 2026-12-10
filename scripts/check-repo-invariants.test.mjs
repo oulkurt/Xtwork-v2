@@ -55,7 +55,6 @@ test("checkRepositoryInvariants catches lock drift, forbidden patches, platform 
     "overlay/files/apps/web/src/components/plugins/PluginViewFrame.tsx": '<iframe sandbox="allow-scripts allow-same-origin" />\n',
     "overlay/files/apps/server/src/mcp/XtworkPluginService.ts": 'const VIEW_CSP = "default-src *";\n',
     "overlay/files/apps/server/src/im/XtworkImMcp.ts": "export const imToolAllowed = () => 'calendar__create';\n",
-    "overlay/files/apps/web/src/components/leader/openBotAvatar/bad.ts": "import x from 'lodash';\n",
     "plugin-host/bad.go": 'package main\nimport "net/http"\n',
   });
 
@@ -88,11 +87,22 @@ test("checkRepositoryInvariants catches lock drift, forbidden patches, platform 
       "plugin-iframe-sandbox",
       "plugin-view-csp",
       "im-mcp-fail-closed",
-      "open-bot-avatar-zero-deps",
       "plugin-host-no-network",
     ]) {
       assert.ok(rules.has(expected), `expected rule ${expected} in ${JSON.stringify([...rules])}`);
     }
+    const missingLicenses = new Set(errors.filter((e) => e.rule === "missing-license").map((e) => e.file));
+    for (const requiredLicense of [
+      "overlay/files/apps/web/public/LICENSE.Allo",
+      "overlay/files/apps/web/public/LICENSE.trazo",
+      "overlay/files/apps/web/public/LICENSE.winkfold",
+    ]) {
+      assert.ok(
+        missingLicenses.has(requiredLicense),
+        `expected missing-license for ${requiredLicense} in ${JSON.stringify([...missingLicenses])}`,
+      );
+    }
+    assert.equal(missingLicenses.has("overlay/files/apps/web/public/LICENSE.open-bot-avatar"), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

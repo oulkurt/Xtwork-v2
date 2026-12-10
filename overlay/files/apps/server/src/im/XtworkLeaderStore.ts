@@ -118,10 +118,11 @@ type ProtectedThreadRow = {
 };
 
 const BOT_AVATAR_PATTERN = /^bot:v1:[a-z0-9-]{1,32}:#(?:[0-9a-f]{3}|[0-9a-f]{6})(?::#(?:[0-9a-f]{3}|[0-9a-f]{6}))?$/i;
+const WINKFOLD_AVATAR_PATTERN = /^wf:v1:(?:doodles|blocks|profiles|bloom):[a-z0-9-]{1,40}(?::#(?:[0-9a-f]{3}|[0-9a-f]{6}))?$/i;
 
 export function sanitizeLeaderAvatar(raw: string): string {
   const trimmed = raw.trim();
-  if (BOT_AVATAR_PATTERN.test(trimmed)) {
+  if (BOT_AVATAR_PATTERN.test(trimmed) || WINKFOLD_AVATAR_PATTERN.test(trimmed)) {
     return trimmed.toLowerCase();
   }
   return Array.from(trimmed).slice(0, 8).join("");

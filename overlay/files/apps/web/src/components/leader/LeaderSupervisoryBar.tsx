@@ -7,6 +7,7 @@ import {
   ChevronDownIcon,
   ChevronUpIcon,
   ClipboardCopyIcon,
+  DicesIcon,
   Link2Icon,
   Loader2Icon,
   PauseIcon,
@@ -42,8 +43,8 @@ import {
 import {
   extractPinnedThreadSignal,
   isConnectionStrictlyOnline,
-  isLightAvatarBodyColor,
   parseNavigatorAvatar,
+  pickRandomNavigatorName,
   resolveNavigatorBoundChannels,
   type NavigatorThreadSignal,
   type NavigatorWorkSignals,
@@ -181,11 +182,6 @@ function NavigatorHeaderAvatar({
   readonly totalAttention: number;
   readonly pinnedThread: NavigatorThreadSignal | null;
 }) {
-  const resolvedAvatar = useMemo(
-    () => parseNavigatorAvatar(overview.leader.avatar, overview.leader.id),
-    [overview.leader.avatar, overview.leader.id],
-  );
-  const lightBody = isLightAvatarBodyColor(resolvedAvatar.color);
   const awarenessScopeKey = useMemo(
     () => JSON.stringify(overview.leader.awarenessScope),
     [overview.leader.awarenessScope],
@@ -209,17 +205,13 @@ function NavigatorHeaderAvatar({
   );
   const presentation = useNavigatorAvatarPresentation(signals);
   return (
-    <span
-      className={`flex size-7 shrink-0 items-center justify-center rounded-lg border border-foreground/12 shadow-2xs ${
-        lightBody ? "bg-foreground/[0.08] dark:bg-white/10" : "bg-background/60"
-      }`}
-    >
+    <span className="relative flex size-7 shrink-0 items-center justify-center">
       <NavigatorBotAvatar
         avatar={overview.leader.avatar}
         leaderId={overview.leader.id}
         state={presentation.state}
         mood={presentation.mood}
-        size={24}
+        size={26}
         testId="leader-header-avatar"
       />
     </span>
@@ -1639,15 +1631,39 @@ export function LeaderSupervisoryBar({
       />
 
       <form className="min-w-0 space-y-4" onSubmit={(event) => void handleSaveConfig(event)}>
-        <label className="grid min-w-0 gap-1 text-xs font-medium text-foreground">
-          {isEn ? "Name" : "名字"}
-          <Input
-            value={draftName}
-            onChange={(e) => setDraftName(e.target.value)}
-            placeholder={isEn ? "Name this Navigator" : "给领航员起个名字"}
-            required
-          />
-        </label>
+        <div className="grid min-w-0 gap-1 text-xs font-medium text-foreground">
+          <label htmlFor={`leader-name-${leader.id}`}>{isEn ? "Name" : "名字"}</label>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Input
+              id={`leader-name-${leader.id}`}
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+              placeholder={isEn ? "Name this Navigator" : "给领航员起个名字"}
+              required
+              className="min-w-0 flex-1"
+            />
+            <button
+              type="button"
+              data-testid="leader-config-name-randomize"
+              aria-label={isEn ? "Randomize name" : "随机生成名字"}
+              title={isEn ? "Randomize name" : "随机生成名字"}
+              onClick={() => {
+                setDraftName(
+                  pickRandomNavigatorName({
+                    lang,
+                    existingNames: allLeaders
+                      .filter((item) => item.leader.id !== leader.id)
+                      .map((item) => item.leader.name),
+                    currentName: draftName,
+                  }),
+                );
+              }}
+              className="xtwork-press inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-input bg-background text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <DicesIcon className="size-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
 
         <NavigatorAvatarEditor
           value={draftAvatar}

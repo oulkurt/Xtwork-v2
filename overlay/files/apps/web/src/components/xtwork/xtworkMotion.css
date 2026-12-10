@@ -155,12 +155,103 @@
   corner-shape: superellipse(1.25);
 }
 
+@keyframes xtwork-avatar-breathe {
+  0%,
+  100% {
+    opacity: 0.28;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.72;
+    transform: scale(1.09);
+  }
+}
+
+@keyframes xtwork-avatar-breathe-soft {
+  0%,
+  100% {
+    opacity: 0.18;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.48;
+    transform: scale(1.07);
+  }
+}
+
+@keyframes xtwork-avatar-done-pop {
+  0% {
+    transform: scale(1);
+  }
+  36% {
+    transform: scale(1.09, 0.94);
+  }
+  70% {
+    transform: scale(0.97, 1.03);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.xtwork-avatar-ring {
+  position: absolute;
+  inset: -3px;
+  pointer-events: none;
+  border-style: solid;
+  border-width: 1.75px;
+  will-change: transform, opacity;
+}
+
+.xtwork-avatar-ring-working {
+  border-color: color-mix(in srgb, var(--primary, #108dfb) 82%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary, #108dfb) 14%, transparent);
+  animation: xtwork-avatar-breathe 2.2s ease-in-out infinite;
+}
+
+.xtwork-avatar-ring-thinking {
+  border-color: color-mix(in srgb, var(--primary, #108dfb) 58%, transparent);
+  animation: xtwork-avatar-breathe-soft 2.8s ease-in-out infinite;
+}
+
+.xtwork-avatar-done-pop {
+  transform-origin: center;
+  animation: xtwork-avatar-done-pop 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .xtwork-avatar-swatch:hover {
+    transform: scale(1.1);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .xtwork-press {
     transition: none;
   }
 
   .xtwork-press:active:not(:disabled):not([aria-disabled="true"]) {
+    transform: none;
+  }
+
+  .xtwork-avatar-swatch:hover {
+    transform: none;
+  }
+
+  .xtwork-avatar-ring-working {
+    animation: none;
+    opacity: 0.65;
+    transform: none;
+  }
+
+  .xtwork-avatar-ring-thinking {
+    animation: none;
+    opacity: 0.45;
+    transform: none;
+  }
+
+  .xtwork-avatar-done-pop {
+    animation: none;
     transform: none;
   }
 

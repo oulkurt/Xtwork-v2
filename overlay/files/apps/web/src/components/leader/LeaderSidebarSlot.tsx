@@ -1,6 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
-import { DicesIcon, EllipsisIcon, Link2Icon, Loader2Icon, PauseCircleIcon, PlusIcon, RotateCwIcon, XIcon } from "lucide-react";
+import {
+  DicesIcon,
+  EllipsisIcon,
+  Link2Icon,
+  Loader2Icon,
+  PauseCircleIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  RotateCwIcon,
+  XIcon,
+} from "lucide-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useQuietThreadShells } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
@@ -24,6 +34,7 @@ import {
   isLightAvatarBodyColor,
   parseNavigatorAvatar,
   pickRandomNavigatorAvatar,
+  pickRandomNavigatorName,
   resolveNavigatorBoundChannels,
   type NavigatorThreadSignal,
   type NavigatorWorkSignals,
@@ -56,12 +67,8 @@ function LeaderSidebarRow({
 }: LeaderSidebarRowProps) {
   const isPaused = item.leader.status === "paused";
   const isEn = lang === "en";
+  const [rowHovered, setRowHovered] = useState(false);
   const showOpeningSpinner = useDelayedBusy(isOpening, { delayMs: 120, minVisibleMs: 320 });
-  const resolvedAvatar = useMemo(
-    () => parseNavigatorAvatar(item.leader.avatar, item.leader.id),
-    [item.leader.avatar, item.leader.id],
-  );
-  const lightBody = isLightAvatarBodyColor(resolvedAvatar.color);
   const boundChannels = useMemo(
     () =>
       resolveNavigatorBoundChannels({
@@ -100,6 +107,14 @@ function LeaderSidebarRow({
       type="button"
       data-testid={`leader-slot-${item.leader.id}`}
       disabled={disabled}
+      onPointerEnter={(event) => {
+        if (event.pointerType === "mouse") {
+          setRowHovered(true);
+        }
+      }}
+      onPointerLeave={() => {
+        setRowHovered(false);
+      }}
       onClick={() => onOpen(item.leader.id)}
       className={`xtwork-press group flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 ${
         isActiveRoute
@@ -107,17 +122,14 @@ function LeaderSidebarRow({
           : "text-sidebar-foreground hover:bg-sidebar-row-hover"
       }`}
     >
-      <span
-        className={`relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-sidebar-border/50 shadow-2xs ${
-          lightBody ? "bg-foreground/[0.08] dark:bg-white/10" : "bg-background/85"
-        }`}
-      >
+      <span className="relative flex size-8 shrink-0 items-center justify-center">
         <NavigatorBotAvatar
           avatar={item.leader.avatar}
           leaderId={item.leader.id}
           state={presentation.state}
           mood={presentation.mood}
-          size={28}
+          activeHover={rowHovered}
+          size={30}
           testId={`leader-avatar-${item.leader.id}`}
         />
       </span>
@@ -205,6 +217,7 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
   const [menuOpen, setMenuOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [newAvatar, setNewAvatar] = useState(() => pickRandomNavigatorAvatar().encoded);
+  const [createAvatarPopKey, setCreateAvatarPopKey] = useState(0);
   const [newRole, setNewRole] = useState("");
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -338,11 +351,12 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
 
   function openCreateForm() {
     createSubmitEpochRef.current += 1;
-    const picked = pickRandomNavigatorAvatar({ usedShapeIds });
+    const picked = pickRandomNavigatorAvatar({ usedAvatarIds: usedShapeIds });
     setNewName("");
     setNewRole("");
     setSelectedTemplateId(null);
     setNewAvatar(picked.encoded);
+    setCreateAvatarPopKey(0);
     setCreateError("");
     setSubmitting(false);
     setCreating(true);
@@ -355,17 +369,29 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
     setNewName("");
     setNewRole("");
     setSelectedTemplateId(null);
+    setCreateAvatarPopKey(0);
     setCreateError("");
   }
 
   function randomizeCreateAvatar() {
     const current = parseNavigatorAvatar(newAvatar);
     const picked = pickRandomNavigatorAvatar({
-      currentShapeId: current.shapeId,
-      currentColor: current.color,
-      usedShapeIds,
+      currentAvatarId: current.avatarId,
+      currentPack: current.pack,
+      usedAvatarIds: usedShapeIds,
     });
     setNewAvatar(picked.encoded);
+    setCreateAvatarPopKey((prev) => prev + 1);
+  }
+
+  function randomizeCreateName() {
+    setNewName(
+      pickRandomNavigatorName({
+        lang,
+        existingNames: leaders.map((item) => item.leader.name),
+        currentName: newName,
+      }),
+    );
   }
 
   async function openLeaderById(leaderId: string) {
@@ -437,7 +463,8 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
     const ownsDraft = createSubmitEpochRef.current === submitEpoch;
     if (ownsDraft) {
       setNewName("");
-      setNewAvatar(pickRandomNavigatorAvatar({ usedShapeIds }).encoded);
+      setNewAvatar(pickRandomNavigatorAvatar({ usedAvatarIds: usedShapeIds }).encoded);
+      setCreateAvatarPopKey(0);
       setNewRole("");
       setSelectedTemplateId(null);
       setCreateError("");
@@ -603,17 +630,33 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
           className="xtwork-panel-enter-top space-y-2 rounded-xl border border-sidebar-border/80 bg-background/85 p-2.5 shadow-xs"
         >
           <div className="flex items-center gap-1.5">
-            <span
-              className={`flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 shadow-2xs ${
+            <button
+              type="button"
+              data-testid="leader-create-avatar-randomize"
+              aria-label={isEn ? "Randomize avatar" : "随机生成头像"}
+              title={isEn ? "Randomize avatar" : "随机生成头像"}
+              onClick={randomizeCreateAvatar}
+              className={`xtwork-press relative flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/70 shadow-2xs transition-colors hover:border-border hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 createAvatarLight ? "bg-foreground/[0.08] dark:bg-white/10" : "bg-background"
               }`}
             >
-              <NavigatorBotAvatar
-                avatar={newAvatar}
-                size={26}
-                testId="leader-create-avatar-preview"
-              />
-            </span>
+              <span
+                key={createAvatarPopKey}
+                className={createAvatarPopKey > 0 ? "xtwork-avatar-done-pop inline-flex" : "inline-flex"}
+              >
+                <NavigatorBotAvatar
+                  avatar={newAvatar}
+                  size={28}
+                  testId="leader-create-avatar-preview"
+                />
+              </span>
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute -right-1 -bottom-1 flex size-3.5 items-center justify-center rounded-full border border-border/80 bg-background text-muted-foreground shadow-2xs"
+              >
+                <RefreshCwIcon className="size-2" />
+              </span>
+            </button>
             <input
               type="text"
               data-testid="leader-create-name"
@@ -627,10 +670,10 @@ export function LeaderSidebarSlot({ onOpenThread, onPinnedThreadIdsChange }: Lea
             />
             <button
               type="button"
-              data-testid="leader-create-avatar-randomize"
-              aria-label={isEn ? "Randomize avatar" : "随机生成头像"}
-              title={isEn ? "Randomize avatar" : "随机生成头像"}
-              onClick={randomizeCreateAvatar}
+              data-testid="leader-create-name-randomize"
+              aria-label={isEn ? "Randomize name" : "随机生成名字"}
+              title={isEn ? "Randomize name" : "随机生成名字"}
+              onClick={randomizeCreateName}
               className="xtwork-press inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-input bg-background text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <DicesIcon className="size-3.5" aria-hidden="true" />

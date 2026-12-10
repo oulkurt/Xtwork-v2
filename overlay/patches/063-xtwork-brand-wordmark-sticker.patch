@@ -1,0 +1,67 @@
+diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+--- a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+@@ -40,6 +40,7 @@ import { TypographySection } from "./TypographySettings";
+ import { ThreadDetailsItemsRow } from "./ThreadDetailsItemsRow";
+ import { XtworkVisualMaterialsSection } from "./XtworkVisualMaterialsSection";
+ import { XtworkIconStyleRow } from "./XtworkIconStyleRow";
++import { XtworkBrandStickerRow } from "./XtworkBrandStickerRow";
+ 
+ const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
+   artwork: msg("Artwork"),
+@@ -173,6 +174,7 @@ export function AppearanceSettingsPanel() {
+ 
+       <SettingsSection id="appearance-interface" title={gt("Interface")}>
+         <XtworkIconStyleRow />
++        <XtworkBrandStickerRow />
+ 
+         <SettingsRow
+           {...searchableSetting("setting-appearance-contrast")}
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -371,6 +371,12 @@ export const SETTINGS_SEARCH_ITEMS = [
+     to: "/settings/appearance",
+     searchTerms: [msg("icon style outline solid tint kubai 图标 风格 柔和填充 纯线条")],
+   },
++  {
++    id: "setting-brand-sticker",
++    title: msg("品牌贴纸"),
++    to: "/settings/appearance",
++    searchTerms: [msg("brand sticker logo trazo allo xtwork 品牌 贴纸 标徽 随机 图标")],
++  },
+   {
+     // Prefixed because the slider control already owns the `appearance-contrast` id.
+     id: "setting-appearance-contrast",
+diff --git a/apps/web/src/components/ui/standalone-page.tsx b/apps/web/src/components/ui/standalone-page.tsx
+--- a/apps/web/src/components/ui/standalone-page.tsx
++++ b/apps/web/src/components/ui/standalone-page.tsx
+@@ -1,6 +1,6 @@
+ import type { ReactNode } from "react";
+ 
+-import { APP_BASE_NAME } from "../../branding";
++import { XtworkBrandWordmark } from "../xtwork/XtworkBrandWordmark";
+ 
+ export function StandalonePage({ children }: { readonly children: ReactNode }) {
+   return (
+@@ -21,17 +21,11 @@ export function StandalonePageHeader({
+ }) {
+   return (
+     <>
+-      <div className="flex items-baseline justify-between gap-3 text-muted-foreground">
+-        <span className="flex items-center gap-1.5" role="img" aria-label={APP_BASE_NAME}>
+-          <img
+-            src="/favicon-32x32.png"
+-            alt=""
+-            className="size-4 shrink-0 object-contain"
+-            aria-hidden
+-          />
+-          <span className="text-lg font-medium tracking-tight">{APP_BASE_NAME}</span>
++      <div className="flex items-center justify-between gap-3 text-muted-foreground">
++        <span className="inline-flex items-center text-foreground" role="img" aria-label="XTWork!">
++          <XtworkBrandWordmark size="standalone" />
+         </span>
+         {context ? <span className="text-sm">{context}</span> : null}
+       </div>
+       <h1 className="mt-6 text-xl leading-tight font-semibold">{title}</h1>
+       <p className="mt-2 text-sm text-muted-foreground">{description}</p>

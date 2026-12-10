@@ -12,7 +12,9 @@ const REQUIRED_LICENSE_FILES = [
   "im-bridge/THIRD_PARTY_NOTICES",
   "plugin-host/THIRD_PARTY_NOTICES",
   "overlay/files/apps/web/public/LICENSE.Kero",
-  "overlay/files/apps/web/public/LICENSE.open-bot-avatar",
+  "overlay/files/apps/web/public/LICENSE.Allo",
+  "overlay/files/apps/web/public/LICENSE.trazo",
+  "overlay/files/apps/web/public/LICENSE.winkfold",
 ];
 
 function walkFiles(dir, predicate) {
@@ -337,23 +339,6 @@ export function checkSecurityAndArchitectureBoundaries(rootDir, errors) {
         "overlay/files/apps/server/src/im/XtworkImMcp.ts",
         "imToolAllowed must remain fail-closed and never expose calendar__ or obsidian__",
       );
-    }
-  }
-
-  const avatarDir = join(rootDir, "overlay", "files", "apps", "web", "src", "components", "leader", "openBotAvatar");
-  for (const full of walkFiles(avatarDir, (_, name) => /\.(?:ts|tsx)$/.test(name))) {
-    const content = readFileSync(full, "utf8");
-    const rel = relative(rootDir, full).replaceAll("\\", "/");
-    for (const match of content.matchAll(/^\s*import\s+(?:type\s+)?[\s\S]*?\s+from\s+["']([^"']+)["']/gm)) {
-      const specifier = match[1];
-      if (!specifier.startsWith(".")) {
-        pushError(
-          errors,
-          "open-bot-avatar-zero-deps",
-          rel,
-          `openBotAvatar must stay zero-dependency (found external import "${specifier}")`,
-        );
-      }
     }
   }
 

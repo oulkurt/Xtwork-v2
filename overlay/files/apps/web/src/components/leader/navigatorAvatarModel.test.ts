@@ -1,24 +1,26 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
-  DONE_TURN_S,
-  OPEN_BOT_AVATAR_CATALOG,
-  OPEN_BOT_AVATAR_PALETTE,
-  getOpenBotAvatarEntry,
-} from "./openBotAvatar";
-import {
   CELEBRATION_DURATION_MS,
   DOWNGRADE_DWELL_MS,
   INITIAL_NAVIGATOR_AVATAR_CONTROLLER_STATE,
+  NAVIGATOR_NICKNAMES_EN,
+  NAVIGATOR_NICKNAMES_ZH,
   NavigatorAvatarShuffleBag,
-  computeContrastEyeColor,
-  computeContrastRatio,
+  WINKFOLD_AVATAR_CATALOG,
+  WINKFOLD_AVATAR_SWATCHES,
+  WINKFOLD_PACKS,
+  WINKFOLD_PACK_LABELS,
   createNavigatorAvatarControllerState,
   encodeNavigatorAvatar,
   extractPinnedThreadSignal,
+  getWinkfoldAvatarEntry,
+  getWinkfoldPackAvatars,
   isConnectionBound,
   isConnectionStrictlyOnline,
+  isLightAvatarBodyColor,
   parseNavigatorAvatar,
   pickRandomNavigatorAvatar,
+  pickRandomNavigatorName,
   resolveAvatarPresentation,
   resolveNavigatorBoundChannels,
   rollupNavigatorWorkState,
@@ -50,115 +52,170 @@ function idleSignals(overrides?: Partial<NavigatorWorkSignals>): NavigatorWorkSi
   };
 }
 
-describe("computeContrastEyeColor", () => {
-  it("picks light eyes for dark bodies and dark eyes for light bodies", () => {
-    expect(computeContrastEyeColor("#000000")).toBe("#f8fafc");
-    expect(computeContrastEyeColor("#151515")).toBe("#f8fafc");
-    expect(computeContrastEyeColor("#1e293b")).toBe("#f8fafc");
-    expect(computeContrastEyeColor("#2563eb")).toBe("#f8fafc");
-    expect(computeContrastEyeColor("#ffffff")).toBe("#151515");
-    expect(computeContrastEyeColor("#f8fafc")).toBe("#151515");
-    expect(computeContrastEyeColor("#f59e0b")).toBe("#151515");
-    expect(computeContrastEyeColor("#22c55e")).toBe("#151515");
+describe("Winkfold avatar catalog & luminance helper", () => {
+  it("exposes all 80 Winkfold avatars across all 4 packs and 10 curated swatches", () => {
+    expect(WINKFOLD_PACKS).toEqual(["doodles", "blocks", "profiles", "bloom"]);
+    expect(WINKFOLD_AVATAR_CATALOG).toHaveLength(80);
+    expect(getWinkfoldPackAvatars("doodles")).toHaveLength(20);
+    expect(getWinkfoldPackAvatars("blocks")).toHaveLength(20);
+    expect(getWinkfoldPackAvatars("profiles")).toHaveLength(32);
+    expect(getWinkfoldPackAvatars("bloom")).toHaveLength(8);
+    expect(WINKFOLD_AVATAR_SWATCHES).toHaveLength(10);
+    for (const pack of WINKFOLD_PACKS) {
+      expect(WINKFOLD_PACK_LABELS[pack].zh.length).toBeGreaterThan(0);
+      expect(WINKFOLD_PACK_LABELS[pack].en.length).toBeGreaterThan(0);
+    }
+
+    const bySlash = getWinkfoldAvatarEntry("doodles/winking");
+    const byColon = getWinkfoldAvatarEntry("doodles:winking");
+    const bySlug = getWinkfoldAvatarEntry("WINKING");
+    expect(bySlash).toBeDefined();
+    expect(byColon).toBe(bySlash);
+    expect(bySlug).toBe(bySlash);
+    expect(getWinkfoldAvatarEntry("nonexistent/avatar")).toBeUndefined();
+    expect(getWinkfoldAvatarEntry("   ")).toBeUndefined();
   });
 
-  it("supports 3-digit shorthand, uppercase, whitespace, and exact WCAG luminance threshold", () => {
-    expect(computeContrastEyeColor("#000")).toBe("#f8fafc");
-    expect(computeContrastEyeColor("#00f")).toBe("#f8fafc");
-    expect(computeContrastEyeColor("#fff")).toBe("#151515");
-    expect(computeContrastEyeColor("#ff0")).toBe("#151515");
-    expect(computeContrastEyeColor("  #0F172A  ")).toBe("#f8fafc");
-    expect(computeContrastEyeColor("#747474")).toBe("#f8fafc");
-    expect(computeContrastEyeColor("#767676")).toBe("#151515");
-  });
-
-  it("falls back safely on invalid hex strings", () => {
-    expect(computeContrastEyeColor("not-a-color")).toBe("#151515");
-    expect(computeContrastEyeColor("#12345")).toBe("#151515");
+  it("identifies light avatar bodies for contrast framing", () => {
+    expect(isLightAvatarBodyColor("#ffffff")).toBe(true);
+    expect(isLightAvatarBodyColor("#fff")).toBe(true);
+    expect(isLightAvatarBodyColor("#fadbd6")).toBe(true);
+    expect(isLightAvatarBodyColor("#d9fb10")).toBe(true);
+    expect(isLightAvatarBodyColor("#108dfb")).toBe(false);
+    expect(isLightAvatarBodyColor("#3f3f46")).toBe(false);
+    expect(isLightAvatarBodyColor("#f2b562")).toBe(false);
+    expect(isLightAvatarBodyColor("invalid")).toBe(false);
   });
 });
 
 describe("encodeNavigatorAvatar & parseNavigatorAvatar", () => {
-  it("encodes canonical specs and only appends eyeColor when custom", () => {
-    expect(encodeNavigatorAvatar("cat", "#FF8A3D")).toBe("bot:v1:cat:#ff8a3d");
-    expect(encodeNavigatorAvatar("cat", "#000", "#F8FAFC")).toBe("bot:v1:cat:#000000");
-    expect(encodeNavigatorAvatar("cat", "#fff", "#151515")).toBe("bot:v1:cat:#ffffff");
-    expect(encodeNavigatorAvatar("rocket", "#0F172A", "#FBBF24")).toBe(
-      "bot:v1:rocket:#0f172a:#fbbf24",
+  it("encodes canonical wf:v1 specs with optional lowercase 6-digit hex color", () => {
+    expect(encodeNavigatorAvatar("doodles/winking")).toBe("wf:v1:doodles:winking");
+    expect(encodeNavigatorAvatar("doodles:winking")).toBe("wf:v1:doodles:winking");
+    expect(encodeNavigatorAvatar("winking")).toBe("wf:v1:doodles:winking");
+    expect(encodeNavigatorAvatar("doodles/winking", null)).toBe("wf:v1:doodles:winking");
+    expect(encodeNavigatorAvatar("doodles/winking", "auto")).toBe("wf:v1:doodles:winking");
+    expect(encodeNavigatorAvatar("doodles/winking", "  AUTO  ")).toBe("wf:v1:doodles:winking");
+    expect(encodeNavigatorAvatar("doodles/winking", "not-a-hex")).toBe("wf:v1:doodles:winking");
+    expect(encodeNavigatorAvatar("blocks/bright-eyed", "#ABC")).toBe(
+      "wf:v1:blocks:bright-eyed:#aabbcc",
     );
-    expect(encodeNavigatorAvatar("ghost", "#abc", "#f0f")).toBe("bot:v1:ghost:#aabbcc");
-    expect(encodeNavigatorAvatar("ghost", "#0f172a", "#38bdf8")).toBe("bot:v1:ghost:#0f172a:#38bdf8");
-    expect(encodeNavigatorAvatar("cat", "#222222", "#222222")).toBe("bot:v1:cat:#222222");
-    expect(computeContrastRatio("#222222", "#f8fafc")).toBeGreaterThan(3);
-    expect(computeContrastRatio("#222222", "#222222")).toBe(1);
+    expect(encodeNavigatorAvatar("profiles/round-frames", "  #108DFB  ")).toBe(
+      "wf:v1:profiles:round-frames:#108dfb",
+    );
+    expect(encodeNavigatorAvatar("bloom/chuckle", "#ee774d")).toBe(
+      "wf:v1:bloom:chuckle:#ee774d",
+    );
   });
 
-  it("parses valid bot:v1 specs with auto and contrast-checked explicit custom eye colors", () => {
-    const autoParsed = parseNavigatorAvatar("bot:v1:rocket:#1E293B");
-    expect(autoParsed.kind).toBe("bot");
-    expect(autoParsed.shapeId).toBe("rocket");
-    expect(autoParsed.color).toBe("#1e293b");
-    expect(autoParsed.eyeColor).toBe("#f8fafc");
-    expect(autoParsed.entry).toBe(getOpenBotAvatarEntry("rocket"));
-    expect(autoParsed.encoded).toBe("bot:v1:rocket:#1e293b");
+  it("parses valid wf:v1 specs across all 4 packs with and without custom tint", () => {
+    const plain = parseNavigatorAvatar("wf:v1:doodles:winking");
+    expect(plain.kind).toBe("winkfold");
+    expect(plain.avatarId).toBe("doodles/winking");
+    expect(plain.shapeId).toBe("doodles/winking");
+    expect(plain.pack).toBe("doodles");
+    expect(plain.slug).toBe("winking");
+    expect(plain.customColor).toBeNull();
+    expect(plain.color).toBe("#f2b562");
+    expect(plain.entry).toBe(getWinkfoldAvatarEntry("doodles/winking"));
+    expect(plain.encoded).toBe("wf:v1:doodles:winking");
 
-    const customParsed = parseNavigatorAvatar("bot:v1:star:#1e293b:#fbbf24");
-    expect(customParsed.shapeId).toBe("star");
-    expect(customParsed.color).toBe("#1e293b");
-    expect(customParsed.eyeColor).toBe("#fbbf24");
-    expect(customParsed.encoded).toBe("bot:v1:star:#1e293b:#fbbf24");
+    const tinted = parseNavigatorAvatar("wf:v1:blocks:bright-eyed:#ABC");
+    expect(tinted.avatarId).toBe("blocks/bright-eyed");
+    expect(tinted.pack).toBe("blocks");
+    expect(tinted.slug).toBe("bright-eyed");
+    expect(tinted.customColor).toBe("#aabbcc");
+    expect(tinted.color).toBe("#aabbcc");
+    expect(tinted.encoded).toBe("wf:v1:blocks:bright-eyed:#aabbcc");
 
-    const lowContrastDark = parseNavigatorAvatar("bot:v1:cat:#222222:#222222");
-    expect(lowContrastDark.eyeColor).toBe("#f8fafc");
-    expect(lowContrastDark.encoded).toBe("bot:v1:cat:#222222");
+    const profile = parseNavigatorAvatar("wf:v1:profiles:round-frames");
+    expect(profile.pack).toBe("profiles");
+    expect(profile.customColor).toBeNull();
 
-    const lowContrastLight = parseNavigatorAvatar("bot:v1:cat:#ffffff:#f1f5f9");
-    expect(lowContrastLight.eyeColor).toBe("#151515");
-    expect(lowContrastLight.encoded).toBe("bot:v1:cat:#ffffff");
-
-    const roundTrip = parseNavigatorAvatar(customParsed.encoded);
-    expect(roundTrip).toEqual(customParsed);
+    const bloom = parseNavigatorAvatar("wf:v1:bloom:chuckle:#743FE5");
+    expect(bloom.pack).toBe("bloom");
+    expect(bloom.customColor).toBe("#743fe5");
+    expect(bloom.color).toBe("#743fe5");
+    expect(parseNavigatorAvatar(bloom.encoded)).toEqual(bloom);
   });
 
-  it("maps leader-default and empty inputs to the default cat avatar", () => {
-    const expectedCat = getOpenBotAvatarEntry("cat") ?? OPEN_BOT_AVATAR_CATALOG[0];
-    if (!expectedCat) {
-      throw new Error("Expected OPEN_BOT_AVATAR_CATALOG to be non-empty");
+  it("maps leader-default and empty inputs to doodles/sparkling with default color", () => {
+    const expected = getWinkfoldAvatarEntry("doodles/sparkling");
+    if (!expected) {
+      throw new Error("Expected doodles/sparkling in WINKFOLD_AVATAR_CATALOG");
     }
-    const fromDefaultLeader = parseNavigatorAvatar("瞳", "leader-default");
-    expect(fromDefaultLeader.shapeId).toBe(expectedCat.definition.id);
-    expect(fromDefaultLeader.entry).toBe(expectedCat);
-    expect(fromDefaultLeader.color).toBe(expectedCat.defaultColor.toLowerCase());
-    expect(fromDefaultLeader.eyeColor).toBe(computeContrastEyeColor(expectedCat.defaultColor));
+    for (const resolved of [
+      parseNavigatorAvatar("瞳", "leader-default"),
+      parseNavigatorAvatar("bot:v1:cat:#ff6a1a", "leader-default"),
+      parseNavigatorAvatar("", undefined),
+      parseNavigatorAvatar(null, ""),
+    ]) {
+      expect(resolved.kind).toBe("winkfold");
+      expect(resolved.avatarId).toBe("doodles/sparkling");
+      expect(resolved.shapeId).toBe("doodles/sparkling");
+      expect(resolved.pack).toBe("doodles");
+      expect(resolved.slug).toBe("sparkling");
+      expect(resolved.customColor).toBeNull();
+      expect(resolved.color).toBe(expected.defaultBg.toLowerCase());
+      expect(resolved.encoded).toBe("wf:v1:doodles:sparkling");
+    }
 
-    const fromEmpty = parseNavigatorAvatar("", undefined);
-    expect(fromEmpty.shapeId).toBe(expectedCat.definition.id);
-
-    const fromNull = parseNavigatorAvatar(null, "");
-    expect(fromNull.shapeId).toBe(expectedCat.definition.id);
+    const customDefault = parseNavigatorAvatar("wf:v1:blocks:zen-bliss:#108dfb", "leader-default");
+    expect(customDefault.avatarId).toBe("blocks/zen-bliss");
+    expect(customDefault.customColor).toBe("#108dfb");
   });
 
-  it("deterministically maps legacy avatars and malformed specs via FNV-1a fallback", () => {
+  it("deterministically migrates legacy bot:v1 and text avatars via FNV-1a across all 80 avatars", () => {
+    let nonProfileLeaderId = "";
+    let profileLeaderId = "";
+    for (let i = 0; i < 400; i += 1) {
+      const candidate = `leader-seed-${i}`;
+      const res = parseNavigatorAvatar("研", candidate);
+      if (!nonProfileLeaderId && res.pack !== "profiles") {
+        nonProfileLeaderId = candidate;
+      }
+      if (!profileLeaderId && res.pack === "profiles") {
+        profileLeaderId = candidate;
+      }
+      if (nonProfileLeaderId && profileLeaderId) break;
+    }
+    expect(nonProfileLeaderId).toBeTruthy();
+    expect(profileLeaderId).toBeTruthy();
+
+    const migratedNonProfile = parseNavigatorAvatar("bot:v1:rocket:#1E293B", nonProfileLeaderId);
+    expect(migratedNonProfile.pack).not.toBe("profiles");
+    expect(migratedNonProfile.customColor).toBe("#1e293b");
+    expect(migratedNonProfile.color).toBe("#1e293b");
+    expect(migratedNonProfile.encoded).toBe(
+      `wf:v1:${migratedNonProfile.pack}:${migratedNonProfile.slug}:#1e293b`,
+    );
+
+    const migratedProfile = parseNavigatorAvatar("bot:v1:rocket:#1E293B", profileLeaderId);
+    expect(migratedProfile.pack).toBe("profiles");
+    expect(migratedProfile.customColor).toBeNull();
+    expect(migratedProfile.color).toBe(migratedProfile.entry.defaultBg.toLowerCase());
+    expect(migratedProfile.encoded).toBe(`wf:v1:profiles:${migratedProfile.slug}`);
+
     const a1 = parseNavigatorAvatar("研", "leader-eng");
     const a2 = parseNavigatorAvatar("", "leader-eng");
-    const a3 = parseNavigatorAvatar("bot:v1:unknown-shape:#123456", "leader-eng");
+    const a3 = parseNavigatorAvatar("wf:v1:doodles:does-not-exist", "leader-eng");
     const a4 = parseNavigatorAvatar("bot:v1:cat:invalidhex", "leader-eng");
     expect(a1).toEqual(a2);
     expect(a1).toEqual(a3);
     expect(a1).toEqual(a4);
-    expect(OPEN_BOT_AVATAR_CATALOG).toContain(a1.entry);
+    expect(WINKFOLD_AVATAR_CATALOG).toContain(a1.entry);
 
     const legacyOnly1 = parseNavigatorAvatar("阿");
     const legacyOnly2 = parseNavigatorAvatar("阿");
     expect(legacyOnly1).toEqual(legacyOnly2);
-    expect(OPEN_BOT_AVATAR_CATALOG).toContain(legacyOnly1.entry);
+    expect(WINKFOLD_AVATAR_CATALOG).toContain(legacyOnly1.entry);
   });
 });
 
 describe("NavigatorAvatarShuffleBag & pickRandomNavigatorAvatar", () => {
-  it("draws every catalog shape once per cycle and avoids repeats across refill boundaries", () => {
+  it("draws all 80 avatars once per cycle across all 4 packs and avoids repeats across refill boundaries", () => {
     const bag = new NavigatorAvatarShuffleBag();
-    const total = OPEN_BOT_AVATAR_CATALOG.length;
+    const total = WINKFOLD_AVATAR_CATALOG.length;
     const rng = createSeededRandom(42);
 
     const cycle1: string[] = [];
@@ -167,6 +224,8 @@ describe("NavigatorAvatarShuffleBag & pickRandomNavigatorAvatar", () => {
     }
     expect(new Set(cycle1).size).toBe(total);
     expect(bag.remaining).toBe(0);
+    const seenPacks = new Set(cycle1.map((id) => getWinkfoldAvatarEntry(id)?.pack));
+    expect(seenPacks).toEqual(new Set(WINKFOLD_PACKS));
 
     const cycle2: string[] = [];
     for (let i = 0; i < total; i += 1) {
@@ -176,101 +235,144 @@ describe("NavigatorAvatarShuffleBag & pickRandomNavigatorAvatar", () => {
     expect(cycle2[0]).not.toBe(cycle1[total - 1]);
   });
 
-  it("avoids repeating across refill boundary even with a constant RNG", () => {
+  it("avoids repeating across refill boundary even with a constant RNG and varies pack when possible", () => {
     const bag = new NavigatorAvatarShuffleBag();
-    const total = OPEN_BOT_AVATAR_CATALOG.length;
+    const total = WINKFOLD_AVATAR_CATALOG.length;
     const zeroRng = () => 0;
 
     let previous = "";
-    for (let i = 0; i < total * 3; i += 1) {
+    let packChanges = 0;
+    for (let i = 0; i < total * 2; i += 1) {
       const next = bag.next({ random: zeroRng });
       if (i > 0) {
         expect(next).not.toBe(previous);
+        if (getWinkfoldAvatarEntry(next)?.pack !== getWinkfoldAvatarEntry(previous)?.pack) {
+          packChanges += 1;
+        }
       }
       previous = next;
     }
+    expect(packChanges).toBeGreaterThan(total);
   });
 
-  it("prioritizes shapes not in usedShapeIds and falls back gracefully when all are used", () => {
-    const allIds = OPEN_BOT_AVATAR_CATALOG.map((entry) => entry.definition.id);
+  it("prioritizes avatars not in usedAvatarIds/usedShapeIds and falls back gracefully when all are used", () => {
+    const allIds = WINKFOLD_AVATAR_CATALOG.map((entry) => entry.id);
     const unused = allIds.slice(0, 3);
     const used = allIds.slice(3);
     const bag = new NavigatorAvatarShuffleBag();
     const rng = createSeededRandom(99);
 
     const firstThree = [
-      bag.next({ usedShapeIds: used, random: rng }),
-      bag.next({ usedShapeIds: used, random: rng }),
-      bag.next({ usedShapeIds: used, random: rng }),
+      bag.next({ usedAvatarIds: used, random: rng }),
+      bag.next({ usedAvatarIds: used, random: rng }),
+      bag.next({ usedAvatarIds: used, random: rng }),
     ];
     expect(new Set(firstThree)).toEqual(new Set(unused));
 
-    const singleUnused = allIds[0];
-    const secondShape = allIds[1];
-    if (!singleUnused || !secondShape) {
-      throw new Error("Expected at least two catalog shapes");
-    }
+    const singleUnused = allIds[0]!;
+    const secondAvatar = allIds[1]!;
     const allButOne = allIds.slice(1);
-    expect(bag.next({ currentShapeId: secondShape, usedShapeIds: allButOne, random: rng })).toBe(
+    expect(bag.next({ currentShapeId: secondAvatar, usedShapeIds: allButOne, random: rng })).toBe(
       singleUnused,
     );
     expect(bag.next({ currentShapeId: singleUnused, usedShapeIds: allButOne, random: rng })).not.toBe(
       singleUnused,
     );
 
-    const whenAllUsed = bag.next({ currentShapeId: singleUnused, usedShapeIds: allIds, random: rng });
+    const whenAllUsed = bag.next({ currentAvatarId: singleUnused, usedAvatarIds: allIds, random: rng });
     expect(whenAllUsed).not.toBe(singleUnused);
     expect(allIds).toContain(whenAllUsed);
   });
 
-  it("supports reset and avoids identical (shapeId, color) pairs with vibrant palette colors", () => {
-    const normalizedPalette = OPEN_BOT_AVATAR_PALETTE.map((hex) => hex.toLowerCase());
+  it("picks across all 4 packs by default, supports pack pinning, and resets cleanly", () => {
     const bag = new NavigatorAvatarShuffleBag();
     const rng = createSeededRandom(7);
+    const seenPacks = new Set<string>();
 
-    let currentShapeId = "cat";
-    let currentColor = normalizedPalette[0] ?? "#ff6a1a";
-    for (let i = 0; i < 30; i += 1) {
+    let currentAvatarId = "doodles/sparkling";
+    for (let i = 0; i < 24; i += 1) {
       const pick = pickRandomNavigatorAvatar({
-        currentShapeId,
-        currentColor,
+        currentAvatarId,
         random: rng,
         bag,
       });
-      expect(normalizedPalette).toContain(pick.color);
-      expect(pick.color).not.toBe("#f4f4f4");
-      expect(pick.color).not.toBe("#7a7a7a");
-      expect(pick.eyeColor).toBe(computeContrastEyeColor(pick.color));
-      expect(pick.shapeId === currentShapeId && pick.color === currentColor).toBe(false);
+      expect(pick.avatarId).not.toBe(currentAvatarId);
+      expect(pick.shapeId).toBe(pick.avatarId);
+      expect(pick.customColor).toBeNull();
+      expect(pick.encoded).toBe(`wf:v1:${pick.pack}:${pick.slug}`);
       const parsed = parseNavigatorAvatar(pick.encoded);
-      expect(parsed.shapeId).toBe(pick.shapeId);
+      expect(parsed.avatarId).toBe(pick.avatarId);
       expect(parsed.color).toBe(pick.color);
-      expect(parsed.eyeColor).toBe(pick.eyeColor);
-      currentShapeId = pick.shapeId;
-      currentColor = pick.color;
+      seenPacks.add(pick.pack);
+      currentAvatarId = pick.avatarId;
     }
+    expect(seenPacks.size).toBe(4);
 
     bag.reset();
     expect(bag.remaining).toBe(0);
 
-    const singleShapeBag = new NavigatorAvatarShuffleBag(["cat"]);
-    const firstColor =
-      normalizedPalette.find((hex) => hex !== "#f4f4f4" && hex !== "#7a7a7a") ?? "#ff6a1a";
-    const forcedColorChange = pickRandomNavigatorAvatar({
-      currentShapeId: "cat",
-      currentColor: firstColor,
-      random: () => 0,
-      bag: singleShapeBag,
-    });
-    expect(forcedColorChange.shapeId).toBe("cat");
-    expect(forcedColorChange.color).not.toBe(firstColor);
+    for (let i = 0; i < 8; i += 1) {
+      const bloomPick = pickRandomNavigatorAvatar({ pack: "bloom", random: rng });
+      expect(bloomPick.pack).toBe("bloom");
+      expect(bloomPick.encoded.startsWith("wf:v1:bloom:")).toBe(true);
+    }
+  });
+});
 
-    const defaultBagPick = pickRandomNavigatorAvatar({
-      currentShapeId: "cat",
-      random: createSeededRandom(123),
+describe("pickRandomNavigatorName", () => {
+  it("keeps everyday zh and en pools space-free and unique", () => {
+    expect(NAVIGATOR_NICKNAMES_ZH.length).toBeGreaterThanOrEqual(30);
+    expect(NAVIGATOR_NICKNAMES_EN.length).toBeGreaterThanOrEqual(25);
+    expect(new Set(NAVIGATOR_NICKNAMES_ZH).size).toBe(NAVIGATOR_NICKNAMES_ZH.length);
+    expect(new Set(NAVIGATOR_NICKNAMES_EN).size).toBe(NAVIGATOR_NICKNAMES_EN.length);
+    for (const name of [...NAVIGATOR_NICKNAMES_ZH, ...NAVIGATOR_NICKNAMES_EN]) {
+      expect(/\s/.test(name)).toBe(false);
+    }
+  });
+
+  it("deduplicates case-insensitively against existingNames and avoids repeating currentName", () => {
+    const rng = createSeededRandom(11);
+    const zhName = pickRandomNavigatorName({
+      lang: "zh",
+      existingNames: ["麦芽", "阿星"],
+      currentName: "栗子",
+      random: rng,
     });
-    expect(defaultBagPick.shapeId).not.toBe("cat");
-    expect(normalizedPalette).toContain(defaultBagPick.color);
+    expect(NAVIGATOR_NICKNAMES_ZH).toContain(zhName);
+    expect(["麦芽", "阿星", "栗子"]).not.toContain(zhName);
+
+    const enName = pickRandomNavigatorName({
+      lang: "en",
+      existingNames: ["  milo  ", "LUMI"],
+      currentName: "sora",
+      random: rng,
+    });
+    expect(NAVIGATOR_NICKNAMES_EN).toContain(enName);
+    expect(["milo", "lumi", "sora"]).not.toContain(enName.toLowerCase());
+  });
+
+  it("appends a clean unused integer suffix when every base nickname is taken", () => {
+    const allZh = [...NAVIGATOR_NICKNAMES_ZH];
+    const pickedZh = pickRandomNavigatorName({
+      lang: "zh",
+      existingNames: allZh,
+      random: () => 0,
+    });
+    expect(pickedZh).toBe(`${NAVIGATOR_NICKNAMES_ZH[0]}2`);
+    expect(/\s/.test(pickedZh)).toBe(false);
+
+    const allEnPlus2 = [
+      ...NAVIGATOR_NICKNAMES_EN,
+      ...NAVIGATOR_NICKNAMES_EN.map((n) => `${n.toLowerCase()}2`),
+    ];
+    const pickedEn = pickRandomNavigatorName({
+      lang: "en",
+      existingNames: allEnPlus2,
+      currentName: `${NAVIGATOR_NICKNAMES_EN[0]}3`,
+      random: () => 0,
+    });
+    expect(pickedEn).toBe(`${NAVIGATOR_NICKNAMES_EN[1]}3`);
+    expect(/\s/.test(pickedEn)).toBe(false);
   });
 });
 
@@ -469,8 +571,8 @@ describe("rollupNavigatorWorkState", () => {
 });
 
 describe("stepNavigatorAvatarController & resolveAvatarPresentation", () => {
-  it("exports timing constants matching DONE_TURN_S and dwell spec", () => {
-    expect(CELEBRATION_DURATION_MS).toBe(Math.ceil(DONE_TURN_S * 1000) + 120);
+  it("exports timing constants matching celebration and dwell spec", () => {
+    expect(CELEBRATION_DURATION_MS).toBe(1350);
     expect(DOWNGRADE_DWELL_MS).toBe(900);
   });
 

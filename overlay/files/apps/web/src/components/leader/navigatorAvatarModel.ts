@@ -1,13 +1,9 @@
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
-  DONE_TURN_S,
-  OPEN_BOT_AVATAR_CATALOG,
-  OPEN_BOT_AVATAR_PALETTE,
-  getOpenBotAvatarEntry,
-  type AvatarMood,
-  type AvatarState,
-  type OpenBotAvatarCatalogEntry,
-} from "./openBotAvatar";
+  WINKFOLD_ALL_AVATARS,
+  type WinkfoldAvatarPack,
+  type WinkfoldCompiledAvatar,
+} from "../../vendor/brand-assets/winkfold.mjs";
 import type { RemoteImChannel } from "../settings/remoteImThemes";
 import {
   navigatorChannelLabel,
@@ -15,27 +11,138 @@ import {
   type NavigatorLang,
 } from "./leaderTypes";
 
+export type AvatarState = "idle" | "thinking" | "working" | "waiting" | "blocked" | "done";
+export type AvatarMood = "neutral" | "happy";
+export type { WinkfoldAvatarPack, WinkfoldCompiledAvatar };
+
+export const WINKFOLD_PACKS = ["doodles", "blocks", "profiles", "bloom"] as const;
+
+export const WINKFOLD_PACK_LABELS: Readonly<
+  Record<WinkfoldAvatarPack, { readonly zh: string; readonly en: string }>
+> = {
+  doodles: { zh: "涂鸦", en: "Doodles" },
+  blocks: { zh: "积木", en: "Blocks" },
+  profiles: { zh: "肖像", en: "Profiles" },
+  bloom: { zh: "柔光", en: "Bloom" },
+};
+
+export const WINKFOLD_AVATAR_CATALOG: readonly WinkfoldCompiledAvatar[] = WINKFOLD_ALL_AVATARS;
+
+export const WINKFOLD_AVATAR_SWATCHES: readonly string[] = [
+  "#f2b562",
+  "#ee774d",
+  "#108dfb",
+  "#743fe5",
+  "#00c48c",
+  "#fa4d88",
+  "#f5b700",
+  "#00b8c9",
+  "#a3b18a",
+  "#3f3f46",
+];
+
+export const NAVIGATOR_NICKNAMES_ZH = [
+  "麦芽",
+  "阿星",
+  "栗子",
+  "青柠",
+  "柚子",
+  "布丁",
+  "团子",
+  "小橘",
+  "桃桃",
+  "芋圆",
+  "豆包",
+  "芝麻",
+  "糯米",
+  "薄荷",
+  "松果",
+  "可可",
+  "泡泡",
+  "云朵",
+  "小鹿",
+  "麻薯",
+  "琥珀",
+  "阿茶",
+  "奶糖",
+  "年糕",
+  "椰椰",
+  "橘子",
+  "小满",
+  "阿禾",
+  "晴天",
+  "花卷",
+  "小葵",
+  "豆芽",
+  "木棉",
+  "风铃",
+  "焦糖",
+  "星河",
+] as const;
+
+export const NAVIGATOR_NICKNAMES_EN = [
+  "Milo",
+  "Lumi",
+  "Sora",
+  "Nori",
+  "Mochi",
+  "Pip",
+  "Kiko",
+  "Yuzu",
+  "Tofu",
+  "Boba",
+  "Cleo",
+  "Juni",
+  "Kuma",
+  "Poko",
+  "Riku",
+  "Taro",
+  "Wren",
+  "Zuzu",
+  "Biscuit",
+  "Clover",
+  "Dori",
+  "Fig",
+  "Hazel",
+  "Maple",
+  "Olive",
+  "Pebble",
+  "Sage",
+  "Sunny",
+  "Tilly",
+  "Willow",
+] as const;
+
 export interface ResolvedNavigatorAvatar {
-  readonly kind: "bot";
+  readonly kind: "winkfold";
+  readonly avatarId: string;
+  readonly pack: WinkfoldAvatarPack;
+  readonly slug: string;
   readonly shapeId: string;
   readonly color: string;
-  readonly eyeColor: string;
-  readonly entry: OpenBotAvatarCatalogEntry;
+  readonly customColor: string | null;
+  readonly entry: WinkfoldCompiledAvatar;
   readonly encoded: string;
 }
 
 export interface NavigatorAvatarShuffleOptions {
+  readonly currentAvatarId?: string | undefined;
   readonly currentShapeId?: string | undefined;
-  readonly currentColor?: string | undefined;
+  readonly currentPack?: WinkfoldAvatarPack | undefined;
+  readonly usedAvatarIds?: readonly string[] | undefined;
   readonly usedShapeIds?: readonly string[] | undefined;
+  readonly pack?: WinkfoldAvatarPack | undefined;
   readonly random?: (() => number) | undefined;
   readonly bag?: NavigatorAvatarShuffleBag | undefined;
 }
 
 export interface RandomNavigatorAvatarPick {
+  readonly avatarId: string;
   readonly shapeId: string;
+  readonly pack: WinkfoldAvatarPack;
+  readonly slug: string;
   readonly color: string;
-  readonly eyeColor: string;
+  readonly customColor: null;
   readonly encoded: string;
 }
 
@@ -133,7 +240,7 @@ export interface NavigatorAvatarPresentation {
   readonly nextWakeMs: number | null;
 }
 
-export const CELEBRATION_DURATION_MS = Math.ceil(DONE_TURN_S * 1000) + 120;
+export const CELEBRATION_DURATION_MS = 1350;
 export const DOWNGRADE_DWELL_MS = 900;
 
 export const INITIAL_NAVIGATOR_AVATAR_CONTROLLER_STATE: NavigatorAvatarControllerState = {
@@ -147,11 +254,10 @@ export const INITIAL_NAVIGATOR_AVATAR_CONTROLLER_STATE: NavigatorAvatarControlle
   dwellUntilMs: null,
 };
 
-const LIGHT_EYE_COLOR = "#f8fafc";
-const DARK_EYE_COLOR = "#151515";
-const CONTRAST_LUMINANCE_THRESHOLD = 0.18;
-const MIN_EYE_CONTRAST_RATIO = 3.0;
-const BOT_AVATAR_PATTERN =
+const DEFAULT_WINKFOLD_AVATAR_ID = "doodles/sparkling";
+const WF_AVATAR_PATTERN =
+  /^wf:v1:(doodles|blocks|profiles|bloom):([a-z0-9-]+)(?::(#[0-9a-f]{3}|#[0-9a-f]{6}))?$/i;
+const LEGACY_BOT_AVATAR_PATTERN =
   /^bot:v1:([a-zA-Z0-9_-]+):(#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6})(?::(#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}))?$/;
 const NAVIGATOR_CHANNEL_ORDER: readonly RemoteImChannel[] = ["wechat", "feishu", "wecom"];
 const WORK_STATE_SEVERITY: Readonly<Record<NavigatorWorkState, number>> = {
@@ -161,6 +267,45 @@ const WORK_STATE_SEVERITY: Readonly<Record<NavigatorWorkState, number>> = {
   waiting: 3,
   blocked: 4,
 };
+
+const AVATAR_BY_ID = new Map<string, WinkfoldCompiledAvatar>();
+const AVATAR_BY_COLON_KEY = new Map<string, WinkfoldCompiledAvatar>();
+const AVATAR_BY_SLUG = new Map<string, WinkfoldCompiledAvatar>();
+const AVATARS_BY_PACK: Readonly<Record<WinkfoldAvatarPack, readonly WinkfoldCompiledAvatar[]>> = (() => {
+  const buckets: Record<WinkfoldAvatarPack, WinkfoldCompiledAvatar[]> = {
+    doodles: [],
+    blocks: [],
+    profiles: [],
+    bloom: [],
+  };
+  for (const entry of WINKFOLD_AVATAR_CATALOG) {
+    AVATAR_BY_ID.set(entry.id.toLowerCase(), entry);
+    AVATAR_BY_COLON_KEY.set(`${entry.pack}:${entry.slug}`.toLowerCase(), entry);
+    if (!AVATAR_BY_SLUG.has(entry.slug.toLowerCase())) {
+      AVATAR_BY_SLUG.set(entry.slug.toLowerCase(), entry);
+    }
+    buckets[entry.pack].push(entry);
+  }
+  return buckets;
+})();
+
+export function getWinkfoldAvatarEntry(avatarIdOrPackSlug: string): WinkfoldCompiledAvatar | undefined {
+  const key = avatarIdOrPackSlug.trim().toLowerCase();
+  if (!key) return undefined;
+  return AVATAR_BY_ID.get(key) ?? AVATAR_BY_COLON_KEY.get(key) ?? AVATAR_BY_SLUG.get(key);
+}
+
+export function getWinkfoldPackAvatars(pack: WinkfoldAvatarPack): readonly WinkfoldCompiledAvatar[] {
+  return AVATARS_BY_PACK[pack];
+}
+
+function getDefaultWinkfoldEntry(): WinkfoldCompiledAvatar {
+  const entry = getWinkfoldAvatarEntry(DEFAULT_WINKFOLD_AVATAR_ID) ?? WINKFOLD_AVATAR_CATALOG[0];
+  if (!entry) {
+    throw new Error("WINKFOLD_AVATAR_CATALOG must contain at least one entry");
+  }
+  return entry;
+}
 
 function normalizeHexColor(raw: string): string | null {
   const trimmed = raw.trim();
@@ -200,45 +345,23 @@ function relativeLuminance(hex: string): number | null {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-export function computeContrastRatio(hexA: string, hexB: string): number {
-  const lumA = relativeLuminance(hexA);
-  const lumB = relativeLuminance(hexB);
-  if (lumA === null || lumB === null) return 1;
-  const lighter = Math.max(lumA, lumB);
-  const darker = Math.min(lumA, lumB);
-  return (lighter + 0.05) / (darker + 0.05);
-}
-
-export function computeContrastEyeColor(bodyColor: string): string {
-  const luminance = relativeLuminance(bodyColor);
-  if (luminance === null) return DARK_EYE_COLOR;
-  return luminance < CONTRAST_LUMINANCE_THRESHOLD ? LIGHT_EYE_COLOR : DARK_EYE_COLOR;
-}
-
-export function isLightAvatarBodyColor(bodyColor: string): boolean {
-  const luminance = relativeLuminance(bodyColor);
+export function isLightAvatarBodyColor(hex: string): boolean {
+  const luminance = relativeLuminance(hex);
   return luminance !== null && luminance >= 0.72;
 }
 
-function resolveAccessibleEyeColor(bodyColor: string, explicitEye: string | null): string {
-  if (explicitEye !== null && computeContrastRatio(bodyColor, explicitEye) >= MIN_EYE_CONTRAST_RATIO) {
-    return explicitEye;
-  }
-  return computeContrastEyeColor(bodyColor);
-}
-
-export function encodeNavigatorAvatar(shapeId: string, color: string, eyeColor?: string): string {
-  const normalizedShapeId = shapeId.trim();
-  const normalizedColor = normalizeHexColor(color) ?? color.trim().toLowerCase();
-  const autoEye = computeContrastEyeColor(normalizedColor);
-  if (typeof eyeColor === "string") {
-    const normalizedEye = normalizeHexColor(eyeColor);
-    const accessibleEye = resolveAccessibleEyeColor(normalizedColor, normalizedEye);
-    if (accessibleEye !== autoEye) {
-      return `bot:v1:${normalizedShapeId}:${normalizedColor}:${accessibleEye}`;
+export function encodeNavigatorAvatar(avatarId: string, color?: string | null): string {
+  const entry = getWinkfoldAvatarEntry(avatarId) ?? getDefaultWinkfoldEntry();
+  if (typeof color === "string") {
+    const trimmed = color.trim();
+    if (trimmed.toLowerCase() !== "auto") {
+      const normalizedColor = normalizeHexColor(trimmed);
+      if (normalizedColor) {
+        return `wf:v1:${entry.pack}:${entry.slug}:${normalizedColor}`;
+      }
     }
   }
-  return `bot:v1:${normalizedShapeId}:${normalizedColor}`;
+  return `wf:v1:${entry.pack}:${entry.slug}`;
 }
 
 function fnv1a32(input: string): number {
@@ -250,18 +373,23 @@ function fnv1a32(input: string): number {
   return hash >>> 0;
 }
 
-function getFallbackCatalogEntry(seed: string): OpenBotAvatarCatalogEntry {
-  if (seed === "leader-default") {
-    const catEntry = getOpenBotAvatarEntry("cat") ?? OPEN_BOT_AVATAR_CATALOG[0];
-    if (catEntry) return catEntry;
-  }
-  const count = OPEN_BOT_AVATAR_CATALOG.length;
-  const index = count > 0 ? fnv1a32(seed) % count : 0;
-  const picked = OPEN_BOT_AVATAR_CATALOG[index] ?? OPEN_BOT_AVATAR_CATALOG[0];
-  if (!picked) {
-    throw new Error("OPEN_BOT_AVATAR_CATALOG must contain at least one entry");
-  }
-  return picked;
+function buildResolvedAvatar(
+  entry: WinkfoldCompiledAvatar,
+  customColor: string | null,
+): ResolvedNavigatorAvatar {
+  const defaultColor = normalizeHexColor(entry.defaultBg) ?? entry.defaultBg.trim().toLowerCase();
+  const effectiveColor = customColor ?? defaultColor;
+  return {
+    kind: "winkfold",
+    avatarId: entry.id,
+    pack: entry.pack,
+    slug: entry.slug,
+    shapeId: entry.id,
+    color: effectiveColor,
+    customColor,
+    entry,
+    encoded: encodeNavigatorAvatar(entry.id, customColor),
+  };
 }
 
 export function parseNavigatorAvatar(
@@ -269,41 +397,34 @@ export function parseNavigatorAvatar(
   leaderId?: string,
 ): ResolvedNavigatorAvatar {
   const trimmedRaw = typeof rawAvatar === "string" ? rawAvatar.trim() : "";
-  const match = BOT_AVATAR_PATTERN.exec(trimmedRaw);
-  if (match) {
-    const rawShapeId = match[1];
-    const rawColor = match[2];
-    const rawEye = match[3];
-    if (rawShapeId && rawColor) {
-      const entry = getOpenBotAvatarEntry(rawShapeId);
-      const color = normalizeHexColor(rawColor);
-      if (entry && color) {
-        const explicitEye = rawEye ? normalizeHexColor(rawEye) : null;
-        const eyeColor = resolveAccessibleEyeColor(color, explicitEye);
-        return {
-          kind: "bot",
-          shapeId: entry.definition.id,
-          color,
-          eyeColor,
-          entry,
-          encoded: encodeNavigatorAvatar(entry.definition.id, color, eyeColor),
-        };
+  const wfMatch = WF_AVATAR_PATTERN.exec(trimmedRaw);
+  if (wfMatch) {
+    const rawPack = wfMatch[1];
+    const rawSlug = wfMatch[2];
+    const rawColor = wfMatch[3];
+    if (rawPack && rawSlug) {
+      const entry = getWinkfoldAvatarEntry(`${rawPack.toLowerCase()}/${rawSlug.toLowerCase()}`);
+      if (entry) {
+        const customColor = rawColor ? normalizeHexColor(rawColor) : null;
+        return buildResolvedAvatar(entry, customColor);
       }
     }
   }
+
   const trimmedLeaderId = typeof leaderId === "string" ? leaderId.trim() : "";
-  const seed = trimmedLeaderId || trimmedRaw || "leader-default";
-  const entry = getFallbackCatalogEntry(seed);
-  const color = normalizeHexColor(entry.defaultColor) ?? entry.defaultColor.trim().toLowerCase();
-  const eyeColor = computeContrastEyeColor(color);
-  return {
-    kind: "bot",
-    shapeId: entry.definition.id,
-    color,
-    eyeColor,
-    entry,
-    encoded: encodeNavigatorAvatar(entry.definition.id, color),
-  };
+  if (trimmedLeaderId === "leader-default" || (!trimmedRaw && !trimmedLeaderId)) {
+    return buildResolvedAvatar(getDefaultWinkfoldEntry(), null);
+  }
+
+  const seed = trimmedLeaderId || trimmedRaw;
+  const count = WINKFOLD_AVATAR_CATALOG.length;
+  const index = count > 0 ? fnv1a32(seed) % count : 0;
+  const entry = WINKFOLD_AVATAR_CATALOG[index] ?? getDefaultWinkfoldEntry();
+
+  const legacyMatch = LEGACY_BOT_AVATAR_PATTERN.exec(trimmedRaw);
+  const legacyColor = legacyMatch?.[2] ? normalizeHexColor(legacyMatch[2]) : null;
+  const preservedColor = legacyColor && entry.pack !== "profiles" ? legacyColor : null;
+  return buildResolvedAvatar(entry, preservedColor);
 }
 
 function clampRandomIndex(randomValue: number, length: number): number {
@@ -328,16 +449,17 @@ function fisherYatesShuffle(items: readonly string[], rng: () => number): string
 }
 
 export class NavigatorAvatarShuffleBag {
-  private readonly shapeIds: readonly string[];
+  private readonly avatarIds: readonly string[];
   private queue: string[] = [];
-  private lastShapeId: string | null = null;
+  private lastAvatarId: string | null = null;
+  private lastPack: WinkfoldAvatarPack | null = null;
 
-  constructor(shapeIds?: readonly string[]) {
+  constructor(avatarIds?: readonly string[]) {
     const source =
-      shapeIds && shapeIds.length > 0
-        ? shapeIds
-        : OPEN_BOT_AVATAR_CATALOG.map((entry) => entry.definition.id);
-    this.shapeIds = [...new Set(source)];
+      avatarIds && avatarIds.length > 0
+        ? avatarIds
+        : WINKFOLD_AVATAR_CATALOG.map((entry) => entry.id);
+    this.avatarIds = [...new Set(source)];
   }
 
   get remaining(): number {
@@ -346,56 +468,148 @@ export class NavigatorAvatarShuffleBag {
 
   reset(): void {
     this.queue = [];
-    this.lastShapeId = null;
+    this.lastAvatarId = null;
+    this.lastPack = null;
   }
 
-  private refill(avoidShapeId: string | undefined, rng: () => number): void {
-    const shuffled = fisherYatesShuffle(this.shapeIds, rng);
-    if (avoidShapeId && shuffled.length > 1 && shuffled[0] === avoidShapeId) {
-      const swapIndex = 1 + clampRandomIndex(rng(), shuffled.length - 1);
-      const first = shuffled[0];
-      const replacement = shuffled[swapIndex];
-      if (first !== undefined && replacement !== undefined) {
-        shuffled[0] = replacement;
-        shuffled[swapIndex] = first;
+  private refill(
+    avoidAvatarId: string | undefined,
+    avoidPack: WinkfoldAvatarPack | undefined,
+    rng: () => number,
+  ): void {
+    const shuffled = fisherYatesShuffle(this.avatarIds, rng);
+    if (shuffled.length > 1) {
+      const firstId = shuffled[0];
+      const firstPack = firstId ? getWinkfoldAvatarEntry(firstId)?.pack : undefined;
+      const needsIdSwap = avoidAvatarId !== undefined && firstId === avoidAvatarId;
+      const needsPackSwap = avoidPack !== undefined && firstPack === avoidPack;
+      if (needsIdSwap || needsPackSwap) {
+        const candidates: number[] = [];
+        for (let i = 1; i < shuffled.length; i += 1) {
+          const candidateId = shuffled[i];
+          if (!candidateId || candidateId === avoidAvatarId) continue;
+          if (avoidPack && getWinkfoldAvatarEntry(candidateId)?.pack === avoidPack) continue;
+          candidates.push(i);
+        }
+        if (candidates.length === 0 && needsIdSwap) {
+          for (let i = 1; i < shuffled.length; i += 1) {
+            if (shuffled[i] !== avoidAvatarId) {
+              candidates.push(i);
+            }
+          }
+        }
+        if (candidates.length > 0) {
+          const swapIndex = candidates[clampRandomIndex(rng(), candidates.length)];
+          if (swapIndex !== undefined && firstId !== undefined) {
+            const replacement = shuffled[swapIndex];
+            if (replacement !== undefined) {
+              shuffled[0] = replacement;
+              shuffled[swapIndex] = firstId;
+            }
+          }
+        }
       }
     }
     this.queue = shuffled;
   }
 
   next(options?: {
+    readonly currentAvatarId?: string | undefined;
     readonly currentShapeId?: string | undefined;
+    readonly currentPack?: WinkfoldAvatarPack | undefined;
+    readonly usedAvatarIds?: readonly string[] | undefined;
     readonly usedShapeIds?: readonly string[] | undefined;
+    readonly pack?: WinkfoldAvatarPack | undefined;
     readonly random?: (() => number) | undefined;
   }): string {
     const rng = options?.random ?? Math.random;
-    const avoidShapeId = options?.currentShapeId ?? this.lastShapeId ?? undefined;
-    const usedSet = new Set(options?.usedShapeIds ?? []);
+    const avoidId = options?.currentAvatarId ?? options?.currentShapeId ?? this.lastAvatarId ?? undefined;
+    const pinnedPack = options?.pack;
+    const avoidPack = pinnedPack
+      ? undefined
+      : (options?.currentPack ??
+        (avoidId ? getWinkfoldAvatarEntry(avoidId)?.pack : undefined) ??
+        this.lastPack ??
+        undefined);
+    const usedSet = new Set<string>([
+      ...(options?.usedAvatarIds ?? []),
+      ...(options?.usedShapeIds ?? []),
+    ]);
+
+    const matchesPack = (id: string) =>
+      !pinnedPack || getWinkfoldAvatarEntry(id)?.pack === pinnedPack;
 
     if (this.queue.length === 0) {
-      this.refill(avoidShapeId, rng);
+      this.refill(avoidId, avoidPack, rng);
     }
 
-    let pickedIndex = -1;
-
-    if (usedSet.size > 0) {
-      pickedIndex = this.queue.findIndex((id) => id !== avoidShapeId && !usedSet.has(id));
-      if (pickedIndex === -1) {
-        const hasUnusedAlternative = this.shapeIds.some(
-          (id) => id !== avoidShapeId && !usedSet.has(id),
+    const findBestInQueue = (): number => {
+      if (usedSet.size > 0) {
+        if (avoidPack) {
+          const idx = this.queue.findIndex(
+            (id) =>
+              matchesPack(id) &&
+              id !== avoidId &&
+              !usedSet.has(id) &&
+              getWinkfoldAvatarEntry(id)?.pack !== avoidPack,
+          );
+          if (idx !== -1) return idx;
+        }
+        const unusedIdx = this.queue.findIndex(
+          (id) => matchesPack(id) && id !== avoidId && !usedSet.has(id),
         );
-        if (hasUnusedAlternative) {
-          this.refill(avoidShapeId, rng);
-          pickedIndex = this.queue.findIndex((id) => id !== avoidShapeId && !usedSet.has(id));
+        if (unusedIdx !== -1) return unusedIdx;
+      }
+      return -1;
+    };
+
+    let pickedIndex = findBestInQueue();
+
+    if (pickedIndex === -1 && usedSet.size > 0) {
+      const hasUnusedInPool = this.avatarIds.some(
+        (id) => matchesPack(id) && id !== avoidId && !usedSet.has(id),
+      );
+      if (hasUnusedInPool) {
+        this.refill(avoidId, avoidPack, rng);
+        pickedIndex = findBestInQueue();
+      }
+    }
+
+    if (pickedIndex === -1 && avoidPack) {
+      pickedIndex = this.queue.findIndex(
+        (id) =>
+          matchesPack(id) &&
+          id !== avoidId &&
+          getWinkfoldAvatarEntry(id)?.pack !== avoidPack,
+      );
+    }
+
+    if (pickedIndex === -1) {
+      pickedIndex = this.queue.findIndex((id) => matchesPack(id) && id !== avoidId);
+      if (pickedIndex === -1) {
+        const hasDifferentInPool = this.avatarIds.some((id) => matchesPack(id) && id !== avoidId);
+        if (hasDifferentInPool) {
+          this.refill(avoidId, avoidPack, rng);
+          if (avoidPack) {
+            pickedIndex = this.queue.findIndex(
+              (id) =>
+                matchesPack(id) &&
+                id !== avoidId &&
+                getWinkfoldAvatarEntry(id)?.pack !== avoidPack,
+            );
+          }
+          if (pickedIndex === -1) {
+            pickedIndex = this.queue.findIndex((id) => matchesPack(id) && id !== avoidId);
+          }
         }
       }
     }
 
-    if (pickedIndex === -1) {
-      pickedIndex = this.queue.findIndex((id) => id !== avoidShapeId);
-      if (pickedIndex === -1 && this.shapeIds.length > 1) {
-        this.refill(avoidShapeId, rng);
-        pickedIndex = this.queue.findIndex((id) => id !== avoidShapeId);
+    if (pickedIndex === -1 && pinnedPack) {
+      pickedIndex = this.queue.findIndex(matchesPack);
+      if (pickedIndex === -1 && this.avatarIds.some(matchesPack)) {
+        this.refill(avoidId, avoidPack, rng);
+        pickedIndex = this.queue.findIndex(matchesPack);
       }
     }
 
@@ -404,119 +618,95 @@ export class NavigatorAvatarShuffleBag {
     }
 
     const [picked] = this.queue.splice(pickedIndex, 1);
-    const resolved = picked ?? this.shapeIds[0] ?? "cat";
-    this.lastShapeId = resolved;
+    const resolved = picked ?? this.avatarIds[0] ?? DEFAULT_WINKFOLD_AVATAR_ID;
+    this.lastAvatarId = resolved;
+    this.lastPack = getWinkfoldAvatarEntry(resolved)?.pack ?? null;
     return resolved;
   }
 }
 
 let defaultShuffleBag: NavigatorAvatarShuffleBag | null = null;
+const defaultPackShuffleBags = new Map<WinkfoldAvatarPack, NavigatorAvatarShuffleBag>();
 
-function getDefaultShuffleBag(): NavigatorAvatarShuffleBag {
+function getDefaultShuffleBag(pack?: WinkfoldAvatarPack): NavigatorAvatarShuffleBag {
+  if (pack) {
+    let bag = defaultPackShuffleBags.get(pack);
+    if (!bag) {
+      bag = new NavigatorAvatarShuffleBag(getWinkfoldPackAvatars(pack).map((entry) => entry.id));
+      defaultPackShuffleBags.set(pack, bag);
+    }
+    return bag;
+  }
   if (!defaultShuffleBag) {
     defaultShuffleBag = new NavigatorAvatarShuffleBag();
   }
   return defaultShuffleBag;
 }
 
-function isVibrantHexColor(hex: string): boolean {
-  const rgb = parseHexRgb(hex);
-  if (!rgb) return false;
-  const r = rgb[0] / 255;
-  const g = rgb[1] / 255;
-  const b = rgb[2] / 255;
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  const chroma = max - min;
-  const lightness = (max + min) / 2;
-  return chroma >= 0.16 && lightness >= 0.14 && lightness <= 0.92;
-}
-
-function getNormalizedPalette(): readonly string[] {
-  const seen = new Set<string>();
-  const colors: string[] = [];
-  for (const swatch of OPEN_BOT_AVATAR_PALETTE) {
-    const normalized = normalizeHexColor(swatch);
-    if (normalized && !seen.has(normalized)) {
-      seen.add(normalized);
-      colors.push(normalized);
-    }
-  }
-  return colors;
-}
-
-function pickPaletteColor(
-  shapeId: string,
-  currentShapeId: string | undefined,
-  currentColor: string | undefined,
-  rng: () => number,
-): string {
-  const palette = getNormalizedPalette();
-  const vibrant = palette.filter(isVibrantHexColor);
-  const preferredPool = vibrant.length > 0 ? vibrant : palette;
-  const normalizedCurrent =
-    typeof currentColor === "string" ? normalizeHexColor(currentColor) : null;
-  const sameShape = currentShapeId !== undefined && shapeId === currentShapeId;
-
-  const entry = getOpenBotAvatarEntry(shapeId);
-  const defaultColor = entry ? normalizeHexColor(entry.defaultColor) : null;
-  const defaultIsPreferred =
-    defaultColor !== null &&
-    preferredPool.includes(defaultColor) &&
-    !(sameShape && defaultColor === normalizedCurrent) &&
-    defaultColor !== normalizedCurrent;
-
-  if (defaultIsPreferred && rng() < 0.45) {
-    return defaultColor;
-  }
-
-  const withoutCurrent =
-    normalizedCurrent !== null
-      ? preferredPool.filter((color) => color !== normalizedCurrent)
-      : preferredPool;
-
-  const fallbackWithoutCurrent =
-    normalizedCurrent !== null
-      ? palette.filter((color) => color !== normalizedCurrent)
-      : palette;
-
-  const pool =
-    withoutCurrent.length > 0
-      ? withoutCurrent
-      : fallbackWithoutCurrent.length > 0
-        ? fallbackWithoutCurrent
-        : palette;
-
-  const picked = pool[clampRandomIndex(rng(), pool.length)];
-  if (picked) return picked;
-  return defaultColor ?? "#3b82f6";
-}
-
 export function pickRandomNavigatorAvatar(
   options?: NavigatorAvatarShuffleOptions,
 ): RandomNavigatorAvatarPick {
   const rng = options?.random ?? Math.random;
-  const bag = options?.bag ?? getDefaultShuffleBag();
-  const nextOptions: {
-    currentShapeId?: string;
-    usedShapeIds?: readonly string[];
-    random: () => number;
-  } = { random: rng };
-  if (options?.currentShapeId !== undefined) {
-    nextOptions.currentShapeId = options.currentShapeId;
-  }
-  if (options?.usedShapeIds !== undefined) {
-    nextOptions.usedShapeIds = options.usedShapeIds;
-  }
-  const shapeId = bag.next(nextOptions);
-  const color = pickPaletteColor(shapeId, options?.currentShapeId, options?.currentColor, rng);
-  const eyeColor = computeContrastEyeColor(color);
+  const bag = options?.bag ?? getDefaultShuffleBag(options?.pack);
+  const avatarId = bag.next({
+    currentAvatarId: options?.currentAvatarId,
+    currentShapeId: options?.currentShapeId,
+    currentPack: options?.currentPack,
+    usedAvatarIds: options?.usedAvatarIds,
+    usedShapeIds: options?.usedShapeIds,
+    pack: options?.pack,
+    random: rng,
+  });
+  const entry = getWinkfoldAvatarEntry(avatarId) ?? getDefaultWinkfoldEntry();
+  const color = normalizeHexColor(entry.defaultBg) ?? entry.defaultBg.trim().toLowerCase();
   return {
-    shapeId,
+    avatarId: entry.id,
+    shapeId: entry.id,
+    pack: entry.pack,
+    slug: entry.slug,
     color,
-    eyeColor,
-    encoded: encodeNavigatorAvatar(shapeId, color),
+    customColor: null,
+    encoded: encodeNavigatorAvatar(entry.id),
   };
+}
+
+export function pickRandomNavigatorName(options: {
+  readonly lang: NavigatorLang;
+  readonly existingNames?: readonly string[] | undefined;
+  readonly currentName?: string | undefined;
+  readonly random?: (() => number) | undefined;
+}): string {
+  const pool = options.lang === "en" ? NAVIGATOR_NICKNAMES_EN : NAVIGATOR_NICKNAMES_ZH;
+  const rng = options.random ?? Math.random;
+  const taken = new Set<string>();
+  for (const name of options.existingNames ?? []) {
+    const normalized = name.trim().toLowerCase();
+    if (normalized) {
+      taken.add(normalized);
+    }
+  }
+  const currentNorm = (options.currentName ?? "").trim().toLowerCase();
+
+  const available = pool.filter(
+    (candidate) =>
+      !taken.has(candidate.toLowerCase()) && candidate.toLowerCase() !== currentNorm,
+  );
+  if (available.length > 0) {
+    return available[clampRandomIndex(rng(), available.length)] ?? pool[0];
+  }
+
+  const startOffset = clampRandomIndex(rng(), pool.length);
+  for (let suffix = 2; suffix < 10000; suffix += 1) {
+    for (let i = 0; i < pool.length; i += 1) {
+      const base = pool[(startOffset + i) % pool.length] ?? pool[0];
+      const candidate = `${base}${suffix}`;
+      const normalized = candidate.toLowerCase();
+      if (!taken.has(normalized) && normalized !== currentNorm) {
+        return candidate;
+      }
+    }
+  }
+  return `${pool[0]}${Date.now()}`;
 }
 
 function isRemoteImChannel(value: unknown): value is RemoteImChannel {
