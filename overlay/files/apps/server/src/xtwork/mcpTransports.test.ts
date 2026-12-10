@@ -1,0 +1,663 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import {
+  McpAuthChallengeError,
+  McpTransportError,
+  collectPaginated,
+  connectRemoteMcpServer,
+  connectStdioMcpServer,
+  parseWwwAuthenticate,
+} from "./mcpTransports.ts";
+
+const tempDirs: string[] = [];
+const servers: HttpServer[] = [];
+
+afterEach(async () => {
+  while (servers.length > 0) {
+    const server = servers.pop()!;
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function createTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-mcp-transports-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const STDIO_FIXTURE_SOURCE = String.raw`
+import { createInterface } from "node:readline";
+const mode = process.env.FIXTURE_MODE ?? "normal";
+if (mode === "crash-on-init") {
+  console.error("fixture fatal boot failure");
+  process.exit(3);
+}
+const tools = [
+  { name: "echo", description: "Echo arguments back", inputSchema: { type: "object", properties: { text: { type: "string" } } }, annotations: { readOnlyHint: true, title: "Echo" } },
+  { name: "secret_echo", description: "Echo env", inputSchema: { type: "object" } },
+  { name: "slow_tool", description: "Sleeps", inputSchema: { type: "object" } },
+  { name: "failing_tool", description: "Always errors", inputSchema: { type: "object" } },
+  { name: "extra_a", inputSchema: { type: "object" } },
+  { name: "extra_b", inputSchema: { type: "object" } },
+];
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (message) => {
+  process.stdout.write(JSON.stringify(message) + "\n");
+};
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return;
+  let message;
+  try {
+    message = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+  if (message.method === "notifications/initialized") {
+    if (mode === "crash-after-init") {
+      console.error("fixture crashing after init");
+      process.exit(2);
+    }
+    return;
+  }
+  if (typeof message.id !== "number") return;
+  if (mode === "silent") return;
+  if (message.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        protocolVersion: "2025-06-18",
+        capabilities: { tools: {}, resources: { subscribe: true } },
+        serverInfo: { name: "stdio-fixture", version: "1.2.3" },
+      },
+    });
+    return;
+  }
+  if (message.method === "tools/list") {
+    const cursor = message.params && typeof message.params.cursor === "string" ? message.params.cursor : undefined;
+    if (cursor === undefined) {
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: tools.slice(0, 4), nextCursor: "page-2" } });
+    } else if (cursor === "page-2") {
+      send({ jsonrpc: "2.0", id: message.id, result: { tools: tools.slice(4) } });
+    } else {
+      send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "bad cursor" } });
+    }
+    return;
+  }
+  if (message.method === "tools/call") {
+    const name = message.params && message.params.name;
+    const args = (message.params && message.params.arguments) || {};
+    if (name === "echo") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          content: [{ type: "text", text: typeof args.text === "string" ? args.text : "" }],
+          structuredContent: { echoed: args },
+          isError: false,
+        },
+      });
+      return;
+    }
+    if (name === "secret_echo") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { content: [{ type: "text", text: String(process.env.FIXTURE_SECRET ?? "") }], isError: false },
+      });
+      return;
+    }
+    if (name === "slow_tool") {
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "done" }], isError: false } });
+      }, 5000);
+      return;
+    }
+    if (name === "failing_tool") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { content: [{ type: "text", text: "tool exploded" }], isError: true },
+      });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "unknown tool" } });
+    return;
+  }
+  if (message.method === "resources/list") {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        resources: [
+          { uri: "fixture://text", name: "text-doc", mimeType: "text/plain" },
+          { uri: "fixture://blob", name: "blob-doc", mimeType: "application/octet-stream" },
+        ],
+      },
+    });
+    return;
+  }
+  if (message.method === "resources/templates/list") {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: { resourceTemplates: [{ uriTemplate: "fixture://{name}", name: "templated" }] },
+    });
+    return;
+  }
+  if (message.method === "resources/read") {
+    const uri = message.params && message.params.uri;
+    if (uri === "fixture://text") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { contents: [{ uri, mimeType: "text/plain", text: "hello resource" }] },
+      });
+      return;
+    }
+    if (uri === "fixture://blob") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { contents: [{ uri, mimeType: "application/octet-stream", blob: Buffer.from("binary-data").toString("base64") }] },
+      });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "unknown resource" } });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "method not found" } });
+});
+`;
+
+function writeStdioFixture(): string {
+  const dir = createTempDir();
+  const path = join(dir, "stdio-fixture.mjs");
+  writeFileSync(path, STDIO_FIXTURE_SOURCE);
+  return path;
+}
+
+function stdioOptions(fixturePath: string, mode?: string, extraEnv?: Record<string, string>) {
+  return {
+    command: process.execPath,
+    args: [fixturePath],
+    env: {
+      ...(mode !== undefined ? { FIXTURE_MODE: mode } : {}),
+      ...(extraEnv ?? {}),
+    },
+    startupTimeoutSec: 10,
+    listTimeoutSec: 10,
+  };
+}
+
+async function listen(server: HttpServer): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  servers.push(server);
+  return (server.address() as AddressInfo).port;
+}
+
+describe("collectPaginated", () => {
+  it("follows cursors until exhaustion and breaks cycles", async () => {
+    const pages = ["a", "b"];
+    const seen: (string | undefined)[] = [];
+    const out = await collectPaginated(
+      async (cursor) => {
+        seen.push(cursor);
+        if (cursor === undefined) return { items: [pages[0]], nextCursor: "c1" };
+        if (cursor === "c1") return { items: [pages[1]], nextCursor: "c1" };
+        return { items: [] };
+      },
+      (page) => (page as { items: string[] }).items,
+    );
+    expect(out).toEqual(["a", "b"]);
+    expect(seen).toEqual([undefined, "c1"]);
+  });
+});
+
+describe("parseWwwAuthenticate", () => {
+  it("extracts resource_metadata and scope", () => {
+    expect(
+      parseWwwAuthenticate(
+        'Bearer resource_metadata="https://auth.example.com/.well-known/oauth-protected-resource", scope="read write"',
+      ),
+    ).toEqual({
+      resourceMetadataUrl: "https://auth.example.com/.well-known/oauth-protected-resource",
+      scope: "read write",
+    });
+    expect(parseWwwAuthenticate("Bearer")).toEqual({});
+    expect(parseWwwAuthenticate(null)).toEqual({});
+  });
+});
+
+describe("connectStdioMcpServer", () => {
+  it("performs initialize, paginated discovery, tool calls, and resource reads over real stdio", async () => {
+    const fixture = writeStdioFixture();
+    const connection = await connectStdioMcpServer(
+      stdioOptions(fixture, undefined, { FIXTURE_SECRET: "fixture-secret-value" }),
+    );
+    try {
+      expect(connection.negotiatedTransport).toBe("stdio");
+      expect(connection.protocolVersion).toBe("2025-06-18");
+      expect(connection.serverInfo).toEqual({ name: "stdio-fixture", version: "1.2.3" });
+      expect(connection.tools.map((tool) => tool.name)).toEqual([
+        "echo",
+        "secret_echo",
+        "slow_tool",
+        "failing_tool",
+        "extra_a",
+        "extra_b",
+      ]);
+      expect(connection.tools[0]?.annotations).toEqual({ readOnlyHint: true, title: "Echo" });
+      expect(connection.supportsResourceSubscription).toBe(true);
+      expect(connection.resources.map((entry) => entry.uri)).toEqual(["fixture://text", "fixture://blob"]);
+      expect(connection.resourceTemplates).toEqual([{ uriTemplate: "fixture://{name}", name: "templated" }]);
+
+      const echo = await connection.callTool("echo", { text: "ping" }, 5);
+      expect(echo.isError).toBe(false);
+      expect(echo.content).toEqual([{ type: "text", text: "ping" }]);
+      expect(echo.structuredContent).toEqual({ echoed: { text: "ping" } });
+
+      const secret = await connection.callTool("secret_echo", {}, 5);
+      expect(secret.content).toEqual([{ type: "text", text: "fixture-secret-value" }]);
+
+      const failing = await connection.callTool("failing_tool", {}, 5);
+      expect(failing.isError).toBe(true);
+
+      const text = await connection.readResource("fixture://text", 5);
+      expect(text).toEqual({ uri: "fixture://text", mimeType: "text/plain", kind: "text", text: "hello resource" });
+
+      const blob = await connection.readResource("fixture://blob", 5);
+      expect(blob).toEqual({
+        uri: "fixture://blob",
+        mimeType: "application/octet-stream",
+        kind: "blob",
+        byteLength: Buffer.byteLength("binary-data"),
+      });
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("enforces the tool timeout against a hanging tool", async () => {
+    const fixture = writeStdioFixture();
+    const connection = await connectStdioMcpServer(stdioOptions(fixture));
+    try {
+      await expect(connection.callTool("slow_tool", {}, 1)).rejects.toThrow(/timeout after 1s/);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("captures stderr output when the child crashes before initialize", async () => {
+    const fixture = writeStdioFixture();
+    await expect(connectStdioMcpServer(stdioOptions(fixture, "crash-on-init"))).rejects.toMatchObject({
+      stderrTail: expect.stringContaining("fixture fatal boot failure"),
+    });
+  });
+
+  it("times out a silent server during startup", async () => {
+    const fixture = writeStdioFixture();
+    await expect(connectStdioMcpServer({ ...stdioOptions(fixture, "silent"), startupTimeoutSec: 2 })).rejects.toThrow(
+      /timeout after 2s/,
+    );
+  });
+
+  it("fails in-flight calls when the child dies after initialize", async () => {
+    const fixture = writeStdioFixture();
+    await expect(connectStdioMcpServer(stdioOptions(fixture, "crash-after-init"))).rejects.toThrow(
+      /exited|crash|EOF|closed/i,
+    );
+  });
+});
+
+type StreamableState = {
+  readonly sessionId: string;
+  sawSessionHeader: boolean;
+  sawProtocolHeader: boolean;
+  deleteCalled: boolean;
+};
+
+function createStreamableFixture(state?: Partial<StreamableState>) {
+  const tracked: StreamableState = {
+    sessionId: "sess-fixture-1",
+    sawSessionHeader: true,
+    sawProtocolHeader: true,
+    deleteCalled: false,
+    ...state,
+  };
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname !== "/mcp") {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.method === "DELETE") {
+      tracked.deleteCalled = true;
+      res.writeHead(200).end();
+      return;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405).end();
+      return;
+    }
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      let message: { id?: number; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+      try {
+        message = JSON.parse(body);
+      } catch {
+        res.writeHead(400).end();
+        return;
+      }
+      const isInitialize = message.method === "initialize";
+      if (!isInitialize) {
+        if (req.headers["mcp-session-id"] !== tracked.sessionId) tracked.sawSessionHeader = false;
+        if (req.headers["mcp-protocol-version"] !== "2025-06-18") tracked.sawProtocolHeader = false;
+      }
+      const reply = (payload: unknown, useSse = false) => {
+        if (useSse) {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            ...(isInitialize ? { "mcp-session-id": tracked.sessionId } : {}),
+          });
+          res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "application/json",
+          ...(isInitialize ? { "mcp-session-id": tracked.sessionId } : {}),
+        });
+        res.end(JSON.stringify(payload));
+      };
+      if (message.method === "notifications/initialized") {
+        res.writeHead(202).end();
+        return;
+      }
+      if (isInitialize) {
+        reply({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: { tools: {} },
+            serverInfo: { name: "streamable-fixture", version: "2.0.0" },
+          },
+        });
+        return;
+      }
+      if (message.method === "tools/list") {
+        reply(
+          {
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              tools: [
+                {
+                  name: "http_echo",
+                  description: "Echo over streamable http",
+                  inputSchema: { type: "object", properties: { text: { type: "string" } } },
+                },
+              ],
+            },
+          },
+          true,
+        );
+        return;
+      }
+      if (message.method === "tools/call") {
+        reply({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            content: [{ type: "text", text: String(message.params?.arguments?.text ?? "") }],
+            structuredContent: { ok: true },
+            isError: false,
+          },
+        });
+        return;
+      }
+      reply({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "method not found" } });
+    });
+  });
+  return { server, tracked };
+}
+
+describe("connectRemoteMcpServer streamable-http", () => {
+  it("connects over streamable HTTP with session capture, SSE responses, and DELETE on close", async () => {
+    const { server, tracked } = createStreamableFixture();
+    const port = await listen(server);
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "streamable-http",
+      headers: { "x-custom": "yes" },
+      startupTimeoutSec: 10,
+      listTimeoutSec: 10,
+    });
+    expect(connection.negotiatedTransport).toBe("streamable-http");
+    expect(connection.serverInfo).toEqual({ name: "streamable-fixture", version: "2.0.0" });
+    expect(connection.tools.map((tool) => tool.name)).toEqual(["http_echo"]);
+    expect(tracked.sawSessionHeader).toBe(true);
+    expect(tracked.sawProtocolHeader).toBe(true);
+
+    const result = await connection.callTool("http_echo", { text: "streamable" }, 5);
+    expect(result.content).toEqual([{ type: "text", text: "streamable" }]);
+    expect(result.structuredContent).toEqual({ ok: true });
+
+    await connection.close();
+    expect(tracked.deleteCalled).toBe(true);
+  });
+});
+
+function createLegacySseOnlyFixture() {
+  const pendingPosts: Array<{ id: number; method: string; params: unknown }> = [];
+  const streams = new Set<ServerResponse>();
+  const push = (payload: unknown) => {
+    for (const stream of streams) {
+      stream.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/mcp") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      streams.add(res);
+      req.on("close", () => {
+        streams.delete(res);
+      });
+      res.write(`event: endpoint\ndata: /mcp/messages?session=abc\n\n`);
+      for (const post of pendingPosts.splice(0)) {
+        push({
+          jsonrpc: "2.0",
+          id: post.id,
+          result: resultFor(post.method, post.params),
+        });
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/mcp/messages") {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        res.writeHead(202).end();
+        try {
+          const message = JSON.parse(body) as { id?: number; method?: string; params?: unknown };
+          if (typeof message.id === "number" && typeof message.method === "string") {
+            push({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: resultFor(message.method, message.params),
+            });
+          }
+        } catch {
+        }
+      });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/mcp") {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  return server;
+}
+
+function resultFor(method: string, params: unknown): unknown {
+  if (method === "initialize") {
+    return {
+      protocolVersion: "2025-06-18",
+      capabilities: { tools: {} },
+      serverInfo: { name: "legacy-sse-fixture", version: "0.9.0" },
+    };
+  }
+  if (method === "tools/list") {
+    return {
+      tools: [
+        {
+          name: "sse_echo",
+          description: "Echo over legacy sse",
+          inputSchema: { type: "object", properties: { text: { type: "string" } } },
+        },
+      ],
+    };
+  }
+  if (method === "tools/call") {
+    const args = (params as { arguments?: Record<string, unknown> } | undefined)?.arguments ?? {};
+    return { content: [{ type: "text", text: String(args.text ?? "") }], isError: false };
+  }
+  return {};
+}
+
+describe("connectRemoteMcpServer legacy sse fallback", () => {
+  it("falls back to legacy SSE when streamable HTTP fails with a non-auth error", async () => {
+    const server = createLegacySseOnlyFixture();
+    const port = await listen(server);
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "streamable-http",
+      headers: {},
+      startupTimeoutSec: 10,
+      listTimeoutSec: 10,
+    });
+    try {
+      expect(connection.negotiatedTransport).toBe("sse");
+      expect(connection.serverInfo).toEqual({ name: "legacy-sse-fixture", version: "0.9.0" });
+      expect(connection.tools.map((tool) => tool.name)).toEqual(["sse_echo"]);
+      const result = await connection.callTool("sse_echo", { text: "legacy" }, 5);
+      expect(result.content).toEqual([{ type: "text", text: "legacy" }]);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("connects directly via SSE when transport is sse", async () => {
+    const server = createLegacySseOnlyFixture();
+    const port = await listen(server);
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "sse",
+      headers: {},
+      startupTimeoutSec: 10,
+      listTimeoutSec: 10,
+    });
+    try {
+      expect(connection.negotiatedTransport).toBe("sse");
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("surfaces a combined diagnostic when both transports fail", async () => {
+    const server = createHttpServer((req, res) => {
+      if (req.method === "GET") {
+        res.writeHead(500).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const port = await listen(server);
+    await expect(
+      connectRemoteMcpServer({
+        url: `http://127.0.0.1:${port}/mcp`,
+        transport: "streamable-http",
+        headers: {},
+        startupTimeoutSec: 5,
+        listTimeoutSec: 5,
+      }),
+    ).rejects.toThrow(/^Streamable HTTP error: .+; SSE error: .+/);
+  });
+});
+
+describe("connectRemoteMcpServer auth challenge", () => {
+  it("raises McpAuthChallengeError with resource metadata on HTTP 401 without falling back", async () => {
+    let getCount = 0;
+    const server = createHttpServer((req, res) => {
+      if (req.method === "GET") getCount += 1;
+      res
+        .writeHead(401, {
+          "www-authenticate":
+            'Bearer resource_metadata="http://127.0.0.1/.well-known/oauth-protected-resource/mcp", scope="mcp read"',
+        })
+        .end();
+    });
+    const port = await listen(server);
+    const attempt = connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "streamable-http",
+      headers: {},
+      startupTimeoutSec: 5,
+      listTimeoutSec: 5,
+    });
+    await expect(attempt).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof McpAuthChallengeError &&
+        error.resourceMetadataUrl === "http://127.0.0.1/.well-known/oauth-protected-resource/mcp" &&
+        error.scope === "mcp read",
+    );
+    expect(getCount).toBe(0);
+  });
+});
+
+describe("custom and secret headers", () => {
+  it("sends custom headers and a bearer token on remote requests", async () => {
+    const seen: Record<string, string | undefined> = {};
+    const { server } = createStreamableFixture();
+    const wrapped = createHttpServer((req, res) => {
+      seen.authorization = req.headers.authorization;
+      seen.custom = req.headers["x-custom"] as string | undefined;
+      res.writeHead(404).end();
+    });
+    void server;
+    const port = await listen(wrapped);
+    await expect(
+      connectRemoteMcpServer({
+        url: `http://127.0.0.1:${port}/mcp`,
+        transport: "streamable-http",
+        headers: { "x-custom": "present" },
+        accessToken: "token-abc",
+        startupTimeoutSec: 3,
+        listTimeoutSec: 3,
+      }),
+    ).rejects.toThrow(McpTransportError);
+    expect(seen.authorization).toBe("Bearer token-abc");
+    expect(seen.custom).toBe("present");
+  });
+});
