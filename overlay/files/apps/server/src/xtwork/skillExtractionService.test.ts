@@ -1,0 +1,456 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import { DEFAULT_SERVER_SETTINGS, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import * as ServerSettings from "../serverSettings.ts";
+import { PI_INSTANCE_ID } from "./bundledPiSettings.ts";
+import {
+  SkillExtractionError,
+  buildAnalysisPrompt,
+  buildAuthorPrompt,
+  buildSkillExtractionTranscript,
+  makeSkillExtractionService,
+  normalizeGeneratedSkillMarkdown,
+  parseAnalysisResponse,
+  type ExtractionTranscriptMessage,
+  type ExtractionTranscriptToolCall,
+  type SkillExtractionModelRunner,
+} from "./skillExtractionService.ts";
+import { makeSkillsService } from "./skillsService.ts";
+
+function makeToolCalls(count: number, runId = "run-1"): ExtractionTranscriptToolCall[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    name: idx % 2 === 0 ? "bash" : "edit_file",
+    summary: `step-${idx + 1}`,
+    runId,
+  }));
+}
+
+function makeMessages(count: number, runId = "run-1"): ExtractionTranscriptMessage[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    role: idx % 2 === 0 ? "user" : "assistant",
+    text: `Message ${idx + 1}: ${"x".repeat(40)}`,
+    runId,
+  }));
+}
+
+it.layer(NodeServices.layer)("skillExtractionService", (it) => {
+  it.effect("truncates earlier messages, preserves last 8 messages, caps at 18k chars, and parses JSON & SKILL.md fences", () =>
+    Effect.sync(() => {
+      const earlier: ExtractionTranscriptMessage[] = Array.from({ length: 12 }, (_, idx) => ({
+        role: idx % 2 === 0 ? "user" : "assistant",
+        text: `earlier-${idx}-${"A".repeat(450)}`,
+        runId: `run-old-${idx}`,
+      }));
+      const recent: ExtractionTranscriptMessage[] = Array.from({ length: 8 }, (_, idx) => ({
+        role: idx % 2 === 0 ? "user" : "assistant",
+        text: `recent-${idx}-${"B".repeat(2_600)}`,
+        runId: `run-new-${idx}`,
+      }));
+      const transcript = buildSkillExtractionTranscript(
+        [...earlier, ...recent],
+        [
+          { name: "bash", summary: "old cmd", runId: "run-old-0" },
+          { name: "file_search", summary: "src/**/*.ts", runId: "run-new-0" },
+        ],
+      );
+      expect(transcript).toContain("[Tool: bash]");
+      expect(transcript).toContain("**Tool:** file_search — src/**/*.ts");
+      expect(transcript.length).toBeLessThanOrEqual(18_000);
+      expect(transcript.endsWith("...(truncated)")).toBe(true);
+
+      const prompt = buildAnalysisPrompt({
+        transcript: "short",
+        totalToolCalls: 6,
+        existingSkills: [
+          {
+            id: "personal:deploy",
+            name: "deploy",
+            description: "Deploy app",
+            source: "personal",
+          },
+        ],
+      });
+      expect(prompt.userPrompt).toContain("Total tool calls in thread: 6");
+      expect(prompt.userPrompt).toContain("personal:deploy");
+
+      const parsed = parseAnalysisResponse(
+        'Here is my result:\n```json\n{"worthy":true,"skillName":"Release Check","skillDescription":"Run release checks","reasoning":"Reusable 5-step flow","existingSkillToUpdate":null}\n```',
+      );
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.analysis.skillName).toBe("release-check");
+        expect(parsed.analysis.worthy).toBe(true);
+      }
+
+      const authorPrompt = buildAuthorPrompt({
+        transcript: "short",
+        analysis: {
+          worthy: true,
+          skillName: "release-check",
+          skillDescription: "Run release checks",
+          reasoning: "Reusable",
+          existingSkillToUpdate: null,
+        },
+        existingSkillContent: "---\nname: release-check\ndescription: Old\n---\nOld body",
+      });
+      expect(authorPrompt.userPrompt).toContain("<existing_skill>");
+
+      const normalized = normalizeGeneratedSkillMarkdown(
+        "```markdown\n---\nname: release-check\ndescription: Run release checks\n---\n\n1. Run tests.\n```",
+      );
+      expect(normalized.ok).toBe(true);
+      if (normalized.ok) {
+        expect(normalized.parsed.name).toBe("release-check");
+        expect(normalized.markdown.startsWith("---\n")).toBe(true);
+      }
+    }),
+  );
+
+  it.effect("enforces doubling cadence, skips protected threads, supports pending suggestions, and enforces Copy-on-Write autoSave", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-extract-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const externalDir = join(homeDir, ".codebuddy", "skills", "deploy-check");
+        const externalOriginal =
+          "---\nname: deploy-check\ndescription: External deploy check\n---\n\nOriginal external steps.\n";
+        mkdirSync(externalDir, { recursive: true });
+        writeFileSync(join(externalDir, "SKILL.md"), externalOriginal, "utf8");
+
+        const skills = yield* makeSkillsService({ baseDir, homeDir });
+        let toolCount = 4;
+        let modelCalls = 0;
+
+        const runner: SkillExtractionModelRunner = ({ systemPrompt }) =>
+          Effect.sync(() => {
+            modelCalls += 1;
+            if (systemPrompt.includes("selective skill analyst")) {
+              if (toolCount === 5) {
+                return JSON.stringify({
+                  worthy: true,
+                  skillName: "ci-triage",
+                  skillDescription: "Diagnose flaky CI builds",
+                  reasoning: "Multi-step diagnostic workflow",
+                  existingSkillToUpdate: null,
+                });
+              }
+              return JSON.stringify({
+                worthy: true,
+                skillName: "deploy-check",
+                skillDescription: "Improved deploy check with smoke test",
+                reasoning: "Added smoke check",
+                existingSkillToUpdate: "deploy-check",
+              });
+            }
+            if (toolCount === 5) {
+              return "---\nname: ci-triage\ndescription: Diagnose flaky CI builds\n---\n\n1. Inspect logs.\n";
+            }
+            return "---\nname: deploy-check\ndescription: Improved deploy check with smoke test\n---\n\n1. Run smoke check.\n";
+          });
+
+        const extraction = yield* makeSkillExtractionService({
+          skills,
+          modelRunner: runner,
+          startWatcher: false,
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(4),
+              toolCalls: makeToolCalls(toolCount),
+              totalToolCalls: toolCount,
+            }),
+        });
+
+        const protectedRes = yield* extraction.evaluateCompletedRun({
+          threadId: "xtwork-im-feishu-1",
+          runId: "run-im",
+        });
+        expect(protectedRes).toEqual({ status: "skipped", reason: "protected_thread" });
+
+        const belowThreshold = yield* extraction.evaluateCompletedRun({
+          threadId: "thread-1",
+          runId: "run-4",
+        });
+        expect(belowThreshold).toEqual({ status: "skipped", reason: "threshold_not_met" });
+        expect(modelCalls).toBe(0);
+
+        toolCount = 5;
+        const firstSuggested = yield* extraction.evaluateCompletedRun({
+          threadId: "thread-1",
+          runId: "run-5",
+        });
+        expect(firstSuggested.status).toBe("suggested");
+        if (firstSuggested.status === "suggested") {
+          expect(firstSuggested.suggestion.status).toBe("pending");
+          expect(firstSuggested.suggestion.skillName).toBe("ci-triage");
+        }
+        expect(modelCalls).toBe(2);
+
+        toolCount = 9;
+        const doublingWait = yield* extraction.evaluateCompletedRun({
+          threadId: "thread-1",
+          runId: "run-9",
+        });
+        expect(doublingWait).toEqual({ status: "skipped", reason: "threshold_not_met" });
+        expect(modelCalls).toBe(2);
+
+        yield* skills.updateConfig({ extraction: { autoSave: true } });
+        toolCount = 10;
+        const autoSaved = yield* extraction.evaluateCompletedRun({
+          threadId: "thread-1",
+          runId: "run-10",
+        });
+        expect(autoSaved.status).toBe("saved");
+        if (autoSaved.status === "saved") {
+          expect(autoSaved.suggestion.status).toBe("updated");
+          expect(autoSaved.suggestion.savedPath).toBe(
+            join(skills.personalDir, "deploy-check", "SKILL.md"),
+          );
+        }
+        expect(readFileSync(join(externalDir, "SKILL.md"), "utf8")).toBe(externalOriginal);
+        expect(existsSync(join(skills.personalDir, "deploy-check", "SKILL.md"))).toBe(true);
+
+        const snap = yield* skills.getSnapshot();
+        const resolvedDeploy = snap.skills.find((s) => s.name === "deploy-check");
+        expect(resolvedDeploy?.source).toBe("personal");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("skips gracefully when no model is configured without advancing cursor, and forks background watcher runs", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-extract-watch-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const skills = yield* makeSkillsService({ baseDir, homeDir });
+
+        const noModelExtraction = yield* makeSkillExtractionService({
+          skills,
+          startWatcher: false,
+          modelRunner: () =>
+            Effect.fail(
+              new SkillExtractionError({ reason: "no_model", message: "未配置模型" }),
+            ),
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(6),
+              totalToolCalls: 6,
+            }),
+        });
+        const skipped = yield* noModelExtraction.evaluateCompletedRun({
+          threadId: "thread-no-model",
+          runId: "run-1",
+        });
+        expect(skipped).toEqual({ status: "skipped", reason: "no_model" });
+        expect(yield* skills.getExtractionCursor("thread-no-model")).toBeNull();
+
+        const eventQueue = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const suggestedEventFiber = yield* skills
+          .subscribeEvents()
+          .pipe(
+            Stream.filter((event) => event.type === "suggestion_updated"),
+            Stream.take(1),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+        const watchedRunner: SkillExtractionModelRunner = ({ systemPrompt }) =>
+          Effect.sync(() => {
+            if (systemPrompt.includes("selective skill analyst")) {
+              return JSON.stringify({
+                worthy: true,
+                skillName: "watched-skill",
+                skillDescription: "Extracted from watcher event",
+                reasoning: "Watcher test",
+                existingSkillToUpdate: null,
+              });
+            }
+            return "---\nname: watched-skill\ndescription: Extracted from watcher event\n---\n\nSteps.\n";
+          });
+
+        yield* makeSkillExtractionService({
+          skills,
+          modelRunner: watchedRunner,
+          eventStream: Stream.fromQueue(eventQueue),
+          startWatcher: true,
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(6),
+              totalToolCalls: 6,
+            }),
+        });
+
+        yield* Effect.yieldNow;
+        yield* Queue.offer(eventQueue, {
+          type: "run.updated",
+          payload: {
+            id: "run-watch-1",
+            threadId: "thread-watch-1",
+            status: "completed",
+          },
+        } as unknown as OrchestrationV2DomainEvent);
+
+        yield* Fiber.join(suggestedEventFiber);
+        const latest = yield* skills.getLatestSuggestionForThread("thread-watch-1");
+        expect(latest?.skillName).toBe("watched-skill");
+        expect(latest?.status).toBe("pending");
+
+        const gate = yield* Deferred.make<void>();
+        const started = yield* Deferred.make<void>();
+        const slowExtraction = yield* makeSkillExtractionService({
+          skills,
+          startWatcher: false,
+          modelRunner: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(gate);
+              return JSON.stringify({
+                worthy: false,
+                skillName: "",
+                skillDescription: "",
+                reasoning: "done",
+                existingSkillToUpdate: null,
+              });
+            }),
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(6),
+              totalToolCalls: 6,
+            }),
+        });
+
+        const firstFiber = yield* slowExtraction
+          .evaluateCompletedRun({ threadId: "thread-inflight", runId: "run-a" })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(started);
+        expect(slowExtraction.isInFlight("thread-inflight")).toBe(true);
+
+        const concurrent = yield* slowExtraction.evaluateCompletedRun({
+          threadId: "thread-inflight",
+          runId: "run-b",
+        });
+        expect(concurrent).toEqual({ status: "skipped", reason: "in_flight" });
+
+        yield* Deferred.succeed(gate, undefined);
+        const firstResult = yield* Fiber.join(firstFiber);
+        expect(firstResult).toEqual({ status: "skipped", reason: "not_worthy" });
+        expect(slowExtraction.isInFlight("thread-inflight")).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("runs the default ephemeral tool-less Pi RPC model runner end-to-end", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-extract-pirpc-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const argsLogPath = join(root, "pi-args.json");
+        const fakePiPath = join(root, "fake-pi");
+        const nodeExec = process.execPath;
+        writeFileSync(
+          fakePiPath,
+          [
+            `#!${nodeExec}`,
+            'const fs = require("node:fs");',
+            'const readline = require("node:readline");',
+            `fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(process.argv.slice(2)));`,
+            'const sysIdx = process.argv.indexOf("--system-prompt");',
+            'const sysPrompt = sysIdx !== -1 ? process.argv[sysIdx + 1] : "";',
+            'const isAnalyst = sysPrompt.includes("selective skill analyst");',
+            'const rl = readline.createInterface({ input: process.stdin });',
+            'rl.on("line", (line) => {',
+            '  const msg = JSON.parse(line);',
+            '  if (msg.type === "set_model") {',
+            '    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, success: true, data: {} }) + "\\n");',
+            '  } else if (msg.type === "prompt") {',
+            '    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, success: true, data: {} }) + "\\n");',
+            '    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");',
+            '  } else if (msg.type === "get_last_assistant_text") {',
+            '    const text = isAnalyst',
+            '      ? JSON.stringify({ worthy: true, skillName: "rpc-extracted", skillDescription: "From fake pi rpc", reasoning: "Verified rpc", existingSkillToUpdate: null })',
+            '      : "---\\nname: rpc-extracted\\ndescription: From fake pi rpc\\n---\\n\\n1. Run rpc.\\n";',
+            '    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, success: true, data: { text } }) + "\\n");',
+            '  }',
+            '});',
+          ].join("\n"),
+          "utf8",
+        );
+        chmodSync(fakePiPath, 0o755);
+
+        const fakeSettingsLayer = Layer.succeed(ServerSettings.ServerSettingsService, {
+          bundledPi: {
+            config: { binaryPath: fakePiPath, launchArgs: "" },
+            environment: [{ name: "PI_TELEMETRY", value: "0", sensitive: false }],
+            isZeroChannelState: () => false,
+            getDefaultModelSlug: () => "xiaotong-work-team/deepseek-flash",
+          },
+          getSettings: Effect.succeed({
+            ...DEFAULT_SERVER_SETTINGS,
+            textGenerationModelSelection: {
+              instanceId: PI_INSTANCE_ID,
+              model: "xiaotong-work-team/deepseek-flash",
+            },
+          }),
+        } as unknown as Context.Service.Shape<typeof ServerSettings.ServerSettingsService>);
+
+        const skills = yield* makeSkillsService({ baseDir, homeDir });
+        const extraction = yield* makeSkillExtractionService({
+          skills,
+          startWatcher: false,
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(5),
+              totalToolCalls: 5,
+            }),
+        }).pipe(Effect.provide(fakeSettingsLayer));
+
+        const outcome = yield* extraction.evaluateCompletedRun({
+          threadId: "thread-rpc-1",
+          runId: "run-rpc-1",
+        });
+        expect(outcome.status).toBe("suggested");
+        if (outcome.status === "suggested") {
+          expect(outcome.suggestion.skillName).toBe("rpc-extracted");
+        }
+        const recordedArgs = JSON.parse(readFileSync(argsLogPath, "utf8")) as string[];
+        expect(recordedArgs).toContain("--mode");
+        expect(recordedArgs).toContain("rpc");
+        expect(recordedArgs).toContain("--no-session");
+        expect(recordedArgs).toContain("--offline");
+        expect(recordedArgs).toContain("--no-extensions");
+        expect(recordedArgs).toContain("--no-skills");
+        expect(recordedArgs).toContain("--no-tools");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }).pipe(Effect.scoped),
+  );
+});

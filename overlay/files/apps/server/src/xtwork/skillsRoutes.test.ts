@@ -1,0 +1,350 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  type LaunchEditorInput,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import { HttpServerRequest } from "effect/http";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import type { ExternalLauncher } from "../process/externalLauncher.ts";
+import { makeSkillsService, serveSkills, type SkillsService } from "./skillsRoutes.ts";
+
+const makeFakeAuth = (subject: string, scopes: ReadonlyArray<string>) =>
+  Layer.succeed(EnvironmentAuth, {
+    authenticateHttpRequest: () =>
+      Effect.succeed({
+        sessionId: "sess-skills-1",
+        subject,
+        scopes,
+        method: "bearer-session-token",
+        role: "owner",
+        client: {},
+        expiresAt: "2026-12-31T23:59:59.000Z",
+      }),
+  } as unknown as Context.Service.Shape<typeof EnvironmentAuth>);
+
+const invokeRoute = Effect.fnUntraced(function* (
+  service: SkillsService,
+  options: {
+    readonly method: "GET" | "POST" | "PUT" | "DELETE";
+    readonly path: string;
+    readonly token?: string;
+    readonly cookie?: string;
+    readonly body?: unknown;
+    readonly subject?: string;
+    readonly scopes?: ReadonlyArray<string>;
+  },
+) {
+  const headers: Record<string, string> = {};
+  if (options.token) headers.authorization = `Bearer ${options.token}`;
+  if (options.cookie) headers.cookie = options.cookie;
+  if (options.body !== undefined) headers["content-type"] = "application/json";
+  const webReq = new Request(`http://127.0.0.1:3773${options.path}`, {
+    method: options.method,
+    headers,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  });
+  const serverReq = HttpServerRequest.fromWeb(webReq);
+  const authLayer = makeFakeAuth(
+    options.subject ?? "desktop-bootstrap",
+    options.scopes ?? [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+  );
+  const res = yield* serveSkills(service).pipe(
+    Effect.provideService(HttpServerRequest.HttpServerRequest, serverReq),
+    Effect.provide(authLayer),
+  );
+  const body =
+    res.body._tag === "Uint8Array"
+      ? (JSON.parse(new TextDecoder().decode(res.body.body)) as Record<string, unknown>)
+      : {};
+  return { status: res.status, headers: res.headers, body, rawResponse: res };
+});
+
+function writeSkill(dir: string, name: string, description: string, body = "# Steps\n\nRun.\n") {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "SKILL.md"),
+    `---\nname: ${name}\ndescription: ${description}\n---\n\n${body}`,
+    "utf8",
+  );
+}
+
+it.layer(NodeServices.layer)("skillsRoutes", (it) => {
+  it.effect("enforces Bearer 401, read scope 403, and desktop-bootstrap write 403 guards", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-auth-"));
+      try {
+        const service = yield* makeSkillsService({
+          baseDir: join(root, "base"),
+          homeDir: join(root, "home"),
+        });
+
+        const unauth = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          cookie: "session=ignored",
+        });
+        expect(unauth.status).toBe(401);
+        expect(unauth.headers["cache-control"]).toBe("no-store");
+
+        const noReadScope = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          token: "tok",
+          scopes: [],
+        });
+        expect(noReadScope.status).toBe(403);
+
+        const remoteReadOk = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          token: "tok",
+          subject: "remote-viewer",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        expect(remoteReadOk.status).toBe(200);
+        expect(remoteReadOk.headers["cache-control"]).toBe("no-store");
+
+        const remotePutConfig = yield* invokeRoute(service, {
+          method: "PUT",
+          path: "/api/xtwork/skills/config",
+          token: "tok",
+          subject: "remote-viewer",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          body: { folders: { codex: false } },
+        });
+        expect(remotePutConfig.status).toBe(403);
+
+        const remotePost = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills",
+          token: "tok",
+          subject: "remote-viewer",
+          body: { name: "x", content: "---\nname: x\ndescription: x\n---\n" },
+        });
+        expect(remotePost.status).toBe(403);
+
+        const remoteDelete = yield* invokeRoute(service, {
+          method: "DELETE",
+          path: "/api/xtwork/skills/personal:x",
+          token: "tok",
+          subject: "remote-viewer",
+        });
+        expect(remoteDelete.status).toBe(403);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("serves full CRUD, config update, toggle, refresh, open-folder, suggestion lifecycle, and SSE events", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-routes-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const bundledDir = join(root, "bundled", "skills");
+        writeSkill(join(bundledDir, "pdf"), "pdf", "PDF helper");
+
+        const openedPaths: LaunchEditorInput[] = [];
+        const fakeLauncher = {
+          launchEditor: (input: LaunchEditorInput) =>
+            Effect.sync(() => {
+              openedPaths.push(input);
+            }),
+        } as unknown as ExternalLauncher["Service"];
+
+        const service = yield* makeSkillsService({
+          baseDir,
+          bundledSkillsDir: bundledDir,
+          homeDir,
+          externalLauncher: fakeLauncher,
+        });
+
+        const catalog = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          token: "desktop",
+        });
+        expect(catalog.status).toBe(200);
+        expect(catalog.body.totalCount).toBe(1);
+
+        const detail = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/bundled%3Apdf",
+          token: "desktop",
+        });
+        expect(detail.status).toBe(200);
+        expect((detail.body.skill as { content: string }).content).toBe("# Steps\n\nRun.");
+
+        const missingDetail = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/personal%3Adoes-not-exist",
+          token: "desktop",
+        });
+        expect(missingDetail.status).toBe(404);
+
+        const toggleOff = yield* invokeRoute(service, {
+          method: "PUT",
+          path: "/api/xtwork/skills/bundled%3Apdf",
+          token: "desktop",
+          body: { enabled: false },
+        });
+        expect(toggleOff.status).toBe(200);
+        expect(toggleOff.body.enabledCount).toBe(0);
+
+        const updateCfg = yield* invokeRoute(service, {
+          method: "PUT",
+          path: "/api/xtwork/skills/config",
+          token: "desktop",
+          body: { folders: { codex: false }, extraction: { minToolCalls: 8, autoSave: true } },
+        });
+        expect(updateCfg.status).toBe(200);
+        expect(
+          (updateCfg.body.config as { extraction: { minToolCalls: number; autoSave: boolean } })
+            .extraction,
+        ).toEqual({
+          enabled: true,
+          minToolCalls: 8,
+          autoSave: true,
+        });
+
+        const created = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills",
+          token: "desktop",
+          body: {
+            name: "deploy-flow",
+            content: "---\nname: deploy-flow\ndescription: Deploy workflow\n---\n\nRun deploy.\n",
+          },
+        });
+        expect(created.status).toBe(200);
+        expect((created.body.skill as { id: string }).id).toBe("personal:deploy-flow");
+
+        const deleteBundled = yield* invokeRoute(service, {
+          method: "DELETE",
+          path: "/api/xtwork/skills/bundled%3Apdf",
+          token: "desktop",
+        });
+        expect(deleteBundled.status).toBe(403);
+
+        const deletePersonal = yield* invokeRoute(service, {
+          method: "DELETE",
+          path: "/api/xtwork/skills/personal%3Adeploy-flow",
+          token: "desktop",
+        });
+        expect(deletePersonal.status).toBe(200);
+        expect(deletePersonal.body.deletedId).toBe("personal:deploy-flow");
+
+        const refreshRes = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/refresh",
+          token: "desktop",
+        });
+        expect(refreshRes.status).toBe(200);
+        expect((refreshRes.body.snapshot as { totalCount: number }).totalCount).toBe(1);
+
+        const openFolderRes = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/open-folder",
+          token: "desktop",
+        });
+        expect(openFolderRes.status).toBe(200);
+        expect(openFolderRes.body).toEqual({ opened: true, path: service.personalDir });
+        expect(openedPaths.length).toBe(1);
+
+        yield* service.upsertSuggestion({
+          id: "sug-route-1",
+          threadId: "thread-r1",
+          runId: "run-r1",
+          status: "pending",
+          action: "create",
+          skillName: "triage-bug",
+          skillDescription: "Bug triage flow",
+          reasoning: "Repeatable",
+          content: "---\nname: triage-bug\ndescription: Bug triage flow\n---\n\nInspect logs.\n",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+
+        const listed = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/suggestions?threadId=thread-r1",
+          token: "desktop",
+        });
+        expect(listed.status).toBe(200);
+        expect((listed.body.suggestion as { id: string }).id).toBe("sug-route-1");
+
+        const accepted = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/suggestions/sug-route-1/accept",
+          token: "desktop",
+          body: {
+            content:
+              "---\nname: triage-bug\ndescription: Edited bug triage flow\n---\n\nEdited steps.\n",
+          },
+        });
+        expect(accepted.status).toBe(200);
+        expect((accepted.body.suggestion as { status: string }).status).toBe("created");
+
+        yield* service.upsertSuggestion({
+          id: "sug-route-2",
+          threadId: "thread-r1",
+          runId: "run-r2",
+          status: "pending",
+          action: "create",
+          skillName: "skip-me",
+          skillDescription: "Skip",
+          reasoning: "Test dismiss",
+          content: "---\nname: skip-me\ndescription: Skip\n---\n",
+          createdAt: "2026-01-01T00:02:00.000Z",
+          updatedAt: "2026-01-01T00:02:00.000Z",
+        });
+        const dismissed = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/suggestions/sug-route-2/dismiss",
+          token: "desktop",
+        });
+        expect(dismissed.status).toBe(200);
+        expect((dismissed.body.suggestion as { status: string }).status).toBe("dismissed");
+
+        const sseRes = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/events",
+          token: "desktop",
+        });
+        expect(sseRes.status).toBe(200);
+        expect(sseRes.headers["content-type"]).toContain("text/event-stream");
+        expect(sseRes.headers["cache-control"]).toBe("no-store, no-transform");
+        expect(sseRes.rawResponse.body._tag).toBe("Stream");
+        if (sseRes.rawResponse.body._tag === "Stream") {
+          const chunksFiber = yield* sseRes.rawResponse.body.stream.pipe(
+            Stream.decodeText(),
+            Stream.take(2),
+            Stream.runCollect,
+            Effect.orDie,
+            Effect.forkScoped,
+          );
+          yield* Effect.yieldNow;
+          yield* service.refresh("sse-check");
+          const chunks = [...(yield* Fiber.join(chunksFiber))];
+          expect(chunks[0]).toBe(": connected\n\n");
+          expect(chunks[1]).toContain("event: skills_changed");
+          expect(chunks[1]).toContain('"reason":"sse-check"');
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }).pipe(Effect.scoped),
+  );
+});
