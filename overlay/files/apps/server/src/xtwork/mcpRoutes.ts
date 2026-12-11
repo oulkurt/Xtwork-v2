@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import type { XtworkMcpStreamEvent } from "@t3tools/shared/xtworkMcp";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { renderOAuthCallbackHtml } from "./mcpOAuth.ts";
@@ -72,13 +73,24 @@ const oauthCallbackHtmlResponse = (html: string, status = 200) =>
 
 function makeSseResponse(service: McpServiceShape) {
   const eventFrames = Stream.unwrap(
-    Effect.map(service.openEventSubscription(), (subscription) =>
-      Stream.concat(
-        Stream.make(": connected\n\n"),
-        Stream.fromEffectRepeat(PubSub.take(subscription)).pipe(
-          Stream.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
-        ),
-      ),
+    Effect.map(
+      Effect.zip(service.openEventSubscription(), service.getSnapshot()),
+      ([subscription, snapshot]) => {
+        const initialEvent: XtworkMcpStreamEvent = {
+          type: "snapshot_updated",
+          timestamp: new Date().toISOString(),
+          snapshot,
+        };
+        return Stream.concat(
+          Stream.make(": connected\n\n"),
+          Stream.concat(
+            Stream.make(`event: ${initialEvent.type}\ndata: ${JSON.stringify(initialEvent)}\n\n`),
+            Stream.fromEffectRepeat(PubSub.take(subscription)).pipe(
+              Stream.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
+            ),
+          ),
+        );
+      },
     ),
   );
   const heartbeat = Stream.tick(HEARTBEAT_INTERVAL).pipe(
@@ -183,6 +195,9 @@ export const serveMcp = Effect.fnUntraced(function* (service: McpServiceShape) {
     }
 
     if (suffix === "local-configs") {
+      if (!isLocalDesktopOperator) {
+        return errorResponse("当前会话没有读取本机 MCP 配置的权限。", 403);
+      }
       return yield* service.detectLocalConfigs().pipe(
         Effect.match({
           onSuccess: (detected) => jsonResponse(detected),
@@ -244,10 +259,18 @@ export const serveMcp = Effect.fnUntraced(function* (service: McpServiceShape) {
     if (!isRecord(bodyValue)) {
       return errorResponse("请求体必须为有效 JSON 对象。", 400);
     }
+    const localSelections = Array.isArray(body.localSelections)
+      ? body.localSelections.flatMap((entry) => {
+          if (!isRecord(entry)) return [];
+          if (typeof entry.source !== "string" || typeof entry.name !== "string") return [];
+          return [{ source: entry.source, name: entry.name }];
+        })
+      : undefined;
     return yield* service.importServers({
       servers: Array.isArray(body.servers) ? body.servers : undefined,
       json: typeof body.json === "string" ? body.json : typeof body.config === "string" ? body.config : undefined,
       overwrite: body.overwrite === true,
+      ...(localSelections !== undefined ? { localSelections } : {}),
     }).pipe(
       Effect.match({
         onSuccess: (result) => jsonResponse(result),

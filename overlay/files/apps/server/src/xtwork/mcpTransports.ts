@@ -117,20 +117,123 @@ const errorMessage = (error: unknown): string =>
 export function parseWwwAuthenticate(header: string | null | undefined): {
   readonly resourceMetadataUrl?: string;
   readonly scope?: string;
+  readonly error?: string;
+  readonly errorDescription?: string;
 } {
   if (header === null || header === undefined) return {};
-  const out: { resourceMetadataUrl?: string; scope?: string } = {};
-  const resourceMatch = /resource_metadata\s*=\s*(?:"([^"]+)"|([^\s,]+))/.exec(header);
-  const resourceValue = resourceMatch?.[1] ?? resourceMatch?.[2];
-  if (typeof resourceValue === "string" && resourceValue.length > 0) {
-    out.resourceMetadataUrl = resourceValue;
+  const schemeMatch = /(^|,)\s*bearer(?:\s+|$)/i.exec(header);
+  if (schemeMatch === null) return {};
+  let rest = header.slice(schemeMatch.index + schemeMatch[0].length);
+  const params: Record<string, string> = {};
+  for (;;) {
+    rest = rest.replace(/^[\s,]+/, "");
+    if (rest.length === 0) break;
+    const keyMatch = /^[A-Za-z][A-Za-z0-9_-]*/.exec(rest);
+    if (keyMatch === null) break;
+    const key = keyMatch[0].toLowerCase();
+    let pos = keyMatch[0].length;
+    while (pos < rest.length && (rest[pos] === " " || rest[pos] === "\t")) pos += 1;
+    if (rest[pos] !== "=") break;
+    pos += 1;
+    while (pos < rest.length && (rest[pos] === " " || rest[pos] === "\t")) pos += 1;
+    let value = "";
+    if (rest[pos] === '"') {
+      pos += 1;
+      let closed = false;
+      while (pos < rest.length) {
+        const ch = rest[pos]!;
+        if (ch === "\\" && pos + 1 < rest.length && (rest[pos + 1] === '"' || rest[pos + 1] === "\\")) {
+          value += rest[pos + 1];
+          pos += 2;
+          continue;
+        }
+        if (ch === '"') {
+          closed = true;
+          pos += 1;
+          break;
+        }
+        value += ch;
+        pos += 1;
+      }
+      if (!closed) break;
+    } else {
+      const tokenMatch = /^[^\s,]+/.exec(rest.slice(pos));
+      if (tokenMatch === null) break;
+      value = tokenMatch[0];
+      pos += tokenMatch[0].length;
+    }
+    if (!(key in params)) {
+      params[key] = value;
+    }
+    rest = rest.slice(pos);
+    if (!rest.trimStart().startsWith(",")) break;
   }
-  const scopeMatch = /(?:^|[\s,])scope\s*=\s*(?:"([^"]+)"|([^\s,]+))/.exec(header);
-  const scopeValue = scopeMatch?.[1] ?? scopeMatch?.[2];
-  if (typeof scopeValue === "string" && scopeValue.length > 0) {
-    out.scope = scopeValue;
+  const out: {
+    resourceMetadataUrl?: string;
+    scope?: string;
+    error?: string;
+    errorDescription?: string;
+  } = {};
+  if (typeof params.resource_metadata === "string" && params.resource_metadata.length > 0) {
+    out.resourceMetadataUrl = params.resource_metadata;
+  }
+  if (typeof params.scope === "string" && params.scope.length > 0) {
+    out.scope = params.scope;
+  }
+  if (typeof params.error === "string" && params.error.length > 0) {
+    out.error = params.error;
+  }
+  if (typeof params.error_description === "string" && params.error_description.length > 0) {
+    out.errorDescription = params.error_description;
   }
   return out;
+}
+
+export const MCP_REDACTED_SECRET_PLACEHOLDER = "[REDACTED]";
+const MIN_SCRUBBED_SECRET_LENGTH = 4;
+
+export function scrubSecretText(text: string, secretValues: readonly string[] | undefined): string {
+  if (secretValues === undefined || secretValues.length === 0) return text;
+  let out = text;
+  for (const secret of secretValues) {
+    if (typeof secret !== "string" || secret.length < MIN_SCRUBBED_SECRET_LENGTH) continue;
+    out = out.split(secret).join(MCP_REDACTED_SECRET_PLACEHOLDER);
+  }
+  return out;
+}
+
+function scrubTransportError(error: unknown, secretValues: readonly string[] | undefined): unknown {
+  if (secretValues === undefined || secretValues.length === 0) return error;
+  if (!(error instanceof Error)) return error;
+  const scrubbedMessage = scrubSecretText(error.message, secretValues);
+  const scrubbedTail =
+    error instanceof McpTransportError && error.stderrTail !== undefined
+      ? scrubSecretText(error.stderrTail, secretValues)
+      : undefined;
+  if (scrubbedMessage === error.message && scrubbedTail === undefined) return error;
+  if (error instanceof McpAuthChallengeError) {
+    return new McpAuthChallengeError(scrubbedMessage, {
+      ...(error.resourceMetadataUrl !== undefined ? { resourceMetadataUrl: error.resourceMetadataUrl } : {}),
+      ...(error.scope !== undefined ? { scope: error.scope } : {}),
+    });
+  }
+  if (error instanceof McpTransportError) {
+    return new McpTransportError(scrubbedMessage, {
+      ...(error.rpcErrorCode !== undefined ? { rpcErrorCode: error.rpcErrorCode } : {}),
+      ...(scrubbedTail !== undefined || error.stderrTail !== undefined
+        ? { stderrTail: scrubbedTail ?? error.stderrTail }
+        : {}),
+      cause: error.cause,
+    });
+  }
+  return new McpTransportError(scrubbedMessage, { cause: error });
+}
+
+function combineAbortSignals(signals: readonly (AbortSignal | undefined)[]): AbortSignal | undefined {
+  const present = signals.filter((signal): signal is AbortSignal => signal !== undefined);
+  if (present.length === 0) return undefined;
+  if (present.length === 1) return present[0];
+  return AbortSignal.any(present);
 }
 
 export function authChallengeFromResponse(status: number, headers: Headers): McpAuthChallengeError | undefined {
@@ -198,7 +301,7 @@ interface JsonRpcPeer {
 }
 
 function createJsonRpcPeer(options: {
-  readonly send: (message: Record<string, unknown>, fail: (error: Error) => void) => void;
+  readonly send: (message: Record<string, unknown>, fail: (error: Error) => void, signal?: AbortSignal) => void;
   readonly onClose?: () => Promise<void> | void;
 }): JsonRpcPeer & { handleMessage(message: unknown): void; failAll(error: Error): void } {
   let nextId = 1;
@@ -214,7 +317,24 @@ function createJsonRpcPeer(options: {
 
   const handleMessage = (message: unknown) => {
     if (!isRecord(message)) return;
-    if (message.method !== undefined) return;
+    if (typeof message.method === "string") {
+      if (message.id !== undefined) {
+        if (closed) return;
+        const response: Record<string, unknown> =
+          message.method === "ping"
+            ? { jsonrpc: "2.0", id: message.id, result: {} }
+            : {
+                jsonrpc: "2.0",
+                id: message.id,
+                error: { code: JSON_RPC_METHOD_NOT_FOUND, message: "Method not found" },
+              };
+        try {
+          options.send(response, () => undefined);
+        } catch {
+        }
+      }
+      return;
+    }
     const rawId = message.id;
     const key =
       typeof rawId === "number"
@@ -275,7 +395,11 @@ function createJsonRpcPeer(options: {
           },
         });
         try {
-          options.send({ jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) }, fail);
+          options.send(
+            { jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) },
+            fail,
+            signal,
+          );
         } catch (error) {
           fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
         }
@@ -435,15 +559,23 @@ async function collectServerCatalog(
   readonly resourceTemplates: readonly XtworkMcpResourceTemplateInfo[];
   readonly supportsResourceSubscription: boolean;
 }> {
-  const tools = await withMcpTimeout(listTimeoutSec, "listTools", (signal) =>
-    collectPaginated(
-      (cursor) => peer.request("tools/list", cursor === undefined ? {} : { cursor }, signal),
-      (page) => {
-        const raw = pickArray("tools")(page);
-        return raw?.map(parseToolDescriptor).filter((tool) => tool !== undefined);
-      },
-    ),
-  );
+  let tools: readonly XtworkMcpDiscoveredTool[] = [];
+  if (capabilities.tools !== undefined) {
+    try {
+      tools = await withMcpTimeout(listTimeoutSec, "listTools", (signal) =>
+        collectPaginated(
+          (cursor) => peer.request("tools/list", cursor === undefined ? {} : { cursor }, signal),
+          (page) => {
+            const raw = pickArray("tools")(page);
+            return raw?.map(parseToolDescriptor).filter((tool) => tool !== undefined);
+          },
+        ),
+      );
+    } catch (error) {
+      if (!isMethodNotFound(error)) throw error;
+      tools = [];
+    }
+  }
 
   let resources: readonly XtworkMcpResourceInfo[] = [];
   let resourceTemplates: readonly XtworkMcpResourceTemplateInfo[] = [];
@@ -569,6 +701,8 @@ export interface StdioMcpConnectOptions {
   readonly env: Readonly<Record<string, string>>;
   readonly startupTimeoutSec: number;
   readonly listTimeoutSec: number;
+  readonly secretValues?: readonly string[];
+  readonly onDisconnect?: ((reason: Error) => void) | undefined;
 }
 
 class StderrRing {
@@ -636,148 +770,182 @@ async function terminateChild(child: ChildProcessWithoutNullStreams): Promise<vo
 }
 
 export async function connectStdioMcpServer(options: StdioMcpConnectOptions): Promise<McpClientConnection> {
-  const stderrRing = new StderrRing();
-  let child: ChildProcessWithoutNullStreams;
+  const secretValues = options.secretValues;
   try {
-    child = spawn(options.command, [...options.args], {
-      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      env: { ...process.env, ...options.env },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    return await connectStdioInner();
   } catch (error) {
-    throw new McpTransportError(describeSpawnFailure(error, options.command));
+    throw scrubTransportError(error, secretValues);
   }
 
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderrRing.push(chunk.toString("utf8"));
-  });
+  async function connectStdioInner(): Promise<McpClientConnection> {
+    const stderrRing = new StderrRing();
+    const scrubbedTail = () => {
+      const tail = stderrRing.tail();
+      return tail === undefined ? undefined : scrubSecretText(tail, secretValues);
+    };
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(options.command, [...options.args], {
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        env: { ...process.env, ...options.env },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (error) {
+      throw new McpTransportError(describeSpawnFailure(error, options.command));
+    }
 
-  const peer = createJsonRpcPeer({
-    send: (message, fail) => {
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrRing.push(chunk.toString("utf8"));
+    });
+
+    const peer = createJsonRpcPeer({
+      send: (message, fail) => {
+        try {
+          child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
+            if (error) fail(error);
+          });
+        } catch (error) {
+          fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
+        }
+      },
+      onClose: async () => {
+        try {
+          child.stdin.end();
+        } catch {
+        }
+        await terminateChild(child);
+      },
+    });
+
+    child.stdin.on("error", (error: Error) => {
+      peer.failAll(
+        new McpTransportError(`MCP server stdin pipe failed: ${error.message}`, {
+          stderrTail: scrubbedTail(),
+        }),
+      );
+    });
+
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) return;
       try {
-        child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
-          if (error) fail(error);
-        });
-      } catch (error) {
-        fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
-      }
-    },
-    onClose: async () => {
-      try {
-        child.stdin.end();
+        peer.handleMessage(JSON.parse(trimmed));
       } catch {
       }
-      await terminateChild(child);
-    },
-  });
+    });
 
-  createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
-    const trimmed = line.trim();
-    if (trimmed.length === 0) return;
+    let exited = false;
+    let closedIntentionally = false;
+    let exitDetail: string | undefined;
+    const notifyUnexpectedDisconnect = (error: McpTransportError) => {
+      peer.failAll(error);
+      if (!closedIntentionally) {
+        try {
+          options.onDisconnect?.(error);
+        } catch {
+        }
+      }
+    };
+    child.once("exit", (code, processSignal) => {
+      exited = true;
+      exitDetail = `MCP server process exited (code ${String(code)}, signal ${String(processSignal)}).`;
+      notifyUnexpectedDisconnect(new McpTransportError(exitDetail, { stderrTail: scrubbedTail() }));
+    });
+    child.once("error", (error) => {
+      notifyUnexpectedDisconnect(
+        new McpTransportError(describeSpawnFailure(error, options.command), { stderrTail: scrubbedTail() }),
+      );
+    });
+
+    const awaitSpawnOutcome = (): Promise<Error | undefined> =>
+      new Promise((resolve) => {
+        if (child.exitCode !== null || exited) {
+          resolve(
+            new McpTransportError(exitDetail ?? "MCP server process exited before initialize.", {
+              stderrTail: scrubbedTail(),
+            }),
+          );
+          return;
+        }
+        const cleanup = () => {
+          child.off("spawn", onSpawn);
+          child.off("error", onError);
+          child.off("exit", onExit);
+        };
+        const onSpawn = () => {
+          cleanup();
+          resolve(undefined);
+        };
+        const onError = (error: Error) => {
+          cleanup();
+          resolve(error);
+        };
+        const onExit = () => {
+          cleanup();
+          resolve(
+            new McpTransportError(exitDetail ?? "MCP server process exited before initialize.", {
+              stderrTail: scrubbedTail(),
+            }),
+          );
+        };
+        child.once("spawn", onSpawn);
+        child.once("error", onError);
+        child.once("exit", onExit);
+      });
+
+    let initResult: unknown;
     try {
-      peer.handleMessage(JSON.parse(trimmed));
-    } catch {
-    }
-  });
-
-  let exited = false;
-  let exitDetail: string | undefined;
-  child.once("exit", (code, processSignal) => {
-    exited = true;
-    exitDetail = `MCP server process exited (code ${String(code)}, signal ${String(processSignal)}).`;
-    peer.failAll(new McpTransportError(exitDetail, { stderrTail: stderrRing.tail() }));
-  });
-  child.once("error", (error) => {
-    peer.failAll(
-      new McpTransportError(describeSpawnFailure(error, options.command), { stderrTail: stderrRing.tail() }),
-    );
-  });
-
-  const awaitSpawnOutcome = (): Promise<Error | undefined> =>
-    new Promise((resolve) => {
-      if (child.exitCode !== null || exited) {
-        resolve(
-          new McpTransportError(exitDetail ?? "MCP server process exited before initialize.", {
-            stderrTail: stderrRing.tail(),
-          }),
-        );
-        return;
+      initResult = await withMcpTimeout(options.startupTimeoutSec, "initialize", async (signal) => {
+        const spawnError = await awaitSpawnOutcome();
+        if (spawnError !== undefined) {
+          throw spawnError instanceof McpTransportError
+            ? spawnError
+            : new McpTransportError(describeSpawnFailure(spawnError, options.command), {
+                stderrTail: scrubbedTail(),
+              });
+        }
+        return peer.request("initialize", { ...INITIALIZE_PARAMS }, signal);
+      });
+    } catch (error) {
+      await peer.close().catch(() => undefined);
+      if (error instanceof McpTransportError) {
+        throw error.stderrTail === undefined && scrubbedTail() !== undefined
+          ? new McpTransportError(error.message, { rpcErrorCode: error.rpcErrorCode, stderrTail: scrubbedTail() })
+          : error;
       }
-      const cleanup = () => {
-        child.off("spawn", onSpawn);
-        child.off("error", onError);
-        child.off("exit", onExit);
-      };
-      const onSpawn = () => {
-        cleanup();
-        resolve(undefined);
-      };
-      const onError = (error: Error) => {
-        cleanup();
-        resolve(error);
-      };
-      const onExit = () => {
-        cleanup();
-        resolve(
-          new McpTransportError(exitDetail ?? "MCP server process exited before initialize.", {
-            stderrTail: stderrRing.tail(),
-          }),
-        );
-      };
-      child.once("spawn", onSpawn);
-      child.once("error", onError);
-      child.once("exit", onExit);
-    });
-
-  let initResult: unknown;
-  try {
-    initResult = await withMcpTimeout(options.startupTimeoutSec, "initialize", async (signal) => {
-      const spawnError = await awaitSpawnOutcome();
-      if (spawnError !== undefined) {
-        throw spawnError instanceof McpTransportError
-          ? spawnError
-          : new McpTransportError(describeSpawnFailure(spawnError, options.command), {
-              stderrTail: stderrRing.tail(),
-            });
+      if (error instanceof Error) {
+        throw new McpTransportError(error.message, { stderrTail: scrubbedTail() });
       }
-      return peer.request("initialize", { ...INITIALIZE_PARAMS }, signal);
-    });
-  } catch (error) {
-    await peer.close().catch(() => undefined);
-    if (error instanceof McpTransportError) {
-      throw error.stderrTail === undefined && stderrRing.tail() !== undefined
-        ? new McpTransportError(error.message, { rpcErrorCode: error.rpcErrorCode, stderrTail: stderrRing.tail() })
-        : error;
+      throw error;
     }
-    if (error instanceof Error) {
-      throw new McpTransportError(error.message, { stderrTail: stderrRing.tail() });
-    }
-    throw error;
-  }
 
-  let catalog;
-  try {
-    peer.notify("notifications/initialized");
-    catalog = await collectServerCatalog(
+    let catalog;
+    try {
+      peer.notify("notifications/initialized");
+      catalog = await collectServerCatalog(
+        peer,
+        isRecord(initResult) && isRecord(initResult.capabilities) ? initResult.capabilities : {},
+        options.listTimeoutSec,
+      );
+    } catch (error) {
+      await peer.close().catch(() => undefined);
+      if (error instanceof Error && !(error instanceof McpTransportError)) {
+        throw new McpTransportError(error.message, { stderrTail: scrubbedTail() });
+      }
+      throw error;
+    }
+
+    return makeConnection({
       peer,
-      isRecord(initResult) && isRecord(initResult.capabilities) ? initResult.capabilities : {},
-      options.listTimeoutSec,
-    );
-  } catch (error) {
-    await peer.close().catch(() => undefined);
-    if (error instanceof Error && !(error instanceof McpTransportError)) {
-      throw new McpTransportError(error.message, { stderrTail: stderrRing.tail() });
-    }
-    throw error;
+      negotiatedTransport: "stdio",
+      initResult,
+      catalog,
+      close: async () => {
+        closedIntentionally = true;
+        await peer.close();
+      },
+    });
   }
-
-  return makeConnection({
-    peer,
-    negotiatedTransport: "stdio",
-    initResult,
-    catalog,
-    close: () => peer.close(),
-  });
 }
 
 type SseFrame = {
@@ -856,35 +1024,61 @@ export interface RemoteMcpConnectOptions {
   readonly transport: "streamable-http" | "sse";
   readonly headers: Readonly<Record<string, string>>;
   readonly accessToken?: string;
+  readonly getAccessToken?: (() => Promise<string | undefined>) | undefined;
+  readonly onAuthRejected?:
+    | ((rejectedToken: string | undefined, challenge: McpAuthChallengeError) => Promise<void>)
+    | undefined;
   readonly startupTimeoutSec: number;
   readonly listTimeoutSec: number;
+  readonly secretValues?: readonly string[];
+  readonly onDisconnect?: ((reason: Error) => void) | undefined;
+}
+
+async function resolveAccessToken(options: RemoteMcpConnectOptions): Promise<string | undefined> {
+  if (options.getAccessToken !== undefined) {
+    try {
+      const fresh = await options.getAccessToken();
+      return fresh ?? options.accessToken;
+    } catch {
+      return options.accessToken;
+    }
+  }
+  return options.accessToken;
 }
 
 function buildRemoteHeaders(
   options: RemoteMcpConnectOptions,
+  accessToken: string | undefined,
   extra?: Record<string, string>,
 ): Record<string, string> {
   const headers: Record<string, string> = { ...options.headers };
   const hasAuthorization = Object.keys(headers).some((key) => key.toLowerCase() === "authorization");
-  if (options.accessToken !== undefined && !hasAuthorization) {
-    headers.Authorization = `Bearer ${options.accessToken}`;
+  if (accessToken !== undefined && !hasAuthorization) {
+    headers.Authorization = `Bearer ${accessToken}`;
   }
   return { ...headers, ...(extra ?? {}) };
 }
 
-async function readJsonRpcFromResponse(response: Response, expectedId: number): Promise<unknown> {
+async function readJsonRpcFromResponse(
+  response: Response,
+  expectedId: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
   const contentType = response.headers.get("content-type") ?? "";
   if (contentType.includes("text/event-stream")) {
     if (response.body === null) {
       throw new McpTransportError("Streamable HTTP response had no body.");
     }
-    for await (const frame of readSseFrames(response.body)) {
+    for await (const frame of readSseFrames(response.body, signal)) {
       if (frame.event !== "message" && frame.event !== "") continue;
       const message = parseSseJson(frame.data);
       if (!isRecord(message)) continue;
       if (message.id !== expectedId) continue;
       if (!("result" in message) && !("error" in message)) continue;
       return message;
+    }
+    if (signal?.aborted) {
+      throw new McpTransportError("Streamable HTTP SSE stream aborted before a JSON-RPC response.");
     }
     throw new McpTransportError("Streamable HTTP SSE stream ended without a JSON-RPC response.");
   }
@@ -899,36 +1093,58 @@ async function readJsonRpcFromResponse(response: Response, expectedId: number): 
   }
 }
 
+export class McpStreamablePostInitializeError extends Error {
+  readonly tag = "McpStreamablePostInitializeError" as const;
+  override readonly cause?: unknown;
+
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "McpStreamablePostInitializeError";
+    this.cause = cause;
+  }
+}
+
+const STREAMABLE_DELETE_TIMEOUT_MS = 2_500;
+
 async function connectStreamableHttp(
   options: RemoteMcpConnectOptions,
   signal?: AbortSignal,
 ): Promise<McpClientConnection> {
   const endpoint = options.url;
   let sessionId: string | undefined;
+  let negotiatedProtocolVersion = MCP_PROTOCOL_VERSION;
+  let initializeSucceeded = false;
   let closed = false;
+  const closeController = new AbortController();
+  const onExternalCloseAbort = () => closeController.abort();
+  if (signal !== undefined) {
+    if (signal.aborted) closeController.abort();
+    else signal.addEventListener("abort", onExternalCloseAbort, { once: true });
+  }
 
   const peer = createJsonRpcPeer({
-    send: (message, fail) => {
+    send: (message, fail, requestSignal) => {
       if (closed) {
         fail(new McpTransportError("The MCP connection is closed."));
         return;
       }
       const hasId = typeof message.id === "number" || typeof message.id === "string";
-      const headers = buildRemoteHeaders(options, {
-        accept: "application/json, text/event-stream",
-        "content-type": "application/json",
-        ...(sessionId !== undefined
-          ? { "mcp-session-id": sessionId, "mcp-protocol-version": MCP_PROTOCOL_VERSION }
-          : {}),
-      });
+      const combined = combineAbortSignals([requestSignal, closeController.signal]);
       void (async () => {
+        const accessToken = await resolveAccessToken(options);
+        const headers = buildRemoteHeaders(options, accessToken, {
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+          ...(initializeSucceeded ? { "mcp-protocol-version": negotiatedProtocolVersion } : {}),
+          ...(sessionId !== undefined ? { "mcp-session-id": sessionId } : {}),
+        });
         let response: Response;
         try {
           response = await fetch(endpoint, {
             method: "POST",
             headers,
             body: JSON.stringify(message),
-            ...(signal !== undefined ? { signal } : {}),
+            ...(combined !== undefined ? { signal: combined } : {}),
           });
         } catch (error) {
           fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
@@ -942,6 +1158,12 @@ async function connectStreamableHttp(
           await response.body?.cancel().catch(() => undefined);
           const challenge = authChallengeFromResponse(response.status, response.headers);
           if (challenge !== undefined) {
+            if (options.onAuthRejected !== undefined) {
+              try {
+                await options.onAuthRejected(accessToken, challenge);
+              } catch {
+              }
+            }
             fail(challenge);
           } else {
             fail(new McpTransportError(`Streamable HTTP request failed with HTTP ${response.status}.`));
@@ -956,7 +1178,7 @@ async function connectStreamableHttp(
           return;
         }
         try {
-          const payload = await readJsonRpcFromResponse(response, message.id as number);
+          const payload = await readJsonRpcFromResponse(response, message.id as number, combined);
           peer.handleMessage(payload);
         } catch (error) {
           fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
@@ -964,15 +1186,24 @@ async function connectStreamableHttp(
       })();
     },
     onClose: async () => {
+      closeController.abort();
       if (sessionId !== undefined) {
-        const headers = buildRemoteHeaders(options, {
+        const accessToken = await resolveAccessToken(options).catch(() => options.accessToken);
+        const headers = buildRemoteHeaders(options, accessToken, {
           "mcp-session-id": sessionId,
-          "mcp-protocol-version": MCP_PROTOCOL_VERSION,
+          "mcp-protocol-version": negotiatedProtocolVersion,
         });
-        await fetch(endpoint, { method: "DELETE", headers }).then(
-          (response) => response.body?.cancel().catch(() => undefined),
-          () => undefined,
-        );
+        const deleteController = new AbortController();
+        const deleteTimer = setTimeout(() => deleteController.abort(), STREAMABLE_DELETE_TIMEOUT_MS);
+        deleteTimer.unref();
+        try {
+          await fetch(endpoint, { method: "DELETE", headers, signal: deleteController.signal }).then(
+            (response) => response.body?.cancel().catch(() => undefined),
+            () => undefined,
+          );
+        } finally {
+          clearTimeout(deleteTimer);
+        }
       }
     },
   });
@@ -983,14 +1214,20 @@ async function connectStreamableHttp(
       options.startupTimeoutSec,
       "initialize",
       (inner) => peer.request("initialize", { ...INITIALIZE_PARAMS }, inner),
-      signal,
+      closeController.signal,
     );
+    initializeSucceeded = true;
+    if (isRecord(initResult) && typeof initResult.protocolVersion === "string" && initResult.protocolVersion.length > 0) {
+      negotiatedProtocolVersion = initResult.protocolVersion;
+    }
     peer.notify("notifications/initialized");
     const catalog = await collectServerCatalog(
       peer,
       isRecord(initResult) && isRecord(initResult.capabilities) ? initResult.capabilities : {},
       options.listTimeoutSec,
-    );
+    ).catch((error: unknown) => {
+      throw new McpStreamablePostInitializeError(error);
+    });
     return makeConnection({
       peer,
       negotiatedTransport: "streamable-http",
@@ -999,14 +1236,37 @@ async function connectStreamableHttp(
       close: async () => {
         if (closed) return;
         closed = true;
+        signal?.removeEventListener("abort", onExternalCloseAbort);
         await peer.close();
       },
     });
   } catch (error) {
     closed = true;
+    signal?.removeEventListener("abort", onExternalCloseAbort);
+    closeController.abort();
     await peer.close().catch(() => undefined);
     throw error;
   }
+}
+
+function assertSseEndpointSameOrigin(target: string, serverUrl: string): string {
+  let resolved: URL;
+  let origin: URL;
+  try {
+    resolved = new URL(target, serverUrl);
+    origin = new URL(serverUrl);
+  } catch {
+    throw new McpTransportError(`SSE endpoint origin mismatch: endpoint "${target}" is not a valid url.`);
+  }
+  if (
+    resolved.origin !== origin.origin ||
+    (resolved.protocol !== "http:" && resolved.protocol !== "https:")
+  ) {
+    throw new McpTransportError(
+      `SSE endpoint origin mismatch: endpoint "${resolved.origin}" does not match server origin "${origin.origin}".`,
+    );
+  }
+  return resolved.toString();
 }
 
 async function connectLegacySse(
@@ -1014,20 +1274,32 @@ async function connectLegacySse(
   signal?: AbortSignal,
 ): Promise<McpClientConnection> {
   const streamAbort = new AbortController();
-  const onExternalAbort = () => streamAbort.abort();
+  const closeController = new AbortController();
+  const onExternalAbort = () => {
+    streamAbort.abort();
+    closeController.abort();
+  };
   if (signal !== undefined) {
-    if (signal.aborted) streamAbort.abort();
+    if (signal.aborted) onExternalAbort();
     else signal.addEventListener("abort", onExternalAbort, { once: true });
   }
+
+  const handshakeTimer = setTimeout(() => {
+    streamAbort.abort(
+      new McpTransportError(`Legacy SSE handshake timeout after ${options.startupTimeoutSec}s`),
+    );
+  }, Math.max(1, options.startupTimeoutSec) * 1_000);
+  handshakeTimer.unref();
 
   let response: Response;
   try {
     response = await fetch(options.url, {
       method: "GET",
-      headers: buildRemoteHeaders(options, { accept: "text/event-stream" }),
+      headers: buildRemoteHeaders(options, await resolveAccessToken(options), { accept: "text/event-stream" }),
       signal: streamAbort.signal,
     });
   } catch (error) {
+    clearTimeout(handshakeTimer);
     signal?.removeEventListener("abort", onExternalAbort);
     if (error instanceof Error) throw error;
     throw new McpTransportError(errorMessage(error));
@@ -1035,17 +1307,20 @@ async function connectLegacySse(
   if (!response.ok) {
     const challenge = authChallengeFromResponse(response.status, response.headers);
     await response.body?.cancel().catch(() => undefined);
+    clearTimeout(handshakeTimer);
     signal?.removeEventListener("abort", onExternalAbort);
     if (challenge !== undefined) throw challenge;
     throw new McpTransportError(`Legacy SSE connection failed with HTTP ${response.status}.`);
   }
   if (response.body === null) {
+    clearTimeout(handshakeTimer);
     signal?.removeEventListener("abort", onExternalAbort);
     throw new McpTransportError("Legacy SSE response had no body.");
   }
   const contentType = response.headers.get("content-type") ?? "";
   if (!contentType.includes("text/event-stream")) {
     await response.body.cancel().catch(() => undefined);
+    clearTimeout(handshakeTimer);
     signal?.removeEventListener("abort", onExternalAbort);
     throw new McpTransportError(`Legacy SSE endpoint answered with unexpected content-type "${contentType}".`);
   }
@@ -1061,31 +1336,60 @@ async function connectLegacySse(
   for (;;) {
     const frame = await nextFrame();
     if (frame === undefined) {
+      clearTimeout(handshakeTimer);
       signal?.removeEventListener("abort", onExternalAbort);
-      throw new McpTransportError("Legacy SSE stream ended before the endpoint event.");
+      const reason = streamAbort.signal.reason;
+      throw reason instanceof McpTransportError
+        ? reason
+        : new McpTransportError("Legacy SSE stream ended before the endpoint event.");
     }
     if (frame.event === "endpoint") {
       const target = frame.data.trim();
       if (target.length === 0) {
+        clearTimeout(handshakeTimer);
+        streamAbort.abort();
         signal?.removeEventListener("abort", onExternalAbort);
         throw new McpTransportError("Legacy SSE endpoint event carried an empty endpoint url.");
       }
-      postEndpoint = new URL(target, options.url).toString();
+      try {
+        postEndpoint = assertSseEndpointSameOrigin(target, options.url);
+      } catch (error) {
+        clearTimeout(handshakeTimer);
+        streamAbort.abort();
+        signal?.removeEventListener("abort", onExternalAbort);
+        throw error;
+      }
       break;
     }
     preQueue.push(frame);
   }
 
+  let closedIntentionally = false;
+  const notifyUnexpectedDisconnect = (error: McpTransportError) => {
+    if (closedIntentionally) {
+      peer.failAll(error);
+      return;
+    }
+    peer.failAll(error);
+    try {
+      options.onDisconnect?.(error);
+    } catch {
+    }
+  };
+
   const peer = createJsonRpcPeer({
-    send: (message, fail) => {
-      const headers = buildRemoteHeaders(options, { "content-type": "application/json" });
+    send: (message, fail, requestSignal) => {
+      const combined = combineAbortSignals([requestSignal, closeController.signal]);
       void (async () => {
+        const accessToken = await resolveAccessToken(options);
+        const headers = buildRemoteHeaders(options, accessToken, { "content-type": "application/json" });
         let posted: Response;
         try {
           posted = await fetch(postEndpoint, {
             method: "POST",
             headers,
             body: JSON.stringify(message),
+            ...(combined !== undefined ? { signal: combined } : {}),
           });
         } catch (error) {
           fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
@@ -1095,6 +1399,12 @@ async function connectLegacySse(
           await posted.body?.cancel().catch(() => undefined);
           const challenge = authChallengeFromResponse(posted.status, posted.headers);
           if (challenge !== undefined) {
+            if (options.onAuthRejected !== undefined) {
+              try {
+                await options.onAuthRejected(accessToken, challenge);
+              } catch {
+              }
+            }
             fail(challenge);
           } else {
             fail(new McpTransportError(`Legacy SSE POST failed with HTTP ${posted.status}.`));
@@ -1106,6 +1416,7 @@ async function connectLegacySse(
     },
     onClose: async () => {
       streamAbort.abort();
+      closeController.abort();
     },
   });
 
@@ -1116,9 +1427,19 @@ async function connectLegacySse(
 
   const pump = (async () => {
     for (;;) {
-      const frame = await nextFrame();
+      let frame: SseFrame | undefined;
+      try {
+        frame = await nextFrame();
+      } catch (error) {
+        const reason = error instanceof Error ? error : new McpTransportError(errorMessage(error));
+        notifyUnexpectedDisconnect(
+          new McpTransportError(`The legacy SSE stream read failed: ${reason.message}`),
+        );
+        return;
+      }
       if (frame === undefined) {
-        peer.failAll(new McpTransportError("The legacy SSE stream ended unexpectedly."));
+        if (streamAbort.signal.aborted) return;
+        notifyUnexpectedDisconnect(new McpTransportError("The legacy SSE stream ended unexpectedly."));
         return;
       }
       if (frame.event !== "message" && frame.event !== "") continue;
@@ -1133,8 +1454,9 @@ async function connectLegacySse(
       options.startupTimeoutSec,
       "initialize",
       (inner) => peer.request("initialize", { ...INITIALIZE_PARAMS }, inner),
-      signal,
+      closeController.signal,
     );
+    clearTimeout(handshakeTimer);
     peer.notify("notifications/initialized");
     const catalog = await collectServerCatalog(
       peer,
@@ -1147,14 +1469,18 @@ async function connectLegacySse(
       initResult,
       catalog,
       close: async () => {
+        closedIntentionally = true;
+        signal?.removeEventListener("abort", onExternalAbort);
         await peer.close();
         streamAbort.abort();
+        closeController.abort();
         await pump.catch(() => undefined);
-        signal?.removeEventListener("abort", onExternalAbort);
       },
     });
   } catch (error) {
+    clearTimeout(handshakeTimer);
     streamAbort.abort();
+    closeController.abort();
     await pump.catch(() => undefined);
     signal?.removeEventListener("abort", onExternalAbort);
     await peer.close().catch(() => undefined);
@@ -1166,6 +1492,17 @@ export async function connectRemoteMcpServer(
   options: RemoteMcpConnectOptions,
   signal?: AbortSignal,
 ): Promise<McpClientConnection> {
+  try {
+    return await connectRemoteInner(options, signal);
+  } catch (error) {
+    throw scrubTransportError(error, options.secretValues);
+  }
+}
+
+async function connectRemoteInner(
+  options: RemoteMcpConnectOptions,
+  signal?: AbortSignal,
+): Promise<McpClientConnection> {
   if (options.transport === "sse") {
     return connectLegacySse(options, signal);
   }
@@ -1173,6 +1510,11 @@ export async function connectRemoteMcpServer(
     return await connectStreamableHttp(options, signal);
   } catch (streamableError) {
     if (streamableError instanceof McpAuthChallengeError) throw streamableError;
+    if (streamableError instanceof McpStreamablePostInitializeError) {
+      throw streamableError.cause instanceof Error
+        ? streamableError.cause
+        : new McpTransportError(errorMessage(streamableError.cause));
+    }
     try {
       return await connectLegacySse(options, signal);
     } catch (sseError) {

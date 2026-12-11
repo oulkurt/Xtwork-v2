@@ -274,6 +274,48 @@ describe("mcpExternalProjection in-process integration", () => {
           );
         expect(threadless.isError).toBe(true);
       }), { includeVisibility: false }));
+
+  it.effect("visibility layer does not misclassify the malformed extmcp__ping name", () =>
+    withServiceAndServer(({ server }) =>
+      Effect.gen(function* () {
+        const registerTool = (name: string) =>
+          server.addTool({
+            tool: new McpSchema.Tool({
+              name,
+              title: name,
+              description: `test tool ${name}`,
+              inputSchema: { type: "object", properties: {} },
+            }),
+            annotations: Context.empty(),
+            handle: () =>
+              Effect.succeed(
+                new McpSchema.CallToolResult({
+                  isError: false,
+                  content: [{ type: "text", text: `ok:${name}` }],
+                }),
+              ),
+          });
+        yield* registerTool("extmcp__ping");
+        yield* registerTool("extmcp__ghostsrv__echo");
+
+        const malformedResult = yield* server
+          .callTool({ name: "extmcp__ping", arguments: {} })
+          .pipe(
+            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, desktopInvocation),
+            Effect.result,
+          );
+        expect(malformedResult._tag).toBe("Success");
+
+        const inactiveExternal = yield* server
+          .callTool({ name: "extmcp__ghostsrv__echo", arguments: {} })
+          .pipe(
+            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, desktopInvocation),
+            Effect.result,
+          );
+        expect(inactiveExternal._tag).toBe("Failure");
+      })));
 });
 
 describe("mcpExternalProjection content mapping", () => {

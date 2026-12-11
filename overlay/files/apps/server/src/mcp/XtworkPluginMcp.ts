@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import { McpSchema, McpServer, Tool } from "effect/ai";
 import { HttpServerRequest } from "effect/http";
+import { isExternalMcpToolName } from "@t3tools/shared/xtworkMcp";
 import {
   desktopContext,
   isImThread,
@@ -125,7 +126,7 @@ export const visibilityLayer = McpServer.visibility(
         target !== "app__current_time" &&
         target !== "app__prepare_feedback" &&
         !target.startsWith("im__") &&
-        !target.startsWith("extmcp__")
+        !isExternalMcpToolName(target)
           ? activeTools.has(target)
           : true,
       );

@@ -13,6 +13,7 @@ import {
   MCP_MARKETPLACE_REGISTRY_URL,
   MCP_OAUTH_REFRESH_BUFFER_SEC,
   MCP_PERSISTED_STORE_VERSION,
+  MCP_REDACTED_PLACEHOLDER,
   MIN_MCP_TIMEOUT_SEC,
   buildExternalMcpToolName,
   buildServerInputFromMarketplace,
@@ -42,6 +43,7 @@ describe("xtworkMcp constants", () => {
   it("defines stable protocol constants", () => {
     expect(EXTERNAL_MCP_TOOL_PREFIX).toBe("extmcp__");
     expect(KEEP_MCP_SECRET_SENTINEL).toBe("__XTWORK_MCP_KEEP_SECRET__");
+    expect(MCP_REDACTED_PLACEHOLDER).toBe("<REDACTED>");
     expect(MCP_PERSISTED_STORE_VERSION).toBe(1);
     expect(DEFAULT_MCP_STDIO_STARTUP_TIMEOUT_SEC).toBe(60);
     expect(DEFAULT_MCP_REMOTE_STARTUP_TIMEOUT_SEC).toBe(30);
@@ -113,6 +115,14 @@ describe("external MCP tool names", () => {
       toolName: "ns__tool",
     });
   });
+
+  it("does not misclassify a plugin tool with a single double-underscore as external", () => {
+    expect(isExternalMcpToolName("extmcp__ping")).toBe(false);
+    expect(parseExternalMcpToolName("extmcp__ping")).toBeNull();
+    expect(isExternalMcpToolName("extmcp__demo__ping")).toBe(true);
+    expect(isExternalMcpToolName("extmcp__")).toBe(false);
+    expect(isExternalMcpToolName("extmcp__BadId__tool")).toBe(false);
+  });
 });
 
 describe("buildUniqueProjectedToolNames", () => {
@@ -125,10 +135,32 @@ describe("buildUniqueProjectedToolNames", () => {
     ]);
     expect(names).toEqual([
       "extmcp__srv__read_file",
-      "extmcp__srv__read_file_2",
-      "extmcp__srv__other",
       "extmcp__srv__read_file_3",
+      "extmcp__srv__other",
+      "extmcp__srv__read_file_2",
     ]);
+  });
+
+  it("never swaps projected names when the server reorders its tools", () => {
+    const forward = buildUniqueProjectedToolNames("srv", [
+      { name: "read file" },
+      { name: "read_file" },
+      { name: "other" },
+      { name: "read file" },
+    ]);
+    const reversed = buildUniqueProjectedToolNames("srv", [
+      { name: "read file" },
+      { name: "other" },
+      { name: "read_file" },
+      { name: "read file" },
+    ]);
+    expect(forward[1]).toBe("extmcp__srv__read_file_3");
+    expect(reversed[2]).toBe("extmcp__srv__read_file_3");
+    expect(reversed[0]).toBe("extmcp__srv__read_file");
+    expect(reversed[3]).toBe("extmcp__srv__read_file_2");
+    const a = buildUniqueProjectedToolNames("srv", [{ name: "zeta" }, { name: "zeta_" }, { name: "zeta" }]);
+    const b = buildUniqueProjectedToolNames("srv", [{ name: "zeta" }, { name: "zeta" }, { name: "zeta_" }]);
+    expect(new Set(a)).toEqual(new Set(b));
   });
 
   it("skips suffixes that collide with real tool names", () => {
@@ -586,6 +618,182 @@ describe("validateAndNormalizeServerInput", () => {
     if (result.config.transport.type !== "stdio") throw new Error("expected stdio");
     expect(result.config.transport.args).toEqual(["-y", "some pkg"]);
   });
+
+  it("treats explicitly declared secretEnvKeys as secret even when names are not sensitive", () => {
+    const result = validateAndNormalizeServerInput(
+      {
+        name: "declared",
+        transport: {
+          type: "stdio",
+          command: "npx",
+          env: { DATABASE_URL: "postgres://user:pw@db", DEBUG: "1" },
+          secretEnvKeys: ["DATABASE_URL"],
+        },
+      },
+      { nowIso },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    if (result.config.transport.type !== "stdio") throw new Error("expected stdio");
+    expect(result.config.transport.env).toEqual({ DEBUG: "1" });
+    expect(result.config.transport.secretEnvKeys).toContain("DATABASE_URL");
+    expect(result.envSecrets).toEqual({ DATABASE_URL: "postgres://user:pw@db" });
+  });
+
+  it("treats explicitly declared secretHeaderKeys as secret even when names are not sensitive", () => {
+    const result = validateAndNormalizeServerInput(
+      {
+        name: "declared-remote",
+        transport: {
+          type: "remote",
+          url: "https://example.com/mcp",
+          headers: { "X-Tenant-Auth": "tenant-secret", "X-Plain": "yes" },
+          secretHeaderKeys: ["X-Tenant-Auth"],
+        },
+      },
+      { nowIso },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    if (result.config.transport.type !== "remote") throw new Error("expected remote");
+    expect(result.config.transport.headers).toEqual({ "X-Plain": "yes" });
+    expect(result.config.transport.secretHeaderKeys).toContain("X-Tenant-Auth");
+    expect(result.headerSecrets).toEqual({ "X-Tenant-Auth": "tenant-secret" });
+  });
+
+  it("retains stored secrets when a redacted export is reimported over the same server", () => {
+    const created = validateAndNormalizeServerInput(
+      {
+        name: "reimport",
+        transport: { type: "stdio", command: "npx", env: { GITHUB_TOKEN: "ghp_real", DEBUG: "1" } },
+      },
+      { nowIso },
+    );
+    if (!created.ok) throw new Error("setup failed");
+    const updated = validateAndNormalizeServerInput(
+      {
+        name: "reimport",
+        transport: {
+          type: "stdio",
+          command: "npx",
+          env: { GITHUB_TOKEN: MCP_REDACTED_PLACEHOLDER, DEBUG: "2" },
+        },
+      },
+      { existing: created.config, nowIso },
+    );
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.retainedEnvSecretKeys).toEqual(["GITHUB_TOKEN"]);
+    expect(updated.envSecrets).toEqual({});
+    expect(JSON.stringify(updated.envSecrets)).not.toContain("<REDACTED>");
+  });
+
+  it("never stores the redacted placeholder as a real secret on fresh create", () => {
+    const result = validateAndNormalizeServerInput(
+      {
+        name: "fresh-redacted",
+        transport: { type: "stdio", command: "npx", env: { GITHUB_TOKEN: MCP_REDACTED_PLACEHOLDER } },
+      },
+      { nowIso },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.envSecrets).toEqual({});
+    if (result.config.transport.type !== "stdio") throw new Error("expected stdio");
+    expect(result.config.transport.secretEnvKeys).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain("ghp");
+  });
+
+  it("extracts sensitive url query params and userinfo passwords into url param secrets", () => {
+    const result = validateAndNormalizeServerInput(
+      {
+        name: "url-secrets",
+        transport: {
+          type: "remote",
+          url: "https://user:s3cret@example.com/mcp?api_key=abc123&plain=x",
+        },
+      },
+      { nowIso },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    if (result.config.transport.type !== "remote") throw new Error("expected remote");
+    expect(result.config.transport.url).not.toContain("s3cret");
+    expect(result.config.transport.url).not.toContain("abc123");
+    expect(result.urlParamSecrets).toEqual({ url_password: "s3cret", api_key: "abc123" });
+    expect(result.config.transport.secretParamKeys).toContain("api_key");
+    expect(result.config.transport.secretParamKeys).toContain("url_password");
+    const redacted = redactMcpServerConfig(result.config);
+    expect(JSON.stringify(redacted)).not.toContain("s3cret");
+    expect(JSON.stringify(redacted)).not.toContain("abc123");
+  });
+
+  it("splits explicit secretParams into urlParamSecrets and retains them through placeholders", () => {
+    const created = validateAndNormalizeServerInput(
+      {
+        name: "urlparams",
+        transport: {
+          type: "remote",
+          url: "https://h.example.com/mcp?token=${token}",
+          secretParams: { token: "tok-live" },
+          secretParamKeys: ["token"],
+        },
+      },
+      { nowIso },
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.urlParamSecrets).toEqual({ token: "tok-live" });
+    if (created.config.transport.type !== "remote") throw new Error("expected remote");
+    expect(created.config.transport.secretParamKeys).toContain("token");
+
+    const updated = validateAndNormalizeServerInput(
+      {
+        name: "urlparams",
+        transport: {
+          type: "remote",
+          url: "https://h.example.com/mcp?token=${token}",
+          secretParams: { token: KEEP_MCP_SECRET_SENTINEL },
+        },
+      },
+      { existing: created.config, nowIso },
+    );
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.retainedUrlParamSecretKeys).toEqual(["token"]);
+    expect(updated.urlParamSecrets).toEqual({});
+
+    const redactedUpdate = validateAndNormalizeServerInput(
+      {
+        name: "urlparams",
+        transport: {
+          type: "remote",
+          url: "https://h.example.com/mcp?token=${token}",
+          secretParams: { token: MCP_REDACTED_PLACEHOLDER },
+        },
+      },
+      { existing: created.config, nowIso },
+    );
+    expect(redactedUpdate.ok).toBe(true);
+    if (!redactedUpdate.ok) return;
+    expect(redactedUpdate.retainedUrlParamSecretKeys).toEqual(["token"]);
+    expect(JSON.stringify(redactedUpdate.urlParamSecrets)).not.toContain("<REDACTED>");
+  });
+
+  it("round-trips placeholder urls through validation without re-extracting secrets", () => {
+    const first = validateAndNormalizeServerInput(
+      {
+        name: "roundtrip",
+        transport: { type: "remote", url: "https://h.example.com/mcp?api_key=${api_key}" },
+      },
+      { nowIso },
+    );
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.urlParamSecrets).toEqual({});
+    if (first.config.transport.type !== "remote") throw new Error("expected remote");
+    expect(first.config.transport.secretParamKeys).toContain("api_key");
+  });
 });
 
 describe("parseMcpServersJson", () => {
@@ -773,9 +981,9 @@ describe("exportMcpServersJson", () => {
 
 describe("normalizePersistedMcpStore", () => {
   it("returns an empty store for garbage input", () => {
-    expect(normalizePersistedMcpStore(null)).toEqual({ version: 1, servers: [] });
-    expect(normalizePersistedMcpStore({})).toEqual({ version: 1, servers: [] });
-    expect(normalizePersistedMcpStore({ servers: "nope" })).toEqual({ version: 1, servers: [] });
+    expect(normalizePersistedMcpStore(null)).toEqual({ version: 1, servers: [], serverSecrets: {} });
+    expect(normalizePersistedMcpStore({})).toEqual({ version: 1, servers: [], serverSecrets: {} });
+    expect(normalizePersistedMcpStore({ servers: "nope" })).toEqual({ version: 1, servers: [], serverSecrets: {} });
   });
 
   it("round-trips valid persisted servers including declared secret keys", () => {
@@ -840,6 +1048,61 @@ describe("normalizePersistedMcpStore", () => {
     });
     expect(store.servers).toHaveLength(1);
     expect(store.servers[0]?.id).toBe("ok");
+  });
+
+  it("defaults secretParamKeys cleanly and migrates inline url secrets into serverSecrets", () => {
+    const store = normalizePersistedMcpStore({
+      version: 1,
+      servers: [
+        {
+          id: "legacy-remote",
+          name: "Legacy Remote",
+          enabled: true,
+          transport: {
+            type: "remote",
+            url: "https://example.com/mcp?api_key={{SECRET_frzlrcns}}",
+            transport: "streamable-http",
+            headers: {},
+            secretHeaderKeys: [],
+            requiresOAuth: false,
+          },
+          startupTimeoutSec: 30,
+          toolTimeoutSec: 120,
+          disabledTools: [],
+          installedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "modern-remote",
+          name: "Modern Remote",
+          enabled: true,
+          transport: {
+            type: "remote",
+            url: "https://example.com/mcp",
+            transport: "streamable-http",
+            headers: {},
+            secretHeaderKeys: [],
+            requiresOAuth: false,
+          },
+          startupTimeoutSec: 30,
+          toolTimeoutSec: 120,
+          disabledTools: [],
+          installedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    });
+    expect(store.servers).toHaveLength(2);
+    const legacy = store.servers.find((server) => server.id === "legacy-remote");
+    if (legacy?.transport.type !== "remote") throw new Error("expected remote");
+    expect(legacy.transport.url).not.toContain("{{SECRET_frzlrcns}}");
+    expect(legacy.transport.secretParamKeys).toContain("api_key");
+    expect(store.serverSecrets["legacy-remote"]).toEqual({ api_key: "{{SECRET_frzlrcns}}" });
+    const modern = store.servers.find((server) => server.id === "modern-remote");
+    if (modern?.transport.type !== "remote") throw new Error("expected remote");
+    expect(modern.transport.secretParamKeys).toEqual([]);
+    expect(store.serverSecrets["modern-remote"]).toBeUndefined();
+    expect(JSON.stringify(store.servers)).not.toContain("{{SECRET_frzlrcns}}");
   });
 });
 
@@ -1002,7 +1265,7 @@ describe("buildServerInputFromMarketplace", () => {
     });
   });
 
-  it("interpolates double-brace placeholders into remote headers", () => {
+  it("never interpolates secret values into remote headers or url", () => {
     const result = buildServerInputFromMarketplace(item, 1, { APIFY_TOKEN: "tok123" }, "Custom Name");
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -1011,8 +1274,17 @@ describe("buildServerInputFromMarketplace", () => {
       type: "remote",
       url: "https://actors-mcp-server.apify.actor/sse",
       transport: "sse",
-      headers: { Authorization: "Bearer tok123" },
     });
+    if (result.input.transport?.type !== "remote") throw new Error("expected remote");
+    expect(result.input.transport.headers).toMatchObject({
+      Authorization: "Bearer {{APIFY_TOKEN}}",
+      APIFY_TOKEN: "tok123",
+    });
+    expect(result.input.transport.secretHeaderKeys).toEqual(["APIFY_TOKEN"]);
+    const serialized = JSON.stringify(result.input);
+    expect(serialized).toContain("Bearer {{APIFY_TOKEN}}");
+    const headerValues = result.input.transport.headers as Record<string, string>;
+    expect(headerValues.Authorization?.includes("tok123") ?? true).toBe(false);
   });
 
   it("fails when required params are missing", () => {
@@ -1066,5 +1338,92 @@ describe("buildServerInputFromMarketplace", () => {
   it("fails for an unknown method index", () => {
     const result = buildServerInputFromMarketplace(item, 9, {});
     expect(result.ok).toBe(false);
+  });
+
+  it("never interpolates secret params into stdio args and keeps the placeholder", () => {
+    const secretArgItem: XtworkMcpMarketplaceItem = {
+      ...item,
+      installMethods: [
+        {
+          id: "secret-arg",
+          label: "Secret Arg",
+          transport: "stdio",
+          command: "vault",
+          args: ["serve", "--token", "${VAULT_TOKEN}"],
+          prerequisites: [],
+          params: [{ key: "VAULT_TOKEN", label: "Vault Token", required: true, target: "arg", secret: true }],
+        },
+      ],
+    };
+    const result = buildServerInputFromMarketplace(secretArgItem, 0, { VAULT_TOKEN: "tok-live-999" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    if (result.input.transport?.type !== "stdio") throw new Error("expected stdio");
+    expect(result.input.transport.args).toEqual(["serve", "--token", "${VAULT_TOKEN}"]);
+    expect(JSON.stringify(result.input.transport.args)).not.toContain("tok-live-999");
+    expect(result.input.transport.env).toEqual({ VAULT_TOKEN: "tok-live-999" });
+    expect(result.input.transport.secretEnvKeys).toEqual(["VAULT_TOKEN"]);
+  });
+
+  it("appends the placeholder to args when a secret arg param has no interpolation anchor", () => {
+    const bareSecretArg: XtworkMcpMarketplaceItem = {
+      ...item,
+      installMethods: [
+        {
+          id: "bare",
+          label: "Bare",
+          transport: "stdio",
+          command: "vault",
+          args: ["serve"],
+          prerequisites: [],
+          params: [{ key: "VAULT_TOKEN", label: "Vault Token", required: true, target: "arg", secret: true }],
+        },
+      ],
+    };
+    const result = buildServerInputFromMarketplace(bareSecretArg, 0, { VAULT_TOKEN: "tok-live-999" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    if (result.input.transport?.type !== "stdio") throw new Error("expected stdio");
+    expect(result.input.transport.args).toEqual(["serve", "${VAULT_TOKEN}"]);
+    expect(JSON.stringify(result.input.transport.args)).not.toContain("tok-live-999");
+    expect(result.input.transport.secretEnvKeys).toEqual(["VAULT_TOKEN"]);
+  });
+
+  it("stores remote url secrets in secretParams with the placeholder intact", () => {
+    const urlSecretItem: XtworkMcpMarketplaceItem = {
+      ...item,
+      installMethods: [
+        {
+          id: "url-secret",
+          label: "URL Secret",
+          transport: "remote",
+          url: "https://api.example.com/mcp/${TENANT_TOKEN}",
+          remoteTransport: "streamable-http",
+          prerequisites: [],
+          params: [{ key: "TENANT_TOKEN", label: "Tenant Token", required: true, target: "url", secret: true }],
+        },
+      ],
+    };
+    const result = buildServerInputFromMarketplace(urlSecretItem, 0, { TENANT_TOKEN: "tok-live-999" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    if (result.input.transport?.type !== "remote") throw new Error("expected remote");
+    expect(result.input.transport.url).toBe("https://api.example.com/mcp/${TENANT_TOKEN}");
+    expect(result.input.transport.url).not.toContain("tok-live-999");
+    expect(result.input.transport.secretParams).toEqual({ TENANT_TOKEN: "tok-live-999" });
+    expect(result.input.transport.secretParamKeys).toEqual(["TENANT_TOKEN"]);
+    expect(result.input.transport.headers ?? {}).toEqual({});
+  });
+
+  it("keeps plain params interpolating into args, env, url, and headers", () => {
+    const result = buildServerInputFromMarketplace(item, 0, {
+      APIFY_TOKEN: "tok123",
+      ACTOR_LIST: "a,b",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.input.transport).toMatchObject({
+      args: ["-y", "@apify/actors-mcp-server", "--actors", "a,b"],
+    });
   });
 });

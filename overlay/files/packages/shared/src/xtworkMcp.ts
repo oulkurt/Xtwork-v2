@@ -1,6 +1,7 @@
 // @effect-diagnostics globalDate:off
 export const EXTERNAL_MCP_TOOL_PREFIX = "extmcp__";
 export const KEEP_MCP_SECRET_SENTINEL = "__XTWORK_MCP_KEEP_SECRET__";
+export const MCP_REDACTED_PLACEHOLDER = "<REDACTED>";
 export const MCP_PERSISTED_STORE_VERSION = 1;
 export const DEFAULT_MCP_STDIO_STARTUP_TIMEOUT_SEC = 60;
 export const DEFAULT_MCP_REMOTE_STARTUP_TIMEOUT_SEC = 30;
@@ -32,6 +33,7 @@ export type XtworkMcpRemoteConfig = {
   readonly transport: XtworkMcpRemoteTransport;
   readonly headers: Readonly<Record<string, string>>;
   readonly secretHeaderKeys: readonly string[];
+  readonly secretParamKeys?: readonly string[];
   readonly requiresOAuth: boolean;
 };
 
@@ -59,6 +61,7 @@ export type XtworkMcpStdioTransportInput = {
   readonly args?: readonly string[] | string;
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string>>;
+  readonly secretEnvKeys?: readonly string[];
 };
 
 export type XtworkMcpRemoteTransportInput = {
@@ -66,6 +69,9 @@ export type XtworkMcpRemoteTransportInput = {
   readonly url: string;
   readonly transport?: XtworkMcpRemoteTransport;
   readonly headers?: Readonly<Record<string, string>>;
+  readonly secretHeaderKeys?: readonly string[];
+  readonly secretParams?: Readonly<Record<string, string>>;
+  readonly secretParamKeys?: readonly string[];
   readonly requiresOAuth?: boolean;
 };
 
@@ -233,8 +239,10 @@ export type XtworkMcpValidateSuccess = {
   readonly config: XtworkMcpServerConfig;
   readonly envSecrets: Readonly<Record<string, string>>;
   readonly headerSecrets: Readonly<Record<string, string>>;
+  readonly urlParamSecrets: Readonly<Record<string, string>>;
   readonly retainedEnvSecretKeys: readonly string[];
   readonly retainedHeaderSecretKeys: readonly string[];
+  readonly retainedUrlParamSecretKeys: readonly string[];
 };
 
 export type XtworkMcpValidateResult = XtworkMcpValidateSuccess | { readonly ok: false; readonly error: string };
@@ -335,11 +343,11 @@ export function buildExternalMcpToolName(serverId: string, toolName: string): st
 }
 
 export function isExternalMcpToolName(name: string): boolean {
-  return name.startsWith(EXTERNAL_MCP_TOOL_PREFIX);
+  return parseExternalMcpToolName(name) !== null;
 }
 
 export function parseExternalMcpToolName(name: string): { readonly serverId: string; readonly toolName: string } | null {
-  if (!isExternalMcpToolName(name)) return null;
+  if (!name.startsWith(EXTERNAL_MCP_TOOL_PREFIX)) return null;
   const remainder = name.slice(EXTERNAL_MCP_TOOL_PREFIX.length);
   const separatorIndex = remainder.indexOf("__");
   if (separatorIndex <= 0) return null;
@@ -353,22 +361,44 @@ export function buildUniqueProjectedToolNames(
   serverId: string,
   tools: readonly { readonly name: string }[],
 ): string[] {
-  const assigned = new Set<string>();
-  const out: string[] = [];
-  for (const tool of tools) {
-    const base = buildExternalMcpToolName(serverId, tool.name);
-    let candidate = base;
-    if (assigned.has(candidate)) {
-      let suffix = 2;
-      while (assigned.has(`${base}_${suffix}`)) {
-        suffix += 1;
-      }
-      candidate = `${base}_${suffix}`;
+  const bases = tools.map((tool) => buildExternalMcpToolName(serverId, tool.name));
+  const baseSet = new Set(bases);
+  const groups = new Map<string, number[]>();
+  bases.forEach((base, index) => {
+    const group = groups.get(base);
+    if (group === undefined) {
+      groups.set(base, [index]);
+    } else {
+      group.push(index);
     }
-    assigned.add(candidate);
-    out.push(candidate);
+  });
+  const assigned = new Set<string>();
+  const byIndex: string[] = new Array<string>(tools.length);
+  for (const [base, indices] of groups) {
+    const ordered = [...indices].sort((left, right) =>
+      tools[left]!.name === tools[right]!.name
+        ? left - right
+        : tools[left]!.name < tools[right]!.name
+          ? -1
+          : 1,
+    );
+    for (const [rank, index] of ordered.entries()) {
+      if (rank === 0) {
+        assigned.add(base);
+        byIndex[index] = base;
+        continue;
+      }
+      let suffix = rank + 1;
+      let candidate = `${base}_${suffix}`;
+      while (assigned.has(candidate) || baseSet.has(candidate)) {
+        suffix += 1;
+        candidate = `${base}_${suffix}`;
+      }
+      assigned.add(candidate);
+      byIndex[index] = candidate;
+    }
   }
-  return out;
+  return byIndex;
 }
 
 export function isSensitiveMcpKey(key: string): boolean {
@@ -410,12 +440,14 @@ export function redactMcpServerConfig(config: XtworkMcpServerConfig): XtworkMcpS
         headers[key] = value;
       }
     }
+    const secretParamKeys = dedupeSorted(transport.secretParamKeys ?? []);
     redactedTransport = {
       type: "remote",
-      url: transport.url,
+      url: scrubUrlForDisplay(transport.url, secretParamKeys),
       transport: transport.transport,
       headers,
       secretHeaderKeys: secretKeys,
+      secretParamKeys,
       requiresOAuth: transport.requiresOAuth,
     };
   }
@@ -564,6 +596,7 @@ function splitSecretEntries(
   input: Readonly<Record<string, string>>,
   existingPlain: Readonly<Record<string, string>>,
   existingSecretKeys: readonly string[],
+  declaredSecretKeys: readonly string[] = [],
 ): {
   readonly plain: Record<string, string>;
   readonly secrets: Record<string, string>;
@@ -573,7 +606,7 @@ function splitSecretEntries(
   const secrets: Record<string, string> = {};
   const retainedSecretKeys: string[] = [];
   for (const [key, rawValue] of Object.entries(input)) {
-    if (rawValue === KEEP_MCP_SECRET_SENTINEL) {
+    if (rawValue === KEEP_MCP_SECRET_SENTINEL || rawValue === MCP_REDACTED_PLACEHOLDER) {
       if (existingSecretKeys.includes(key)) {
         retainedSecretKeys.push(key);
       } else if (Object.prototype.hasOwnProperty.call(existingPlain, key)) {
@@ -584,13 +617,137 @@ function splitSecretEntries(
       }
       continue;
     }
-    if (isSensitiveMcpKey(key)) {
+    if (isSensitiveMcpKey(key) || declaredSecretKeys.includes(key)) {
       secrets[key] = rawValue;
     } else {
       plain[key] = rawValue;
     }
   }
   return { plain, secrets, retainedSecretKeys };
+}
+
+export const MCP_URL_PASSWORD_PARAM_KEY = "url_password";
+
+function hasInterpolation(template: string): boolean {
+  return template.includes("${") || template.includes("{{");
+}
+
+function scrubUrlForDisplay(rawUrl: string, secretParamKeys: readonly string[]): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return rawUrl;
+  }
+  let mutated = false;
+  if (parsed.password.length > 0 && !hasInterpolation(decodeURIComponentSafe(parsed.password))) {
+    parsed.password = MCP_REDACTED_PLACEHOLDER;
+    mutated = true;
+  }
+  const entries: [string, string][] = [];
+  let queryMutated = false;
+  for (const [key, value] of parsed.searchParams.entries()) {
+    if ((isSensitiveMcpKey(key) || secretParamKeys.includes(key)) && value !== MCP_REDACTED_PLACEHOLDER && !hasInterpolation(value)) {
+      entries.push([key, MCP_REDACTED_PLACEHOLDER]);
+      queryMutated = true;
+    } else {
+      entries.push([key, value]);
+    }
+  }
+  if (queryMutated) {
+    const params = new URLSearchParams();
+    for (const [key, value] of entries) {
+      params.append(key, value);
+    }
+    const serialized = params.toString();
+    parsed.search = serialized.length > 0 ? `?${serialized}` : "";
+    mutated = true;
+  }
+  return mutated ? parsed.toString() : rawUrl;
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function extractUrlParamSecrets(
+  rawUrl: string,
+  existingSecretParamKeys: readonly string[],
+): {
+  readonly url: string;
+  readonly secrets: Record<string, string>;
+  readonly placeholderKeys: readonly string[];
+  readonly retainedKeys: readonly string[];
+} {
+  const secrets: Record<string, string> = {};
+  const placeholderKeys: string[] = [];
+  const retainedKeys: string[] = [];
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { url: rawUrl, secrets, placeholderKeys, retainedKeys };
+  }
+  let mutated = false;
+  const noteKey = (key: string) => {
+    if (!placeholderKeys.includes(key)) placeholderKeys.push(key);
+  };
+  const classified = (key: string, value: string): "extract" | "retain" | "skip" => {
+    if (value === `\${${key}}` || value === `{{${key}}}`) {
+      return "retain";
+    }
+    if (value === KEEP_MCP_SECRET_SENTINEL || value === MCP_REDACTED_PLACEHOLDER) {
+      return "retain";
+    }
+    return "extract";
+  };
+
+  const rawPassword = decodeURIComponentSafe(parsed.password);
+  if (rawPassword.length > 0) {
+    const key = MCP_URL_PASSWORD_PARAM_KEY;
+    const verdict = classified(key, rawPassword);
+    noteKey(key);
+    if (verdict === "extract") {
+      secrets[key] = rawPassword;
+    } else if (existingSecretParamKeys.includes(key)) {
+      retainedKeys.push(key);
+    }
+    parsed.password = `\${${key}}`;
+    mutated = true;
+  }
+
+  const entries: [string, string][] = [];
+  let queryMutated = false;
+  for (const [key, value] of parsed.searchParams.entries()) {
+    if (isSensitiveMcpKey(key)) {
+      noteKey(key);
+      const verdict = classified(key, value);
+      if (verdict === "extract") {
+        secrets[key] = value;
+      } else if (existingSecretParamKeys.includes(key)) {
+        if (!retainedKeys.includes(key)) retainedKeys.push(key);
+      }
+      entries.push([key, `\${${key}}`]);
+      queryMutated = true;
+    } else {
+      entries.push([key, value]);
+    }
+  }
+  if (queryMutated) {
+    const params = new URLSearchParams();
+    for (const [key, value] of entries) {
+      params.append(key, value);
+    }
+    const serialized = params.toString();
+    parsed.search = serialized.length > 0 ? `?${serialized}` : "";
+    mutated = true;
+  }
+
+  return { url: mutated ? parsed.toString() : rawUrl, secrets, placeholderKeys, retainedKeys };
 }
 
 export function validateAndNormalizeServerInput(
@@ -642,8 +799,10 @@ export function validateAndNormalizeServerInput(
   let transport: XtworkMcpTransportConfig;
   const envSecrets: Record<string, string> = {};
   const headerSecrets: Record<string, string> = {};
+  const urlParamSecrets: Record<string, string> = {};
   let retainedEnvSecretKeys: string[] = [];
   let retainedHeaderSecretKeys: string[] = [];
+  let retainedUrlParamSecretKeys: string[] = [];
 
   if (rawTransport === undefined || rawTransport === null) {
     if (!existing) {
@@ -652,6 +811,8 @@ export function validateAndNormalizeServerInput(
     transport = existing.transport;
     retainedEnvSecretKeys = existing.transport.type === "stdio" ? [...existing.transport.secretEnvKeys] : [];
     retainedHeaderSecretKeys = existing.transport.type === "remote" ? [...existing.transport.secretHeaderKeys] : [];
+    retainedUrlParamSecretKeys =
+      existing.transport.type === "remote" ? [...(existing.transport.secretParamKeys ?? [])] : [];
   } else if (!isPlainObject(rawTransport)) {
     return { ok: false, error: "Transport configuration must be an object" };
   } else if (rawTransport.type === "stdio") {
@@ -672,16 +833,17 @@ export function validateAndNormalizeServerInput(
     const cwd = asNonEmptyString(rawTransport.cwd);
     const existingStdio = existing && existing.transport.type === "stdio" ? existing.transport : undefined;
     const envInput = isPlainObject(rawTransport.env) ? coerceStringMap(rawTransport.env) : {};
+    const declaredSecretKeys = Array.isArray(rawTransport.secretEnvKeys)
+      ? coerceStringArray(rawTransport.secretEnvKeys)
+      : [];
     const split = splitSecretEntries(
       envInput,
       existingStdio?.env ?? {},
       existingStdio?.secretEnvKeys ?? [],
+      declaredSecretKeys,
     );
     Object.assign(envSecrets, split.secrets);
     retainedEnvSecretKeys = split.retainedSecretKeys;
-    const declaredSecretKeys = Array.isArray(rawTransport.secretEnvKeys)
-      ? coerceStringArray(rawTransport.secretEnvKeys)
-      : [];
     const secretEnvKeys = dedupeSorted([
       ...Object.keys(split.secrets),
       ...split.retainedSecretKeys,
@@ -709,27 +871,55 @@ export function validateAndNormalizeServerInput(
     }
     const existingRemote = existing && existing.transport.type === "remote" ? existing.transport : undefined;
     const headersInput = isPlainObject(rawTransport.headers) ? coerceStringMap(rawTransport.headers) : {};
+    const declaredSecretKeys = Array.isArray(rawTransport.secretHeaderKeys)
+      ? coerceStringArray(rawTransport.secretHeaderKeys)
+      : [];
     const split = splitSecretEntries(
       headersInput,
       existingRemote?.headers ?? {},
       existingRemote?.secretHeaderKeys ?? [],
+      declaredSecretKeys,
     );
     Object.assign(headerSecrets, split.secrets);
     retainedHeaderSecretKeys = split.retainedSecretKeys;
-    const declaredSecretKeys = Array.isArray(rawTransport.secretHeaderKeys)
-      ? coerceStringArray(rawTransport.secretHeaderKeys)
-      : [];
     const secretHeaderKeys = dedupeSorted([
       ...Object.keys(split.secrets),
       ...split.retainedSecretKeys,
       ...declaredSecretKeys,
     ]);
+
+    const previousUrlParamKeys = existingRemote?.secretParamKeys ?? [];
+    const extraction = extractUrlParamSecrets(url, previousUrlParamKeys);
+    Object.assign(urlParamSecrets, extraction.secrets);
+    retainedUrlParamSecretKeys = dedupeSorted(extraction.retainedKeys);
+
+    const declaredParamKeys = Array.isArray(rawTransport.secretParamKeys)
+      ? coerceStringArray(rawTransport.secretParamKeys)
+      : [];
+    const explicitParams = isPlainObject(rawTransport.secretParams)
+      ? coerceStringMap(rawTransport.secretParams)
+      : {};
+    const paramSplit = splitSecretEntries(
+      explicitParams,
+      {},
+      previousUrlParamKeys,
+      declaredParamKeys,
+    );
+    Object.assign(urlParamSecrets, paramSplit.secrets);
+    retainedUrlParamSecretKeys = dedupeSorted([...retainedUrlParamSecretKeys, ...paramSplit.retainedSecretKeys]);
+
+    const interpolatedUrlKeys = dedupeSorted([
+      ...collectInterpolatedKeys(extraction.url),
+      ...collectInterpolatedKeys(decodeURIComponentSafe(extraction.url)),
+    ]);
+    const secretParamKeys = dedupeSorted([...interpolatedUrlKeys, ...declaredParamKeys]);
     transport = {
       type: "remote",
-      url,
+      url: extraction.url,
       transport: transportKind ?? existingRemote?.transport ?? "streamable-http",
       headers: split.plain,
       secretHeaderKeys,
+      secretParamKeys,
       requiresOAuth:
         typeof rawTransport.requiresOAuth === "boolean"
           ? rawTransport.requiresOAuth
@@ -784,8 +974,10 @@ export function validateAndNormalizeServerInput(
     config,
     envSecrets,
     headerSecrets,
+    urlParamSecrets,
     retainedEnvSecretKeys,
     retainedHeaderSecretKeys,
+    retainedUrlParamSecretKeys,
   };
 }
 
@@ -993,7 +1185,7 @@ export function exportMcpServersJson(servers: readonly XtworkMcpServerConfig[]):
     if (transport.type === "stdio") {
       const env: Record<string, string> = { ...transport.env };
       for (const secretKey of transport.secretEnvKeys) {
-        env[secretKey] = "<REDACTED>";
+        env[secretKey] = MCP_REDACTED_PLACEHOLDER;
       }
       const entry: Record<string, unknown> = {
         command: transport.command,
@@ -1010,7 +1202,7 @@ export function exportMcpServersJson(servers: readonly XtworkMcpServerConfig[]):
     } else {
       const headers: Record<string, string> = { ...transport.headers };
       for (const secretKey of transport.secretHeaderKeys) {
-        headers[secretKey] = "<REDACTED>";
+        headers[secretKey] = MCP_REDACTED_PLACEHOLDER;
       }
       const entry: Record<string, unknown> = {
         type: transport.transport,
@@ -1029,11 +1221,15 @@ export function exportMcpServersJson(servers: readonly XtworkMcpServerConfig[]):
   return JSON.stringify({ mcpServers }, null, 2);
 }
 
-export function normalizePersistedMcpStore(raw: unknown): XtworkMcpPersistedStore {
+export function normalizePersistedMcpStore(raw: unknown): XtworkMcpPersistedStore & {
+  readonly serverSecrets: Readonly<Record<string, Readonly<Record<string, string>>>>;
+} {
+  const empty = { version: 1 as const, servers: [], serverSecrets: {} };
   if (!isPlainObject(raw) || !Array.isArray(raw.servers)) {
-    return { version: MCP_PERSISTED_STORE_VERSION, servers: [] };
+    return empty;
   }
   const servers: XtworkMcpServerConfig[] = [];
+  const serverSecrets: Record<string, Record<string, string>> = {};
   const usedIds = new Set<string>();
   for (const entry of raw.servers) {
     if (!isPlainObject(entry)) continue;
@@ -1046,8 +1242,11 @@ export function normalizePersistedMcpStore(raw: unknown): XtworkMcpPersistedStor
     const installedAt = asNonEmptyString(candidate.installedAt) ?? result.config.installedAt;
     const updatedAt = asNonEmptyString(candidate.updatedAt) ?? result.config.updatedAt;
     servers.push({ ...result.config, installedAt, updatedAt });
+    if (Object.keys(result.urlParamSecrets).length > 0) {
+      serverSecrets[result.config.id] = { ...result.urlParamSecrets };
+    }
   }
-  return { version: MCP_PERSISTED_STORE_VERSION, servers };
+  return { version: MCP_PERSISTED_STORE_VERSION, servers, serverSecrets };
 }
 
 function interpolateTemplate(template: string, values: Readonly<Record<string, string>>): string {
@@ -1284,6 +1483,16 @@ export function buildServerInputFromMarketplace(
     }
   }
 
+  const secretKeys = new Set(
+    method.params.filter((param) => param.secret === true).map((param) => param.key),
+  );
+  const plainValues: Record<string, string> = {};
+  for (const [key, value] of Object.entries(values)) {
+    if (!secretKeys.has(key)) {
+      plainValues[key] = value;
+    }
+  }
+
   const interpolatedKeys = new Set<string>();
   const noteKeys = (template: string) => {
     for (const key of collectInterpolatedKeys(template)) {
@@ -1303,24 +1512,35 @@ export function buildServerInputFromMarketplace(
     for (const template of Object.values(method.envTemplate ?? {})) {
       noteKeys(template);
     }
-    const command = typeof method.command === "string" ? interpolateTemplate(method.command, values) : undefined;
+    const command = typeof method.command === "string" ? interpolateTemplate(method.command, plainValues) : undefined;
     if (!command || command.trim().length === 0) {
       return { ok: false, error: `Install method "${method.label}" has no command` };
     }
     const args: string[] = [];
     for (const arg of method.args ?? []) {
-      args.push(interpolateTemplate(arg, values));
+      args.push(interpolateTemplate(arg, plainValues));
     }
     const env: Record<string, string> = {};
     for (const [key, template] of Object.entries(method.envTemplate ?? {})) {
-      env[key] = interpolateTemplate(template, values);
+      env[key] = interpolateTemplate(template, plainValues);
     }
+    const secretEnvKeys: string[] = [];
     for (const param of method.params) {
-      if (param.target === "env" && !interpolatedKeys.has(param.key) && values[param.key] !== undefined) {
-        env[param.key] = values[param.key] ?? "";
+      const value = values[param.key];
+      if (param.secret === true) {
+        if (value === undefined) continue;
+        env[param.key] = value;
+        if (!secretEnvKeys.includes(param.key)) secretEnvKeys.push(param.key);
+        if (param.target === "arg" && !args.some((arg) => collectInterpolatedKeys(arg).includes(param.key))) {
+          args.push(`\${${param.key}}`);
+        }
+        continue;
       }
-      if (param.target === "arg" && !interpolatedKeys.has(param.key) && values[param.key] !== undefined) {
-        args.push(values[param.key] ?? "");
+      if (param.target === "env" && !interpolatedKeys.has(param.key) && value !== undefined) {
+        env[param.key] = value;
+      }
+      if (param.target === "arg" && !interpolatedKeys.has(param.key) && value !== undefined) {
+        args.push(value);
       }
     }
     return {
@@ -1329,7 +1549,13 @@ export function buildServerInputFromMarketplace(
         name,
         registryId: item.id,
         description: item.description,
-        transport: { type: "stdio", command, args, env },
+        transport: {
+          type: "stdio",
+          command,
+          args,
+          env,
+          ...(secretEnvKeys.length > 0 ? { secretEnvKeys } : {}),
+        },
       },
     };
   }
@@ -1342,17 +1568,32 @@ export function buildServerInputFromMarketplace(
   for (const template of Object.values(method.headersTemplate ?? {})) {
     noteKeys(template);
   }
-  const url = interpolateTemplate(urlTemplate, values);
+  const url = interpolateTemplate(urlTemplate, plainValues);
   const headers: Record<string, string> = {};
   for (const [key, template] of Object.entries(method.headersTemplate ?? {})) {
-    headers[key] = interpolateTemplate(template, values);
+    headers[key] = interpolateTemplate(template, plainValues);
   }
+  const secretHeaderKeys: string[] = [];
+  const secretParams: Record<string, string> = {};
+  const secretParamKeys: string[] = [];
   for (const param of method.params) {
-    if (param.target === "header" && !interpolatedKeys.has(param.key) && values[param.key] !== undefined) {
-      headers[param.key] = values[param.key] ?? "";
+    const value = values[param.key];
+    if (param.secret === true) {
+      if (value === undefined) continue;
+      if (param.target === "url") {
+        secretParams[param.key] = value;
+        if (!secretParamKeys.includes(param.key)) secretParamKeys.push(param.key);
+      } else {
+        headers[param.key] = value;
+        if (!secretHeaderKeys.includes(param.key)) secretHeaderKeys.push(param.key);
+      }
+      continue;
     }
-    if (param.target === "env" && !interpolatedKeys.has(param.key) && values[param.key] !== undefined) {
-      headers[param.key] = values[param.key] ?? "";
+    if (param.target === "header" && !interpolatedKeys.has(param.key) && value !== undefined) {
+      headers[param.key] = value;
+    }
+    if (param.target === "env" && !interpolatedKeys.has(param.key) && value !== undefined) {
+      headers[param.key] = value;
     }
   }
   return {
@@ -1366,6 +1607,9 @@ export function buildServerInputFromMarketplace(
         url,
         transport: method.remoteTransport ?? "streamable-http",
         headers,
+        ...(secretHeaderKeys.length > 0 ? { secretHeaderKeys } : {}),
+        ...(Object.keys(secretParams).length > 0 ? { secretParams } : {}),
+        ...(secretParamKeys.length > 0 ? { secretParamKeys } : {}),
       },
     },
   };

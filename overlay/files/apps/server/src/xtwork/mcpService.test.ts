@@ -4,10 +4,13 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KEEP_MCP_SECRET_SENTINEL } from "@t3tools/shared/xtworkMcp";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { canonicalResourceUrl } from "./mcpOAuth.ts";
 import { McpAuthChallengeError, McpTransportError, type McpClientConnection } from "./mcpTransports.ts";
-import { makeMcpService, type McpServiceShape } from "./mcpService.ts";
+import { layer as mcpServiceLayer, makeMcpService, XtworkMcpService, type McpServiceShape } from "./mcpService.ts";
 import { memorySecrets, type SecretStore } from "./secretStore.ts";
 
 const tempDirs: string[] = [];
@@ -581,5 +584,443 @@ describe("mcpService change notifications", () => {
       await runFx(service.updateServer("echo-server", { enabled: true }));
       expect(calls).toBe(beforeUnsub);
     });
+  });
+});
+
+describe("mcpService lifecycle hardening", () => {
+  it("closes the previous client before reconnecting", async () => {
+    const events: string[] = [];
+    await runService(async ({ service }) => {
+      await runFx(service.createServer(stdioInput()));
+      events.length = 0;
+      await runFx(service.reconnectServer("echo-server"));
+      expect(events.slice(0, 2)).toEqual(["close", "connect"]);
+    }, {
+      connectStdioImpl: async (opts, { stdioCalls }) => {
+        stdioCalls.push(opts);
+        events.push("connect");
+        const connection = makeFakeConnection();
+        return {
+          ...connection,
+          close: async () => {
+            events.push("close");
+          },
+        };
+      },
+    });
+  });
+
+  it("moves the server into an error state and clears tools when the transport drops unexpectedly", async () => {
+    let capturedDisconnect: ((reason: Error) => void) | undefined;
+    await runService(async ({ service }) => {
+      let toolChangeCount = 0;
+      service.onToolsChanged(() => {
+        toolChangeCount += 1;
+      });
+      await runFx(service.createServer(stdioInput()));
+      expect(service.getActiveProjectedTools().length).toBeGreaterThan(0);
+      const beforeDisconnect = toolChangeCount;
+      capturedDisconnect?.(new McpTransportError("process exited unexpectedly", { stderrTail: "tail-trace" }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const snapshot = await runFx(service.getServer("echo-server"));
+      expect(snapshot.connection.status).toBe("error");
+      if (snapshot.connection.status === "error") {
+        expect(snapshot.connection.error).toMatch(/process exited unexpectedly/);
+        expect(snapshot.connection.stderrTail).toBe("tail-trace");
+      }
+      expect(snapshot.tools).toEqual([]);
+      expect(service.getActiveProjectedTools()).toEqual([]);
+      expect(toolChangeCount).toBeGreaterThan(beforeDisconnect);
+    }, {
+      connectStdioImpl: async (opts, { stdioCalls }) => {
+        stdioCalls.push(opts);
+        capturedDisconnect = opts.onDisconnect as (reason: Error) => void;
+        return makeFakeConnection();
+      },
+    });
+  });
+
+  it("ignores disconnect notifications from superseded generations", async () => {
+    const disconnects: Array<(reason: Error) => void> = [];
+    await runService(async ({ service }) => {
+      await runFx(service.createServer(stdioInput()));
+      expect(disconnects).toHaveLength(1);
+      await runFx(service.reconnectServer("echo-server"));
+      expect(disconnects).toHaveLength(2);
+      disconnects[0]?.(new Error("stale generation exit"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const snapshot = await runFx(service.getServer("echo-server"));
+      expect(snapshot.connection.status).toBe("connected");
+      expect(snapshot.tools.length).toBeGreaterThan(0);
+    }, {
+      connectStdioImpl: async (opts, { stdioCalls }) => {
+        stdioCalls.push(opts);
+        disconnects.push(opts.onDisconnect as (reason: Error) => void);
+        return makeFakeConnection();
+      },
+    });
+  });
+
+  it("expands secret placeholders in stdio args and env at connect time only", async () => {
+    await runService(async ({ service, secrets, stdioCalls, stateDir }) => {
+      await runFx(
+        service.createServer({
+          name: "Templated Server",
+          transport: {
+            type: "stdio",
+            command: "node",
+            args: ["run", "--token", "${MCP_API_KEY}"],
+            env: {
+              MCP_API_KEY: "unit-dummy-111",
+              COMPOSED: "prefix-${MCP_API_KEY}-suffix",
+            },
+          },
+        }),
+      );
+      expect(await secrets.get("env:templated-server:MCP_API_KEY")).toBe("unit-dummy-111");
+      const spawnArgs = stdioCalls[0]?.args as string[];
+      expect(spawnArgs).toEqual(["run", "--token", "unit-dummy-111"]);
+      const spawnEnv = stdioCalls[0]?.env as Record<string, string>;
+      expect(spawnEnv.COMPOSED).toBe("prefix-unit-dummy-111-suffix");
+      expect(spawnEnv.MCP_API_KEY).toBe("unit-dummy-111");
+      const raw = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      expect(raw).not.toContain("unit-dummy-111");
+      expect(raw).toContain("${MCP_API_KEY}");
+    });
+  });
+
+  it("extracts url credentials into the secret store and expands them only for the live connection", async () => {
+    await runService(async ({ service, secrets, remoteCalls, stateDir }) => {
+      const created = await runFx(
+        service.createServer({
+          name: "Param Server",
+          transport: {
+            type: "remote",
+            url: "http://127.0.0.1:9/mcp?api_key=mycooltoken&plain=visible",
+          },
+        }),
+      );
+      expect(await secrets.get("param:param-server:api_key")).toBe("mycooltoken");
+      if (created.server.config.transport.type === "remote") {
+        expect(created.server.config.transport.url).not.toContain("mycooltoken");
+      }
+      const connectUrl = remoteCalls[0]?.url as string;
+      expect(connectUrl).toContain("api_key=mycooltoken");
+      expect(connectUrl).toContain("plain=visible");
+      expect(connectUrl).not.toContain("%24%7B");
+      const raw = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      expect(raw).not.toContain("mycooltoken");
+    });
+  });
+
+  it("fails fast when a referenced url secret parameter is missing", async () => {
+    await runService(async ({ service }) => {
+      const created = await runFx(
+        service.createServer({
+          name: "Missing Param",
+          transport: {
+            type: "remote",
+            url: "http://127.0.0.1:9/mcp?api_key=%24%7Bapi_key%7D",
+            secretParamKeys: ["api_key"],
+          },
+        }),
+      );
+      expect(created.server.connection.status).toBe("error");
+      if (created.server.connection.status === "error") {
+        expect(created.server.connection.error).toMatch(/api_key/);
+      }
+    });
+  });
+
+  it("reloading a persisted store re-migrates legacy inline url secrets into the secret store", async () => {
+    const stateDir = createTempDir();
+    const secrets = memorySecrets();
+    writeFileSync(
+      join(stateDir, "mcp-servers.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "legacy-remote",
+            name: "Legacy Remote",
+            enabled: true,
+            transport: {
+              type: "remote",
+              url: "http://127.0.0.1:9/mcp?api_key=zzz-dummy-secret-zzz",
+              transport: "streamable-http",
+              headers: {},
+              secretHeaderKeys: [],
+              requiresOAuth: false,
+            },
+            startupTimeoutSec: 30,
+            toolTimeoutSec: 120,
+            disabledTools: [],
+            installedAt: new Date(0).toISOString(),
+            updatedAt: new Date(0).toISOString(),
+          },
+        ],
+      }),
+    );
+    await runService(async ({ service, remoteCalls }) => {
+      await runFx(service.initialize());
+      expect(await secrets.get("param:legacy-remote:api_key")).toBe("zzz-dummy-secret-zzz");
+      const connectUrl = remoteCalls[0]?.url as string;
+      expect(connectUrl).toContain("api_key=zzz-dummy-secret-zzz");
+      expect(connectUrl).not.toContain("%24%7B");
+      const raw = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      expect(raw).not.toContain("zzz-dummy-secret-zzz");
+    }, { stateDir, secrets });
+  });
+
+  it("serializes concurrent persists so the final file matches the newest config state", async () => {
+    await runService(async ({ service, stateDir }) => {
+      await runFx(service.createServer(stdioInput()));
+      await Promise.all([
+        runFx(service.toggleTool("echo-server", "echo", false)),
+        runFx(service.updateServer("echo-server", { description: "final description" })),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const raw = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      const persisted = JSON.parse(raw) as {
+        servers: Array<{ description?: string; disabledTools: string[] }>;
+      };
+      const entry = persisted.servers[0];
+      expect(entry?.description).toBe("final description");
+      expect(entry?.disabledTools).toEqual(["echo"]);
+      const snapshot = await runFx(service.getSnapshot());
+      expect(snapshot.servers[0]?.config.disabledTools).toEqual(["echo"]);
+    });
+  });
+
+  it("revokes oauth credentials when the transport switches away from remote", async () => {
+    await runService(async ({ service, secrets }) => {
+      await secrets.set(
+        "oauth:echo-server",
+        JSON.stringify({ accessToken: "dummytoken", resourceUrl: "http://127.0.0.1:9/mcp" }),
+      );
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp", requiresOAuth: true },
+        }),
+      );
+      expect(await secrets.get("oauth:echo-server")).toBeDefined();
+      await runFx(
+        service.updateServer("echo-server", {
+          transport: { type: "stdio", command: "node", args: [] },
+        }),
+      );
+      expect(await secrets.get("oauth:echo-server")).toBeUndefined();
+    });
+  });
+
+  it("revokes oauth credentials when the remote url changes", async () => {
+    await runService(async ({ service, secrets }) => {
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp", requiresOAuth: true },
+        }),
+      );
+      await secrets.set(
+        "oauth:echo-server",
+        JSON.stringify({ accessToken: "dummytoken", resourceUrl: "http://127.0.0.1:9/mcp" }),
+      );
+      await runFx(
+        service.updateServer("echo-server", {
+          transport: { type: "remote", url: "http://127.0.0.1:9/other" },
+        }),
+      );
+      expect(await secrets.get("oauth:echo-server")).toBeUndefined();
+    });
+  });
+
+  it("keeps oauth credentials when an unrelated remote field changes", async () => {
+    await runService(async ({ service, secrets }) => {
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp", requiresOAuth: true },
+        }),
+      );
+      await secrets.set(
+        "oauth:echo-server",
+        JSON.stringify({ accessToken: "dummytoken", resourceUrl: "http://127.0.0.1:9/mcp" }),
+      );
+      await runFx(service.updateServer("echo-server", { description: "no transport change" }));
+      expect(await secrets.get("oauth:echo-server")).toBeDefined();
+    });
+  });
+
+  it("passes a dynamic access token lookup to remote connectors when oauth tokens exist", async () => {
+    await runService(async ({ service, secrets, remoteCalls }) => {
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp", requiresOAuth: true },
+        }),
+      );
+      const resourceUrl = canonicalResourceUrl("http://127.0.0.1:9/mcp");
+      const nowSec = Math.floor(Date.now() / 1_000);
+      await secrets.set(
+        "oauth:echo-server",
+        JSON.stringify({ accessToken: "dummytoken", expiresAt: nowSec + 3600, resourceUrl }),
+      );
+      await runFx(service.reconnectServer("echo-server"));
+      const call = remoteCalls[remoteCalls.length - 1];
+      expect(typeof call?.getAccessToken).toBe("function");
+      const token = await (call?.getAccessToken as () => Promise<string | undefined>)();
+      expect(token).toBe("dummytoken");
+      expect(call?.accessToken).toBe("dummytoken");
+      expect(typeof call?.onAuthRejected).toBe("function");
+    });
+  });
+
+  it("blocks disabled colliding tools by their raw tool name", async () => {
+    await runService(async ({ service }) => {
+      await runFx(
+        service.createServer({
+          name: "Collision Server",
+          transport: { type: "stdio", command: "node", args: [] },
+        }),
+      );
+      await runFx(service.toggleTool("collision-server", "foo.bar", false));
+      await expect(service.callProjectedTool("extmcp__collision-server__foo_bar", {})).rejects.toThrow(/disabled/);
+    }, {
+      connectStdioImpl: async (opts, { stdioCalls }) => {
+        stdioCalls.push(opts);
+        return makeFakeConnection({
+          tools: [
+            { name: "foo_bar", description: "underscore", inputSchema: { type: "object" } },
+            { name: "foo.bar", description: "dotted", inputSchema: { type: "object" } },
+          ],
+        });
+      },
+    });
+  });
+
+  it("detectLocalConfigs redacts secret values from detected previews", async () => {
+    const home = createTempDir();
+    const almaPath = join(home, "alma.json");
+    writeFileSync(
+      almaPath,
+      JSON.stringify({
+        mcpServers: {
+          "Secret Server": {
+            command: "node",
+            args: ["x.mjs"],
+            env: { PLAIN_FLAG: "ok", MCP_API_KEY: "unit-dummy-111" },
+          },
+          "Remote Secret": {
+            url: "http://127.0.0.1:9/mcp",
+            headers: { Authorization: "Bearer unit-dummy-111", "x-plain": "1" },
+          },
+        },
+      }),
+    );
+    await runService(async ({ service }) => {
+      const detected = await runFx(service.detectLocalConfigs());
+      const serialized = JSON.stringify(detected.detected);
+      expect(serialized).not.toContain("unit-dummy-111");
+      const stdioEntry = detected.detected.find((entry) => entry.name === "Secret Server");
+      expect(stdioEntry?.input.transport?.type).toBe("stdio");
+      if (stdioEntry?.input.transport?.type === "stdio") {
+        expect(stdioEntry.input.transport.env?.MCP_API_KEY).toBeUndefined();
+        expect(stdioEntry.input.transport.env?.PLAIN_FLAG).toBe("ok");
+        expect(stdioEntry.input.transport.secretEnvKeys).toEqual(["MCP_API_KEY"]);
+      }
+      const remoteEntry = detected.detected.find((entry) => entry.name === "Remote Secret");
+      if (remoteEntry?.input.transport?.type === "remote") {
+        expect(remoteEntry.input.transport.headers?.Authorization).toBeUndefined();
+        expect(remoteEntry.input.transport.headers?.["x-plain"]).toBe("1");
+        expect(remoteEntry.input.transport.secretHeaderKeys).toEqual(["Authorization"]);
+      }
+    }, { localConfigPaths: { alma: almaPath, claudeCode: join(home, "nope1.json"), cursor: join(home, "nope2.json") } });
+  });
+
+  it("imports local selections server-side so secrets never cross http", async () => {
+    const home = createTempDir();
+    const almaPath = join(home, "alma.json");
+    writeFileSync(
+      almaPath,
+      JSON.stringify({
+        mcpServers: {
+          "Secret Server": {
+            command: "node",
+            args: ["x.mjs"],
+            env: { MCP_API_KEY: "unit-dummy-111" },
+          },
+        },
+      }),
+    );
+    await runService(async ({ service, secrets, stdioCalls }) => {
+      const result = await runFx(
+        service.importServers({ localSelections: [{ source: "alma", name: "Secret Server" }] }),
+      );
+      expect(result.importedIds).toEqual(["secret-server"]);
+      expect(result.errors).toEqual([]);
+      expect(await secrets.get("env:secret-server:MCP_API_KEY")).toBe("unit-dummy-111");
+      const spawnEnv = stdioCalls[0]?.env as Record<string, string>;
+      expect(spawnEnv.MCP_API_KEY).toBe("unit-dummy-111");
+
+      const missing = await runFx(
+        service.importServers({ localSelections: [{ source: "alma", name: "Ghost Server" }] }),
+      );
+      expect(missing.importedIds).toEqual([]);
+      expect(missing.errors[0]?.error).toMatch(/Ghost Server/);
+    }, { localConfigPaths: { alma: almaPath, claudeCode: join(home, "nope1.json"), cursor: join(home, "nope2.json") } });
+  });
+
+  it("the service layer auto-starts initialize without a manual call", async () => {
+    const stateDir = createTempDir();
+    writeFileSync(
+      join(stateDir, "mcp-servers.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "auto-server",
+            name: "Auto Server",
+            enabled: true,
+            transport: {
+              type: "stdio",
+              command: "node",
+              args: ["definitely-missing-fixture-file.mjs"],
+              env: {},
+              secretEnvKeys: [],
+            },
+            startupTimeoutSec: 5,
+            toolTimeoutSec: 120,
+            disabledTools: [],
+            installedAt: new Date(0).toISOString(),
+            updatedAt: new Date(0).toISOString(),
+          },
+        ],
+      }),
+    );
+    const { WorkingDirectory } = await import("@t3tools/shared/HostProcess");
+    const cwdLayer = Layer.succeed(WorkingDirectory, stateDir) as Layer.Layer<never>;
+    const built = Layer.build(mcpServiceLayer.pipe(Layer.provide(cwdLayer)));
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const env = yield* built;
+          const service = Context.get(env, XtworkMcpService);
+          const probe = async (): Promise<string> => {
+            const deadline = Date.now() + 10_000;
+            let status = "disconnected";
+            while (Date.now() < deadline) {
+              const snapshot = await runFx(service.getSnapshot());
+              status = snapshot.servers[0]?.connection.status ?? "missing";
+              if (status !== "disconnected" && status !== "connecting") return status;
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            return status;
+          };
+          const status = yield* Effect.promise(probe);
+          expect(status).toBe("error");
+        }),
+      ),
+    );
   });
 });

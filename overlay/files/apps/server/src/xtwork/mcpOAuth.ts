@@ -242,11 +242,31 @@ function parseAuthorizationServerMetadata(json: unknown): AuthorizationServerMet
 export function canonicalResourceUrl(serverUrl: string): string {
   try {
     const url = new URL(serverUrl);
-    url.hash = "";
-    return url.toString();
+    let pathname = url.pathname.replace(/\/+$/u, "");
+    if (pathname.length === 0) pathname = "/";
+    return `${url.origin}${pathname}`;
   } catch {
     return serverUrl;
   }
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
+}
+
+function assertSecureOAuthEndpoint(rawUrl: string, label: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`The OAuth ${label} "${rawUrl}" is not a valid url.`);
+  }
+  if (parsed.protocol === "https:") return rawUrl;
+  if (parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname)) return rawUrl;
+  throw new Error(
+    `The OAuth ${label} "${rawUrl}" must use https (http is only allowed for loopback hosts).`,
+  );
 }
 
 export function pendingServerKey(serverUrl: string): string {
@@ -267,10 +287,22 @@ export class McpOAuthManager {
   private readonly fetchFn: typeof fetch;
   private readonly pendingFlows = new Map<string, PendingFlow>();
   private readonly oauthListeners = new Set<(serverId: string, state: XtworkMcpOAuthState) => void>();
+  private readonly epochByServer = new Map<string, number>();
+  private readonly inFlightRefreshes = new Map<string, Promise<McpOAuthRefreshOutcome>>();
 
   constructor(options: McpOAuthManagerOptions) {
     this.secrets = options.secrets;
     this.fetchFn = options.fetchFn ?? fetch;
+  }
+
+  private currentEpoch(serverId: string): number {
+    return this.epochByServer.get(serverId) ?? 0;
+  }
+
+  private bumpEpoch(serverId: string): number {
+    const next = this.currentEpoch(serverId) + 1;
+    this.epochByServer.set(serverId, next);
+    return next;
   }
 
   onOAuthStateChanged(listener: (serverId: string, state: XtworkMcpOAuthState) => void): () => void {
@@ -399,9 +431,17 @@ export class McpOAuthManager {
     };
   }
 
-  async getAccessToken(serverId: string): Promise<string | undefined> {
+  private bundleMatchesResource(bundle: McpOAuthTokenBundle, expectedServerUrl: string | undefined): boolean {
+    if (expectedServerUrl === undefined) return true;
+    if (bundle.resourceUrl === undefined) return false;
+    return canonicalResourceUrl(bundle.resourceUrl) === canonicalResourceUrl(expectedServerUrl);
+  }
+
+  async getAccessToken(serverId: string, expectedServerUrl?: string): Promise<string | undefined> {
     const bundle = await this.readBundle(serverId);
-    return bundle?.accessToken;
+    if (bundle === undefined) return undefined;
+    if (!this.bundleMatchesResource(bundle, expectedServerUrl)) return undefined;
+    return bundle.accessToken;
   }
 
   private async discoverProtectedResourceMetadata(
@@ -554,7 +594,7 @@ export class McpOAuthManager {
     serverId: string,
     serverUrl: string,
     callbackBaseUrl: string,
-    hints?: { readonly resourceMetadataUrl?: string; readonly scope?: string },
+    hints?: { readonly resourceMetadataUrl?: string; readonly scope?: string; readonly force?: boolean },
   ): Promise<McpOAuthStartResult> {
     this.pruneExpiredFlows();
     const fail = async (error: string): Promise<McpOAuthStartResult> => {
@@ -564,7 +604,8 @@ export class McpOAuthManager {
       this.emit(serverId, oauth);
       return { status: "error", error, oauth };
     };
-    const refreshed = await this.refreshIfNeeded(serverId);
+    const refreshed =
+      hints?.force === true ? "force" : await this.refreshIfNeeded(serverId, serverUrl);
     if (refreshed === "valid" || refreshed === "refreshed") {
       const oauth = await this.getOAuthState(serverId);
       return { status: "authorized", oauth };
@@ -574,11 +615,16 @@ export class McpOAuthManager {
       serverUrl,
       hints?.resourceMetadataUrl,
     );
-    const resourceUrl = resourceMetadata?.resource ?? canonicalResourceUrl(serverUrl);
-    const authorizationServerCandidates =
-      resourceMetadata !== undefined && resourceMetadata.authorizationServers.length > 0
-        ? resourceMetadata.authorizationServers
-        : [new URL(serverUrl).origin];
+    const resourceUrl = canonicalResourceUrl(resourceMetadata?.resource ?? serverUrl);
+    let authorizationServerCandidates: readonly string[];
+    try {
+      authorizationServerCandidates =
+        resourceMetadata !== undefined && resourceMetadata.authorizationServers.length > 0
+          ? resourceMetadata.authorizationServers
+          : [new URL(serverUrl).origin];
+    } catch {
+      return fail(`The MCP server url "${serverUrl}" is not a valid url.`);
+    }
 
     let metadata: AuthorizationServerMetadata | undefined;
     let authorizationServerUrl: string | undefined;
@@ -592,6 +638,16 @@ export class McpOAuthManager {
     }
     if (metadata === undefined || authorizationServerUrl === undefined) {
       return fail("Could not discover the OAuth authorization server metadata for this MCP server.");
+    }
+
+    try {
+      assertSecureOAuthEndpoint(metadata.authorizationEndpoint, "authorization endpoint");
+      assertSecureOAuthEndpoint(metadata.tokenEndpoint, "token endpoint");
+      if (metadata.registrationEndpoint !== undefined) {
+        assertSecureOAuthEndpoint(metadata.registrationEndpoint, "registration endpoint");
+      }
+    } catch (error) {
+      return fail(errorMessage(error));
     }
 
     const base = callbackBaseUrl.replace(/\/+$/u, "");
@@ -658,6 +714,12 @@ export class McpOAuthManager {
     this.pendingFlows.set(state, flow);
 
     const authUrl = this.buildAuthorizationUrl(state, flow);
+    try {
+      assertSecureOAuthEndpoint(authUrl, "authorization url");
+    } catch (error) {
+      this.pendingFlows.delete(state);
+      return fail(errorMessage(error));
+    }
     const oauth: XtworkMcpOAuthState = {
       status: "authorizing",
       authUrl,
@@ -699,6 +761,9 @@ export class McpOAuthManager {
       return { ok: false, serverId: flow.serverId, error: "Missing authorization code" };
     }
 
+    const startEpoch = this.currentEpoch(flow.serverId);
+    const isFenced = (): boolean => this.currentEpoch(flow.serverId) !== startEpoch;
+
     const body = new URLSearchParams({
       grant_type: "authorization_code",
       code: input.code,
@@ -710,6 +775,19 @@ export class McpOAuthManager {
     if (flow.clientSecret !== undefined) {
       body.set("client_secret", flow.clientSecret);
     }
+
+    const failExchange = async (message: string): Promise<McpOAuthCallbackResult> => {
+      if (isFenced()) {
+        return { ok: false, serverId: flow.serverId, error: message };
+      }
+      const existing = await this.readBundle(flow.serverId);
+      if (!isFenced()) {
+        await this.writeBundle(flow.serverId, { ...(existing ?? {}), lastError: message }).catch(() => undefined);
+      }
+      const oauth: XtworkMcpOAuthState = { status: "error", error: message };
+      this.emit(flow.serverId, oauth);
+      return { ok: false, serverId: flow.serverId, oauth, error: message };
+    };
 
     let response: Response;
     try {
@@ -729,12 +807,7 @@ export class McpOAuthManager {
         clearTimeout(timer);
       }
     } catch (error) {
-      const message = `Token exchange failed: ${errorMessage(error)}`;
-      const existing = await this.readBundle(flow.serverId);
-      await this.writeBundle(flow.serverId, { ...(existing ?? {}), lastError: message }).catch(() => undefined);
-      const oauth: XtworkMcpOAuthState = { status: "error", error: message };
-      this.emit(flow.serverId, oauth);
-      return { ok: false, serverId: flow.serverId, oauth, error: message };
+      return failExchange(`Token exchange failed: ${errorMessage(error)}`);
     }
 
     if (!response.ok) {
@@ -748,12 +821,7 @@ export class McpOAuthManager {
         }
       } catch {
       }
-      const message = `Token exchange failed with HTTP ${response.status}${detail}`;
-      const existing = await this.readBundle(flow.serverId);
-      await this.writeBundle(flow.serverId, { ...(existing ?? {}), lastError: message }).catch(() => undefined);
-      const oauth: XtworkMcpOAuthState = { status: "error", error: message };
-      this.emit(flow.serverId, oauth);
-      return { ok: false, serverId: flow.serverId, oauth, error: message };
+      return failExchange(`Token exchange failed with HTTP ${response.status}${detail}`);
     }
 
     let payload: unknown;
@@ -768,28 +836,37 @@ export class McpOAuthManager {
       return { ok: false, serverId: flow.serverId, error: message };
     }
 
+    if (isFenced()) {
+      return {
+        ok: false,
+        serverId: flow.serverId,
+        error: "Authorization completed but the server's credentials were revoked during the exchange; the grant was discarded.",
+      };
+    }
+
+    const accessToken = payload.access_token;
     const nowSec = Math.floor(Date.now() / 1_000);
     const expiresIn = typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in)
       ? Math.max(0, Math.floor(payload.expires_in))
       : undefined;
-    const existing = await this.readBundle(flow.serverId);
+    const refreshToken =
+      typeof payload.refresh_token === "string" && payload.refresh_token.length > 0
+        ? payload.refresh_token
+        : undefined;
+    const scope =
+      typeof payload.scope === "string" && payload.scope.length > 0
+        ? payload.scope
+        : flow.scope;
     await this.writeBundle(flow.serverId, {
-      ...(existing ?? {}),
-      accessToken: payload.access_token,
-      ...(typeof payload.refresh_token === "string" && payload.refresh_token.length > 0
-        ? { refreshToken: payload.refresh_token }
-        : {}),
-      ...(expiresIn !== undefined ? { expiresAt: nowSec + expiresIn } : {}),
-      ...(typeof payload.scope === "string" && payload.scope.length > 0
-        ? { scope: payload.scope }
-        : flow.scope !== undefined
-          ? { scope: flow.scope }
-          : {}),
+      accessToken,
+      refreshToken,
+      expiresAt: expiresIn !== undefined ? nowSec + expiresIn : undefined,
+      scope,
       clientId: flow.clientId,
-      ...(flow.clientSecret !== undefined ? { clientSecret: flow.clientSecret } : {}),
+      clientSecret: flow.clientSecret,
       authorizationServerUrl: flow.authorizationServerUrl,
       tokenEndpoint: flow.tokenEndpoint,
-      ...(flow.registrationEndpoint !== undefined ? { registrationEndpoint: flow.registrationEndpoint } : {}),
+      registrationEndpoint: flow.registrationEndpoint,
       resourceUrl: flow.resourceUrl,
       lastError: undefined,
     });
@@ -799,16 +876,43 @@ export class McpOAuthManager {
     return { ok: true, serverId: flow.serverId, oauth };
   }
 
-  async refreshIfNeeded(serverId: string): Promise<McpOAuthRefreshOutcome> {
+  async refreshIfNeeded(serverId: string, expectedServerUrl?: string): Promise<McpOAuthRefreshOutcome> {
+    const inFlight = this.inFlightRefreshes.get(serverId);
+    if (inFlight !== undefined) {
+      return inFlight;
+    }
+    const refreshPromise = this.performRefresh(serverId, expectedServerUrl);
+    this.inFlightRefreshes.set(serverId, refreshPromise);
+    try {
+      return await refreshPromise;
+    } finally {
+      if (this.inFlightRefreshes.get(serverId) === refreshPromise) {
+        this.inFlightRefreshes.delete(serverId);
+      }
+    }
+  }
+
+  private async performRefresh(
+    serverId: string,
+    expectedServerUrl: string | undefined,
+  ): Promise<McpOAuthRefreshOutcome> {
     const bundle = await this.readBundle(serverId);
-    if (bundle === undefined || bundle.accessToken === undefined) return "no_token";
+    if (bundle === undefined) return "no_token";
+    if (!this.bundleMatchesResource(bundle, expectedServerUrl)) return "no_token";
     const nowSec = Math.floor(Date.now() / 1_000);
-    if (bundle.expiresAt === undefined || bundle.expiresAt - nowSec > MCP_OAUTH_REFRESH_BUFFER_SEC) {
+    const hasUsableAccessToken =
+      bundle.accessToken !== undefined &&
+      (bundle.expiresAt === undefined || bundle.expiresAt - nowSec > MCP_OAUTH_REFRESH_BUFFER_SEC);
+    if (hasUsableAccessToken) {
       return "valid";
     }
     if (bundle.refreshToken === undefined || bundle.tokenEndpoint === undefined || bundle.clientId === undefined) {
+      if (bundle.accessToken === undefined) return "no_token";
       return bundle.expiresAt !== undefined && bundle.expiresAt <= nowSec ? "needs_reauth" : "valid";
     }
+
+    const startEpoch = this.currentEpoch(serverId);
+    const isFenced = (): boolean => this.currentEpoch(serverId) !== startEpoch;
 
     const body = new URLSearchParams({
       grant_type: "refresh_token",
@@ -840,7 +944,7 @@ export class McpOAuthManager {
         clearTimeout(timer);
       }
     } catch {
-      return "valid";
+      return bundle.accessToken !== undefined ? "valid" : "no_token";
     }
 
     if (!response.ok) {
@@ -854,32 +958,39 @@ export class McpOAuthManager {
       }
       await response.body?.cancel().catch(() => undefined);
       if (response.status === 400 || response.status === 401 || oauthError === "invalid_grant") {
-        await this.writeBundle(serverId, {
-          ...bundle,
-          accessToken: undefined,
-          lastError: "The OAuth refresh token was rejected; authorization is required again.",
-        });
+        if (!isFenced()) {
+          await this.writeBundle(serverId, {
+            ...bundle,
+            accessToken: undefined,
+            refreshToken: undefined,
+            lastError: "The OAuth refresh token was rejected; authorization is required again.",
+          });
+        }
         this.emit(serverId, await this.getOAuthState(serverId));
         return "needs_reauth";
       }
-      return "valid";
+      return bundle.accessToken !== undefined ? "valid" : "no_token";
     }
 
     let payload: unknown;
     try {
       payload = await response.json();
     } catch {
-      return "valid";
+      return bundle.accessToken !== undefined ? "valid" : "no_token";
     }
     if (!isRecord(payload) || typeof payload.access_token !== "string" || payload.access_token.length === 0) {
-      return "valid";
+      return bundle.accessToken !== undefined ? "valid" : "no_token";
     }
+    if (isFenced()) {
+      return "no_token";
+    }
+    const accessToken: string = payload.access_token;
     const expiresIn = typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in)
       ? Math.max(0, Math.floor(payload.expires_in))
       : undefined;
     await this.writeBundle(serverId, {
       ...bundle,
-      accessToken: payload.access_token,
+      accessToken,
       ...(typeof payload.refresh_token === "string" && payload.refresh_token.length > 0
         ? { refreshToken: payload.refresh_token }
         : {}),
@@ -889,6 +1000,19 @@ export class McpOAuthManager {
     });
     this.emit(serverId, await this.getOAuthState(serverId));
     return "refreshed";
+  }
+
+  async invalidateAccessToken(serverId: string, rejectedToken?: string): Promise<boolean> {
+    const bundle = await this.readBundle(serverId);
+    if (bundle === undefined || bundle.accessToken === undefined) return false;
+    if (rejectedToken !== undefined && bundle.accessToken !== rejectedToken) return false;
+    await this.writeBundle(serverId, {
+      ...bundle,
+      accessToken: undefined,
+      lastError: "The MCP server rejected the OAuth access token; attempting to refresh.",
+    });
+    this.emit(serverId, await this.getOAuthState(serverId));
+    return true;
   }
 
   async cancelAuthorization(serverId: string): Promise<{ readonly cancelled: boolean; readonly oauth: XtworkMcpOAuthState }> {
@@ -907,6 +1031,8 @@ export class McpOAuthManager {
   }
 
   async revoke(serverId: string): Promise<{ readonly revoked: boolean; readonly oauth: XtworkMcpOAuthState }> {
+    this.bumpEpoch(serverId);
+    this.inFlightRefreshes.delete(serverId);
     const existing = await this.readBundle(serverId);
     const had = existing !== undefined && existing.accessToken !== undefined;
     await this.deleteBundle(serverId);

@@ -202,6 +202,65 @@ describe("mcp routes authentication and authorization", () => {
       expect(readOk.status).toBe(200);
     });
   });
+
+  it("requires the local desktop operator scope for local-configs", async () => {
+    await withMcpService(async ({ service }) => {
+      const readOnlyRemote = await invokeRoute(service, {
+        method: "GET",
+        path: "/api/xtwork/mcp/local-configs",
+        token: TOKEN,
+        subject: "remote-browser",
+        scopes: [AuthOrchestrationReadScope],
+      });
+      expect(readOnlyRemote.status).toBe(403);
+
+      const readOnlyDesktop = await invokeRoute(service, {
+        method: "GET",
+        path: "/api/xtwork/mcp/local-configs",
+        token: TOKEN,
+        subject: "desktop-bootstrap",
+        scopes: [AuthOrchestrationReadScope],
+      });
+      expect(readOnlyDesktop.status).toBe(403);
+
+      const operator = await invokeRoute(service, {
+        method: "GET",
+        path: "/api/xtwork/mcp/local-configs",
+        token: TOKEN,
+        subject: "desktop-bootstrap",
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      });
+      expect(operator.status).toBe(200);
+      expect(Array.isArray(operator.body.detected)).toBe(true);
+    });
+  });
+
+  it("accepts localSelections on the import route", async () => {
+    await withMcpService(async ({ service }) => {
+      const imported = await invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/mcp/servers/import",
+        token: TOKEN,
+        body: {
+          localSelections: [{ source: "alma", name: "Definitely Missing Server" }],
+        },
+      });
+      expect(imported.status).toBe(200);
+      expect(imported.body.importedIds).toEqual([]);
+      expect(imported.body.errors.length).toBeGreaterThan(0);
+      expect(imported.body.errors[0].error).toMatch(/Definitely Missing Server|alma/);
+
+      const malformed = await invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/mcp/servers/import",
+        token: TOKEN,
+        body: {
+          localSelections: [{ source: 42 }, "nope", null],
+        },
+      });
+      expect(malformed.status).toBe(400);
+    });
+  });
 });
 
 describe("mcp routes CRUD lifecycle", () => {
@@ -642,6 +701,16 @@ describe("mcp routes sse events", () => {
       );
 
       await firstChunkGate;
+      const deadline = Date.now() + 2_000;
+      while (!new TextDecoder().decode(concatBytes(chunks)).includes("event: snapshot_updated")) {
+        if (Date.now() > deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+
+      const preambleText = new TextDecoder().decode(concatBytes(chunks));
+      expect(preambleText).toContain(": connected");
+      expect(preambleText).toContain("event: snapshot_updated");
+      expect(preambleText).toContain('"servers":[]');
 
       await invokeRoute(service, {
         method: "POST",
