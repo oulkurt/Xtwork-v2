@@ -1004,14 +1004,14 @@ describe("validateAndNormalizeServerInput", () => {
     );
   });
 
-  it("skips template placeholders and empty values when extracting arg secrets", () => {
+  it("skips template placeholders, empty values, and end-of-options markers when extracting arg secrets", () => {
     const result = validateAndNormalizeServerInput(
       {
         name: "arg-templates",
         transport: {
           type: "stdio",
           command: "npx",
-          args: ["--api-key=${CUSTOM_KEY}", "--token", "{{ALREADY_TEMPLATED}}", "--api-key=", "--token", "-x"],
+          args: ["--api-key=${CUSTOM_KEY}", "--token", "{{ALREADY_TEMPLATED}}", "--api-key=", "--token", "--"],
         },
       },
       { nowIso },
@@ -1025,9 +1025,72 @@ describe("validateAndNormalizeServerInput", () => {
       "{{ALREADY_TEMPLATED}}",
       "--api-key=",
       "--token",
-      "-x",
+      "--",
     ]);
     expect(result.envSecrets).toEqual({});
+  });
+
+  it("extracts dash-prefixed secret flag values and env-repeated args and redacts them", () => {
+    const result = validateAndNormalizeServerInput(
+      {
+        name: "arg-edge-secrets",
+        transport: {
+          type: "stdio",
+          command: "npx",
+          args: [
+            "serve",
+            "--api-key",
+            "-sec-dash-123",
+            "tok-live-987",
+            "--header=Authorization: Bearer tok-live-987",
+          ],
+          env: {
+            API_TOKEN: "tok-live-987",
+            PLAIN: "yes",
+          },
+        },
+      },
+      { nowIso },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    if (result.config.transport.type !== "stdio") throw new Error("expected stdio");
+    expect(result.config.transport.args).toEqual([
+      "serve",
+      "--api-key",
+      "${XTWORK_ARG_SECRET_API_KEY}",
+      "${API_TOKEN}",
+      "--header=Authorization: Bearer ${API_TOKEN}",
+    ]);
+    expect(result.envSecrets).toEqual({
+      API_TOKEN: "tok-live-987",
+      XTWORK_ARG_SECRET_API_KEY: "-sec-dash-123",
+    });
+    const rawConfig: XtworkMcpServerConfig = {
+      id: "raw-arg",
+      name: "Raw Arg",
+      enabled: true,
+      transport: {
+        type: "stdio",
+        command: "npx",
+        args: ["--api-key", "-sec-dash-123", "tok-live-987", "--header=Authorization: Bearer tok-live-987"],
+        env: { PLAIN: "yes" },
+        secretEnvKeys: ["API_TOKEN"],
+      },
+      startupTimeoutSec: 60,
+      toolTimeoutSec: 120,
+      disabledTools: [],
+      installedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const redacted = redactMcpServerConfig(rawConfig, ["tok-live-987"]);
+    if (redacted.transport.type !== "stdio") throw new Error("expected stdio");
+    expect(redacted.transport.args).toEqual([
+      "--api-key",
+      MCP_REDACTED_PLACEHOLDER,
+      MCP_REDACTED_PLACEHOLDER,
+      `--header=Authorization: Bearer ${MCP_REDACTED_PLACEHOLDER}`,
+    ]);
   });
 
   it("re-extracting a previously templated arg keeps the placeholder without duplicating secrets", () => {
@@ -1240,9 +1303,10 @@ describe("exportMcpServersJson", () => {
 
 describe("normalizePersistedMcpStore", () => {
   it("returns an empty store for garbage input", () => {
-    expect(normalizePersistedMcpStore(null)).toEqual({ version: 1, servers: [], serverSecrets: {} });
-    expect(normalizePersistedMcpStore({})).toEqual({ version: 1, servers: [], serverSecrets: {} });
-    expect(normalizePersistedMcpStore({ servers: "nope" })).toEqual({ version: 1, servers: [], serverSecrets: {} });
+    const empty = { version: 1, servers: [], serverSecrets: {}, serverEnvSecrets: {}, serverHeaderSecrets: {} };
+    expect(normalizePersistedMcpStore(null)).toEqual(empty);
+    expect(normalizePersistedMcpStore({})).toEqual(empty);
+    expect(normalizePersistedMcpStore({ servers: "nope" })).toEqual(empty);
   });
 
   it("round-trips valid persisted servers including declared secret keys", () => {
@@ -1362,6 +1426,57 @@ describe("normalizePersistedMcpStore", () => {
     expect(modern.transport.secretParamKeys).toEqual([]);
     expect(store.serverSecrets["modern-remote"]).toBeUndefined();
     expect(JSON.stringify(store.servers)).not.toContain("zzz-dummy-secret-zzz");
+  });
+
+  it("migrates legacy stdio cli secrets into serverEnvSecrets and inline headers into serverHeaderSecrets", () => {
+    const store = normalizePersistedMcpStore({
+      version: 1,
+      servers: [
+        {
+          id: "legacy-stdio",
+          name: "Legacy Stdio",
+          enabled: true,
+          transport: {
+            type: "stdio",
+            command: "npx",
+            args: ["serve", "--token=cli-secret-999"],
+            env: { PLAIN: "1" },
+            secretEnvKeys: [],
+          },
+          startupTimeoutSec: 30,
+          toolTimeoutSec: 120,
+          disabledTools: [],
+          installedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "legacy-header",
+          name: "Legacy Header",
+          enabled: true,
+          transport: {
+            type: "remote",
+            url: "https://example.com/mcp",
+            transport: "streamable-http",
+            headers: { Authorization: "Bearer hdr-secret-777", "x-plain": "ok" },
+            secretHeaderKeys: [],
+            requiresOAuth: false,
+          },
+          startupTimeoutSec: 30,
+          toolTimeoutSec: 120,
+          disabledTools: [],
+          installedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    });
+    expect(store.serverEnvSecrets["legacy-stdio"]).toEqual({
+      XTWORK_ARG_SECRET_TOKEN: "cli-secret-999",
+    });
+    expect(store.serverHeaderSecrets["legacy-header"]).toEqual({
+      Authorization: "Bearer hdr-secret-777",
+    });
+    expect(JSON.stringify(store.servers)).not.toContain("cli-secret-999");
+    expect(JSON.stringify(store.servers)).not.toContain("hdr-secret-777");
   });
 });
 

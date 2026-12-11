@@ -7,6 +7,7 @@ import {
   MCP_OAUTH_DCR_UNSUPPORTED_MESSAGE,
   McpOAuthManager,
   canonicalResourceUrl,
+  canonicalServerBindingUrl,
   pendingServerKey,
   renderOAuthCallbackHtml,
 } from "./mcpOAuth.ts";
@@ -960,7 +961,16 @@ describe("McpOAuthManager round 2 hardening", () => {
     expect(bundle.boundServerUrl).toBe(`${origin}/mcp`);
   });
 
-  it("canonicalizes query parameter order in the server binding", async () => {
+  it("canonicalizes query parameter order in the server binding while preserving duplicate-key order", async () => {
+    expect(canonicalServerBindingUrl("http://127.0.0.1:9999/mcp?b=2&a=1")).toBe(
+      "http://127.0.0.1:9999/mcp?a=1&b=2",
+    );
+    expect(canonicalServerBindingUrl("http://127.0.0.1:9999/mcp?tenant=b&tenant=a")).toBe(
+      "http://127.0.0.1:9999/mcp?tenant=b&tenant=a",
+    );
+    expect(canonicalServerBindingUrl("http://127.0.0.1:9999/mcp?tenant=a&tenant=b")).not.toBe(
+      canonicalServerBindingUrl("http://127.0.0.1:9999/mcp?tenant=b&tenant=a"),
+    );
     const secrets = memorySecrets();
     const manager = new McpOAuthManager({ secrets });
     await secrets.set(
@@ -970,5 +980,11 @@ describe("McpOAuthManager round 2 hardening", () => {
     expect(await manager.getAccessToken("srv-1", "http://127.0.0.1:9999/mcp?b=2&a=1")).toBe("tok");
     expect(await manager.getAccessToken("srv-1", "http://127.0.0.1:9999/mcp?b=2&a=3")).toBeUndefined();
     expect(await manager.getAccessToken("srv-1", "http://127.0.0.1:9999/mcp")).toBeUndefined();
+    await secrets.set(
+      "oauth:srv-dup",
+      JSON.stringify({ accessToken: "tok-dup", boundServerUrl: "http://127.0.0.1:9999/mcp?tenant=a&tenant=b" }),
+    );
+    expect(await manager.getAccessToken("srv-dup", "http://127.0.0.1:9999/mcp?tenant=a&tenant=b")).toBe("tok-dup");
+    expect(await manager.getAccessToken("srv-dup", "http://127.0.0.1:9999/mcp?tenant=b&tenant=a")).toBeUndefined();
   });
 });

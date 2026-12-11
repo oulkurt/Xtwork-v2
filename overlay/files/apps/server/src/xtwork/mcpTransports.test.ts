@@ -12,6 +12,7 @@ import {
   connectRemoteMcpServer,
   connectStdioMcpServer,
   parseWwwAuthenticate,
+  scrubSecretText,
 } from "./mcpTransports.ts";
 
 const tempDirs: string[] = [];
@@ -1904,4 +1905,59 @@ describe("custom and secret headers", () => {
     expect(seen.authorization).toBe("Bearer token-abc");
     expect(seen.custom).toBe("present");
   });
+
+  it("scrubs short auth-scheme inner credentials even when echoed without the scheme prefix", () => {
+    const scrubbed = scrubSecretText("rejected abc and xyz and pqr", [
+      "Bearer abc",
+      "Basic xyz",
+      "Token pqr",
+    ]);
+    expect(scrubbed).toBe("rejected [REDACTED] and [REDACTED] and [REDACTED]");
+    expect(scrubbed).not.toContain("abc");
+    expect(scrubbed).not.toContain("xyz");
+    expect(scrubbed).not.toContain("pqr");
+  });
+
+  it("aborts legacy SSE startup promptly when getAccessToken or onAuthRejected stalls", async () => {
+    const server = createHttpServer((req, res) => {
+      res.writeHead(401, { "www-authenticate": 'Bearer error="invalid_token"' }).end();
+    });
+    const port = await listen(server);
+    const hangingTokenOutcome = await Promise.race([
+      connectRemoteMcpServer({
+        url: `http://127.0.0.1:${port}/mcp`,
+        transport: "sse",
+        headers: {},
+        getAccessToken: () => new Promise<string | undefined>(() => undefined),
+        startupTimeoutSec: 1,
+        listTimeoutSec: 2,
+      }).then(
+        () => "connected" as const,
+        () => "aborted" as const,
+      ),
+      new Promise<"hung">((resolve) => {
+        setTimeout(() => resolve("hung"), 4_000);
+      }),
+    ]);
+    expect(hangingTokenOutcome).toBe("aborted");
+
+    const hangingRejectOutcome = await Promise.race([
+      connectRemoteMcpServer({
+        url: `http://127.0.0.1:${port}/mcp`,
+        transport: "sse",
+        headers: {},
+        accessToken: "stale-tok",
+        onAuthRejected: () => new Promise<boolean>(() => undefined),
+        startupTimeoutSec: 1,
+        listTimeoutSec: 2,
+      }).then(
+        () => "connected" as const,
+        () => "aborted" as const,
+      ),
+      new Promise<"hung">((resolve) => {
+        setTimeout(() => resolve("hung"), 4_000);
+      }),
+    ]);
+    expect(hangingRejectOutcome).toBe("aborted");
+  }, 10_000);
 });

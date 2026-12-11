@@ -442,7 +442,12 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
         servers: [...configs.values()].map((config) => {
           const pendingOriginal = migrationPendingOriginals.get(config.id);
           if (pendingOriginal !== undefined) {
-            return JSON.parse(JSON.stringify(pendingOriginal)) as Record<string, unknown>;
+            const redactedMeta = redactMcpServerConfig(config) as unknown as Record<string, unknown>;
+            const clonedOriginal = JSON.parse(JSON.stringify(pendingOriginal)) as Record<string, unknown>;
+            return {
+              ...redactedMeta,
+              transport: clonedOriginal.transport,
+            };
           }
           return redactMcpServerConfig(config) as unknown as Record<string, unknown>;
         }),
@@ -499,15 +504,37 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
     let migrationFailed = false;
     for (const config of store.servers) {
       const urlSecrets = store.serverSecrets[config.id];
+      const envSecrets = store.serverEnvSecrets[config.id];
+      const headerSecrets = store.serverHeaderSecrets[config.id];
       let installed = config;
-      if (urlSecrets !== undefined) {
+      if (urlSecrets !== undefined || envSecrets !== undefined || headerSecrets !== undefined) {
         migratedAny = true;
         let serverFailed = false;
-        for (const [key, value] of Object.entries(urlSecrets)) {
-          try {
-            await secrets.set(paramSecretKey(config.id, key), value);
-          } catch {
-            serverFailed = true;
+        if (urlSecrets !== undefined) {
+          for (const [key, value] of Object.entries(urlSecrets)) {
+            try {
+              await secrets.set(paramSecretKey(config.id, key), value);
+            } catch {
+              serverFailed = true;
+            }
+          }
+        }
+        if (envSecrets !== undefined) {
+          for (const [key, value] of Object.entries(envSecrets)) {
+            try {
+              await secrets.set(envSecretKey(config.id, key), value);
+            } catch {
+              serverFailed = true;
+            }
+          }
+        }
+        if (headerSecrets !== undefined) {
+          for (const [key, value] of Object.entries(headerSecrets)) {
+            try {
+              await secrets.set(headerSecretKey(config.id, key), value);
+            } catch {
+              serverFailed = true;
+            }
           }
         }
         if (serverFailed) {
@@ -516,13 +543,52 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           if (original !== undefined) {
             migrationPendingOriginals.set(config.id, original);
           }
+          const origTransport =
+            original !== undefined && typeof original.transport === "object" && original.transport !== null
+              ? (original.transport as Record<string, unknown>)
+              : undefined;
           if (config.transport.type === "remote") {
+            const origHeaders =
+              headerSecrets !== undefined &&
+              typeof origTransport?.headers === "object" &&
+              origTransport.headers !== null &&
+              !Array.isArray(origTransport.headers)
+                ? (origTransport.headers as Record<string, string>)
+                : config.transport.headers;
             installed = {
               ...config,
               transport: {
                 ...config.transport,
-                url: revertExtractedUrlSecrets(config.transport.url, urlSecrets),
-                secretParamKeys: [],
+                url:
+                  urlSecrets !== undefined
+                    ? revertExtractedUrlSecrets(config.transport.url, urlSecrets)
+                    : config.transport.url,
+                headers: origHeaders,
+                secretHeaderKeys:
+                  headerSecrets !== undefined
+                    ? config.transport.secretHeaderKeys.filter((key) => !(key in headerSecrets))
+                    : config.transport.secretHeaderKeys,
+                secretParamKeys:
+                  urlSecrets !== undefined
+                    ? (config.transport.secretParamKeys ?? []).filter((key) => !(key in urlSecrets))
+                    : (config.transport.secretParamKeys ?? []),
+              },
+            };
+          } else if (config.transport.type === "stdio" && envSecrets !== undefined && origTransport !== undefined) {
+            const origArgs = Array.isArray(origTransport.args)
+              ? origTransport.args.filter((entry): entry is string => typeof entry === "string")
+              : config.transport.args;
+            const origEnv =
+              typeof origTransport.env === "object" && origTransport.env !== null && !Array.isArray(origTransport.env)
+                ? (origTransport.env as Record<string, string>)
+                : config.transport.env;
+            installed = {
+              ...config,
+              transport: {
+                ...config.transport,
+                args: origArgs,
+                env: origEnv,
+                secretEnvKeys: config.transport.secretEnvKeys.filter((key) => !(key in envSecrets)),
               },
             };
           }
@@ -708,6 +774,14 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           expandedEnv[key] = expandRuntimeTemplate(value, templateValues);
         }
         const expandedArgs = config.transport.args.map((arg) => expandRuntimeTemplate(arg, templateValues));
+        const stdioSecretValuesMap: Record<string, string> = { ...secretEnv };
+        for (const key of config.transport.secretEnvKeys) {
+          const expandedValue = expandedEnv[key];
+          if (typeof expandedValue === "string" && expandedValue.length > 0) {
+            stdioSecretValuesMap[`__expanded__:${key}`] = expandedValue;
+          }
+        }
+        runtime.secretEnv = stdioSecretValuesMap;
         client = await connectStdio({
           command: config.transport.command,
           args: expandedArgs,
@@ -715,7 +789,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           env: expandedEnv,
           startupTimeoutSec: config.startupTimeoutSec,
           listTimeoutSec: DEFAULT_MCP_LIST_TIMEOUT_SEC,
-          secretValues: Object.values(secretEnv),
+          secretValues: Object.values(stdioSecretValuesMap),
           getSecretValues: () => Object.values(runtime.secretEnv),
           onDisconnect: disconnectHandler,
         });
@@ -723,7 +797,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           await client.close().catch(() => undefined);
           return;
         }
-        runtime.secretEnv = secretEnv;
+        runtime.secretEnv = stdioSecretValuesMap;
       } else {
         const secretHeaders = await readSecretValues(config.transport.secretHeaderKeys, (key) =>
           headerSecretKey(serverId, key),
@@ -767,7 +841,11 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           return;
         }
 
-        const headerTemplateValues: Record<string, string> = { ...secretHeaders, ...secretParams };
+        const headerTemplateValues: Record<string, string> = {
+          ...config.transport.headers,
+          ...secretHeaders,
+          ...secretParams,
+        };
         const expandedHeaders: Record<string, string> = {};
         for (const [key, value] of Object.entries(config.transport.headers)) {
           expandedHeaders[key] = expandRuntimeTemplate(value, headerTemplateValues);
@@ -775,6 +853,15 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
         for (const [key, value] of Object.entries(secretHeaders)) {
           expandedHeaders[key] = expandRuntimeTemplate(value, headerTemplateValues);
         }
+        const remoteSecretHeadersMap: Record<string, string> = { ...secretHeaders };
+        for (const key of config.transport.secretHeaderKeys) {
+          const expandedValue = expandedHeaders[key];
+          if (typeof expandedValue === "string" && expandedValue.length > 0) {
+            remoteSecretHeadersMap[`__expanded__:${key}`] = expandedValue;
+          }
+        }
+        runtime.secretHeaders = remoteSecretHeadersMap;
+        runtime.oauthAccessToken = accessToken;
 
         const dynamicAccessToken = async (): Promise<string | undefined> => {
           await oauthManager.refreshIfNeeded(serverId, resolvedUrl).catch(() => "no_token");
@@ -829,7 +916,11 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           onAuthRejected: authRejectedHandler,
           startupTimeoutSec: config.startupTimeoutSec,
           listTimeoutSec: DEFAULT_MCP_LIST_TIMEOUT_SEC,
-          secretValues: [...Object.values(secretHeaders), ...Object.values(secretParams)],
+          secretValues: [
+            ...Object.values(remoteSecretHeadersMap),
+            ...Object.values(secretParams),
+            ...(accessToken !== undefined ? [accessToken] : []),
+          ],
           getSecretValues: () => {
             const values = [
               ...Object.values(runtime.secretHeaders),
@@ -846,7 +937,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           await client.close().catch(() => undefined);
           return;
         }
-        runtime.secretHeaders = secretHeaders;
+        runtime.secretHeaders = remoteSecretHeadersMap;
         runtime.oauthAccessToken = accessToken;
       }
 
@@ -1047,20 +1138,40 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
             code: "INVALID_INPUT",
           });
         }
+        const hasTransportUpdate =
+          typeof input === "object" &&
+          input !== null &&
+          !Array.isArray(input) &&
+          (input as Record<string, unknown>).transport !== undefined;
+        const bindingChanged = hasTransportUpdate
+          ? await transportChangedRemoteBinding(id, existing, config, validated.urlParamSecrets)
+          : false;
+        let migrationPreserved = false;
+        try {
+          await syncServerSecrets(
+            id,
+            existing,
+            config,
+            validated.envSecrets,
+            validated.headerSecrets,
+            validated.urlParamSecrets,
+          );
+        } catch (error) {
+          if (!hasTransportUpdate && migrationPendingOriginals.has(id)) {
+            config = { ...config, transport: existing.transport };
+            migrationPreserved = true;
+          } else {
+            throw error;
+          }
+        }
         configs.set(id, config);
-        migrationPendingOriginals.delete(id);
-        if (await transportChangedRemoteBinding(id, existing, config, validated.urlParamSecrets)) {
+        if (hasTransportUpdate) {
+          migrationPendingOriginals.delete(id);
+        }
+        if (bindingChanged) {
           await oauthManager.revoke(id).catch(() => undefined);
           await refreshOAuthStateCache(id).catch(() => undefined);
         }
-        await syncServerSecrets(
-          id,
-          existing,
-          config,
-          validated.envSecrets,
-          validated.headerSecrets,
-          validated.urlParamSecrets,
-        );
         await persistConfigs();
         await reconcileInQueue(id);
         const runtime = runtimeFor(id);
@@ -1376,7 +1487,18 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
               code: "OAUTH_UNSUPPORTED",
             });
           }
-          const targetUrl = serverUrl ?? existing.transport.url;
+          const paramKeys = existing.transport.secretParamKeys ?? [];
+          const secretParams = await readSecretValues(paramKeys, (key) => paramSecretKey(id, key));
+          const rawTargetUrl = serverUrl ?? existing.transport.url;
+          const targetUrl = expandRuntimeUrlTemplate(rawTargetUrl, secretParams);
+          const missingParams = paramKeys.filter((key) => urlStillReferencesKey(targetUrl, key));
+          if (missingParams.length > 0) {
+            throw new McpServiceError({
+              status: 400,
+              message: `The MCP server url requires secret parameter${missingParams.length === 1 ? "" : "s"} ${missingParams.map((key) => `"${key}"`).join(", ")} which ${missingParams.length === 1 ? "is" : "are"} not stored. Re-enter the secret value.`,
+              code: "MISSING_URL_SECRET",
+            });
+          }
           const runtime = runtimeFor(id);
           const hints: {
             resourceMetadataUrl?: string;
@@ -1495,8 +1617,11 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
     });
   });
 
-  const redactDetectedInput = (config: XtworkMcpServerConfig): XtworkMcpServerInput => {
-    const redacted = redactMcpServerConfig(config);
+  const redactDetectedInput = (
+    config: XtworkMcpServerConfig,
+    extraSecretValues?: readonly string[],
+  ): XtworkMcpServerInput => {
+    const redacted = redactMcpServerConfig(config, extraSecretValues);
     const base = {
       name: redacted.name,
       ...(redacted.description !== undefined ? { description: redacted.description } : {}),
@@ -1559,7 +1684,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
               source: source.source,
               sourcePath: source.path,
               name: entry.name,
-              input: redactDetectedInput(validated.config),
+              input: redactDetectedInput(validated.config, Object.values(validated.envSecrets)),
               alreadyConfigured: configs.has(validated.config.id),
             });
           }

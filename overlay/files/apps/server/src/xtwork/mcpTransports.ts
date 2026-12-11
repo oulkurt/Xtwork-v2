@@ -191,12 +191,29 @@ export function parseWwwAuthenticate(header: string | null | undefined): {
 
 export const MCP_REDACTED_SECRET_PLACEHOLDER = "[REDACTED]";
 const MIN_SCRUBBED_SECRET_LENGTH = 3;
+const AUTH_SCHEME_VALUE_PATTERN = /^(?:Bearer|Basic|Token)\s+(.+)$/iu;
+
+function expandScrubCandidates(values: readonly string[]): string[] {
+  const expanded = new Set<string>();
+  for (const raw of values) {
+    if (typeof raw !== "string") continue;
+    if (raw.length >= MIN_SCRUBBED_SECRET_LENGTH) {
+      expanded.add(raw);
+    }
+    const authMatch = AUTH_SCHEME_VALUE_PATTERN.exec(raw.trim());
+    if (authMatch !== null) {
+      const inner = (authMatch[1] ?? "").trim();
+      if (inner.length >= MIN_SCRUBBED_SECRET_LENGTH) {
+        expanded.add(inner);
+      }
+    }
+  }
+  return Array.from(expanded).sort((left, right) => right.length - left.length);
+}
 
 export function scrubSecretText(text: string, secretValues: readonly string[] | undefined): string {
   if (secretValues === undefined || secretValues.length === 0) return text;
-  const eligible = Array.from(
-    new Set(secretValues.filter((secret) => typeof secret === "string" && secret.length >= MIN_SCRUBBED_SECRET_LENGTH)),
-  ).sort((left, right) => right.length - left.length);
+  const eligible = expandScrubCandidates(secretValues);
   let out = text;
   for (const secret of eligible) {
     out = out.split(secret).join(MCP_REDACTED_SECRET_PLACEHOLDER);
@@ -1138,12 +1155,43 @@ export interface RemoteMcpConnectOptions {
   readonly onDisconnect?: ((reason: Error) => void) | undefined;
 }
 
-async function resolveAccessToken(options: RemoteMcpConnectOptions): Promise<string | undefined> {
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new McpTransportError("The MCP operation was aborted."),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof Error ? signal.reason : new McpTransportError("The MCP operation was aborted."),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function resolveAccessToken(
+  options: RemoteMcpConnectOptions,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
   if (options.getAccessToken !== undefined) {
     try {
-      const fresh = await options.getAccessToken();
+      const fresh = await raceWithAbort(options.getAccessToken(), signal);
       return fresh ?? options.accessToken;
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw error;
       return options.accessToken;
     }
   }
@@ -1254,7 +1302,13 @@ async function connectStreamableHttp(
         let failure: Error | undefined;
         let retriedAfterAuth = false;
         for (;;) {
-          const accessToken = await resolveAccessToken(options);
+          let accessToken: string | undefined;
+          try {
+            accessToken = await resolveAccessToken(options, combined);
+          } catch (error) {
+            fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
+            return;
+          }
           if (accessToken !== undefined) lastAccessToken = accessToken;
           const headers = buildRemoteHeaders(options, accessToken, {
             accept: "application/json, text/event-stream",
@@ -1289,8 +1343,12 @@ async function connectStreamableHttp(
           if (challenge !== undefined && options.onAuthRejected !== undefined) {
             let recovered = false;
             try {
-              recovered = await options.onAuthRejected(accessToken, challenge);
-            } catch {
+              recovered = await raceWithAbort(options.onAuthRejected(accessToken, challenge), combined);
+            } catch (error) {
+              if (combined?.aborted) {
+                fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
+                return;
+              }
               recovered = false;
             }
             if (recovered === true && !retriedAfterAuth) {
@@ -1443,7 +1501,14 @@ async function connectLegacySse(
   const openStream = async (): Promise<Response> => {
     let retriedOpeningGet = false;
     for (;;) {
-      const accessToken = await resolveAccessToken(options);
+      let accessToken: string | undefined;
+      try {
+        accessToken = await resolveAccessToken(options, streamAbort.signal);
+      } catch (error) {
+        abortOpeningGet();
+        if (error instanceof Error) throw error;
+        throw new McpTransportError(errorMessage(error));
+      }
       let attempt: Response;
       try {
         attempt = await fetchSameOriginOrSafeRedirect(fetch, options.url, {
@@ -1464,8 +1529,13 @@ async function connectLegacySse(
       if (challenge !== undefined && options.onAuthRejected !== undefined) {
         let recovered = false;
         try {
-          recovered = await options.onAuthRejected(accessToken, challenge);
-        } catch {
+          recovered = await raceWithAbort(options.onAuthRejected(accessToken, challenge), streamAbort.signal);
+        } catch (error) {
+          if (streamAbort.signal.aborted) {
+            abortOpeningGet();
+            if (error instanceof Error) throw error;
+            throw new McpTransportError(errorMessage(error));
+          }
           recovered = false;
         }
         if (recovered === true && !retriedOpeningGet) {
@@ -1551,7 +1621,13 @@ async function connectLegacySse(
         let posted: Response | undefined;
         let retriedAfterAuth = false;
         for (;;) {
-          const accessToken = await resolveAccessToken(options);
+          let accessToken: string | undefined;
+          try {
+            accessToken = await resolveAccessToken(options, combined);
+          } catch (error) {
+            fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
+            return;
+          }
           const headers = buildRemoteHeaders(options, accessToken, { "content-type": "application/json" });
           try {
             posted = await fetchSameOriginOrSafeRedirect(fetch, postEndpoint, {
@@ -1573,8 +1649,12 @@ async function connectLegacySse(
           if (challenge !== undefined && options.onAuthRejected !== undefined) {
             let recovered = false;
             try {
-              recovered = await options.onAuthRejected(accessToken, challenge);
-            } catch {
+              recovered = await raceWithAbort(options.onAuthRejected(accessToken, challenge), combined);
+            } catch (error) {
+              if (combined?.aborted) {
+                fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
+                return;
+              }
               recovered = false;
             }
             if (recovered === true && !retriedAfterAuth) {

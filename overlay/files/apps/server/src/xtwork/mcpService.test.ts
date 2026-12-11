@@ -1289,4 +1289,244 @@ describe("mcpService legacy migration failure safety", () => {
       expect(unrelated).toBeDefined();
     }, { stateDir, secrets: failingSecrets });
   });
+
+  it("preserves un-migrated on-disk credentials across metadata-only updates while persisting new metadata", async () => {
+    const stateDir = createTempDir();
+    const legacyUrl = "http://127.0.0.1:9/mcp?api_key=supersecret123";
+    writeFileSync(
+      join(stateDir, "mcp-servers.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "legacy-server",
+            name: "Legacy Server",
+            transport: { type: "remote", url: legacyUrl, requiresOAuth: true },
+            enabled: true,
+            disabledTools: [],
+          },
+        ],
+      }, null, 2),
+    );
+    const base = memorySecrets();
+    await base.set(
+      "oauth:legacy-server",
+      JSON.stringify({ accessToken: "kept-oauth-tok", boundServerUrl: legacyUrl }),
+    );
+    const failingSecrets: SecretStore = {
+      get: (ref) => base.get(ref),
+      set: async (ref, value) => {
+        if (ref.startsWith("param:")) {
+          throw new Error("secret store unavailable");
+        }
+        return base.set(ref, value);
+      },
+      delete: (ref) => base.delete(ref),
+    };
+    await runService(async ({ service }) => {
+      await runFx(service.updateServer("legacy-server", { description: "updated metadata" }));
+      const raw = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      const persisted = JSON.parse(raw) as {
+        servers: Array<{ id: string; description?: string; transport: { url?: string } }>;
+      };
+      const legacy = persisted.servers.find((entry) => entry.id === "legacy-server");
+      expect(legacy?.description).toBe("updated metadata");
+      expect(legacy?.transport.url).toBe(legacyUrl);
+      expect(await base.get("oauth:legacy-server")).toBeDefined();
+    }, { stateDir, secrets: failingSecrets });
+  });
+
+  it("migrates legacy persisted stdio cli secrets into secret store and expands them at connect time", async () => {
+    const stateDir = createTempDir();
+    const secrets = memorySecrets();
+    writeFileSync(
+      join(stateDir, "mcp-servers.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "legacy-stdio",
+            name: "Legacy Stdio",
+            enabled: true,
+            transport: {
+              type: "stdio",
+              command: "node",
+              args: ["serve", "--token=cli-secret-old"],
+              env: {},
+              secretEnvKeys: [],
+            },
+            startupTimeoutSec: 30,
+            toolTimeoutSec: 120,
+            disabledTools: [],
+            installedAt: new Date(0).toISOString(),
+            updatedAt: new Date(0).toISOString(),
+          },
+        ],
+      }, null, 2),
+    );
+    await runService(async ({ service, stdioCalls }) => {
+      await runFx(service.initialize());
+      expect(await secrets.get("env:legacy-stdio:XTWORK_ARG_SECRET_TOKEN")).toBe("cli-secret-old");
+      const connectArgs = stdioCalls[0]?.args as string[];
+      expect(connectArgs).toEqual(["serve", "--token=cli-secret-old"]);
+      const raw = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      expect(raw).not.toContain("cli-secret-old");
+    }, { stateDir, secrets });
+  });
+
+  it("includes expanded secret env and secret header values in transport secretValues for scrubbing", async () => {
+    await runService(async ({ service, stdioCalls, remoteCalls }) => {
+      await runFx(
+        service.createServer({
+          name: "Stdio Scrub",
+          transport: {
+            type: "stdio",
+            command: "node",
+            args: [],
+            env: {
+              PREFIX: "live-",
+              MCP_API_KEY: "${PREFIX}12345",
+            },
+          },
+        }),
+      );
+      const stdioSecrets = stdioCalls[stdioCalls.length - 1]?.secretValues as string[];
+      expect(stdioSecrets).toContain("live-12345");
+      const dynamicStdioSecrets = (stdioCalls[stdioCalls.length - 1]?.getSecretValues as () => string[])();
+      expect(dynamicStdioSecrets).toContain("live-12345");
+
+      await runFx(
+        service.createServer({
+          name: "Remote Scrub",
+          transport: {
+            type: "remote",
+            url: "http://127.0.0.1:9/mcp",
+            headers: {
+              X_Prefix: "hdr-",
+              Authorization: "Bearer ${X_Prefix}98765",
+            },
+          },
+        }),
+      );
+      const remoteSecrets = remoteCalls[remoteCalls.length - 1]?.secretValues as string[];
+      expect(remoteSecrets).toContain("Bearer hdr-98765");
+      const dynamicRemoteSecrets = (remoteCalls[remoteCalls.length - 1]?.getSecretValues as () => string[])();
+      expect(dynamicRemoteSecrets).toContain("Bearer hdr-98765");
+    });
+  });
+
+  it("expands templated remote urls identically in startOAuth and reconcileServer", async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      if (url.includes("/.well-known/oauth-protected-resource")) {
+        return new Response(
+          JSON.stringify({
+            resource: "http://127.0.0.1:9/mcp",
+            authorization_servers: ["http://127.0.0.1:9"],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/.well-known/oauth-authorization-server")) {
+        return new Response(
+          JSON.stringify({
+            issuer: "http://127.0.0.1:9",
+            authorization_endpoint: "http://127.0.0.1:9/authorize",
+            token_endpoint: "http://127.0.0.1:9/token",
+            registration_endpoint: "http://127.0.0.1:9/register",
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/register")) {
+        return new Response(JSON.stringify({ client_id: "cid-1" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/token") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            access_token: "live-oauth-tok",
+            token_type: "Bearer",
+            expires_in: 3600,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    await runService(async ({ service, secrets, remoteCalls }) => {
+      await runFx(
+        service.createServer({
+          name: "Templated OAuth",
+          transport: {
+            type: "remote",
+            url: "http://127.0.0.1:9/mcp?api_key=real-key-42",
+            requiresOAuth: true,
+          },
+        }),
+      );
+      const started = await runFx(service.startOAuth("templated-oauth", "http://localhost:3773"));
+      expect(started.status).toBe("redirect");
+      if (started.status !== "redirect") throw new Error("expected redirect");
+      const state = new URL(started.authUrl).searchParams.get("state");
+      expect(typeof state).toBe("string");
+      const callback = await runFx(service.handleOAuthCallback({ state: state ?? "", code: "authcode-1" }));
+      expect(callback.ok).toBe(true);
+      await runFx(service.reconnectServer("templated-oauth"));
+      const rawBundle = await secrets.get("oauth:templated-oauth");
+      const bundle = JSON.parse(rawBundle ?? "{}") as Record<string, unknown>;
+      expect(bundle.boundServerUrl).toBe("http://127.0.0.1:9/mcp?api_key=real-key-42");
+      const lastCall = remoteCalls[remoteCalls.length - 1];
+      expect(lastCall?.url).toBe("http://127.0.0.1:9/mcp?api_key=real-key-42");
+      expect(lastCall?.accessToken).toBe("live-oauth-tok");
+      expect(requestedUrls.some((url) => url.includes("%24%7Bapi_key%7D"))).toBe(false);
+    }, { fetchFn: mockFetch });
+  });
+
+  it("detectLocalConfigs redacts dash-prefixed secret flag values and env-repeated args", async () => {
+    const home = createTempDir();
+    const almaPath = join(home, "alma.json");
+    writeFileSync(
+      almaPath,
+      JSON.stringify({
+        mcpServers: {
+          "Arg Leak": {
+            command: "node",
+            args: [
+              "serve",
+              "--api-key",
+              "-dash-secret-999",
+              "env-secret-888",
+              "--header=Bearer env-secret-888",
+            ],
+            env: { MCP_API_KEY: "env-secret-888", PLAIN: "1" },
+          },
+        },
+      }),
+    );
+    await runService(async ({ service }) => {
+      const detected = await runFx(service.detectLocalConfigs());
+      const serialized = JSON.stringify(detected.detected);
+      expect(serialized).not.toContain("-dash-secret-999");
+      expect(serialized).not.toContain("env-secret-888");
+      const entry = detected.detected.find((item) => item.name === "Arg Leak");
+      expect(entry?.input.transport?.type).toBe("stdio");
+      if (entry?.input.transport?.type === "stdio") {
+        expect(entry.input.transport.args).toEqual([
+          "serve",
+          "--api-key",
+          "${XTWORK_ARG_SECRET_API_KEY}",
+          "${MCP_API_KEY}",
+          "--header=Bearer ${MCP_API_KEY}",
+        ]);
+      }
+    }, { localConfigPaths: { alma: almaPath, claudeCode: join(home, "nope1.json"), cursor: join(home, "nope2.json") } });
+  });
 });

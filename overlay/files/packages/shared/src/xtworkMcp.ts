@@ -410,7 +410,10 @@ export function isSensitiveMcpKey(key: string): boolean {
   return false;
 }
 
-export function redactMcpServerConfig(config: XtworkMcpServerConfig): XtworkMcpServerPublicConfig {
+export function redactMcpServerConfig(
+  config: XtworkMcpServerConfig,
+  extraSecretValues?: readonly string[],
+): XtworkMcpServerPublicConfig {
   const { transport } = config;
   let redactedTransport: XtworkMcpTransportConfig;
   if (transport.type === "stdio") {
@@ -421,9 +424,12 @@ export function redactMcpServerConfig(config: XtworkMcpServerConfig): XtworkMcpS
         env[key] = value;
       }
     }
-    const secretValues = Object.entries(transport.env)
-      .filter(([key]) => secretKeys.includes(key))
-      .map(([, value]) => value);
+    const secretValues = [
+      ...Object.entries(transport.env)
+        .filter(([key]) => secretKeys.includes(key))
+        .map(([, value]) => value),
+      ...(extraSecretValues ?? []),
+    ];
     const base = {
       type: "stdio" as const,
       command: transport.command,
@@ -799,11 +805,39 @@ export type XtworkMcpExtractedArgSecrets = {
   readonly secretKeys: string[];
 };
 
-export function extractArgSecrets(args: readonly string[]): XtworkMcpExtractedArgSecrets {
+export function extractArgSecrets(
+  args: readonly string[],
+  existingEnvSecrets?: Readonly<Record<string, string>>,
+): XtworkMcpExtractedArgSecrets {
   const out: string[] = [];
   const secrets: Record<string, string> = {};
   const secretKeys: string[] = [];
-  const usedKeys = new Set<string>();
+  const usedKeys = new Set<string>(Object.keys(existingEnvSecrets ?? {}));
+  const envSecretEntries = Object.entries(existingEnvSecrets ?? {})
+    .filter(([, value]) => value.length >= 3 && !isTemplatePlaceholderValue(value))
+    .sort((left, right) => right[1].length - left[1].length);
+  const replaceExistingEnvSecrets = (value: string): string | undefined => {
+    for (const [key, secretValue] of envSecretEntries) {
+      if (secretValue === value) return `\${${key}}`;
+    }
+    let replaced = value;
+    let changed = false;
+    for (const [key, secretValue] of envSecretEntries) {
+      const placeholder = `\${${key}}`;
+      if (secretValue.length >= 6 && replaced.includes(secretValue)) {
+        replaced = replaced.split(secretValue).join(placeholder);
+        changed = true;
+        continue;
+      }
+      const schemePrefixPattern = new RegExp(`(^|[\\s:=])((?:Bearer|Basic|Token)\\s+)(${secretValue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})(?=$|[\\s,;])`, "giu");
+      const nextValue = replaced.replace(schemePrefixPattern, `$1$2${placeholder}`);
+      if (nextValue !== replaced) {
+        replaced = nextValue;
+        changed = true;
+      }
+    }
+    return changed ? replaced : undefined;
+  };
   const claimKey = (flag: string): string => {
     const base = `XTWORK_ARG_SECRET_${normalizeArgSecretKeyBase(flag)}`;
     let candidate = base;
@@ -819,14 +853,23 @@ export function extractArgSecrets(args: readonly string[]): XtworkMcpExtractedAr
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index] ?? "";
     const inline = splitInlineFlag(token);
-    if (inline !== undefined && isSensitiveMcpKey(inline.flag) && inline.value.length > 0) {
+    if (inline !== undefined && inline.value.length > 0) {
       if (isTemplatePlaceholderValue(inline.value)) {
         out.push(token);
         continue;
       }
-      const key = claimKey(inline.flag);
-      secrets[key] = inline.value;
-      out.push(`${token.slice(0, token.indexOf("=") + 1)}\${${key}}`);
+      const replacedEnv = replaceExistingEnvSecrets(inline.value);
+      if (replacedEnv !== undefined) {
+        out.push(`${token.slice(0, token.indexOf("=") + 1)}${replacedEnv}`);
+        continue;
+      }
+      if (isSensitiveMcpKey(inline.flag)) {
+        const key = claimKey(inline.flag);
+        secrets[key] = inline.value;
+        out.push(`${token.slice(0, token.indexOf("=") + 1)}\${${key}}`);
+        continue;
+      }
+      out.push(token);
       continue;
     }
     if (token.startsWith("-")) {
@@ -836,15 +879,27 @@ export function extractArgSecrets(args: readonly string[]): XtworkMcpExtractedAr
         if (
           typeof next === "string" &&
           next.length > 0 &&
-          !next.startsWith("-") &&
+          next !== "--" &&
           !isTemplatePlaceholderValue(next)
         ) {
-          const key = claimKey(flag);
-          secrets[key] = next;
-          out.push(token, `\${${key}}`);
+          const replacedEnv = replaceExistingEnvSecrets(next);
+          if (replacedEnv !== undefined) {
+            out.push(token, replacedEnv);
+          } else {
+            const key = claimKey(flag);
+            secrets[key] = next;
+            out.push(token, `\${${key}}`);
+          }
           index += 1;
           continue;
         }
+      }
+    }
+    if (!isTemplatePlaceholderValue(token)) {
+      const replacedEnv = replaceExistingEnvSecrets(token);
+      if (replacedEnv !== undefined) {
+        out.push(replacedEnv);
+        continue;
       }
     }
     out.push(token);
@@ -853,19 +908,45 @@ export function extractArgSecrets(args: readonly string[]): XtworkMcpExtractedAr
 }
 
 function redactArgTokens(args: readonly string[], secretValues: readonly string[]): string[] {
-  const knownSecrets = secretValues.filter((value) => value.length >= 3);
-  const isKnownSecret = (value: string): boolean => knownSecrets.includes(value);
+  const knownSecrets = Array.from(new Set(secretValues.filter((value) => value.length >= 3))).sort(
+    (left, right) => right.length - left.length,
+  );
+  const redactKnownSecrets = (value: string): string | undefined => {
+    for (const secretValue of knownSecrets) {
+      if (secretValue === value) return MCP_REDACTED_PLACEHOLDER;
+    }
+    let replaced = value;
+    let changed = false;
+    for (const secretValue of knownSecrets) {
+      if (secretValue.length >= 6 && replaced.includes(secretValue)) {
+        replaced = replaced.split(secretValue).join(MCP_REDACTED_PLACEHOLDER);
+        changed = true;
+        continue;
+      }
+      const schemePrefixPattern = new RegExp(`(^|[\\s:=])((?:Bearer|Basic|Token)\\s+)(${secretValue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})(?=$|[\\s,;])`, "giu");
+      const nextValue = replaced.replace(schemePrefixPattern, `$1$2${MCP_REDACTED_PLACEHOLDER}`);
+      if (nextValue !== replaced) {
+        replaced = nextValue;
+        changed = true;
+      }
+    }
+    return changed ? replaced : undefined;
+  };
   const out: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index] ?? "";
     const inline = splitInlineFlag(token);
     if (inline !== undefined && inline.value.length > 0) {
-      if (
-        !isTemplatePlaceholderValue(inline.value) &&
-        (isSensitiveMcpKey(inline.flag) || isKnownSecret(inline.value))
-      ) {
-        out.push(`${token.slice(0, token.indexOf("=") + 1)}${MCP_REDACTED_PLACEHOLDER}`);
-        continue;
+      if (!isTemplatePlaceholderValue(inline.value)) {
+        if (isSensitiveMcpKey(inline.flag)) {
+          out.push(`${token.slice(0, token.indexOf("=") + 1)}${MCP_REDACTED_PLACEHOLDER}`);
+          continue;
+        }
+        const redactedInline = redactKnownSecrets(inline.value);
+        if (redactedInline !== undefined) {
+          out.push(`${token.slice(0, token.indexOf("=") + 1)}${redactedInline}`);
+          continue;
+        }
       }
       out.push(token);
       continue;
@@ -879,7 +960,7 @@ function redactArgTokens(args: readonly string[], secretValues: readonly string[
         isSensitiveMcpKey(flag) &&
         typeof next === "string" &&
         next.length > 0 &&
-        !next.startsWith("-") &&
+        next !== "--" &&
         !isTemplatePlaceholderValue(next)
       ) {
         out.push(token, MCP_REDACTED_PLACEHOLDER);
@@ -887,9 +968,12 @@ function redactArgTokens(args: readonly string[], secretValues: readonly string[
         continue;
       }
     }
-    if (!isTemplatePlaceholderValue(token) && isKnownSecret(token)) {
-      out.push(MCP_REDACTED_PLACEHOLDER);
-      continue;
+    if (!isTemplatePlaceholderValue(token)) {
+      const redactedToken = redactKnownSecrets(token);
+      if (redactedToken !== undefined) {
+        out.push(redactedToken);
+        continue;
+      }
     }
     out.push(token);
   }
@@ -990,7 +1074,7 @@ export function validateAndNormalizeServerInput(
     );
     Object.assign(envSecrets, split.secrets);
     retainedEnvSecretKeys = split.retainedSecretKeys;
-    const argExtraction = extractArgSecrets(args);
+    const argExtraction = extractArgSecrets(args, split.secrets);
     args = argExtraction.args;
     Object.assign(envSecrets, argExtraction.secrets);
     const secretEnvKeys = dedupeSorted([
@@ -1373,13 +1457,23 @@ export function exportMcpServersJson(servers: readonly XtworkMcpServerConfig[]):
 
 export function normalizePersistedMcpStore(raw: unknown): XtworkMcpPersistedStore & {
   readonly serverSecrets: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly serverEnvSecrets: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly serverHeaderSecrets: Readonly<Record<string, Readonly<Record<string, string>>>>;
 } {
-  const empty = { version: 1 as const, servers: [], serverSecrets: {} };
+  const empty = {
+    version: 1 as const,
+    servers: [],
+    serverSecrets: {},
+    serverEnvSecrets: {},
+    serverHeaderSecrets: {},
+  };
   if (!isPlainObject(raw) || !Array.isArray(raw.servers)) {
     return empty;
   }
   const servers: XtworkMcpServerConfig[] = [];
   const serverSecrets: Record<string, Record<string, string>> = {};
+  const serverEnvSecrets: Record<string, Record<string, string>> = {};
+  const serverHeaderSecrets: Record<string, Record<string, string>> = {};
   const usedIds = new Set<string>();
   for (const entry of raw.servers) {
     if (!isPlainObject(entry)) continue;
@@ -1395,8 +1489,20 @@ export function normalizePersistedMcpStore(raw: unknown): XtworkMcpPersistedStor
     if (Object.keys(result.urlParamSecrets).length > 0) {
       serverSecrets[result.config.id] = { ...result.urlParamSecrets };
     }
+    if (Object.keys(result.envSecrets).length > 0) {
+      serverEnvSecrets[result.config.id] = { ...result.envSecrets };
+    }
+    if (Object.keys(result.headerSecrets).length > 0) {
+      serverHeaderSecrets[result.config.id] = { ...result.headerSecrets };
+    }
   }
-  return { version: MCP_PERSISTED_STORE_VERSION, servers, serverSecrets };
+  return {
+    version: MCP_PERSISTED_STORE_VERSION,
+    servers,
+    serverSecrets,
+    serverEnvSecrets,
+    serverHeaderSecrets,
+  };
 }
 
 function interpolateTemplate(template: string, values: Readonly<Record<string, string>>): string {

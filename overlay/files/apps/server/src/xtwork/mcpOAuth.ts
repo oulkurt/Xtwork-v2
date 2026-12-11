@@ -256,20 +256,14 @@ export function canonicalServerBindingUrl(serverUrl: string): string {
     if (pathname.length === 0) pathname = "/";
     url.pathname = pathname;
     const params = new URLSearchParams(url.search);
-    const entries = [...params.entries()].sort(([leftKey, leftValue], [rightKey, rightValue]) =>
-      leftKey === rightKey
-        ? leftValue < rightValue
-          ? -1
-          : leftValue > rightValue
-            ? 1
-            : 0
-        : leftKey < rightKey
-          ? -1
-          : 1,
-    );
+    const entries = [...params.entries()]
+      .map(([key, value], index) => ({ key, value, index }))
+      .sort((left, right) =>
+        left.key === right.key ? left.index - right.index : left.key < right.key ? -1 : 1,
+      );
     const sorted = new URLSearchParams();
-    for (const [key, value] of entries) {
-      sorted.append(key, value);
+    for (const entry of entries) {
+      sorted.append(entry.key, entry.value);
     }
     const query = sorted.toString();
     return `${url.origin}${pathname}${query.length > 0 ? `?${query}` : ""}`;
