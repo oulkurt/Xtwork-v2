@@ -354,7 +354,8 @@ export function buildAnalysisPrompt(input: {
     '{"worthy": boolean, "skillName": string, "skillDescription": string, "reasoning": string, "existingSkillToUpdate": string | null}',
     "Rules:",
     "- skillName must be a concise lowercase kebab-case slug (e.g. deploy-release-check) when worthy is true, or empty string when worthy is false.",
-    "- skillDescription must state both what the skill does and when to trigger it.",
+    "- skillDescription must be written in clear Simplified Chinese (keeping key English technical terms or trigger keywords where helpful) and state both what the skill does and when to trigger it.",
+    "- reasoning must briefly explain in Simplified Chinese why this workflow is worth saving or updating.",
     "- existingSkillToUpdate must be the exact id or name of an existing skill if this conversation substantially improves it, otherwise null.",
   ].join("\n");
 
@@ -390,7 +391,7 @@ export function buildAuthorPrompt(input: {
   const systemPrompt = [
     "You are a technical skill author writing a reusable SKILL.md playbook.",
     "Output ONLY the complete SKILL.md file content starting with --- YAML frontmatter.",
-    "Required frontmatter fields: name (lowercase kebab-case slug), description (clear purpose and trigger condition).",
+    "Required frontmatter fields: name (lowercase kebab-case slug), description (clear Simplified Chinese purpose and trigger condition, keeping key English technical terms or trigger keywords where helpful).",
     "Optional frontmatter field: allowed-tools (comma-separated list if relevant).",
     "Write concise, imperative Markdown instructions capturing the exact workflow steps, edge cases, pitfalls, and verification checks.",
     "NEVER include secrets, tokens, passwords, private keys, or personal paths.",

@@ -1,6 +1,6 @@
 ---
 name: docx
-description: "Use this skill whenever the user wants to create, read, edit, or manipulate Word documents (.docx files). Triggers include: any mention of 'Word doc', 'word document', '.docx', or requests to produce professional documents with formatting like tables of contents, headings, page numbers, or letterheads. Also use when extracting or reorganizing content from .docx files, inserting or replacing images in documents, performing find-and-replace in Word files, working with tracked changes or comments, or converting content into a polished Word document. If the user asks for a 'report', 'memo', 'letter', 'template', or similar deliverable as a Word or .docx file, use this skill. Do NOT use for PDFs, spreadsheets, Google Docs, or general coding tasks unrelated to document generation."
+description: "创建、读取、编辑和排版 Word 文档（.docx），支持目录、标题、页码、信头、插图、查找替换、修订追踪与批注。凡提到 Word 文档、.docx、Word doc、或需要生成/改写报告、备忘录、函件、模板（report / memo / letter / template）等 Word 文件时使用；不用于 PDF、电子表格、Google Docs 或与文档无关的编程任务。"
 license: Proprietary. LICENSE.txt has complete terms
 version: "1.0.1"
 ---

@@ -93,6 +93,7 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
       });
       expect(prompt.userPrompt).toContain("Total tool calls in thread: 6");
       expect(prompt.userPrompt).toContain("personal:deploy");
+      expect(prompt.systemPrompt).toContain("Simplified Chinese");
 
       const parsed = parseAnalysisResponse(
         'Here is my result:\n```json\n{"worthy":true,"skillName":"Release Check","skillDescription":"Run release checks","reasoning":"Reusable 5-step flow","existingSkillToUpdate":null}\n```',
@@ -115,6 +116,7 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
         existingSkillContent: "---\nname: release-check\ndescription: Old\n---\nOld body",
       });
       expect(authorPrompt.userPrompt).toContain("<existing_skill>");
+      expect(authorPrompt.systemPrompt).toContain("Simplified Chinese");
 
       const normalized = normalizeGeneratedSkillMarkdown(
         "```markdown\n---\nname: release-check\ndescription: Run release checks\n---\n\n1. Run tests.\n```",

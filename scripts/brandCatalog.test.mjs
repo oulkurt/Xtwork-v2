@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -170,5 +170,28 @@ test("assertNoLeakedRuntimeBrand validates bundled XiaoTong runtime prompt and s
     assert.throws(() => assertNoLeakedRuntimeBrand(dir));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("all bundled runtime skills provide Chinese-readable frontmatter descriptions", () => {
+  const skillsDir = join(root, "runtime", "pi", "skills");
+  const skillDirs = readdirSync(skillsDir, { withFileTypes: true }).filter((entry) =>
+    entry.isDirectory(),
+  );
+  assert.ok(skillDirs.length > 0, "Expected at least one bundled runtime skill");
+
+  for (const entry of skillDirs) {
+    const skillPath = join(skillsDir, entry.name, "SKILL.md");
+    const raw = readFileSync(skillPath, "utf8");
+    const frontmatterMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(frontmatterMatch, `${entry.name}/SKILL.md must start with YAML frontmatter`);
+    const descMatch = frontmatterMatch[1].match(/^description\s*:\s*(.+)$/m);
+    assert.ok(descMatch, `${entry.name}/SKILL.md must declare a frontmatter description`);
+    const desc = descMatch[1].trim();
+    assert.match(
+      desc,
+      /[\u4e00-\u9fff]/,
+      `${entry.name}/SKILL.md description must include Chinese for desktop readability`,
+    );
   }
 });

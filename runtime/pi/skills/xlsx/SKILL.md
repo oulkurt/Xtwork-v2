@@ -1,6 +1,6 @@
 ---
 name: xlsx
-description: "Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit, or fix an existing .xlsx, .xlsm, .csv, or .tsv file (e.g., adding columns, computing formulas, formatting, charting, cleaning messy data); create a new spreadsheet from scratch or from other data sources; or convert between tabular file formats. Trigger especially when the user references a spreadsheet file by name or path — even casually (like \"the xlsx in my downloads\") — and wants something done to it or produced from it. Also trigger for cleaning or restructuring messy tabular data files (malformed rows, misplaced headers, junk data) into proper spreadsheets. The deliverable must be a spreadsheet file. Do NOT trigger when the primary deliverable is a Word document, HTML report, standalone Python script, database pipeline, or Google Sheets API integration, even if tabular data is involved."
+description: "创建、读取、编辑、修复与格式转换电子表格文件（.xlsx / .xlsm / .csv / .tsv），支持增列、公式计算、格式排版、图表与脏数据清洗整理。凡以 Excel 或表格文件（spreadsheet / .xlsx / .csv）为主要输入或交付物时使用；不用于 Word 文档、HTML 报告、独立 Python 脚本、数据库管道或 Google Sheets API 集成。"
 license: Proprietary. LICENSE.txt has complete terms
 version: "1.0.1"
 ---
