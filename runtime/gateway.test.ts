@@ -1586,11 +1586,21 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         models: [{ id: "m2", enabled: true }],
       };
 
+      let simulateCommitFailure = false;
       const runtime = await startBundledPi(
         "/bin/true",
         dir,
         {},
-        { channels: [chan1], secretStore: memorySecrets(), skipBinaryAccessCheck: true },
+        {
+          channels: [chan1],
+          secretStore: memorySecrets(),
+          skipBinaryAccessCheck: true,
+          onBeforeCommitFile: (file) => {
+            if (simulateCommitFailure && file === "models.json") {
+              throw new Error("EACCES: simulated write failure");
+            }
+          },
+        },
       );
       try {
         // Concurrent updateChannels calls execute serially in order and end on the exact final revision
@@ -1605,7 +1615,11 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         assert.equal(diskAfterConcurrent.providers["chan-atomic"].models[0].id, "m1");
 
         // Make agentDir read-only so models.json persistence fails -> routes & defaults MUST stay on rev 3!
-        chmodSync(runtime.agentDir, 0o500);
+        if (process.platform === "win32") {
+          simulateCommitFailure = true;
+        } else {
+          chmodSync(runtime.agentDir, 0o500);
+        }
         try {
           await assert.rejects(() => runtime.updateChannels([chan2]));
           assert.equal(runtime.getCatalogRevision(), 3);
@@ -1625,7 +1639,11 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
           assert.equal(resM1.status, 200);
           assert.deepEqual(await resM1.json(), { stub: 1 });
         } finally {
-          chmodSync(runtime.agentDir, 0o700);
+          if (process.platform === "win32") {
+            simulateCommitFailure = false;
+          } else {
+            chmodSync(runtime.agentDir, 0o700);
+          }
         }
       } finally {
         await runtime.close();
@@ -2386,8 +2404,8 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-prompt-"));
     try {
       const piDir = join(dir, "小瞳 Work v2.app", "Contents", "Resources", "runtime", "pi");
-      const binaryPath = join(piDir, "pi");
-      const shellPath = join(piDir, "pi-shell");
+      const binaryPath = join(piDir, process.platform === "win32" ? "pi.cmd" : "pi");
+      const shellPath = join(piDir, process.platform === "win32" ? "pi-shell.cmd" : "pi-shell");
       const systemPromptPath = join(piDir, "system-prompt.md");
       const skillsDir = join(piDir, "skills");
       mkdirSync(skillsDir, { recursive: true });

@@ -1,0 +1,282 @@
+diff --git a/apps/server/src/http.test.ts b/apps/server/src/http.test.ts
+index 7b747647..142b16bf 100644
+--- a/apps/server/src/http.test.ts
++++ b/apps/server/src/http.test.ts
+@@ -1,3 +1,4 @@
++import * as NodeZlib from "node:zlib";
+ import { expect, it } from "@effect/vitest";
+ import { describe, vi } from "vite-plus/test";
+ import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
+@@ -569,6 +570,77 @@ it.layer(
+       expect(active.size).toBe(0);
+     }),
+   );
++
++  it.effect("serves precompressed .gz and .br assets directly or decompressed on demand", () =>
++    Effect.gen(function* () {
++      const fs = yield* FileSystem.FileSystem;
++      const path = yield* Path.Path;
++      const staticDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-static-precompressed-" });
++      const jsBody = 'export const value = "hello-precompressed-js";\n'.repeat(64);
++      const wasmBody = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, ...new Array(2048).fill(42)]);
++      const jsGz = NodeZlib.gzipSync(Buffer.from(jsBody, "utf8"));
++      const wasmBr = NodeZlib.brotliCompressSync(Buffer.from(wasmBody));
++      yield* fs.writeFile(path.join(staticDir, "bundle.js.gz"), new Uint8Array(jsGz));
++      yield* fs.writeFile(path.join(staticDir, "module.wasm.br"), new Uint8Array(wasmBr));
++      const request = yield* makeStaticRequest(staticDir);
++
++      const gzPassthrough = yield* request("/bundle.js", {
++        headers: { "accept-encoding": "gzip" },
++      });
++      expect(gzPassthrough.status).toBe(200);
++      expect(gzPassthrough.headers["content-encoding"]).toBe("gzip");
++      expect(gzPassthrough.headers["content-length"]).toBe(String(jsGz.byteLength));
++      expect(gzPassthrough.headers["content-type"]).toContain("javascript");
++      expect(gzPassthrough.headers["vary"]).toContain("Accept-Encoding");
++      expect(yield* gzPassthrough.text).toBe(jsBody);
++
++      const gzFallback = yield* request("/bundle.js", {
++        headers: { "accept-encoding": "identity" },
++      });
++      expect(gzFallback.status).toBe(200);
++      expect(gzFallback.headers["content-encoding"]).toBeUndefined();
++      expect(yield* gzFallback.text).toBe(jsBody);
++
++      const brPassthrough = yield* request("/module.wasm", {
++        headers: { "accept-encoding": "gzip, br" },
++      });
++      expect(brPassthrough.status).toBe(200);
++      expect(brPassthrough.headers["content-encoding"]).toBe("br");
++      expect(brPassthrough.headers["content-length"]).toBe(String(wasmBr.byteLength));
++      expect(brPassthrough.headers["content-type"]).toBe("application/wasm");
++      expect(new Uint8Array(yield* brPassthrough.arrayBuffer)).toEqual(wasmBody);
++
++      const brGzipClientFallback = yield* request("/module.wasm", {
++        headers: { "accept-encoding": "gzip, deflate" },
++      });
++      expect(brGzipClientFallback.status).toBe(200);
++      expect(brGzipClientFallback.headers["content-encoding"]).not.toBe("br");
++      expect(new Uint8Array(yield* brGzipClientFallback.arrayBuffer)).toEqual(wasmBody);
++
++      const brZeroQualityFallback = yield* request("/module.wasm", {
++        headers: { "accept-encoding": "br;q=0" },
++      });
++      expect(brZeroQualityFallback.status).toBe(200);
++      expect(brZeroQualityFallback.headers["content-encoding"]).toBeUndefined();
++      expect(new Uint8Array(yield* brZeroQualityFallback.arrayBuffer)).toEqual(wasmBody);
++
++      const headGz = yield* request("/bundle.js", {
++        method: "HEAD",
++        headers: { "accept-encoding": "gzip" },
++      });
++      expect(headGz.status).toBe(200);
++      expect(headGz.headers["content-encoding"]).toBe("gzip");
++      expect(headGz.headers["content-length"]).toBe(String(jsGz.byteLength));
++
++      const headBrFallback = yield* request("/module.wasm", {
++        method: "HEAD",
++        headers: { "accept-encoding": "identity" },
++      });
++      expect(headBrFallback.status).toBe(200);
++      expect(headBrFallback.headers["content-encoding"]).toBeUndefined();
++      expect(headBrFallback.headers["content-type"]).toBe("application/wasm");
++    }),
++  );
+ });
+ 
+ describe("video asset byte ranges", () => {
+diff --git a/apps/server/src/http.ts b/apps/server/src/http.ts
+index fcd7b3c3..594def51 100644
+--- a/apps/server/src/http.ts
++++ b/apps/server/src/http.ts
+@@ -1,3 +1,6 @@
++// @effect-diagnostics nodeBuiltinImport:off
++import * as NodeFs from "node:fs";
++import * as NodeZlib from "node:zlib";
+ import * as Mime from "effect/http/Mime";
+ import {
+   AuthOrchestrationOperateScope,
+@@ -595,6 +598,88 @@ const openStaticFile = Effect.fn("openStaticFile")(function* (filePath: string)
+   return info.type === "File" ? { file, info } : null;
+ });
+ 
++type StaticContentEncoding = "br" | "gzip";
++
++const PRECOMPRESSED_STATIC_CANDIDATES: ReadonlyArray<{
++  readonly suffix: ".br" | ".gz";
++  readonly encoding: StaticContentEncoding;
++}> = [
++  { suffix: ".br", encoding: "br" },
++  { suffix: ".gz", encoding: "gzip" },
++];
++
++const acceptsContentEncoding = (
++  header: string | undefined,
++  encoding: StaticContentEncoding,
++): boolean => {
++  if (!header) return false;
++  for (const rawPart of header.split(",")) {
++    const [rawName, ...params] = rawPart.trim().toLowerCase().split(";");
++    const name = rawName?.trim();
++    if (name !== encoding) continue;
++    let q = 1;
++    for (const param of params) {
++      const [key, value] = param.trim().split("=");
++      if (key?.trim() === "q" && value !== undefined) {
++        const parsed = Number.parseFloat(value.trim());
++        if (Number.isFinite(parsed)) q = parsed;
++      }
++    }
++    if (q > 0) return true;
++  }
++  return false;
++};
++
++const openStaticOrPrecompressedFile = Effect.fn("openStaticOrPrecompressedFile")(function* (
++  filePath: string,
++  acceptEncoding: string | undefined,
++) {
++  const direct = yield* openStaticFile(filePath);
++  if (direct) {
++    return { ...direct, diskPath: filePath, encoding: undefined as StaticContentEncoding | undefined };
++  }
++  const ordered =
++    acceptsContentEncoding(acceptEncoding, "br")
++      ? PRECOMPRESSED_STATIC_CANDIDATES
++      : [PRECOMPRESSED_STATIC_CANDIDATES[1]!, PRECOMPRESSED_STATIC_CANDIDATES[0]!];
++  for (const candidate of ordered) {
++    const candidatePath = `${filePath}${candidate.suffix}`;
++    const opened = yield* openStaticFile(candidatePath);
++    if (opened) {
++      return { ...opened, diskPath: candidatePath, encoding: candidate.encoding };
++    }
++  }
++  return null;
++});
++
++const streamDecompressedStaticFile = (
++  diskPath: string,
++  encoding: StaticContentEncoding,
++) =>
++  Stream.unwrap(
++    Effect.acquireRelease(
++      Effect.sync(() => {
++        const source = NodeFs.createReadStream(diskPath);
++        const transform =
++          encoding === "br" ? NodeZlib.createBrotliDecompress() : NodeZlib.createGunzip();
++        source.on("error", (error) => {
++          transform.destroy(error);
++        });
++        source.pipe(transform);
++        return { source, transform };
++      }),
++      ({ source, transform }) =>
++        Effect.sync(() => {
++          source.destroy();
++          transform.destroy();
++        }),
++    ).pipe(
++      Effect.map(({ transform }) =>
++        Stream.fromAsyncIterable(transform as AsyncIterable<Uint8Array>, (error) => error),
++      ),
++    ),
++  );
++
+ const streamStaticFile = (file: FileSystem.File, size: bigint) =>
+   Stream.unfold(
+     0n,
+@@ -682,10 +767,11 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
+       }
+     }
+ 
+-    let opened = yield* openStaticFile(filePath);
++    const acceptEncoding = request.headers["accept-encoding"];
++    let opened = yield* openStaticOrPrecompressedFile(filePath, acceptEncoding);
+     if (!opened) {
+       filePath = path.resolve(staticRoot, "index.html");
+-      opened = yield* openStaticFile(filePath);
++      opened = yield* openStaticOrPrecompressedFile(filePath, acceptEncoding);
+       if (!opened) {
+         return HttpServerResponse.text("Not Found", { status: 404 });
+       }
+@@ -693,6 +779,11 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
+     const fileInfo = opened.info;
+     const mimeType = Option.getOrElse(Mime.getType(filePath), () => "application/octet-stream");
+     const isHtml = mimeType === "text/html";
++    const passthroughEncoding =
++      opened.encoding !== undefined && acceptsContentEncoding(acceptEncoding, opened.encoding)
++        ? opened.encoding
++        : undefined;
++    const mustDecompress = opened.encoding !== undefined && passthroughEncoding === undefined;
+ 
+     // A hash-like name is not enough: custom static files can use the same naming pattern.
+     const relativePath = path.relative(staticRoot, filePath).replaceAll("\\", "/");
+@@ -714,6 +805,11 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
+     const headers: Record<string, string> = {
+       "Cache-Control": cacheControl,
+       ...(isHtml ? SPA_FRAME_HEADERS : {}),
++      ...(passthroughEncoding !== undefined
++        ? { "Content-Encoding": passthroughEncoding, Vary: "Accept-Encoding" }
++        : opened.encoding !== undefined
++          ? { Vary: "Accept-Encoding" }
++          : {}),
+       ...validators(fileInfo),
+     };
+     const etag = headers.ETag;
+@@ -745,17 +841,39 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
+     if (opened.file === null && request.method !== "HEAD") {
+       const fileSystem = yield* FileSystem.FileSystem;
+       // Complete fallback reads before success headers; stream errors arrive too late for a 500.
+-      const bytes = yield* fileSystem.readFile(filePath);
+-      const info = yield* fileSystem.stat(filePath);
++      const rawBytes = yield* fileSystem.readFile(opened.diskPath);
++      const bytes =
++        mustDecompress && opened.encoding === "br"
++          ? new Uint8Array(NodeZlib.brotliDecompressSync(rawBytes))
++          : mustDecompress && opened.encoding === "gzip"
++            ? new Uint8Array(NodeZlib.gunzipSync(rawBytes))
++            : rawBytes;
++      const info = yield* fileSystem.stat(opened.diskPath);
+       return HttpServerResponse.uint8Array(bytes, {
+         headers: {
+           "Cache-Control": cacheControl,
+           ...(isHtml ? SPA_FRAME_HEADERS : {}),
+-          ...validators({ ...info, size: ByteSize.bytes(bytes.byteLength) }),
++          ...(passthroughEncoding !== undefined
++            ? { "Content-Encoding": passthroughEncoding, Vary: "Accept-Encoding" }
++            : opened.encoding !== undefined
++              ? { Vary: "Accept-Encoding" }
++              : {}),
++          ...validators({ ...info, size: ByteSize.bytes(rawBytes.byteLength) }),
+         },
+         contentType,
+       });
+     }
++    if (mustDecompress && opened.encoding !== undefined) {
++      return HttpServerResponse.stream(
++        request.method === "HEAD"
++          ? Stream.empty
++          : streamDecompressedStaticFile(opened.diskPath, opened.encoding),
++        {
++          headers,
++          contentType,
++        },
++      );
++    }
+     // The request scope closes the handle for GET, HEAD, 304, errors, and cancellation.
+     // HEAD still passes through compression, which selects headers without reading the stream.
+     return HttpServerResponse.stream(
+diff --git a/apps/server/vite.config.ts b/apps/server/vite.config.ts
+index 0ec539e5..09ce3a77 100644
+--- a/apps/server/vite.config.ts
++++ b/apps/server/vite.config.ts
+@@ -112,7 +112,8 @@ export default mergeConfig(
+           ? ["src/binMain.ts"]
+           : ["src/bin.ts", "src/claude-history-worker.ts"],
+       outDir: packBootstrap ? "dist-exe" : packExecutable ? cliAssetDir : "dist",
+-      sourcemap: !packExecutable,
++      sourcemap: !packExecutable && process.env.T3CODE_SERVER_SOURCEMAP !== "0",
++      minify: process.env.T3CODE_SERVER_MINIFY === "1",
+       clean: true,
+       // SEA can only resolve built-ins; keep dynamic imports inside each emitted module.
+       ...(packExecutable ? { outputOptions: { codeSplitting: false } } : {}),

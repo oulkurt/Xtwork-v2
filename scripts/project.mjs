@@ -14,8 +14,19 @@ export function readJson(path) {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
+const WIN_SHELL_PROGRAMS = new Set(["npm", "npx", "pnpm"]);
+
 export function run(program, args, options = {}) {
-  const result = spawnSync(program, args, { cwd: root, stdio: "inherit", ...options });
+  const needsCmdWrapper =
+    process.platform === "win32" && (WIN_SHELL_PROGRAMS.has(program) || /\.cmd$/i.test(program));
+  const [execProgram, execArgs] = needsCmdWrapper
+    ? [process.env.ComSpec || "cmd.exe", ["/d", "/c", program, ...args]]
+    : [program, args];
+  const result = spawnSync(execProgram, execArgs, {
+    cwd: root,
+    stdio: "inherit",
+    ...options,
+  });
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error(`${program} ${args.join(" ")} exited with ${result.signal ?? result.status}`);

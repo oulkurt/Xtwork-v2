@@ -42,6 +42,37 @@ interface BridgeConnection {
   readonly failureReset: ReturnType<typeof setTimeout>;
 }
 
+const ALLOWED_BRIDGE_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "TZ",
+  "SYSTEMROOT",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "COMSPEC",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+]);
+
+export function filterBridgeEnv(sourceEnv: NodeJS.ProcessEnv): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    const upper = name.toUpperCase();
+    if (ALLOWED_BRIDGE_ENV_KEYS.has(upper) || upper.startsWith("LC_")) {
+      result[name] = value;
+    }
+  }
+  return result;
+}
+
 export class XtworkImBridgeHost {
   private connection: BridgeConnection | undefined;
   private restart: ReturnType<typeof setTimeout> | undefined;
@@ -75,11 +106,7 @@ export class XtworkImBridgeHost {
   start() {
     if (this.connection || this.closing || this.restart) return;
     const { entry, dataDir, companionDir } = this.options;
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-      ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "LANG", "TZ", "SystemRoot",
-        "APPDATA", "LOCALAPPDATA", "USERPROFILE", "ComSpec", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"].includes(name) ||
-      name.startsWith("LC_"),
-    ));
+    const env = filterBridgeEnv(process.env);
     const child = spawn(process.execPath, [entry], {
       env: {
         ...env,
@@ -88,6 +115,7 @@ export class XtworkImBridgeHost {
         XTWORK_IM_PROTOCOL_VERSION: "1",
       },
       stdio: ["pipe", "pipe", "inherit"],
+      windowsHide: true,
     });
     const connection: BridgeConnection = {
       child,

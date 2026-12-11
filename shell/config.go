@@ -6,10 +6,32 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/egoist/mygo"
 )
+
+type platformResourceBins struct {
+	node       string
+	pi         string
+	pluginHost string
+}
+
+func platformResourceBinNames(goos string) platformResourceBins {
+	if goos == "windows" {
+		return platformResourceBins{
+			node:       "node.exe",
+			pi:         "pi.cmd",
+			pluginHost: "xtwork-plugin-host.exe",
+		}
+	}
+	return platformResourceBins{
+		node:       "node",
+		pi:         "pi",
+		pluginHost: "xtwork-plugin-host",
+	}
+}
 
 type branding struct {
 	Name        string `json:"name"`
@@ -67,7 +89,8 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return config{}, fmt.Errorf("resolve application data directory: %w", err)
 	}
-	node, err := exec.LookPath(environmentPath("XTWORK_NODE", resources, "node", "bin", "node"))
+	bins := platformResourceBinNames(runtime.GOOS)
+	node, err := exec.LookPath(environmentPath("XTWORK_NODE", resources, "node", "bin", bins.node))
 	if err != nil {
 		return config{}, fmt.Errorf("find Node executable: %w", err)
 	}
@@ -142,11 +165,22 @@ func (cfg config) backendEnvironment() []string {
 	hasPath := false
 	for _, pair := range os.Environ() {
 		key, value, _ := strings.Cut(pair, "=")
-		switch key {
-		case "XTWORK_IM_BRIDGE_ENTRY", "XTWORK_IM_DATA_DIR", "XTWORK_COMPANION_DIR", "XTWORK_BUNDLED_NODE_BIN", "T3CODE_TELEMETRY_ENABLED", "XTWORK_DATA_DIR", "XTWORK_BRAND_CONFIG", "XTWORK_SHELL_EVENTKIT_URL", "XTWORK_SHELL_EVENTKIT_TOKEN", "XTWORK_SHELL_EVENTKIT_FD", "XTWORK_DOCUMENTS_DIR":
-		case "PATH":
+		switch {
+		case strings.EqualFold(key, "PATH"):
+			pathKey = key
 			currentPath = value
 			hasPath = true
+		case key == "XTWORK_IM_BRIDGE_ENTRY" ||
+			key == "XTWORK_IM_DATA_DIR" ||
+			key == "XTWORK_COMPANION_DIR" ||
+			key == "XTWORK_BUNDLED_NODE_BIN" ||
+			key == "T3CODE_TELEMETRY_ENABLED" ||
+			key == "XTWORK_DATA_DIR" ||
+			key == "XTWORK_BRAND_CONFIG" ||
+			key == "XTWORK_SHELL_EVENTKIT_URL" ||
+			key == "XTWORK_SHELL_EVENTKIT_TOKEN" ||
+			key == "XTWORK_SHELL_EVENTKIT_FD" ||
+			key == "XTWORK_DOCUMENTS_DIR":
 		default:
 			env = append(env, pair)
 		}
@@ -169,9 +203,10 @@ func (cfg config) backendEnvironment() []string {
 	} else if docsDir := userDocumentsDir(); docsDir != "" {
 		env = append(env, "XTWORK_DOCUMENTS_DIR="+docsDir)
 	}
+	bins := platformResourceBinNames(runtime.GOOS)
 	for key, path := range map[string]string{
-		"XTWORK_PI_BINARY":       filepath.Join(cfg.resources, "runtime", "pi", "pi"),
-		"XTWORK_PLUGIN_HOST_BIN": filepath.Join(cfg.resources, "plugin-host", "xtwork-plugin-host"),
+		"XTWORK_PI_BINARY":       filepath.Join(cfg.resources, "runtime", "pi", bins.pi),
+		"XTWORK_PLUGIN_HOST_BIN": filepath.Join(cfg.resources, "plugin-host", bins.pluginHost),
 		"XTWORK_PLUGINS_DIR":     filepath.Join(cfg.resources, "plugins"),
 	} {
 		if os.Getenv(key) == "" {

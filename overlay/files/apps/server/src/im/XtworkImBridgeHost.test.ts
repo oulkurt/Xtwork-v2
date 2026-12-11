@@ -4,9 +4,26 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
-import { XtworkImBridgeHost } from "./XtworkImBridgeHost.ts";
+import { filterBridgeEnv, XtworkImBridgeHost } from "./XtworkImBridgeHost.ts";
 
 describe("XtworkImBridgeHost", () => {
+  it("preserves Windows mixed-case Path and system variables while excluding secrets", () => {
+    const filtered = filterBridgeEnv({
+      Path: "C:\\Windows\\System32;C:\\Node",
+      SystemRoot: "C:\\Windows",
+      COMSPEC: "C:\\Windows\\System32\\cmd.exe",
+      LC_ALL: "zh_CN.UTF-8",
+      XTWORK_MODEL_GATEWAY_TOKEN: "secret-token",
+      OPENAI_API_KEY: "sk-secret",
+    });
+    expect(filtered).toEqual({
+      Path: "C:\\Windows\\System32;C:\\Node",
+      SystemRoot: "C:\\Windows",
+      COMSPEC: "C:\\Windows\\System32\\cmd.exe",
+      LC_ALL: "zh_CN.UTF-8",
+    });
+  });
+
   it("uses bundled Node JSONL handshake and graceful shutdown", async () => {
     const root = await mkdtemp(join(tmpdir(), "xtwork-im-bridge-"));
     const entry = join(root, "bridge.mjs");
