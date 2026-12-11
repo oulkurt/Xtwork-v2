@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import http from "node:http";
@@ -179,7 +179,11 @@ try {
   );
 } finally {
   if (child.exitCode === null) {
-    child.kill("SIGTERM");
+    if (process.platform === "win32" && child.pid) {
+      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+    } else {
+      child.kill("SIGTERM");
+    }
     await new Promise((resolveExit) => {
       const timer = setTimeout(() => {
         if (child.exitCode === null) child.kill("SIGKILL");
@@ -191,5 +195,5 @@ try {
       });
     });
   }
-  rmSync(dataDir, { recursive: true, force: true });
+  rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }

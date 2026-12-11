@@ -2417,11 +2417,20 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
 
       const runtime = await startBundledPi(binaryPath, join(dir, "data"), {});
       try {
+        const escapeQuoted = (value: string) =>
+          value
+            .replaceAll("\\", "\\\\")
+            .replaceAll('"', '\\"')
+            .replaceAll("$", "\\$")
+            .replaceAll("`", "\\`");
         assert.match(runtime.config.launchArgs, /--no-skills\b/);
         assert.equal(runtime.config.launchArgs.includes("--append-system-prompt"), false);
-        assert.equal(runtime.config.launchArgs.includes(`--skill "${skillsDir}"`), true);
         assert.equal(
-          runtime.config.launchArgs.includes(`--system-prompt "${systemPromptPath}"`),
+          runtime.config.launchArgs.includes(`--skill "${escapeQuoted(skillsDir)}"`),
+          true,
+        );
+        assert.equal(
+          runtime.config.launchArgs.includes(`--system-prompt "${escapeQuoted(systemPromptPath)}"`),
           true,
         );
       } finally {

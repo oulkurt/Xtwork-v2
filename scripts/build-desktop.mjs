@@ -90,14 +90,21 @@ mkdirSync(nodeDir);
 if (target.archiveExt === "zip") {
   const extractStage = mkdtempSync(join(tmpdir(), "xtwork-node-zip-"));
   try {
-    if (process.platform === "linux") {
+    if (process.platform === "win32") {
+      run(join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe"), [
+        "-xf",
+        archive,
+        "-C",
+        extractStage,
+      ]);
+    } else if (process.platform === "linux") {
       run("unzip", ["-q", archive, "-d", extractStage]);
     } else {
       run("tar", ["-xf", archive, "-C", extractStage]);
     }
     stageWindowsNodeDistribution(join(extractStage, nodeRelease), nodeDir);
   } finally {
-    rmSync(extractStage, { recursive: true, force: true });
+    rmSync(extractStage, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 } else {
   run("tar", [
@@ -188,7 +195,7 @@ const imSource = join(root, "im-bridge");
 const imBridge = join(resources, "im-bridge");
 const hasImBridge = existsSync(imSource);
 if (hasImBridge) {
-  const stagingRoot = mkdtempSync(join(tmpdir(), "xtwork-im-build-"));
+  const stagingRoot = mkdtempSync(join(build, "im-build-"));
   try {
     const imStaging = join(stagingRoot, "im-bridge");
     mkdirSync(imStaging);
@@ -209,7 +216,7 @@ if (hasImBridge) {
       if (existsSync(join(imBridge, forbidden))) throw new Error(`The packaged IM bridge contains ${forbidden}`);
     }
   } finally {
-    rmSync(stagingRoot, { recursive: true, force: true });
+    rmSync(stagingRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 }
 const pluginHost = join(resources, "plugin-host");
@@ -427,7 +434,11 @@ if (isNativeHostTarget) {
         killSignal: "SIGKILL",
       });
       if (probe.error) throw probe.error;
-      const replies = probe.stdout.split("\n").filter(Boolean).map(JSON.parse);
+      const replies = probe.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map(JSON.parse);
       const hello = replies.find((reply) => reply.id === 1);
       const shutdown = replies.find((reply) => reply.id === 2);
       const platforms = Array.isArray(hello?.result?.platforms) ? hello.result.platforms : [];

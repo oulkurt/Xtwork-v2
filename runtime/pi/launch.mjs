@@ -10,8 +10,19 @@ const inherited = new Set([
   "T3_MCP_URL", "T3_MCP_BEARER_TOKEN", "T3_PI_RUNTIME_MODE", "T3_PI_MCP_EXTENSION_PATH",
   "T3CODE_THREAD_ID",
 ]);
+const windowsInherited = new Set([
+  "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+  "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
+  "COMMONPROGRAMFILES", "OS", "SYSTEMDRIVE", "NUMBER_OF_PROCESSORS",
+]);
+const isWindows = process.platform === "win32";
 for (const name of Object.keys(process.env)) {
-  if (!inherited.has(name) && !name.startsWith("LC_")) delete process.env[name];
+  const key = isWindows ? name.toUpperCase() : name;
+  const allowed =
+    inherited.has(key) ||
+    key.startsWith("LC_") ||
+    (isWindows && windowsInherited.has(key));
+  if (!allowed) delete process.env[name];
 }
 
 const cli = new URL("./node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js", import.meta.url);
