@@ -2,7 +2,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { createZstdDecompress } from "node:zlib";
@@ -1905,13 +1905,20 @@ export async function startBundledPi(
   const bundledPiDir = dirname(launcher);
   const systemPromptPath = join(bundledPiDir, "system-prompt.md");
   const skillsDir = join(bundledPiDir, "skills");
-  const [hasSystemPrompt, hasSkills] = await Promise.all([
+  const activeSkillsDir = join(agentDir, "active-skills");
+  const skillsConfigPath = join(dataDir, "skills", "config.json");
+  await ensureRealActiveSkillsDir(activeSkillsDir);
+  const [hasSystemPrompt, hasSkills, hasSkillsConfig] = await Promise.all([
     pathExists(systemPromptPath),
     pathExists(skillsDir),
+    pathExists(skillsConfigPath),
   ]);
+  if (hasSkills && !hasSkillsConfig) {
+    await seedActiveSkillsDirIfEmpty(skillsDir, activeSkillsDir);
+  }
   const launchArgParts = [
     "--offline --no-approve --no-extensions --no-skills --no-prompt-templates",
-    ...(hasSkills ? [`--skill ${quoteCliArg(skillsDir)}`] : []),
+    `--skill ${quoteCliArg(activeSkillsDir)}`,
     hasSystemPrompt
       ? `--system-prompt ${quoteCliArg(systemPromptPath)}`
       : `--system-prompt ${quoteCliArg("你是小瞳 Agent，运行在小瞳 Work 桌面客户端内的内置智能体。")}`,
@@ -1932,6 +1939,8 @@ export async function startBundledPi(
     port,
     gatewayToken,
     agentDir,
+    bundledSkillsDir: skillsDir,
+    activeSkillsDir,
     secretStore,
     fence,
     oauthManager,
@@ -1942,6 +1951,51 @@ export async function startBundledPi(
     updateChannels,
     close: closeGateway,
   };
+}
+
+async function ensureRealActiveSkillsDir(activeSkillsDir: string) {
+  let existing = null;
+  try {
+    existing = await lstat(activeSkillsDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") throw error;
+  }
+  if (existing !== null && (existing.isSymbolicLink() || !existing.isDirectory())) {
+    try {
+      await unlink(activeSkillsDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        await rm(activeSkillsDir, { force: true });
+      }
+    }
+  }
+  await mkdir(activeSkillsDir, { recursive: true });
+  const verified = await lstat(activeSkillsDir);
+  if (!verified.isDirectory() || verified.isSymbolicLink()) {
+    throw new Error(`Active skills directory must be a real directory: ${activeSkillsDir}`);
+  }
+}
+
+async function seedActiveSkillsDirIfEmpty(skillsDir: string, activeSkillsDir: string) {
+  const existing = await readdir(activeSkillsDir).catch(() => [] as string[]);
+  if (existing.length > 0) return;
+  const entries = await readdir(skillsDir, { withFileTypes: true }).catch(() => []);
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    const candidateDir = join(skillsDir, entry.name);
+    const stats = await stat(candidateDir).catch(() => null);
+    if (!stats?.isDirectory()) continue;
+    if (!(await pathExists(join(candidateDir, "SKILL.md")))) continue;
+    try {
+      await symlink(candidateDir, join(activeSkillsDir, entry.name), linkType);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "EEXIST") throw error;
+    }
+  }
 }
 
 async function pathExists(targetPath: string) {

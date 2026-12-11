@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2382,7 +2393,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     }
   });
 
-  it("injects quoted --system-prompt and --skill paths with spaces and disables global discovery", async () => {
+  it("injects quoted --system-prompt and --skill active-skills paths with spaces, seeds bundled skills once, and disables global discovery", async () => {
     const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-prompt-"));
     try {
       const piDir = join(dir, "小瞳 Work v2.app", "Contents", "Resources", "runtime", "pi");
@@ -2390,22 +2401,127 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       const shellPath = join(piDir, "pi-shell");
       const systemPromptPath = join(piDir, "system-prompt.md");
       const skillsDir = join(piDir, "skills");
-      mkdirSync(skillsDir, { recursive: true });
+      const coachSkillDir = join(skillsDir, "xiaotong-coach");
+      const ignoredDir = join(skillsDir, "not-a-skill");
+      mkdirSync(coachSkillDir, { recursive: true });
+      mkdirSync(ignoredDir, { recursive: true });
+      writeFileSync(join(coachSkillDir, "SKILL.md"), "---\nname: xiaotong-coach\ndescription: Coach skill\n---\nBody\n");
+      writeFileSync(join(ignoredDir, "README.md"), "ignored");
       writeFileSync(binaryPath, "#!/bin/sh\nexit 0\n");
       writeFileSync(shellPath, "#!/bin/sh\nexit 0\n");
       chmodSync(binaryPath, 0o755);
       chmodSync(shellPath, 0o755);
       writeFileSync(systemPromptPath, "# 小瞳 Agent\n");
 
-      const runtime = await startBundledPi(binaryPath, join(dir, "data"), {});
+      const dataDir = join(dir, "data dir");
+      const runtime = await startBundledPi(binaryPath, dataDir, {});
       try {
+        const expectedActiveDir = join(runtime.agentDir, "active-skills");
+        assert.equal(runtime.bundledSkillsDir, skillsDir);
+        assert.equal(runtime.activeSkillsDir, expectedActiveDir);
         assert.match(runtime.config.launchArgs, /--no-skills\b/);
         assert.equal(runtime.config.launchArgs.includes("--append-system-prompt"), false);
-        assert.equal(runtime.config.launchArgs.includes(`--skill "${skillsDir}"`), true);
+        assert.equal(runtime.config.launchArgs.includes(`--skill "${expectedActiveDir}"`), true);
         assert.equal(
           runtime.config.launchArgs.includes(`--system-prompt "${systemPromptPath}"`),
           true,
         );
+        const seededEntries = readdirSync(expectedActiveDir);
+        assert.deepEqual(seededEntries, ["xiaotong-coach"]);
+        assert.equal(lstatSync(join(expectedActiveDir, "xiaotong-coach")).isSymbolicLink(), true);
+        assert.match(
+          readFileSync(join(expectedActiveDir, "xiaotong-coach", "SKILL.md"), "utf8"),
+          /name: xiaotong-coach/,
+        );
+        assert.equal(existsSync(join(expectedActiveDir, "not-a-skill")), false);
+      } finally {
+        await runtime.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves reconciled active-skills directory when skills/config.json already exists", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-reconciled-"));
+    try {
+      const piDir = join(dir, "pi");
+      const binaryPath = join(piDir, "pi");
+      const shellPath = join(piDir, "pi-shell");
+      const skillsDir = join(piDir, "skills");
+      const bundledSkillDir = join(skillsDir, "pdf");
+      const customSkillDir = join(dir, "custom-skill");
+      mkdirSync(bundledSkillDir, { recursive: true });
+      mkdirSync(customSkillDir, { recursive: true });
+      writeFileSync(join(bundledSkillDir, "SKILL.md"), "---\nname: pdf\ndescription: PDF\n---\n");
+      writeFileSync(join(customSkillDir, "SKILL.md"), "---\nname: custom\ndescription: Custom\n---\n");
+      writeFileSync(binaryPath, "#!/bin/sh\nexit 0\n");
+      writeFileSync(shellPath, "#!/bin/sh\nexit 0\n");
+      chmodSync(binaryPath, 0o755);
+      chmodSync(shellPath, 0o755);
+
+      const dataDir = join(dir, "data");
+      const skillsConfigDir = join(dataDir, "skills");
+      const activeSkillsDir = join(dataDir, "runtime", "pi", "active-skills");
+      mkdirSync(skillsConfigDir, { recursive: true });
+      mkdirSync(activeSkillsDir, { recursive: true });
+      writeFileSync(join(skillsConfigDir, "config.json"), JSON.stringify({ version: 1, disabledSkillIds: ["bundled:pdf"] }));
+
+      const emptyRuntime = await startBundledPi(binaryPath, dataDir, {});
+      try {
+        assert.deepEqual(readdirSync(emptyRuntime.activeSkillsDir), []);
+      } finally {
+        await emptyRuntime.close();
+      }
+
+      symlinkSync(customSkillDir, join(activeSkillsDir, "custom"), process.platform === "win32" ? "junction" : "dir");
+      const reconciledRuntime = await startBundledPi(binaryPath, dataDir, {});
+      try {
+        assert.deepEqual(readdirSync(reconciledRuntime.activeSkillsDir), ["custom"]);
+        assert.equal(existsSync(join(reconciledRuntime.activeSkillsDir, "pdf")), false);
+      } finally {
+        await reconciledRuntime.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("replaces a symlinked active-skills root without writing into or deleting external target files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-symlink-root-"));
+    try {
+      const piDir = join(dir, "pi");
+      const binaryPath = join(piDir, "pi");
+      const shellPath = join(piDir, "pi-shell");
+      const skillsDir = join(piDir, "skills");
+      const bundledSkillDir = join(skillsDir, "xiaotong-coach");
+      const externalTargetDir = join(dir, "external-target");
+      mkdirSync(bundledSkillDir, { recursive: true });
+      mkdirSync(externalTargetDir, { recursive: true });
+      writeFileSync(join(bundledSkillDir, "SKILL.md"), "---\nname: xiaotong-coach\ndescription: Coach\n---\n");
+      writeFileSync(join(externalTargetDir, "keep.txt"), "external-intact");
+      writeFileSync(binaryPath, "#!/bin/sh\nexit 0\n");
+      writeFileSync(shellPath, "#!/bin/sh\nexit 0\n");
+      chmodSync(binaryPath, 0o755);
+      chmodSync(shellPath, 0o755);
+
+      const dataDir = join(dir, "data");
+      const agentDir = join(dataDir, "runtime", "pi");
+      mkdirSync(agentDir, { recursive: true });
+      symlinkSync(
+        externalTargetDir,
+        join(agentDir, "active-skills"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+
+      const runtime = await startBundledPi(binaryPath, dataDir, {});
+      try {
+        const activeStats = lstatSync(runtime.activeSkillsDir);
+        assert.equal(activeStats.isSymbolicLink(), false);
+        assert.equal(activeStats.isDirectory(), true);
+        assert.deepEqual(readdirSync(runtime.activeSkillsDir), ["xiaotong-coach"]);
+        assert.deepEqual(readdirSync(externalTargetDir), ["keep.txt"]);
+        assert.equal(readFileSync(join(externalTargetDir, "keep.txt"), "utf8"), "external-intact");
       } finally {
         await runtime.close();
       }

@@ -1,6 +1,6 @@
 ---
 name: skill-creator
-description: Create new skills, modify and improve existing skills, and measure skill performance. Use when users want to create a skill from scratch, edit, or optimize an existing skill, run evals to test a skill, benchmark skill performance with variance analysis, or optimize a skill's description for better triggering accuracy.
+description: "从零创建新技能（Skill）、修改或优化现有技能，并评测技能表现与触发准确率。当用户希望新建 Agent Skill、迭代改进已有技能、运行评测与基准测试（evals / benchmark）或优化技能触发描述时使用。"
 version: "1.1.1"
 ---
 

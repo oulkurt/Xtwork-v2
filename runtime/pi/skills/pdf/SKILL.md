@@ -1,6 +1,6 @@
 ---
 name: pdf
-description: "Use this skill whenever the user mentions a PDF file or asks to produce/edit one. For read-only tasks such as reading, summarizing, extracting plain text, or answering questions from a PDF, follow this skill's read-only routing rules: use the built-in Read tool first, do not write code or scripts, and prefer markitdown for PDFs over 100 pages. Use PDF processing libraries/scripts only for modification tasks such as merging, splitting, rotating, watermarking, filling forms, encrypting/decrypting, extracting images, OCR, or creating PDFs."
+description: "读取、总结、编辑与生成 PDF 文件（.pdf）。只读任务（阅读、摘要、提取纯文本或基于 PDF 问答）优先使用内置 Read 工具且不写脚本，超过 100 页时优先用 markitdown；仅在合并、拆分、旋转、加水印、填表单、加解密、提取图片、OCR 或新建 PDF（merge / split / watermark / form / OCR）时调用 PDF 处理库与脚本。"
 license: Proprietary. LICENSE.txt has complete terms
 version: "1.0.5"
 ---
