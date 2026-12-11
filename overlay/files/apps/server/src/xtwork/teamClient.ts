@@ -485,16 +485,19 @@ export class TeamClient {
       });
 
       for (const channel of channelsPayload.channels) {
-        const afterSeq = this.store.getCachedChannelMaxSeq(channel.id);
-        const page = await this.authorizedJsonFetch<{
-          readonly channelId: string;
-          readonly messages: ReadonlyArray<TeamMessage>;
-        }>(
-          `/api/team/channels/${encodeURIComponent(channel.id)}/messages?afterSeq=${afterSeq}&limit=500`,
-          { method: "GET" },
-        );
-        if (page.messages.length > 0) {
+        let afterSeq = this.store.getCachedChannelMaxSeq(channel.id);
+        while (!this.stopped && !this.revoked) {
+          const page = await this.authorizedJsonFetch<{
+            readonly channelId: string;
+            readonly messages: ReadonlyArray<TeamMessage>;
+          }>(
+            `/api/team/channels/${encodeURIComponent(channel.id)}/messages?afterSeq=${afterSeq}&limit=500`,
+            { method: "GET" },
+          );
           this.store.upsertCachedMessages(page.messages);
+          const lastMessage = page.messages.at(-1);
+          if (!lastMessage || page.messages.length < 500) break;
+          afterSeq = lastMessage.seq;
         }
       }
 

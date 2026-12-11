@@ -93,49 +93,66 @@ function renderSafeKatexHtml(tex: string, displayMode: boolean): string {
   return DOMPurify.sanitize(rendered);
 }
 
+interface VaultMediaEntry {
+  references: number;
+  pending: Promise<string | null> | null;
+  resolved: string | null | undefined;
+  controller: AbortController | null;
+}
+
 export class VaultMediaCache {
-  private readonly pending = new Map<string, Promise<string | null>>();
-  private readonly resolved = new Map<string, string | null>();
-  private readonly blobUrls = new Set<string>();
-  private readonly controllers = new Set<AbortController>();
-  private generation = 0;
+  private readonly entries = new Map<string, VaultMediaEntry>();
+
+  retain(noteRelativePath: string, rawSrc: string): () => void {
+    if (isAllowedVaultImageSrc(rawSrc) !== "vault") return () => {};
+    const key = `${noteRelativePath}\0${rawSrc}`;
+    let entry = this.entries.get(key);
+    if (!entry) {
+      entry = { references: 0, pending: null, resolved: undefined, controller: null };
+      this.entries.set(key, entry);
+    }
+    const retained = entry;
+    retained.references += 1;
+    return () => {
+      retained.references -= 1;
+      queueMicrotask(() => {
+        if (retained.references !== 0 || this.entries.get(key) !== retained) return;
+        this.entries.delete(key);
+        retained.controller?.abort();
+        if (retained.resolved) URL.revokeObjectURL(retained.resolved);
+      });
+    };
+  }
 
   resolve(noteRelativePath: string, rawSrc: string): Promise<string | null> {
     const kind = isAllowedVaultImageSrc(rawSrc);
     if (!kind) return Promise.resolve(null);
     if (kind === "http") return Promise.resolve(rawSrc.trim());
     const key = `${noteRelativePath}\0${rawSrc}`;
-    if (this.resolved.has(key)) {
-      return Promise.resolve(this.resolved.get(key) ?? null);
-    }
-    const existing = this.pending.get(key);
-    if (existing) return existing;
+    const entry = this.entries.get(key);
+    if (!entry) return Promise.resolve(null);
+    if (entry.resolved !== undefined) return Promise.resolve(entry.resolved);
+    if (entry.pending) return entry.pending;
 
-    const gen = this.generation;
     const controller = new AbortController();
-    this.controllers.add(controller);
+    entry.controller = controller;
     const request = fetchVaultMediaBlobUrl(noteRelativePath, rawSrc, controller.signal)
       .then((blobUrl) => {
-        this.controllers.delete(controller);
-        if (this.pending.get(key) === request) {
-          this.pending.delete(key);
-        }
-        if (gen !== this.generation) {
+        entry.controller = null;
+        entry.pending = null;
+        if (this.entries.get(key) !== entry) {
           if (blobUrl) URL.revokeObjectURL(blobUrl);
           return null;
         }
-        if (blobUrl) this.blobUrls.add(blobUrl);
-        this.resolved.set(key, blobUrl);
+        entry.resolved = blobUrl;
         return blobUrl;
       })
       .catch(() => {
-        this.controllers.delete(controller);
-        if (this.pending.get(key) === request) {
-          this.pending.delete(key);
-        }
+        entry.controller = null;
+        entry.pending = null;
         return null;
       });
-    this.pending.set(key, request);
+    entry.pending = request;
     return request;
   }
 
@@ -144,21 +161,15 @@ export class VaultMediaCache {
     if (!kind) return null;
     if (kind === "http") return rawSrc.trim();
     const key = `${noteRelativePath}\0${rawSrc}`;
-    return this.resolved.has(key) ? (this.resolved.get(key) ?? null) : undefined;
+    return this.entries.get(key)?.resolved;
   }
 
   clear(): void {
-    this.generation += 1;
-    for (const controller of this.controllers) {
-      controller.abort();
+    for (const entry of this.entries.values()) {
+      entry.controller?.abort();
+      if (entry.resolved) URL.revokeObjectURL(entry.resolved);
     }
-    this.controllers.clear();
-    this.pending.clear();
-    this.resolved.clear();
-    for (const url of this.blobUrls) {
-      URL.revokeObjectURL(url);
-    }
-    this.blobUrls.clear();
+    this.entries.clear();
   }
 }
 
@@ -537,6 +548,8 @@ class VaultCodeBlockWidget extends WidgetType {
   }
 }
 
+const imageMediaReleases = new WeakMap<HTMLElement, () => void>();
+
 class VaultImageWidget extends WidgetType {
   constructor(
     readonly src: string,
@@ -566,6 +579,7 @@ class VaultImageWidget extends WidgetType {
     container.dataset.vaultImage = this.src;
 
     const notePath = this.runtime.getNotePath();
+    imageMediaReleases.set(container, this.runtime.mediaCache.retain(notePath, this.src));
     const cached = this.runtime.mediaCache.getCached(notePath, this.src);
 
     const renderFallback = () => {
@@ -650,6 +664,11 @@ class VaultImageWidget extends WidgetType {
     }
 
     return container;
+  }
+
+  override destroy(dom: HTMLElement): void {
+    imageMediaReleases.get(dom)?.();
+    imageMediaReleases.delete(dom);
   }
 
   override ignoreEvent(): boolean {

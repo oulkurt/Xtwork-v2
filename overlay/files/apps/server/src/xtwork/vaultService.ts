@@ -486,24 +486,62 @@ export function createVaultFileSystem(rootPath: string): VaultFileSystem {
         continue;
       }
       try {
-        const content = readFile(entry.relativePath).content;
-        const lines = content.split(/\r?\n/);
-        let matchedLine = -1;
-        let matchedText = "";
-        for (let index = 0; index < lines.length; index += 1) {
-          const line = lines[index] ?? "";
-          if (line.toLowerCase().includes(normalizedQuery)) {
-            matchedLine = index + 1;
-            matchedText = line.trim().slice(0, 200);
-            break;
+        const target = getSafeVaultTarget(root, entry.relativePath);
+        const stats = lstatSync(target.absolutePath);
+        if (!stats.isFile() || stats.size > MAX_VAULT_FILE_BYTES) continue;
+        const content = readFileSync(target.absolutePath, "utf-8");
+        const lowered = content.toLowerCase();
+        const matchOffset = lowered.indexOf(normalizedQuery);
+        if (matchOffset >= 0 && !normalizedQuery.includes("\n") && lowered.length === content.length) {
+          let lineNumber = 1;
+          let lineStart = 0;
+          for (
+            let cursor = content.indexOf("\n");
+            cursor !== -1 && cursor < matchOffset;
+            cursor = content.indexOf("\n", cursor + 1)
+          ) {
+            lineNumber += 1;
+            lineStart = cursor + 1;
           }
-        }
-        if (matchedLine > 0 || pathMatch) {
+          const nextBreak = content.indexOf("\n", matchOffset);
+          const rawLine = nextBreak === -1 ? content.slice(lineStart) : content.slice(lineStart, nextBreak);
+          const matchedText = rawLine.trim().slice(0, 200);
           hits.push({
             relativePath: entry.relativePath,
             name: entry.name,
-            lineNumber: matchedLine > 0 ? matchedLine : 1,
-            snippet: matchedText || lines[0]?.trim().slice(0, 200) || entry.relativePath,
+            lineNumber,
+            snippet: matchedText || entry.relativePath,
+            modifiedAt: entry.modifiedAt,
+          });
+        } else if (matchOffset >= 0) {
+          const lines = content.split(/\r?\n/);
+          let matchedLine = -1;
+          let matchedText = "";
+          for (let index = 0; index < lines.length; index += 1) {
+            const line = lines[index] ?? "";
+            if (line.toLowerCase().includes(normalizedQuery)) {
+              matchedLine = index + 1;
+              matchedText = line.trim().slice(0, 200);
+              break;
+            }
+          }
+          if (matchedLine > 0 || pathMatch) {
+            hits.push({
+              relativePath: entry.relativePath,
+              name: entry.name,
+              lineNumber: matchedLine > 0 ? matchedLine : 1,
+              snippet: matchedText || lines[0]?.trim().slice(0, 200) || entry.relativePath,
+              modifiedAt: entry.modifiedAt,
+            });
+          }
+        } else if (pathMatch) {
+          const firstBreak = content.indexOf("\n");
+          const firstLine = (firstBreak === -1 ? content : content.slice(0, firstBreak)).trim().slice(0, 200);
+          hits.push({
+            relativePath: entry.relativePath,
+            name: entry.name,
+            lineNumber: 1,
+            snippet: firstLine || entry.relativePath,
             modifiedAt: entry.modifiedAt,
           });
         }
@@ -1133,6 +1171,12 @@ export function createVaultService(options: {
     }
     const previous = focusBySession.get(sessionId);
     if (previous && focus.sequence < previous.focus.sequence) return;
+    if (focusBySession.has(sessionId)) {
+      focusBySession.delete(sessionId);
+    } else if (focusBySession.size >= 128) {
+      const oldest = focusBySession.keys().next().value;
+      if (oldest !== undefined) focusBySession.delete(oldest);
+    }
     focusBySession.set(sessionId, {
       rootPath: config.rootPath,
       displayName: config.displayName,

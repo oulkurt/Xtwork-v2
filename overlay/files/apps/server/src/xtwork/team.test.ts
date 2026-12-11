@@ -397,8 +397,27 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       assert.equal(joined.activeUrl, liveUrl);
       assert.equal(client.getStatus().state, "connected");
 
+      client.close();
+      const missedMessages = Array.from({ length: 1001 }, (_, index) => hostStore.appendMessage({
+        channelId: "general",
+        role: "user",
+        author: { memberId: TEAM_ORGANIZER_ID, name: "Organizer", avatar: null },
+        text: `Missed while disconnected ${index}`,
+      }));
+      await client.connect();
+      const recovered = [];
+      let afterSeq = 0;
+      for (;;) {
+        const page = memberStore.listCachedMessages("general", { afterSeq, limit: 500 });
+        recovered.push(...page);
+        if (page.length < 500) break;
+        afterSeq = page.at(-1)!.seq;
+      }
+      assert.deepEqual(recovered.map((message) => message.id), missedMessages.map((message) => message.id));
+
+      const recent = { afterSeq: missedMessages.at(-1)!.seq };
       await client.submit("general", { text: "Cached before host shutdown" });
-      const onlinePage = await client.getMessages("general");
+      const onlinePage = await client.getMessages("general", recent);
       assert.equal(onlinePage.offlineCached, false);
       assert.ok(onlinePage.messages.some((m) => m.text === "Cached before host shutdown"));
 
@@ -409,7 +428,7 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       assert.equal(cachedChannels.offlineCached, true);
       assert.ok(cachedChannels.channels.some((c) => c.id === "general"));
 
-      const cachedMessages = await client.getMessages("general");
+      const cachedMessages = await client.getMessages("general", recent);
       assert.equal(cachedMessages.offlineCached, true);
       assert.ok(cachedMessages.messages.some((m) => m.text === "Cached before host shutdown"));
 
@@ -604,6 +623,43 @@ describe("teamRelayClient live loopback against mock relay server", () => {
 });
 
 describe("teamWs RFC 6455 framing", () => {
+  it("preserves large messages across tiny transport chunks and following frames", async () => {
+    const { PassThrough } = await import("node:stream");
+    const { TeamWsConnection, encodeServerFrame } = await import("./teamWs.ts");
+    const socket = new PassThrough();
+    const conn = new TeamWsConnection(socket);
+    const messages: Array<string | Buffer> = [];
+    conn.onMessage((data) => messages.push(data));
+    const payload = Buffer.alloc(256 * 1024, 0x61);
+    payload[payload.length - 1] = 0x7a;
+    const wire = Buffer.concat([
+      encodeServerFrame(0x2, payload),
+      encodeServerFrame(0x1, Buffer.from("following")),
+    ]);
+    for (let offset = 0; offset < wire.length; offset += 7) {
+      socket.emit("data", wire.subarray(offset, offset + 7));
+    }
+    assert.deepEqual(messages, [payload, "following"]);
+    conn.terminate();
+  });
+
+  it("disconnects a stalled writer instead of retaining unlimited outbound frames", async () => {
+    const { Duplex } = await import("node:stream");
+    const { TeamWsConnection } = await import("./teamWs.ts");
+    const socket = new Duplex({ read() {}, write() {} });
+    const conn = new TeamWsConnection(socket);
+    const payload = Buffer.alloc(1024 * 1024);
+    let accepted = 0;
+    for (let index = 0; index < 40; index += 1) {
+      if (conn.sendBinary(payload)) accepted += 1;
+    }
+    assert.ok(accepted > 0);
+    assert.ok(accepted < 40);
+    assert.equal(conn.readyState, "closed");
+    assert.equal(socket.destroyed, true);
+    conn.terminate();
+  });
+
   it("handles masked fragmented text frames, binary frames, and Ping -> Pong", async () => {
     const { PassThrough } = await import("node:stream");
     const { TeamWsConnection } = await import("./teamWs.ts");
@@ -649,5 +705,65 @@ describe("teamWs RFC 6455 framing", () => {
 
     void origWrite;
     conn.terminate();
+  });
+});
+
+describe("teamService AI polling", () => {
+  it("reads only the dispatched run and retains every assistant response piece", async () => {
+    const { makeTeamService } = await import("./teamService.ts");
+    const Effect = await import("effect/Effect");
+    const dir = makeTempDir("xtwork-team-polling-");
+    const reads: Array<{ runs: number; messages: number }> = [];
+    let userMessageId = "";
+    const history = Array.from({ length: 200 }, (_, i) => ({ id: `old-${i}`, userMessageId: `old-user-${i}`, status: "completed" }));
+    const service = makeTeamService({
+      stateDir: dir,
+      bindHost: "127.0.0.1",
+      defaultPort: 0,
+      projects: {} as never,
+      orchestrator: {
+        getThreadShell: () => Effect.succeed({ id: "existing" }),
+        dispatch: (command: { messageId: string }) => {
+          userMessageId = command.messageId;
+          return Effect.succeed({ storedEvents: [] });
+        },
+        getThreadRecords: (_threadId: string, fields: readonly string[], filter?: import("../orchestration-v2/ProjectionStore.ts").ProjectionRecordFilter) => {
+          const allRuns = [...history.slice(0, 100), { id: "target", userMessageId, status: "completed" }, ...history.slice(100)];
+          const allMessages = [
+            ...history.flatMap((run, i) => Array.from({ length: i % 5 }, (_, j) => ({ id: `${run.id}-${j}`, runId: run.id, role: "assistant", text: "unrelated history" }))),
+            { id: userMessageId, runId: "target", role: "user", text: "request" },
+            { id: "part-1", runId: "target", role: "assistant", text: "First part" },
+            { id: "part-2", runId: "target", role: "assistant", text: "Second part" },
+          ];
+          const runs = fields.includes("runs") ? allRuns.filter((run) => filter?.runIds === undefined || filter.runIds.some((id) => id === run.id)) : [];
+          const messages = fields.includes("messages") ? allMessages.filter((message) =>
+            (filter?.messageIds === undefined || filter.messageIds.some((id) => id === message.id)) &&
+            (filter?.messageRunIds === undefined || filter.messageRunIds.some((id) => id === message.runId)) &&
+            (filter?.messageRoles === undefined || filter.messageRoles.some((role) => role === message.role)),
+          ) : [];
+          reads.push({ runs: runs.length, messages: messages.length });
+          return Effect.succeed({ runs, messages });
+        },
+      } as never,
+    });
+    try {
+      await service.enableHost();
+      service.updatePolicy({ mode: "on_mention" });
+      const finished = new Promise<void>((resolve) => {
+        service.subscribe((event) => {
+          if (event.type === "team_channel_generating" && !event.data.generating) resolve();
+        });
+      });
+      const result = await service.submitMessage("general", { text: "@小瞳 request" });
+      assert.equal(result.asked, true);
+      await finished;
+      const { messages } = await service.getMessages("general");
+      assert.ok(messages.some((message) => message.text === "First part\n\nSecond part"));
+      assert.ok(reads.length > 0);
+      assert.ok(reads.every((read) => read.runs <= 1 && read.messages <= 2), JSON.stringify(reads));
+    } finally {
+      await service.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

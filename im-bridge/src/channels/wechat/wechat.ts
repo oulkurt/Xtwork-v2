@@ -612,7 +612,15 @@ export function wechatChannel(options: WechatOptions = {}): Channel {
             for (const message of response.msgs ?? []) {
               const inbound = toInbound(message);
               if (!inbound) continue;
-              if (message.context_token) contexts.set(inbound.sender.id, message.context_token);
+              if (message.context_token) {
+                if (contexts.has(inbound.sender.id)) contexts.delete(inbound.sender.id);
+                contexts.set(inbound.sender.id, message.context_token);
+                while (contexts.size > 5000) {
+                  const oldest = contexts.keys().next().value;
+                  if (oldest === undefined) break;
+                  contexts.delete(oldest);
+                }
+              }
               for (const [i, item] of (message.item_list ?? []).entries()) {
                 const found = item.image_item ?? item.file_item;
                 if (found) media.set(`${inbound.platformId}#${i}`, found);

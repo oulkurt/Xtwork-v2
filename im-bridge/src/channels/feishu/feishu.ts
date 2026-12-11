@@ -16,7 +16,23 @@
 
 import { readFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
-import * as lark from "@larksuiteoapi/node-sdk";
+import type * as lark from "@larksuiteoapi/node-sdk";
+
+let larkSdkPromise: Promise<typeof import("@larksuiteoapi/node-sdk")> | undefined;
+
+function loadLarkSdk(): Promise<typeof import("@larksuiteoapi/node-sdk")> {
+  return (larkSdkPromise ??= import("@larksuiteoapi/node-sdk"));
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 import type {
   BotIdentity,
   BotPermission,
@@ -241,7 +257,7 @@ export type LarkChannelLike = Pick<
 export function feishuChannel(options: FeishuOptions = {}): Channel {
   const api = options.api ?? officialApi();
   const pollMs = options.approvalPollMs ?? 30_000;
-  const create = options.createChannel ?? ((o) => lark.createLarkChannel(o));
+  const create = options.createChannel;
 
   return {
     platform: "feishu",
@@ -373,7 +389,7 @@ export function feishuChannel(options: FeishuOptions = {}): Channel {
           } catch {
             // Missing contact permission or a network error: fall back to the open_id.
           }
-          userNames.set(openId, name);
+          setBounded(userNames, openId, name, 5000);
         }
         return userNames.get(openId);
       };
@@ -384,7 +400,7 @@ export function feishuChannel(options: FeishuOptions = {}): Channel {
             .getChatInfo(chatId)
             .then((c) => c.name)
             .catch(() => undefined);
-          chatNames.set(chatId, name);
+          setBounded(chatNames, chatId, name, 2000);
         }
         return chatNames.get(chatId);
       };
@@ -408,7 +424,7 @@ export function feishuChannel(options: FeishuOptions = {}): Channel {
                 })
                 .catch(() => ({}))
             : Promise.resolve({});
-          docMetas.set(thread.fileToken, meta);
+          setBounded(docMetas, thread.fileToken, meta, 1000);
         }
         return meta;
       };
@@ -430,7 +446,8 @@ export function feishuChannel(options: FeishuOptions = {}): Channel {
             if (item.sender?.sender_type === "app" && item.sender.id === credentials.appId) continue;
             const rawItem = rawEvent(item, chatId);
             if (!rawItem) continue;
-            const normalized = await lark.normalize(rawItem, { botIdentity, stripBotMentions: true });
+            const larkSdk = await loadLarkSdk();
+            const normalized = await larkSdk.normalize(rawItem, { botIdentity, stripBotMentions: true });
             const app = item.sender?.sender_type === "app";
             const senderName = app ? undefined : await userName(normalized.senderId);
             const inbound = toInbound(senderName ? { ...normalized, senderName } : normalized, bot, name, app);
@@ -442,12 +459,13 @@ export function feishuChannel(options: FeishuOptions = {}): Channel {
       };
 
       const start = async () => {
-        const instance = create({
+        const larkSdk = await loadLarkSdk();
+        const instance = (create ?? ((o) => larkSdk.createLarkChannel(o)))({
           appId: credentials.appId,
           appSecret: credentials.appSecret,
-          domain: credentials.domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu,
+          domain: credentials.domain === "lark" ? larkSdk.Domain.Lark : larkSdk.Domain.Feishu,
           transport: "websocket",
-          loggerLevel: lark.LoggerLevel.warn,
+          loggerLevel: larkSdk.LoggerLevel.warn,
           source: "xtwork",
           // Core does its own batching and access rules. Group messages that do not @ the bot still
           // come through when `group_messages` is granted: core gates them before background storage.
@@ -456,10 +474,10 @@ export function feishuChannel(options: FeishuOptions = {}): Channel {
           // The SDK's duplicate check falls back to one process-wide cache keyed by message ID. Two
           // bots in one group get the same message ID, so whichever finished first made the other
           // drop the message as already seen. Each connection keeps its own.
-          cache: new lark.DefaultCache(),
+          cache: new larkSdk.DefaultCache(),
           // The event's sender_type marks other bots' messages.
           includeRawEvent: true,
-          httpInstance: boundedHttp(lark.defaultHttpInstance as unknown as LarkHttp),
+          httpInstance: boundedHttp(larkSdk.defaultHttpInstance as unknown as LarkHttp),
         });
         channel = instance;
         instance.on("message", async (message) => {
@@ -561,7 +579,7 @@ export function feishuChannel(options: FeishuOptions = {}): Channel {
             .get({ path: { department_id: id }, params: { department_id_type: "open_department_id" } })
             .then((r) => r.data?.department?.name || undefined)
             .catch(() => undefined);
-          departments.set(id, name);
+          setBounded(departments, id, name, 2000);
         }
         return name;
       };
@@ -664,7 +682,7 @@ export function feishuChannel(options: FeishuOptions = {}): Channel {
           const emoji = { processing: "OnIt", done: "DONE", error: "ERROR", none: null }[state];
           if (!emoji) return;
           const id = await channel.addReaction(platformMessageId, emoji).catch(() => undefined);
-          if (id && state === "processing") reactions.set(platformMessageId, id);
+          if (id && state === "processing") setBounded(reactions, platformMessageId, id, 2000);
         },
 
         async startLive(chat: ChatRef, liveOptions: LiveOptions): Promise<LiveReply> {
@@ -1060,7 +1078,8 @@ function officialApi(): FeishuApi {
   return {
     async register({ signal, agentName, appId, scopes, onQRCodeReady }) {
       const eventItems = feishuEventsForScopes(scopes);
-      const result = await lark.registerApp({
+      const larkSdk = await loadLarkSdk();
+      const result = await larkSdk.registerApp({
         source: "xtwork",
         signal,
         // Updating an existing app: the confirm page shows only the added permissions.

@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
-import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope, CommandId, RunId, ThreadId } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope, CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -262,8 +262,17 @@ export const makeDeliverySync = (
   const sync = Effect.fnUntraced(function* (row: Effect.Success<ImDispatcher["unsettled"]>[number]) {
     const inbound = decodeInbound(row.payloadJson);
     const threadId = ThreadId.make(row.threadId);
-    const messageId = `xtwork-im:${hashArgs(inbound.key)}`;
-    const records = yield* dispatch.orchestrator.getThreadRecords(threadId, ["runs", "messages"]);
+    const messageId = MessageId.make(`xtwork-im:${hashArgs(inbound.key)}`);
+    const { messages } = yield* dispatch.orchestrator.getThreadRecords(threadId, ["messages"], {
+      messageIds: [messageId],
+    });
+    const runId = messages.find((message) => message.id === messageId)?.runId;
+    if (runId == null) return;
+    const records = yield* dispatch.orchestrator.getThreadRecords(threadId, ["runs", "messages"], {
+      runIds: [runId],
+      messageRunIds: [runId],
+      messageRoles: ["assistant"],
+    });
     const run = records.runs.find((run) => run.userMessageId === messageId);
     if (run === undefined) return;
     // S3: Reconcile any lost `inbound.ack` FIRST so a committed run stranded in `paused_pending`
@@ -728,7 +737,15 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     ...(projection ? { projection } : {}),
     ...(orchestrator ? { orchestrator } : {}),
     ...(projects ? { projects } : {}),
-    markReplySucceeded: (turnId: string) => { repliedTurns.add(turnId); },
+    markReplySucceeded: (turnId: string) => {
+      if (repliedTurns.has(turnId)) {
+        repliedTurns.delete(turnId);
+      } else if (repliedTurns.size >= 4096) {
+        const oldest = repliedTurns.values().next().value;
+        if (oldest !== undefined) repliedTurns.delete(oldest);
+      }
+      repliedTurns.add(turnId);
+    },
     hasReplySucceeded: (turnId: string) => repliedTurns.has(turnId),
     eventsSince: (after: number) => events.filter((item) => item.sequence > after),
   };

@@ -349,10 +349,18 @@ function buildOrchestratorAiAdapter(deps: {
       let lastEmittedText = "";
 
       while (Date.now() < deadline) {
-        const records = yield* deps.orchestrator.getThreadRecords(threadId, ["runs", "messages"]);
-        const run = runId
-          ? records.runs.find((candidate) => candidate.id === runId)
-          : records.runs.find((candidate) => candidate.userMessageId === messageId);
+        if (runId === undefined) {
+          const { messages } = yield* deps.orchestrator.getThreadRecords(threadId, ["messages"], {
+            messageIds: [messageId],
+          });
+          runId = messages[0]?.runId ?? undefined;
+        }
+        const records = yield* deps.orchestrator.getThreadRecords(threadId, ["runs", "messages"], {
+          runIds: runId === undefined ? [] : [runId],
+          messageRunIds: runId === undefined ? [] : [runId],
+          messageRoles: ["assistant"],
+        });
+        const run = records.runs.find((candidate) => candidate.id === runId);
 
         if (run) {
           runId = run.id;

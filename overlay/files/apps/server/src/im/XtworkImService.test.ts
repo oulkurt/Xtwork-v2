@@ -1,5 +1,10 @@
+import type { ThreadId, OrchestrationV2Run } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 import { dispatchIdentity, inboundMessage, sameAudience } from "./XtworkImDispatch.ts";
+import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
+import { hashArgs } from "./XtworkImSecurity.ts";
+import { makeDeliverySync } from "./XtworkImService.ts";
 
 describe("XtworkImService routing", () => {
   it("normalizes the end-to-end idempotency key", () => {
@@ -70,5 +75,48 @@ describe("XtworkImService routing", () => {
       senderRole: "owner",
       idempotencyKey: "wrong",
     })).toThrow("delivery key");
+  });
+
+  it.each<OrchestrationV2Run["status"]>(["starting", "running", "waiting", "completed", "failed", "interrupted", "cancelled", "rolled_back"])("preserves empty-response settlement for %s amid unrelated completed runs", async (status) => {
+    const inbound = inboundMessage({ connectionId: "connection", platformMsgId: "message", messageId: "reply-to", chatId: "chat", chatKind: "dm", senderRole: "owner" });
+    const userMessageId = `xtwork-im:${hashArgs(inbound.key)}`;
+    const allRuns = [
+      { id: "target", userMessageId, status },
+      ...Array.from({ length: 200 }, (_, i) => ({ id: `other-${i}`, userMessageId: `other-user-${i}`, status: "completed" })),
+    ];
+    const allMessages = [
+      { id: userMessageId, runId: "target", role: "user", text: "request" },
+      ...allRuns.slice(1).flatMap((run, i) => Array.from({ length: i % 5 }, (_, j) => ({ id: `${run.id}-${j}`, runId: run.id, role: "assistant", text: "unrelated reply" }))),
+    ];
+    const reads: Array<{ runs: number; messages: number }> = [];
+    const calls: Array<{ method: string; event: unknown }> = [];
+    const settled: string[] = [];
+    const { sync } = makeDeliverySync({
+      available: true,
+      request: async (method, params) => {
+        calls.push({ method, event: params?.event });
+        return method === "inbound.ack" ? { message: { state: "delivered" } } : { moved: true };
+      },
+    }, {
+      orchestrator: {
+        getThreadRecords: (_threadId: ThreadId, fields: readonly string[], filter?: ProjectionRecordFilter) => {
+          const runs = fields.includes("runs") ? allRuns.filter((run) => filter?.runIds === undefined || filter.runIds.some((id) => id === run.id)) : [];
+          const messages = fields.includes("messages") ? allMessages.filter((message) =>
+            (filter?.messageIds === undefined || filter.messageIds.some((id) => id === message.id)) &&
+            (filter?.messageRunIds === undefined || filter.messageRunIds.some((id) => id === message.runId)) &&
+            (filter?.messageRoles === undefined || filter.messageRoles.some((role) => role === message.role)),
+          ) : [];
+          reads.push({ runs: runs.length, messages: messages.length });
+          return Effect.succeed({ runs, messages });
+        },
+      },
+      settle: (key: string) => Effect.sync(() => { settled.push(key); }),
+    } as never, () => false);
+    await Effect.runPromise(sync({ key: inbound.key, threadId: "thread", payloadJson: JSON.stringify(inbound), contextJson: "{}" }));
+    const active = ["starting", "running", "waiting"].includes(status);
+    expect(calls.filter((call) => call.method === "inbound.settle")).toEqual(active ? [] : [{ method: "inbound.settle", event: status === "failed" ? "fail" : "give_up" }]);
+    expect(settled).toEqual(active ? [] : [inbound.key]);
+    expect(calls.some((call) => call.method.startsWith("messages."))).toBe(false);
+    expect(reads.every((read) => read.runs <= 1 && read.messages <= 1)).toBe(true);
   });
 });

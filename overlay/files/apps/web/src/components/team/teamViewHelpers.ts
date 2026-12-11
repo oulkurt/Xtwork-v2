@@ -82,12 +82,48 @@ function compareTeamMessages(a: TeamMessage, b: TeamMessage): number {
   return a.id.localeCompare(b.id);
 }
 
+function isSortedMessages(messages: ReadonlyArray<TeamMessage>): boolean {
+  for (let i = 1; i < messages.length; i += 1) {
+    if (compareTeamMessages(messages[i - 1]!, messages[i]!) > 0) return false;
+  }
+  return true;
+}
+
 export function mergeTeamMessages(
   existing: ReadonlyArray<TeamMessage>,
   incoming: ReadonlyArray<TeamMessage>,
 ): ReadonlyArray<TeamMessage> {
   if (incoming.length === 0) {
-    return [...existing].sort(compareTeamMessages);
+    return isSortedMessages(existing) ? existing : [...existing].sort(compareTeamMessages);
+  }
+  if (incoming.length === 1 && existing.length > 0) {
+    const next = incoming[0]!;
+    const last = existing[existing.length - 1]!;
+    if (next.seq > 0 && last.seq > 0 && next.seq > last.seq) {
+      let fastAppendSafe = true;
+      for (let i = 0; i < existing.length; i += 1) {
+        const entry = existing[i]!;
+        if (entry.id === next.id || (entry.seq === next.seq && entry.channelId === next.channelId)) {
+          fastAppendSafe = false;
+          break;
+        }
+        if (i > 0) {
+          const prev = existing[i - 1]!;
+          if (
+            prev.seq <= 0 ||
+            entry.seq <= 0 ||
+            prev.seq >= entry.seq ||
+            prev.channelId !== entry.channelId
+          ) {
+            fastAppendSafe = false;
+            break;
+          }
+        }
+      }
+      if (fastAppendSafe) {
+        return [...existing, next];
+      }
+    }
   }
   const byId = new Map<string, TeamMessage>();
   const seqToId = new Map<string, string>();

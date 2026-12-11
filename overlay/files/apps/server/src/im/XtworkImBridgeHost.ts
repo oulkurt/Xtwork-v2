@@ -31,6 +31,8 @@ export function bridgeOptions(env = process.env): BridgeOptions | undefined {
   return { entry, dataDir, companionDir };
 }
 
+const MAX_PRE_READY_BRIDGE_EVENTS = 2048;
+
 interface BridgeConnection {
   readonly child: ChildProcessByStdio<Writable, Readable, null>;
   readonly pending: Map<number, { resolve(value: unknown): void; reject(error: Error): void }>;
@@ -121,7 +123,12 @@ export class XtworkImBridgeHost {
           const payload = isRecord(frame.params) ? frame.params : frame.payload;
           if (typeof event !== "string" || !isRecord(payload)) throw new Error("Invalid IM bridge frame.");
           if (connection.ready) this.onEvent(event, payload);
-          else connection.events.push([event, payload]);
+          else {
+            if (connection.events.length >= MAX_PRE_READY_BRIDGE_EVENTS) {
+              connection.events.shift();
+            }
+            connection.events.push([event, payload]);
+          }
         }
       } catch {
         stop();

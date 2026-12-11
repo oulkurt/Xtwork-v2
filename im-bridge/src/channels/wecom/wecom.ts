@@ -20,7 +20,12 @@
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
-import { WSClient } from "@wecom/aibot-node-sdk";
+
+let wecomSdkPromise: Promise<typeof import("@wecom/aibot-node-sdk")> | undefined;
+
+function loadWecomSdk(): Promise<typeof import("@wecom/aibot-node-sdk")> {
+  return (wecomSdkPromise ??= import("@wecom/aibot-node-sdk"));
+}
 import type {
   Capabilities,
   Channel,
@@ -127,14 +132,15 @@ export function wecomChannel(options: WecomOptions = {}): Channel {
   const sourceTag = options.source ?? "xtwork";
   const streamWindowMs = options.streamWindowMs ?? STREAM_WINDOW_MS;
   const frameTtlMs = options.frameTtlMs ?? FRAME_TTL_MS;
-  const create =
-    options.createClient ??
-    ((c) =>
-      new WSClient({
-        botId: c.botId,
-        secret: c.secret,
-        logger: { debug() {}, info() {}, warn() {}, error() {} },
-      }) as unknown as WecomClientLike);
+  const createClient = async (c: { botId: string; secret: string }): Promise<WecomClientLike> => {
+    if (options.createClient) return options.createClient(c);
+    const { WSClient } = await loadWecomSdk();
+    return new WSClient({
+      botId: c.botId,
+      secret: c.secret,
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+    }) as unknown as WecomClientLike;
+  };
 
   const getJson = async (url: URL, signal: AbortSignal) => {
     const response = await fetchImpl(url, {
@@ -229,14 +235,22 @@ export function wecomChannel(options: WecomOptions = {}): Channel {
 
     async connect(credentials: Credentials, events: ChannelEvents): Promise<ChannelConnection> {
       const botId = credentials.botId ?? "";
-      const client = create({ botId, secret: credentials.secret ?? "" });
+      const secret = credentials.secret ?? "";
+      const client = await createClient({ botId, secret });
       const frames = new Map<string, { frame: Frame; at: number }>();
       const files = new Map<string, { url: string; aeskey?: string }>();
 
       const remember = (id: string, frame: Frame) => {
-        frames.set(id, { frame, at: Date.now() });
+        const now = Date.now();
+        if (frames.has(id)) frames.delete(id);
+        frames.set(id, { frame, at: now });
         for (const [key, value] of frames) {
-          if (Date.now() - value.at > frameTtlMs) frames.delete(key);
+          if (now - value.at > frameTtlMs) frames.delete(key);
+        }
+        while (frames.size > 5000) {
+          const oldest = frames.keys().next().value;
+          if (oldest === undefined) break;
+          frames.delete(oldest);
         }
       };
 
@@ -257,7 +271,15 @@ export function wecomChannel(options: WecomOptions = {}): Channel {
         remember(inbound.platformId, frame);
         for (const a of inbound.attachments) {
           const source = attachmentSource(frame.body, a.id);
-          if (source) files.set(a.id, source);
+          if (source) {
+            if (files.has(a.id)) files.delete(a.id);
+            files.set(a.id, source);
+            while (files.size > 2000) {
+              const oldest = files.keys().next().value;
+              if (oldest === undefined) break;
+              files.delete(oldest);
+            }
+          }
         }
         events.onMessage(inbound);
       }) as never);
@@ -374,7 +396,7 @@ export function wecomChannel(options: WecomOptions = {}): Channel {
   };
 
   async function verify(credentials: { botId: string; secret: string }): Promise<boolean> {
-    const client = create(credentials);
+    const client = await createClient(credentials);
     try {
       await authenticate(client, options.connectTimeoutMs ?? 15_000);
       return true;

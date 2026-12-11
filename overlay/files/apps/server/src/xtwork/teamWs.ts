@@ -5,6 +5,7 @@ import type { Duplex } from "node:stream";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const DEFAULT_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_BUFFERED_WRITE_BYTES = 32 * 1024 * 1024;
 const CLOSE_FORCE_DESTROY_MS = 500;
 
 const OPCODE_CONTINUATION = 0x0;
@@ -104,6 +105,7 @@ export class TeamWsConnection {
   private readonly closeHandlers = new Set<TeamWsCloseHandler>();
   private readonly pongHandlers = new Set<TeamWsPongHandler>();
   private buffer: Buffer = Buffer.alloc(0);
+  private bufferStorage: Buffer = Buffer.alloc(0);
   private fragOpcode: number | null = null;
   private fragChunks: Array<Buffer> = [];
   private fragLength = 0;
@@ -221,6 +223,12 @@ export class TeamWsConnection {
 
   private writeFrame(opcode: number, payload: Buffer): boolean {
     if (this.socket.destroyed || !this.socket.writable) return false;
+    if (this.socket.writableLength + payload.length + 10 > MAX_BUFFERED_WRITE_BYTES) {
+      this.lastCloseCode = 1013;
+      this.lastCloseReason = "Client is not consuming messages";
+      this.terminate();
+      return false;
+    }
     try {
       this.socket.write(encodeServerFrame(opcode, payload));
       return true;
@@ -238,6 +246,7 @@ export class TeamWsConnection {
     if (this.closeEmitted) return;
     this.closeEmitted = true;
     this.buffer = Buffer.alloc(0);
+    this.bufferStorage = Buffer.alloc(0);
     this.fragChunks = [];
     this.fragLength = 0;
     this.fragOpcode = null;
@@ -249,13 +258,35 @@ export class TeamWsConnection {
   }
 
   private handleChunk(chunk: Buffer): void {
-    if (this.state === "closed") return;
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+    if (this.state !== "open") return;
+    if (this.buffer.length === 0) {
+      this.bufferStorage = chunk;
+      this.buffer = chunk;
+    } else {
+      const length = this.buffer.length + chunk.length;
+      let start = this.buffer.byteOffset - this.bufferStorage.byteOffset;
+      if (start + length > this.bufferStorage.length) {
+        if (length > this.bufferStorage.length) {
+          const storage = Buffer.allocUnsafe(Math.max(length, this.bufferStorage.length * 2));
+          this.buffer.copy(storage);
+          this.bufferStorage = storage;
+        } else {
+          this.buffer.copy(this.bufferStorage);
+        }
+        start = 0;
+      }
+      this.bufferStorage.set(chunk, start + this.buffer.length);
+      this.buffer = this.bufferStorage.subarray(start, start + length);
+    }
     this.parseFrames();
+    if (this.buffer.length === 0) {
+      this.buffer = Buffer.alloc(0);
+      this.bufferStorage = Buffer.alloc(0);
+    }
   }
 
   private parseFrames(): void {
-    while (this.buffer.length >= 2 && this.state !== "closed") {
+    while (this.buffer.length >= 2 && this.state === "open") {
       const b0 = this.buffer[0] ?? 0;
       const b1 = this.buffer[1] ?? 0;
       const fin = (b0 & 0x80) !== 0;

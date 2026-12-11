@@ -36,10 +36,32 @@ interface CachedPluginContextMeta {
   readonly label: string;
 }
 
+const MAX_CONTEXT_META_ENTRIES = 512;
+const MAX_RESOLVED_PAYLOAD_ENTRIES = 256;
+
 const knownPluginContextKinds = new Set<string>(Object.keys(DEFAULT_PLUGIN_ID_BY_KIND));
 const contextMetaById = new Map<string, CachedPluginContextMeta>();
 const resolvedPayloadById = new Map<string, Readonly<Record<string, unknown>>>();
 const pendingResolves = new Map<string, Promise<Readonly<Record<string, unknown>> | null>>();
+
+function setBoundedLru<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function getBoundedLru<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const value = map.get(key);
+  if (value !== undefined) {
+    map.delete(key);
+    map.set(key, value);
+  }
+  return value;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -79,12 +101,17 @@ export function registerPluginContextItem(item: {
     knownPluginContextKinds.add(item.kind);
   }
   const contextId = toKindScopedComposerContextId(item.kind, item.id);
-  contextMetaById.set(contextId, {
-    pluginId: item.pluginId,
-    kind: item.kind,
-    id: item.id,
-    label: item.label,
-  });
+  setBoundedLru(
+    contextMetaById,
+    contextId,
+    {
+      pluginId: item.pluginId,
+      kind: item.kind,
+      id: item.id,
+      label: item.label,
+    },
+    MAX_CONTEXT_META_ENTRIES,
+  );
   return contextId;
 }
 
@@ -164,7 +191,7 @@ function inferMetaFromReference(
   contextId: string,
   label: string,
 ): CachedPluginContextMeta | null {
-  const existing = contextMetaById.get(contextId);
+  const existing = getBoundedLru(contextMetaById, contextId);
   if (existing) return existing;
   const pluginId = DEFAULT_PLUGIN_ID_BY_KIND[kind];
   if (!pluginId) return null;
@@ -180,7 +207,7 @@ export async function resolveAndCachePluginContext(
   label: string,
   signal?: AbortSignal,
 ): Promise<Readonly<Record<string, unknown>> | null> {
-  const cached = resolvedPayloadById.get(contextId);
+  const cached = getBoundedLru(resolvedPayloadById, contextId);
   if (cached !== undefined) return cached;
   const pending = pendingResolves.get(contextId);
   if (pending !== undefined) return pending;
@@ -197,7 +224,7 @@ export async function resolveAndCachePluginContext(
         meta.kind === "obsidian-note" ? { ...raw, untrustedReference: true } : raw,
         MAX_PLUGIN_CONTEXT_ITEM_CHARS,
       );
-      resolvedPayloadById.set(contextId, capped);
+      setBoundedLru(resolvedPayloadById, contextId, capped, MAX_RESOLVED_PAYLOAD_ENTRIES);
       return capped;
     })
     .catch(() => null)
@@ -247,7 +274,7 @@ export function pluginContextRecords(
 
   for (const reference of collectComposerContextReferences(prompt)) {
     if (!isPluginContextKind(reference.kind) || records.has(reference.contextId)) continue;
-    const cachedMeta = contextMetaById.get(reference.contextId);
+    const cachedMeta = getBoundedLru(contextMetaById, reference.contextId);
     const prefix = `${reference.kind}_`;
     const fallbackId =
       cachedMeta?.id ??
@@ -256,7 +283,7 @@ export function pluginContextRecords(
         : reference.contextId);
     const rawPayload =
       resolvedOverrides?.get(reference.contextId) ??
-      resolvedPayloadById.get(reference.contextId) ??
+      getBoundedLru(resolvedPayloadById, reference.contextId) ??
       ({ id: fallbackId, title: sliceCodePoints(reference.label, 512) } as Record<string, unknown>);
 
     if (remainingBudget < 20) continue;
@@ -282,7 +309,7 @@ export function setResolvedPluginContextForTests(
   contextId: string,
   payload: Readonly<Record<string, unknown>>,
 ): void {
-  resolvedPayloadById.set(contextId, payload);
+  setBoundedLru(resolvedPayloadById, contextId, payload, MAX_RESOLVED_PAYLOAD_ENTRIES);
 }
 
 export function __resetPluginContextCacheForTests(): void {

@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import { imToolAllowed, isNavigatorTaskTool, isNavigatorTool, runNavigatorTaskTool } from "./XtworkImMcp.ts";
 import {
   DEFAULT_LEADER_ID,
@@ -36,6 +37,8 @@ function makeTempSqliteLayer(dbPath: string) {
 }
 
 function makeFakeOrchestrator(options?: {
+  readonly historySize?: number;
+  readonly omitRunCreatedEvent?: boolean;
   readonly onMessageDispatch?: (input: {
     readonly threadId: string;
     readonly text: string;
@@ -85,16 +88,25 @@ function makeFakeOrchestrator(options?: {
     messagesByThread.set(input.id, [...(input.messages ?? [])]);
   };
 
+  const reads: Array<{ runs: number; messages: number }> = [];
   const service = {
     getThreadShell: (threadId: ThreadId) => Effect.succeed(shells.get(threadId) ?? null),
     getThreadRecords: (
       threadId: ThreadId,
-      _kinds: readonly string[],
-      opts?: { readonly runStatuses?: readonly string[] },
+      kinds: readonly string[],
+      opts?: ProjectionRecordFilter,
     ) => {
       const allRuns = runsByThread.get(threadId) ?? [];
-      const runs = opts?.runStatuses ? allRuns.filter((r) => opts.runStatuses!.includes(r.status)) : allRuns;
-      const messages = messagesByThread.get(threadId) ?? [];
+      const runs = kinds.includes("runs") ? allRuns.filter((r) =>
+        (opts?.runStatuses === undefined || opts.runStatuses.some((status) => status === r.status)) &&
+        (opts?.runIds === undefined || opts.runIds.includes(r.id)),
+      ) : [];
+      const messages = kinds.includes("messages") ? (messagesByThread.get(threadId) ?? []).filter((m) =>
+        (opts?.messageIds === undefined || opts.messageIds.some((id) => id === m.id)) &&
+        (opts?.messageRunIds === undefined || opts.messageRunIds.some((id) => id === m.runId)) &&
+        (opts?.messageRoles === undefined || opts.messageRoles.some((role) => role === m.role)),
+      ) : [];
+      reads.push({ runs: runs.length, messages: messages.length });
       return Effect.succeed({ runs, messages });
     },
     dispatch: (command: Record<string, unknown>) =>
@@ -134,20 +146,29 @@ function makeFakeOrchestrator(options?: {
             if (hookResult?.replyText) replyText = hookResult.replyText;
           }
           const prevRuns = runsByThread.get(threadId) ?? [];
+          const history = Array.from({ length: options?.historySize ?? 0 }, (_, i) => ({
+            id: RunId.make(`old-${i}`), userMessageId: `old-user-${i}`, status: "completed",
+          }));
           runsByThread.set(threadId, [
+            ...history.slice(0, 100),
             ...prevRuns,
             { id: runId, userMessageId: String(command.messageId ?? ""), status: finalStatus },
+            ...history.slice(100),
           ]);
           const prevMessages = messagesByThread.get(threadId) ?? [];
           messagesByThread.set(threadId, [
+            ...history.flatMap((run, i) => Array.from({ length: i % 5 }, (_, j) => ({
+              id: `${run.id}-${j}`, runId: run.id, role: "assistant", text: "unrelated history",
+            }))),
             ...prevMessages,
             { id: String(command.messageId ?? `u-${runId}`), runId, role: "user", text },
             ...(finalStatus === "completed"
               ? [{ id: `a-${runId}`, runId, role: "assistant", text: replyText }]
               : []),
+            ...(options?.historySize ? [{ id: `b-${runId}`, runId, role: "assistant", text: "第二部分。" }] : []),
           ]);
           return {
-            storedEvents: [
+            storedEvents: options?.omitRunCreatedEvent ? [] : [
               {
                 event: {
                   type: "run.created",
@@ -161,7 +182,7 @@ function makeFakeOrchestrator(options?: {
       }),
   };
 
-  return { service, registerThread, dispatchedCommands, shells };
+  return { service, registerThread, dispatchedCommands, shells, reads };
 }
 
 function waitUntil(
@@ -253,6 +274,8 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
     try {
       const todoSyncs: Array<{ todoItemId: string; status: LeaderTaskStatus; summary?: string | null }> = [];
       const fakeOrch = makeFakeOrchestrator({
+        historySize: 200,
+        omitRunCreatedEvent: true,
         onMessageDispatch: () => Effect.succeed({ status: "completed", replyText: "已整理完文档。" }),
       });
 
@@ -297,7 +320,8 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
           const finished = (yield* queue.getTask(first.task.id))!;
           expect(finished.status).toBe("done");
           expect(finished.threadId).toMatch(/^xtwork-task-/);
-          expect(finished.resultSummary).toContain("已整理完文档");
+          expect(finished.resultSummary).toBe("已整理完文档。\n\n第二部分。");
+          expect(fakeOrch.reads.every((read) => read.runs <= 1 && read.messages <= 2)).toBe(true);
           expect(queue.isLeaderTaskThreadSync(finished.threadId!)).toBe(true);
           expect(todoSyncs.some((s) => s.todoItemId === "todo-abc" && s.status === "done")).toBe(true);
 
@@ -448,13 +472,16 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       const dbPath = join(dir, "state.db");
       const todoSyncs: Array<{ todoItemId: string; status: LeaderTaskStatus }> = [];
       const fakeOrch = makeFakeOrchestrator();
+      const history = Array.from({ length: 200 }, (_, i) => ({ id: RunId.make(`old-${i}`), status: "completed" }));
       fakeOrch.registerThread({
         id: "xtwork-task-stale-done",
         projectId: "proj-scratch",
         title: "Stale Done",
-        runs: [{ id: RunId.make("run-stale-done"), status: "completed" }],
+        runs: [...history.slice(0, 100), { id: RunId.make("run-stale-done"), status: "completed" }, ...history.slice(100)],
         messages: [
+          ...history.flatMap((run, i) => Array.from({ length: i % 5 }, (_, j) => ({ id: `${run.id}-${j}`, runId: run.id, role: "assistant", text: "unrelated history" }))),
           { id: "m1", runId: "run-stale-done", role: "assistant", text: "重启前其实已经完成了。" },
+          { id: "m2", runId: "run-stale-done", role: "assistant", text: "第二部分。" },
         ],
       });
       fakeOrch.registerThread({
@@ -504,7 +531,8 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
 
           const doneRow = (yield* queue.getTask("stale-done"))!;
           expect(doneRow.status).toBe("done");
-          expect(doneRow.resultSummary).toContain("重启前其实已经完成了");
+          expect(doneRow.resultSummary).toBe("重启前其实已经完成了。\n\n第二部分。");
+          expect(fakeOrch.reads.every((read) => read.runs <= 1 && read.messages <= 2)).toBe(true);
           expect(todoSyncs.some((s) => s.todoItemId === "todo-stale-1" && s.status === "done")).toBe(true);
 
           const failRow = (yield* queue.getTask("stale-fail"))!;

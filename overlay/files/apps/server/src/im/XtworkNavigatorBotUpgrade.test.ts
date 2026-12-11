@@ -6,11 +6,13 @@ import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import { imToolAllowed, runNavigatorMemoryTool } from "./XtworkImMcp.ts";
 import { XtworkImMemory } from "./XtworkImMemory.ts";
 import {
@@ -42,6 +44,8 @@ function makeTempSqliteLayer(dbPath: string) {
 function makeFakeOrchestrator(options?: {
   readonly replyText?: string;
   readonly runStatus?: "completed" | "failed";
+  readonly historySize?: number;
+  readonly omitRunCreatedEvent?: boolean;
 }) {
   const shells = new Map<
     string,
@@ -86,18 +90,25 @@ function makeFakeOrchestrator(options?: {
     );
   };
 
+  const reads: Array<{ runs: number; messages: number }> = [];
   const service = {
     getThreadShell: (threadId: ThreadId) => Effect.succeed(shells.get(threadId) ?? null),
     getThreadRecords: (
       threadId: ThreadId,
-      _kinds: readonly string[],
-      opts?: { readonly runStatuses?: readonly string[] },
+      kinds: readonly string[],
+      opts?: ProjectionRecordFilter,
     ) => {
       const allRuns = runsByThread.get(threadId) ?? [];
-      const runs = opts?.runStatuses
-        ? allRuns.filter((r) => opts.runStatuses!.includes(r.status))
-        : allRuns;
-      const messages = messagesByThread.get(threadId) ?? [];
+      const runs = kinds.includes("runs") ? allRuns.filter((r) =>
+        (opts?.runStatuses === undefined || opts.runStatuses.some((status) => status === r.status)) &&
+        (opts?.runIds === undefined || opts.runIds.includes(r.id)),
+      ) : [];
+      const messages = kinds.includes("messages") ? (messagesByThread.get(threadId) ?? []).filter((m) =>
+        (opts?.messageIds === undefined || opts.messageIds.some((id) => id === m.id)) &&
+        (opts?.messageRunIds === undefined || opts.messageRunIds.some((id) => id === m.runId)) &&
+        (opts?.messageRoles === undefined || opts.messageRoles.some((role) => role === m.role)),
+      ) : [];
+      if (threadId.startsWith("xtwork-leader-")) reads.push({ runs: runs.length, messages: messages.length });
       return Effect.succeed({ runs, messages });
     },
     dispatch: (command: Record<string, unknown>) => {
@@ -127,21 +138,30 @@ function makeFakeOrchestrator(options?: {
       if (type === "message.dispatch") {
         const runId = RunId.make(`run-${dispatchedCommands.length}`);
         const status = options?.runStatus ?? "completed";
+        const history = Array.from({ length: options?.historySize ?? 0 }, (_, i) => ({
+          id: RunId.make(`old-${i}`), userMessageId: `old-user-${i}`, status: "completed",
+        }));
         const prevRuns = runsByThread.get(threadId) ?? [];
         runsByThread.set(threadId, [
+          ...history.slice(0, 100),
           ...prevRuns,
           { id: runId, userMessageId: String(command.messageId ?? ""), status },
+          ...history.slice(100),
         ]);
         const prevMessages = messagesByThread.get(threadId) ?? [];
         messagesByThread.set(threadId, [
+          ...history.flatMap((run, i) => Array.from({ length: i % 5 }, (_, j) => ({
+            id: `${run.id}-${j}`, runId: run.id, role: "assistant", text: "unrelated history",
+          }))),
           ...prevMessages,
           { id: String(command.messageId ?? `u-${runId}`), runId, role: "user", text: String(command.text ?? "") },
           ...(status === "completed"
             ? [{ id: `a-${runId}`, runId, role: "assistant", text: options?.replyText ?? "领航员已完成整理。" }]
             : []),
+          ...(options?.historySize ? [{ id: `b-${runId}`, runId, role: "assistant", text: "第二部分。" }] : []),
         ]);
         return Effect.succeed({
-          storedEvents: [
+          storedEvents: options?.omitRunCreatedEvent ? [] : [
             {
               event: {
                 type: "run.created",
@@ -155,7 +175,7 @@ function makeFakeOrchestrator(options?: {
     },
   };
 
-  return { service, registerThread, dispatchedCommands, shells };
+  return { service, registerThread, dispatchedCommands, shells, reads };
 }
 
 describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promote-thread", () => {
@@ -387,7 +407,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
       expect(excerpt.items).toHaveLength(8);
       expect(excerpt.items[7]!.truncated).toBe(true);
 
-      const fakeOrch = makeFakeOrchestrator({ replyText: "已基于最近对话整理出 3 个风险点。" });
+      const fakeOrch = makeFakeOrchestrator({ replyText: "已基于最近对话整理出 3 个风险点。", historySize: 200, omitRunCreatedEvent: true });
       fakeOrch.registerThread({
         id: "thread-origin-a",
         projectId: "proj-a",
@@ -439,7 +459,12 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
           });
           expect(inScope.excerptIncluded).toBe(true);
           expect(inScope.mention.status).toBe("completed");
-          expect(inScope.mention.replyText).toBe("已基于最近对话整理出 3 个风险点。");
+          expect(inScope.mention.replyText).toBe("已基于最近对话整理出 3 个风险点。\n\n第二部分。");
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE xtwork_leader_mentions SET status = 'running' WHERE id = ${inScope.mention.id}`;
+          yield* mentions.reconcileStaleMentions();
+          expect((yield* mentions.getMention(inScope.mention.id))?.replyText).toBe(inScope.mention.replyText);
+          expect(fakeOrch.reads.every((read) => read.runs <= 1 && read.messages <= 2)).toBe(true);
           expect(fakeOrch.dispatchedCommands.some((c) => c.threadId === "thread-origin-a")).toBe(false);
           const dispatchedToNav = fakeOrch.dispatchedCommands.find(
             (c) => c.type === "message.dispatch" && c.threadId === inScope.mention.targetThreadId,
