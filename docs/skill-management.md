@@ -25,6 +25,20 @@ Desktop users manage Agent Skills from `/settings/skills` and receive in-chat ex
 - Mounts [XtworkSkillSuggestionCard.tsx](../overlay/files/apps/web/src/components/chat/XtworkSkillSuggestionCard.tsx) inside `timelineFooter` of `apps/web/src/components/ChatView.tsx` for real server threads, guarding both monotonic `liveVersionRef` and active suggestion ID so delayed initial `GET`, `accept`, or `dismiss` responses never overwrite or hide a newer live SSE `suggestion_updated` card, and scoping submitting state per suggestion ID so incoming SSE suggestions stay immediately interactive.
 - Adds `/xtwork-reload-skills <nonce>` (`ctx.reload()`) in `packages/provider-pi/src/server/mcpExtensionSource.ts` and watches `active-skills-revision.json` inside `packages/provider-pi/src/server/adapter.ts`. The extension command writes `.skills-reload-ack-<nonce>` in `PI_CODING_AGENT_DIR` only after `ctx.reload()` completes, while the adapter verifies the exact nonce ack, cleans it up in `Effect.ensuring`, and advances `appliedSkillsRevision` only when both ack verification and `discoverModels()` succeed (so early returns on `!ctx.isIdle()` or thrown reloads retry on the next turn) while re-binding the active model, thinking level, and service tier.
 
+## Screenshots
+
+- Settings catalog and inline `SKILL.md` preview (`/settings/skills`):
+
+  ![Skills settings overview](./screenshots/skill-management/settings-skills-overview.png)
+
+- In-chat automatic skill extraction suggestion card:
+
+  ![Chat skill suggestion card](./screenshots/skill-management/chat-suggestion-card.png)
+
+- Expanded editable `SKILL.md` preview inside the suggestion card:
+
+  ![Chat skill suggestion preview](./screenshots/skill-management/chat-suggestion-preview.png)
+
 ## Verification
 
 - Shared contract unit tests: [xtworkSkills.test.ts](../overlay/files/packages/shared/src/xtworkSkills.test.ts).
