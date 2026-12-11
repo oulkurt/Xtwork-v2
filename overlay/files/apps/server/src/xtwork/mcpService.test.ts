@@ -1529,4 +1529,257 @@ describe("mcpService legacy migration failure safety", () => {
       }
     }, { localConfigPaths: { alma: almaPath, claudeCode: join(home, "nope1.json"), cursor: join(home, "nope2.json") } });
   });
+
+  it("keeps custom declared secrets hidden in catalog snapshots when migration writes fail", async () => {
+    const stateDir = createTempDir();
+    writeFileSync(
+      join(stateDir, "mcp-servers.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "custom-remote",
+            name: "Custom Remote",
+            enabled: false,
+            transport: {
+              type: "remote",
+              url: "http://127.0.0.1:9/mcp?tenant=custom-url-secret",
+              transport: "streamable-http",
+              headers: { "X-Custom-Auth": "custom-hdr-secret", "X-Plain": "ok" },
+              secretHeaderKeys: ["X-Custom-Auth"],
+              secretParamKeys: ["tenant"],
+              requiresOAuth: false,
+            },
+            disabledTools: [],
+          },
+          {
+            id: "custom-stdio",
+            name: "Custom Stdio",
+            enabled: false,
+            transport: {
+              type: "stdio",
+              command: "node",
+              args: ["x.mjs"],
+              env: { CUSTOM_CONN: "postgres://custom-env-secret", PLAIN: "1" },
+              secretEnvKeys: ["CUSTOM_CONN"],
+            },
+            disabledTools: [],
+          },
+        ],
+      }, null, 2),
+    );
+    const base = memorySecrets();
+    const rejectingSecrets: SecretStore = {
+      get: (ref) => base.get(ref),
+      set: async () => {
+        throw new Error("secret store unavailable");
+      },
+      delete: (ref) => base.delete(ref),
+    };
+    await runService(async ({ service }) => {
+      const snapshot = await runFx(service.getSnapshot());
+      const serialized = JSON.stringify(snapshot);
+      expect(serialized).not.toContain("custom-url-secret");
+      expect(serialized).not.toContain("custom-hdr-secret");
+      expect(serialized).not.toContain("custom-env-secret");
+      const remote = snapshot.servers.find((entry) => entry.config.id === "custom-remote");
+      if (remote?.config.transport.type !== "remote") throw new Error("expected remote");
+      expect(remote.config.transport.secretHeaderKeys).toContain("X-Custom-Auth");
+      expect(remote.config.transport.secretParamKeys).toContain("tenant");
+      const stdio = snapshot.servers.find((entry) => entry.config.id === "custom-stdio");
+      if (stdio?.config.transport.type !== "stdio") throw new Error("expected stdio");
+      expect(stdio.config.transport.secretEnvKeys).toContain("CUSTOM_CONN");
+    }, { stateDir, secrets: rejectingSecrets });
+  });
+
+  it("scrubs fallback credentials from real stdio stderr tails when migration fails", async () => {
+    const stateDir = createTempDir();
+    const scriptPath = join(stateDir, "echo-secrets.mjs");
+    writeFileSync(
+      scriptPath,
+      'console.error("leaked:", process.env.API_TOKEN, process.env.CUSTOM_CONN, process.argv.join(" ")); process.exit(1);\n',
+    );
+    writeFileSync(
+      join(stateDir, "mcp-servers.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "stdio-stderr-leak",
+            name: "Stdio Stderr Leak",
+            enabled: true,
+            transport: {
+              type: "stdio",
+              command: process.execPath,
+              args: [scriptPath, "--token=cli-stderr-secret"],
+              env: {
+                API_TOKEN: "fallback-stderr-secret",
+                CUSTOM_CONN: "custom-stderr-secret",
+              },
+              secretEnvKeys: ["CUSTOM_CONN"],
+            },
+            startupTimeoutSec: 5,
+            toolTimeoutSec: 30,
+            disabledTools: [],
+          },
+        ],
+      }, null, 2),
+    );
+    const base = memorySecrets();
+    const rejectingSecrets: SecretStore = {
+      get: (ref) => base.get(ref),
+      set: async () => {
+        throw new Error("secret store unavailable");
+      },
+      delete: (ref) => base.delete(ref),
+    };
+    const { WorkingDirectory, HomeDirectory } = await import("@t3tools/shared/HostProcess");
+    const envLayer = Layer.mergeAll(
+      Layer.succeed(WorkingDirectory, stateDir),
+      Layer.succeed(HomeDirectory, stateDir),
+    );
+    const service = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const svc = yield* makeMcpService({ stateDir, secrets: rejectingSecrets });
+          yield* svc.initialize();
+          const snapshot = yield* svc.getSnapshot();
+          const serialized = JSON.stringify(snapshot);
+          expect(serialized).not.toContain("fallback-stderr-secret");
+          expect(serialized).not.toContain("custom-stderr-secret");
+          expect(serialized).not.toContain("cli-stderr-secret");
+          const server = snapshot.servers[0];
+          expect(server?.connection.status).toBe("error");
+          if (server?.connection.status === "error") {
+            expect(server.connection.stderrTail ?? "").toContain("[REDACTED]");
+          }
+          return svc;
+        }).pipe(Effect.provide(envLayer)),
+      ),
+    );
+    void service;
+  }, 15_000);
+
+  it("preserves composite cli credentials across persistence and service restart", async () => {
+    const stateDir = createTempDir();
+    const secrets = memorySecrets();
+    await runService(async ({ service, stdioCalls }) => {
+      await runFx(
+        service.createServer({
+          name: "Composite CLI",
+          transport: {
+            type: "stdio",
+            command: "node",
+            args: ["--token=Bearer tok-composite-999", "--api-key", "Bearer tok-composite-999"],
+            env: { API_TOKEN: "tok-composite-999" },
+          },
+        }),
+      );
+      expect(stdioCalls[0]?.args).toEqual([
+        "--token=Bearer tok-composite-999",
+        "--api-key",
+        "Bearer tok-composite-999",
+      ]);
+      const raw = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      expect(raw).not.toContain("tok-composite-999");
+      expect(raw).not.toContain("<REDACTED>");
+      expect(raw).toContain("--token=Bearer ${API_TOKEN}");
+    }, { stateDir, secrets });
+
+    await runService(async ({ service, stdioCalls }) => {
+      await runFx(service.initialize());
+      expect(stdioCalls[0]?.args).toEqual([
+        "--token=Bearer tok-composite-999",
+        "--api-key",
+        "Bearer tok-composite-999",
+      ]);
+    }, { stateDir, secrets });
+  });
+
+  it("preserves pending url credentials when the settings editor submits the full redacted transport", async () => {
+    const stateDir = createTempDir();
+    const legacyUrl = "http://127.0.0.1:9/mcp?api_key=supersecret123";
+    writeFileSync(
+      join(stateDir, "mcp-servers.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "legacy-editor",
+            name: "Legacy Editor",
+            transport: {
+              type: "remote",
+              url: legacyUrl,
+              transport: "streamable-http",
+              headers: { "X-Custom-Auth": "custom-hdr-secret" },
+              secretHeaderKeys: ["X-Custom-Auth"],
+              requiresOAuth: true,
+            },
+            enabled: true,
+            disabledTools: [],
+          },
+        ],
+      }, null, 2),
+    );
+    const base = memorySecrets();
+    await base.set(
+      "oauth:legacy-editor",
+      JSON.stringify({ accessToken: "kept-oauth-tok", boundServerUrl: legacyUrl }),
+    );
+    const rejectingSecrets: SecretStore = {
+      get: (ref) => base.get(ref),
+      set: async (ref, value) => {
+        if (ref.startsWith("param:") || ref.startsWith("header:")) {
+          throw new Error("secret store unavailable");
+        }
+        return base.set(ref, value);
+      },
+      delete: (ref) => base.delete(ref),
+    };
+    await runService(async ({ service }) => {
+      const before = await runFx(service.getSnapshot());
+      const displayed = before.servers.find((entry) => entry.config.id === "legacy-editor");
+      if (displayed?.config.transport.type !== "remote") throw new Error("expected remote");
+      expect(displayed.config.transport.url).toBe("http://127.0.0.1:9/mcp?api_key=%3CREDACTED%3E");
+      expect(displayed.config.transport.headers["X-Custom-Auth"]).toBeUndefined();
+
+      await runFx(
+        service.updateServer("legacy-editor", {
+          name: displayed.config.name,
+          description: "edited in settings",
+          enabled: displayed.config.enabled,
+          startupTimeoutSec: displayed.config.startupTimeoutSec,
+          toolTimeoutSec: displayed.config.toolTimeoutSec,
+          transport: {
+            type: "remote",
+            url: displayed.config.transport.url,
+            transport: displayed.config.transport.transport,
+            headers: { "X-Custom-Auth": KEEP_MCP_SECRET_SENTINEL },
+            secretHeaderKeys: ["X-Custom-Auth"],
+            requiresOAuth: displayed.config.transport.requiresOAuth,
+          },
+        }),
+      );
+
+      const raw = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      const persisted = JSON.parse(raw) as {
+        servers: Array<{
+          id: string;
+          description?: string;
+          transport: { url?: string; headers?: Record<string, string> };
+        }>;
+      };
+      const entry = persisted.servers.find((item) => item.id === "legacy-editor");
+      expect(entry?.description).toBe("edited in settings");
+      expect(entry?.transport.url).toBe(legacyUrl);
+      expect(entry?.transport.headers?.["X-Custom-Auth"]).toBe("custom-hdr-secret");
+      expect(raw).not.toContain("%3CREDACTED%3E");
+      expect(await base.get("oauth:legacy-editor")).toBeDefined();
+
+      const after = await runFx(service.getSnapshot());
+      const afterSerialized = JSON.stringify(after);
+      expect(afterSerialized).not.toContain("supersecret123");
+      expect(afterSerialized).not.toContain("custom-hdr-secret");
+    }, { stateDir, secrets: rejectingSecrets });
+  });
 });

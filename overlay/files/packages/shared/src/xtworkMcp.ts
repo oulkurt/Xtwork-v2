@@ -693,7 +693,7 @@ function isTemplatePlaceholderValue(value: string): boolean {
   );
 }
 
-function extractUrlParamSecrets(
+export function extractUrlParamSecrets(
   rawUrl: string,
   existingSecretParamKeys: readonly string[],
   declaredSecretParamKeys: readonly string[] = [],
@@ -805,6 +805,18 @@ export type XtworkMcpExtractedArgSecrets = {
   readonly secretKeys: string[];
 };
 
+function isSafeTemplatedSecretValue(value: string): boolean {
+  if (isTemplatePlaceholderValue(value)) return true;
+  const trimmed = value.trim();
+  const hasPlaceholder = new RegExp(INTERPOLATION_PATTERN.source, "g").test(trimmed);
+  if (!hasPlaceholder) return false;
+  const withoutScheme = trimmed.replace(/^(?:Bearer|Basic|Token)\s+/iu, "");
+  const stripped = withoutScheme
+    .replace(new RegExp(INTERPOLATION_PATTERN.source, "g"), "")
+    .replace(/[\s:/._-]+/gu, "");
+  return stripped.length === 0;
+}
+
 export function extractArgSecrets(
   args: readonly string[],
   existingEnvSecrets?: Readonly<Record<string, string>>,
@@ -854,12 +866,12 @@ export function extractArgSecrets(
     const token = args[index] ?? "";
     const inline = splitInlineFlag(token);
     if (inline !== undefined && inline.value.length > 0) {
-      if (isTemplatePlaceholderValue(inline.value)) {
+      if (isSafeTemplatedSecretValue(inline.value)) {
         out.push(token);
         continue;
       }
       const replacedEnv = replaceExistingEnvSecrets(inline.value);
-      if (replacedEnv !== undefined) {
+      if (replacedEnv !== undefined && (!isSensitiveMcpKey(inline.flag) || isSafeTemplatedSecretValue(replacedEnv))) {
         out.push(`${token.slice(0, token.indexOf("=") + 1)}${replacedEnv}`);
         continue;
       }
@@ -880,10 +892,10 @@ export function extractArgSecrets(
           typeof next === "string" &&
           next.length > 0 &&
           next !== "--" &&
-          !isTemplatePlaceholderValue(next)
+          !isSafeTemplatedSecretValue(next)
         ) {
           const replacedEnv = replaceExistingEnvSecrets(next);
-          if (replacedEnv !== undefined) {
+          if (replacedEnv !== undefined && isSafeTemplatedSecretValue(replacedEnv)) {
             out.push(token, replacedEnv);
           } else {
             const key = claimKey(flag);
@@ -938,13 +950,13 @@ function redactArgTokens(args: readonly string[], secretValues: readonly string[
     const inline = splitInlineFlag(token);
     if (inline !== undefined && inline.value.length > 0) {
       if (!isTemplatePlaceholderValue(inline.value)) {
-        if (isSensitiveMcpKey(inline.flag)) {
-          out.push(`${token.slice(0, token.indexOf("=") + 1)}${MCP_REDACTED_PLACEHOLDER}`);
-          continue;
-        }
         const redactedInline = redactKnownSecrets(inline.value);
         if (redactedInline !== undefined) {
           out.push(`${token.slice(0, token.indexOf("=") + 1)}${redactedInline}`);
+          continue;
+        }
+        if (isSensitiveMcpKey(inline.flag) && !isSafeTemplatedSecretValue(inline.value)) {
+          out.push(`${token.slice(0, token.indexOf("=") + 1)}${MCP_REDACTED_PLACEHOLDER}`);
           continue;
         }
       }
@@ -963,9 +975,17 @@ function redactArgTokens(args: readonly string[], secretValues: readonly string[
         next !== "--" &&
         !isTemplatePlaceholderValue(next)
       ) {
-        out.push(token, MCP_REDACTED_PLACEHOLDER);
-        index += 1;
-        continue;
+        const redactedNext = redactKnownSecrets(next);
+        if (redactedNext !== undefined) {
+          out.push(token, redactedNext);
+          index += 1;
+          continue;
+        }
+        if (!isSafeTemplatedSecretValue(next)) {
+          out.push(token, MCP_REDACTED_PLACEHOLDER);
+          index += 1;
+          continue;
+        }
       }
     }
     if (!isTemplatePlaceholderValue(token)) {

@@ -1093,6 +1093,58 @@ describe("validateAndNormalizeServerInput", () => {
     ]);
   });
 
+  it("preserves composite templated sensitive cli args across redaction and reload without leaking partial literals", () => {
+    const normalized = validateAndNormalizeServerInput(
+      {
+        name: "composite-args",
+        transport: {
+          type: "stdio",
+          command: "npx",
+          args: [
+            "--token=Bearer tok-live-123",
+            "--api-key",
+            "Bearer tok-live-123",
+            "--secret=Bearer tok-live-123-extra",
+          ],
+          env: {
+            API_TOKEN: "tok-live-123",
+          },
+        },
+      },
+      { nowIso },
+    );
+    expect(normalized.ok).toBe(true);
+    if (!normalized.ok) return;
+    if (normalized.config.transport.type !== "stdio") throw new Error("expected stdio");
+    expect(normalized.config.transport.args).toEqual([
+      "--token=Bearer ${API_TOKEN}",
+      "--api-key",
+      "Bearer ${API_TOKEN}",
+      "--secret=${XTWORK_ARG_SECRET_SECRET}",
+    ]);
+    expect(normalized.envSecrets).toEqual({
+      API_TOKEN: "tok-live-123",
+      XTWORK_ARG_SECRET_SECRET: "Bearer tok-live-123-extra",
+    });
+    const redacted = redactMcpServerConfig(normalized.config);
+    if (redacted.transport.type !== "stdio") throw new Error("expected stdio");
+    expect(redacted.transport.args).toEqual([
+      "--token=Bearer ${API_TOKEN}",
+      "--api-key",
+      "Bearer ${API_TOKEN}",
+      "--secret=${XTWORK_ARG_SECRET_SECRET}",
+    ]);
+    const reloaded = normalizePersistedMcpStore({ version: 1, servers: [redacted] });
+    const reloadedServer = reloaded.servers[0];
+    if (reloadedServer?.transport.type !== "stdio") throw new Error("expected stdio");
+    expect(reloadedServer.transport.args).toEqual([
+      "--token=Bearer ${API_TOKEN}",
+      "--api-key",
+      "Bearer ${API_TOKEN}",
+      "--secret=${XTWORK_ARG_SECRET_SECRET}",
+    ]);
+  });
+
   it("re-extracting a previously templated arg keeps the placeholder without duplicating secrets", () => {
     const first = validateAndNormalizeServerInput(
       {
