@@ -183,8 +183,12 @@ export const serveMcp = Effect.fnUntraced(function* (service: McpServiceShape) {
     }
 
     if (suffix === "local-configs") {
-      const detected = yield* service.detectLocalConfigs();
-      return jsonResponse(detected);
+      return yield* service.detectLocalConfigs().pipe(
+        Effect.match({
+          onSuccess: (detected) => jsonResponse(detected),
+          onFailure: serviceErrorResponse,
+        }),
+      );
     }
 
     if (suffix === "export") {

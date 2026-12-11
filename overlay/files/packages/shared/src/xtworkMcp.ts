@@ -627,9 +627,11 @@ export function validateAndNormalizeServerInput(
   }
 
   const description =
-    typeof raw.description === "string" && raw.description.trim().length > 0
-      ? raw.description.trim()
-      : existing?.description;
+    raw.description === ""
+      ? undefined
+      : typeof raw.description === "string" && raw.description.trim().length > 0
+        ? raw.description.trim()
+        : existing?.description;
   const registryId =
     typeof raw.registryId === "string" && raw.registryId.trim().length > 0
       ? raw.registryId.trim()

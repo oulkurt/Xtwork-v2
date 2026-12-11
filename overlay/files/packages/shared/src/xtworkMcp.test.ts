@@ -527,6 +527,36 @@ describe("validateAndNormalizeServerInput", () => {
     expect(result.retainedEnvSecretKeys).toEqual([]);
   });
 
+  it("clears the description on explicit empty string and retains it when omitted", () => {
+    const created = validateAndNormalizeServerInput(
+      {
+        name: "described",
+        description: "My notes",
+        transport: { type: "stdio", command: "npx" },
+      },
+      { nowIso },
+    );
+    if (!created.ok) throw new Error("setup failed");
+    expect(created.config.description).toBe("My notes");
+
+    const retained = validateAndNormalizeServerInput(
+      { name: "described" },
+      { existing: created.config, nowIso },
+    );
+    expect(retained.ok).toBe(true);
+    if (!retained.ok) return;
+    expect(retained.config.description).toBe("My notes");
+
+    const cleared = validateAndNormalizeServerInput(
+      { name: "described", description: "" },
+      { existing: created.config, nowIso },
+    );
+    expect(cleared.ok).toBe(true);
+    if (!cleared.ok) return;
+    expect(cleared.config.description).toBeUndefined();
+    expect("description" in cleared.config).toBe(false);
+  });
+
   it("retains non-secret values through the sentinel on update", () => {
     const created = validateAndNormalizeServerInput(
       { name: "keep", transport: { type: "stdio", command: "npx", env: { REGION: "us" } } },

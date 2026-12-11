@@ -193,6 +193,101 @@ it.effect("rejects disabled tool inside handle even without visibilityLayer", ()
   }).pipe(Effect.scoped),
 );
 
+it.effect("does not hide external MCP tools via visibilityLayer on MCP tools/list", () =>
+  Effect.gen(function* () {
+    const tools: PluginTool[] = [];
+    const host = {
+      onEvent: () => () => undefined,
+      list: async () => tools,
+      invoke: async () => ({ ok: true }),
+    } as unknown as XtworkPluginHost;
+    const plugins = makeXtworkPlugins({ host });
+
+    const externalToolLayer = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        yield* server.addTool({
+          tool: new McpSchema.Tool({
+            name: "extmcp__demo__ping",
+            title: "Ping",
+            description: "Ping the demo server",
+            inputSchema: { type: "object", properties: {} },
+          }),
+          annotations: Context.empty(),
+          handle: () =>
+            Effect.succeed(
+              new McpSchema.CallToolResult({
+                isError: false,
+                content: [{ type: "text", text: "pong" }],
+              }),
+            ),
+        });
+      }),
+    );
+
+    const httpLayer = McpServer.layerHttp({
+      name: "test-mcp",
+      version: "1.0.0",
+      path: "/mcp",
+      protocols: [McpProtocol.v2025_06_18],
+      registrations: Layer.mergeAll(
+        XtworkPluginMcp.layer,
+        XtworkPluginMcp.visibilityLayer,
+        externalToolLayer,
+      ),
+    }).pipe(
+      Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+      Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    );
+
+    const { handler, dispose } = yield* Effect.acquireRelease(
+      Effect.sync(() => HttpRouter.toWebHandler(httpLayer, { disableLogger: true })),
+      ({ dispose }) => Effect.promise(dispose),
+    );
+    void dispose;
+
+    const headers = {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+    };
+
+    const initRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/mcp", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "test", version: "1.0.0" },
+            },
+          }),
+        }),
+      ),
+    );
+    expect(initRes.status).toBe(200);
+    const sessionId = initRes.headers.get("mcp-session-id")!;
+
+    const listRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/mcp", {
+          method: "POST",
+          headers: { ...headers, "mcp-session-id": sessionId },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        }),
+      ),
+    );
+    const body = (yield* Effect.promise(() => listRes.json())) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    expect(body.result.tools.map((tool) => tool.name)).toContain("extmcp__demo__ping");
+  }).pipe(Effect.scoped),
+);
+
 it.effect("hides disabled plugin tools via visibilityLayer on MCP tools/list", () =>
   Effect.gen(function* () {
     let tools: PluginTool[] = [

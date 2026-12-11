@@ -124,7 +124,8 @@ export const visibilityLayer = McpServer.visibility(
         isPluginToolName(target) &&
         target !== "app__current_time" &&
         target !== "app__prepare_feedback" &&
-        !target.startsWith("im__")
+        !target.startsWith("im__") &&
+        !target.startsWith("extmcp__")
           ? activeTools.has(target)
           : true,
       );
