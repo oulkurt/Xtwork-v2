@@ -1,6 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   ThreadId,
   type OrchestrationV2ConversationMessage,
@@ -40,6 +42,33 @@ const RECENT_MESSAGE_MAX_CHARS = 3_000;
 const TOOL_SUMMARY_MAX_CHARS = 240;
 const MAX_TRANSCRIPT_CHARS = 18_000;
 const PI_EXTRACTION_TIMEOUT_MS = 60_000;
+const CLIENT_SETTINGS_FILENAME = "client-settings.json";
+const DEFAULT_APP_LANGUAGE = "zh";
+
+export function normalizeAppLanguage(language: string | null | undefined): string {
+  if (typeof language !== "string") return DEFAULT_APP_LANGUAGE;
+  const trimmed = language.trim();
+  if (trimmed.length === 0) return DEFAULT_APP_LANGUAGE;
+  const lower = trimmed.toLowerCase();
+  if (lower === "system") return DEFAULT_APP_LANGUAGE;
+  if (!/^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i.test(trimmed)) return DEFAULT_APP_LANGUAGE;
+  if (lower === "en" || lower.startsWith("en-") || lower.startsWith("en_")) return "en";
+  if (lower === "zh" || lower.startsWith("zh-") || lower.startsWith("zh_")) return "zh";
+  return trimmed.replaceAll("_", "-");
+}
+
+export async function readAppLanguageFromDisk(baseDir: string): Promise<string> {
+  try {
+    const raw = await readFile(join(baseDir, CLIENT_SETTINGS_FILENAME), "utf8");
+    const parsed = JSON.parse(raw) as { readonly language?: unknown } | null;
+    if (parsed && typeof parsed === "object" && typeof parsed.language === "string") {
+      return normalizeAppLanguage(parsed.language);
+    }
+    return DEFAULT_APP_LANGUAGE;
+  } catch {
+    return DEFAULT_APP_LANGUAGE;
+  }
+}
 
 export class SkillExtractionError extends Schema.TaggedError<
   SkillExtractionError,
@@ -114,6 +143,7 @@ export interface MakeSkillExtractionServiceOptions {
   ) => Effect.Effect<LoadedThreadExtractionData | null>;
   readonly eventStream?: Stream.Stream<OrchestrationV2DomainEvent, OrchestratorV2Error>;
   readonly isThreadProtected?: (threadId: string) => boolean;
+  readonly readAppLanguage?: () => Effect.Effect<string>;
   readonly startWatcher?: boolean;
 }
 
@@ -345,7 +375,22 @@ export function buildAnalysisPrompt(input: {
   readonly transcript: string;
   readonly totalToolCalls: number;
   readonly existingSkills: readonly Pick<SkillSummary, "id" | "name" | "description" | "source">[];
+  readonly appLanguage?: string;
 }): { readonly systemPrompt: string; readonly userPrompt: string } {
+  const locale = normalizeAppLanguage(input.appLanguage);
+  const descriptionRule =
+    locale === "en"
+      ? "- skillDescription must be written in concise English, stating both what the skill does and when to trigger it."
+      : locale === "zh"
+        ? "- skillDescription must keep clear English purpose and trigger phrasing AND include a concise Simplified Chinese summary so Chinese UI users understand it at a glance."
+        : `- skillDescription must keep clear English purpose and trigger phrasing AND include a concise summary in locale "${locale}".`;
+  const reasoningRule =
+    locale === "en"
+      ? "- reasoning must briefly explain in English why this workflow is worth saving or updating."
+      : locale === "zh"
+        ? "- reasoning must briefly explain in Simplified Chinese why this workflow is worth saving or updating."
+        : `- reasoning must briefly explain in locale "${locale}" why this workflow is worth saving or updating.`;
+
   const systemPrompt = [
     "You are a selective skill analyst for an AI desktop assistant.",
     "Evaluate whether the completed conversation contains a reusable, non-trivial multi-step workflow, domain convention, or troubleshooting playbook worth saving as a Skill (or updating an existing skill).",
@@ -354,8 +399,8 @@ export function buildAnalysisPrompt(input: {
     '{"worthy": boolean, "skillName": string, "skillDescription": string, "reasoning": string, "existingSkillToUpdate": string | null}',
     "Rules:",
     "- skillName must be a concise lowercase kebab-case slug (e.g. deploy-release-check) when worthy is true, or empty string when worthy is false.",
-    "- skillDescription must be written in clear Simplified Chinese (keeping key English technical terms or trigger keywords where helpful) and state both what the skill does and when to trigger it.",
-    "- reasoning must briefly explain in Simplified Chinese why this workflow is worth saving or updating.",
+    descriptionRule,
+    reasoningRule,
     "- existingSkillToUpdate must be the exact id or name of an existing skill if this conversation substantially improves it, otherwise null.",
   ].join("\n");
 
@@ -387,13 +432,22 @@ export function buildAuthorPrompt(input: {
   readonly transcript: string;
   readonly analysis: SkillExtractionAnalysis;
   readonly existingSkillContent?: string;
+  readonly appLanguage?: string;
 }): { readonly systemPrompt: string; readonly userPrompt: string } {
+  const locale = normalizeAppLanguage(input.appLanguage);
+  const frontmatterDescriptionSpec =
+    locale === "en"
+      ? "Required frontmatter fields: name (lowercase kebab-case slug), description (clear English purpose and trigger condition)."
+      : locale === "zh"
+        ? "Required frontmatter fields: name (lowercase kebab-case slug), description (keep clear English purpose and trigger condition AND include a concise Simplified Chinese summary so Chinese UI users understand it at a glance)."
+        : `Required frontmatter fields: name (lowercase kebab-case slug), description (keep clear English purpose and trigger condition AND include a concise summary in locale "${locale}").`;
+
   const systemPrompt = [
     "You are a technical skill author writing a reusable SKILL.md playbook.",
     "Output ONLY the complete SKILL.md file content starting with --- YAML frontmatter.",
-    "Required frontmatter fields: name (lowercase kebab-case slug), description (clear Simplified Chinese purpose and trigger condition, keeping key English technical terms or trigger keywords where helpful).",
+    frontmatterDescriptionSpec,
     "Optional frontmatter field: allowed-tools (comma-separated list if relevant).",
-    "Write concise, imperative Markdown instructions capturing the exact workflow steps, edge cases, pitfalls, and verification checks.",
+    "Write the SKILL.md body instructions in concise, imperative English capturing the exact workflow steps, edge cases, pitfalls, and verification checks.",
     "NEVER include secrets, tokens, passwords, private keys, or personal paths.",
   ].join("\n");
 
@@ -889,6 +943,13 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
   const serverSettings = Option.getOrUndefined(serverSettingsOpt);
   const modelRunner = options?.modelRunner ?? makeDefaultPiModelRunner(serverSettings);
   const isThreadProtected = options?.isThreadProtected ?? defaultProtectedThreadCheck;
+  const readAppLanguage =
+    options?.readAppLanguage ??
+    (() =>
+      Effect.tryPromise({
+        try: () => readAppLanguageFromDisk(skills.baseDir),
+        catch: () => new Error("failed to read app language"),
+      }).pipe(Effect.orElseSucceed(() => DEFAULT_APP_LANGUAGE)));
 
   const loadThreadData =
     options?.loadThreadData ??
@@ -985,6 +1046,7 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
         });
 
         const snapshot = yield* skills.getSnapshot();
+        const appLanguage = yield* readAppLanguage();
         const transcript = buildSkillExtractionTranscript(
           threadData.messages,
           threadData.toolCalls,
@@ -993,6 +1055,7 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
           transcript,
           totalToolCalls: threadData.totalToolCalls,
           existingSkills: snapshot.skills,
+          appLanguage,
         });
         const cwd = input.cwd ?? threadData.cwd;
 
@@ -1100,6 +1163,7 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
         const authorPrompt = buildAuthorPrompt({
           transcript,
           analysis,
+          appLanguage,
           ...(existingSkillContent !== undefined ? { existingSkillContent } : {}),
         });
 

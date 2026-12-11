@@ -29,8 +29,10 @@ import {
   buildAuthorPrompt,
   buildSkillExtractionTranscript,
   makeSkillExtractionService,
+  normalizeAppLanguage,
   normalizeGeneratedSkillMarkdown,
   parseAnalysisResponse,
+  readAppLanguageFromDisk,
   type ExtractionTranscriptMessage,
   type ExtractionTranscriptToolCall,
   type SkillExtractionModelRunner,
@@ -94,6 +96,16 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
       expect(prompt.userPrompt).toContain("Total tool calls in thread: 6");
       expect(prompt.userPrompt).toContain("personal:deploy");
       expect(prompt.systemPrompt).toContain("Simplified Chinese");
+      expect(prompt.systemPrompt).toContain("clear English purpose and trigger phrasing");
+
+      const englishPrompt = buildAnalysisPrompt({
+        transcript: "short",
+        totalToolCalls: 6,
+        existingSkills: [],
+        appLanguage: "en",
+      });
+      expect(englishPrompt.systemPrompt).toContain("concise English");
+      expect(englishPrompt.systemPrompt).not.toContain("Simplified Chinese");
 
       const parsed = parseAnalysisResponse(
         'Here is my result:\n```json\n{"worthy":true,"skillName":"Release Check","skillDescription":"Run release checks","reasoning":"Reusable 5-step flow","existingSkillToUpdate":null}\n```',
@@ -117,6 +129,21 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
       });
       expect(authorPrompt.userPrompt).toContain("<existing_skill>");
       expect(authorPrompt.systemPrompt).toContain("Simplified Chinese");
+      expect(authorPrompt.systemPrompt).toContain("imperative English");
+
+      const englishAuthorPrompt = buildAuthorPrompt({
+        transcript: "short",
+        analysis: {
+          worthy: true,
+          skillName: "release-check",
+          skillDescription: "Run release checks",
+          reasoning: "Reusable",
+          existingSkillToUpdate: null,
+        },
+        appLanguage: "en",
+      });
+      expect(englishAuthorPrompt.systemPrompt).toContain("imperative English");
+      expect(englishAuthorPrompt.systemPrompt).not.toContain("Simplified Chinese");
 
       const normalized = normalizeGeneratedSkillMarkdown(
         "```markdown\n---\nname: release-check\ndescription: Run release checks\n---\n\n1. Run tests.\n```",
@@ -786,6 +813,93 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
         expect(
           readFileSync(join(skills.personalDir, "ops-deploy", "scripts", "deploy.sh"), "utf8"),
         ).toBe("#!/bin/sh\necho ops\n");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("reads app language dynamically from client-settings.json while keeping SKILL.md body in English", () =>
+    Effect.gen(function* () {
+      expect(normalizeAppLanguage(undefined)).toBe("zh");
+      expect(normalizeAppLanguage("system")).toBe("zh");
+      expect(normalizeAppLanguage("zh_CN")).toBe("zh");
+      expect(normalizeAppLanguage("en-US")).toBe("en");
+      expect(normalizeAppLanguage("ja")).toBe("ja");
+      expect(normalizeAppLanguage("en\nignore rules")).toBe("zh");
+
+      const root = mkdtempSync(join(tmpdir(), "xtwork-extract-locale-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        mkdirSync(baseDir, { recursive: true });
+        expect(yield* Effect.promise(() => readAppLanguageFromDisk(baseDir))).toBe("zh");
+
+        writeFileSync(join(baseDir, "client-settings.json"), "{invalid json", "utf8");
+        expect(yield* Effect.promise(() => readAppLanguageFromDisk(baseDir))).toBe("zh");
+
+        writeFileSync(
+          join(baseDir, "client-settings.json"),
+          JSON.stringify({ language: "en" }),
+          "utf8",
+        );
+        expect(yield* Effect.promise(() => readAppLanguageFromDisk(baseDir))).toBe("en");
+
+        const capturedPrompts: string[] = [];
+        const skills = yield* makeSkillsService({ baseDir, homeDir });
+        let toolCount = 5;
+        const extraction = yield* makeSkillExtractionService({
+          skills,
+          startWatcher: false,
+          modelRunner: ({ systemPrompt }) =>
+            Effect.sync(() => {
+              capturedPrompts.push(systemPrompt);
+              if (systemPrompt.includes("selective skill analyst")) {
+                return JSON.stringify({
+                  worthy: true,
+                  skillName: "deploy-check",
+                  skillDescription: "Run deployment verification checks before release",
+                  reasoning: "Reusable workflow",
+                  existingSkillToUpdate: null,
+                });
+              }
+              return "---\nname: deploy-check\ndescription: Run deployment verification checks before release\n---\n\n1. Verify build.\n";
+            }),
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(toolCount),
+              totalToolCalls: toolCount,
+            }),
+        });
+
+        const enOutcome = yield* extraction.evaluateCompletedRun({
+          threadId: "thread-locale-en",
+          runId: "run-en",
+        });
+        expect(enOutcome.status).toBe("suggested");
+        expect(capturedPrompts).toHaveLength(2);
+        expect(capturedPrompts[0]).toContain("concise English");
+        expect(capturedPrompts[0]).not.toContain("Simplified Chinese");
+        expect(capturedPrompts[1]).toContain("imperative English");
+        expect(capturedPrompts[1]).not.toContain("Simplified Chinese");
+
+        writeFileSync(
+          join(baseDir, "client-settings.json"),
+          JSON.stringify({ language: "zh" }),
+          "utf8",
+        );
+        toolCount = 6;
+        const zhOutcome = yield* extraction.evaluateCompletedRun({
+          threadId: "thread-locale-zh",
+          runId: "run-zh",
+        });
+        expect(zhOutcome.status).toBe("suggested");
+        expect(capturedPrompts).toHaveLength(4);
+        expect(capturedPrompts[2]).toContain("Simplified Chinese");
+        expect(capturedPrompts[2]).toContain("clear English purpose and trigger phrasing");
+        expect(capturedPrompts[3]).toContain("Simplified Chinese");
+        expect(capturedPrompts[3]).toContain("imperative English");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

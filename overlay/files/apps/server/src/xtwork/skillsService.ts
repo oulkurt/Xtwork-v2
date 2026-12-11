@@ -97,6 +97,7 @@ export type CommitExtractionOutcomeResult =
     };
 
 export interface SkillsService {
+  readonly baseDir: string;
   readonly personalDir: string;
   readonly activeSkillsDir: string;
   readonly bundledSkillsDir: string | undefined;
@@ -1213,6 +1214,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   const openEventSubscription = () => PubSub.subscribe(eventsPubSub);
 
   return {
+    baseDir,
     personalDir,
     activeSkillsDir,
     bundledSkillsDir,
