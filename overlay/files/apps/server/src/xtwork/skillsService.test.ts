@@ -385,6 +385,7 @@ it.layer(NodeServices.layer)("XtworkSkills service", (it) => {
 
         const accepted = yield* service.acceptSuggestion("sug-norm-1");
         expect(accepted.suggestion.savedPath).toBe(join(personalDir, "my-tool-2", "SKILL.md"));
+        expect(accepted.suggestion.skillName).toBe("my_tool");
         expect(readFileSync(join(personalDir, "my-tool", "SKILL.md"), "utf8")).toBe(
           personalOriginal,
         );
@@ -393,6 +394,20 @@ it.layer(NodeServices.layer)("XtworkSkills service", (it) => {
         );
         expect(readFileSync(join(importedDir, "SKILL.md"), "utf8")).toBe(importedOriginal);
 
+        const personalShadowAfterFirst = accepted.snapshot.skills.find(
+          (item) => item.id === "personal:my-tool-2",
+        );
+        expect(personalShadowAfterFirst?.name).toBe("my_tool");
+        expect(accepted.snapshot.skills.some((item) => item.id === "personal:my-tool")).toBe(true);
+        const activeDirsAfterFirst = readdirSync(service.activeSkillsDir);
+        const activeBodiesAfterFirst = activeDirsAfterFirst.map((entry) =>
+          readFileSync(join(service.activeSkillsDir, entry, "SKILL.md"), "utf8"),
+        );
+        expect(activeBodiesAfterFirst.some((body) => body.includes("Keep personal intact."))).toBe(
+          true,
+        );
+        expect(activeBodiesAfterFirst.some((body) => body.includes("Shadow body 1."))).toBe(true);
+
         const autoSaved = yield* service.autoSaveExtractedSkill({
           id: "sug-norm-2",
           threadId: "thread-norm",
@@ -400,19 +415,101 @@ it.layer(NodeServices.layer)("XtworkSkills service", (it) => {
           action: "update",
           skillName: "my-tool",
           skillDescription: "Normalized auto save",
-          reasoning: "Second shadow must allocate another fresh directory",
+          reasoning: "Second update targets established personal shadow in place",
           content:
             "---\nname: my-tool\ndescription: Normalized auto save\n---\n\nShadow body 2.\n",
           targetSkillId: importedSkill!.id,
           targetSkillPath: importedSkill!.path,
         });
-        expect(autoSaved.suggestion.savedPath).toBe(join(personalDir, "my-tool-3", "SKILL.md"));
+        expect(autoSaved.suggestion.savedPath).toBe(join(personalDir, "my-tool-2", "SKILL.md"));
+        expect(autoSaved.suggestion.skillName).toBe("my_tool");
         expect(readFileSync(join(personalDir, "my-tool", "SKILL.md"), "utf8")).toBe(
           personalOriginal,
         );
         expect(readFileSync(join(personalDir, "my-tool-2", "SKILL.md"), "utf8")).toContain(
-          "Shadow body 1.",
+          "Shadow body 2.",
         );
+        expect(existsSync(join(personalDir, "my-tool-3"))).toBe(false);
+        const activeDirsAfterSecond = readdirSync(service.activeSkillsDir);
+        const activeBodiesAfterSecond = activeDirsAfterSecond.map((entry) =>
+          readFileSync(join(service.activeSkillsDir, entry, "SKILL.md"), "utf8"),
+        );
+        expect(activeBodiesAfterSecond.some((body) => body.includes("Shadow body 2."))).toBe(true);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("updates established personal shadow in place when two pending suggestions target the same imported skill", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-two-pending-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const personalDir = join(baseDir, "skills");
+        const importedDir = join(homeDir, ".agents", "skills", "release");
+        mkdirSync(importedDir, { recursive: true });
+        writeFileSync(
+          join(importedDir, "SKILL.md"),
+          "---\nname: release\ndescription: Imported release\n---\n\nOriginal release.\n",
+          "utf8",
+        );
+
+        const service = yield* makeSkillsService({ baseDir, homeDir });
+        const initial = yield* service.getSnapshot();
+        const importedRelease = initial.skills.find((item) => item.name === "release");
+        expect(importedRelease?.source).toBe("agents");
+
+        yield* service.upsertSuggestion({
+          id: "sug-rel-1",
+          threadId: "thread-rel",
+          runId: "run-1",
+          status: "pending",
+          action: "update",
+          skillName: "release",
+          skillDescription: "First release update",
+          reasoning: "First pass",
+          content: "---\nname: release\ndescription: First release update\n---\n\nFirst body.\n",
+          targetSkillId: importedRelease!.id,
+          targetSkillPath: importedRelease!.path,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+        yield* service.upsertSuggestion({
+          id: "sug-rel-2",
+          threadId: "thread-rel",
+          runId: "run-2",
+          status: "pending",
+          action: "update",
+          skillName: "release",
+          skillDescription: "Second release update",
+          reasoning: "Second pass",
+          content: "---\nname: release\ndescription: Second release update\n---\n\nSecond body.\n",
+          targetSkillId: importedRelease!.id,
+          targetSkillPath: importedRelease!.path,
+          createdAt: "2026-01-01T00:01:00.000Z",
+          updatedAt: "2026-01-01T00:01:00.000Z",
+        });
+
+        const first = yield* service.acceptSuggestion("sug-rel-1");
+        expect(first.suggestion.savedPath).toBe(join(personalDir, "release", "SKILL.md"));
+        expect(
+          readFileSync(join(service.activeSkillsDir, "release", "SKILL.md"), "utf8"),
+        ).toContain("First body.");
+
+        const second = yield* service.acceptSuggestion("sug-rel-2");
+        expect(second.suggestion.status).toBe("updated");
+        expect(second.suggestion.savedPath).toBe(join(personalDir, "release", "SKILL.md"));
+        expect(second.snapshot.skills.map((item) => item.id)).toEqual(["personal:release"]);
+        expect(
+          readdirSync(personalDir, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => entry.name),
+        ).toEqual(["release"]);
+        expect(
+          readFileSync(join(service.activeSkillsDir, "release", "SKILL.md"), "utf8"),
+        ).toContain("Second body.");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

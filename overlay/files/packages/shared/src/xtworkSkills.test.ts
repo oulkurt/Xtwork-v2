@@ -16,6 +16,7 @@ import {
   normalizeSkillSlug,
   normalizeXtworkSkillsConfig,
   parseSkillFrontmatter,
+  rewriteSkillFrontmatterName,
   shouldTriggerSkillExtraction,
 } from "./xtworkSkills.ts";
 
@@ -599,5 +600,34 @@ describe("shouldTriggerSkillExtraction", () => {
         lastAnalyzedToolCallCount: 0,
       }),
     ).toBe(false);
+  });
+
+  it("rewrites frontmatter name while preserving body, quoting, CRLF, and other fields", () => {
+    const rewrittenSimple = rewriteSkillFrontmatterName(
+      "---\r\n\"name\": my-tool\r\ndescription: Keep me\r\n---\r\n\r\nBody text.\r\n",
+      "my_tool",
+    );
+    expect(rewrittenSimple).not.toBeNull();
+    const parsedSimple = parseSkillFrontmatter(rewrittenSimple!);
+    expect(parsedSimple).toEqual({
+      ok: true,
+      name: "my_tool",
+      description: "Keep me",
+      body: "Body text.",
+    });
+
+    const rewrittenBlock = rewriteSkillFrontmatterName(
+      "---\nname: >-\n  multi line\n  name\ndescription: Block test\n---\n\nDone.\n",
+      "clean-name",
+    );
+    expect(rewrittenBlock).not.toBeNull();
+    expect(parseSkillFrontmatter(rewrittenBlock!)).toEqual({
+      ok: true,
+      name: "clean-name",
+      description: "Block test",
+      body: "Done.",
+    });
+
+    expect(rewriteSkillFrontmatterName("No frontmatter", "clean-name")).toBeNull();
   });
 });

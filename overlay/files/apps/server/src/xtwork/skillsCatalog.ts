@@ -896,6 +896,13 @@ export async function verifySkillSourceDirOnDisk(dirPath: string): Promise<strin
   return realDir;
 }
 
+export async function readSkillFrontmatterNameOnDisk(dirPath: string): Promise<string | null> {
+  const raw = await readFile(join(dirPath, "SKILL.md"), "utf8").catch(() => null);
+  if (raw === null) return null;
+  const parsed = parseSkillFrontmatter(raw);
+  return parsed.ok ? parsed.name : null;
+}
+
 async function copySkillCompanionFiles(sourceDir: string, targetDir: string): Promise<void> {
   const resolvedSource = resolve(sourceDir);
   const resolvedTarget = resolve(targetDir);

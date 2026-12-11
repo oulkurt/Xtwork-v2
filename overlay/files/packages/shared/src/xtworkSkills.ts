@@ -771,6 +771,103 @@ export function parseSkillFrontmatter(markdown: string): ParsedSkillFrontmatter 
   };
 }
 
+export function rewriteSkillFrontmatterName(markdown: string, nextName: string): string | null {
+  const trimmedName = nextName.trim();
+  if (typeof markdown !== "string" || trimmedName.length === 0) {
+    return null;
+  }
+
+  const hasBom = markdown.startsWith("\uFEFF");
+  const withoutBom = hasBom ? markdown.slice(1) : markdown;
+  const lineEnding = withoutBom.includes("\r\n") ? "\r\n" : "\n";
+  const normalized = withoutBom.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  if (!/^---[ \t]*$/.test(lines[0] ?? "")) {
+    return null;
+  }
+
+  let closingLineIndex = -1;
+  for (let index = 1; index < lines.length; index += 1) {
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[index] ?? "")) {
+      closingLineIndex = index;
+      break;
+    }
+  }
+  if (closingLineIndex === -1) {
+    return null;
+  }
+
+  const frontmatterLines = lines.slice(1, closingLineIndex);
+  const nextFrontmatter: string[] = [];
+  let replaced = false;
+  let index = 0;
+
+  while (index < frontmatterLines.length) {
+    const line = frontmatterLines[index] ?? "";
+    const keyMatch = FRONTMATTER_KEY_PATTERN.exec(line);
+    if (!keyMatch) {
+      nextFrontmatter.push(line);
+      index += 1;
+      continue;
+    }
+
+    const key = (keyMatch[1] ?? keyMatch[2] ?? keyMatch[3] ?? "").trim().toLowerCase();
+    const rawValue = (keyMatch[4] ?? "").trim();
+    if (key !== "name") {
+      nextFrontmatter.push(line);
+      index += 1;
+      continue;
+    }
+
+    let cursor = index + 1;
+    const blockMatch = BLOCK_SCALAR_HEADER_PATTERN.exec(rawValue);
+    if (blockMatch) {
+      const style = blockMatch[1] === "|" ? "|" : ">";
+      const modifier = blockMatch[2] ?? "";
+      cursor = consumeBlockScalar(frontmatterLines, index + 1, style, modifier).nextIndex;
+    } else if (rawValue.length === 0 || rawValue.startsWith("#")) {
+      while (cursor < frontmatterLines.length) {
+        const nextLine = frontmatterLines[cursor] ?? "";
+        if (/^[ \t]*$/.test(nextLine) || /^[ \t]*#/.test(nextLine)) {
+          cursor += 1;
+          continue;
+        }
+        if (countIndent(nextLine) > 0 || LIST_ITEM_PATTERN.test(nextLine)) {
+          cursor += 1;
+          continue;
+        }
+        break;
+      }
+    } else if (!parseDoubleQuotedScalar(rawValue).ok && !parseSingleQuotedScalar(rawValue).ok) {
+      while (cursor < frontmatterLines.length) {
+        const nextLine = frontmatterLines[cursor] ?? "";
+        if (/^[ \t]*$/.test(nextLine)) break;
+        if (countIndent(nextLine) === 0) break;
+        if (LIST_ITEM_PATTERN.test(nextLine)) break;
+        cursor += 1;
+      }
+    }
+
+    if (!replaced) {
+      nextFrontmatter.push(`name: ${JSON.stringify(trimmedName)}`);
+      replaced = true;
+    }
+    index = cursor;
+  }
+
+  if (!replaced) {
+    nextFrontmatter.unshift(`name: ${JSON.stringify(trimmedName)}`);
+  }
+
+  const rebuiltLines = [lines[0] ?? "---", ...nextFrontmatter, ...lines.slice(closingLineIndex)];
+  const rebuilt = `${hasBom ? "\uFEFF" : ""}${rebuiltLines.join(lineEnding)}`;
+  const reparsed = parseSkillFrontmatter(rebuilt);
+  if (!reparsed.ok || reparsed.name !== trimmedName) {
+    return null;
+  }
+  return rebuilt;
+}
+
 export function shouldTriggerSkillExtraction(input: SkillExtractionTriggerInput): boolean {
   if (!input.enabled) return false;
   if (
