@@ -1,6 +1,7 @@
 import type {
   XtworkMcpCatalogSnapshot,
   XtworkMcpLocalDetectedServer,
+  XtworkMcpLocalImportSource,
   XtworkMcpMarketplaceSnapshot,
   XtworkMcpOAuthState,
   XtworkMcpResourceReadResult,
@@ -41,6 +42,11 @@ export type ImportMcpServersResponse = {
   readonly skippedIds: readonly string[];
   readonly errors: readonly ImportMcpServersErrorEntry[];
   readonly snapshot: XtworkMcpCatalogSnapshot;
+};
+
+export type McpLocalImportSelection = {
+  readonly source: XtworkMcpLocalImportSource;
+  readonly name: string;
 };
 
 export type McpOAuthStartResponse =
@@ -241,17 +247,7 @@ export async function createMcpServer(
   return unwrapServerMutation(payload);
 }
 
-export async function importMcpServers(
-  servers: readonly XtworkMcpServerInput[],
-  overwrite?: boolean,
-): Promise<ImportMcpServersResponse> {
-  const payload = await mcpRequest<Record<string, unknown>>("servers/import", {
-    method: "POST",
-    body: {
-      servers: [...servers],
-      ...(overwrite === true ? { overwrite: true } : {}),
-    },
-  });
+function unwrapImportResponse(payload: Record<string, unknown>): ImportMcpServersResponse {
   const importedIds = Array.isArray(payload.importedIds)
     ? payload.importedIds.filter((entry): entry is string => typeof entry === "string")
     : [];
@@ -273,6 +269,37 @@ export async function importMcpServers(
     errors,
     snapshot: unwrapCatalogSnapshot(payload),
   };
+}
+
+export async function importMcpServers(
+  servers: readonly XtworkMcpServerInput[],
+  overwrite?: boolean,
+): Promise<ImportMcpServersResponse> {
+  const payload = await mcpRequest<Record<string, unknown>>("servers/import", {
+    method: "POST",
+    body: {
+      servers: [...servers],
+      ...(overwrite === true ? { overwrite: true } : {}),
+    },
+  });
+  return unwrapImportResponse(payload);
+}
+
+export async function importLocalMcpConfigs(
+  localSelections: readonly McpLocalImportSelection[],
+  overwrite?: boolean,
+): Promise<ImportMcpServersResponse> {
+  const payload = await mcpRequest<Record<string, unknown>>("servers/import", {
+    method: "POST",
+    body: {
+      localSelections: localSelections.map((selection) => ({
+        source: selection.source,
+        name: selection.name,
+      })),
+      ...(overwrite === true ? { overwrite: true } : {}),
+    },
+  });
+  return unwrapImportResponse(payload);
 }
 
 export async function updateMcpServer(
@@ -495,11 +522,15 @@ function consumeSseBuffer(
   return remainder;
 }
 
-export function subscribeMcpEvents(onEvent: (event: XtworkMcpStreamEvent) => void): () => void {
+export function subscribeMcpEvents(
+  onEvent: (event: XtworkMcpStreamEvent) => void,
+  options?: { readonly onReconnect?: () => void },
+): () => void {
   let closed = false;
   let activeController: AbortController | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempt = 0;
+  let everConnected = false;
 
   const scheduleReconnect = () => {
     if (closed) return;
@@ -538,6 +569,14 @@ export function subscribeMcpEvents(onEvent: (event: XtworkMcpStreamEvent) => voi
       if (!response.ok) {
         scheduleReconnect();
         return;
+      }
+
+      const isReconnect = everConnected || reconnectAttempt > 0;
+      everConnected = true;
+      if (isReconnect && options?.onReconnect !== undefined) {
+        try {
+          options.onReconnect();
+        } catch {}
       }
 
       const contentType = response.headers.get("content-type") ?? "";

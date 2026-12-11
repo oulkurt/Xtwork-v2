@@ -2,6 +2,7 @@ import {
   buildServerInputFromMarketplace,
   formatArgsString,
   formatKeyValueLines,
+  isSensitiveMcpKey,
   KEEP_MCP_SECRET_SENTINEL,
   parseArgsString,
   parseKeyValueLines,
@@ -58,6 +59,7 @@ import {
   fetchMcpCatalog,
   fetchMcpMarketplace,
   getMcpErrorMessage,
+  importLocalMcpConfigs,
   importMcpServers,
   readMcpResource,
   reconnectMcpServer,
@@ -237,6 +239,32 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+function isOpenableExternalUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:") return true;
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname;
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function detectedEntryHasSecrets(entry: XtworkMcpLocalDetectedServer): boolean {
+  if ((entry as { readonly hasRedactedSecrets?: boolean }).hasRedactedSecrets === true) {
+    return true;
+  }
+  const transport = entry.input.transport;
+  if (transport?.type === "stdio") {
+    return Object.keys(transport.env ?? {}).some((key) => isSensitiveMcpKey(key));
+  }
+  if (transport?.type === "remote") {
+    return Object.keys(transport.headers ?? {}).some((key) => isSensitiveMcpKey(key));
+  }
+  return false;
+}
+
 function mergeServerIntoSnapshot(
   snapshot: XtworkMcpCatalogSnapshot,
   server: XtworkMcpServerSnapshot,
@@ -364,7 +392,11 @@ function buildInputFromDraft(draft: ServerDraft): { readonly ok: true; readonly 
 
   const base = {
     name,
-    ...(draft.description.trim().length > 0 ? { description: draft.description.trim() } : {}),
+    ...(draft.description.trim().length > 0
+      ? { description: draft.description.trim() }
+      : draft.mode === "edit"
+        ? { description: "" }
+        : {}),
     enabled: draft.enabled,
     ...(Number.isFinite(startupTimeoutSec) && startupTimeoutSec > 0
       ? { startupTimeoutSec }
@@ -1560,6 +1592,13 @@ function ImportDialog({
               </div>
             ) : (
               <div className="space-y-3">
+                <p
+                  className="flex items-start gap-1.5 rounded-lg border border-border/50 bg-muted/30 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground"
+                  data-testid="mcp-import-local-secrets-hint"
+                >
+                  <ShieldCheckIcon className="mt-0.5 size-3.5 shrink-0" />
+                  <span>密钥与敏感请求头由本机服务直接读取，不经浏览器传输。</span>
+                </p>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs text-muted-foreground">
                     扫描 Alma、Claude Code 与 Cursor 的本机 MCP 配置文件。
@@ -1629,6 +1668,17 @@ function ImportDialog({
                           {entry.alreadyConfigured ? (
                             <Badge variant="secondary" size="sm">
                               已存在
+                            </Badge>
+                          ) : null}
+                          {detectedEntryHasSecrets(entry) ? (
+                            <Badge
+                              variant="info"
+                              size="sm"
+                              title="密钥由本机服务在导入时直接读取，不经浏览器传输"
+                              data-testid={`mcp-import-local-secrets-${entry.source}-${entry.name}`}
+                            >
+                              <KeyRoundIcon className="size-3" />
+                              含密钥
                             </Badge>
                           ) : null}
                           <code className="min-w-0 flex-1 truncate font-mono text-[10px] text-muted-foreground">
@@ -1911,22 +1961,29 @@ export function XtworkMcpSettings() {
     const controller = new AbortController();
     void loadCatalog(controller.signal);
 
-    const unsubscribe = subscribeMcpEvents((event) => {
-      if (!mountedRef.current) return;
-      if (event.type === "snapshot_updated") {
-        setSnapshot(event.snapshot);
-      } else if (event.type === "server_updated") {
-        setSnapshot((current) => (current ? mergeServerIntoSnapshot(current, event.snapshot) : current));
-      } else if (event.type === "oauth_updated") {
-        setSnapshot((current) => {
-          if (!current) return current;
-          const servers = current.servers.map((entry) =>
-            entry.config.id === event.serverId ? { ...entry, oauth: event.oauth } : entry,
-          );
-          return { ...current, servers };
-        });
-      }
-    });
+    const unsubscribe = subscribeMcpEvents(
+      (event) => {
+        if (!mountedRef.current) return;
+        if (event.type === "snapshot_updated") {
+          setSnapshot(event.snapshot);
+        } else if (event.type === "server_updated") {
+          setSnapshot((current) => (current ? mergeServerIntoSnapshot(current, event.snapshot) : current));
+        } else if (event.type === "oauth_updated") {
+          setSnapshot((current) => {
+            if (!current) return current;
+            const servers = current.servers.map((entry) =>
+              entry.config.id === event.serverId ? { ...entry, oauth: event.oauth } : entry,
+            );
+            return { ...current, servers };
+          });
+        }
+      },
+      {
+        onReconnect: () => {
+          void loadCatalog(undefined, { silent: true });
+        },
+      },
+    );
 
     return () => {
       mountedRef.current = false;
@@ -2178,14 +2235,38 @@ export function XtworkMcpSettings() {
     [resourcePreviews],
   );
 
-  const openExternalUrl = (url: string) => {
+  const openExternalUrlSafe = useCallback(async (url: string): Promise<"opened" | "failed" | "blocked"> => {
+    if (!isOpenableExternalUrl(url)) {
+      return "blocked";
+    }
     const bridge = window.desktopBridge;
     if (bridge && typeof bridge.openExternal === "function") {
-      void bridge.openExternal(url);
-      return;
+      try {
+        return (await bridge.openExternal(url)) === true ? "opened" : "failed";
+      } catch {
+        return "failed";
+      }
     }
-    window.open(url, "_blank", "noopener,noreferrer");
-  };
+    let opened: Window | null = null;
+    try {
+      opened = window.open(url, "_blank", "noopener,noreferrer");
+    } catch {
+      opened = null;
+    }
+    return opened === null ? "failed" : "opened";
+  }, []);
+
+  const reportExternalOpenIssue = useCallback((outcome: "failed" | "blocked", kind: "oauth" | "link") => {
+    const blockedTitle = kind === "oauth" ? "授权链接协议不受支持，已阻止打开。" : "链接协议不受支持，已阻止打开。";
+    toastManager.add({
+      type: "error",
+      title: outcome === "blocked" ? blockedTitle : "无法打开外部链接",
+      description:
+        outcome === "blocked"
+          ? "仅允许 https 或本机 http 地址。"
+          : "请检查默认浏览器设置，或允许弹出窗口后重试。",
+    });
+  }, []);
 
   const handleOAuthStart = async (server: XtworkMcpServerSnapshot) => {
     const id = server.config.id;
@@ -2199,7 +2280,8 @@ export function XtworkMcpSettings() {
       const result = await startMcpOAuth(id);
       if (!mountedRef.current) return;
       if (result.status === "redirect") {
-        openExternalUrl(result.authUrl);
+        const openOutcome = await openExternalUrlSafe(result.authUrl);
+        if (!mountedRef.current) return;
         setSnapshot((current) =>
           current
             ? {
@@ -2210,11 +2292,15 @@ export function XtworkMcpSettings() {
               }
             : current,
         );
-        toastManager.add({
-          type: "info",
-          title: "已打开授权页面",
-          description: "请在浏览器中完成 OAuth 授权。",
-        });
+        if (openOutcome === "opened") {
+          toastManager.add({
+            type: "info",
+            title: "已打开授权页面",
+            description: "请在浏览器中完成 OAuth 授权。",
+          });
+        } else {
+          reportExternalOpenIssue(openOutcome, "oauth");
+        }
       } else if (result.status === "authorized") {
         setSnapshot((current) =>
           current
@@ -2532,13 +2618,13 @@ export function XtworkMcpSettings() {
 
   const handleImportLocal = async () => {
     if (importing || localSelected.size === 0) return;
-    const inputs = localDetected
+    const selections = localDetected
       .filter((entry) => localSelected.has(`${entry.source}:${entry.sourcePath}:${entry.name}`))
-      .map((entry) => entry.input);
-    if (inputs.length === 0) return;
+      .map((entry) => ({ source: entry.source, name: entry.name }));
+    if (selections.length === 0) return;
     setImporting(true);
     try {
-      const result = await importMcpServers(inputs, true);
+      const result = await importLocalMcpConfigs(selections, true);
       if (!mountedRef.current) return;
       setSnapshot(result.snapshot);
       const parts = [`成功导入 ${result.importedIds.length} 台服务器`];
@@ -3151,13 +3237,18 @@ export function XtworkMcpSettings() {
                         {item.description}
                       </p>
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                        {item.docsUrl !== undefined ? (
+                        {item.docsUrl !== undefined && isOpenableExternalUrl(item.docsUrl) ? (
                           <button
                             type="button"
                             className="xtwork-press inline-flex cursor-pointer items-center gap-1 rounded-md px-1 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             data-testid={`mcp-market-docs-${item.id}`}
                             onClick={() => {
-                              if (item.docsUrl !== undefined) openExternalUrl(item.docsUrl);
+                              if (item.docsUrl === undefined) return;
+                              const url = item.docsUrl;
+                              void openExternalUrlSafe(url).then((outcome) => {
+                                if (!mountedRef.current || outcome === "opened") return;
+                                reportExternalOpenIssue(outcome, "link");
+                              });
                             }}
                           >
                             <BookOpenIcon className="size-3.5" />

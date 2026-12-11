@@ -8,6 +8,7 @@ import {
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
+import { toastManager } from "../ui/toast";
 import { XtworkMcpSettings } from "./XtworkMcpSettings";
 
 vi.mock("../../environments/primary/desktopAuth", () => ({
@@ -451,7 +452,45 @@ it("edits a server preserving stored secrets via the keep sentinel", async () =>
 
 it("imports servers from pasted JSON and from detected local configs", async () => {
   let servers: XtworkMcpServerSnapshot[] = [];
-  const imports: Array<{ count: number; overwrite?: boolean; names: string[] }> = [];
+  const importBodies: Array<Record<string, unknown>> = [];
+  const detectedFixture = [
+    {
+      source: "alma",
+      sourcePath: "~/.config/alma/mcp.json",
+      name: "magpie",
+      input: {
+        name: "magpie",
+        transport: { type: "remote", url: "http://127.0.0.1:3425/mcp/magpie/hub/alma" },
+      },
+      alreadyConfigured: false,
+    },
+    {
+      source: "claude-code",
+      sourcePath: "~/.claude.json",
+      name: "github",
+      input: {
+        name: "github",
+        transport: {
+          type: "stdio",
+          command: "npx",
+          args: ["-y", "@github/mcp"],
+          env: { GITHUB_TOKEN: "" },
+        },
+      },
+      alreadyConfigured: true,
+    },
+    {
+      source: "cursor",
+      sourcePath: "~/.cursor/mcp.json",
+      name: "linear",
+      input: {
+        name: "linear",
+        transport: { type: "remote", url: "https://mcp.linear.app/sse", transport: "sse" },
+      },
+      alreadyConfigured: false,
+      hasRedactedSecrets: true,
+    },
+  ];
 
   vi.stubGlobal(
     "fetch",
@@ -465,9 +504,22 @@ it("imports servers from pasted JSON and from detected local configs", async () 
       }
       if (url.pathname === "/api/xtwork/mcp/servers/import" && init?.method === "POST") {
         const body = parseBody(init);
-        const list = Array.isArray(body.servers) ? (body.servers as Array<Record<string, unknown>>) : [];
-        const names = list.map((entry) => String(entry.name ?? ""));
-        imports.push({ count: list.length, overwrite: body.overwrite === true, names });
+        importBodies.push(body);
+        const pasted = Array.isArray(body.servers) ? (body.servers as Array<Record<string, unknown>>) : [];
+        const selections = Array.isArray(body.localSelections)
+          ? (body.localSelections as Array<Record<string, unknown>>)
+          : [];
+        const list: Array<Record<string, unknown>> =
+          pasted.length > 0
+            ? pasted
+            : selections
+                .map((selection) => {
+                  const match = detectedFixture.find(
+                    (entry) => entry.source === selection.source && entry.name === selection.name,
+                  );
+                  return match?.input as Record<string, unknown> | undefined;
+                })
+                .filter((entry): entry is Record<string, unknown> => entry !== undefined);
         const imported = list.map((entry) => {
           const transport = (entry.transport ?? {}) as Record<string, unknown>;
           const isStdio = transport.type === "stdio";
@@ -517,40 +569,7 @@ it("imports servers from pasted JSON and from detected local configs", async () 
         });
       }
       if (url.pathname === "/api/xtwork/mcp/local-configs") {
-        return Response.json({
-          detected: [
-            {
-              source: "alma",
-              sourcePath: "~/.config/alma/mcp.json",
-              name: "magpie",
-              input: {
-                name: "magpie",
-                transport: { type: "remote", url: "http://127.0.0.1:3425/mcp/magpie/hub/alma" },
-              },
-              alreadyConfigured: false,
-            },
-            {
-              source: "claude-code",
-              sourcePath: "~/.claude.json",
-              name: "github",
-              input: {
-                name: "github",
-                transport: { type: "stdio", command: "npx", args: ["-y", "@github/mcp"] },
-              },
-              alreadyConfigured: true,
-            },
-            {
-              source: "cursor",
-              sourcePath: "~/.cursor/mcp.json",
-              name: "linear",
-              input: {
-                name: "linear",
-                transport: { type: "remote", url: "https://mcp.linear.app/sse", transport: "sse" },
-              },
-              alreadyConfigured: false,
-            },
-          ],
-        });
+        return Response.json({ detected: detectedFixture });
       }
       return Response.json({ error: "not found" }, { status: 404 });
     }),
@@ -569,10 +588,15 @@ it("imports servers from pasted JSON and from detected local configs", async () 
   await page.getByTestId("mcp-import-json-submit").click();
 
   await vi.waitFor(() => {
-    expect(imports.length).toBe(1);
+    expect(importBodies.length).toBe(1);
   });
-  expect(imports[0]?.names).toEqual(["context7", "exa"]);
-  expect(imports[0]?.overwrite).toBe(false);
+  expect(Array.isArray(importBodies[0]?.servers)).toBe(true);
+  expect((importBodies[0]?.servers as Array<{ name?: string }>).map((entry) => entry.name)).toEqual([
+    "context7",
+    "exa",
+  ]);
+  expect(importBodies[0]?.overwrite).toBeUndefined();
+  expect(importBodies[0]?.localSelections).toBeUndefined();
   await expect.element(page.getByTestId("mcp-import-summary")).toMatchTextContent(/成功导入 2 台服务器/);
   await expect.element(screen.getByTestId("mcp-server-context7")).toBeVisible();
 
@@ -583,15 +607,22 @@ it("imports servers from pasted JSON and from detected local configs", async () 
   await expect.element(page.getByTestId("mcp-import-local-alma-magpie")).toBeVisible();
   await expect.element(page.getByTestId("mcp-import-local-claude-code-github")).toMatchTextContent(/已存在/);
   await expect.element(page.getByTestId("mcp-import-local-cursor-linear")).toBeVisible();
+  await expect.element(page.getByTestId("mcp-import-local-secrets-hint")).toBeVisible();
+  await expect.element(page.getByTestId("mcp-import-local-secrets-claude-code-github")).toBeVisible();
+  await expect.element(page.getByTestId("mcp-import-local-secrets-cursor-linear")).toBeVisible();
+  await expect.element(page.getByTestId("mcp-import-local-secrets-alma-magpie")).not.toBeInTheDocument();
 
   await page.getByTestId("mcp-import-local-cursor-linear").click();
   await page.getByTestId("mcp-import-local-submit").click();
 
   await vi.waitFor(() => {
-    expect(imports.length).toBe(2);
+    expect(importBodies.length).toBe(2);
   });
-  expect(imports[1]?.names).toEqual(["magpie"]);
-  expect(imports[1]?.overwrite).toBe(true);
+  expect(importBodies[1]?.servers).toBeUndefined();
+  expect(importBodies[1]?.localSelections).toEqual([{ source: "alma", name: "magpie" }]);
+  expect(importBodies[1]?.overwrite).toBe(true);
+  expect(JSON.stringify(importBodies[1])).not.toContain("GITHUB_TOKEN");
+  expect(JSON.stringify(importBodies[1])).not.toContain("mcp.linear.app");
   await expect.element(screen.getByTestId("mcp-server-magpie")).toBeVisible();
 });
 
@@ -758,6 +789,212 @@ it("runs the oauth authorize and revoke flow with confirmation", async () => {
   });
   await expect.element(screen.getByTestId("mcp-oauth-status-craft-remote")).toMatchTextContent(/授权中/);
   await expect.element(screen.getByTestId("mcp-oauth-cancel-craft-remote")).toBeVisible();
+});
+
+it("blocks a javascript: oauth authUrl and never opens it externally", async () => {
+  const remote = remoteOAuthServer();
+  const windowOpen = vi.fn();
+  vi.stubGlobal("open", windowOpen);
+  const openExternal = vi.fn(async () => true);
+  vi.stubGlobal("desktopBridge", { openExternal });
+  const toastAdd = vi.spyOn(toastManager, "add");
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/mcp/events") {
+        return createHoldOpenSseResponse(init?.signal);
+      }
+      if (url.pathname === "/api/xtwork/mcp" && (!init?.method || init.method === "GET")) {
+        return Response.json(buildCatalog([remote]));
+      }
+      if (url.pathname.endsWith("/oauth/start") && init?.method === "POST") {
+        const authorizing: XtworkMcpOAuthState = {
+          status: "authorizing",
+          authUrl: "javascript:alert(1)",
+          startedAt: "2026-12-10T10:00:00.000Z",
+        };
+        return Response.json({
+          status: "redirect",
+          authUrl: "javascript:alert(1)",
+          oauth: authorizing,
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkMcpSettings />);
+
+  await expect.element(screen.getByTestId("mcp-server-craft-remote")).toBeVisible();
+  await screen.getByTestId("mcp-oauth-authorize-craft-remote").click();
+
+  await vi.waitFor(() => {
+    expect(
+      toastAdd.mock.calls.some(
+        (call) =>
+          typeof call[0]?.title === "string" && call[0].title.includes("授权链接协议不受支持，已阻止打开"),
+      ),
+    ).toBe(true);
+  });
+  expect(windowOpen).not.toHaveBeenCalled();
+  expect(openExternal).not.toHaveBeenCalled();
+  expect(
+    toastAdd.mock.calls.some((call) => typeof call[0]?.title === "string" && call[0].title.includes("已打开授权页面")),
+  ).toBe(false);
+});
+
+it("reports a failure toast when the desktop bridge cannot open the oauth page", async () => {
+  const remote = remoteOAuthServer();
+  const windowOpen = vi.fn();
+  vi.stubGlobal("open", windowOpen);
+  const openExternal = vi.fn(async () => false);
+  vi.stubGlobal("desktopBridge", { openExternal });
+  const toastAdd = vi.spyOn(toastManager, "add");
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/mcp/events") {
+        return createHoldOpenSseResponse(init?.signal);
+      }
+      if (url.pathname === "/api/xtwork/mcp" && (!init?.method || init.method === "GET")) {
+        return Response.json(buildCatalog([remote]));
+      }
+      if (url.pathname.endsWith("/oauth/start") && init?.method === "POST") {
+        const authorizing: XtworkMcpOAuthState = {
+          status: "authorizing",
+          authUrl: "https://auth.example.com/authorize?client=mcp",
+          startedAt: "2026-12-10T10:00:00.000Z",
+        };
+        return Response.json({
+          status: "redirect",
+          authUrl: "https://auth.example.com/authorize?client=mcp",
+          oauth: authorizing,
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkMcpSettings />);
+
+  await expect.element(screen.getByTestId("mcp-server-craft-remote")).toBeVisible();
+  await screen.getByTestId("mcp-oauth-authorize-craft-remote").click();
+
+  await vi.waitFor(() => {
+    expect(openExternal).toHaveBeenCalledWith("https://auth.example.com/authorize?client=mcp");
+    expect(
+      toastAdd.mock.calls.some((call) => typeof call[0]?.title === "string" && call[0].title.includes("无法打开外部链接")),
+    ).toBe(true);
+  });
+  expect(windowOpen).not.toHaveBeenCalled();
+  expect(
+    toastAdd.mock.calls.some((call) => typeof call[0]?.title === "string" && call[0].title.includes("已打开授权页面")),
+  ).toBe(false);
+});
+
+it("reports a failure toast when the browser popup fallback is blocked", async () => {
+  const remote = remoteOAuthServer();
+  const windowOpen = vi.fn(() => null);
+  vi.stubGlobal("open", windowOpen);
+  const toastAdd = vi.spyOn(toastManager, "add");
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/mcp/events") {
+        return createHoldOpenSseResponse(init?.signal);
+      }
+      if (url.pathname === "/api/xtwork/mcp" && (!init?.method || init.method === "GET")) {
+        return Response.json(buildCatalog([remote]));
+      }
+      if (url.pathname.endsWith("/oauth/start") && init?.method === "POST") {
+        const authorizing: XtworkMcpOAuthState = {
+          status: "authorizing",
+          authUrl: "https://auth.example.com/authorize?client=mcp",
+          startedAt: "2026-12-10T10:00:00.000Z",
+        };
+        return Response.json({
+          status: "redirect",
+          authUrl: "https://auth.example.com/authorize?client=mcp",
+          oauth: authorizing,
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkMcpSettings />);
+
+  await expect.element(screen.getByTestId("mcp-server-craft-remote")).toBeVisible();
+  await screen.getByTestId("mcp-oauth-authorize-craft-remote").click();
+
+  await vi.waitFor(() => {
+    expect(windowOpen).toHaveBeenCalledWith(
+      "https://auth.example.com/authorize?client=mcp",
+      "_blank",
+      "noopener,noreferrer",
+    );
+    expect(
+      toastAdd.mock.calls.some((call) => typeof call[0]?.title === "string" && call[0].title.includes("无法打开外部链接")),
+    ).toBe(true);
+  });
+  expect(
+    toastAdd.mock.calls.some((call) => typeof call[0]?.title === "string" && call[0].title.includes("已打开授权页面")),
+  ).toBe(false);
+});
+
+it("opens a loopback http oauth authUrl because it is an allowed local address", async () => {
+  const remote = remoteOAuthServer();
+  const windowOpen = vi.fn(() => ({}));
+  vi.stubGlobal("open", windowOpen);
+  const toastAdd = vi.spyOn(toastManager, "add");
+  const loopbackUrl = "http://127.0.0.1:8931/authorize?client=mcp";
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/mcp/events") {
+        return createHoldOpenSseResponse(init?.signal);
+      }
+      if (url.pathname === "/api/xtwork/mcp" && (!init?.method || init.method === "GET")) {
+        return Response.json(buildCatalog([remote]));
+      }
+      if (url.pathname.endsWith("/oauth/start") && init?.method === "POST") {
+        const authorizing: XtworkMcpOAuthState = {
+          status: "authorizing",
+          authUrl: loopbackUrl,
+          startedAt: "2026-12-10T10:00:00.000Z",
+        };
+        return Response.json({
+          status: "redirect",
+          authUrl: loopbackUrl,
+          oauth: authorizing,
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkMcpSettings />);
+
+  await expect.element(screen.getByTestId("mcp-server-craft-remote")).toBeVisible();
+  await screen.getByTestId("mcp-oauth-authorize-craft-remote").click();
+
+  await vi.waitFor(() => {
+    expect(windowOpen).toHaveBeenCalledWith(loopbackUrl, "_blank", "noopener,noreferrer");
+    expect(
+      toastAdd.mock.calls.some((call) => typeof call[0]?.title === "string" && call[0].title.includes("已打开授权页面")),
+    ).toBe(true);
+  });
+  expect(
+    toastAdd.mock.calls.some((call) => typeof call[0]?.title === "string" && call[0].title.includes("授权链接协议不受支持")),
+  ).toBe(false);
 });
 
 it("revokes an authorized server's oauth after inline confirmation", async () => {
@@ -1160,3 +1397,109 @@ it("searches servers by name, description and tool names", async () => {
   await screen.getByTestId("mcp-search-input").fill("不存在的服务器");
   await expect.element(screen.getByTestId("mcp-empty-state")).toMatchTextContent(/未找到匹配的服务器/);
 });
+
+it("sends an explicit empty description when clearing it in the edit dialog", async () => {
+  const stdio = connectedStdioServer();
+  const updates: Array<{ id: string; body: Record<string, unknown> }> = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/mcp/events") {
+        return createHoldOpenSseResponse(init?.signal);
+      }
+      if (url.pathname === "/api/xtwork/mcp" && (!init?.method || init.method === "GET")) {
+        return Response.json(buildCatalog([stdio]));
+      }
+      if (url.pathname.startsWith("/api/xtwork/mcp/servers/") && init?.method === "PUT") {
+        const id = decodeURIComponent(url.pathname.slice("/api/xtwork/mcp/servers/".length));
+        const body = parseBody(init);
+        updates.push({ id, body });
+        const description = typeof body.description === "string" ? body.description : undefined;
+        const nextConfig: XtworkMcpServerSnapshot["config"] = {
+          ...stdio.config,
+          ...(description !== undefined && description.length > 0 ? { description } : {}),
+        };
+        if (description === "") {
+          delete (nextConfig as { description?: string }).description;
+        }
+        const updated: XtworkMcpServerSnapshot = { ...stdio, config: nextConfig };
+        return Response.json({ server: updated, snapshot: buildCatalog([updated]) });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkMcpSettings />);
+
+  await expect.element(screen.getByTestId("mcp-server-fs-local")).toBeVisible();
+  await expect.element(screen.getByTestId("mcp-server-fs-local")).toMatchTextContent(/本地文件系统访问/);
+
+  await screen.getByTestId("mcp-edit-fs-local").click();
+  await expect.element(page.getByTestId("mcp-server-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("mcp-form-description")).toHaveValue("本地文件系统访问");
+
+  await page.getByTestId("mcp-form-description").fill("");
+  await page.getByTestId("mcp-form-save").click();
+
+  await vi.waitFor(() => {
+    expect(updates.length).toBe(1);
+  });
+  expect(updates[0]?.id).toBe("fs-local");
+  expect(Object.prototype.hasOwnProperty.call(updates[0]?.body ?? {}, "description")).toBe(true);
+  expect(updates[0]?.body.description).toBe("");
+});
+
+it("resyncs the catalog when the sse stream reconnects after a drop", async () => {
+  const remote = remoteOAuthServer();
+  const authorizedServer: XtworkMcpServerSnapshot = {
+    ...remote,
+    oauth: { status: "authorized", expiresAt: 1799000000000, scope: "read write" },
+    connection: {
+      status: "connected",
+      connectedAt: "2026-12-10T10:00:00.000Z",
+      negotiatedTransport: "streamable-http",
+    },
+  };
+  const catalogFetches: number[] = [];
+  let sseAttempts = 0;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/mcp/events") {
+        sseAttempts += 1;
+        if (sseAttempts === 1) {
+          return Response.json({ error: "stream unavailable" }, { status: 500 });
+        }
+        return createHoldOpenSseResponse(init?.signal);
+      }
+      if (url.pathname === "/api/xtwork/mcp" && (!init?.method || init.method === "GET")) {
+        catalogFetches.push(1);
+        const snapshot = catalogFetches.length === 1 ? buildCatalog([remote]) : buildCatalog([authorizedServer]);
+        return Response.json(snapshot);
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkMcpSettings />);
+
+  await expect.element(screen.getByTestId("mcp-server-craft-remote")).toBeVisible();
+  await expect.element(screen.getByTestId("mcp-oauth-status-craft-remote")).toMatchTextContent(/尚未授权/);
+
+  await vi.waitFor(
+    () => {
+      expect(sseAttempts).toBeGreaterThanOrEqual(2);
+      expect(catalogFetches.length).toBeGreaterThanOrEqual(2);
+    },
+    { timeout: 8000 },
+  );
+
+  await expect
+    .element(screen.getByTestId("mcp-oauth-status-craft-remote"), { timeout: 8000 })
+    .toMatchTextContent(/已授权/);
+  await expect.element(screen.getByTestId("mcp-status-craft-remote")).toMatchTextContent(/已连接/);
+}, 15000);
