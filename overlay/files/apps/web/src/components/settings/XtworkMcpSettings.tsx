@@ -257,10 +257,17 @@ function detectedEntryHasSecrets(entry: XtworkMcpLocalDetectedServer): boolean {
   }
   const transport = entry.input.transport;
   if (transport?.type === "stdio") {
-    return Object.keys(transport.env ?? {}).some((key) => isSensitiveMcpKey(key));
+    return (
+      (transport.secretEnvKeys?.length ?? 0) > 0 ||
+      Object.keys(transport.env ?? {}).some((key) => isSensitiveMcpKey(key))
+    );
   }
   if (transport?.type === "remote") {
-    return Object.keys(transport.headers ?? {}).some((key) => isSensitiveMcpKey(key));
+    return (
+      (transport.secretHeaderKeys?.length ?? 0) > 0 ||
+      (transport.secretParamKeys?.length ?? 0) > 0 ||
+      Object.keys(transport.headers ?? {}).some((key) => isSensitiveMcpKey(key))
+    );
   }
   return false;
 }
