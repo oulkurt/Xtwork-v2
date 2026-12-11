@@ -944,10 +944,10 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
         }
 
         const headerTemplateValues: Record<string, string> = {
-          ...secretParams,
-          ...inlineUrlSecrets,
           ...secretHeaders,
           ...config.transport.headers,
+          ...secretParams,
+          ...inlineUrlSecrets,
         };
         const expandedHeaders: Record<string, string> = {};
         for (const [key, value] of Object.entries(secretHeaders)) {

@@ -1919,6 +1919,23 @@ describe("mcpService legacy migration failure safety", () => {
         }),
       );
       expect(stdioCalls[stdioCalls.length - 1]?.args).toEqual(["--token=known-value.acme.suffix"]);
+
+      await runFx(
+        service.createServer({
+          name: "Url Param Precedence",
+          transport: {
+            type: "remote",
+            url: "http://127.0.0.1:9/mcp?api_key=url-cred",
+            headers: {
+              api_key: "hdr-cred",
+              Authorization: "Bearer ${api_key}",
+            },
+          },
+        }),
+      );
+      expect(remoteCalls[remoteCalls.length - 1]?.headers).toMatchObject({
+        Authorization: "Bearer url-cred",
+      });
     }, { stateDir, secrets: gatedSecrets });
   });
 });
