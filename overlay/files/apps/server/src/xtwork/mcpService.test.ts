@@ -1024,3 +1024,269 @@ describe("mcpService lifecycle hardening", () => {
     );
   });
 });
+
+describe("mcpService round 2 oauth and secret wiring", () => {
+  function oauthFetch(state: {
+    refreshCalls: number;
+    mode: "ok" | "invalid_grant";
+  }): typeof fetch {
+    return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/token") && init?.method === "POST") {
+        state.refreshCalls += 1;
+        if (state.mode === "invalid_grant") {
+          return new Response(JSON.stringify({ error: "invalid_grant", error_description: "revoked" }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            access_token: `fresh-${state.refreshCalls}`,
+            refresh_token: `refresh-${state.refreshCalls}`,
+            token_type: "Bearer",
+            expires_in: 3600,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+  }
+
+  async function seedExpiringBundle(secrets: SecretStore, serverId: string, serverUrl: string): Promise<void> {
+    const nowSec = Math.floor(Date.now() / 1_000);
+    await secrets.set(
+      `oauth:${serverId}`,
+      JSON.stringify({
+        accessToken: "expired-access",
+        refreshToken: "refresh-seed",
+        expiresAt: nowSec + 30,
+        clientId: "client-1",
+        tokenEndpoint: "http://127.0.0.1:9/token",
+        resourceUrl: canonicalResourceUrl(serverUrl),
+        boundServerUrl: serverUrl,
+      }),
+    );
+  }
+
+  it("refreshes expiring tokens before connect and inside the dynamic token lookup", async () => {
+    const oauthState = { refreshCalls: 0, mode: "ok" as const };
+    await runService(async ({ service, secrets, remoteCalls }) => {
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp", requiresOAuth: true },
+        }),
+      );
+      await seedExpiringBundle(secrets, "echo-server", "http://127.0.0.1:9/mcp");
+      await runFx(service.reconnectServer("echo-server"));
+      expect(oauthState.refreshCalls).toBe(1);
+      const call = remoteCalls[remoteCalls.length - 1];
+      expect(call?.accessToken).toBe("fresh-1");
+      expect(typeof call?.getAccessToken).toBe("function");
+      expect(typeof call?.getSecretValues).toBe("function");
+      const token = await (call?.getAccessToken as () => Promise<string | undefined>)();
+      expect(token).toBe("fresh-1");
+      expect(oauthState.refreshCalls).toBe(1);
+      const scrubbed = (call?.getSecretValues as () => readonly string[])();
+      expect(scrubbed).toContain("fresh-1");
+    }, { fetchFn: oauthFetch(oauthState) });
+  });
+
+  it("onAuthRejected returns true when the refresh yields a new token", async () => {
+    const oauthState = { refreshCalls: 0, mode: "ok" as "ok" | "invalid_grant" };
+    await runService(async ({ service, secrets, remoteCalls }) => {
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp", requiresOAuth: true },
+        }),
+      );
+      await seedExpiringBundle(secrets, "echo-server", "http://127.0.0.1:9/mcp");
+      await runFx(service.reconnectServer("echo-server"));
+      const call = remoteCalls[remoteCalls.length - 1];
+      const challenge = new McpAuthChallengeError("rejected");
+      const recovered = await (call?.onAuthRejected as (
+        token: string | undefined,
+        challenge: McpAuthChallengeError,
+      ) => Promise<boolean>)("fresh-1", challenge);
+      expect(recovered).toBe(true);
+      expect(oauthState.refreshCalls).toBe(2);
+    }, { fetchFn: oauthFetch(oauthState) });
+  });
+
+  it("onAuthRejected returns false and marks needs_auth when the refresh is rejected", async () => {
+    const oauthState = { refreshCalls: 0, mode: "ok" as "ok" | "invalid_grant" };
+    await runService(async ({ service, secrets, remoteCalls }) => {
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp", requiresOAuth: true },
+        }),
+      );
+      await seedExpiringBundle(secrets, "echo-server", "http://127.0.0.1:9/mcp");
+      await runFx(service.reconnectServer("echo-server"));
+      oauthState.mode = "invalid_grant";
+      const call = remoteCalls[remoteCalls.length - 1];
+      const challenge = new McpAuthChallengeError("rejected");
+      const recovered = await (call?.onAuthRejected as (
+        token: string | undefined,
+        challenge: McpAuthChallengeError,
+      ) => Promise<boolean>)("fresh-1", challenge);
+      expect(recovered).toBe(false);
+      const snapshot = await runFx(service.getSnapshot());
+      expect(snapshot.servers[0]?.connection.status).toBe("needs_auth");
+    }, { fetchFn: oauthFetch(oauthState) });
+  });
+
+  it("bounds the connect-time refresh by the startup timeout", async () => {
+    const hangingFetch = (async () => new Promise<Response>(() => undefined)) as typeof fetch;
+    await runService(async ({ service, secrets, remoteCalls }) => {
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          startupTimeoutSec: 1,
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp", requiresOAuth: true },
+        }),
+      );
+      await seedExpiringBundle(secrets, "echo-server", "http://127.0.0.1:9/mcp");
+      await runFx(service.reconnectServer("echo-server"));
+      expect(remoteCalls.length).toBeGreaterThan(0);
+    }, { fetchFn: hangingFetch });
+  }, 15_000);
+
+  it("revokes oauth credentials when a url secret param value rotates", async () => {
+    await runService(async ({ service, secrets }) => {
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp?api_key=secret-one", requiresOAuth: true },
+        }),
+      );
+      await secrets.set(
+        "oauth:echo-server",
+        JSON.stringify({ accessToken: "dummytoken", resourceUrl: "http://127.0.0.1:9/mcp" }),
+      );
+      await runFx(
+        service.updateServer("echo-server", {
+          transport: {
+            type: "remote",
+            url: "http://127.0.0.1:9/mcp?api_key=secret-two",
+            requiresOAuth: true,
+          },
+        }),
+      );
+      expect(await secrets.get("oauth:echo-server")).toBeUndefined();
+    });
+  });
+
+  it("keeps oauth credentials when the url secret param value is unchanged", async () => {
+    await runService(async ({ service, secrets }) => {
+      await runFx(
+        service.createServer({
+          name: "Echo Server",
+          transport: { type: "remote", url: "http://127.0.0.1:9/mcp?api_key=secret-one", requiresOAuth: true },
+        }),
+      );
+      await secrets.set(
+        "oauth:echo-server",
+        JSON.stringify({ accessToken: "dummytoken", resourceUrl: "http://127.0.0.1:9/mcp" }),
+      );
+      await runFx(
+        service.updateServer("echo-server", {
+          transport: {
+            type: "remote",
+            url: "http://127.0.0.1:9/mcp?api_key=${api_key}",
+            requiresOAuth: true,
+          },
+        }),
+      );
+      expect(await secrets.get("oauth:echo-server")).toBeDefined();
+    });
+  });
+
+  it("expands templates inside secret env values and secret headers at connect time", async () => {
+    await runService(async ({ service, stdioCalls, remoteCalls }) => {
+      await runFx(
+        service.createServer({
+          name: "Stdio Expand",
+          transport: {
+            type: "stdio",
+            command: "node",
+            args: [],
+            env: {
+              PLAIN_BASE: "base-value",
+              MCP_API_KEY: "${PLAIN_BASE}-suffix",
+            },
+          },
+        }),
+      );
+      const stdioEnv = stdioCalls[stdioCalls.length - 1]?.env as Record<string, string>;
+      expect(stdioEnv.MCP_API_KEY).toBe("base-value-suffix");
+
+      await runFx(
+        service.createServer({
+          name: "Remote Expand",
+          transport: {
+            type: "remote",
+            url: "http://127.0.0.1:9/mcp",
+            headers: {
+              X_Secret_One: "base-value",
+              X_Secret_Two: "${X_Secret_One}-suffix",
+            },
+          },
+        }),
+      );
+      const remoteHeaders = remoteCalls[remoteCalls.length - 1]?.headers as Record<string, string>;
+      expect(remoteHeaders.X_Secret_One).toBe("base-value");
+      expect(remoteHeaders.X_Secret_Two).toBe("base-value-suffix");
+      expect(typeof remoteCalls[remoteCalls.length - 1]?.getSecretValues).toBe("function");
+    });
+  });
+});
+
+describe("mcpService legacy migration failure safety", () => {
+  it("never destroys the original on-disk config when the secret store rejects migration writes", async () => {
+    const stateDir = createTempDir();
+    const legacyUrl = "http://127.0.0.1:9/mcp?api_key=supersecret123";
+    writeFileSync(
+      join(stateDir, "mcp-servers.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "legacy-server",
+            name: "Legacy Server",
+            transport: { type: "remote", url: legacyUrl },
+            enabled: true,
+            disabledTools: [],
+          },
+        ],
+      }, null, 2),
+    );
+    const base = memorySecrets();
+    const failingSecrets: SecretStore = {
+      get: (ref) => base.get(ref),
+      set: async (ref, value) => {
+        if (ref.startsWith("param:")) {
+          throw new Error("secret store unavailable");
+        }
+        return base.set(ref, value);
+      },
+      delete: (ref) => base.delete(ref),
+    };
+    await runService(async ({ service }) => {
+      await runFx(service.createServer(stdioInput({ name: "Unrelated Server" })));
+      const raw = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      expect(raw).toContain("supersecret123");
+      expect(raw).not.toContain("%24%7Bapi_key%7D");
+      expect(raw).not.toContain("${api_key}");
+      const persisted = JSON.parse(raw) as { servers: Array<{ id: string; transport: { url?: string } }> };
+      const legacy = persisted.servers.find((entry) => entry.id === "legacy-server");
+      expect(legacy?.transport.url).toBe(legacyUrl);
+      const unrelated = persisted.servers.find((entry) => entry.id === "unrelated-server");
+      expect(unrelated).toBeDefined();
+    }, { stateDir, secrets: failingSecrets });
+  });
+});

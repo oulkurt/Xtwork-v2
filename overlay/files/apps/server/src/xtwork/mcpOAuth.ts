@@ -24,6 +24,7 @@ export type McpOAuthTokenBundle = {
   readonly tokenEndpoint?: string | undefined;
   readonly registrationEndpoint?: string | undefined;
   readonly resourceUrl?: string | undefined;
+  readonly boundServerUrl?: string | undefined;
   readonly lastError?: string | undefined;
 };
 
@@ -45,6 +46,7 @@ type PendingFlow = {
   readonly serverId: string;
   readonly serverUrl: string;
   readonly resourceUrl: string;
+  readonly boundServerUrl: string;
   readonly authorizationServerUrl: string;
   readonly tokenEndpoint: string;
   readonly registrationEndpoint?: string | undefined;
@@ -183,25 +185,21 @@ async function fetchJson(
   init?: RequestInit,
   timeoutMs = DISCOVERY_TIMEOUT_MS,
 ): Promise<{ readonly status: number; readonly json: unknown }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`Request to ${url} timed out.`)), timeoutMs);
+  const mergedInit: RequestInit = {
+    ...(init ?? {}),
+    headers: {
+      accept: "application/json",
+      ...(init?.headers as Record<string, string> | undefined),
+    },
+  };
+  const result = await fetchOAuthWithDeadline(fetcher, url, mergedInit, timeoutMs);
+  if (result.status < 200 || result.status >= 300) {
+    return { status: result.status, json: undefined };
+  }
   try {
-    const response = await fetcher(url, {
-      ...(init ?? {}),
-      signal: controller.signal,
-      headers: {
-        accept: "application/json",
-        ...(init?.headers as Record<string, string> | undefined),
-      },
-    });
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      return { status: response.status, json: undefined };
-    }
-    const json: unknown = await response.json();
-    return { status: response.status, json };
-  } finally {
-    clearTimeout(timer);
+    return { status: result.status, json: JSON.parse(result.bodyText) };
+  } catch {
+    return { status: result.status, json: undefined };
   }
 }
 
@@ -250,6 +248,36 @@ export function canonicalResourceUrl(serverUrl: string): string {
   }
 }
 
+export function canonicalServerBindingUrl(serverUrl: string): string {
+  try {
+    const url = new URL(serverUrl);
+    url.hash = "";
+    let pathname = url.pathname.replace(/\/+$/u, "");
+    if (pathname.length === 0) pathname = "/";
+    url.pathname = pathname;
+    const params = new URLSearchParams(url.search);
+    const entries = [...params.entries()].sort(([leftKey, leftValue], [rightKey, rightValue]) =>
+      leftKey === rightKey
+        ? leftValue < rightValue
+          ? -1
+          : leftValue > rightValue
+            ? 1
+            : 0
+        : leftKey < rightKey
+          ? -1
+          : 1,
+    );
+    const sorted = new URLSearchParams();
+    for (const [key, value] of entries) {
+      sorted.append(key, value);
+    }
+    const query = sorted.toString();
+    return `${url.origin}${pathname}${query.length > 0 ? `?${query}` : ""}`;
+  } catch {
+    return serverUrl;
+  }
+}
+
 function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase().replace(/^\[|\]$/gu, "");
   return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
@@ -269,6 +297,81 @@ function assertSecureOAuthEndpoint(rawUrl: string, label: string): string {
   );
 }
 
+const OAUTH_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_OAUTH_REDIRECT_HOPS = 5;
+
+type OAuthFetchResult = {
+  readonly status: number;
+  readonly headers: Headers;
+  readonly bodyText: string;
+};
+
+async function fetchOAuthWithDeadline(
+  fetcher: typeof fetch,
+  rawUrl: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+): Promise<OAuthFetchResult> {
+  const initialMethod = (init?.method ?? "GET").toUpperCase();
+  assertSecureOAuthEndpoint(rawUrl, "endpoint");
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`Request to ${rawUrl} timed out.`)),
+    timeoutMs,
+  );
+  try {
+    let currentUrl = rawUrl;
+    let method = initialMethod;
+    let body = init?.body;
+    for (let hop = 0; hop <= MAX_OAUTH_REDIRECT_HOPS; hop += 1) {
+      const attemptInit: RequestInit = {
+        ...(init ?? {}),
+        method,
+        signal: controller.signal,
+        redirect: "manual",
+      };
+      if (method === "GET" || method === "HEAD" || body === undefined) {
+        delete attemptInit.body;
+      } else {
+        attemptInit.body = body;
+      }
+      const response = await fetcher(currentUrl, attemptInit);
+      if (!OAUTH_REDIRECT_STATUSES.has(response.status)) {
+        const bodyText = await response.text();
+        return { status: response.status, headers: response.headers, bodyText };
+      }
+      const location = response.headers.get("location");
+      await response.body?.cancel().catch(() => undefined);
+      if (initialMethod !== "GET" && initialMethod !== "HEAD") {
+        throw new Error(
+          `The OAuth endpoint "${currentUrl}" answered with a redirect (HTTP ${response.status}); refusing to follow redirects for credentialed requests.`,
+        );
+      }
+      if (location === null || location.length === 0) {
+        throw new Error(`The OAuth endpoint "${currentUrl}" answered HTTP ${response.status} without a location header.`);
+      }
+      if (hop === MAX_OAUTH_REDIRECT_HOPS) {
+        throw new Error(`The OAuth endpoint "${rawUrl}" redirected more than ${MAX_OAUTH_REDIRECT_HOPS} times.`);
+      }
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, currentUrl).toString();
+      } catch {
+        throw new Error(`The OAuth redirect location "${location}" is not a valid url.`);
+      }
+      assertSecureOAuthEndpoint(nextUrl, "redirect target");
+      if (response.status !== 307 && response.status !== 308) {
+        method = "GET";
+        body = undefined;
+      }
+      currentUrl = nextUrl;
+    }
+    throw new Error(`The OAuth endpoint "${rawUrl}" redirect handling failed unexpectedly.`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function pendingServerKey(serverUrl: string): string {
   return `${PENDING_SERVER_KEY_PREFIX}${serverUrl}`;
 }
@@ -280,11 +383,15 @@ export function isPendingServerKey(serverId: string): boolean {
 export interface McpOAuthManagerOptions {
   readonly secrets: SecretStore;
   readonly fetchFn?: typeof fetch;
+  readonly discoveryTimeoutMs?: number | undefined;
+  readonly tokenExchangeTimeoutMs?: number | undefined;
 }
 
 export class McpOAuthManager {
   private readonly secrets: SecretStore;
   private readonly fetchFn: typeof fetch;
+  private readonly discoveryTimeoutMs: number;
+  private readonly tokenExchangeTimeoutMs: number;
   private readonly pendingFlows = new Map<string, PendingFlow>();
   private readonly oauthListeners = new Set<(serverId: string, state: XtworkMcpOAuthState) => void>();
   private readonly epochByServer = new Map<string, number>();
@@ -293,6 +400,8 @@ export class McpOAuthManager {
   constructor(options: McpOAuthManagerOptions) {
     this.secrets = options.secrets;
     this.fetchFn = options.fetchFn ?? fetch;
+    this.discoveryTimeoutMs = options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS;
+    this.tokenExchangeTimeoutMs = options.tokenExchangeTimeoutMs ?? TOKEN_EXCHANGE_TIMEOUT_MS;
   }
 
   private currentEpoch(serverId: string): number {
@@ -356,6 +465,7 @@ export class McpOAuthManager {
         tokenEndpoint?: string;
         registrationEndpoint?: string;
         resourceUrl?: string;
+        boundServerUrl?: string;
         lastError?: string;
       } = {};
       if (typeof parsed.accessToken === "string") out.accessToken = parsed.accessToken;
@@ -374,6 +484,7 @@ export class McpOAuthManager {
         out.registrationEndpoint = parsed.registrationEndpoint;
       }
       if (typeof parsed.resourceUrl === "string") out.resourceUrl = parsed.resourceUrl;
+      if (typeof parsed.boundServerUrl === "string") out.boundServerUrl = parsed.boundServerUrl;
       if (typeof parsed.lastError === "string") out.lastError = parsed.lastError;
       return out;
     } catch {
@@ -431,8 +542,11 @@ export class McpOAuthManager {
     };
   }
 
-  private bundleMatchesResource(bundle: McpOAuthTokenBundle, expectedServerUrl: string | undefined): boolean {
+  private matchesServerBinding(bundle: McpOAuthTokenBundle, expectedServerUrl: string | undefined): boolean {
     if (expectedServerUrl === undefined) return true;
+    if (bundle.boundServerUrl !== undefined) {
+      return bundle.boundServerUrl === canonicalServerBindingUrl(expectedServerUrl);
+    }
     if (bundle.resourceUrl === undefined) return false;
     return canonicalResourceUrl(bundle.resourceUrl) === canonicalResourceUrl(expectedServerUrl);
   }
@@ -440,7 +554,7 @@ export class McpOAuthManager {
   async getAccessToken(serverId: string, expectedServerUrl?: string): Promise<string | undefined> {
     const bundle = await this.readBundle(serverId);
     if (bundle === undefined) return undefined;
-    if (!this.bundleMatchesResource(bundle, expectedServerUrl)) return undefined;
+    if (!this.matchesServerBinding(bundle, expectedServerUrl)) return undefined;
     return bundle.accessToken;
   }
 
@@ -448,24 +562,15 @@ export class McpOAuthManager {
     serverUrl: string,
     resourceMetadataUrl?: string,
   ): Promise<ProtectedResourceMetadata | undefined> {
-    const fetcher = this.fetchFn;
     const load = async (url: string) => {
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), DISCOVERY_TIMEOUT_MS);
-        try {
-          const response = await fetcher(url, {
-            headers: { accept: "application/json" },
-            signal: controller.signal,
-          });
-          if (!response.ok) {
-            await response.body?.cancel().catch(() => undefined);
-            return { status: response.status, json: undefined };
-          }
-          return { status: response.status, json: await response.json() };
-        } finally {
-          clearTimeout(timer);
-        }
+        assertSecureOAuthEndpoint(url, "protected resource metadata url");
+      } catch {
+        return { status: 0, json: undefined };
+      }
+      try {
+        const result = await fetchJson(this.fetchFn, url, undefined, this.discoveryTimeoutMs);
+        return result;
       } catch {
         return { status: 0, json: undefined };
       }
@@ -510,7 +615,7 @@ export class McpOAuthManager {
     ];
     for (const candidate of candidates) {
       try {
-        const result = await fetchJson(this.fetchFn, candidate, undefined, DISCOVERY_TIMEOUT_MS);
+        const result = await fetchJson(this.fetchFn, candidate, undefined, this.discoveryTimeoutMs);
         if (result.status === 200 && result.json !== undefined) {
           const metadata = parseAuthorizationServerMetadata(result.json);
           if (metadata !== undefined) return metadata;
@@ -528,12 +633,12 @@ export class McpOAuthManager {
     if (registrationEndpoint === undefined) {
       return { error: MCP_OAUTH_DCR_UNSUPPORTED_MESSAGE };
     }
-    let response: Response;
+    let result: OAuthFetchResult;
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), DISCOVERY_TIMEOUT_MS);
-      try {
-        response = await this.fetchFn(registrationEndpoint, {
+      result = await fetchOAuthWithDeadline(
+        this.fetchFn,
+        registrationEndpoint,
+        {
           method: "POST",
           headers: { "content-type": "application/json", accept: "application/json" },
           body: JSON.stringify({
@@ -543,24 +648,21 @@ export class McpOAuthManager {
             response_types: ["code"],
             token_endpoint_auth_method: "none",
           }),
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timer);
-      }
+        },
+        this.discoveryTimeoutMs,
+      );
     } catch (error) {
       return { error: `OAuth client registration failed: ${errorMessage(error)}` };
     }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      if (response.status === 400 || response.status === 404 || response.status === 405) {
+    if (result.status < 200 || result.status >= 300) {
+      if (result.status === 400 || result.status === 404 || result.status === 405) {
         return { error: MCP_OAUTH_DCR_UNSUPPORTED_MESSAGE };
       }
-      return { error: `OAuth client registration failed with HTTP ${response.status}.` };
+      return { error: `OAuth client registration failed with HTTP ${result.status}.` };
     }
     let json: unknown;
     try {
-      json = await response.json();
+      json = JSON.parse(result.bodyText);
     } catch {
       return { error: "OAuth client registration returned invalid JSON." };
     }
@@ -615,7 +717,8 @@ export class McpOAuthManager {
       serverUrl,
       hints?.resourceMetadataUrl,
     );
-    const resourceUrl = canonicalResourceUrl(resourceMetadata?.resource ?? serverUrl);
+    const resourceUrl = resourceMetadata?.resource ?? canonicalResourceUrl(serverUrl);
+    const boundServerUrl = canonicalServerBindingUrl(serverUrl);
     let authorizationServerCandidates: readonly string[];
     try {
       authorizationServerCandidates =
@@ -676,6 +779,7 @@ export class McpOAuthManager {
           ? { registrationEndpoint: metadata.registrationEndpoint }
           : {}),
         resourceUrl,
+        boundServerUrl,
       });
     } else {
       await this.writeBundle(serverId, {
@@ -683,6 +787,7 @@ export class McpOAuthManager {
         authorizationServerUrl,
         tokenEndpoint: metadata.tokenEndpoint,
         resourceUrl,
+        boundServerUrl,
       });
     }
 
@@ -699,6 +804,7 @@ export class McpOAuthManager {
       serverId,
       serverUrl,
       resourceUrl,
+      boundServerUrl,
       authorizationServerUrl: metadata.authorizationEndpoint,
       tokenEndpoint: metadata.tokenEndpoint,
       ...(metadata.registrationEndpoint !== undefined
@@ -789,44 +895,42 @@ export class McpOAuthManager {
       return { ok: false, serverId: flow.serverId, oauth, error: message };
     };
 
-    let response: Response;
+    let exchangeResult: OAuthFetchResult;
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), TOKEN_EXCHANGE_TIMEOUT_MS);
-      try {
-        response = await this.fetchFn(flow.tokenEndpoint, {
+      exchangeResult = await fetchOAuthWithDeadline(
+        this.fetchFn,
+        flow.tokenEndpoint,
+        {
           method: "POST",
           headers: {
             "content-type": "application/x-www-form-urlencoded",
             accept: "application/json",
           },
           body: body.toString(),
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timer);
-      }
+        },
+        this.tokenExchangeTimeoutMs,
+      );
     } catch (error) {
       return failExchange(`Token exchange failed: ${errorMessage(error)}`);
     }
 
-    if (!response.ok) {
+    if (exchangeResult.status < 200 || exchangeResult.status >= 300) {
       let detail = "";
       try {
-        const payload: unknown = await response.json();
-        if (isRecord(payload) && typeof payload.error_description === "string") {
-          detail = ` (${payload.error_description})`;
-        } else if (isRecord(payload) && typeof payload.error === "string") {
-          detail = ` (${payload.error})`;
+        const parsedError: unknown = JSON.parse(exchangeResult.bodyText);
+        if (isRecord(parsedError) && typeof parsedError.error_description === "string") {
+          detail = ` (${parsedError.error_description})`;
+        } else if (isRecord(parsedError) && typeof parsedError.error === "string") {
+          detail = ` (${parsedError.error})`;
         }
       } catch {
       }
-      return failExchange(`Token exchange failed with HTTP ${response.status}${detail}`);
+      return failExchange(`Token exchange failed with HTTP ${exchangeResult.status}${detail}`);
     }
 
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = JSON.parse(exchangeResult.bodyText);
     } catch {
       const message = "Token exchange returned invalid JSON.";
       return { ok: false, serverId: flow.serverId, error: message };
@@ -844,7 +948,7 @@ export class McpOAuthManager {
       };
     }
 
-    const accessToken = payload.access_token;
+    const accessToken: string = payload.access_token;
     const nowSec = Math.floor(Date.now() / 1_000);
     const expiresIn = typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in)
       ? Math.max(0, Math.floor(payload.expires_in))
@@ -857,6 +961,7 @@ export class McpOAuthManager {
       typeof payload.scope === "string" && payload.scope.length > 0
         ? payload.scope
         : flow.scope;
+    this.bumpEpoch(flow.serverId);
     await this.writeBundle(flow.serverId, {
       accessToken,
       refreshToken,
@@ -868,6 +973,7 @@ export class McpOAuthManager {
       tokenEndpoint: flow.tokenEndpoint,
       registrationEndpoint: flow.registrationEndpoint,
       resourceUrl: flow.resourceUrl,
+      boundServerUrl: flow.boundServerUrl,
       lastError: undefined,
     });
 
@@ -896,9 +1002,12 @@ export class McpOAuthManager {
     serverId: string,
     expectedServerUrl: string | undefined,
   ): Promise<McpOAuthRefreshOutcome> {
+    const startEpoch = this.currentEpoch(serverId);
+    const isFenced = (): boolean => this.currentEpoch(serverId) !== startEpoch;
     const bundle = await this.readBundle(serverId);
     if (bundle === undefined) return "no_token";
-    if (!this.bundleMatchesResource(bundle, expectedServerUrl)) return "no_token";
+    if (!this.matchesServerBinding(bundle, expectedServerUrl)) return "no_token";
+    if (isFenced()) return "no_token";
     const nowSec = Math.floor(Date.now() / 1_000);
     const hasUsableAccessToken =
       bundle.accessToken !== undefined &&
@@ -910,9 +1019,6 @@ export class McpOAuthManager {
       if (bundle.accessToken === undefined) return "no_token";
       return bundle.expiresAt !== undefined && bundle.expiresAt <= nowSec ? "needs_reauth" : "valid";
     }
-
-    const startEpoch = this.currentEpoch(serverId);
-    const isFenced = (): boolean => this.currentEpoch(serverId) !== startEpoch;
 
     const body = new URLSearchParams({
       grant_type: "refresh_token",
@@ -926,38 +1032,35 @@ export class McpOAuthManager {
       body.set("resource", bundle.resourceUrl);
     }
 
-    let response: Response;
+    let refreshResult: OAuthFetchResult;
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), TOKEN_EXCHANGE_TIMEOUT_MS);
-      try {
-        response = await this.fetchFn(bundle.tokenEndpoint, {
+      refreshResult = await fetchOAuthWithDeadline(
+        this.fetchFn,
+        bundle.tokenEndpoint,
+        {
           method: "POST",
           headers: {
             "content-type": "application/x-www-form-urlencoded",
             accept: "application/json",
           },
           body: body.toString(),
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timer);
-      }
+        },
+        this.tokenExchangeTimeoutMs,
+      );
     } catch {
       return bundle.accessToken !== undefined ? "valid" : "no_token";
     }
 
-    if (!response.ok) {
+    if (refreshResult.status < 200 || refreshResult.status >= 300) {
       let oauthError: string | undefined;
       try {
-        const payload: unknown = await response.json();
-        if (isRecord(payload) && typeof payload.error === "string") {
-          oauthError = payload.error;
+        const parsedError: unknown = JSON.parse(refreshResult.bodyText);
+        if (isRecord(parsedError) && typeof parsedError.error === "string") {
+          oauthError = parsedError.error;
         }
       } catch {
       }
-      await response.body?.cancel().catch(() => undefined);
-      if (response.status === 400 || response.status === 401 || oauthError === "invalid_grant") {
+      if (refreshResult.status === 400 || refreshResult.status === 401 || oauthError === "invalid_grant") {
         if (!isFenced()) {
           await this.writeBundle(serverId, {
             ...bundle,
@@ -974,7 +1077,7 @@ export class McpOAuthManager {
 
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = JSON.parse(refreshResult.bodyText);
     } catch {
       return bundle.accessToken !== undefined ? "valid" : "no_token";
     }
@@ -1003,14 +1106,18 @@ export class McpOAuthManager {
   }
 
   async invalidateAccessToken(serverId: string, rejectedToken?: string): Promise<boolean> {
+    const startEpoch = this.currentEpoch(serverId);
+    const isFenced = (): boolean => this.currentEpoch(serverId) !== startEpoch;
     const bundle = await this.readBundle(serverId);
     if (bundle === undefined || bundle.accessToken === undefined) return false;
     if (rejectedToken !== undefined && bundle.accessToken !== rejectedToken) return false;
+    if (isFenced()) return false;
     await this.writeBundle(serverId, {
       ...bundle,
       accessToken: undefined,
       lastError: "The MCP server rejected the OAuth access token; attempting to refresh.",
     });
+    if (isFenced()) return false;
     this.emit(serverId, await this.getOAuthState(serverId));
     return true;
   }

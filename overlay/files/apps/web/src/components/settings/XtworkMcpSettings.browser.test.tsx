@@ -1503,3 +1503,78 @@ it("resyncs the catalog when the sse stream reconnects after a drop", async () =
     .toMatchTextContent(/已授权/);
   await expect.element(screen.getByTestId("mcp-status-craft-remote")).toMatchTextContent(/已连接/);
 }, 15000);
+
+it("does not regress to a stale catalog when a slow reconnect fetch resolves after a newer sse event", async () => {
+  const remote = remoteOAuthServer();
+  const authorizedServer: XtworkMcpServerSnapshot = {
+    ...remote,
+    oauth: { status: "authorized", expiresAt: 1799000000000, scope: "read write" },
+    connection: {
+      status: "connected",
+      connectedAt: "2026-12-10T10:00:00.000Z",
+      negotiatedTransport: "streamable-http",
+    },
+  };
+  const encoder = new TextEncoder();
+  const sseControllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const gatedGetResolvers: Array<(response: Response) => void> = [];
+  let catalogGets = 0;
+  let sseAttempts = 0;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/mcp/events") {
+        sseAttempts += 1;
+        return createHoldOpenSseResponse(init?.signal, (controller) => {
+          sseControllers.push(controller);
+        });
+      }
+      if (url.pathname === "/api/xtwork/mcp" && (!init?.method || init.method === "GET")) {
+        catalogGets += 1;
+        if (catalogGets === 1) {
+          return Response.json(buildCatalog([remote]));
+        }
+        return new Promise<Response>((resolve) => {
+          gatedGetResolvers.push(resolve);
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkMcpSettings />);
+
+  await expect.element(screen.getByTestId("mcp-server-craft-remote")).toBeVisible();
+  await expect.element(screen.getByTestId("mcp-oauth-status-craft-remote")).toMatchTextContent(/尚未授权/);
+
+  const firstStream = sseControllers[0];
+  expect(firstStream).toBeDefined();
+  firstStream?.close();
+
+  await vi.waitFor(
+    () => {
+      expect(sseAttempts).toBeGreaterThanOrEqual(2);
+      expect(catalogGets).toBeGreaterThanOrEqual(2);
+    },
+    { timeout: 10000 },
+  );
+
+  const reconnectStream = sseControllers[sseControllers.length - 1];
+  expect(reconnectStream).toBeDefined();
+  reconnectStream?.enqueue(encoder.encode(serverUpdatedEvent(authorizedServer)));
+
+  await expect
+    .element(screen.getByTestId("mcp-oauth-status-craft-remote"), { timeout: 8000 })
+    .toMatchTextContent(/已授权/);
+
+  const staleResolver = gatedGetResolvers[gatedGetResolvers.length - 1];
+  expect(staleResolver).toBeDefined();
+  staleResolver?.(Response.json(buildCatalog([remote])));
+
+  await expect
+    .element(screen.getByTestId("mcp-oauth-status-craft-remote"), { timeout: 8000 })
+    .toMatchTextContent(/已授权/);
+  await expect.element(screen.getByTestId("mcp-status-craft-remote")).toMatchTextContent(/已连接/);
+}, 20000);

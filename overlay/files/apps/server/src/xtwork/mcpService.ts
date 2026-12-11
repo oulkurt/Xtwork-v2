@@ -40,8 +40,8 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type * as Scope from "effect/Scope";
 import * as ServerConfig from "../config.ts";
-import { McpAuthChallengeError, McpTransportError, connectRemoteMcpServer, connectStdioMcpServer, type McpClientConnection, type XtworkMcpDiscoveredTool, type XtworkMcpToolCallResult } from "./mcpTransports.ts";
-import { McpOAuthManager, pendingServerKey, type McpOAuthCallbackResult, type McpOAuthStartResult } from "./mcpOAuth.ts";
+import { McpAuthChallengeError, McpTransportError, connectRemoteMcpServer, connectStdioMcpServer, withMcpTimeout, type McpClientConnection, type XtworkMcpDiscoveredTool, type XtworkMcpToolCallResult } from "./mcpTransports.ts";
+import { McpOAuthManager, canonicalServerBindingUrl, pendingServerKey, type McpOAuthCallbackResult, type McpOAuthRefreshOutcome, type McpOAuthStartResult } from "./mcpOAuth.ts";
 import { createSecretStore, type SecretStore } from "./secretStore.ts";
 
 export const MCP_SERVERS_SECRET_NAMESPACE = "app.xtwork.mcp-servers";
@@ -233,6 +233,33 @@ const urlStillReferencesKey = (url: string, key: string): boolean => {
   return encodedForms.some((form) => lowered.includes(form));
 };
 
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+const replaceTemplateFormsCaseInsensitive = (url: string, key: string, replacement: string): string => {
+  const forms = [
+    `%24%7B${key}%7D`,
+    `%7B%7B${key}%7D%7D`,
+    `\${${key}}`,
+    `{{${key}}}`,
+  ];
+  let out = url;
+  for (const form of forms) {
+    out = out.replace(new RegExp(escapeRegExp(form), "giu"), replacement);
+  }
+  return out;
+};
+
+const revertExtractedUrlSecrets = (
+  url: string,
+  extractedSecrets: Readonly<Record<string, string>>,
+): string => {
+  let out = url;
+  for (const [key, value] of Object.entries(extractedSecrets)) {
+    out = replaceTemplateFormsCaseInsensitive(out, key, encodeURIComponent(value));
+  }
+  return out;
+};
+
 const sameStringSet = (left: readonly string[], right: readonly string[]): boolean => {
   if (left.length !== right.length) return false;
   const seen = new Set(left);
@@ -410,9 +437,15 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
   let persistChain: Promise<void> = Promise.resolve();
   const persistConfigs = async (): Promise<void> => {
     const write = persistChain.then(async () => {
-      const store: XtworkMcpPersistedStore = {
+      const store = {
         version: 1,
-        servers: [...configs.values()].map((config) => redactMcpServerConfig(config) as XtworkMcpServerConfig),
+        servers: [...configs.values()].map((config) => {
+          const pendingOriginal = migrationPendingOriginals.get(config.id);
+          if (pendingOriginal !== undefined) {
+            return JSON.parse(JSON.stringify(pendingOriginal)) as Record<string, unknown>;
+          }
+          return redactMcpServerConfig(config) as unknown as Record<string, unknown>;
+        }),
       };
       await mkdir(dirname(configPath), { recursive: true });
       const tempPath = `${configPath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
@@ -428,6 +461,8 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
     await write;
   };
 
+  const migrationPendingOriginals = new Map<string, Record<string, unknown>>();
+
   const loadConfigs = async (): Promise<void> => {
     let raw: string;
     try {
@@ -441,25 +476,62 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
     } catch {
       return;
     }
+    if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as { servers?: unknown }).servers)) {
+      return;
+    }
+    const rawEntries = (parsed as { servers: unknown[] }).servers;
     const store = normalizePersistedMcpStore(parsed);
+    const rawEntryById = new Map<string, Record<string, unknown>>();
+    {
+      const usedIds = new Set<string>();
+      for (const entry of rawEntries) {
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+        const record = entry as Record<string, unknown>;
+        if (typeof record.transport !== "object" || record.transport === null) continue;
+        const probed = validateAndNormalizeServerInput(record, { nowIso: new Date(0).toISOString() });
+        if (!probed.ok) continue;
+        if (usedIds.has(probed.config.id)) continue;
+        usedIds.add(probed.config.id);
+        rawEntryById.set(probed.config.id, JSON.parse(JSON.stringify(record)) as Record<string, unknown>);
+      }
+    }
     let migratedAny = false;
     let migrationFailed = false;
     for (const config of store.servers) {
-      configs.set(config.id, config);
-      const runtime = runtimeFor(config.id);
-      if (!config.enabled) {
-        runtime.connection = { status: "disabled" };
-      }
       const urlSecrets = store.serverSecrets[config.id];
+      let installed = config;
       if (urlSecrets !== undefined) {
         migratedAny = true;
+        let serverFailed = false;
         for (const [key, value] of Object.entries(urlSecrets)) {
           try {
             await secrets.set(paramSecretKey(config.id, key), value);
           } catch {
-            migrationFailed = true;
+            serverFailed = true;
           }
         }
+        if (serverFailed) {
+          migrationFailed = true;
+          const original = rawEntryById.get(config.id);
+          if (original !== undefined) {
+            migrationPendingOriginals.set(config.id, original);
+          }
+          if (config.transport.type === "remote") {
+            installed = {
+              ...config,
+              transport: {
+                ...config.transport,
+                url: revertExtractedUrlSecrets(config.transport.url, urlSecrets),
+                secretParamKeys: [],
+              },
+            };
+          }
+        }
+      }
+      configs.set(config.id, installed);
+      const runtime = runtimeFor(config.id);
+      if (!installed.enabled) {
+        runtime.connection = { status: "disabled" };
       }
     }
     if (migratedAny && !migrationFailed) {
@@ -633,7 +705,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           expandedEnv[key] = expandRuntimeTemplate(value, templateValues);
         }
         for (const [key, value] of Object.entries(secretEnv)) {
-          expandedEnv[key] = value;
+          expandedEnv[key] = expandRuntimeTemplate(value, templateValues);
         }
         const expandedArgs = config.transport.args.map((arg) => expandRuntimeTemplate(arg, templateValues));
         client = await connectStdio({
@@ -644,6 +716,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           startupTimeoutSec: config.startupTimeoutSec,
           listTimeoutSec: DEFAULT_MCP_LIST_TIMEOUT_SEC,
           secretValues: Object.values(secretEnv),
+          getSecretValues: () => Object.values(runtime.secretEnv),
           onDisconnect: disconnectHandler,
         });
         if (runtime.generation !== generation) {
@@ -667,7 +740,11 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
 
         let accessToken: string | undefined;
         if (config.transport.requiresOAuth) {
-          const refreshOutcome = await oauthManager.refreshIfNeeded(serverId, resolvedUrl);
+          const refreshOutcome = await withMcpTimeout(
+            config.startupTimeoutSec,
+            `connect-time token refresh for "${serverId}"`,
+            async () => oauthManager.refreshIfNeeded(serverId, resolvedUrl),
+          ).catch(() => undefined as McpOAuthRefreshOutcome | undefined);
           if (refreshOutcome === "needs_reauth") {
             const oauth = await refreshOAuthStateCache(serverId);
             runtime.connection = {
@@ -690,35 +767,36 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           return;
         }
 
+        const headerTemplateValues: Record<string, string> = { ...secretHeaders, ...secretParams };
         const expandedHeaders: Record<string, string> = {};
         for (const [key, value] of Object.entries(config.transport.headers)) {
-          expandedHeaders[key] = expandRuntimeTemplate(value, { ...secretHeaders, ...secretParams });
+          expandedHeaders[key] = expandRuntimeTemplate(value, headerTemplateValues);
         }
         for (const [key, value] of Object.entries(secretHeaders)) {
-          expandedHeaders[key] = value;
+          expandedHeaders[key] = expandRuntimeTemplate(value, headerTemplateValues);
         }
 
         const dynamicAccessToken = async (): Promise<string | undefined> => {
-          let token = await oauthManager.getAccessToken(serverId, resolvedUrl).catch(() => undefined);
-          if (token === undefined) {
-            await oauthManager.refreshIfNeeded(serverId, resolvedUrl).catch(() => "no_token");
-            token = await oauthManager.getAccessToken(serverId, resolvedUrl).catch(() => undefined);
+          await oauthManager.refreshIfNeeded(serverId, resolvedUrl).catch(() => "no_token");
+          const token = await oauthManager.getAccessToken(serverId, resolvedUrl).catch(() => undefined);
+          if (token !== undefined) {
+            runtime.oauthAccessToken = token;
           }
           return token;
         };
         const authRejectedHandler = async (
           rejectedToken: string | undefined,
           challenge: McpAuthChallengeError,
-        ): Promise<void> => {
-          if (runtime.generation !== generation) return;
+        ): Promise<boolean> => {
+          if (runtime.generation !== generation) return false;
           if (rejectedToken !== undefined) {
             await oauthManager.invalidateAccessToken(serverId, rejectedToken).catch(() => false);
           }
           const outcome = await oauthManager.refreshIfNeeded(serverId, resolvedUrl).catch(() => "no_token");
-          if (runtime.generation !== generation) return;
-          if (outcome === "needs_reauth" || outcome === "no_token") {
+          if (outcome !== "refreshed") {
+            if (runtime.generation !== generation) return false;
             const oauth = await refreshOAuthStateCache(serverId).catch(() => undefined);
-            if (runtime.generation !== generation) return;
+            if (runtime.generation !== generation) return false;
             runtime.connection = {
               status: "needs_auth",
               message: challenge.message,
@@ -737,7 +815,9 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
             }
             emitServerUpdated(serverId);
             notifyToolsChanged();
+            return false;
           }
+          return true;
         };
 
         client = await connectRemote({
@@ -750,6 +830,16 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           startupTimeoutSec: config.startupTimeoutSec,
           listTimeoutSec: DEFAULT_MCP_LIST_TIMEOUT_SEC,
           secretValues: [...Object.values(secretHeaders), ...Object.values(secretParams)],
+          getSecretValues: () => {
+            const values = [
+              ...Object.values(runtime.secretHeaders),
+              ...Object.values(secretParams),
+            ];
+            if (runtime.oauthAccessToken !== undefined) {
+              values.push(runtime.oauthAccessToken);
+            }
+            return values;
+          },
           onDisconnect: disconnectHandler,
         });
         if (runtime.generation !== generation) {
@@ -898,6 +988,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           await oauthManager.migratePendingTokens(config.transport.url, config.id).catch(() => false);
           await refreshOAuthStateCache(config.id);
         }
+        migrationPendingOriginals.delete(config.id);
         configs.set(config.id, config);
         runtimeFor(config.id);
         await syncServerSecrets(
@@ -920,13 +1011,25 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
     });
   });
 
-  const transportChangedRemoteBinding = (
+  const transportChangedRemoteBinding = async (
+    serverId: string,
     previous: XtworkMcpServerConfig,
     next: XtworkMcpServerConfig,
-  ): boolean => {
-    if (previous.transport.type === "remote" && next.transport.type !== "remote") return true;
-    if (previous.transport.type === "remote" && next.transport.type === "remote") {
-      return previous.transport.url !== next.transport.url;
+    nextUrlParamSecrets: Readonly<Record<string, string>>,
+  ): Promise<boolean> => {
+    if (previous.transport.type !== "remote") return false;
+    if (next.transport.type !== "remote") return true;
+    if (canonicalServerBindingUrl(previous.transport.url) !== canonicalServerBindingUrl(next.transport.url)) {
+      return true;
+    }
+    const previousParamKeys = previous.transport.secretParamKeys ?? [];
+    const nextParamKeys = next.transport.secretParamKeys ?? [];
+    if (!sameStringSet(previousParamKeys, nextParamKeys)) return true;
+    for (const key of nextParamKeys) {
+      const nextValue = nextUrlParamSecrets[key];
+      if (nextValue === undefined) continue;
+      const previousValue = await secrets.get(paramSecretKey(serverId, key)).catch(() => undefined);
+      if (previousValue !== nextValue) return true;
     }
     return false;
   };
@@ -945,7 +1048,8 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           });
         }
         configs.set(id, config);
-        if (transportChangedRemoteBinding(existing, config)) {
+        migrationPendingOriginals.delete(id);
+        if (await transportChangedRemoteBinding(id, existing, config, validated.urlParamSecrets)) {
           await oauthManager.revoke(id).catch(() => undefined);
           await refreshOAuthStateCache(id).catch(() => undefined);
         }
@@ -974,6 +1078,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
       try: async () => {
         const existing = requireConfig(id);
         configs.delete(id);
+        migrationPendingOriginals.delete(id);
         await reconcileInQueue(id);
         runtimes.delete(id);
         await deleteServerSecrets(id, existing);
@@ -1084,7 +1189,11 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
               const revalidated = validateInput(entry.input, existing);
               config = { ...revalidated.config, id: existing?.id ?? config.id };
               configs.set(config.id, config);
-              if (existing !== undefined && transportChangedRemoteBinding(existing, config)) {
+              migrationPendingOriginals.delete(config.id);
+              if (
+                existing !== undefined &&
+                (await transportChangedRemoteBinding(config.id, existing, config, revalidated.urlParamSecrets))
+              ) {
                 await oauthManager.revoke(config.id).catch(() => undefined);
               }
               await syncServerSecrets(
@@ -1115,6 +1224,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
               if (config.transport.type === "remote") {
                 await oauthManager.migratePendingTokens(config.transport.url, config.id).catch(() => false);
               }
+              migrationPendingOriginals.delete(config.id);
               configs.set(config.id, config);
               runtimeFor(config.id);
               await syncServerSecrets(

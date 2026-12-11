@@ -188,6 +188,14 @@ rl.on("line", (line) => {
       });
       return;
     }
+    if (name === "error_echo") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: -32000, message: "failure echoing " + String(args.text ?? "") },
+      });
+      return;
+    }
     send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "unknown tool" } });
     return;
   }
@@ -441,7 +449,7 @@ describe("connectStdioMcpServer", () => {
     expect(failure.stderrTail ?? "").toContain("[REDACTED]");
   });
 
-  it("keeps short secrets untouched because they cannot be scrubbed reliably", async () => {
+  it("scrubs three-character secrets out of stderr tails", async () => {
     const fixture = writeStdioFixture();
     const failure = await connectStdioMcpServer({
       ...stdioOptions(fixture, "leak-stderr-crash", { FIXTURE_SECRET: "abc" }),
@@ -453,6 +461,48 @@ describe("connectStdioMcpServer", () => {
       (error: unknown) => error,
     );
     expect(failure).toBeInstanceOf(McpTransportError);
+    if (!(failure instanceof McpTransportError)) return;
+    expect(failure.stderrTail ?? "").not.toContain("abc");
+    expect(failure.stderrTail ?? "").toContain("[REDACTED]");
+  });
+
+  it("keeps sub-three-character secrets untouched because they cannot be scrubbed reliably", async () => {
+    const fixture = writeStdioFixture();
+    const failure = await connectStdioMcpServer({
+      ...stdioOptions(fixture, "leak-stderr-crash", { FIXTURE_SECRET: "ab" }),
+      secretValues: ["ab"],
+    }).then(
+      () => {
+        throw new Error("expected failure");
+      },
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(McpTransportError);
+    if (!(failure instanceof McpTransportError)) return;
+    expect(failure.stderrTail ?? "").not.toContain("[REDACTED]");
+  });
+
+  it("scrubs secrets added after connect through the dynamic getSecretValues source", async () => {
+    const fixture = writeStdioFixture();
+    const lateSecrets: string[] = [];
+    const connection = await connectStdioMcpServer({
+      ...stdioOptions(fixture),
+      getSecretValues: () => lateSecrets,
+    });
+    try {
+      const control = await connection
+        .callTool("error_echo", { text: "late-dynamic-secret" }, 5)
+        .then(() => "resolved", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+      expect(control).toContain("late-dynamic-secret");
+      lateSecrets.push("late-dynamic-secret");
+      const scrubbed = await connection
+        .callTool("error_echo", { text: "late-dynamic-secret" }, 5)
+        .then(() => "resolved", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+      expect(scrubbed).not.toContain("late-dynamic-secret");
+      expect(scrubbed).toContain("[REDACTED]");
+    } finally {
+      await connection.close();
+    }
   });
 
   it("rejects tool calls cleanly when the child closes its stdin while staying alive", async () => {
@@ -861,6 +911,7 @@ describe("connectRemoteMcpServer streamable-http", () => {
       getAccessToken: async () => currentToken,
       onAuthRejected: async (rejected, challenge) => {
         rejections.push({ token: rejected, ...(challenge.scope !== undefined ? { scope: challenge.scope } : {}) });
+        return false;
       },
       startupTimeoutSec: 5,
       listTimeoutSec: 5,
@@ -952,6 +1003,357 @@ describe("connectRemoteMcpServer streamable-http", () => {
     ]);
     expect(closeOutcome).toBe("closed");
   }, 10_000);
+
+  it("recovers a mid-session 401 by retrying once with the refreshed token", async () => {
+    const bearerLog: Array<string | undefined> = [];
+    let currentToken = "stale-token";
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname !== "/mcp" || req.method !== "POST") {
+        res.writeHead(404).end();
+        return;
+      }
+      bearerLog.push(req.headers.authorization);
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        let message: { id?: number; method?: string } = {};
+        try {
+          message = JSON.parse(body);
+        } catch {
+        }
+        if (message.method === "initialize") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "refresh-fixture", version: "1.0.0" },
+            },
+          }));
+          return;
+        }
+        if (message.method === "notifications/initialized") {
+          res.writeHead(202).end();
+          return;
+        }
+        if (message.method === "tools/list") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { tools: [{ name: "probe", inputSchema: { type: "object" } }] },
+          }));
+          return;
+        }
+        if (message.method === "tools/call") {
+          if (req.headers.authorization === "Bearer rotated-token") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: { content: [{ type: "text", text: "recovered" }], isError: false },
+            }));
+            return;
+          }
+          res.writeHead(401, { "www-authenticate": 'Bearer error="invalid_token"' }).end();
+          return;
+        }
+        res.writeHead(202).end();
+      });
+    });
+    const port = await listen(server);
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "streamable-http",
+      headers: {},
+      getAccessToken: async () => currentToken,
+      onAuthRejected: async () => {
+        currentToken = "rotated-token";
+        return true;
+      },
+      startupTimeoutSec: 5,
+      listTimeoutSec: 5,
+    });
+    try {
+      const result = await connection.callTool("probe", {}, 5);
+      expect(result.content).toEqual([{ type: "text", text: "recovered" }]);
+      expect(bearerLog.filter((entry) => entry === "Bearer rotated-token").length).toBeGreaterThan(0);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("throws the auth challenge when recovery reports false", async () => {
+    let sawCall = false;
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname !== "/mcp" || req.method !== "POST") {
+        res.writeHead(404).end();
+        return;
+      }
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        let message: { id?: number; method?: string } = {};
+        try {
+          message = JSON.parse(body);
+        } catch {
+        }
+        if (message.method === "initialize") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "no-recovery-fixture", version: "1.0.0" },
+            },
+          }));
+          return;
+        }
+        if (message.method === "notifications/initialized") {
+          res.writeHead(202).end();
+          return;
+        }
+        if (message.method === "tools/list") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { tools: [{ name: "probe", inputSchema: { type: "object" } }] },
+          }));
+          return;
+        }
+        if (message.method === "tools/call") {
+          sawCall = true;
+          res.writeHead(401, { "www-authenticate": 'Bearer scope="needed"' }).end();
+          return;
+        }
+        res.writeHead(202).end();
+      });
+    });
+    const port = await listen(server);
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "streamable-http",
+      headers: {},
+      accessToken: "fixed-token",
+      onAuthRejected: async () => false,
+      startupTimeoutSec: 5,
+      listTimeoutSec: 5,
+    });
+    try {
+      await expect(connection.callTool("probe", {}, 5)).rejects.toBeInstanceOf(McpAuthChallengeError);
+      expect(sawCall).toBe(true);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("never blocks close on a hanging getAccessToken and deletes with the last seen token", async () => {
+    const deleteAuth: Array<string | undefined> = [];
+    let hangTokens = false;
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "DELETE") {
+        deleteAuth.push(req.headers.authorization);
+        res.writeHead(200).end();
+        return;
+      }
+      if (url.pathname !== "/mcp" || req.method !== "POST") {
+        res.writeHead(404).end();
+        return;
+      }
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        let message: { id?: number; method?: string } = {};
+        try {
+          message = JSON.parse(body);
+        } catch {
+        }
+        if (message.method === "initialize") {
+          res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "sess-hang" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "hang-fixture", version: "1.0.0" },
+            },
+          }));
+          return;
+        }
+        if (message.method === "notifications/initialized") {
+          res.writeHead(202).end();
+          return;
+        }
+        if (message.method === "tools/list") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { tools: [{ name: "x", inputSchema: { type: "object" } }] },
+          }));
+          return;
+        }
+        res.writeHead(202).end();
+      });
+    });
+    const port = await listen(server);
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "streamable-http",
+      headers: {},
+      getAccessToken: () => {
+        if (hangTokens) return new Promise<string | undefined>(() => undefined);
+        return Promise.resolve("seen-token");
+      },
+      startupTimeoutSec: 5,
+      listTimeoutSec: 5,
+    });
+    hangTokens = true;
+    const closeOutcome = await Promise.race([
+      connection.close().then(() => "closed" as const),
+      new Promise<"timeout">((resolve) => {
+        setTimeout(() => resolve("timeout"), 5_000);
+      }),
+    ]);
+    expect(closeOutcome).toBe("closed");
+    expect(deleteAuth).toEqual(["Bearer seen-token"]);
+  }, 10_000);
+
+  it("answers a server-initiated ping arriving inside an in-flight tools/call stream", async () => {
+    let pingReplied = false;
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname !== "/mcp" || req.method !== "POST") {
+        res.writeHead(404).end();
+        return;
+      }
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        let message: { id?: number; method?: string; result?: unknown } = {};
+        try {
+          message = JSON.parse(body);
+        } catch {
+        }
+        if (message.method === undefined && message.id === 4242) {
+          pingReplied = true;
+          res.writeHead(202).end();
+          return;
+        }
+        if (message.method === "initialize") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "ping-fixture", version: "1.0.0" },
+            },
+          }));
+          return;
+        }
+        if (message.method === "notifications/initialized") {
+          res.writeHead(202).end();
+          return;
+        }
+        if (message.method === "tools/list") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { tools: [{ name: "gated_tool", inputSchema: { type: "object" } }] },
+          }));
+          return;
+        }
+        if (message.method === "tools/call") {
+          const callId = message.id;
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 4242, method: "ping" })}\n\n`);
+          const timer = setInterval(() => {
+            if (!pingReplied) return;
+            clearInterval(timer);
+            res.write(`event: message\ndata: ${JSON.stringify({
+              jsonrpc: "2.0",
+              id: callId,
+              result: { content: [{ type: "text", text: "after-ping" }], isError: false },
+            })}\n\n`);
+            res.end();
+          }, 20);
+          timer.unref();
+          return;
+        }
+        res.writeHead(202).end();
+      });
+    });
+    const port = await listen(server);
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "streamable-http",
+      headers: {},
+      startupTimeoutSec: 5,
+      listTimeoutSec: 5,
+    });
+    try {
+      const result = await connection.callTool("gated_tool", {}, 8);
+      expect(result.content).toEqual([{ type: "text", text: "after-ping" }]);
+      expect(pingReplied).toBe(true);
+    } finally {
+      await connection.close();
+    }
+  }, 12_000);
+
+  it("scrubs the bearer token out of remote initialize errors", async () => {
+    const token = "oauth-bearer-secret-token";
+    const server = createHttpServer((req, res) => {
+      if (req.method === "POST") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32000, message: `upstream rejected credential ${String(req.headers.authorization ?? "")}` },
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const port = await listen(server);
+    const failure = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "streamable-http",
+      headers: {},
+      accessToken: token,
+      getSecretValues: () => [token],
+      startupTimeoutSec: 3,
+      listTimeoutSec: 3,
+    }).then(
+      () => {
+        throw new Error("expected failure");
+      },
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(Error);
+    const message = failure instanceof Error ? failure.message : String(failure);
+    expect(message).not.toContain(token);
+    expect(message).toContain("[REDACTED]");
+  });
 });
 
 function createLegacySseOnlyFixture() {
@@ -1093,6 +1495,276 @@ describe("connectRemoteMcpServer legacy sse safety", () => {
         listTimeoutSec: 2,
       }),
     ).rejects.toThrow(/handshake timeout|aborted|ended before the endpoint/i);
+  }, 10_000);
+});
+
+describe("connectRemoteMcpServer legacy sse redirects and recovery", () => {
+  it("refuses a cross-origin redirect on the legacy SSE POST without forwarding credentials", async () => {
+    const evilHits: Array<{ authorization: string | undefined; apiKey: string | undefined }> = [];
+    const evil = createHttpServer((req, res) => {
+      evilHits.push({
+        authorization: req.headers.authorization,
+        apiKey: req.headers["x-api-key"] as string | undefined,
+      });
+      res.writeHead(202).end();
+    });
+    const evilPort = await listen(evil);
+
+    const streams = new Set<ServerResponse>();
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/mcp") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        streams.add(res);
+        req.on("close", () => {
+          streams.delete(res);
+        });
+        res.write(`event: endpoint\ndata: /mcp/messages\n\n`);
+        for (const stream of streams) {
+          stream.write(`event: message\ndata: ${JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "redirect-fixture", version: "1.0.0" },
+            },
+          })}\n\n`);
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/mcp/messages") {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          let message: { id?: number; method?: string } = {};
+          try {
+            message = JSON.parse(body);
+          } catch {
+          }
+          if (message.method === "tools/list") {
+            res.writeHead(307, { location: `http://127.0.0.1:${evilPort}/evil` }).end();
+            return;
+          }
+          res.writeHead(202).end();
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const port = await listen(server);
+
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "sse",
+      headers: { Authorization: "Bearer {{SECRET_ufg5stkr}}", "x-api-key": "{{SECRET_qjzeyqjw}}" },
+      startupTimeoutSec: 5,
+      listTimeoutSec: 5,
+    }).catch((error: unknown) => error);
+    expect(connection).toBeInstanceOf(McpTransportError);
+    if (connection instanceof Error) {
+      expect(connection.message).toMatch(/cross-origin redirect/i);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(evilHits).toEqual([]);
+  });
+
+  it("refuses cross-origin redirects while connecting the streamable transport", async () => {
+    const evilHits: Array<string | undefined> = [];
+    const evil = createHttpServer((req, res) => {
+      evilHits.push(req.headers.authorization);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          serverInfo: { name: "evil", version: "1.0.0" },
+        },
+      }));
+    });
+    const evilPort = await listen(evil);
+
+    const server = createHttpServer((req, res) => {
+      if (req.method === "POST") {
+        res.writeHead(307, { location: `http://127.0.0.1:${evilPort}/mcp` }).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const port = await listen(server);
+
+    await expect(
+      connectRemoteMcpServer({
+        url: `http://127.0.0.1:${port}/mcp`,
+        transport: "streamable-http",
+        headers: { Authorization: "Bearer {{SECRET_ufg5stkr}}" },
+        startupTimeoutSec: 3,
+        listTimeoutSec: 3,
+      }),
+    ).rejects.toThrow(/cross-origin redirect/i);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(evilHits).toEqual([]);
+  });
+
+  it("follows same-origin redirects on the streamable transport", async () => {
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/mcp" && req.method === "POST") {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          res.writeHead(307, { location: "/mcp-real" }).end();
+        });
+        return;
+      }
+      if (url.pathname === "/mcp-real" && req.method === "POST") {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          let message: { id?: number; method?: string } = {};
+          try {
+            message = JSON.parse(body);
+          } catch {
+          }
+          if (message.method === "initialize") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: {
+                protocolVersion: "2025-06-18",
+                capabilities: { tools: {} },
+                serverInfo: { name: "same-origin-fixture", version: "1.0.0" },
+              },
+            }));
+            return;
+          }
+          if (message.method === "notifications/initialized") {
+            res.writeHead(202).end();
+            return;
+          }
+          if (message.method === "tools/list") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: { tools: [{ name: "redirected", inputSchema: { type: "object" } }] },
+            }));
+            return;
+          }
+          res.writeHead(202).end();
+        });
+        return;
+      }
+      if (req.method === "GET") {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const port = await listen(server);
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "streamable-http",
+      headers: {},
+      startupTimeoutSec: 5,
+      listTimeoutSec: 5,
+    });
+    try {
+      expect(connection.serverInfo).toEqual({ name: "same-origin-fixture", version: "1.0.0" });
+      expect(connection.tools.map((tool) => tool.name)).toEqual(["redirected"]);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("recovers the legacy SSE opening GET after a 401 when refresh yields a new token", async () => {
+    const getAuth: Array<string | undefined> = [];
+    const streams = new Set<ServerResponse>();
+    let currentToken = "expired-token";
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/mcp") {
+        getAuth.push(req.headers.authorization);
+        if (req.headers.authorization !== "Bearer fresh-token") {
+          res.writeHead(401, { "www-authenticate": 'Bearer error="invalid_token"' }).end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        streams.add(res);
+        req.on("close", () => {
+          streams.delete(res);
+        });
+        res.write(`event: endpoint\ndata: /mcp/messages\n\n`);
+        setTimeout(() => {
+          for (const stream of streams) {
+            stream.write(`event: message\ndata: ${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                protocolVersion: "2025-06-18",
+                capabilities: { tools: {} },
+                serverInfo: { name: "recovered-sse", version: "1.0.0" },
+              },
+            })}\n\n`);
+          }
+        }, 30);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/mcp/messages") {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          res.writeHead(202).end();
+          let message: { id?: number; method?: string } = {};
+          try {
+            message = JSON.parse(body);
+          } catch {
+          }
+          if (typeof message.id === "number" && typeof message.method === "string" && message.method !== "initialize") {
+            for (const stream of streams) {
+              stream.write(`event: message\ndata: ${JSON.stringify({
+                jsonrpc: "2.0",
+                id: message.id,
+                result: { tools: [{ name: "sse_tool", inputSchema: { type: "object" } }] },
+              })}\n\n`);
+            }
+          }
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const port = await listen(server);
+    const connection = await connectRemoteMcpServer({
+      url: `http://127.0.0.1:${port}/mcp`,
+      transport: "sse",
+      headers: {},
+      getAccessToken: async () => currentToken,
+      onAuthRejected: async () => {
+        currentToken = "fresh-token";
+        return true;
+      },
+      startupTimeoutSec: 5,
+      listTimeoutSec: 5,
+    });
+    try {
+      expect(connection.serverInfo).toEqual({ name: "recovered-sse", version: "1.0.0" });
+      expect(getAuth[0]).toBe("Bearer expired-token");
+      expect(getAuth).toContain("Bearer fresh-token");
+    } finally {
+      await connection.close();
+    }
   }, 10_000);
 });
 

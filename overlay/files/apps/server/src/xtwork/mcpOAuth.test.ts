@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalFetch:off
 import { createHash } from "node:crypto";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -41,8 +41,10 @@ type MockAsState = {
   accessTokenCounter: number;
   authorizationEndpointOverride?: string | undefined;
   tokenEndpointOverride?: string | undefined;
+  resourceOverride?: string | undefined;
   omitTokenGrantExtras: boolean;
   tokenResponseGate: Array<() => void> | undefined;
+  stallTokenBodies: boolean;
   readonly tokensByCode: Map<string, string>;
 };
 
@@ -58,6 +60,7 @@ function createMockAuthorizationServer(options?: {
     accessTokenCounter: 0,
     omitTokenGrantExtras: false,
     tokenResponseGate: undefined,
+    stallTokenBodies: false,
     tokensByCode: new Map(),
   };
 
@@ -82,7 +85,15 @@ function createMockAuthorizationServer(options?: {
 
       if (req.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource/mcp") {
         sendJson(200, {
-          resource: `${origin}/mcp`,
+          resource: state.resourceOverride ?? `${origin}/mcp`,
+          authorization_servers: [origin],
+          scopes_supported: ["mcp.read", "mcp.write"],
+        });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource") {
+        sendJson(200, {
+          resource: state.resourceOverride ?? `${origin}/mcp`,
           authorization_servers: [origin],
           scopes_supported: ["mcp.read", "mcp.write"],
         });
@@ -120,6 +131,11 @@ function createMockAuthorizationServer(options?: {
           await new Promise<void>((resolve) => {
             state.tokenResponseGate?.push(resolve);
           });
+        }
+        if (state.stallTokenBodies) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.write("{\"access_token\":");
+          return;
         }
         if (params.grant_type === "authorization_code") {
           const expectedChallenge = base64url(createHash("sha256").update(params.code_verifier ?? "").digest());
@@ -721,5 +737,238 @@ describe("McpOAuthManager state listeners and html", () => {
     expect(failure).toContain("Authorization failed");
     expect(failure).not.toContain("<script>");
     expect(failure).toContain("&lt;script&gt;");
+  });
+});
+
+describe("McpOAuthManager round 2 hardening", () => {
+  function delayedReadSecrets(base: SecretStore) {
+    let armed = false;
+    const gate: Array<() => void> = [];
+    const store: SecretStore = {
+      async get(key) {
+        const value = await base.get(key);
+        if (armed) {
+          armed = false;
+          await new Promise<void>((resolve) => {
+            gate.push(resolve);
+          });
+        }
+        return value;
+      },
+      set: (key, value) => base.set(key, value),
+      delete: (key) => base.delete(key),
+    };
+    return {
+      store,
+      armNextRead() {
+        armed = true;
+      },
+      release() {
+        for (const resolve of gate.splice(0)) {
+          resolve();
+        }
+      },
+    };
+  }
+
+  it("discards refresh writes when the bundle read resolves after a revoke", async () => {
+    const base = memorySecrets();
+    const delayed = delayedReadSecrets(base);
+    const { manager, mock, serverUrl } = await (async () => {
+      const manager = new McpOAuthManager({ secrets: delayed.store });
+      const mockServer = createMockAuthorizationServer();
+      const port = await listen(mockServer.server);
+      const origin = `http://127.0.0.1:${port}`;
+      mockServer.bindOrigin(origin);
+      return { manager, mock: mockServer, serverUrl: `${origin}/mcp` };
+    })();
+    const nowSec = Math.floor(Date.now() / 1_000);
+    await base.set(
+      "oauth:srv-1",
+      JSON.stringify({
+        accessToken: "old-token",
+        refreshToken: "refresh-seed",
+        expiresAt: nowSec + 30,
+        clientId: "client-1",
+        tokenEndpoint: `${new URL(serverUrl).origin}/token`,
+        resourceUrl: canonicalResourceUrl(serverUrl),
+      }),
+    );
+    delayed.armNextRead();
+    const refreshPromise = manager.refreshIfNeeded("srv-1", serverUrl);
+    await manager.revoke("srv-1");
+    delayed.release();
+    const outcome = await refreshPromise;
+    expect(outcome).toBe("no_token");
+    expect(mock.state.tokenRequests).toHaveLength(0);
+    expect(await base.get("oauth:srv-1")).toBeUndefined();
+  });
+
+  it("invalidateAccessToken never resurrects credentials after a mid-read revoke", async () => {
+    const base = memorySecrets();
+    const delayed = delayedReadSecrets(base);
+    const manager = new McpOAuthManager({ secrets: delayed.store });
+    const nowSec = Math.floor(Date.now() / 1_000);
+    await base.set(
+      "oauth:srv-1",
+      JSON.stringify({ accessToken: "newer-token", refreshToken: "refresh-seed", expiresAt: nowSec + 3600 }),
+    );
+    delayed.armNextRead();
+    const invalidatePromise = manager.invalidateAccessToken("srv-1", "newer-token");
+    await manager.revoke("srv-1");
+    delayed.release();
+    const invalidated = await invalidatePromise;
+    expect(invalidated).toBe(false);
+    expect(await base.get("oauth:srv-1")).toBeUndefined();
+  });
+
+  it("an older in-flight refresh never overwrites a freshly committed grant", async () => {
+    const { manager, mock, secrets, serverUrl } = await setup();
+    const nowSec = Math.floor(Date.now() / 1_000);
+    await secrets.set(
+      "oauth:srv-1",
+      JSON.stringify({
+        refreshToken: "refresh-seed",
+        expiresAt: nowSec + 30,
+        clientId: "client-1",
+        tokenEndpoint: `${new URL(serverUrl).origin}/token`,
+        resourceUrl: canonicalResourceUrl(serverUrl),
+      }),
+    );
+    mock.holdTokenResponses();
+    const refreshPromise = manager.refreshIfNeeded("srv-1", serverUrl);
+    await waitForCondition(() => mock.state.tokenRequests.length === 1);
+    const start = await manager.startAuthorization("srv-1", serverUrl, "http://localhost:3773", { force: true });
+    if (start.status !== "redirect") throw new Error("expected redirect");
+    const parsed = parseAuthUrl(start.authUrl);
+    mock.registerPkceCode("authcode-1", parsed.challenge);
+    const callbackPromise = manager.handleCallback({ state: parsed.state, code: "authcode-1" });
+    await waitForCondition(() => mock.state.tokenRequests.length === 2);
+    const gate = mock.state.tokenResponseGate;
+    if (gate === undefined) throw new Error("expected token response gate to still be held");
+    const callbackRelease = gate[1];
+    const refreshRelease = gate[0];
+    if (callbackRelease === undefined || refreshRelease === undefined) {
+      throw new Error("expected two held token responses");
+    }
+    mock.state.tokenResponseGate = undefined;
+    callbackRelease();
+    const callback = await callbackPromise;
+    expect(callback.ok).toBe(true);
+    const grantToken = await manager.getAccessToken("srv-1");
+    expect(grantToken).toBeDefined();
+    refreshRelease();
+    await refreshPromise;
+    expect(await manager.getAccessToken("srv-1")).toBe(grantToken);
+    const raw = await secrets.get("oauth:srv-1");
+    const bundle = JSON.parse(raw ?? "{}") as Record<string, unknown>;
+    expect(bundle.accessToken).toBe(grantToken);
+  });
+
+  it("times out a token refresh whose response body stalls", async () => {
+    const secrets = memorySecrets();
+    const manager = new McpOAuthManager({ secrets, tokenExchangeTimeoutMs: 700 });
+    const mock = createMockAuthorizationServer();
+    const port = await listen(mock.server);
+    const origin = `http://127.0.0.1:${port}`;
+    mock.bindOrigin(origin);
+    mock.state.stallTokenBodies = true;
+    const nowSec = Math.floor(Date.now() / 1_000);
+    await secrets.set(
+      "oauth:srv-1",
+      JSON.stringify({
+        refreshToken: "refresh-seed",
+        expiresAt: nowSec + 30,
+        clientId: "client-1",
+        tokenEndpoint: `${origin}/token`,
+        resourceUrl: canonicalResourceUrl(`${origin}/mcp`),
+      }),
+    );
+    const outcome = await Promise.race([
+      manager.refreshIfNeeded("srv-1", `${origin}/mcp`),
+      new Promise<"hung">((resolve) => {
+        setTimeout(() => resolve("hung"), 5_000);
+      }),
+    ]);
+    expect(outcome).not.toBe("hung");
+    expect(outcome).toBe("no_token");
+  }, 10_000);
+
+  it("never fetches a resource metadata hint that fails endpoint validation", async () => {
+    const secrets = memorySecrets();
+    const attempted: string[] = [];
+    const trackingFetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      attempted.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      return fetch(input, init);
+    }) as typeof fetch;
+    const manager = new McpOAuthManager({ secrets, fetchFn: trackingFetch });
+    const mock = createMockAuthorizationServer();
+    const port = await listen(mock.server);
+    const origin = `http://127.0.0.1:${port}`;
+    mock.bindOrigin(origin);
+    const start = await manager.startAuthorization("srv-1", `${origin}/mcp`, "http://localhost:3773", {
+      resourceMetadataUrl: "http://192.0.2.1/.well-known/oauth-protected-resource",
+    });
+    expect(start.status).toBe("redirect");
+    expect(attempted.some((url) => url.includes("192.0.2.1"))).toBe(false);
+  });
+
+  it("refuses redirects on the token exchange post", async () => {
+    const secrets = memorySecrets();
+    const manager = new McpOAuthManager({ secrets });
+    const mock = createMockAuthorizationServer();
+    const port = await listen(mock.server);
+    const origin = `http://127.0.0.1:${port}`;
+    mock.bindOrigin(origin);
+    const redirector = createHttpServer((req, res) => {
+      res.writeHead(307, { location: "http://192.0.2.1/token" }).end();
+    });
+    const redirectorPort = await listen(redirector);
+    mock.state.tokenEndpointOverride = `http://127.0.0.1:${redirectorPort}/token`;
+    const start = await manager.startAuthorization("srv-1", `${origin}/mcp`, "http://localhost:3773");
+    if (start.status !== "redirect") throw new Error("expected redirect");
+    const parsed = parseAuthUrl(start.authUrl);
+    mock.registerPkceCode("authcode-1", parsed.challenge);
+    const callback = await manager.handleCallback({ state: parsed.state, code: "authcode-1" });
+    expect(callback.ok).toBe(false);
+    expect(callback.error ?? "").toMatch(/redirect/i);
+  });
+
+  it("binds tokens to the server url while keeping the verbatim root resource", async () => {
+    const secrets = memorySecrets();
+    const manager = new McpOAuthManager({ secrets });
+    const mock = createMockAuthorizationServer();
+    const port = await listen(mock.server);
+    const origin = `http://127.0.0.1:${port}`;
+    mock.bindOrigin(origin);
+    const serverUrl = `${origin}/mcp`;
+    mock.state.resourceOverride = `${origin}/`;
+    const start = await manager.startAuthorization("srv-1", serverUrl, "http://localhost:3773");
+    if (start.status !== "redirect") throw new Error("expected redirect");
+    const parsed = parseAuthUrl(start.authUrl);
+    expect(parsed.params.get("resource")).toBe(`${origin}/`);
+    mock.registerPkceCode("authcode-1", parsed.challenge);
+    const callback = await manager.handleCallback({ state: parsed.state, code: "authcode-1" });
+    expect(callback.ok).toBe(true);
+    const exchange = mock.state.tokenRequests.find((entry) => entry.grant_type === "authorization_code");
+    expect(exchange?.resource).toBe(`${origin}/`);
+    expect(await manager.getAccessToken("srv-1", serverUrl)).toBe("access-1");
+    expect(await manager.getAccessToken("srv-1", `${origin}/other`)).toBeUndefined();
+    const raw = await secrets.get("oauth:srv-1");
+    const bundle = JSON.parse(raw ?? "{}") as Record<string, unknown>;
+    expect(bundle.resourceUrl).toBe(`${origin}/`);
+    expect(bundle.boundServerUrl).toBe(`${origin}/mcp`);
+  });
+
+  it("canonicalizes query parameter order in the server binding", async () => {
+    const secrets = memorySecrets();
+    const manager = new McpOAuthManager({ secrets });
+    await secrets.set(
+      "oauth:srv-1",
+      JSON.stringify({ accessToken: "tok", boundServerUrl: "http://127.0.0.1:9999/mcp?a=1&b=2" }),
+    );
+    expect(await manager.getAccessToken("srv-1", "http://127.0.0.1:9999/mcp?b=2&a=1")).toBe("tok");
+    expect(await manager.getAccessToken("srv-1", "http://127.0.0.1:9999/mcp?b=2&a=3")).toBeUndefined();
+    expect(await manager.getAccessToken("srv-1", "http://127.0.0.1:9999/mcp")).toBeUndefined();
   });
 });

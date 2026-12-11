@@ -190,19 +190,42 @@ export function parseWwwAuthenticate(header: string | null | undefined): {
 }
 
 export const MCP_REDACTED_SECRET_PLACEHOLDER = "[REDACTED]";
-const MIN_SCRUBBED_SECRET_LENGTH = 4;
+const MIN_SCRUBBED_SECRET_LENGTH = 3;
 
 export function scrubSecretText(text: string, secretValues: readonly string[] | undefined): string {
   if (secretValues === undefined || secretValues.length === 0) return text;
+  const eligible = Array.from(
+    new Set(secretValues.filter((secret) => typeof secret === "string" && secret.length >= MIN_SCRUBBED_SECRET_LENGTH)),
+  ).sort((left, right) => right.length - left.length);
   let out = text;
-  for (const secret of secretValues) {
-    if (typeof secret !== "string" || secret.length < MIN_SCRUBBED_SECRET_LENGTH) continue;
+  for (const secret of eligible) {
     out = out.split(secret).join(MCP_REDACTED_SECRET_PLACEHOLDER);
   }
   return out;
 }
 
-function scrubTransportError(error: unknown, secretValues: readonly string[] | undefined): unknown {
+type SecretValueSource = {
+  readonly secretValues?: readonly string[] | undefined;
+  readonly getSecretValues?: (() => readonly string[]) | undefined;
+};
+
+function resolveLiveSecretValues(source: SecretValueSource): readonly string[] {
+  let dynamic: readonly string[] = [];
+  if (source.getSecretValues !== undefined) {
+    try {
+      const evaluated = source.getSecretValues();
+      if (Array.isArray(evaluated)) {
+        dynamic = evaluated.filter((entry): entry is string => typeof entry === "string");
+      }
+    } catch {
+      dynamic = [];
+    }
+  }
+  const combined = [...dynamic, ...(source.secretValues ?? [])];
+  return Array.from(new Set(combined)).sort((left, right) => right.length - left.length);
+}
+
+function scrubTransportErrorWithValues(error: unknown, secretValues: readonly string[] | undefined): unknown {
   if (secretValues === undefined || secretValues.length === 0) return error;
   if (!(error instanceof Error)) return error;
   const scrubbedMessage = scrubSecretText(error.message, secretValues);
@@ -229,11 +252,70 @@ function scrubTransportError(error: unknown, secretValues: readonly string[] | u
   return new McpTransportError(scrubbedMessage, { cause: error });
 }
 
+function scrubTransportErrorForSource(error: unknown, source: SecretValueSource): unknown {
+  const values = resolveLiveSecretValues(source);
+  return scrubTransportErrorWithValues(error, values);
+}
+
 function combineAbortSignals(signals: readonly (AbortSignal | undefined)[]): AbortSignal | undefined {
   const present = signals.filter((signal): signal is AbortSignal => signal !== undefined);
   if (present.length === 0) return undefined;
   if (present.length === 1) return present[0];
   return AbortSignal.any(present);
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_SAFE_REDIRECT_HOPS = 5;
+
+async function fetchSameOriginOrSafeRedirect(
+  fetchFn: typeof fetch,
+  initialUrl: string,
+  init: RequestInit,
+): Promise<Response> {
+  let currentUrl = initialUrl;
+  let method = (init.method ?? "GET").toUpperCase();
+  let body = init.body;
+  for (let hop = 0; hop <= MAX_SAFE_REDIRECT_HOPS; hop += 1) {
+    const attemptInit: RequestInit = {
+      ...init,
+      method,
+      redirect: "manual",
+    };
+    if (method === "GET" || method === "HEAD" || body === undefined) {
+      delete attemptInit.body;
+    } else {
+      attemptInit.body = body;
+    }
+    const response = await fetchFn(currentUrl, attemptInit);
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      return response;
+    }
+    const location = response.headers.get("location");
+    if (location === null || location.length === 0) {
+      return response;
+    }
+    await response.body?.cancel().catch(() => undefined);
+    let nextUrl: URL;
+    let currentParsed: URL;
+    try {
+      currentParsed = new URL(currentUrl);
+      nextUrl = new URL(location, currentUrl);
+    } catch {
+      throw new McpTransportError(`Redirect location "${location}" is not a valid url.`);
+    }
+    if (nextUrl.origin !== currentParsed.origin) {
+      throw new McpTransportError("Refusing cross-origin redirect with credentials");
+    }
+    if (response.status !== 307 && response.status !== 308) {
+      method = "GET";
+      body = undefined;
+    }
+    if (hop === MAX_SAFE_REDIRECT_HOPS) {
+      throw new McpTransportError(`Too many redirects (>${MAX_SAFE_REDIRECT_HOPS}) for credentialed request.`);
+    }
+    currentUrl = nextUrl.toString();
+  }
+  throw new McpTransportError("Redirect handling failed unexpectedly.");
 }
 
 export function authChallengeFromResponse(status: number, headers: Headers): McpAuthChallengeError | undefined {
@@ -303,6 +385,7 @@ interface JsonRpcPeer {
 function createJsonRpcPeer(options: {
   readonly send: (message: Record<string, unknown>, fail: (error: Error) => void, signal?: AbortSignal) => void;
   readonly onClose?: () => Promise<void> | void;
+  readonly scrubErrorText?: (text: string) => string;
 }): JsonRpcPeer & { handleMessage(message: unknown): void; failAll(error: Error): void } {
   let nextId = 1;
   const pending = new Map<number, PendingRequest>();
@@ -348,8 +431,9 @@ function createJsonRpcPeer(options: {
     pending.delete(key);
     if (isRecord(message.error)) {
       const code = typeof message.error.code === "number" ? message.error.code : -32_000;
-      const text =
+      const rawText =
         typeof message.error.message === "string" ? message.error.message : "Unknown JSON-RPC error";
+      const text = options.scrubErrorText !== undefined ? options.scrubErrorText(rawText) : rawText;
       entry.reject(new McpTransportError(text, { rpcErrorCode: code }));
     } else {
       entry.resolve(message.result);
@@ -623,11 +707,14 @@ function makeConnection(input: {
     readonly supportsResourceSubscription: boolean;
   };
   readonly close: () => Promise<void>;
+  readonly scrubError?: ((error: unknown) => unknown) | undefined;
 }): McpClientConnection {
   const init = isRecord(input.initResult) ? input.initResult : {};
   const serverInfo = isRecord(init.serverInfo) ? init.serverInfo : undefined;
   const capabilities = isRecord(init.capabilities) ? init.capabilities : {};
   const peer = input.peer;
+  const scrub = input.scrubError;
+  const scrubThrown = (error: unknown): unknown => (scrub === undefined ? error : scrub(error));
   return {
     negotiatedTransport: input.negotiatedTransport,
     ...(typeof init.protocolVersion === "string" ? { protocolVersion: init.protocolVersion } : {}),
@@ -645,12 +732,17 @@ function makeConnection(input: {
     resourceTemplates: input.catalog.resourceTemplates,
     supportsResourceSubscription: input.catalog.supportsResourceSubscription,
     async callTool(toolName, args, timeoutSec, signal) {
-      const result = await withMcpTimeout(
-        timeoutSec,
-        `tools/call ${toolName}`,
-        (inner) => peer.request("tools/call", { name: toolName, arguments: args }, inner),
-        signal,
-      );
+      let result: unknown;
+      try {
+        result = await withMcpTimeout(
+          timeoutSec,
+          `tools/call ${toolName}`,
+          (inner) => peer.request("tools/call", { name: toolName, arguments: args }, inner),
+          signal,
+        );
+      } catch (error) {
+        throw scrubThrown(error);
+      }
       const record = isRecord(result) ? result : {};
       return {
         content: mapToolResultContent(record.content),
@@ -659,12 +751,17 @@ function makeConnection(input: {
       };
     },
     async readResource(uri, timeoutSec, signal) {
-      const result = await withMcpTimeout(
-        timeoutSec,
-        `resources/read ${uri}`,
-        (inner) => peer.request("resources/read", { uri }, inner),
-        signal,
-      );
+      let result: unknown;
+      try {
+        result = await withMcpTimeout(
+          timeoutSec,
+          `resources/read ${uri}`,
+          (inner) => peer.request("resources/read", { uri }, inner),
+          signal,
+        );
+      } catch (error) {
+        throw scrubThrown(error);
+      }
       const record = isRecord(result) ? result : {};
       const contents = Array.isArray(record.contents) ? record.contents : [];
       const first = contents.find((entry) => isRecord(entry));
@@ -702,6 +799,7 @@ export interface StdioMcpConnectOptions {
   readonly startupTimeoutSec: number;
   readonly listTimeoutSec: number;
   readonly secretValues?: readonly string[];
+  readonly getSecretValues?: (() => readonly string[]) | undefined;
   readonly onDisconnect?: ((reason: Error) => void) | undefined;
 }
 
@@ -770,18 +868,21 @@ async function terminateChild(child: ChildProcessWithoutNullStreams): Promise<vo
 }
 
 export async function connectStdioMcpServer(options: StdioMcpConnectOptions): Promise<McpClientConnection> {
-  const secretValues = options.secretValues;
+  const secretSource: SecretValueSource = {
+    secretValues: options.secretValues,
+    getSecretValues: options.getSecretValues,
+  };
   try {
     return await connectStdioInner();
   } catch (error) {
-    throw scrubTransportError(error, secretValues);
+    throw scrubTransportErrorForSource(error, secretSource);
   }
 
   async function connectStdioInner(): Promise<McpClientConnection> {
     const stderrRing = new StderrRing();
     const scrubbedTail = () => {
       const tail = stderrRing.tail();
-      return tail === undefined ? undefined : scrubSecretText(tail, secretValues);
+      return tail === undefined ? undefined : scrubSecretText(tail, resolveLiveSecretValues(secretSource));
     };
     let child: ChildProcessWithoutNullStreams;
     try {
@@ -815,6 +916,7 @@ export async function connectStdioMcpServer(options: StdioMcpConnectOptions): Pr
         }
         await terminateChild(child);
       },
+      scrubErrorText: (text) => scrubSecretText(text, resolveLiveSecretValues(secretSource)),
     });
 
     child.stdin.on("error", (error: Error) => {
@@ -944,6 +1046,7 @@ export async function connectStdioMcpServer(options: StdioMcpConnectOptions): Pr
         closedIntentionally = true;
         await peer.close();
       },
+      scrubError: (error) => scrubTransportErrorForSource(error, secretSource),
     });
   }
 }
@@ -1026,11 +1129,12 @@ export interface RemoteMcpConnectOptions {
   readonly accessToken?: string;
   readonly getAccessToken?: (() => Promise<string | undefined>) | undefined;
   readonly onAuthRejected?:
-    | ((rejectedToken: string | undefined, challenge: McpAuthChallengeError) => Promise<void>)
+    | ((rejectedToken: string | undefined, challenge: McpAuthChallengeError) => Promise<boolean>)
     | undefined;
   readonly startupTimeoutSec: number;
   readonly listTimeoutSec: number;
   readonly secretValues?: readonly string[];
+  readonly getSecretValues?: (() => readonly string[]) | undefined;
   readonly onDisconnect?: ((reason: Error) => void) | undefined;
 }
 
@@ -1063,6 +1167,7 @@ async function readJsonRpcFromResponse(
   response: Response,
   expectedId: number,
   signal?: AbortSignal,
+  onServerRequest?: ((message: Record<string, unknown>) => void) | undefined,
 ): Promise<unknown> {
   const contentType = response.headers.get("content-type") ?? "";
   if (contentType.includes("text/event-stream")) {
@@ -1073,6 +1178,15 @@ async function readJsonRpcFromResponse(
       if (frame.event !== "message" && frame.event !== "") continue;
       const message = parseSseJson(frame.data);
       if (!isRecord(message)) continue;
+      if (typeof message.method === "string") {
+        if (message.id !== undefined && onServerRequest !== undefined) {
+          try {
+            onServerRequest(message);
+          } catch {
+          }
+        }
+        continue;
+      }
       if (message.id !== expectedId) continue;
       if (!("result" in message) && !("error" in message)) continue;
       return message;
@@ -1111,10 +1225,15 @@ async function connectStreamableHttp(
   signal?: AbortSignal,
 ): Promise<McpClientConnection> {
   const endpoint = options.url;
+  const secretSource: SecretValueSource = {
+    secretValues: options.secretValues,
+    getSecretValues: options.getSecretValues,
+  };
   let sessionId: string | undefined;
   let negotiatedProtocolVersion = MCP_PROTOCOL_VERSION;
   let initializeSucceeded = false;
   let closed = false;
+  let lastAccessToken = options.accessToken;
   const closeController = new AbortController();
   const onExternalCloseAbort = () => closeController.abort();
   if (signal !== undefined) {
@@ -1131,43 +1250,61 @@ async function connectStreamableHttp(
       const hasId = typeof message.id === "number" || typeof message.id === "string";
       const combined = combineAbortSignals([requestSignal, closeController.signal]);
       void (async () => {
-        const accessToken = await resolveAccessToken(options);
-        const headers = buildRemoteHeaders(options, accessToken, {
-          accept: "application/json, text/event-stream",
-          "content-type": "application/json",
-          ...(initializeSucceeded ? { "mcp-protocol-version": negotiatedProtocolVersion } : {}),
-          ...(sessionId !== undefined ? { "mcp-session-id": sessionId } : {}),
-        });
-        let response: Response;
-        try {
-          response = await fetch(endpoint, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(message),
-            ...(combined !== undefined ? { signal: combined } : {}),
+        let response: Response | undefined;
+        let failure: Error | undefined;
+        let retriedAfterAuth = false;
+        for (;;) {
+          const accessToken = await resolveAccessToken(options);
+          if (accessToken !== undefined) lastAccessToken = accessToken;
+          const headers = buildRemoteHeaders(options, accessToken, {
+            accept: "application/json, text/event-stream",
+            "content-type": "application/json",
+            ...(initializeSucceeded ? { "mcp-protocol-version": negotiatedProtocolVersion } : {}),
+            ...(sessionId !== undefined ? { "mcp-session-id": sessionId } : {}),
           });
-        } catch (error) {
-          fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
-          return;
-        }
-        if (sessionId === undefined) {
-          const captured = response.headers.get("mcp-session-id");
-          if (captured !== null && captured.length > 0) sessionId = captured;
-        }
-        if (!response.ok) {
-          await response.body?.cancel().catch(() => undefined);
-          const challenge = authChallengeFromResponse(response.status, response.headers);
-          if (challenge !== undefined) {
-            if (options.onAuthRejected !== undefined) {
-              try {
-                await options.onAuthRejected(accessToken, challenge);
-              } catch {
-              }
-            }
-            fail(challenge);
-          } else {
-            fail(new McpTransportError(`Streamable HTTP request failed with HTTP ${response.status}.`));
+          try {
+            response = await fetchSameOriginOrSafeRedirect(fetch, endpoint, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(message),
+              ...(combined !== undefined ? { signal: combined } : {}),
+            });
+          } catch (error) {
+            fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
+            return;
           }
+          if (sessionId === undefined) {
+            const captured = response.headers.get("mcp-session-id");
+            if (captured !== null && captured.length > 0) sessionId = captured;
+          }
+          if (response.ok) {
+            failure = undefined;
+            break;
+          }
+          const failedStatus = response.status;
+          const failedHeaders = response.headers;
+          await response.body?.cancel().catch(() => undefined);
+          response = undefined;
+          const challenge = authChallengeFromResponse(failedStatus, failedHeaders);
+          if (challenge !== undefined && options.onAuthRejected !== undefined) {
+            let recovered = false;
+            try {
+              recovered = await options.onAuthRejected(accessToken, challenge);
+            } catch {
+              recovered = false;
+            }
+            if (recovered === true && !retriedAfterAuth) {
+              retriedAfterAuth = true;
+              continue;
+            }
+          }
+          failure =
+            challenge ??
+            new McpTransportError(`Streamable HTTP request failed with HTTP ${failedStatus}.`);
+          break;
+        }
+        if (failure !== undefined || response === undefined) {
+          fail(failure ?? new McpTransportError("Streamable HTTP request failed."));
           return;
         }
         if (!hasId) {
@@ -1178,7 +1315,9 @@ async function connectStreamableHttp(
           return;
         }
         try {
-          const payload = await readJsonRpcFromResponse(response, message.id as number, combined);
+          const payload = await readJsonRpcFromResponse(response, message.id as number, combined, (serverRequest) => {
+            peer.handleMessage(serverRequest);
+          });
           peer.handleMessage(payload);
         } catch (error) {
           fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
@@ -1188,24 +1327,24 @@ async function connectStreamableHttp(
     onClose: async () => {
       closeController.abort();
       if (sessionId !== undefined) {
-        const accessToken = await resolveAccessToken(options).catch(() => options.accessToken);
-        const headers = buildRemoteHeaders(options, accessToken, {
+        const headers = buildRemoteHeaders(options, lastAccessToken, {
           "mcp-session-id": sessionId,
           "mcp-protocol-version": negotiatedProtocolVersion,
         });
-        const deleteController = new AbortController();
-        const deleteTimer = setTimeout(() => deleteController.abort(), STREAMABLE_DELETE_TIMEOUT_MS);
-        deleteTimer.unref();
         try {
-          await fetch(endpoint, { method: "DELETE", headers, signal: deleteController.signal }).then(
+          await fetchSameOriginOrSafeRedirect(fetch, endpoint, {
+            method: "DELETE",
+            headers,
+            signal: AbortSignal.timeout(STREAMABLE_DELETE_TIMEOUT_MS),
+          }).then(
             (response) => response.body?.cancel().catch(() => undefined),
             () => undefined,
           );
-        } finally {
-          clearTimeout(deleteTimer);
+        } catch {
         }
       }
     },
+    scrubErrorText: (text) => scrubSecretText(text, resolveLiveSecretValues(secretSource)),
   });
 
   let initResult: unknown;
@@ -1239,6 +1378,7 @@ async function connectStreamableHttp(
         signal?.removeEventListener("abort", onExternalCloseAbort);
         await peer.close();
       },
+      scrubError: (error) => scrubTransportErrorForSource(error, secretSource),
     });
   } catch (error) {
     closed = true;
@@ -1273,6 +1413,10 @@ async function connectLegacySse(
   options: RemoteMcpConnectOptions,
   signal?: AbortSignal,
 ): Promise<McpClientConnection> {
+  const secretSource: SecretValueSource = {
+    secretValues: options.secretValues,
+    getSecretValues: options.getSecretValues,
+  };
   const streamAbort = new AbortController();
   const closeController = new AbortController();
   const onExternalAbort = () => {
@@ -1291,27 +1435,50 @@ async function connectLegacySse(
   }, Math.max(1, options.startupTimeoutSec) * 1_000);
   handshakeTimer.unref();
 
-  let response: Response;
-  try {
-    response = await fetch(options.url, {
-      method: "GET",
-      headers: buildRemoteHeaders(options, await resolveAccessToken(options), { accept: "text/event-stream" }),
-      signal: streamAbort.signal,
-    });
-  } catch (error) {
+  const abortOpeningGet = () => {
     clearTimeout(handshakeTimer);
     signal?.removeEventListener("abort", onExternalAbort);
-    if (error instanceof Error) throw error;
-    throw new McpTransportError(errorMessage(error));
-  }
-  if (!response.ok) {
-    const challenge = authChallengeFromResponse(response.status, response.headers);
-    await response.body?.cancel().catch(() => undefined);
-    clearTimeout(handshakeTimer);
-    signal?.removeEventListener("abort", onExternalAbort);
-    if (challenge !== undefined) throw challenge;
-    throw new McpTransportError(`Legacy SSE connection failed with HTTP ${response.status}.`);
-  }
+  };
+
+  const openStream = async (): Promise<Response> => {
+    let retriedOpeningGet = false;
+    for (;;) {
+      const accessToken = await resolveAccessToken(options);
+      let attempt: Response;
+      try {
+        attempt = await fetchSameOriginOrSafeRedirect(fetch, options.url, {
+          method: "GET",
+          headers: buildRemoteHeaders(options, accessToken, { accept: "text/event-stream" }),
+          signal: streamAbort.signal,
+        });
+      } catch (error) {
+        abortOpeningGet();
+        if (error instanceof Error) throw error;
+        throw new McpTransportError(errorMessage(error));
+      }
+      if (attempt.ok) return attempt;
+      const failedStatus = attempt.status;
+      const failedHeaders = attempt.headers;
+      await attempt.body?.cancel().catch(() => undefined);
+      const challenge = authChallengeFromResponse(failedStatus, failedHeaders);
+      if (challenge !== undefined && options.onAuthRejected !== undefined) {
+        let recovered = false;
+        try {
+          recovered = await options.onAuthRejected(accessToken, challenge);
+        } catch {
+          recovered = false;
+        }
+        if (recovered === true && !retriedOpeningGet) {
+          retriedOpeningGet = true;
+          continue;
+        }
+      }
+      abortOpeningGet();
+      if (challenge !== undefined) throw challenge;
+      throw new McpTransportError(`Legacy SSE connection failed with HTTP ${failedStatus}.`);
+    }
+  };
+  const response = await openStream();
   if (response.body === null) {
     clearTimeout(handshakeTimer);
     signal?.removeEventListener("abort", onExternalAbort);
@@ -1381,34 +1548,49 @@ async function connectLegacySse(
     send: (message, fail, requestSignal) => {
       const combined = combineAbortSignals([requestSignal, closeController.signal]);
       void (async () => {
-        const accessToken = await resolveAccessToken(options);
-        const headers = buildRemoteHeaders(options, accessToken, { "content-type": "application/json" });
-        let posted: Response;
-        try {
-          posted = await fetch(postEndpoint, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(message),
-            ...(combined !== undefined ? { signal: combined } : {}),
-          });
-        } catch (error) {
-          fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
-          return;
-        }
-        if (!posted.ok) {
+        let posted: Response | undefined;
+        let retriedAfterAuth = false;
+        for (;;) {
+          const accessToken = await resolveAccessToken(options);
+          const headers = buildRemoteHeaders(options, accessToken, { "content-type": "application/json" });
+          try {
+            posted = await fetchSameOriginOrSafeRedirect(fetch, postEndpoint, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(message),
+              ...(combined !== undefined ? { signal: combined } : {}),
+            });
+          } catch (error) {
+            fail(error instanceof Error ? error : new McpTransportError(errorMessage(error)));
+            return;
+          }
+          if (posted.ok) break;
+          const failedStatus = posted.status;
+          const failedHeaders = posted.headers;
           await posted.body?.cancel().catch(() => undefined);
-          const challenge = authChallengeFromResponse(posted.status, posted.headers);
-          if (challenge !== undefined) {
-            if (options.onAuthRejected !== undefined) {
-              try {
-                await options.onAuthRejected(accessToken, challenge);
-              } catch {
-              }
+          posted = undefined;
+          const challenge = authChallengeFromResponse(failedStatus, failedHeaders);
+          if (challenge !== undefined && options.onAuthRejected !== undefined) {
+            let recovered = false;
+            try {
+              recovered = await options.onAuthRejected(accessToken, challenge);
+            } catch {
+              recovered = false;
             }
+            if (recovered === true && !retriedAfterAuth) {
+              retriedAfterAuth = true;
+              continue;
+            }
+          }
+          if (challenge !== undefined) {
             fail(challenge);
           } else {
-            fail(new McpTransportError(`Legacy SSE POST failed with HTTP ${posted.status}.`));
+            fail(new McpTransportError(`Legacy SSE POST failed with HTTP ${failedStatus}.`));
           }
+          return;
+        }
+        if (posted === undefined) {
+          fail(new McpTransportError("Legacy SSE POST failed unexpectedly."));
           return;
         }
         await posted.body?.cancel().catch(() => undefined);
@@ -1418,6 +1600,7 @@ async function connectLegacySse(
       streamAbort.abort();
       closeController.abort();
     },
+    scrubErrorText: (text) => scrubSecretText(text, resolveLiveSecretValues(secretSource)),
   });
 
   for (const frame of preQueue) {
@@ -1476,6 +1659,7 @@ async function connectLegacySse(
         closeController.abort();
         await pump.catch(() => undefined);
       },
+      scrubError: (error) => scrubTransportErrorForSource(error, secretSource),
     });
   } catch (error) {
     clearTimeout(handshakeTimer);
@@ -1495,7 +1679,10 @@ export async function connectRemoteMcpServer(
   try {
     return await connectRemoteInner(options, signal);
   } catch (error) {
-    throw scrubTransportError(error, options.secretValues);
+    throw scrubTransportErrorForSource(error, {
+      secretValues: options.secretValues,
+      getSecretValues: options.getSecretValues,
+    });
   }
 }
 

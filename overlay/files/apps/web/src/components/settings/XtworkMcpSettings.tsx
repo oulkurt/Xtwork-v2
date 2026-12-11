@@ -435,6 +435,9 @@ function buildInputFromDraft(draft: ServerDraft): { readonly ok: true; readonly 
         env[key] = value;
       }
     }
+    const activeEnvSecretKeys = Object.entries(draft.envSecretActions)
+      .filter(([, action]) => action === "keep" || action === "replace")
+      .map(([key]) => key);
     return {
       ok: true,
       input: {
@@ -445,6 +448,7 @@ function buildInputFromDraft(draft: ServerDraft): { readonly ok: true; readonly 
           args: parseArgsString(draft.args),
           ...(draft.cwd.trim().length > 0 ? { cwd: draft.cwd.trim() } : {}),
           env,
+          secretEnvKeys: activeEnvSecretKeys,
         },
       },
     };
@@ -476,6 +480,9 @@ function buildInputFromDraft(draft: ServerDraft): { readonly ok: true; readonly 
       headers[key] = value;
     }
   }
+  const activeHeaderSecretKeys = Object.entries(draft.headerSecretActions)
+    .filter(([, action]) => action === "keep" || action === "replace")
+    .map(([key]) => key);
   return {
     ok: true,
     input: {
@@ -485,6 +492,7 @@ function buildInputFromDraft(draft: ServerDraft): { readonly ok: true; readonly 
         url,
         transport: draft.remoteTransport,
         headers,
+        secretHeaderKeys: activeHeaderSecretKeys,
         requiresOAuth: draft.requiresOAuth,
       },
     },
@@ -1941,15 +1949,23 @@ export function XtworkMcpSettings() {
   const mountedRef = useRef(true);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const resourceControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const snapshotGenRef = useRef(0);
+
+  const applySnapshot = useCallback((updater: Parameters<typeof setSnapshot>[0]) => {
+    snapshotGenRef.current += 1;
+    setSnapshot(updater);
+  }, []);
 
   const loadCatalog = useCallback(async (signal?: AbortSignal, options?: { readonly silent?: boolean }) => {
     if (!options?.silent) {
       setLoadError(null);
     }
+    const startGen = snapshotGenRef.current;
     try {
       const nextSnapshot = await fetchMcpCatalog(signal);
       if (!mountedRef.current || signal?.aborted) return;
-      setSnapshot(nextSnapshot);
+      if (snapshotGenRef.current !== startGen) return;
+      applySnapshot(nextSnapshot);
       setLoadError(null);
     } catch (cause) {
       if (!mountedRef.current || signal?.aborted) return;
@@ -1961,7 +1977,7 @@ export function XtworkMcpSettings() {
         setLoading(false);
       }
     }
-  }, []);
+  }, [applySnapshot]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1972,11 +1988,11 @@ export function XtworkMcpSettings() {
       (event) => {
         if (!mountedRef.current) return;
         if (event.type === "snapshot_updated") {
-          setSnapshot(event.snapshot);
+          applySnapshot(event.snapshot);
         } else if (event.type === "server_updated") {
-          setSnapshot((current) => (current ? mergeServerIntoSnapshot(current, event.snapshot) : current));
+          applySnapshot((current) => (current ? mergeServerIntoSnapshot(current, event.snapshot) : current));
         } else if (event.type === "oauth_updated") {
-          setSnapshot((current) => {
+          applySnapshot((current) => {
             if (!current) return current;
             const servers = current.servers.map((entry) =>
               entry.config.id === event.serverId ? { ...entry, oauth: event.oauth } : entry,
@@ -2037,7 +2053,7 @@ export function XtworkMcpSettings() {
       next.add(id);
       return next;
     });
-    setSnapshot((current) =>
+    applySnapshot((current) =>
       current
         ? mergeServerIntoSnapshot(current, {
             ...server,
@@ -2048,10 +2064,10 @@ export function XtworkMcpSettings() {
     try {
       const result = await updateMcpServer(id, { name: server.config.name, enabled });
       if (!mountedRef.current) return;
-      setSnapshot(result.snapshot);
+      applySnapshot(result.snapshot);
     } catch (cause) {
       if (!mountedRef.current) return;
-      setSnapshot((current) =>
+      applySnapshot((current) =>
         current
           ? mergeServerIntoSnapshot(current, {
               ...server,
@@ -2083,7 +2099,7 @@ export function XtworkMcpSettings() {
       next.add(key);
       return next;
     });
-    setSnapshot((current) => {
+    applySnapshot((current) => {
       if (!current) return current;
       const optimistic: XtworkMcpServerSnapshot = {
         ...server,
@@ -2094,10 +2110,10 @@ export function XtworkMcpSettings() {
     try {
       const result = await toggleMcpTool(server.config.id, toolName, enabled);
       if (!mountedRef.current) return;
-      setSnapshot(result.snapshot);
+      applySnapshot(result.snapshot);
     } catch (cause) {
       if (!mountedRef.current) return;
-      setSnapshot((current) => {
+      applySnapshot((current) => {
         if (!current) return current;
         const reverted: XtworkMcpServerSnapshot = {
           ...server,
@@ -2132,7 +2148,7 @@ export function XtworkMcpSettings() {
     try {
       const result = await reconnectMcpServer(id);
       if (!mountedRef.current) return;
-      setSnapshot(result.snapshot);
+      applySnapshot(result.snapshot);
       toastManager.add({
         type: "success",
         title: "已触发重新连接",
@@ -2162,7 +2178,7 @@ export function XtworkMcpSettings() {
     try {
       const next = await refreshMcpCatalog();
       if (!mountedRef.current) return;
-      setSnapshot(next);
+      applySnapshot(next);
       setLoadError(null);
       toastManager.add({
         type: "success",
@@ -2289,7 +2305,7 @@ export function XtworkMcpSettings() {
       if (result.status === "redirect") {
         const openOutcome = await openExternalUrlSafe(result.authUrl);
         if (!mountedRef.current) return;
-        setSnapshot((current) =>
+        applySnapshot((current) =>
           current
             ? {
                 ...current,
@@ -2309,7 +2325,7 @@ export function XtworkMcpSettings() {
           reportExternalOpenIssue(openOutcome, "oauth");
         }
       } else if (result.status === "authorized") {
-        setSnapshot((current) =>
+        applySnapshot((current) =>
           current
             ? {
                 ...current,
@@ -2360,7 +2376,7 @@ export function XtworkMcpSettings() {
     try {
       const result = await cancelMcpOAuth(id);
       if (!mountedRef.current) return;
-      setSnapshot((current) =>
+      applySnapshot((current) =>
         current
           ? {
               ...current,
@@ -2403,7 +2419,7 @@ export function XtworkMcpSettings() {
     try {
       const result = await revokeMcpOAuth(id);
       if (!mountedRef.current) return;
-      setSnapshot(result.snapshot);
+      applySnapshot(result.snapshot);
       setConfirmRevokeId(null);
       toastManager.add({
         type: "success",
@@ -2455,7 +2471,7 @@ export function XtworkMcpSettings() {
           ? await updateMcpServer(formDraft.serverId, built.input)
           : await createMcpServer(built.input);
       if (!mountedRef.current) return;
-      setSnapshot(result.snapshot);
+      applySnapshot(result.snapshot);
       setFormOpen(false);
       setFormDraft(null);
       toastManager.add({
@@ -2597,7 +2613,7 @@ export function XtworkMcpSettings() {
         importOverwrite,
       );
       if (!mountedRef.current) return;
-      setSnapshot(result.snapshot);
+      applySnapshot(result.snapshot);
       const parts = [`成功导入 ${result.importedIds.length} 台服务器`];
       if (result.skippedIds.length > 0) {
         parts.push(`跳过 ${result.skippedIds.length} 台已存在项`);
@@ -2633,7 +2649,7 @@ export function XtworkMcpSettings() {
     try {
       const result = await importLocalMcpConfigs(selections, true);
       if (!mountedRef.current) return;
-      setSnapshot(result.snapshot);
+      applySnapshot(result.snapshot);
       const parts = [`成功导入 ${result.importedIds.length} 台服务器`];
       if (result.skippedIds.length > 0) {
         parts.push(`跳过 ${result.skippedIds.length} 台已存在项`);
@@ -2665,7 +2681,7 @@ export function XtworkMcpSettings() {
     try {
       const result = await deleteMcpServer(target.config.id);
       if (!mountedRef.current) return;
-      setSnapshot(result.snapshot);
+      applySnapshot(result.snapshot);
       setDeleteTarget(null);
       toastManager.add({
         type: "success",
@@ -2712,7 +2728,7 @@ export function XtworkMcpSettings() {
     try {
       const result = await createMcpServer(built.input);
       if (!mountedRef.current) return;
-      setSnapshot(result.snapshot);
+      applySnapshot(result.snapshot);
       setInstallItem(null);
       setMainTab("installed");
       toastManager.add({
