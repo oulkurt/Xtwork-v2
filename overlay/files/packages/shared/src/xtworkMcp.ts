@@ -950,13 +950,13 @@ function redactArgTokens(args: readonly string[], secretValues: readonly string[
     const inline = splitInlineFlag(token);
     if (inline !== undefined && inline.value.length > 0) {
       if (!isTemplatePlaceholderValue(inline.value)) {
+        if (isSensitiveMcpKey(inline.flag) && !isSafeTemplatedSecretValue(inline.value)) {
+          out.push(`${token.slice(0, token.indexOf("=") + 1)}${MCP_REDACTED_PLACEHOLDER}`);
+          continue;
+        }
         const redactedInline = redactKnownSecrets(inline.value);
         if (redactedInline !== undefined) {
           out.push(`${token.slice(0, token.indexOf("=") + 1)}${redactedInline}`);
-          continue;
-        }
-        if (isSensitiveMcpKey(inline.flag) && !isSafeTemplatedSecretValue(inline.value)) {
-          out.push(`${token.slice(0, token.indexOf("=") + 1)}${MCP_REDACTED_PLACEHOLDER}`);
           continue;
         }
       }
@@ -975,17 +975,20 @@ function redactArgTokens(args: readonly string[], secretValues: readonly string[
         next !== "--" &&
         !isTemplatePlaceholderValue(next)
       ) {
+        if (!isSafeTemplatedSecretValue(next)) {
+          out.push(token, MCP_REDACTED_PLACEHOLDER);
+          index += 1;
+          continue;
+        }
         const redactedNext = redactKnownSecrets(next);
         if (redactedNext !== undefined) {
           out.push(token, redactedNext);
           index += 1;
           continue;
         }
-        if (!isSafeTemplatedSecretValue(next)) {
-          out.push(token, MCP_REDACTED_PLACEHOLDER);
-          index += 1;
-          continue;
-        }
+        out.push(token, next);
+        index += 1;
+        continue;
       }
     }
     if (!isTemplatePlaceholderValue(token)) {

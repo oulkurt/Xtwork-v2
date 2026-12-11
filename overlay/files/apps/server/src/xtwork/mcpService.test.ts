@@ -1782,4 +1782,143 @@ describe("mcpService legacy migration failure safety", () => {
       expect(afterSerialized).not.toContain("custom-hdr-secret");
     }, { stateDir, secrets: rejectingSecrets });
   });
+
+  it("handles string-form legacy args, denied/stale vault reads, embedded templates, explicit rotations, and prototype keys", async () => {
+    const stateDir = createTempDir();
+    writeFileSync(
+      join(stateDir, "mcp-servers.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "legacy-str-args",
+            name: "Legacy Str Args",
+            enabled: true,
+            transport: {
+              type: "stdio",
+              command: "node",
+              args: "--token=legacy-value '--secret=Bearer demo-token-private-tail'",
+              env: { API_TOKEN: "demo-token", toString: "tostring-secret" },
+              secretEnvKeys: ["API_TOKEN", "toString"],
+            },
+            disabledTools: [],
+          },
+          {
+            id: "legacy-remote-rotate",
+            name: "Legacy Remote Rotate",
+            enabled: true,
+            transport: {
+              type: "remote",
+              url: "http://127.0.0.1:9/mcp?api_key=old-key&constructor=<REDACTED>",
+              transport: "streamable-http",
+              headers: { constructor: "ctor-hdr-secret" },
+              secretHeaderKeys: ["constructor"],
+              requiresOAuth: false,
+            },
+            disabledTools: [],
+          },
+        ],
+      }, null, 2),
+    );
+    const base = memorySecrets();
+    await base.set("env:legacy-str-args:API_TOKEN", "stale-vault-token");
+    await base.set("header:legacy-remote-rotate:constructor", "stale-vault-ctor");
+    let blockVault = true;
+    const gatedSecrets: SecretStore = {
+      get: async (ref) => {
+        if (blockVault && (ref.includes(":API_TOKEN") || ref.includes(":toString") || ref.includes(":constructor") || ref.includes(":api_key"))) {
+          throw new Error("vault read denied");
+        }
+        return base.get(ref);
+      },
+      set: async (ref, value) => {
+        if (blockVault) {
+          throw new Error("vault write denied");
+        }
+        return base.set(ref, value);
+      },
+      delete: (ref) => base.delete(ref),
+    };
+
+    await runService(async ({ service, stdioCalls, remoteCalls }) => {
+      await runFx(service.initialize());
+      expect(stdioCalls[0]?.env).toMatchObject({ API_TOKEN: "demo-token", toString: "tostring-secret" });
+      expect(stdioCalls[0]?.args).toEqual(["--token=legacy-value", "--secret=Bearer demo-token-private-tail"]);
+      expect(remoteCalls[0]?.headers).toMatchObject({ constructor: "ctor-hdr-secret" });
+
+      const snap = await runFx(service.getSnapshot());
+      const strServer = snap.servers.find((entry) => entry.config.id === "legacy-str-args");
+      if (strServer?.config.transport.type !== "stdio") throw new Error("expected stdio");
+      expect(strServer.config.transport.args).toEqual(["--token=<REDACTED>", "--secret=<REDACTED>"]);
+      expect(JSON.stringify(snap)).not.toContain("private-tail");
+      expect(JSON.stringify(snap)).not.toContain("legacy-value");
+      expect(JSON.stringify(snap)).not.toContain("tostring-secret");
+      expect(JSON.stringify(snap)).not.toContain("ctor-hdr-secret");
+
+      await runFx(
+        service.updateServer("legacy-str-args", {
+          name: strServer.config.name,
+          description: "saved while vault down",
+          transport: {
+            type: "stdio",
+            command: "node",
+            args: strServer.config.transport.args,
+            env: { API_TOKEN: KEEP_MCP_SECRET_SENTINEL, toString: KEEP_MCP_SECRET_SENTINEL },
+            secretEnvKeys: ["API_TOKEN", "toString"],
+          },
+        }),
+      );
+      const rawAfterStrSave = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      expect(rawAfterStrSave).toContain("legacy-value");
+      expect(rawAfterStrSave).toContain("private-tail");
+      expect(rawAfterStrSave).toContain("tostring-secret");
+
+      const remoteServer = snap.servers.find((entry) => entry.config.id === "legacy-remote-rotate");
+      if (remoteServer?.config.transport.type !== "remote") throw new Error("expected remote");
+      await runFx(
+        service.updateServer("legacy-remote-rotate", {
+          name: remoteServer.config.name,
+          description: "kept ctor and checked constructor query",
+          transport: {
+            type: "remote",
+            url: remoteServer.config.transport.url,
+            headers: { constructor: KEEP_MCP_SECRET_SENTINEL },
+            secretHeaderKeys: ["constructor"],
+          },
+        }),
+      );
+      const rawAfterRemoteMeta = await readFile(join(stateDir, "mcp-servers.json"), "utf8");
+      expect(rawAfterRemoteMeta).toContain("ctor-hdr-secret");
+      expect(rawAfterRemoteMeta).not.toContain("native code");
+
+      blockVault = false;
+      await runFx(
+        service.updateServer("legacy-remote-rotate", {
+          name: remoteServer.config.name,
+          transport: {
+            type: "remote",
+            url: "http://127.0.0.1:9/mcp?api_key=${NEXT_TOKEN}",
+            secretParams: { NEXT_TOKEN: "brand-new-rotated-secret" },
+            secretParamKeys: ["NEXT_TOKEN"],
+            headers: { constructor: "new-ctor-secret" },
+            secretHeaderKeys: ["constructor"],
+          },
+        }),
+      );
+      expect(remoteCalls[remoteCalls.length - 1]?.url).toBe("http://127.0.0.1:9/mcp?api_key=brand-new-rotated-secret");
+
+      await runFx(
+        service.createServer({
+          name: "Composite Template Arg",
+          transport: {
+            type: "stdio",
+            command: "node",
+            args: ["--token=known-value.${TENANT}.suffix"],
+            env: { API_TOKEN: "known-value", TENANT: "acme" },
+          },
+        }),
+      );
+      expect(stdioCalls[stdioCalls.length - 1]?.args).toEqual(["--token=known-value.acme.suffix"]);
+    }, { stateDir, secrets: gatedSecrets });
+  });
 });

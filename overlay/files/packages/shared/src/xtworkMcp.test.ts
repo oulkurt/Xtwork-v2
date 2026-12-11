@@ -1145,6 +1145,46 @@ describe("validateAndNormalizeServerInput", () => {
     ]);
   });
 
+  it("redacts full sensitive cli flag values even when they also contain a known env secret", () => {
+    const rawConfig: XtworkMcpServerConfig = {
+      id: "partial-redact",
+      name: "Partial Redact",
+      enabled: true,
+      transport: {
+        type: "stdio",
+        command: "node",
+        args: [
+          "--secret=Bearer demo-token-private-tail",
+          "--cookie=session=known-value; csrf=other-value",
+          "--token",
+          "Bearer demo-token-private-tail",
+          "--header=Authorization: Bearer demo-token",
+        ],
+        env: { API_TOKEN: "demo-token", SESSION_KEY: "known-value" },
+        secretEnvKeys: ["API_TOKEN", "SESSION_KEY"],
+      },
+      startupTimeoutSec: 60,
+      toolTimeoutSec: 120,
+      disabledTools: [],
+      installedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const redacted = redactMcpServerConfig(rawConfig);
+    if (redacted.transport.type !== "stdio") throw new Error("expected stdio");
+    expect(redacted.transport.args).toEqual([
+      `--secret=${MCP_REDACTED_PLACEHOLDER}`,
+      `--cookie=${MCP_REDACTED_PLACEHOLDER}`,
+      "--token",
+      MCP_REDACTED_PLACEHOLDER,
+      `--header=Authorization: Bearer ${MCP_REDACTED_PLACEHOLDER}`,
+    ]);
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain("private-tail");
+    expect(serialized).not.toContain("other-value");
+    expect(serialized).not.toContain("demo-token");
+    expect(serialized).not.toContain("known-value");
+  });
+
   it("re-extracting a previously templated arg keeps the placeholder without duplicating secrets", () => {
     const first = validateAndNormalizeServerInput(
       {
