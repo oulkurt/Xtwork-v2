@@ -31,6 +31,7 @@ import { activeStatuses, decodeInbound, isTerminal, makeDispatcher, type ImDispa
 import { MAX_COMPANION_FILE_BYTES, XtworkImMemory, memoryScope } from "./XtworkImMemory.ts";
 import {
   DEFAULT_LEADER_ID,
+  PRIMARY_LEADER_REQUIRED_ERROR,
   containsLeaderArchivedError,
   containsLeaderPausedError,
   desktopContext,
@@ -137,21 +138,22 @@ export interface XtworkPolicyHook {
 }
 
 let activePolicyHook: XtworkPolicyHook | undefined;
-let activeCoordinatorRecovery: (() => Effect.Effect<void>) | undefined;
+let activeCoordinatorRecovery: (() => Effect.Effect<void, ImError>) | undefined;
 
 export function setActiveXtworkPolicyHook(hook: XtworkPolicyHook | undefined): void {
   activePolicyHook = hook;
 }
 
 export function setRegisteredCoordinatorRecovery(
-  recovery: (() => Effect.Effect<void>) | undefined,
+  recovery: (() => Effect.Effect<void, ImError>) | undefined,
 ): void {
   activeCoordinatorRecovery = recovery;
 }
 
-export function recoverRegisteredCoordinator(): Effect.Effect<void> {
-  if (!activeCoordinatorRecovery) return Effect.void;
-  return activeCoordinatorRecovery().pipe(Effect.ignore);
+export function recoverRegisteredCoordinator(): Effect.Effect<void, ImError> {
+  return Effect.suspend(() =>
+    activeCoordinatorRecovery ? activeCoordinatorRecovery() : Effect.void,
+  );
 }
 
 export function verifyXtworkWorkThreadTurnStart(input: {
@@ -857,15 +859,28 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     ? yield* makeLeaderMentionService({
         leaders,
         ...(orchestrator ? { orchestrator } : {}),
-        ensureLeaderThread: (targetLeaderId) => ensureLeaderDesktopThread(baseService, targetLeaderId, false),
+        ensureLeaderThread: (targetLeaderId) =>
+          ensureLeaderDesktopThread(baseService, targetLeaderId, false).pipe(
+            Effect.mapError((error) => (error._tag === "ImError" ? error : imError(String(error)))),
+          ),
       }).pipe(Effect.orElseSucceed(() => undefined))
     : undefined;
 
+  let activeCheckoutScheduler: CheckoutScheduler | undefined;
   const taskQueue = leaders
     ? yield* makeLeaderTaskQueue({
         leaders,
         ...(orchestrator ? { orchestrator } : {}),
         ...(projects ? { projects } : {}),
+        onStopWorkThread: (taskId) =>
+          activeCheckoutScheduler
+            ? activeCheckoutScheduler.stopTask(taskId, "user")
+            : Effect.fail(
+                new ImError({
+                  message: "工作线程调度服务暂不可用。",
+                  code: "WORK_THREAD_SCHEDULER_UNAVAILABLE",
+                }),
+              ),
         onTodoSync: ({ todoItemId, status }) => {
           if (status !== "done" || !plugins?.host) return Effect.void;
           const host = plugins.host;
@@ -883,7 +898,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
       }).pipe(Effect.orElseSucceed(() => undefined))
     : undefined;
 
-  const checkoutScheduler =
+  const checkoutSchedulerResult =
     leaders && taskQueue
       ? yield* makeCheckoutScheduler({
           leaders,
@@ -894,11 +909,14 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           ...(projects ? { managedProjects: projects } : {}),
           ...(projectService ? { projectService } : {}),
           ...(threadManagement ? { threadManagement } : {}),
-        }).pipe(Effect.orElseSucceed(() => undefined))
+        }).pipe(Effect.result)
       : undefined;
+  const checkoutScheduler =
+    checkoutSchedulerResult?._tag === "Success" ? checkoutSchedulerResult.success : undefined;
+  activeCheckoutScheduler = checkoutScheduler;
 
   if (checkoutScheduler) {
-    const recoveryFn = () => checkoutScheduler.recoverOnStartup().pipe(Effect.ignore);
+    const recoveryFn = () => checkoutScheduler.recoverOnStartup();
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         setRegisteredCoordinatorRecovery(recoveryFn);
@@ -910,6 +928,20 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             setRegisteredCoordinatorRecovery(undefined);
           }
           yield* checkoutScheduler.shutdown();
+        }),
+    );
+  } else if (checkoutSchedulerResult?._tag === "Failure") {
+    const failedRecovery = () => Effect.fail(imError(checkoutSchedulerResult.failure));
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        setRegisteredCoordinatorRecovery(failedRecovery);
+        return failedRecovery;
+      }),
+      (registered) =>
+        Effect.sync(() => {
+          if (activeCoordinatorRecovery === registered) {
+            setRegisteredCoordinatorRecovery(undefined);
+          }
         }),
     );
   }
@@ -932,6 +964,16 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
                         .enqueueRunLease({ threadId, runId })
                         .pipe(Effect.asVoid, Effect.ignore)
                     : Effect.void,
+                onWorkThreadCancelledDuringLaunch: ({ threadId, runId }) =>
+                  checkoutScheduler
+                    .enqueueRunLease({ threadId, runId, deferSchedule: true })
+                    .pipe(
+                      Effect.andThen(() =>
+                        checkoutScheduler.requestStop({ threadId, runId, reason: "user" }),
+                      ),
+                      Effect.asVoid,
+                      Effect.ignore,
+                    ),
               }
             : {}),
         }).pipe(Effect.orElseSucceed(() => undefined))
@@ -2100,6 +2142,52 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           } satisfies AwarenessScope)
         : undefined;
       const imPolicy = isRecord(params.imPolicy) ? sanitizeImDelegationPolicy(params.imPolicy) : undefined;
+      const existingPrimaryId = yield* service.leaders.getPrimaryLeaderId();
+      const existingActiveLeaders = existingPrimaryId ? [] : yield* service.leaders.listLeaders();
+      if (!existingPrimaryId && existingActiveLeaders.length === 0) {
+        const primaryRequestId =
+          typeof params.clientRequestId === "string" && params.clientRequestId.trim().length > 0
+            ? params.clientRequestId.trim()
+            : `leaders-post:${randomUUID()}`;
+        const existingDefault = yield* service.leaders.getLeader(DEFAULT_LEADER_ID);
+        if (service.memory && roleText && !existingDefault) {
+          const writeRole = yield* tryWork(() =>
+            service.memory!.write("role", roleText, undefined, DEFAULT_LEADER_ID),
+          ).pipe(Effect.result);
+          if (writeRole._tag === "Failure") {
+            return failure(writeRole.failure.message, 400);
+          }
+        }
+        const primaryCreated = yield* service.leaders
+          .createPrimaryLeader({
+            clientRequestId: primaryRequestId,
+            name,
+            ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
+            ...(roleText !== undefined ? { role: roleText } : {}),
+            ...(parsedCreateProject.present ? { defaultProjectId: parsedCreateProject.value } : {}),
+            ...(awarenessScope ? { awarenessScope } : {}),
+            ...(imPolicy ? { imPolicy } : {}),
+          })
+          .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+        if (primaryCreated._tag === "Success") {
+          if (
+            service.memory &&
+            roleText &&
+            primaryCreated.success.leader.id !== DEFAULT_LEADER_ID
+          ) {
+            yield* tryWork(() =>
+              service.memory!.write("role", roleText, undefined, primaryCreated.success.leader.id),
+            ).pipe(Effect.ignore);
+          }
+          return response({
+            leader: primaryCreated.success.leader,
+            primaryLeaderId: primaryCreated.success.primaryLeaderId,
+          });
+        }
+        if (primaryCreated.failure.code !== "PRIMARY_LEADER_ALREADY_EXISTS") {
+          return failure(primaryCreated.failure.message, 400, primaryCreated.failure.code);
+        }
+      }
       const newLeaderId = `leader-${randomUUID().slice(0, 8)}`;
       if (service.memory && roleText) {
         const writeRole = yield* tryWork(() => service.memory!.write("role", roleText, undefined, newLeaderId)).pipe(
@@ -2209,6 +2297,14 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           const currentPrimaryId = yield* leadersStore.getPrimaryLeaderId();
           if (currentPrimaryId === existingTarget.id) {
             return failure("当前总主管不可直接归档，请先指定新的总主管后再归档。", 409, "PRIMARY_LEADER_ARCHIVE_FORBIDDEN");
+          }
+          const hasActiveWork = yield* leadersStore.hasActiveWorkTasks(existingTarget.id);
+          if (hasActiveWork) {
+            return failure(
+              "该领航员仍有进行中或等待中的工作线程，请先停止或等待完成后再归档。",
+              409,
+              "LEADER_HAS_ACTIVE_WORK_TASKS",
+            );
           }
           if (!service.host?.available) {
             return failure("远程连接服务离线，无法确认暂停积压队列是否已清空，暂不可归档。", 503);
@@ -2348,7 +2444,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           if (archived._tag === "Failure") {
             const status =
               archived.failure.code === "LEADER_HAS_ACTIVE_BINDINGS" ||
-              archived.failure.code === "PRIMARY_LEADER_ARCHIVE_FORBIDDEN"
+              archived.failure.code === "PRIMARY_LEADER_ARCHIVE_FORBIDDEN" ||
+              archived.failure.code === "LEADER_HAS_ACTIVE_WORK_TASKS"
                 ? 409
                 : 400;
             return failure(archived.failure.message, status, archived.failure.code);
@@ -2684,7 +2781,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           })
           .pipe(Effect.result);
         if (queued._tag === "Failure") {
-          const status = queued.failure.code === "LEADER_NOT_FOUND" ? 404 : 400;
+          const code = "code" in queued.failure ? queued.failure.code : undefined;
+          const status = code === "LEADER_NOT_FOUND" ? 404 : 400;
           return failure(queued.failure.message, status);
         }
         const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
@@ -2707,11 +2805,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           })
           .pipe(Effect.result);
         if (woken._tag === "Failure") {
-          const status =
-            woken.failure.code === "TASK_NOT_FOUND" || woken.failure.code === "LEADER_NOT_FOUND"
-              ? 404
-              : 409;
-          return failure(woken.failure.message, status);
+          const code = "code" in woken.failure ? woken.failure.code : undefined;
+          const status = code === "TASK_NOT_FOUND" || code === "LEADER_NOT_FOUND" ? 404 : 409;
+          return failure(woken.failure.message, status, code);
         }
         const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
         return response({ task: woken.success, tasks, counts: summarizeTaskCounts(tasks) });
@@ -2732,11 +2828,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           })
           .pipe(Effect.result);
         if (handed._tag === "Failure") {
-          const status =
-            handed.failure.code === "TASK_NOT_FOUND" || handed.failure.code === "LEADER_NOT_FOUND"
-              ? 404
-              : 409;
-          return failure(handed.failure.message, status);
+          const code = "code" in handed.failure ? handed.failure.code : undefined;
+          const status = code === "TASK_NOT_FOUND" || code === "LEADER_NOT_FOUND" ? 404 : 409;
+          return failure(handed.failure.message, status, code);
         }
         const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
         return response({ task: handed.success, tasks, counts: summarizeTaskCounts(tasks) });
@@ -2766,17 +2860,48 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           })
           .pipe(Effect.result);
         if (updated._tag === "Failure") {
-          const statusCode = updated.failure.code === "TASK_NOT_FOUND" ? 404 : 400;
-          return failure(updated.failure.message, statusCode);
+          const code = "code" in updated.failure ? updated.failure.code : undefined;
+          const statusCode =
+            code === "TASK_NOT_FOUND"
+              ? 404
+              : code === "WORK_THREAD_UPDATE_FORBIDDEN"
+                ? 409
+                : 400;
+          return failure(updated.failure.message, statusCode, code);
         }
         const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
         return response({ task: updated.success, tasks, counts: summarizeTaskCounts(tasks) });
       }
 
       if (taskId && (request.method === "DELETE" || (request.method === "POST" && taskVerb === "cancel"))) {
+        const targetTask = yield* service.taskQueue.getTask(taskId).pipe(Effect.orElseSucceed(() => undefined));
+        if (!targetTask) {
+          return failure("找不到对应的后台任务。", 404, "TASK_NOT_FOUND");
+        }
+        if (targetTask.originThreadId !== null) {
+          if (!service.checkoutScheduler) {
+            return failure("工作线程调度服务暂不可用。", 503, "WORK_THREAD_SCHEDULER_UNAVAILABLE");
+          }
+          const stopRes = yield* service.checkoutScheduler.stopTask(taskId, "user").pipe(Effect.result);
+          if (stopRes._tag === "Failure") {
+            return failure(stopRes.failure.message, 500, stopRes.failure.code);
+          }
+          const latestTask =
+            (yield* service.taskQueue.getTask(taskId).pipe(Effect.orElseSucceed(() => undefined))) ??
+            targetTask;
+          const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
+          return response({ task: latestTask, stop: stopRes.success, tasks, counts: summarizeTaskCounts(tasks) });
+        }
         const cancelled = yield* service.taskQueue.cancelTask(taskId).pipe(Effect.result);
         if (cancelled._tag === "Failure") {
-          return failure(cancelled.failure.message, 404);
+          const code = "code" in cancelled.failure ? cancelled.failure.code : undefined;
+          const statusCode =
+            code === "TASK_NOT_FOUND"
+              ? 404
+              : code === "WORK_THREAD_SCHEDULER_UNAVAILABLE"
+                ? 503
+                : 409;
+          return failure(cancelled.failure.message, statusCode, code);
         }
         const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
         return response({ task: cancelled.success, tasks, counts: summarizeTaskCounts(tasks) });
@@ -2795,7 +2920,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           .applyUpdate({ leaderId, mode, lang })
           .pipe(Effect.result);
         if (applied._tag === "Failure") {
-          const status = applied.failure.code === "LEADER_NOT_FOUND" ? 404 : 400;
+          const code = "code" in applied.failure ? applied.failure.code : undefined;
+          const status = code === "LEADER_NOT_FOUND" ? 404 : 400;
           return failure(applied.failure.message, status);
         }
         return response(applied.success);
@@ -2803,7 +2929,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (writing && verb === "dismiss") {
         const dismissed = yield* service.leaderInstructions.dismissUpdate(leaderId).pipe(Effect.result);
         if (dismissed._tag === "Failure") {
-          const status = dismissed.failure.code === "LEADER_NOT_FOUND" ? 404 : 400;
+          const code = "code" in dismissed.failure ? dismissed.failure.code : undefined;
+          const status = code === "LEADER_NOT_FOUND" ? 404 : 400;
           return failure(dismissed.failure.message, status);
         }
         return response({ instructionUpdate: dismissed.success });
@@ -2811,10 +2938,11 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (writing && verb === "revert") {
         const reverted = yield* service.leaderInstructions.revertUpdate(leaderId).pipe(Effect.result);
         if (reverted._tag === "Failure") {
+          const code = "code" in reverted.failure ? reverted.failure.code : undefined;
           const status =
-            reverted.failure.code === "LEADER_NOT_FOUND"
+            code === "LEADER_NOT_FOUND"
               ? 404
-              : reverted.failure.code === "NO_REVERT_BACKUP"
+              : code === "NO_REVERT_BACKUP"
                 ? 409
                 : 400;
           return failure(reverted.failure.message, status);
@@ -2836,7 +2964,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         })
         .pipe(Effect.result);
       if (submitted._tag === "Failure") {
-        const code = submitted.failure.code;
+        const code = "code" in submitted.failure ? submitted.failure.code : undefined;
         const status =
           code === "LEADER_NOT_FOUND" || code === "ORIGIN_NOT_FOUND"
             ? 404
@@ -3064,16 +3192,36 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       return Effect.gen(function* () {
         const processed = yield* Effect.forEach(rawConnections, (conn) => {
           if (!isRecord(conn) || typeof conn.id !== "string") {
-            return Effect.succeed({ raw: conn, connId: null as string | null, bindingId: null as string | null, confirmedPauseVersion: 0, syncPending: false });
+            return Effect.succeed({
+              raw: conn,
+              connId: null as string | null,
+              bindingId: null as string | null,
+              confirmedPauseVersion: 0,
+              syncPending: false,
+              unboundReason: null as string | null,
+            });
           }
           const connId = conn.id as string;
           return Effect.gen(function* () {
             const connPlatform = sanitizeBindingPlatform(conn.platform) ?? undefined;
             const claimed = isConnectionClaimed(conn);
-            const binding = yield* leadersStore
+            const bindingRes = yield* leadersStore
               .ensureBinding(connId, undefined, connPlatform, claimed)
-              .pipe(Effect.orElseSucceed(() => undefined));
-            if (!binding) return null;
+              .pipe(Effect.result);
+            if (bindingRes._tag === "Failure") {
+              if (imError(bindingRes.failure).code === PRIMARY_LEADER_REQUIRED_ERROR) {
+                return {
+                  raw: conn,
+                  connId,
+                  bindingId: null as string | null,
+                  confirmedPauseVersion: 0,
+                  syncPending: false,
+                  unboundReason: PRIMARY_LEADER_REQUIRED_ERROR,
+                };
+              }
+              return null;
+            }
+            const binding = bindingRes.success;
             if ((connPlatform && binding.platform !== connPlatform) || (claimed && !binding.claimed)) {
               yield* leadersStore.recordBindingPlatform(connId, connPlatform ?? binding.platform ?? "", claimed);
             }
@@ -3091,6 +3239,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                   bindingId: binding.bindingId,
                   confirmedPauseVersion: ownerLeader.pauseVersion,
                   syncPending: false,
+                  unboundReason: null as string | null,
                 };
               }
             }
@@ -3115,16 +3264,32 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               bindingId: stillActive.bindingId,
               confirmedPauseVersion: ownerLeader?.pauseVersion ?? 0,
               syncPending: !syncedAndCurrent,
+              unboundReason: null as string | null,
             };
           }).pipe(Effect.orElseSucceed(() => null));
         });
         const finalSnapshots = yield* leadersStore.listActiveBindingsWithLeaderState();
         const snapshotByConnId = new Map(finalSnapshots.map((entry) => [entry.connectionId, entry]));
         const finalConnections: unknown[] = [];
+        let primaryLeaderRequired = false;
         for (const item of processed) {
           if (item === null) continue;
           if (item.connId === null) {
             finalConnections.push(item.raw);
+            continue;
+          }
+          if (item.unboundReason === PRIMARY_LEADER_REQUIRED_ERROR) {
+            primaryLeaderRequired = true;
+            const rawConn = isRecord(item.raw) ? item.raw : {};
+            finalConnections.push({
+              ...rawConn,
+              leaderId: null,
+              bindingId: null,
+              syncPending: false,
+              unbound: true,
+              bindingErrorCode: PRIMARY_LEADER_REQUIRED_ERROR,
+              bindingError: "请先创建总主管后再绑定远程连接。",
+            });
             continue;
           }
           const stillActive = snapshotByConnId.get(item.connId);
@@ -3151,7 +3316,16 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             });
           }
         }
-        return response({ ...value, connections: finalConnections });
+        return response({
+          ...value,
+          connections: finalConnections,
+          ...(primaryLeaderRequired
+            ? {
+                primaryLeaderRequired: true,
+                code: PRIMARY_LEADER_REQUIRED_ERROR,
+              }
+            : {}),
+        });
       });
     }
     return Effect.succeed(response(value));

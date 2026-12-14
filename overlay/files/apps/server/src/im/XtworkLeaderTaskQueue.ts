@@ -322,6 +322,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     readonly status: LeaderTaskStatus;
     readonly summary?: string | null;
   }) => Effect.Effect<void>;
+  readonly onStopWorkThread?: (taskId: string) => Effect.Effect<unknown, ImError>;
   readonly pollIntervalMs?: number;
   readonly maxWaitMs?: number;
 }) {
@@ -570,6 +571,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     `.pipe(Effect.map((rows) => rows.map(hydrateRow)));
 
   const listTasks = Effect.fnUntraced(function* (filter?: {
+    readonly taskId?: string;
     readonly leaderId?: string;
     readonly status?: LeaderTaskStatus;
     readonly todoItemId?: string;
@@ -582,7 +584,8 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     const rows = yield* sql<TaskRow>`
       SELECT ${selectCols}
       FROM xtwork_leader_tasks
-      WHERE (${filter?.leaderId ?? null} IS NULL OR leader_id = ${filter?.leaderId ?? null})
+      WHERE (${filter?.taskId ?? null} IS NULL OR id = ${filter?.taskId ?? null})
+        AND (${filter?.leaderId ?? null} IS NULL OR leader_id = ${filter?.leaderId ?? null})
         AND (${filter?.status ?? null} IS NULL OR status = ${filter?.status ?? null})
         AND (${filter?.todoItemId ?? null} IS NULL OR todo_item_id = ${filter?.todoItemId ?? null})
         AND (${filter?.originLeaderId ?? null} IS NULL OR origin_leader_id = ${filter?.originLeaderId ?? null})
@@ -1059,6 +1062,12 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     if (!existing) {
       return yield* new ImError({ message: "找不到对应的后台任务。", code: "TASK_NOT_FOUND" });
     }
+    if (existing.originThreadId !== null && input.actor !== "bot") {
+      return yield* new ImError({
+        message: "工作线程状态由真实线程执行同步，不可通过旧版任务面板直接改写。",
+        code: "WORK_THREAD_UPDATE_FORBIDDEN",
+      });
+    }
     if (input.actor === "bot" && input.callerLeaderId && existing.leaderId !== input.callerLeaderId) {
       return yield* new ImError({ message: "无权修改其他领航员的任务。", code: "TASK_FORBIDDEN" });
     }
@@ -1275,6 +1284,12 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     if (!existing) {
       return yield* new ImError({ message: "找不到对应的后台任务。", code: "TASK_NOT_FOUND" });
     }
+    if (existing.originThreadId !== null) {
+      return yield* new ImError({
+        message: "工作线程不支持旧版唤醒操作，请在总主管对话中继续任务。",
+        code: "WORK_THREAD_WAKE_FORBIDDEN",
+      });
+    }
     if (existing.status !== "blocked") {
       return yield* new ImError({
         message: "仅处于阻塞状态的任务可执行唤醒。",
@@ -1326,6 +1341,18 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     }
     if (existing.status === "cancelled" || existing.status === "done") {
       return existing;
+    }
+    if (existing.originThreadId !== null) {
+      if (!deps.onStopWorkThread) {
+        return yield* new ImError({
+          message: "工作线程停止必须经过调度器确认，当前调度服务暂不可用。",
+          code: "WORK_THREAD_SCHEDULER_UNAVAILABLE",
+        });
+      }
+      yield* deps.onStopWorkThread(existing.id);
+      const latest = (yield* getTask(existing.id)) ?? existing;
+      syncTaskBindingCache(latest);
+      return latest;
     }
     const now = Date.now();
     const [updatedRow] = yield* sql<TaskRow>`

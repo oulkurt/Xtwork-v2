@@ -1,24 +1,68 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalJsonInEffect:off effectTryWithoutCatch:off
-import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  EnvironmentId,
+  NodeId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2ProviderCapabilities,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderThread,
+} from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Etag from "effect/http/Etag";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
+import { HttpServer } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as NetAddress from "effect/net/NetAddress";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import * as Stream from "effect/Stream";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as CommandOutputHub from "../orchestration-v2/CommandOutputHub.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderEventIngestor from "../orchestration-v2/ProviderEventIngestor.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import type { ThreadLaunchInput } from "../orchestration-v2/ThreadLaunchService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { makeCheckoutScheduler, type RunStopInspection } from "./XtworkCheckoutScheduler.ts";
 import { runNavigatorTaskTool } from "./XtworkImMcp.ts";
 import {
   DEFAULT_LEADER_ID,
+  ImApprovals,
   imError,
   normalizeExecutionContext,
 } from "./XtworkImSecurity.ts";
 import {
+  XtworkIm,
   resolveXtworkNavigatorCallerRole,
+  route as xtworkImRoute,
   setActiveXtworkPolicyHook,
 } from "./XtworkImService.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
@@ -27,6 +71,23 @@ import {
   makeLeaderWorkThreads,
   parseRelativeDeliverablePath,
 } from "./XtworkLeaderWorkThreads.ts";
+
+const nodeFsp = process.getBuiltinModule("node:fs/promises") as {
+  readonly mkdir: (path: string, opts?: { readonly recursive?: boolean }) => Promise<string | undefined>;
+  readonly mkdtemp: (prefix: string) => Promise<string>;
+  readonly rm: (path: string, opts?: { readonly recursive?: boolean; readonly force?: boolean }) => Promise<void>;
+  readonly symlink: (target: string, path: string) => Promise<void>;
+  readonly writeFile: (path: string, data: string, enc: "utf8") => Promise<void>;
+};
+const nodePath = process.getBuiltinModule("node:path") as {
+  readonly join: (...paths: string[]) => string;
+};
+const mkdir = nodeFsp.mkdir;
+const mkdtemp = nodeFsp.mkdtemp;
+const rm = nodeFsp.rm;
+const symlink = nodeFsp.symlink;
+const writeFile = nodeFsp.writeFile;
+const join = nodePath.join;
 
 function makeTempSqliteLayer(dbPath: string) {
   return NodeSqliteClient.layer({ filename: dbPath }).pipe(Layer.provide(NodeServices.layer));
@@ -871,5 +932,823 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
     expect(() => parseRelativeDeliverablePath("~/home.md")).toThrow();
     expect(() => parseRelativeDeliverablePath("a/\0b.md")).toThrow();
     expect(() => parseRelativeDeliverablePath("   ")).toThrow();
+  });
+
+  it("refreshes trusted MCP run binding on Turn 2 of reused local Chief and work-thread sessions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-reused-session-turn2-"));
+    try {
+      const projA = join(dir, "proj-a");
+      const scratchRoot = join(dir, "scratch");
+      await mkdir(projA, { recursive: true });
+      await mkdir(scratchRoot, { recursive: true });
+
+      const piDriver = ProviderDriverKind.make("pi");
+      const piInstanceId = ProviderInstanceId.make("xtworkPi");
+      const modelSelection = { instanceId: piInstanceId, model: "xtwork/standard" };
+      const capabilities: OrchestrationV2ProviderCapabilities = {
+        ...CodexProviderCapabilitiesV2,
+        sessions: {
+          ...CodexProviderCapabilitiesV2.sessions,
+          supportsMultipleProviderThreadsPerSession: false,
+        },
+      };
+
+      const openedSessionIds: string[] = [];
+      const startedTurns: Array<{ readonly threadId: string; readonly runId: string }> = [];
+      const fakeAdapter = ProviderAdapter.ProviderAdapterV2.of({
+        driver: piDriver,
+        instanceId: piInstanceId,
+        getCapabilities: () => Effect.succeed(capabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: (input) =>
+          Effect.gen(function* () {
+            openedSessionIds.push(`${input.threadId}:${input.providerSessionId}`);
+            const openedAt = yield* DateTime.now;
+            const session: OrchestrationV2ProviderSession = {
+              id: input.providerSessionId,
+              driver: piDriver,
+              providerInstanceId: piInstanceId,
+              status: "ready",
+              cwd: input.runtimePolicy.cwd ?? scratchRoot,
+              model: modelSelection.model,
+              capabilities,
+              createdAt: openedAt,
+              updatedAt: openedAt,
+              lastError: null,
+            };
+            return {
+              driver: piDriver,
+              instanceId: piInstanceId,
+              providerSessionId: input.providerSessionId,
+              get providerSession() {
+                return session;
+              },
+              events: Stream.never,
+              ensureThread: () => Effect.die("ensureThread unused"),
+              resumeThread: (threadInput) => Effect.succeed(threadInput.providerThread),
+              startTurn: (turnInput) =>
+                Effect.sync(() => {
+                  startedTurns.push({ threadId: turnInput.threadId, runId: turnInput.runId });
+                }),
+              interruptTurn: () => Effect.void,
+              steerTurn: () => Effect.void,
+              unloadThread: () => Effect.void,
+              respondToRuntimeRequest: () => Effect.void,
+              readThreadSnapshot: () => Effect.die("readThreadSnapshot unused"),
+              rollbackThread: () => Effect.die("rollbackThread unused"),
+              forkThread: () => Effect.die("forkThread unused"),
+            } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+          }),
+      });
+
+      const fakeHttpServer = HttpServer.HttpServer.of({
+        address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 43124),
+        serve: (() => Effect.void) as HttpServer.HttpServer["Service"]["serve"],
+      });
+      const fakeEnvironment = ServerEnvironment.ServerEnvironment.of({
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("env-turn2-test")),
+        getDescriptor: Effect.die("unused"),
+      });
+
+      const dbLayer = SqlitePersistence.layerMemory;
+      const storesLayer = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
+        Layer.provide(dbLayer),
+      );
+      const sinkLayer = EventSink.layer.pipe(
+        Layer.provide(Layer.mergeAll(storesLayer, dbLayer)),
+      );
+      const mcpRegistryLayer = Layer.effect(
+        McpSessionRegistry.McpSessionRegistry,
+        McpSessionRegistry.__testing.make(),
+      ).pipe(
+        Layer.provide(Layer.succeed(HttpServer.HttpServer, fakeHttpServer)),
+        Layer.provide(Layer.succeed(ServerEnvironment.ServerEnvironment, fakeEnvironment)),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+      const adapterRegistryLayer = ProviderAdapterRegistry.layerSingle(fakeAdapter);
+      const eventIngestorLayer = ProviderEventIngestor.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: () => Effect.undefined,
+            }),
+            sinkLayer,
+            IdAllocator.layer,
+            storesLayer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveBranchName: () => Effect.succeed(null),
+            }),
+          ),
+        ),
+      );
+      const psmLayer = ProviderSessionManager.layerWithOptions({
+        idleTimeoutMs: 60_000,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            adapterRegistryLayer,
+            McpProviderSessions.layer,
+            CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(sinkLayer, storesLayer))),
+            sinkLayer,
+            IdAllocator.layer,
+            eventIngestorLayer,
+            mcpRegistryLayer,
+            storesLayer,
+            ProviderInstallationGate.layer,
+          ),
+        ),
+      );
+      const testLayer = Layer.mergeAll(
+        dbLayer,
+        storesLayer,
+        sinkLayer,
+        IdAllocator.layer,
+        mcpRegistryLayer,
+        McpProviderSessions.layer,
+        psmLayer,
+      ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+      const rt = makeFakeRuntime({
+        realProjects: [{ id: "proj-a", title: "Project A", workspaceRoot: projA }],
+        scratchProjectId: "proj-scratch",
+        scratchRoot,
+      });
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const psm = yield* ProviderSessionManager.ProviderSessionManagerV2;
+            const mcpRegistry = yield* McpSessionRegistry.McpSessionRegistry;
+            const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+            const idAllocator = yield* IdAllocator.IdAllocatorV2;
+            const now = yield* DateTime.now;
+
+            const leaders = yield* makeLeaderStore();
+            const chief = yield* leaders.createPrimaryLeader({
+              clientRequestId: "turn2-chief-1",
+              name: "小瞳",
+            });
+            const chiefThreadId = ThreadId.make("xtwork-leader-turn2");
+            const chiefRun1 = RunId.make("run-chief-1");
+            const chiefRun2 = RunId.make("run-chief-2");
+            yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: chiefThreadId });
+            rt.registerThread({
+              id: chiefThreadId,
+              projectId: "proj-scratch",
+              title: "小瞳",
+              runs: [
+                { id: chiefRun1, userMessageId: "msg-chief-1", status: "completed" },
+                { id: chiefRun2, userMessageId: "msg-chief-2", status: "running" },
+              ],
+            });
+
+            const taskQueue = yield* makeLeaderTaskQueue({
+              leaders,
+              orchestrator: rt.orchestrator as never,
+              projects: rt.projects as never,
+            });
+            const workThreads = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              orchestrator: rt.orchestrator as never,
+              threadLaunch: rt.threadLaunch as never,
+              projects: rt.projects as never,
+              projectService: rt.projectService as never,
+            });
+
+            const chiefPsId = ProviderSessionId.make("ps-chief-turn2");
+            const chiefProviderThread: OrchestrationV2ProviderThread = {
+              id: idAllocator.derive.providerThread({ driver: piDriver, nativeThreadId: "native-chief" }),
+              driver: piDriver,
+              providerInstanceId: piInstanceId,
+              providerSessionId: chiefPsId,
+              appThreadId: chiefThreadId,
+              ownerNodeId: null,
+              nativeThreadRef: { driver: piDriver, nativeId: "native-chief", strength: "strong" },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            };
+
+            const chiefSession1 = yield* psm.open({
+              providerSessionId: chiefPsId,
+              threadId: chiefThreadId,
+              runId: chiefRun1,
+              modelSelection,
+              runtimePolicy: { cwd: scratchRoot, runtimeMode: "approval-required", interactionMode: "default" },
+            });
+            yield* chiefSession1.startTurn({
+              threadId: chiefThreadId,
+              providerThread: chiefProviderThread,
+              runId: chiefRun1,
+              runOrdinal: 1,
+              attemptId: RunAttemptId.make("att-chief-1"),
+              nodeId: NodeId.make("node-chief-1"),
+              prompt: "Turn 1",
+              modelSelection,
+              runtimePolicy: { cwd: scratchRoot, runtimeMode: "approval-required", interactionMode: "default" },
+              attachments: [],
+            } as never);
+
+            const chiefCred = yield* mcpSessions.read(chiefThreadId);
+            expect(chiefCred).toBeDefined();
+            const chiefRawToken = chiefCred!.authorizationHeader.replace(/^Bearer\s+/, "");
+            const scopeAfterTurn1 = yield* mcpRegistry.resolve(chiefRawToken);
+            expect(scopeAfterTurn1?.thread.runId).toBe(chiefRun1);
+
+            const chiefSession2 = yield* psm.open({
+              providerSessionId: chiefPsId,
+              threadId: chiefThreadId,
+              runId: chiefRun2,
+              modelSelection,
+              runtimePolicy: { cwd: scratchRoot, runtimeMode: "approval-required", interactionMode: "default" },
+            });
+            expect(openedSessionIds.filter((s) => s.startsWith(`${chiefThreadId}:`))).toHaveLength(1);
+            yield* chiefSession2.startTurn({
+              threadId: chiefThreadId,
+              providerThread: chiefProviderThread,
+              runId: chiefRun2,
+              runOrdinal: 2,
+              attemptId: RunAttemptId.make("att-chief-2"),
+              nodeId: NodeId.make("node-chief-2"),
+              prompt: "Turn 2 dispatch",
+              modelSelection,
+              runtimePolicy: { cwd: scratchRoot, runtimeMode: "approval-required", interactionMode: "default" },
+              attachments: [],
+            } as never);
+
+            const scopeAfterTurn2 = yield* mcpRegistry.resolve(chiefRawToken);
+            expect(scopeAfterTurn2?.thread.runId).toBe(chiefRun2);
+
+            const mcpService = {
+              leaders,
+              taskQueue,
+              workThreads,
+              orchestrator: rt.orchestrator as never,
+            };
+            const dispatched = (yield* runNavigatorTaskTool(
+              mcpService,
+              {
+                threadId: scopeAfterTurn2?.thread.threadId,
+                runId: scopeAfterTurn2?.thread.runId,
+                providerSessionId: scopeAfterTurn2?.thread.providerSessionId,
+                requireProviderSession: true,
+              },
+              "navigator__task_dispatch",
+              {
+                clientRequestId: "turn2-dispatch-req",
+                items: [{ title: "Turn 2 工作", description: "验证复用会话", projectId: "proj-a" }],
+              },
+            )) as { dispatchGroupId: string; tasks: Array<{ taskId: string; threadId: string }> };
+            expect(dispatched.tasks).toHaveLength(1);
+
+            const workTaskId = dispatched.tasks[0]!.taskId;
+            const workThreadId = ThreadId.make(dispatched.tasks[0]!.threadId);
+            const workRun1 = RunId.make("run-work-1");
+            const workRun2 = RunId.make("run-work-turn2");
+            rt.registerThread({
+              id: workThreadId,
+              projectId: "proj-a",
+              title: "Turn 2 工作",
+              runs: [
+                { id: workRun1, userMessageId: "work-msg-1", status: "completed" },
+                { id: workRun2, userMessageId: "work-msg-2", status: "running" },
+              ],
+            });
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE xtwork_leader_tasks SET run_id = ${workRun2} WHERE id = ${workTaskId}`;
+
+            const workPsId = ProviderSessionId.make("ps-work-turn2");
+            const workProviderThread: OrchestrationV2ProviderThread = {
+              id: idAllocator.derive.providerThread({ driver: piDriver, nativeThreadId: "native-work" }),
+              driver: piDriver,
+              providerInstanceId: piInstanceId,
+              providerSessionId: workPsId,
+              appThreadId: workThreadId,
+              ownerNodeId: null,
+              nativeThreadRef: { driver: piDriver, nativeId: "native-work", strength: "strong" },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            };
+
+            const workSession1 = yield* psm.open({
+              providerSessionId: workPsId,
+              threadId: workThreadId,
+              runId: workRun1,
+              modelSelection,
+              runtimePolicy: { cwd: projA, runtimeMode: "approval-required", interactionMode: "default" },
+            });
+            yield* workSession1.startTurn({
+              threadId: workThreadId,
+              providerThread: workProviderThread,
+              runId: workRun1,
+              runOrdinal: 1,
+              attemptId: RunAttemptId.make("att-work-1"),
+              nodeId: NodeId.make("node-work-1"),
+              prompt: "Work Turn 1",
+              modelSelection,
+              runtimePolicy: { cwd: projA, runtimeMode: "approval-required", interactionMode: "default" },
+              attachments: [],
+            } as never);
+
+            const workCred = yield* mcpSessions.read(workThreadId);
+            const workRawToken = workCred!.authorizationHeader.replace(/^Bearer\s+/, "");
+            expect((yield* mcpRegistry.resolve(workRawToken))?.thread.runId).toBe(workRun1);
+
+            expect(openedSessionIds.filter((s) => s.startsWith(`${workThreadId}:`))).toHaveLength(1);
+            yield* workSession1.startTurn({
+              threadId: workThreadId,
+              providerThread: workProviderThread,
+              runId: workRun2,
+              runOrdinal: 2,
+              attemptId: RunAttemptId.make("att-work-2"),
+              nodeId: NodeId.make("node-work-2"),
+              prompt: "Work Turn 2",
+              modelSelection,
+              runtimePolicy: { cwd: projA, runtimeMode: "approval-required", interactionMode: "default" },
+              attachments: [],
+            } as never);
+
+            const workScope2 = yield* mcpRegistry.resolve(workRawToken);
+            expect(workScope2?.thread.runId).toBe(workRun2);
+            const workUpdated = (yield* runNavigatorTaskTool(
+              mcpService,
+              {
+                threadId: workScope2?.thread.threadId,
+                runId: workScope2?.thread.runId,
+                providerSessionId: workScope2?.thread.providerSessionId,
+                requireProviderSession: true,
+              },
+              "navigator__task_update",
+              {
+                taskId: workTaskId,
+                outcomeKind: "completed",
+                resultSummary: "Turn 2 汇报成功",
+              },
+            )) as { updated: boolean; task: { resultSummary: string | null } };
+            expect(workUpdated.updated).toBe(true);
+            expect(workUpdated.task.resultSummary).toBe("Turn 2 汇报成功");
+            expect(startedTurns).toHaveLength(4);
+          }).pipe(Effect.provide(testLayer)),
+        ),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles concurrent cancel during batch launch atomically without launching cancelled item 2 or clobbering scheduler waiting state", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-cancel-during-launch-"));
+    try {
+      const projA = join(dir, "proj-a");
+      const projB = join(dir, "proj-b");
+      await mkdir(projA, { recursive: true });
+      await mkdir(projB, { recursive: true });
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      const rt = makeFakeRuntime({
+        realProjects: [
+          { id: "proj-a", title: "Project A", workspaceRoot: projA },
+          { id: "proj-b", title: "Project B", workspaceRoot: projB },
+        ],
+        scratchProjectId: "proj-scratch",
+        scratchRoot: join(dir, "scratch"),
+      });
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const leaders = yield* makeLeaderStore();
+            const chief = yield* leaders.createPrimaryLeader({
+              clientRequestId: "chief-cdl-1",
+              name: "小瞳",
+            });
+            const chiefThreadId = ThreadId.make("xtwork-leader-cdl");
+            const chiefRunId = RunId.make("run-cdl-1");
+            yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: chiefThreadId });
+            rt.registerThread({
+              id: chiefThreadId,
+              projectId: "proj-scratch",
+              title: "小瞳",
+              runs: [{ id: chiefRunId, userMessageId: "msg-cdl-1", status: "running" }],
+            });
+
+            const taskQueue = yield* makeLeaderTaskQueue({
+              leaders,
+              orchestrator: rt.orchestrator as never,
+              projects: rt.projects as never,
+            });
+            const scheduler = yield* makeCheckoutScheduler({
+              leaders,
+              taskQueue,
+              resolveCheckoutKey: () => Effect.succeed("/checkout/cdl"),
+              inspectRunState: () => Effect.succeed({ runTerminal: false, hasRunningProviderTurn: true }),
+            });
+
+            let launchIndex = 0;
+            const cancelledDuringLaunchCalls: Array<{ readonly taskId: string; readonly runId: string }> = [];
+            const interceptingThreadLaunch = {
+              launch: (input: ThreadLaunchInput) =>
+                Effect.gen(function* () {
+                  launchIndex += 1;
+                  const result = yield* rt.threadLaunch.launch(input);
+                  const allTasks = yield* taskQueue.listTasks({ originThreadId: chiefThreadId });
+                  const sorted = [...allTasks].sort((a, b) => a.id.localeCompare(b.id));
+                  if (launchIndex === 1) {
+                    const item0 = sorted[0]!;
+                    const item1 = sorted[1]!;
+                    const item2 = sorted[2]!;
+                    yield* scheduler.stopTask(item1.id, "user");
+                    yield* sql`
+                      UPDATE xtwork_leader_tasks
+                      SET waiting_reason = 'checkout_busy',
+                          revision = revision + 1
+                      WHERE id = ${item0.id}
+                    `;
+                    expect(item2.status).toBe("queued");
+                  } else if (launchIndex === 2) {
+                    const item2 = sorted[2]!;
+                    yield* scheduler.stopTask(item2.id, "user");
+                  }
+                  return result;
+                }),
+            };
+
+            const workThreads = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              orchestrator: rt.orchestrator as never,
+              threadLaunch: interceptingThreadLaunch as never,
+              projects: rt.projects as never,
+              projectService: rt.projectService as never,
+              onWorkThreadCancelledDuringLaunch: ({ taskId, runId }) =>
+                Effect.sync(() => {
+                  cancelledDuringLaunchCalls.push({ taskId, runId });
+                }),
+            });
+
+            const res = yield* workThreads.dispatchGroup({
+              origin: {
+                leaderId: chief.leader.id,
+                threadId: chiefThreadId,
+                runId: chiefRunId,
+                providerSessionId: "ps-cdl",
+              },
+              clientRequestId: "req-cdl-batch",
+              items: [
+                { title: "任务 0", description: "scheduler sets checkout_busy", projectId: "proj-a" },
+                { title: "任务 1", description: "cancelled while item 0 launches", projectId: "proj-b" },
+                { title: "任务 2", description: "cancelled while itself launches", projectId: "proj-a" },
+              ],
+            });
+
+            expect(rt.launchCalls.map((c) => c.title)).toEqual(["任务 0", "任务 2"]);
+            expect(res.tasks[0]!.status).toBe("in_progress");
+            expect(res.tasks[1]!.status).toBe("cancelled");
+            expect(res.tasks[2]!.status).toBe("cancelled");
+
+            const dbItem0 = (yield* taskQueue.getTask(res.tasks[0]!.taskId))!;
+            expect(dbItem0.waitingReason).toBe("checkout_busy");
+            expect(dbItem0.runId).toBeTruthy();
+
+            const dbItem1 = (yield* taskQueue.getTask(res.tasks[1]!.taskId))!;
+            expect(dbItem1.status).toBe("cancelled");
+            expect(dbItem1.runId).toBeNull();
+
+            const dbItem2 = (yield* taskQueue.getTask(res.tasks[2]!.taskId))!;
+            expect(dbItem2.status).toBe("cancelled");
+            expect(cancelledDuringLaunchCalls).toHaveLength(1);
+            expect(cancelledDuringLaunchCalls[0]!.taskId).toBe(dbItem2.id);
+          }).pipe(Effect.provide(dbLayer)),
+        ),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles mid-batch [project A, scratch fail, project B] without orphaning project B and supports replay after defaultProjectId changes plus SQL taskId lookup past 100 tasks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-midbatch-hash-sql-"));
+    try {
+      const projA = join(dir, "proj-a");
+      const projB = join(dir, "proj-b");
+      await mkdir(projA, { recursive: true });
+      await mkdir(projB, { recursive: true });
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      const rt = makeFakeRuntime({
+        realProjects: [
+          { id: "proj-a", title: "Project A", workspaceRoot: projA },
+          { id: "proj-b", title: "Project B", workspaceRoot: projB },
+        ],
+        scratchProjectId: "proj-scratch",
+        scratchRoot: join(dir, "scratch"),
+        failScratchFolder: true,
+      });
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const leaders = yield* makeLeaderStore();
+            const chief = yield* leaders.createPrimaryLeader({
+              clientRequestId: "chief-mb-1",
+              name: "小瞳",
+              defaultProjectId: "proj-a",
+            });
+            const chiefThreadId = ThreadId.make("xtwork-leader-mb");
+            const chiefRunId = RunId.make("run-mb-1");
+            yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: chiefThreadId });
+            rt.registerThread({
+              id: chiefThreadId,
+              projectId: "proj-scratch",
+              title: "小瞳",
+              runs: [{ id: chiefRunId, userMessageId: "msg-mb-1", status: "running" }],
+            });
+
+            const taskQueue = yield* makeLeaderTaskQueue({
+              leaders,
+              orchestrator: rt.orchestrator as never,
+              projects: rt.projects as never,
+            });
+            const workThreads = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              orchestrator: rt.orchestrator as never,
+              threadLaunch: rt.threadLaunch as never,
+              projects: rt.projects as never,
+              projectService: rt.projectService as never,
+            });
+
+            const midBatch = yield* workThreads.dispatchGroup({
+              origin: {
+                leaderId: chief.leader.id,
+                threadId: chiefThreadId,
+                runId: chiefRunId,
+                providerSessionId: "ps-mb",
+              },
+              clientRequestId: "req-midbatch",
+              items: [
+                { title: "项目 A 任务", description: "正常启动 A", projectId: "proj-a" },
+                { title: "无项目失败任务", description: "scratch 分配失败", projectId: null },
+                { title: "项目 B 任务", description: "不能被遗留为 queued", projectId: "proj-b" },
+              ],
+            });
+            expect(midBatch.tasks.map((t) => t.status)).toEqual(["in_progress", "blocked", "in_progress"]);
+            expect(rt.launchCalls.map((c) => c.title)).toEqual(["项目 A 任务", "项目 B 任务"]);
+            const dbMidB = (yield* taskQueue.getTask(midBatch.tasks[2]!.taskId))!;
+            expect(dbMidB.status).toBe("in_progress");
+            expect(dbMidB.runId).toBeTruthy();
+
+            const firstDefaultDispatch = yield* workThreads.dispatchGroup({
+              origin: {
+                leaderId: chief.leader.id,
+                threadId: chiefThreadId,
+                runId: chiefRunId,
+                providerSessionId: "ps-mb",
+              },
+              clientRequestId: "req-default-proj-replay",
+              items: [{ title: "默认项目派单", description: "省略 projectId" }],
+            });
+            expect(firstDefaultDispatch.replayed).toBe(false);
+            expect(firstDefaultDispatch.tasks[0]!.projectId).toBe("proj-a");
+
+            yield* leaders.updateLeader(chief.leader.id, { defaultProjectId: "proj-b" });
+            const replayedAfterDefaultChange = yield* workThreads.dispatchGroup({
+              origin: {
+                leaderId: chief.leader.id,
+                threadId: chiefThreadId,
+                runId: chiefRunId,
+                providerSessionId: "ps-mb",
+              },
+              clientRequestId: "req-default-proj-replay",
+              items: [{ title: "默认项目派单", description: "省略 projectId" }],
+            });
+            expect(replayedAfterDefaultChange.replayed).toBe(true);
+            expect(replayedAfterDefaultChange.tasks[0]!.taskId).toBe(firstDefaultDispatch.tasks[0]!.taskId);
+            expect(replayedAfterDefaultChange.tasks[0]!.projectId).toBe("proj-a");
+
+            const baseTime = yield* Clock.currentTimeMillis;
+            for (let i = 0; i < 110; i += 1) {
+              const id = `wt-bulk-${String(i).padStart(3, "0")}`;
+              const ts = baseTime + i * 10;
+              yield* sql`
+                INSERT INTO xtwork_leader_tasks (
+                  id, leader_id, title, description, project_id, status, tags_json,
+                  thread_id, origin_leader_id, origin_thread_id, origin_run_id,
+                  origin_request_message_id, dispatch_group_id, dispatch_hash,
+                  workspace_mode, created_at, updated_at
+                )
+                VALUES (
+                  ${id}, ${chief.leader.id}, ${`Bulk ${i}`}, 'bulk', 'proj-a',
+                  'done', '[]', ${`thr-bulk-${i}`}, ${chief.leader.id}, ${chiefThreadId},
+                  ${chiefRunId}, 'msg-mb-1', 'dg-bulk', 'hash-bulk', 'write', ${ts}, ${ts}
+                )
+              `;
+            }
+
+            const oldestFound = (yield* runNavigatorTaskTool(
+              { leaders, taskQueue, workThreads, orchestrator: rt.orchestrator as never },
+              {
+                threadId: chiefThreadId,
+                runId: chiefRunId,
+                providerSessionId: "ps-mb",
+                requireProviderSession: true,
+              },
+              "navigator__task_status",
+              { taskId: "wt-bulk-000" },
+            )) as { tasks: Array<{ taskId: string }> };
+            expect(oldestFound.tasks.map((t) => t.taskId)).toEqual(["wt-bulk-000"]);
+          }).pipe(Effect.provide(dbLayer)),
+        ),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("routes legacy work-thread cancel through checkoutScheduler.stopTask and rejects legacy wake/handoff/patch on new work threads", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-legacy-panel-work-"));
+    try {
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const leaders = yield* makeLeaderStore();
+            const chief = yield* leaders.createPrimaryLeader({
+              clientRequestId: "chief-leg-1",
+              name: "小瞳",
+            });
+            const specialist = yield* leaders.createLeader({ name: "专项领航员", role: "开发" });
+
+            let schedulerRef: Effect.Success<ReturnType<typeof makeCheckoutScheduler>> | undefined;
+            const taskQueue = yield* makeLeaderTaskQueue({
+              leaders,
+              onStopWorkThread: (taskId) =>
+                schedulerRef
+                  ? schedulerRef.stopTask(taskId, "user")
+                  : Effect.fail(imError("missing scheduler")),
+            });
+            const runStates = new Map<string, RunStopInspection>([
+              ["thr-work-active:run-work-active", { runTerminal: false, hasRunningProviderTurn: true }],
+            ]);
+            const scheduler = yield* makeCheckoutScheduler({
+              leaders,
+              taskQueue,
+              resolveCheckoutKey: () => Effect.succeed("/checkout/legacy-route"),
+              inspectRunState: (threadId, runId) =>
+                Effect.succeed(
+                  runStates.get(`${threadId}:${runId}`) ?? {
+                    runTerminal: false,
+                    hasRunningProviderTurn: true,
+                  },
+                ),
+            });
+            schedulerRef = scheduler;
+
+            const now = yield* Clock.currentTimeMillis;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                blocked_reason, thread_id, run_id, origin_leader_id, origin_thread_id,
+                origin_run_id, origin_request_message_id, dispatch_group_id, dispatch_hash,
+                workspace_mode, outcome_kind, created_at, updated_at
+              )
+              VALUES (
+                'wt-blocked-1', ${chief.leader.id}, '阻塞工作线程', 'desc', 'proj-1',
+                'blocked', '[]', '需要用户确认', 'thr-work-blocked', NULL, ${chief.leader.id},
+                'thr-chief', 'run-chief', 'msg-chief', 'dg-leg', 'hash-leg', 'write', 'needs_user',
+                ${now}, ${now}
+              )
+            `;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                thread_id, run_id, origin_leader_id, origin_thread_id,
+                origin_run_id, origin_request_message_id, dispatch_group_id, dispatch_hash,
+                workspace_mode, created_at, updated_at
+              )
+              VALUES (
+                'wt-active-1', ${chief.leader.id}, '运行中工作线程', 'desc', 'proj-1',
+                'in_progress', '[]', 'thr-work-active', 'run-work-active', ${chief.leader.id},
+                'thr-chief', 'run-chief', 'msg-chief', 'dg-leg', 'hash-leg', 'write',
+                ${now}, ${now}
+              )
+            `;
+            yield* scheduler.enqueueRunLease({
+              threadId: "thr-work-active",
+              runId: "run-work-active",
+            });
+
+            const imServiceLayer = Layer.succeed(XtworkIm, {
+              approvals: new ImApprovals(),
+              leaders,
+              taskQueue,
+              checkoutScheduler: scheduler,
+              markReplySucceeded: () => {},
+              hasReplySucceeded: () => false,
+              eventsSince: () => [],
+            });
+            const authLayer = Layer.succeed(EnvironmentAuth, {
+              authenticateHttpRequest: () =>
+                Effect.succeed({
+                  sessionId: "s-leg",
+                  subject: "desktop-bootstrap",
+                  method: "bearer-access-token",
+                  scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                }),
+            } as never);
+            const appLayer = Layer.mergeAll(
+              xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+              authLayer,
+            ).pipe(
+              Layer.provide(HttpPlatform.layer),
+              Layer.provide(Etag.layerWeak),
+              Layer.provide(NodeServices.layer),
+            );
+            const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+            try {
+              const callApi = (method: string, path: string, body?: unknown) =>
+                Effect.promise(async () => {
+                  const res = await handler(
+                    new Request(`http://localhost/api/xtwork/im/${path}`, {
+                      method,
+                      headers: {
+                        authorization: "Bearer desktop-token",
+                        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+                      },
+                      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+                    }),
+                  );
+                  return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+                });
+
+              const wakeRes = yield* callApi(
+                "POST",
+                `leaders/${chief.leader.id}/tasks/wt-blocked-1/wake`,
+                { replyText: "继续" },
+              );
+              expect(wakeRes.status).toBe(409);
+              expect(wakeRes.json.code).toBe("WORK_THREAD_WAKE_FORBIDDEN");
+              expect((yield* taskQueue.getTask("wt-blocked-1"))?.status).toBe("blocked");
+
+              const handoffRes = yield* callApi(
+                "POST",
+                `leaders/${chief.leader.id}/tasks/wt-blocked-1/handoff`,
+                { targetLeaderId: specialist.id },
+              );
+              expect(handoffRes.status).toBe(409);
+              expect(handoffRes.json.code).toBe("WORK_THREAD_HANDOFF_FORBIDDEN");
+
+              const patchRes = yield* callApi(
+                "PATCH",
+                `leaders/${chief.leader.id}/tasks/wt-blocked-1`,
+                { status: "queued" },
+              );
+              expect(patchRes.status).toBe(409);
+              expect(patchRes.json.code).toBe("WORK_THREAD_UPDATE_FORBIDDEN");
+              expect((yield* taskQueue.getTask("wt-blocked-1"))?.status).toBe("blocked");
+
+              const cancelRes = yield* callApi(
+                "POST",
+                `leaders/${chief.leader.id}/tasks/wt-active-1/cancel`,
+                {},
+              );
+              expect(cancelRes.status).toBe(200);
+              const taskAfterCancel = (yield* taskQueue.getTask("wt-active-1"))!;
+              expect(taskAfterCancel.status).toBe("in_progress");
+              expect(taskAfterCancel.waitingReason).toBe("stopping");
+              const leaseAfterCancel = yield* scheduler.getLease("thr-work-active", "run-work-active");
+              expect(leaseAfterCancel?.state).toBe("stopping");
+              expect(leaseAfterCancel?.stopReason).toBe("user");
+
+              runStates.set("thr-work-active:run-work-active", {
+                runTerminal: true,
+                hasRunningProviderTurn: false,
+              });
+              const settled = yield* scheduler.confirmAndSettleStop("thr-work-active", "run-work-active");
+              expect(settled.released).toBe(true);
+              expect((yield* taskQueue.getTask("wt-active-1"))?.status).toBe("cancelled");
+            } finally {
+              yield* Effect.promise(() => dispose());
+            }
+          }).pipe(Effect.provide(dbLayer)),
+        ),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

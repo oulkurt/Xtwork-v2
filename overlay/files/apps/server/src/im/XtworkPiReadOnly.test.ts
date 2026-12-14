@@ -1,11 +1,12 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { describe, expect, it } from "vite-plus/test";
 import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+import { imError } from "./XtworkImSecurity.ts";
 import { imToolAllowed, runNavigatorMemoryTool, runNavigatorTaskTool } from "./XtworkImMcp.ts";
 import {
   READ_ONLY_WORK_THREAD_POLICY_DIGEST,
@@ -14,6 +15,7 @@ import {
   setActiveXtworkPolicyHook,
   verifyXtworkWorkThreadTurnStart,
   type XtworkPolicyHook,
+  type XtworkWorkThreadStartCheck,
 } from "./XtworkImService.ts";
 import { makeLeaderMemoryStore } from "./XtworkLeaderMemoryStore.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
@@ -35,7 +37,7 @@ describe("Xtwork read-only work thread server enforcement (Slice 3)", () => {
           const leaderMemories = yield* makeLeaderMemoryStore();
           const taskQueue = yield* makeLeaderTaskQueue({ leaders });
 
-          const now = Date.now();
+          const now = yield* Clock.currentTimeMillis;
           yield* sql`
             INSERT INTO xtwork_leader_tasks (
               id, leader_id, title, description, project_id, status, tags_json,
@@ -97,32 +99,50 @@ describe("Xtwork read-only work thread server enforcement (Slice 3)", () => {
             verifyWorkThreadTurnStart: (input) =>
               Effect.gen(function* () {
                 const task = yield* taskQueue.getTaskByThreadId(input.threadId);
-                if (!task || task.originThreadId === null) return { allowed: true };
+                if (!task || task.originThreadId === null) {
+                  const ok: XtworkWorkThreadStartCheck = { allowed: true };
+                  return ok;
+                }
                 const assignee = yield* leaders.getLeader(task.leaderId);
                 if (!assignee || assignee.status !== "active") {
-                  return { allowed: false, workspaceMode: task.workspaceMode, reason: "inactive" };
+                  const denied: XtworkWorkThreadStartCheck = {
+                    allowed: false,
+                    workspaceMode: task.workspaceMode,
+                    reason: "inactive",
+                  };
+                  return denied;
                 }
                 const allowedScope =
                   task.projectId === null
                     ? scopeAllowsNoProject(assignee.awarenessScope)
                     : scopeAllowsProject(assignee.awarenessScope, task.projectId);
                 if (!allowedScope) {
-                  return { allowed: false, workspaceMode: task.workspaceMode, reason: "scope denied" };
+                  const denied: XtworkWorkThreadStartCheck = {
+                    allowed: false,
+                    workspaceMode: task.workspaceMode,
+                    reason: "scope denied",
+                  };
+                  return denied;
                 }
                 if (task.workspaceMode === "read") {
                   const isBundledPi =
                     input.providerInstanceId === PI_INSTANCE_ID &&
                     (input.providerDriver === undefined || input.providerDriver === "pi");
                   if (!isBundledPi) {
-                    return {
+                    const denied: XtworkWorkThreadStartCheck = {
                       allowed: false,
                       workspaceMode: "read",
                       reason: "non-pi read-only denied",
                     };
+                    return denied;
                   }
                 }
-                return { allowed: true, workspaceMode: task.workspaceMode };
-              }),
+                const allowed: XtworkWorkThreadStartCheck = {
+                  allowed: true,
+                  workspaceMode: task.workspaceMode,
+                };
+                return allowed;
+              }).pipe(Effect.orDie),
             resolveProviderPolicy: (threadId, runId, nativeId) => {
               const bound = taskQueue.getTaskBindingByThreadSync(threadId);
               if (bound?.isWorkThread && bound.workspaceMode === "read") {
@@ -136,9 +156,15 @@ describe("Xtwork read-only work thread server enforcement (Slice 3)", () => {
               return leaders.resolveProviderPolicySync(threadId, runId, nativeId);
             },
             hasPersistedRunPolicy: leaders.hasRunPolicySync,
-            bindRunPolicyInTxn: leaders.bindRunPolicySql,
+            bindRunPolicyInTxn: (commandId, threadId, runId) =>
+              leaders
+                .bindRunPolicySql(commandId, threadId, runId)
+                .pipe(Effect.mapError((error) => (error._tag === "ImError" ? error : imError(String(error))))),
             publishBoundRunPolicySync: leaders.publishBoundRunPolicySync,
-            recordNativeThreadPolicy: leaders.recordNativeThreadPolicy,
+            recordNativeThreadPolicy: (threadId, nativeThreadId, policyDigest) =>
+              leaders
+                .recordNativeThreadPolicy(threadId, nativeThreadId, policyDigest)
+                .pipe(Effect.mapError((error) => imError(String(error)))),
             getProtectedContext: leaders.getProtectedContextSync,
           };
 

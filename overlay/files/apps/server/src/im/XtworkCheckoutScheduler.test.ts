@@ -1,6 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   CommandId,
+  ProjectId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -10,24 +12,54 @@ import {
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Etag from "effect/http/Etag";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
+import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import { ProjectService } from "../project/ProjectService.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import {
   DEFAULT_EXECUTION_TIMEOUT_MS,
+  UNRESOLVED_CHECKOUT_KEY_PREFIX,
   isXtworkCheckoutLeaseGateEnabled,
   makeCheckoutScheduler,
   resolveCheckoutKeyForPath,
   type RunStopInspection,
 } from "./XtworkCheckoutScheduler.ts";
+import { ImApprovals, imError } from "./XtworkImSecurity.ts";
+import {
+  XtworkIm,
+  layer as xtworkImLayer,
+  recoverRegisteredCoordinator,
+  route as xtworkImRoute,
+  setRegisteredCoordinatorRecovery,
+} from "./XtworkImService.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import { makeLeaderTaskQueue } from "./XtworkLeaderTaskQueue.ts";
+
+const nodeFs = process.getBuiltinModule("node:fs") as {
+  readonly mkdtempSync: (prefix: string) => string;
+  readonly mkdirSync: (path: string, opts?: { readonly recursive?: boolean }) => void;
+  readonly rmSync: (path: string, opts?: { readonly recursive?: boolean; readonly force?: boolean }) => void;
+  readonly symlinkSync: (target: string, path: string) => void;
+  readonly writeFileSync: (path: string, data: string) => void;
+};
+const nodePath = process.getBuiltinModule("node:path") as {
+  readonly join: (...paths: string[]) => string;
+};
 
 const tempDirs: string[] = [];
 
@@ -36,7 +68,7 @@ const sqliteMemoryLayer = NodeSqliteClient.layer({ filename: ":memory:" }).pipe(
 );
 
 function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = nodeFs.mkdtempSync(nodePath.join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
 }
@@ -44,7 +76,7 @@ function makeTempDir(prefix: string): string {
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) rmSync(dir, { recursive: true, force: true });
+    if (dir) nodeFs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -58,9 +90,10 @@ function createWorkTaskSql(
     readonly projectId: string | null;
     readonly workspaceMode?: "read" | "write";
     readonly title?: string;
+    readonly now?: number;
   },
 ) {
-  const now = Date.now();
+  const now = input.now ?? 1_700_000_000_000;
   return sql`
     INSERT INTO xtwork_leader_tasks (
       id, leader_id, title, description, project_id, status, tags_json,
@@ -93,30 +126,30 @@ function createWorkTaskSql(
 describe("XtworkCheckoutScheduler (Slice 3)", () => {
   it("resolves canonical checkout keys across symlinks, subdirectories, linked git worktrees, and scratch dirs", () => {
     const base = makeTempDir("xtwork-checkout-key-");
-    const repoRoot = join(base, "repo-a");
-    const repoSubdir = join(repoRoot, "apps", "server");
-    mkdirSync(join(repoRoot, ".git"), { recursive: true });
-    mkdirSync(repoSubdir, { recursive: true });
+    const repoRoot = nodePath.join(base, "repo-a");
+    const repoSubdir = nodePath.join(repoRoot, "apps", "server");
+    nodeFs.mkdirSync(nodePath.join(repoRoot, ".git"), { recursive: true });
+    nodeFs.mkdirSync(repoSubdir, { recursive: true });
 
-    const symlinkAlias = join(base, "repo-a-link");
-    symlinkSync(repoRoot, symlinkAlias);
+    const symlinkAlias = nodePath.join(base, "repo-a-link");
+    nodeFs.symlinkSync(repoRoot, symlinkAlias);
 
-    const linkedWorktree = join(base, "repo-a-wt2");
-    const linkedSubdir = join(linkedWorktree, "packages", "web");
-    mkdirSync(linkedSubdir, { recursive: true });
-    writeFileSync(join(linkedWorktree, ".git"), "gitdir: ../repo-a/.git/worktrees/wt2\n");
+    const linkedWorktree = nodePath.join(base, "repo-a-wt2");
+    const linkedSubdir = nodePath.join(linkedWorktree, "packages", "web");
+    nodeFs.mkdirSync(linkedSubdir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(linkedWorktree, ".git"), "gitdir: ../repo-a/.git/worktrees/wt2\n");
 
-    const plainDir = join(base, "plain-project");
-    mkdirSync(plainDir, { recursive: true });
+    const plainDir = nodePath.join(base, "plain-project");
+    nodeFs.mkdirSync(plainDir, { recursive: true });
 
-    const scratchA = join(repoRoot, "scratch-a");
-    const scratchB = join(repoRoot, "scratch-b");
-    mkdirSync(scratchA, { recursive: true });
-    mkdirSync(scratchB, { recursive: true });
+    const scratchA = nodePath.join(repoRoot, "scratch-a");
+    const scratchB = nodePath.join(repoRoot, "scratch-b");
+    nodeFs.mkdirSync(scratchA, { recursive: true });
+    nodeFs.mkdirSync(scratchB, { recursive: true });
 
     const rootKey = resolveCheckoutKeyForPath(repoRoot);
     expect(resolveCheckoutKeyForPath(repoSubdir)).toBe(rootKey);
-    expect(resolveCheckoutKeyForPath(join(symlinkAlias, "apps", "server"))).toBe(rootKey);
+    expect(resolveCheckoutKeyForPath(nodePath.join(symlinkAlias, "apps", "server"))).toBe(rootKey);
 
     const wtKey = resolveCheckoutKeyForPath(linkedWorktree);
     expect(wtKey).not.toBe(rootKey);
@@ -422,7 +455,7 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
             workspaceMode: "write",
           });
 
-          const nowIso = new Date().toISOString();
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
           yield* sql`
             INSERT INTO orchestration_v2_projection_runs (
               run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json
@@ -602,7 +635,7 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
                     commandId: command.commandId,
                     status: "accepted",
                     resultSequence: 1,
-                    acceptedAt: new Date().toISOString(),
+                    acceptedAt: DateTime.formatIso(DateTime.nowUnsafe()),
                     error: null,
                   },
                 } as never);
@@ -708,6 +741,455 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
           expect(stoppedTask?.status).toBe("cancelled");
           expect(stoppedTask?.outcomeKind).toBe("stopped");
           expect(stoppedTask?.waitingReason).toBeNull();
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("defers recoverRegisteredCoordinator until routesReady completes, enables lease gate before effect worker starts, and aborts worker start on recovery failure", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const routesReady = yield* Deferred.make<void>();
+          const beforeEffectWorker = Deferred.await(routesReady).pipe(
+            Effect.andThen(() => recoverRegisteredCoordinator()),
+          );
+
+          let recoveryCalls = 0;
+          let effectWorkerStarted = false;
+          const gateBefore = isXtworkCheckoutLeaseGateEnabled();
+          expect(gateBefore).toBe(false);
+
+          const leaders = yield* makeLeaderStore();
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+          const scheduler = yield* makeCheckoutScheduler({
+            leaders,
+            taskQueue,
+            resolveCheckoutKey: () => Effect.succeed("/checkout/startup"),
+          });
+          yield* Effect.addFinalizer(() => scheduler.shutdown());
+
+          setRegisteredCoordinatorRecovery(() =>
+            Effect.gen(function* () {
+              recoveryCalls += 1;
+              yield* scheduler.recoverOnStartup({ startBackgroundLoops: false });
+            }),
+          );
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => setRegisteredCoordinatorRecovery(undefined)),
+          );
+          yield* Deferred.succeed(routesReady, undefined);
+
+          yield* beforeEffectWorker.pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                expect(isXtworkCheckoutLeaseGateEnabled()).toBe(true);
+                effectWorkerStarted = true;
+              }),
+            ),
+          );
+          expect(recoveryCalls).toBe(1);
+          expect(effectWorkerStarted).toBe(true);
+
+          const failingRoutesReady = yield* Deferred.make<void>();
+          const failingBeforeWorker = Deferred.await(failingRoutesReady).pipe(
+            Effect.andThen(() => recoverRegisteredCoordinator()),
+          );
+          let workerStartedAfterFailure = false;
+          setRegisteredCoordinatorRecovery(() =>
+            Effect.fail(imError("Simulated coordinator recovery DB failure")),
+          );
+          yield* Deferred.succeed(failingRoutesReady, undefined);
+
+          const failedStart = yield* failingBeforeWorker
+            .pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  workerStartedAfterFailure = true;
+                }),
+              ),
+              Effect.result,
+            );
+          expect(failedStart._tag).toBe("Failure");
+          expect(workerStartedAfterFailure).toBe(false);
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("serializes same-checkout writes in production XtworkIm.layer wiring and keeps tasks waiting on directory resolution failure instead of falling back to threadId", async () => {
+    const repoDir = makeTempDir("xtwork-prod-wiring-");
+    nodeFs.mkdirSync(nodePath.join(repoDir, ".git"), { recursive: true });
+    const subA = nodePath.join(repoDir, "pkg-a");
+    nodeFs.mkdirSync(subA, { recursive: true });
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          let directoryLookupEnabled = true;
+          const threads = new Map<
+            string,
+            { readonly id: ThreadId; readonly projectId: ProjectId; readonly worktreePath: string | null }
+          >([
+            [
+              "thr-prod-w1",
+              {
+                id: ThreadId.make("thr-prod-w1"),
+                projectId: ProjectId.make("proj-shared"),
+                worktreePath: subA,
+              },
+            ],
+            [
+              "thr-prod-w2",
+              {
+                id: ThreadId.make("thr-prod-w2"),
+                projectId: ProjectId.make("proj-shared"),
+                worktreePath: null,
+              },
+            ],
+            [
+              "thr-prod-user",
+              {
+                id: ThreadId.make("thr-prod-user"),
+                projectId: ProjectId.make("proj-shared"),
+                worktreePath: null,
+              },
+            ],
+            [
+              "thr-unresolved",
+              {
+                id: ThreadId.make("thr-unresolved"),
+                projectId: ProjectId.make("proj-shared"),
+                worktreePath: null,
+              },
+            ],
+          ]);
+
+          const fakeProjectionLayer = Layer.succeed(ProjectionStoreV2, {
+            findThread: (threadId: ThreadId) =>
+              Effect.succeed(
+                directoryLookupEnabled && threadId !== "thr-prod-w2"
+                  ? (threads.get(threadId) ?? null)
+                  : null,
+              ),
+          } as never);
+
+          const fakeOrchestratorLayer = Layer.succeed(OrchestratorV2, {
+            getThreadShell: (threadId: ThreadId) =>
+              Effect.succeed(directoryLookupEnabled ? (threads.get(threadId) ?? null) : null),
+            getThreadRecords: () => Effect.succeed({ runs: [], attempts: [], providerTurns: [], messages: [] }),
+            dispatch: () => Effect.succeed({ storedEvents: [] }),
+            streamDomainEvents: undefined as never,
+          } as never);
+
+          const fakeProjectServiceLayer = Layer.succeed(ProjectService, {
+            getById: (projectId: ProjectId) =>
+              Effect.succeed(
+                directoryLookupEnabled && projectId === "proj-shared"
+                  ? Option.some({ id: projectId, workspaceRoot: repoDir, title: "Shared Repo" })
+                  : Option.none(),
+              ),
+          } as never);
+
+          const imService = yield* XtworkIm.pipe(
+            Effect.provide(
+              xtworkImLayer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    fakeProjectionLayer,
+                    fakeOrchestratorLayer,
+                    fakeProjectServiceLayer,
+                    EffectOutbox.layer,
+                    NodeServices.layer,
+                    Layer.succeed(ManagedProjectFolders, {
+                      isScratchProject: () => Effect.succeed(false),
+                    } as never),
+                    Layer.succeed(ServerSettingsService, {} as never),
+                    Layer.succeed(SqlClient.SqlClient, sql),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          expect(imService.checkoutScheduler).toBeDefined();
+          expect(imService.leaders).toBeDefined();
+          expect(imService.taskQueue).toBeDefined();
+          const scheduler = imService.checkoutScheduler!;
+          const leaders = imService.leaders!;
+          const taskQueue = imService.taskQueue!;
+
+          const chief = yield* leaders.ensureDefaultLeader();
+          const now = yield* Clock.currentTimeMillis;
+          for (const [id, threadId] of [
+            ["task-prod-w1", "thr-prod-w1"],
+            ["task-prod-w2", "thr-prod-w2"],
+            ["task-unresolved", "thr-unresolved"],
+          ] as const) {
+            yield* createWorkTaskSql(sql, {
+              id,
+              leaderId: chief.id,
+              threadId,
+              originThreadId: "thr-chief",
+              projectId: "proj-shared",
+              workspaceMode: "write",
+              now,
+            });
+          }
+
+          const l1 = yield* scheduler.enqueueRunLease({ threadId: "thr-prod-w1", runId: "run-w1" });
+          const l2 = yield* scheduler.enqueueRunLease({ threadId: "thr-prod-w2", runId: "run-w2" });
+          const lUser = yield* scheduler.enqueueRunLease({ threadId: "thr-prod-user", runId: "run-u1" });
+
+          expect(l1?.state).toBe("held");
+          expect(l1?.slot).toBe(1);
+          expect(l2?.state).toBe("waiting");
+          expect(l2?.checkoutKey).toBe(l1?.checkoutKey);
+          expect((yield* taskQueue.getTask("task-prod-w2"))?.waitingReason).toBe("checkout_busy");
+          expect(lUser?.state).toBe("waiting");
+          expect(lUser?.checkoutKey).toBe(l1?.checkoutKey);
+
+          directoryLookupEnabled = false;
+          const unresolvedLease = yield* scheduler.enqueueRunLease({
+            threadId: "thr-unresolved",
+            runId: "run-unres",
+          });
+          expect(unresolvedLease?.state).toBe("waiting");
+          expect(unresolvedLease?.checkoutKey.startsWith(UNRESOLVED_CHECKOUT_KEY_PREFIX)).toBe(true);
+          expect(unresolvedLease?.checkoutKey.startsWith("thread:")).toBe(false);
+          expect((yield* taskQueue.getTask("task-unresolved"))?.waitingReason).toBe("preparing");
+
+          directoryLookupEnabled = true;
+          yield* scheduler.schedule();
+          const retriedLease = yield* scheduler.getLease("thr-unresolved", "run-unres");
+          expect(retriedLease?.checkoutKey).toBe(l1?.checkoutKey);
+          expect(retriedLease?.state).toBe("waiting");
+          expect((yield* taskQueue.getTask("task-unresolved"))?.waitingReason).toBe("checkout_busy");
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("never releases a stopping write lease when status query or interrupt fails or run is missing", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.ensureDefaultLeader();
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+          let queryMode: "fail" | "missing" | "pending_turn" | "confirmed_terminal" = "fail";
+          const now = yield* Clock.currentTimeMillis;
+          yield* createWorkTaskSql(sql, {
+            id: "task-stop-1",
+            leaderId: chief.id,
+            threadId: "thr-stop-1",
+            originThreadId: "thr-chief",
+            projectId: "proj-stop",
+            workspaceMode: "write",
+            now,
+          });
+          yield* createWorkTaskSql(sql, {
+            id: "task-stop-2",
+            leaderId: chief.id,
+            threadId: "thr-stop-2",
+            originThreadId: "thr-chief",
+            projectId: "proj-stop",
+            workspaceMode: "write",
+            now,
+          });
+
+          const scheduler = yield* makeCheckoutScheduler({
+            leaders,
+            taskQueue,
+            resolveCheckoutKey: () => Effect.succeed("/checkout/fail-closed-stop"),
+            orchestrator: {
+              dispatch: () => Effect.fail(imError("Interrupt dispatch transport failed")) as never,
+              getThreadRecords: () => {
+                if (queryMode === "fail") {
+                  return Effect.fail(imError("Projection query failed")) as never;
+                }
+                if (queryMode === "missing") {
+                  return Effect.succeed({ runs: [], attempts: [], providerTurns: [] }) as never;
+                }
+                if (queryMode === "pending_turn") {
+                  return Effect.succeed({
+                    runs: [{ id: "run-stop-1", status: "interrupted", activeAttemptId: "att-1" }],
+                    attempts: [{ id: "att-1", runId: "run-stop-1" }],
+                    providerTurns: [{ id: "pt-1", runAttemptId: "att-1", status: "pending" }],
+                  }) as never;
+                }
+                return Effect.succeed({
+                  runs: [{ id: "run-stop-1", status: "interrupted", activeAttemptId: "att-1" }],
+                  attempts: [{ id: "att-1", runId: "run-stop-1" }],
+                  providerTurns: [{ id: "pt-1", runAttemptId: "att-1", status: "interrupted" }],
+                }) as never;
+              },
+              streamDomainEvents: undefined as never,
+            },
+          });
+
+          const l1 = yield* scheduler.enqueueRunLease({ threadId: "thr-stop-1", runId: "run-stop-1" });
+          const l2 = yield* scheduler.enqueueRunLease({ threadId: "thr-stop-2", runId: "run-stop-2" });
+          expect(l1?.state).toBe("held");
+          expect(l2?.state).toBe("waiting");
+
+          const stopOnFail = yield* scheduler.requestStop({
+            threadId: "thr-stop-1",
+            runId: "run-stop-1",
+            reason: "user",
+          });
+          expect(stopOnFail.released).toBe(false);
+          expect(stopOnFail.state).toBe("stopping");
+          expect((yield* scheduler.getLease("thr-stop-2", "run-stop-2"))?.state).toBe("waiting");
+
+          queryMode = "missing";
+          const confirmOnMissing = yield* scheduler.confirmAndSettleStop("thr-stop-1", "run-stop-1");
+          expect(confirmOnMissing.released).toBe(false);
+          expect((yield* scheduler.getLease("thr-stop-1", "run-stop-1"))?.state).toBe("stopping");
+          expect((yield* scheduler.getLease("thr-stop-2", "run-stop-2"))?.state).toBe("waiting");
+
+          queryMode = "pending_turn";
+          const confirmOnPending = yield* scheduler.confirmAndSettleStop("thr-stop-1", "run-stop-1");
+          expect(confirmOnPending.released).toBe(false);
+          expect((yield* scheduler.getLease("thr-stop-1", "run-stop-1"))?.state).toBe("stopping");
+
+          queryMode = "confirmed_terminal";
+          const confirmTerminal = yield* scheduler.confirmAndSettleStop("thr-stop-1", "run-stop-1");
+          expect(confirmTerminal.released).toBe(true);
+          expect(yield* scheduler.getLease("thr-stop-1", "run-stop-1")).toBeUndefined();
+          expect((yield* scheduler.getLease("thr-stop-2", "run-stop-2"))?.state).toBe("held");
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("refuses archiving a specialist Navigator while it has waiting/paused work tasks and permits archive after stopping them", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
+          const specialist = yield* leaders.createLeader({ name: "专项架构师", role: "架构评审" });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+          const runStates = new Map<string, RunStopInspection>([
+            ["thr-spec-wait:run-spec-1", { runTerminal: true, hasRunningProviderTurn: false }],
+          ]);
+          const scheduler = yield* makeCheckoutScheduler({
+            leaders,
+            taskQueue,
+            resolveCheckoutKey: () => Effect.succeed("/checkout/spec"),
+            inspectRunState: (threadId, runId) =>
+              Effect.succeed(
+                runStates.get(`${threadId}:${runId}`) ?? {
+                  runTerminal: false,
+                  hasRunningProviderTurn: true,
+                },
+              ),
+          });
+
+          yield* leaders.updateLeader(specialist.id, { status: "paused" });
+          yield* createWorkTaskSql(sql, {
+            id: "task-spec-wait",
+            leaderId: specialist.id,
+            threadId: "thr-spec-wait",
+            originThreadId: "thr-chief",
+            projectId: "proj-spec",
+            workspaceMode: "write",
+            now: yield* Clock.currentTimeMillis,
+          });
+          const waitingLease = yield* scheduler.enqueueRunLease({
+            threadId: "thr-spec-wait",
+            runId: "run-spec-1",
+          });
+          expect(waitingLease?.state).toBe("waiting");
+          expect((yield* taskQueue.getTask("task-spec-wait"))?.waitingReason).toBe("navigator_paused");
+
+          const directArchive = yield* leaders.archiveLeader(specialist.id).pipe(Effect.result);
+          expect(directArchive._tag).toBe("Failure");
+          if (directArchive._tag === "Failure") {
+            expect(imError(directArchive.failure).code).toBe("LEADER_HAS_ACTIVE_WORK_TASKS");
+          }
+
+          const fakeHost = {
+            available: true,
+            request: async (method: string) => {
+              if (method === "paused.list") return { items: [], heldCount: 0 };
+              if (method === "connections.list") return { connections: [] };
+              return { ok: true };
+            },
+          };
+          const imServiceLayer = Layer.succeed(XtworkIm, {
+            host: fakeHost as never,
+            approvals: new ImApprovals(),
+            leaders,
+            taskQueue,
+            checkoutScheduler: scheduler,
+            markReplySucceeded: () => {},
+            hasReplySucceeded: () => false,
+            eventsSince: () => [],
+          });
+          const authLayer = Layer.succeed(EnvironmentAuth, {
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: "s-arch",
+                subject: "desktop-bootstrap",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              }),
+          } as never);
+          const appLayer = Layer.mergeAll(
+            xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+            authLayer,
+          ).pipe(
+            Layer.provide(HttpPlatform.layer),
+            Layer.provide(Etag.layerWeak),
+            Layer.provide(NodeServices.layer),
+          );
+          const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+          try {
+            const blockedArchive = yield* Effect.promise(async () => {
+              const res = await handler(
+                new Request(`http://localhost/api/xtwork/im/leaders/${specialist.id}/archive`, {
+                  method: "POST",
+                  headers: {
+                    authorization: "Bearer desktop-token",
+                    "content-type": "application/json",
+                  },
+                  body: JSON.stringify({}),
+                }),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+            expect(blockedArchive.status).toBe(409);
+            expect(blockedArchive.json.code).toBe("LEADER_HAS_ACTIVE_WORK_TASKS");
+
+            const stopped = yield* scheduler.stopTask("task-spec-wait", "user");
+            expect(stopped.released).toBe(true);
+            expect((yield* taskQueue.getTask("task-spec-wait"))?.status).toBe("cancelled");
+
+            const allowedArchive = yield* Effect.promise(async () => {
+              const res = await handler(
+                new Request(`http://localhost/api/xtwork/im/leaders/${specialist.id}/archive`, {
+                  method: "POST",
+                  headers: {
+                    authorization: "Bearer desktop-token",
+                    "content-type": "application/json",
+                  },
+                  body: JSON.stringify({}),
+                }),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+            expect(allowedArchive.status).toBe(200);
+            expect((allowedArchive.json.leader as { status: string }).status).toBe("archived");
+          } finally {
+            yield* Effect.promise(() => dispose());
+          }
         }).pipe(Effect.provide(sqliteMemoryLayer)),
       ),
     );

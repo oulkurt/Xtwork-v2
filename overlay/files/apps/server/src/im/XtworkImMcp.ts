@@ -518,17 +518,14 @@ export const runNavigatorTaskTool = Effect.fnUntraced(function* (
       const originTasks = yield* service.taskQueue.listTasks({
         originLeaderId: pinnedLeader.id,
         originThreadId: caller.threadId,
+        ...(filterTaskId !== undefined ? { taskId: filterTaskId } : {}),
         ...(filterGroupId !== undefined ? { dispatchGroupId: filterGroupId } : {}),
         limit: 100,
       });
-      const matched =
-        filterTaskId !== undefined
-          ? originTasks.filter((task) => task.id === filterTaskId)
-          : originTasks;
-      if (filterTaskId !== undefined && matched.length === 0) {
+      if (filterTaskId !== undefined && originTasks.length === 0) {
         return yield* imError("找不到当前总主管对话派发的指定工作任务。");
       }
-      return { tasks: matched.map(formatTaskStatusView) };
+      return { tasks: originTasks.map(formatTaskStatusView) };
     }
 
     if (boundTask && !boundTask.isWorkThread) {
@@ -541,18 +538,17 @@ export const runNavigatorTaskTool = Effect.fnUntraced(function* (
 
     const legacyOwnTasks = yield* service.taskQueue.listTasks({
       leaderId: pinnedLeader.id,
+      ...(filterTaskId !== undefined ? { taskId: filterTaskId } : {}),
       ...(filterGroupId !== undefined ? { dispatchGroupId: filterGroupId } : {}),
       limit: 100,
     });
     const scoped = legacyOwnTasks.filter(
       (task) => task.originThreadId === null || task.originThreadId === caller.threadId,
     );
-    const matched =
-      filterTaskId !== undefined ? scoped.filter((task) => task.id === filterTaskId) : scoped;
-    if (filterTaskId !== undefined && matched.length === 0) {
+    if (filterTaskId !== undefined && scoped.length === 0) {
       return yield* imError("找不到当前领航员权限范围内的指定任务。");
     }
-    return { tasks: matched.map(formatTaskStatusView) };
+    return { tasks: scoped.map(formatTaskStatusView) };
   }
 
   if (name === "navigator__task_list") {

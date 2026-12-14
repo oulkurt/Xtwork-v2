@@ -1,10 +1,9 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
-import { isAbsolute } from "node:path";
 import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import type { ThreadLaunchService, ThreadLaunchWorkspaceStrategy } from "../orchestration-v2/ThreadLaunchService.ts";
 import type { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
@@ -127,8 +126,7 @@ export function parseRelativeDeliverablePath(raw: unknown): string {
     trimmed.startsWith("\\") ||
     trimmed.startsWith("~") ||
     trimmed.startsWith("@") ||
-    /^[a-zA-Z]:/.test(trimmed) ||
-    isAbsolute(trimmed)
+    /^[a-zA-Z]:/.test(trimmed)
   ) {
     throw new Error("交付物仅接受目标工作目录内的相对路径。");
   }
@@ -202,6 +200,11 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
     readonly threadId: ThreadId;
     readonly runId: RunId | null;
     readonly workspaceMode: WorkspaceMode;
+  }) => Effect.Effect<void>;
+  readonly onWorkThreadCancelledDuringLaunch?: (input: {
+    readonly taskId: string;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
   }) => Effect.Effect<void>;
 }) {
   const sql = yield* SqlClient.SqlClient;
@@ -398,13 +401,12 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
       });
     }
 
-    const activeRealProjects = yield* listActiveRealProjects();
-    const realProjectById = new Map(activeRealProjects.map((p) => [p.id, p]));
-
-    const resolvedItems: Array<{
+    const normalizedRawItems: Array<{
       readonly title: string;
       readonly description: string;
-      readonly projectId: string | null;
+      readonly rawProject:
+        | { readonly mode: "default" }
+        | { readonly mode: "explicit"; readonly value: string | null };
       readonly assigneeLeaderId: string;
       readonly workspaceMode: WorkspaceMode;
     }> = [];
@@ -439,54 +441,13 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
           code: "ASSIGNEE_NOT_FOUND",
         });
       }
-      const assignee =
-        assigneeLeaderId === primary.id ? primary : yield* deps.leaders.getLeader(assigneeLeaderId);
-      if (!assignee || assignee.status === "archived") {
-        return yield* new ImError({
-          message: "指定的执行领航员不存在或已归档。",
-          code: "ASSIGNEE_NOT_FOUND",
-        });
-      }
-
-      const access = resolveAuthorizedWorkspaces({
-        chiefScope: primary.awarenessScope,
-        assigneeScope: assignee.awarenessScope,
-        activeRealProjects: activeRealProjects.map((p) => ({ id: p.id, title: p.title })),
-      });
-
-      let resolvedProjectId: string | null;
+      let rawProject:
+        | { readonly mode: "default" }
+        | { readonly mode: "explicit"; readonly value: string | null };
       if (rawItem.projectId === undefined) {
-        if (assignee.defaultProjectId !== null) {
-          if (!realProjectById.has(assignee.defaultProjectId)) {
-            return yield* new ImError({
-              message: `执行领航员的默认项目不存在：${assignee.defaultProjectId}`,
-              code: "PROJECT_NOT_FOUND",
-            });
-          }
-          if (!access.allowedProjectIds.has(assignee.defaultProjectId)) {
-            return yield* new ImError({
-              message: `当前权限不允许访问项目：${assignee.defaultProjectId}`,
-              code: "PROJECT_UNAUTHORIZED",
-            });
-          }
-          resolvedProjectId = assignee.defaultProjectId;
-        } else {
-          if (!access.noProjectAllowed) {
-            return yield* new ImError({
-              message: "当前权限范围不允许创建无项目工作线程。",
-              code: "PROJECT_UNAUTHORIZED",
-            });
-          }
-          resolvedProjectId = null;
-        }
+        rawProject = { mode: "default" };
       } else if (rawItem.projectId === null) {
-        if (!access.noProjectAllowed) {
-          return yield* new ImError({
-            message: "当前权限范围不允许创建无项目工作线程。",
-            code: "PROJECT_UNAUTHORIZED",
-          });
-        }
-        resolvedProjectId = null;
+        rawProject = { mode: "explicit", value: null };
       } else if (typeof rawItem.projectId === "string") {
         const cleanPid = rawItem.projectId.trim();
         if (!cleanPid) {
@@ -495,41 +456,127 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             code: "INVALID_PROJECT_ID",
           });
         }
-        if (!realProjectById.has(cleanPid)) {
-          return yield* new ImError({
-            message: `找不到指定的活跃项目：${cleanPid}`,
-            code: "PROJECT_NOT_FOUND",
-          });
-        }
-        if (!access.allowedProjectIds.has(cleanPid)) {
-          return yield* new ImError({
-            message: `当前权限不允许派单到项目：${cleanPid}`,
-            code: "PROJECT_UNAUTHORIZED",
-          });
-        }
-        resolvedProjectId = cleanPid;
+        rawProject = { mode: "explicit", value: cleanPid };
       } else {
         return yield* new ImError({
           message: "无效的项目标识类型。",
           code: "INVALID_PROJECT_ID",
         });
       }
-
-      resolvedItems.push({
+      normalizedRawItems.push({
         title,
         description,
-        projectId: resolvedProjectId,
-        assigneeLeaderId: assignee.id,
+        rawProject,
+        assigneeLeaderId,
         workspaceMode,
       });
     }
 
     const dispatchGroupId = `dg-${hashArgs([primary.id, origin.threadId, cleanRequestId]).slice(0, 24)}`;
-    const dispatchHash = hashArgs(resolvedItems);
+    const dispatchHash = hashArgs(normalizedRawItems);
     const groupShort = dispatchGroupId.slice(3, 19);
 
     return yield* lockForGroup(dispatchGroupId).withPermit(
       Effect.gen(function* () {
+        const existingBefore = yield* sql<TaskRow>`
+          SELECT ${selectCols}
+          FROM xtwork_leader_tasks
+          WHERE dispatch_group_id = ${dispatchGroupId}
+          ORDER BY id ASC
+        `;
+
+        let resolvedItems:
+          | Array<{
+              readonly title: string;
+              readonly description: string;
+              readonly projectId: string | null;
+              readonly assigneeLeaderId: string;
+              readonly workspaceMode: WorkspaceMode;
+            }>
+          | undefined;
+
+        if (existingBefore.length === 0) {
+          const activeRealProjects = yield* listActiveRealProjects();
+          const realProjectById = new Map(activeRealProjects.map((p) => [p.id, p]));
+          resolvedItems = [];
+          for (const rawItem of normalizedRawItems) {
+            const assignee =
+              rawItem.assigneeLeaderId === primary.id
+                ? primary
+                : yield* deps.leaders.getLeader(rawItem.assigneeLeaderId);
+            if (!assignee || assignee.status === "archived") {
+              return yield* new ImError({
+                message: "指定的执行领航员不存在或已归档。",
+                code: "ASSIGNEE_NOT_FOUND",
+              });
+            }
+
+            const access = resolveAuthorizedWorkspaces({
+              chiefScope: primary.awarenessScope,
+              assigneeScope: assignee.awarenessScope,
+              activeRealProjects: activeRealProjects.map((p) => ({ id: p.id, title: p.title })),
+            });
+
+            let resolvedProjectId: string | null;
+            if (rawItem.rawProject.mode === "default") {
+              if (assignee.defaultProjectId !== null) {
+                if (!realProjectById.has(assignee.defaultProjectId)) {
+                  return yield* new ImError({
+                    message: `执行领航员的默认项目不存在：${assignee.defaultProjectId}`,
+                    code: "PROJECT_NOT_FOUND",
+                  });
+                }
+                if (!access.allowedProjectIds.has(assignee.defaultProjectId)) {
+                  return yield* new ImError({
+                    message: `当前权限不允许访问项目：${assignee.defaultProjectId}`,
+                    code: "PROJECT_UNAUTHORIZED",
+                  });
+                }
+                resolvedProjectId = assignee.defaultProjectId;
+              } else {
+                if (!access.noProjectAllowed) {
+                  return yield* new ImError({
+                    message: "当前权限范围不允许创建无项目工作线程。",
+                    code: "PROJECT_UNAUTHORIZED",
+                  });
+                }
+                resolvedProjectId = null;
+              }
+            } else if (rawItem.rawProject.value === null) {
+              if (!access.noProjectAllowed) {
+                return yield* new ImError({
+                  message: "当前权限范围不允许创建无项目工作线程。",
+                  code: "PROJECT_UNAUTHORIZED",
+                });
+              }
+              resolvedProjectId = null;
+            } else {
+              const cleanPid = rawItem.rawProject.value;
+              if (!realProjectById.has(cleanPid)) {
+                return yield* new ImError({
+                  message: `找不到指定的活跃项目：${cleanPid}`,
+                  code: "PROJECT_NOT_FOUND",
+                });
+              }
+              if (!access.allowedProjectIds.has(cleanPid)) {
+                return yield* new ImError({
+                  message: `当前权限不允许派单到项目：${cleanPid}`,
+                  code: "PROJECT_UNAUTHORIZED",
+                });
+              }
+              resolvedProjectId = cleanPid;
+            }
+
+            resolvedItems.push({
+              title: rawItem.title,
+              description: rawItem.description,
+              projectId: resolvedProjectId,
+              assigneeLeaderId: assignee.id,
+              workspaceMode: rawItem.workspaceMode,
+            });
+          }
+        }
+
         const persisted = yield* sql.withTransaction(
           Effect.gen(function* () {
             const existingRows = yield* sql<TaskRow>`
@@ -540,7 +587,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             `;
             if (existingRows.length > 0) {
               const firstHash = existingRows[0]?.dispatchHash ?? null;
-              if (existingRows.length !== resolvedItems.length || firstHash !== dispatchHash) {
+              if (existingRows.length !== normalizedRawItems.length || firstHash !== dispatchHash) {
                 return yield* new ImError({
                   message: "相同的 clientRequestId 携带了不同的任务内容。",
                   code: "DISPATCH_HASH_CONFLICT",
@@ -552,10 +599,11 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
               };
             }
 
-            const now = Date.now();
+            const toInsert = resolvedItems!;
+            const now = yield* Clock.currentTimeMillis;
             const created: LeaderTaskRecord[] = [];
-            for (let idx = 0; idx < resolvedItems.length; idx += 1) {
-              const item = resolvedItems[idx]!;
+            for (let idx = 0; idx < toInsert.length; idx += 1) {
+              const item = toInsert[idx]!;
               const taskId = `wt-${groupShort}-${String(idx).padStart(2, "0")}`;
               const threadId = `xtwork-work-${hashArgs([dispatchGroupId, idx, "thread"]).slice(0, 20)}`;
               const [inserted] = yield* sql<TaskRow>`
@@ -585,37 +633,87 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
 
         deps.taskQueue.registerTaskBindings(persisted.tasks);
 
+        const markClaimedFailed = Effect.fnUntraced(function* (
+          taskId: string,
+          claimedRevision: number,
+          reason: string,
+        ) {
+          const failedAt = yield* Clock.currentTimeMillis;
+          const updatedRows = yield* sql<TaskRow>`
+            UPDATE xtwork_leader_tasks
+            SET status = 'blocked',
+                outcome_kind = 'failed',
+                blocked_reason = ${reason},
+                waiting_reason = NULL,
+                revision = revision + 1,
+                updated_at = ${failedAt}
+            WHERE id = ${taskId}
+              AND revision = ${claimedRevision}
+              AND status = 'in_progress'
+            RETURNING ${selectCols}
+          `;
+          if (updatedRows.length > 0) {
+            return deps.taskQueue.hydrateRow(updatedRows[0]!);
+          }
+          return yield* deps.taskQueue.getTask(taskId);
+        });
+
         const finalTasks: DispatchGroupTaskSummary[] = [];
+        let launchedOrExistingCount = 0;
+        let firstScratchError: string | undefined;
+
         for (let idx = 0; idx < persisted.tasks.length; idx += 1) {
-          const task = persisted.tasks[idx]!;
-          const targetThreadId = ThreadId.make(task.threadId!);
+          const persistedTask = persisted.tasks[idx]!;
+          const targetThreadId = ThreadId.make(persistedTask.threadId!);
           const existingShell = yield* deps.orchestrator!
             .getThreadShell(targetThreadId)
             .pipe(Effect.orElseSucceed(() => null));
 
           if (existingShell !== null && existingShell.deletedAt === null) {
+            const fresh = (yield* deps.taskQueue.getTask(persistedTask.id)) ?? persistedTask;
+            launchedOrExistingCount += 1;
             finalTasks.push({
-              taskId: task.id,
-              threadId: task.threadId!,
-              status: task.status,
-              assigneeLeaderId: task.leaderId,
-              projectId: task.projectId,
-              workspaceMode: task.workspaceMode,
+              taskId: fresh.id,
+              threadId: fresh.threadId!,
+              status: fresh.status,
+              assigneeLeaderId: fresh.leaderId,
+              projectId: fresh.projectId,
+              workspaceMode: fresh.workspaceMode,
             });
             continue;
           }
 
-          if (persisted.replayed && (task.status === "done" || task.status === "cancelled")) {
+          const claimNow = yield* Clock.currentTimeMillis;
+          const claimedRows = yield* sql<TaskRow>`
+            UPDATE xtwork_leader_tasks
+            SET status = 'in_progress',
+                waiting_reason = 'preparing',
+                attempt_count = CASE WHEN attempt_count = 0 THEN 1 ELSE attempt_count END,
+                started_at = COALESCE(started_at, ${claimNow}),
+                revision = revision + 1,
+                updated_at = ${claimNow}
+            WHERE id = ${persistedTask.id}
+              AND (
+                status = 'queued'
+                OR (status = 'in_progress' AND waiting_reason = 'preparing' AND run_id IS NULL AND outcome_kind IS NULL)
+              )
+            RETURNING ${selectCols}
+          `;
+          if (claimedRows.length === 0) {
+            const current = (yield* deps.taskQueue.getTask(persistedTask.id)) ?? persistedTask;
+            launchedOrExistingCount += 1;
             finalTasks.push({
-              taskId: task.id,
-              threadId: task.threadId!,
-              status: task.status,
-              assigneeLeaderId: task.leaderId,
-              projectId: task.projectId,
-              workspaceMode: task.workspaceMode,
+              taskId: current.id,
+              threadId: current.threadId!,
+              status: current.status,
+              assigneeLeaderId: current.leaderId,
+              projectId: current.projectId,
+              workspaceMode: current.workspaceMode,
             });
             continue;
           }
+          const task = deps.taskQueue.hydrateRow(claimedRows[0]!);
+          const claimedRevision = task.revision;
 
           let launchProjectId: ProjectId;
           let workspaceStrategy: ThreadLaunchWorkspaceStrategy;
@@ -625,17 +723,17 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
           } else {
             if (!deps.projects) {
               const reason = "无项目工作目录服务暂不可用，已停止启动。";
-              yield* sql`
-                UPDATE xtwork_leader_tasks
-                SET status = 'blocked',
-                    outcome_kind = 'failed',
-                    blocked_reason = ${reason},
-                    waiting_reason = NULL,
-                    revision = revision + 1,
-                    updated_at = ${Date.now()}
-                WHERE id = ${task.id}
-              `;
-              return yield* new ImError({ message: reason, code: "SCRATCH_FOLDER_UNAVAILABLE" });
+              const failedRow = (yield* markClaimedFailed(task.id, claimedRevision, reason)) ?? task;
+              firstScratchError ??= reason;
+              finalTasks.push({
+                taskId: failedRow.id,
+                threadId: failedRow.threadId!,
+                status: failedRow.status,
+                assigneeLeaderId: failedRow.leaderId,
+                projectId: failedRow.projectId,
+                workspaceMode: failedRow.workspaceMode,
+              });
+              continue;
             }
             const ensured = yield* deps.projects.ensureScratchProject.pipe(
               Effect.mapError((cause) => imError(cause)),
@@ -643,17 +741,17 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             );
             if (ensured._tag === "Failure") {
               const reason = ensured.failure.message || "无法准备无项目工作区，已停止启动。";
-              yield* sql`
-                UPDATE xtwork_leader_tasks
-                SET status = 'blocked',
-                    outcome_kind = 'failed',
-                    blocked_reason = ${reason},
-                    waiting_reason = NULL,
-                    revision = revision + 1,
-                    updated_at = ${Date.now()}
-                WHERE id = ${task.id}
-              `;
-              return yield* new ImError({ message: reason, code: "SCRATCH_FOLDER_UNAVAILABLE" });
+              const failedRow = (yield* markClaimedFailed(task.id, claimedRevision, reason)) ?? task;
+              firstScratchError ??= reason;
+              finalTasks.push({
+                taskId: failedRow.id,
+                threadId: failedRow.threadId!,
+                status: failedRow.status,
+                assigneeLeaderId: failedRow.leaderId,
+                projectId: failedRow.projectId,
+                workspaceMode: failedRow.workspaceMode,
+              });
+              continue;
             }
             const folderRes = yield* deps.projects
               .folderForThread({
@@ -667,20 +765,39 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                 folderRes._tag === "Failure"
                   ? folderRes.failure.message
                   : "无法为无项目工作线程分配独立工作目录，已停止启动。";
-              yield* sql`
-                UPDATE xtwork_leader_tasks
-                SET status = 'blocked',
-                    outcome_kind = 'failed',
-                    blocked_reason = ${reason},
-                    waiting_reason = NULL,
-                    revision = revision + 1,
-                    updated_at = ${Date.now()}
-                WHERE id = ${task.id}
-              `;
-              return yield* new ImError({ message: reason, code: "SCRATCH_FOLDER_UNAVAILABLE" });
+              const failedRow = (yield* markClaimedFailed(task.id, claimedRevision, reason)) ?? task;
+              firstScratchError ??= reason;
+              finalTasks.push({
+                taskId: failedRow.id,
+                threadId: failedRow.threadId!,
+                status: failedRow.status,
+                assigneeLeaderId: failedRow.leaderId,
+                projectId: failedRow.projectId,
+                workspaceMode: failedRow.workspaceMode,
+              });
+              continue;
             }
             launchProjectId = ensured.success.projectId;
             workspaceStrategy = { type: "existing_worktree", worktreePath: folderRes.success.value };
+          }
+
+          const preLaunchCheck = yield* deps.taskQueue.getTask(task.id);
+          if (
+            !preLaunchCheck ||
+            preLaunchCheck.status !== "in_progress" ||
+            preLaunchCheck.waitingReason === "stopping"
+          ) {
+            const current = preLaunchCheck ?? task;
+            launchedOrExistingCount += 1;
+            finalTasks.push({
+              taskId: current.id,
+              threadId: current.threadId!,
+              status: current.status,
+              assigneeLeaderId: current.leaderId,
+              projectId: current.projectId,
+              workspaceMode: current.workspaceMode,
+            });
+            continue;
           }
 
           const launchCommandId = CommandId.make(`work-launch:${dispatchGroupId}:${idx}`);
@@ -710,45 +827,70 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
 
           if (launched._tag === "Failure") {
             const reason = launched.failure.message || "无法启动工作线程。";
-            yield* sql`
-              UPDATE xtwork_leader_tasks
-              SET status = 'blocked',
-                  outcome_kind = 'failed',
-                  blocked_reason = ${reason},
-                  waiting_reason = NULL,
-                  revision = revision + 1,
-                  updated_at = ${Date.now()}
-              WHERE id = ${task.id}
-            `;
+            const failedRow = (yield* markClaimedFailed(task.id, claimedRevision, reason)) ?? task;
             finalTasks.push({
-              taskId: task.id,
-              threadId: task.threadId!,
-              status: "blocked",
-              assigneeLeaderId: task.leaderId,
-              projectId: task.projectId,
-              workspaceMode: task.workspaceMode,
+              taskId: failedRow.id,
+              threadId: failedRow.threadId!,
+              status: failedRow.status,
+              assigneeLeaderId: failedRow.leaderId,
+              projectId: failedRow.projectId,
+              workspaceMode: failedRow.workspaceMode,
             });
             continue;
           }
 
+          launchedOrExistingCount += 1;
           const projection = launched.success.projection;
           const activeLaunchedRun = projection.runs.find((r) =>
             (activeStatuses as readonly string[]).includes(r.status),
           );
           const runId = activeLaunchedRun?.id ?? projection.runs.at(-1)?.id ?? null;
-          const now = Date.now();
-          yield* sql`
+          const now = yield* Clock.currentTimeMillis;
+          const postLaunchRows = yield* sql<TaskRow>`
             UPDATE xtwork_leader_tasks
-            SET status = 'in_progress',
-                run_id = COALESCE(${runId}, run_id),
-                waiting_reason = ${runId ? "preparing" : null},
-                attempt_count = CASE WHEN attempt_count = 0 THEN 1 ELSE attempt_count END,
-                started_at = COALESCE(started_at, ${now}),
+            SET run_id = COALESCE(run_id, ${runId}),
+                waiting_reason = CASE
+                  WHEN revision = ${claimedRevision} AND waiting_reason = 'preparing' THEN ${runId ? "preparing" : null}
+                  ELSE waiting_reason
+                END,
                 revision = revision + 1,
                 updated_at = ${now}
             WHERE id = ${task.id}
+              AND status = 'in_progress'
+              AND outcome_kind IS NULL
+              AND (waiting_reason IS NULL OR waiting_reason != 'stopping')
+            RETURNING ${selectCols}
           `;
-          if (deps.onWorkThreadDispatched) {
+          const latestAfterLaunch =
+            postLaunchRows.length > 0
+              ? deps.taskQueue.hydrateRow(postLaunchRows[0]!)
+              : ((yield* deps.taskQueue.getTask(task.id)) ?? task);
+          const stoppedDuringLaunch =
+            postLaunchRows.length === 0 &&
+            (latestAfterLaunch.status === "cancelled" || latestAfterLaunch.waitingReason === "stopping");
+          if (stoppedDuringLaunch) {
+            if (runId) {
+              if (deps.onWorkThreadCancelledDuringLaunch) {
+                yield* deps
+                  .onWorkThreadCancelledDuringLaunch({
+                    taskId: task.id,
+                    threadId: targetThreadId,
+                    runId: RunId.make(runId),
+                  })
+                  .pipe(Effect.ignore);
+              } else {
+                yield* deps.orchestrator!
+                  .dispatch({
+                    type: "run.interrupt",
+                    commandId: CommandId.make(`work-cancel-launch:${task.id}:${runId}`),
+                    threadId: targetThreadId,
+                    runId: RunId.make(runId),
+                    reason: "Work thread was cancelled during launch.",
+                  })
+                  .pipe(Effect.ignore);
+              }
+            }
+          } else if (deps.onWorkThreadDispatched) {
             yield* deps
               .onWorkThreadDispatched({
                 taskId: task.id,
@@ -758,13 +900,21 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
               })
               .pipe(Effect.ignore);
           }
+          const finalRow = (yield* deps.taskQueue.getTask(task.id)) ?? latestAfterLaunch;
           finalTasks.push({
-            taskId: task.id,
-            threadId: task.threadId!,
-            status: "in_progress",
-            assigneeLeaderId: task.leaderId,
-            projectId: task.projectId,
-            workspaceMode: task.workspaceMode,
+            taskId: finalRow.id,
+            threadId: finalRow.threadId!,
+            status: finalRow.status,
+            assigneeLeaderId: finalRow.leaderId,
+            projectId: finalRow.projectId,
+            workspaceMode: finalRow.workspaceMode,
+          });
+        }
+
+        if (firstScratchError !== undefined && launchedOrExistingCount === 0) {
+          return yield* new ImError({
+            message: firstScratchError,
+            code: "SCRATCH_FOLDER_UNAVAILABLE",
           });
         }
 
@@ -794,11 +944,12 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
     const promoted = yield* deps.scratchPromotion
       .promote({ threadId: ThreadId.make(task.threadId) })
       .pipe(Effect.mapError((cause) => imError(cause)));
+    const promotedAt = yield* Clock.currentTimeMillis;
     yield* sql`
       UPDATE xtwork_leader_tasks
       SET project_id = ${promoted.projectId},
           revision = revision + 1,
-          updated_at = ${Date.now()}
+          updated_at = ${promotedAt}
       WHERE id = ${task.id}
     `;
     return { projectId: promoted.projectId, threadId: task.threadId };

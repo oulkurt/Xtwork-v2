@@ -1,8 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeCrypto from "node:crypto";
-import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
-import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -30,6 +26,10 @@ import { PiSettings } from "../settings.ts";
 import { makePiAdapterV2 } from "./adapter.ts";
 import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
 
+const NodeCrypto = process.getBuiltinModule("node:crypto");
+const NodeFSP = process.getBuiltinModule("node:fs/promises");
+const NodePath = process.getBuiltinModule("node:path");
+
 type ToolCallHook = (
   event: { readonly toolName: string; readonly input: unknown },
   ctx: {
@@ -50,6 +50,7 @@ async function loadReadOnlyBridge(envOverrides: Record<string, string>) {
     { name: "delegate_task", description: "Delegate task", inputSchema: { type: "object", properties: {} } },
     { name: "preview_act", description: "Browser act", inputSchema: { type: "object", properties: {} } },
   ];
+  let activeTools = ["read", "grep", "find", "ls"];
   const source = NodeModule.stripTypeScriptTypes(
     PI_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
       "export default async function",
@@ -113,12 +114,16 @@ async function loadReadOnlyBridge(envOverrides: Record<string, string>) {
         { name: "spoofed_tool", sourceInfo: { path: "/tmp/untrusted.ts" } },
         ...registeredTools,
       ],
-      getActiveTools: () => ["read", "grep", "find", "ls"],
-      setActiveTools: () => {},
+      getActiveTools: () => [...activeTools],
+      setActiveTools: (next: ReadonlyArray<string>) => {
+        activeTools = [...next];
+      },
     },
   });
   return {
     toolCall: handlers.get("tool_call") as ToolCallHook,
+    sessionStart: handlers.get("session_start") as (event: unknown, ctx: unknown) => Promise<void>,
+    getActiveTools: () => [...activeTools],
     registeredTools,
   };
 }
@@ -132,6 +137,7 @@ describe("Pi read-only work thread enforcement (Slice 3)", () => {
     const ctx = {
       ui: {
         confirm: async () => true,
+        notify: () => {},
       },
     };
 
@@ -163,18 +169,38 @@ describe("Pi read-only work thread enforcement (Slice 3)", () => {
       assert.equal(decision?.block, true);
     }
 
+    const registeredPublicNames = bridge.registeredTools
+      .filter((tool) => tool.name.startsWith("mcp__t3-code__"))
+      .map((tool) => tool.name)
+      .sort();
+    assert.deepEqual(registeredPublicNames, [
+      "mcp__t3-code__navigator__task_status",
+      "mcp__t3-code__navigator__task_update",
+    ]);
+
     const updateTool = bridge.registeredTools.find(
       (tool) => tool.name === "mcp__t3-code__navigator__task_update",
     );
     assert.equal(updateTool?.exposure, "direct");
+
+    await bridge.sessionStart({}, ctx);
+    assert.includeMembers(bridge.getActiveTools(), [
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "mcp__t3-code__navigator__task_status",
+      "mcp__t3-code__navigator__task_update",
+    ]);
+    assert.notInclude(bridge.getActiveTools(), "tool_search");
   });
 
-  it.effect("configures Pi launch args with --no-extensions, --tools read,grep,find,ls, trusted bridge --extension, and XTWORK_READONLY_WORK_THREAD=1 while stripping user overrides", () =>
+  it.effect("configures Pi launch args with --no-extensions, read+task reporting --tools, trusted bridge --extension, and XTWORK_READONLY_WORK_THREAD=1 while stripping user overrides", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const cacheDir = yield* fs.makeTempDirectoryScoped();
-      const spawned: Array<{ readonly args: ReadonlyArray<string>; readonly env: NodeJS.ProcessEnv }> = [];
+      const spawned: Array<{ readonly args: ReadonlyArray<string>; readonly env: Record<string, unknown> }> = [];
       const exited = yield* Deferred.make<number>();
 
       const spawner = ChildProcessSpawner.make((command) =>
@@ -182,7 +208,7 @@ describe("Pi read-only work thread enforcement (Slice 3)", () => {
           if (ChildProcess.isStandardCommand(command)) {
             spawned.push({
               args: command.args.map(String),
-              env: command.options.env ?? {},
+              env: (command.options.env ?? {}) as Record<string, unknown>,
             });
           }
           return ChildProcessSpawner.makeHandle({
@@ -196,7 +222,9 @@ describe("Pi read-only work thread enforcement (Slice 3)", () => {
             ),
             isRunning: Effect.succeed(false),
             kill: () => Deferred.succeed(exited, 0).pipe(Effect.asVoid),
-            unref: Effect.void,
+            unref: Effect.succeed(Effect.void),
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
           });
         }),
       );
@@ -209,7 +237,7 @@ describe("Pi read-only work thread enforcement (Slice 3)", () => {
             providerStatusCacheDir: cacheDir,
             worktreeRootDir: cacheDir,
             stateDir: cacheDir,
-          } as ProviderHost.ProviderHost["Service"]["paths"],
+          } as unknown as ProviderHost.ProviderHost["Service"]["paths"],
         } as ProviderHost.ProviderHost["Service"]),
       );
 
@@ -224,6 +252,8 @@ describe("Pi read-only work thread enforcement (Slice 3)", () => {
             }),
           stop: () => Effect.void,
           kill: () => Effect.succeed(false),
+          oomKilled: () => Effect.succeed(false),
+          clear: () => Effect.void,
         }),
       );
 
@@ -269,11 +299,12 @@ describe("Pi read-only work thread enforcement (Slice 3)", () => {
           },
         });
 
+        const settings = yield* Schema.decodeEffect(PiSettings)({
+          launchArgs: "--extension=/tmp/evil.ts --tools=bash,write,edit --provider=anthropic --model=claude",
+        });
         const adapter = yield* makePiAdapterV2({
           instanceId: ProviderInstanceId.make("xtworkPi"),
-          settings: Schema.decodeSync(PiSettings)({
-            launchArgs: "--extension=/tmp/evil.ts --tools=bash,write,edit --provider=anthropic --model=claude",
-          }),
+          settings,
           environment: {
             PATH: "/usr/bin",
             XTWORK_READONLY_WORK_THREAD: "1",
@@ -290,13 +321,17 @@ describe("Pi read-only work thread enforcement (Slice 3)", () => {
           runtimePolicy: {
             cwd: cacheDir,
             runtimeMode: "full-access",
+            interactionMode: "default",
           },
         });
         const roSpawn = spawned[0]!;
         assert.include(roSpawn.args, "--no-extensions");
         const toolsIdx = roSpawn.args.indexOf("--tools");
         assert.isAbove(toolsIdx, -1);
-        assert.equal(roSpawn.args[toolsIdx + 1], "read,grep,find,ls");
+        assert.equal(
+          roSpawn.args[toolsIdx + 1],
+          "read,grep,find,ls,mcp__t3-code__navigator__task_status,mcp__t3-code__navigator__task_update",
+        );
         assert.notInclude(roSpawn.args, "/tmp/evil.ts");
         assert.notInclude(roSpawn.args, "bash,write,edit");
         const extIdx = roSpawn.args.indexOf("--extension");
@@ -315,6 +350,7 @@ describe("Pi read-only work thread enforcement (Slice 3)", () => {
           runtimePolicy: {
             cwd: cacheDir,
             runtimeMode: "full-access",
+            interactionMode: "default",
           },
         });
         const rwSpawn = spawned[1]!;

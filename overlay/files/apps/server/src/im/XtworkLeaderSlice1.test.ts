@@ -1964,7 +1964,7 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
                 threadCreateCalls += 1;
                 if (failNextThreadCreate) {
                   failNextThreadCreate = false;
-                  return yield* Effect.fail(imError("Temporary thread launch failure"));
+                  return yield* imError("Temporary thread launch failure");
                 }
                 const tid = String(cmd.threadId);
                 createdThreads.set(tid, { id: tid, title: String(cmd.title ?? ""), deletedAt: null, archivedAt: null });
@@ -2090,6 +2090,13 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           expect(switched.status).toBe(200);
           expect(switched.json.primaryLeaderId).toBe(specialist.id);
 
+          const replayOldPrimaryReq = yield* callApi("POST", "leaders/primary", {
+            clientRequestId: "onboard-req-1",
+            name: "小瞳总主管",
+          });
+          expect(replayOldPrimaryReq.status).toBe(409);
+          expect(replayOldPrimaryReq.json.code).toBe("PRIMARY_LEADER_ALREADY_EXISTS");
+
           const directArchivePrimary = yield* leaders.archiveLeader(specialist.id).pipe(Effect.result);
           expect(directArchivePrimary._tag).toBe("Failure");
           if (directArchivePrimary._tag === "Failure") {
@@ -2108,6 +2115,123 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
           const archiveAfterSwitch = yield* callApi("POST", `leaders/${specialist.id}/archive`, {});
           expect(archiveAfterSwitch.status).toBe(200);
           expect((archiveAfterSwitch.json.leader as { status: string }).status).toBe("archived");
+        } finally {
+          yield* Effect.promise(() => dispose());
+        }
+      }).pipe(Effect.provide(sqlLayer)),
+    );
+  });
+
+  it("establishes leader-default as primary via POST /leaders on empty DB and keeps unbound IM connections visible with PRIMARY_LEADER_REQUIRED", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-chief-firstrun-im-"));
+    const memory = new XtworkImMemory(join(dir, "companion"));
+    const sqlLayer = NodeSqliteClient.layer({ filename: join(dir, "state.db") });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const fakeHost = {
+          available: true,
+          request: async (method: string) => {
+            if (method === "connections.list") {
+              return {
+                connections: [
+                  {
+                    id: "conn-feishu-unbound",
+                    platform: "feishu",
+                    state: "connected",
+                    lifecycleState: "connected",
+                    claimed: true,
+                  },
+                ],
+              };
+            }
+            if (method === "connections.syncBindings") {
+              return { ok: true, confirmed: [] };
+            }
+            return { ok: true };
+          },
+        };
+        const imServiceLayer = Layer.succeed(XtworkIm, {
+          host: fakeHost as never,
+          memory,
+          approvals: new ImApprovals(),
+          leaders,
+          markReplySucceeded: () => {},
+          hasReplySucceeded: () => false,
+          eventsSince: () => [],
+        });
+        const authLayer = Layer.succeed(EnvironmentAuth, {
+          authenticateHttpRequest: () =>
+            Effect.succeed({
+              sessionId: "s-1",
+              subject: "desktop-bootstrap",
+              method: "bearer-access-token",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+        } as never);
+        const appLayer = Layer.mergeAll(
+          xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+          authLayer,
+        ).pipe(
+          Layer.provide(HttpPlatform.layer),
+          Layer.provide(Etag.layerWeak),
+          Layer.provide(NodeServices.layer),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+        try {
+          const callApi = (method: string, path: string, body?: unknown) =>
+            Effect.promise(async () => {
+              const res = await handler(
+                new Request(`http://localhost/api/xtwork/im/${path}`, {
+                  method,
+                  headers: {
+                    authorization: "Bearer desktop-token",
+                    ...(body !== undefined ? { "content-type": "application/json" } : {}),
+                  },
+                  ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+                }),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+
+          const connsBefore = yield* callApi("GET", "connections");
+          expect(connsBefore.status).toBe(200);
+          expect(connsBefore.json.primaryLeaderRequired).toBe(true);
+          expect(connsBefore.json.code).toBe(PRIMARY_LEADER_REQUIRED_ERROR);
+          const listedConns = connsBefore.json.connections as Array<Record<string, unknown>>;
+          expect(listedConns).toHaveLength(1);
+          expect(listedConns[0]!.id).toBe("conn-feishu-unbound");
+          expect(listedConns[0]!.unbound).toBe(true);
+          expect(listedConns[0]!.bindingErrorCode).toBe(PRIMARY_LEADER_REQUIRED_ERROR);
+          expect(yield* leaders.listLeaders()).toEqual([]);
+
+          const concurrentPosts = yield* Effect.all(
+            [
+              callApi("POST", "leaders", { name: "首任总主管", role: "全局统筹" }),
+              callApi("POST", "leaders", { name: "第二领航员", role: "专项支持" }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(concurrentPosts.every((r) => r.status === 200)).toBe(true);
+          const createdIds = concurrentPosts.map((r) => (r.json.leader as { id: string }).id);
+          expect(createdIds).toContain(DEFAULT_LEADER_ID);
+          expect(yield* leaders.getPrimaryLeaderId()).toBe(DEFAULT_LEADER_ID);
+
+          const primaryAfter = yield* callApi("GET", "leaders/primary");
+          expect(primaryAfter.status).toBe(200);
+          expect(primaryAfter.json.primaryLeaderId).toBe(DEFAULT_LEADER_ID);
+          expect(primaryAfter.json.onboardingRequired).toBe(false);
+
+          const connsAfter = yield* callApi("GET", "connections");
+          expect(connsAfter.status).toBe(200);
+          expect(connsAfter.json.primaryLeaderRequired).toBeUndefined();
+          const boundConns = connsAfter.json.connections as Array<Record<string, unknown>>;
+          expect(boundConns).toHaveLength(1);
+          expect(boundConns[0]!.id).toBe("conn-feishu-unbound");
+          expect(boundConns[0]!.unbound).toBeUndefined();
+          const binding = yield* leaders.activeBindingForConnection("conn-feishu-unbound");
+          expect(binding?.leaderId).toBe(DEFAULT_LEADER_ID);
         } finally {
           yield* Effect.promise(() => dispose());
         }

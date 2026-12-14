@@ -697,9 +697,11 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
             code: "LEADER_NOT_FOUND",
           });
         }
-        yield* sql`INSERT INTO xtwork_leader_settings (id, primary_leader_id)
-          VALUES (1, ${target.id})
-          ON CONFLICT(id) DO UPDATE SET primary_leader_id = excluded.primary_leader_id`;
+        yield* sql`INSERT INTO xtwork_leader_settings (id, primary_leader_id, primary_request_id)
+          VALUES (1, ${target.id}, NULL)
+          ON CONFLICT(id) DO UPDATE SET
+            primary_leader_id = excluded.primary_leader_id,
+            primary_request_id = NULL`;
         return target;
       }),
     );
@@ -1131,6 +1133,35 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     );
   });
 
+  const hasActiveWorkTasks = Effect.fnUntraced(function* (leaderId: string) {
+    const [tasksTable] = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'xtwork_leader_tasks' LIMIT 1
+    `;
+    if (!tasksTable) return false;
+    const [activeTask] = yield* sql<{ readonly id: string }>`
+      SELECT id
+      FROM xtwork_leader_tasks
+      WHERE leader_id = ${leaderId}
+        AND origin_thread_id IS NOT NULL
+        AND status IN ('queued', 'in_progress')
+      LIMIT 1
+    `;
+    if (activeTask) return true;
+    const [leasesTable] = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'xtwork_leader_run_leases' LIMIT 1
+    `;
+    if (!leasesTable) return false;
+    const [activeLease] = yield* sql<{ readonly ticket: number }>`
+      SELECT lease.ticket
+      FROM xtwork_leader_run_leases AS lease
+      INNER JOIN xtwork_leader_tasks AS task
+        ON task.id = lease.task_id
+      WHERE task.leader_id = ${leaderId}
+      LIMIT 1
+    `;
+    return activeLease !== undefined;
+  });
+
   const archiveLeader = Effect.fnUntraced(function* (id: string, rebindToLeaderId?: string) {
     if (id === DEFAULT_LEADER_ID) {
       return yield* imError("默认领航员不可归档。");
@@ -1153,6 +1184,12 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
           return yield* new ImError({
             message: "当前总主管不可直接归档，请先指定新的总主管后再归档。",
             code: "PRIMARY_LEADER_ARCHIVE_FORBIDDEN",
+          });
+        }
+        if (yield* hasActiveWorkTasks(id)) {
+          return yield* new ImError({
+            message: "该领航员仍有进行中或等待中的工作线程，请先停止或等待完成后再归档。",
+            code: "LEADER_HAS_ACTIVE_WORK_TASKS",
           });
         }
         const activeBindings = yield* sql<BindingRow>`
@@ -1628,6 +1665,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     listLeaders,
     createLeader,
     updateLeader,
+    hasActiveWorkTasks,
     archiveLeader,
     activeBindingForConnection,
     getBindingById,
