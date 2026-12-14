@@ -53,6 +53,7 @@ import { createSecretStore, type SecretStore } from "./secretStore.ts";
 
 export const MCP_SERVERS_SECRET_NAMESPACE = "app.xtwork.mcp-servers";
 const MCP_SERVERS_FILENAME = "mcp-servers.json";
+const MCP_SECRETS_DPAPI_FILENAME = "mcp-secrets.dpapi.json";
 const MARKETPLACE_CACHE_TTL_MS = 10 * 60 * 1_000;
 const MARKETPLACE_FETCH_TIMEOUT_MS = 15_000;
 const EVENTS_PUBSUB_CAPACITY = 256;
@@ -177,6 +178,7 @@ export class XtworkMcpService extends Context.Service<XtworkMcpService, McpServi
 export interface MakeMcpServiceOptions {
   readonly stateDir?: string;
   readonly secrets?: SecretStore;
+  readonly platform?: NodeJS.Platform;
   readonly fetchFn?: typeof fetch;
   readonly now?: () => Date;
   readonly homeDir?: string;
@@ -359,7 +361,13 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
 
   const stateDir = resolve(options?.stateDir ?? serverConfig?.stateDir ?? cwd);
   const configPath = join(stateDir, MCP_SERVERS_FILENAME);
-  const secrets = options?.secrets ?? createSecretStore({ namespace: MCP_SERVERS_SECRET_NAMESPACE });
+  const secrets =
+    options?.secrets ??
+    createSecretStore({
+      namespace: MCP_SERVERS_SECRET_NAMESPACE,
+      windowsDpapiPath: join(stateDir, MCP_SECRETS_DPAPI_FILENAME),
+      ...(options?.platform !== undefined ? { platform: options.platform } : {}),
+    });
   const fetchFn = options?.fetchFn ?? fetch;
   const now = options?.now ?? (() => new Date());
   const resolvedHomeDir = resolve(options?.homeDir ?? homeDir);

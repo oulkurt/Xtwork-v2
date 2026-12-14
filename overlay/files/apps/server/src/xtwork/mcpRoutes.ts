@@ -398,7 +398,6 @@ export const layer = mcpServiceLayer;
 export const route = Layer.unwrap(
   Effect.map(XtworkMcpService, (service) =>
     Layer.mergeAll(
-      HttpRouter.add("GET", ROUTE_BASE, serveMcp(service)),
       HttpRouter.add("GET", `${ROUTE_BASE}/*`, serveMcp(service)),
       HttpRouter.add("POST", `${ROUTE_BASE}/*`, serveMcp(service)),
       HttpRouter.add("PUT", `${ROUTE_BASE}/*`, serveMcp(service)),

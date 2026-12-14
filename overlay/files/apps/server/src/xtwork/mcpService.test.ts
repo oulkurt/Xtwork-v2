@@ -1938,4 +1938,21 @@ describe("mcpService legacy migration failure safety", () => {
       });
     }, { stateDir, secrets: gatedSecrets });
   });
+
+  it("constructs default SecretStore with a Windows DPAPI store path under stateDir", async () => {
+    const stateDir = createTempDir();
+    const snapshot = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* makeMcpService({
+            stateDir,
+            platform: "win32",
+          });
+          yield* service.initialize();
+          return yield* service.getSnapshot();
+        }),
+      ),
+    );
+    expect(snapshot.servers).toEqual([]);
+  });
 });

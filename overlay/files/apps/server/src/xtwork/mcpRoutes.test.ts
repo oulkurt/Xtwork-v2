@@ -11,10 +11,16 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-import { HttpServerRequest } from "effect/http";
+import { HttpRouter, HttpServerRequest } from "effect/http";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
-import { serveMcp, makeMcpService, type McpServiceShape } from "./mcpRoutes.ts";
+import {
+  XtworkMcpService,
+  route as mcpRouteLayer,
+  serveMcp,
+  makeMcpService,
+  type McpServiceShape,
+} from "./mcpRoutes.ts";
 import { McpAuthChallengeError, type McpClientConnection } from "./mcpTransports.ts";
 import { memorySecrets, type SecretStore } from "./secretStore.ts";
 
@@ -726,6 +732,54 @@ describe("mcp routes sse events", () => {
       expect(text).toContain(": connected");
       expect(text).toContain("event: server_updated");
       expect(text).toContain("event: snapshot_updated");
+    });
+  });
+
+  it("mounts HttpRouter wildcard routes without duplicate declarations and serves base and subpaths", async () => {
+    await withMcpService(async ({ service }) => {
+      const authLayer = makeFakeAuth("desktop-bootstrap", [
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+      ]);
+      const mounted = Layer.mergeAll(
+        mcpRouteLayer.pipe(Layer.provide(Layer.succeed(XtworkMcpService, service))),
+        authLayer,
+      );
+      const { handler, dispose } = HttpRouter.toWebHandler(mounted);
+      try {
+        const baseRes = await handler(
+          new Request("http://127.0.0.1:3773/api/xtwork/mcp", {
+            method: "GET",
+            headers: { authorization: `Bearer ${TOKEN}` },
+          }),
+        );
+        expect(baseRes.status).toBe(200);
+        expect(await baseRes.json()).toMatchObject({ servers: [] });
+
+        const createRes = await handler(
+          new Request("http://127.0.0.1:3773/api/xtwork/mcp/servers", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${TOKEN}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(stdioInput()),
+          }),
+        );
+        expect(createRes.status).toBe(201);
+
+        const listRes = await handler(
+          new Request("http://127.0.0.1:3773/api/xtwork/mcp", {
+            method: "GET",
+            headers: { authorization: `Bearer ${TOKEN}` },
+          }),
+        );
+        expect(listRes.status).toBe(200);
+        const listed = (await listRes.json()) as { servers: Array<{ config: { id: string } }> };
+        expect(listed.servers.map((entry) => entry.config.id)).toEqual(["echo-server"]);
+      } finally {
+        await dispose();
+      }
     });
   });
 });
