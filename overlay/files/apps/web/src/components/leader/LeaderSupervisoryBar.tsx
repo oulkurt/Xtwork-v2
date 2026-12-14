@@ -30,6 +30,7 @@ import {
   DEFAULT_IM_DELEGATION_POLICY,
   LEADER_ROLE_TEMPLATES,
   emitNavigatorsChanged,
+  leaderApiRequest,
   leaderRequest,
   navigatorChannelLabel,
   normalizeImPolicy,
@@ -40,6 +41,7 @@ import {
   type LeaderListItem,
   type LeaderOverview,
 } from "./leaderTypes";
+import { setPrimaryLeaderState, useLeaderDirectory } from "./leaderDirectoryStore";
 import {
   extractPinnedThreadSignal,
   isConnectionStrictlyOnline,
@@ -70,6 +72,7 @@ interface ConfigSnapshot {
   readonly name: string;
   readonly avatar: string;
   readonly role: string;
+  readonly defaultProjectId: string | null;
   readonly awarenessKind: "all_local" | "projects" | "none";
   readonly projectIds: readonly string[];
   readonly imPolicy: ImDelegationPolicy;
@@ -83,6 +86,7 @@ function hasUnsavedConfigChanges(
   if (draft.name.trim() !== snapshot.name.trim()) return true;
   if (draft.avatar !== snapshot.avatar) return true;
   if (draft.role !== snapshot.role) return true;
+  if ((draft.defaultProjectId ?? null) !== (snapshot.defaultProjectId ?? null)) return true;
   const draftProjects = draft.awarenessKind === "projects" ? [...new Set(draft.projectIds)].sort() : [];
   const snapProjects = snapshot.awarenessKind === "projects" ? [...new Set(snapshot.projectIds)].sort() : [];
   if (draft.awarenessKind !== snapshot.awarenessKind) return true;
@@ -233,6 +237,7 @@ export function LeaderSupervisoryBar({
   const navigate = useNavigate();
   const storeProjects = useProjects();
   const threadShells = useQuietThreadShells();
+  const { primaryLeaderId } = useLeaderDirectory();
   const selectableProjects =
     availableProjects ??
     storeProjects
@@ -259,6 +264,7 @@ export function LeaderSupervisoryBar({
   const [draftName, setDraftName] = useState("");
   const [draftAvatar, setDraftAvatar] = useState("");
   const [draftRole, setDraftRole] = useState("");
+  const [draftDefaultProjectId, setDraftDefaultProjectId] = useState("");
   const [draftAwarenessKind, setDraftAwarenessKind] = useState<"all_local" | "projects" | "none">("all_local");
   const [draftProjectIds, setDraftProjectIds] = useState<readonly string[]>([]);
   const [draftImPolicy, setDraftImPolicy] = useState<ImDelegationPolicy>(DEFAULT_IM_DELEGATION_POLICY);
@@ -454,6 +460,7 @@ export function LeaderSupervisoryBar({
           name: overview.leader.name,
           avatar: overview.leader.avatar,
           role: overview.leader.role,
+          defaultProjectId: overview.leader.defaultProjectId ?? null,
           awarenessKind: overview.leader.awarenessScope.kind,
           projectIds,
           imPolicy: normalizedPolicy,
@@ -461,6 +468,7 @@ export function LeaderSupervisoryBar({
         setDraftName(overview.leader.name);
         setDraftAvatar(overview.leader.avatar);
         setDraftRole(overview.leader.role);
+        setDraftDefaultProjectId(overview.leader.defaultProjectId ?? "");
         setDraftAwarenessKind(overview.leader.awarenessScope.kind);
         setDraftProjectIds(projectIds);
         setDraftImPolicy(normalizedPolicy);
@@ -484,11 +492,12 @@ export function LeaderSupervisoryBar({
         name: draftName,
         avatar: draftAvatar,
         role: draftRole,
+        defaultProjectId: draftDefaultProjectId || null,
         awarenessKind: draftAwarenessKind,
         projectIds: draftProjectIds,
         imPolicy: draftImPolicy,
       }),
-    [configOpen, draftName, draftAvatar, draftRole, draftAwarenessKind, draftProjectIds, draftImPolicy],
+    [configOpen, draftName, draftAvatar, draftRole, draftDefaultProjectId, draftAwarenessKind, draftProjectIds, draftImPolicy],
   );
 
   useEffect(() => {
@@ -671,6 +680,7 @@ export function LeaderSupervisoryBar({
       name: leader.name,
       avatar: leader.avatar,
       role: leader.role,
+      defaultProjectId: leader.defaultProjectId ?? null,
       awarenessKind: leader.awarenessScope.kind,
       projectIds,
       imPolicy: normalizedPolicy,
@@ -678,6 +688,7 @@ export function LeaderSupervisoryBar({
     setDraftName(leader.name);
     setDraftAvatar(leader.avatar);
     setDraftRole(leader.role);
+    setDraftDefaultProjectId(leader.defaultProjectId ?? "");
     setDraftAwarenessKind(leader.awarenessScope.kind);
     setDraftProjectIds(projectIds);
     setDraftImPolicy(normalizedPolicy);
@@ -701,6 +712,7 @@ export function LeaderSupervisoryBar({
       setDraftName(snap.name);
       setDraftAvatar(snap.avatar);
       setDraftRole(snap.role);
+      setDraftDefaultProjectId(snap.defaultProjectId ?? "");
       setDraftAwarenessKind(snap.awarenessKind);
       setDraftProjectIds(snap.projectIds);
       setDraftImPolicy(snap.imPolicy);
@@ -708,6 +720,7 @@ export function LeaderSupervisoryBar({
       setDraftName(leader.name);
       setDraftAvatar(leader.avatar);
       setDraftRole(leader.role);
+      setDraftDefaultProjectId(leader.defaultProjectId ?? "");
       setDraftAwarenessKind(leader.awarenessScope.kind);
       setDraftProjectIds(leader.awarenessScope.projectIds);
       setDraftImPolicy(normalizeImPolicy(leader.imPolicy));
@@ -838,6 +851,7 @@ export function LeaderSupervisoryBar({
       name: leader.name,
       avatar: leader.avatar,
       role: leader.role,
+      defaultProjectId: leader.defaultProjectId ?? null,
       awarenessKind: leader.awarenessScope.kind,
       projectIds: leader.awarenessScope.projectIds,
       imPolicy: normalizeImPolicy(leader.imPolicy),
@@ -846,6 +860,8 @@ export function LeaderSupervisoryBar({
     const nameChanged = trimmedName !== base.name.trim();
     const avatarChanged = draftAvatar !== base.avatar;
     const roleChanged = draftRole !== base.role;
+    const nextDefaultProjectId = draftDefaultProjectId ? draftDefaultProjectId : null;
+    const defaultProjectChanged = nextDefaultProjectId !== (base.defaultProjectId ?? null);
     const scopeChanged =
       draftAwarenessKind !== base.awarenessKind ||
       normalizedProjects.length !== base.projectIds.length ||
@@ -879,6 +895,7 @@ export function LeaderSupervisoryBar({
       ...(nameChanged ? { name: trimmedName } : {}),
       ...(avatarChanged ? { avatar: draftAvatar } : {}),
       ...(roleChanged ? { role: draftRole } : {}),
+      ...(defaultProjectChanged ? { defaultProjectId: nextDefaultProjectId } : {}),
       ...(scopeChanged ? { awarenessScope: { kind: draftAwarenessKind, projectIds: normalizedProjects } } : {}),
       ...(policyChanged ? { imPolicy: imPolicyPatch } : {}),
     };
@@ -1562,9 +1579,44 @@ export function LeaderSupervisoryBar({
       className="xtwork-panel-enter-top max-h-[min(72vh,calc(100vh-220px))] overflow-y-auto space-y-4 rounded-2xl border border-border/80 bg-popover/95 p-4 shadow-lg backdrop-blur-md"
     >
       <div className="flex items-center justify-between gap-2">
-        <h3 className="xtwork-cjk-heading min-w-0 truncate text-sm font-semibold text-foreground">
-          {isEn ? `Navigator settings · ${leader.name}` : `领航员设置 · ${leader.name}`}
-        </h3>
+        <div className="flex min-w-0 items-center gap-2">
+          <h3 className="xtwork-cjk-heading min-w-0 truncate text-sm font-semibold text-foreground">
+            {isEn ? `Navigator settings · ${leader.name}` : `领航员设置 · ${leader.name}`}
+          </h3>
+          {primaryLeaderId === leader.id ? (
+            <span className="inline-flex shrink-0 items-center rounded bg-primary/12 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+              {isEn ? "Chief" : "总主管"}
+            </span>
+          ) : leader.status === "active" && primaryLeaderId !== null ? (
+            <button
+              type="button"
+              data-testid="leader-config-set-primary"
+              disabled={busyActionKey !== null}
+              onClick={() =>
+                void runAction(
+                  "set-primary",
+                  async () => {
+                    const res = await leaderApiRequest<{ readonly primaryLeaderId: string }>(
+                      "leaders/primary",
+                      {
+                        method: "PATCH",
+                        body: { primaryLeaderId: leader.id },
+                      },
+                    );
+                    setPrimaryLeaderState({
+                      primaryLeaderId: res.primaryLeaderId || leader.id,
+                      onboardingRequired: false,
+                    });
+                  },
+                  isEn ? `${leader.name} is now your Chief Navigator.` : `已将「${leader.name}」设为总主管。`,
+                )
+              }
+              className="xtwork-press shrink-0 rounded-md border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+            >
+              {isEn ? "Set as Chief" : "设为总主管"}
+            </button>
+          ) : null}
+        </div>
         <button
           type="button"
           aria-label={isEn ? "Close Navigator settings" : "关闭领航员设置"}
@@ -1720,6 +1772,35 @@ export function LeaderSupervisoryBar({
                 {isEn ? tpl.labelEn : tpl.label}
               </button>
             ))}
+          </div>
+        </div>
+
+        <div className="min-w-0 space-y-1.5 rounded-xl border border-border/70 bg-muted/25 px-3.5 py-3 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <label htmlFor={`leader-default-project-${leader.id}`} className="font-medium text-foreground">
+                {isEn ? "Default project" : "默认项目"}
+              </label>
+              <p className="text-[11px] text-muted-foreground">
+                {isEn
+                  ? "Used when dispatching work threads without specifying a project"
+                  : "派发工作线程未指定项目时默认归属此项目"}
+              </p>
+            </div>
+            <select
+              id={`leader-default-project-${leader.id}`}
+              data-testid="leader-config-default-project"
+              value={draftDefaultProjectId}
+              onChange={(e) => setDraftDefaultProjectId(e.target.value)}
+              className="w-full min-w-0 max-w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs text-foreground sm:w-auto"
+            >
+              <option value="">{isEn ? "No project" : "无项目"}</option>
+              {allSelectableProjects.map((project) => (
+                <option key={project.id} value={project.id}>
+                  {project.title}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 
