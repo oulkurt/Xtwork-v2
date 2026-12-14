@@ -26,7 +26,7 @@ Desktop users manage Model Context Protocol servers from `/settings/mcp`. The lo
 
 ## Upstream wiring
 
-[064-mcp-management.patch](../overlay/patches/064-mcp-management.patch) wires the feature into upstream T3:
+[065-mcp-management.patch](../overlay/patches/065-mcp-management.patch) wires the feature into upstream T3:
 
 - Exports `./xtworkMcp` from `packages/shared/package.json`.
 - In `apps/server/src/mcp/McpHttpServer.ts`: merges `XtworkExternalMcp.layer` and `XtworkExternalMcp.visibilityLayer` into `layerTools` beside `XtworkPluginMcp`, and in `layerDeferredListing` gates `extmcp__*` tools behind an active provider session right alongside `isPluginToolName`, so enabled external tools are immediately discoverable by desktop agent sessions and never listed to unauthenticated callers.
