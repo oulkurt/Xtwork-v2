@@ -654,11 +654,9 @@ export const makeSkillsService = Effect.fnUntraced(function* (
       targetEntry !== undefined &&
       targetEntry.summary.source === "personal"
     ) {
-      const collidingPersonal = findPersonalEntryByLowerName(
-        parsed.name.toLowerCase(),
-        targetEntry.summary.id,
-      );
-      if (collidingPersonal !== undefined) {
+      if (
+        parsed.name.trim().toLowerCase() !== targetEntry.summary.name.trim().toLowerCase()
+      ) {
         contentToWrite = yield* rewriteContentNameOrFail(contentToWrite, targetEntry.summary.name);
       }
       written = yield* Effect.tryPromise({

@@ -222,8 +222,12 @@ export const serveSkills = Effect.fnUntraced(function* (service: SkillsService) 
     if (suffix === "suggestions") {
       const threadId = url.searchParams.get("threadId")?.trim() || undefined;
       const suggestions = yield* service.listSuggestions(threadId);
+      const suggestion =
+        threadId !== undefined
+          ? yield* service.getLatestSuggestionForThread(threadId)
+          : (suggestions.find((item) => item.status === "pending") ?? suggestions[0] ?? null);
       return jsonResponse({
-        suggestion: suggestions[0] ?? null,
+        suggestion,
         suggestions,
       });
     }

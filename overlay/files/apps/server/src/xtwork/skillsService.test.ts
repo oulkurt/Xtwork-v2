@@ -805,9 +805,8 @@ it.layer(NodeServices.layer)("XtworkSkills service", (it) => {
         expect(firstUpdate.snapshot.skills.filter((item) => item.enabled).map((item) => item.name)).toEqual([
           "my_tool",
         ]);
-        expect(firstUpdate.snapshot.skills.find((item) => item.name === "my_tool")?.source).toBe(
-          "personal",
-        );
+        const personalShadow = firstUpdate.snapshot.skills.find((item) => item.name === "my_tool");
+        expect(personalShadow?.source).toBe("personal");
 
         const secondUpdate = yield* service.autoSaveExtractedSkill({
           id: "sug-rename-2",
@@ -816,14 +815,31 @@ it.layer(NodeServices.layer)("XtworkSkills service", (it) => {
           action: "update",
           skillName: "my-tool",
           skillDescription: "Updated v2",
-          reasoning: "Improved again",
+          reasoning: "Improved again via live personal shadow ID",
           content: "---\nname: my-tool\ndescription: Updated v2\n---\n\nV2.\n",
-          targetSkillId: imported!.id,
-          targetSkillPath: importedDir,
+          targetSkillId: personalShadow!.id,
         });
         expect(secondUpdate.suggestion.skillName).toBe("my_tool");
         expect(secondUpdate.suggestion.savedPath).toBe(firstUpdate.suggestion.savedPath);
         expect(secondUpdate.snapshot.skills.filter((item) => item.enabled).map((item) => item.name)).toEqual([
+          "my_tool",
+        ]);
+
+        const thirdUpdate = yield* service.autoSaveExtractedSkill({
+          id: "sug-rename-3",
+          threadId: "thread-rename",
+          runId: "run-3",
+          action: "update",
+          skillName: "my-tool",
+          skillDescription: "Updated v3",
+          reasoning: "Improved via original imported ID",
+          content: "---\nname: my-tool\ndescription: Updated v3\n---\n\nV3.\n",
+          targetSkillId: imported!.id,
+          targetSkillPath: importedDir,
+        });
+        expect(thirdUpdate.suggestion.skillName).toBe("my_tool");
+        expect(thirdUpdate.suggestion.savedPath).toBe(firstUpdate.suggestion.savedPath);
+        expect(thirdUpdate.snapshot.skills.filter((item) => item.enabled).map((item) => item.name)).toEqual([
           "my_tool",
         ]);
       } finally {

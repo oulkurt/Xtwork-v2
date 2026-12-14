@@ -498,6 +498,49 @@ it.layer(NodeServices.layer)("skillsRoutes", (it) => {
             ),
           );
           expect(refreshRes.status).toBe(200);
+
+          yield* service.upsertSuggestion({
+            id: "sug-http-pending-a",
+            threadId: "thread-http-order",
+            runId: "run-1",
+            status: "pending",
+            action: "create",
+            skillName: "pending-a",
+            skillDescription: "Older pending A",
+            reasoning: "Pending A",
+            content: "---\nname: pending-a\ndescription: Older pending A\n---\n\nSteps.\n",
+            createdAt: "2026-12-10T10:00:00.000Z",
+            updatedAt: "2026-12-10T10:00:00.000Z",
+          });
+          yield* service.upsertSuggestion({
+            id: "sug-http-newer-b",
+            threadId: "thread-http-order",
+            runId: "run-2",
+            status: "pending",
+            action: "create",
+            skillName: "newer-b",
+            skillDescription: "Newer B",
+            reasoning: "Newer B",
+            content: "---\nname: newer-b\ndescription: Newer B\n---\n\nSteps.\n",
+            createdAt: "2026-12-10T10:05:00.000Z",
+            updatedAt: "2026-12-10T10:05:00.000Z",
+          });
+          yield* service.dismissSuggestion("sug-http-newer-b");
+
+          const suggestionsRes = yield* Effect.promise(() =>
+            handler(
+              new Request("http://127.0.0.1/api/xtwork/skills/suggestions?threadId=thread-http-order", {
+                method: "GET",
+                headers: { authorization: "Bearer desktop" },
+              }),
+            ),
+          );
+          expect(suggestionsRes.status).toBe(200);
+          const suggestionsBody = yield* Effect.promise(
+            () => suggestionsRes.json() as Promise<{ suggestion: { id: string; status: string } | null }>,
+          );
+          expect(suggestionsBody.suggestion?.id).toBe("sug-http-pending-a");
+          expect(suggestionsBody.suggestion?.status).toBe("pending");
         } finally {
           yield* Effect.promise(() => dispose());
         }
