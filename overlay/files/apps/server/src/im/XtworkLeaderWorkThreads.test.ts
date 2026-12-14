@@ -1,0 +1,875 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalJsonInEffect:off effectTryWithoutCatch:off
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vite-plus/test";
+import type { ThreadLaunchInput } from "../orchestration-v2/ThreadLaunchService.ts";
+import { runNavigatorTaskTool } from "./XtworkImMcp.ts";
+import {
+  DEFAULT_LEADER_ID,
+  imError,
+  normalizeExecutionContext,
+} from "./XtworkImSecurity.ts";
+import {
+  resolveXtworkNavigatorCallerRole,
+  setActiveXtworkPolicyHook,
+} from "./XtworkImService.ts";
+import { makeLeaderStore } from "./XtworkLeaderStore.ts";
+import { makeLeaderTaskQueue } from "./XtworkLeaderTaskQueue.ts";
+import {
+  makeLeaderWorkThreads,
+  parseRelativeDeliverablePath,
+} from "./XtworkLeaderWorkThreads.ts";
+
+function makeTempSqliteLayer(dbPath: string) {
+  return NodeSqliteClient.layer({ filename: dbPath }).pipe(Layer.provide(NodeServices.layer));
+}
+
+function makeFakeRuntime(options: {
+  readonly realProjects: ReadonlyArray<{ readonly id: string; readonly title: string; readonly workspaceRoot: string }>;
+  readonly scratchProjectId: string;
+  readonly scratchRoot: string;
+  readonly failScratchFolder?: boolean;
+}) {
+  const shells = new Map<
+    string,
+    {
+      readonly id: string;
+      readonly projectId: string;
+      readonly title: string;
+      readonly worktreePath: string | null;
+      readonly deletedAt: string | null;
+      readonly archivedAt: string | null;
+    }
+  >();
+  const runsByThread = new Map<
+    string,
+    Array<{ readonly id: RunId; readonly userMessageId: string; readonly status: string }>
+  >();
+  const launchCalls: ThreadLaunchInput[] = [];
+  const folderCalls: Array<{ readonly projectId: string; readonly threadId: string; readonly text: string }> = [];
+  let runSeq = 0;
+
+  const projectMap = new Map<string, { readonly id: ProjectId; readonly title: string; readonly workspaceRoot: string }>();
+  for (const p of options.realProjects) {
+    projectMap.set(p.id, { id: ProjectId.make(p.id), title: p.title, workspaceRoot: p.workspaceRoot });
+  }
+  projectMap.set(options.scratchProjectId, {
+    id: ProjectId.make(options.scratchProjectId),
+    title: "No project",
+    workspaceRoot: options.scratchRoot,
+  });
+
+  const registerThread = (input: {
+    readonly id: string;
+    readonly projectId: string;
+    readonly title: string;
+    readonly worktreePath?: string | null;
+    readonly runs?: ReadonlyArray<{ readonly id: RunId; readonly userMessageId: string; readonly status: string }>;
+  }) => {
+    shells.set(input.id, {
+      id: input.id,
+      projectId: input.projectId,
+      title: input.title,
+      worktreePath: input.worktreePath ?? null,
+      deletedAt: null,
+      archivedAt: null,
+    });
+    runsByThread.set(input.id, [...(input.runs ?? [])]);
+  };
+
+  const orchestrator = {
+    getThreadShell: (threadId: ThreadId) => Effect.succeed(shells.get(threadId) ?? null),
+    getThreadRecords: (threadId: ThreadId, kinds: readonly string[], opts?: { readonly runIds?: readonly RunId[] }) => {
+      const allRuns = runsByThread.get(threadId) ?? [];
+      const runs = kinds.includes("runs")
+        ? allRuns.filter((r) => opts?.runIds === undefined || opts.runIds.includes(r.id))
+        : [];
+      return Effect.succeed({ runs, messages: [] });
+    },
+    dispatch: () => Effect.succeed({ storedEvents: [] }),
+  };
+
+  const projects = {
+    ensureScratchProject: Effect.succeed({ projectId: ProjectId.make(options.scratchProjectId) }),
+    isScratchProject: (projectId: ProjectId) => Effect.succeed(projectId === options.scratchProjectId),
+    folderForThread: (input: { readonly projectId: ProjectId; readonly threadId: ThreadId; readonly text: string }) =>
+      Effect.gen(function* () {
+        folderCalls.push({ projectId: input.projectId, threadId: input.threadId, text: input.text });
+        if (options.failScratchFolder) {
+          return Option.none<string>();
+        }
+        const dir = join(options.scratchRoot, input.threadId);
+        yield* Effect.promise(() => mkdir(dir, { recursive: true }));
+        return Option.some(dir);
+      }),
+  };
+
+  const projectService = {
+    snapshot: Effect.succeed({
+      snapshotSequence: 1,
+      projects: [...projectMap.values()],
+    }),
+    getById: (projectId: ProjectId) => {
+      const hit = projectMap.get(projectId);
+      return Effect.succeed(hit ? Option.some(hit) : Option.none());
+    },
+  };
+
+  const threadLaunch = {
+    launch: (input: ThreadLaunchInput) =>
+      Effect.sync(() => {
+        launchCalls.push(input);
+        const tid = input.threadId ?? ThreadId.make(`generated-${launchCalls.length}`);
+        const worktreePath =
+          input.workspaceStrategy.type === "existing_worktree"
+            ? input.workspaceStrategy.worktreePath
+            : null;
+        runSeq += 1;
+        const runId = RunId.make(`run-work-${runSeq}`);
+        registerThread({
+          id: tid,
+          projectId: input.projectId,
+          title: input.title,
+          worktreePath,
+          runs: [
+            {
+              id: runId,
+              userMessageId: input.initialMessage?.messageId ?? `msg-${runSeq}`,
+              status: "running",
+            },
+          ],
+        });
+        return {
+          threadId: tid,
+          resumed: false,
+          projection: {
+            thread: {
+              id: tid,
+              projectId: input.projectId,
+              activeRunId: runId,
+              latestRunId: runId,
+              worktreePath,
+            },
+            runs: [{ id: runId, status: "running", userMessageId: input.initialMessage?.messageId ?? `msg-${runSeq}` }],
+          },
+        };
+      }),
+  };
+
+  return {
+    orchestrator,
+    projects,
+    projectService,
+    threadLaunch,
+    registerThread,
+    launchCalls,
+    folderCalls,
+    shells,
+    runsByThread,
+  };
+}
+
+describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental migration, and scoped MCP tools", () => {
+  it("migrates legacy xtwork_leader_tasks idempotently and keeps hydrateRow pure on rollback", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-slice2-migrate-"));
+    try {
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`CREATE TABLE xtwork_leader_tasks (
+            id TEXT PRIMARY KEY,
+            leader_id TEXT NOT NULL,
+            todo_item_id TEXT,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            project_id TEXT,
+            status TEXT NOT NULL DEFAULT 'queued',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            blocked_reason TEXT,
+            result_summary TEXT,
+            handoff_note TEXT,
+            handoff_from_leader_id TEXT,
+            thread_id TEXT,
+            run_id TEXT,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 5,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            started_at INTEGER,
+            completed_at INTEGER
+          )`;
+          yield* sql`INSERT INTO xtwork_leader_tasks (
+            id, leader_id, title, description, status, tags_json, thread_id, created_at, updated_at
+          ) VALUES (
+            ${"legacy-task-1"}, ${DEFAULT_LEADER_ID}, ${"旧版后台任务"}, ${"描述"}, ${"done"}, ${'["legacy"]'}, ${"xtwork-task-legacy-1"}, ${1000}, ${2000}
+          )`;
+
+          const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
+          const queue1 = yield* makeLeaderTaskQueue({ leaders });
+          const migrated = (yield* queue1.getTask("legacy-task-1"))!;
+          expect(migrated.originLeaderId).toBeNull();
+          expect(migrated.originThreadId).toBeNull();
+          expect(migrated.dispatchGroupId).toBeNull();
+          expect(migrated.workspaceMode).toBe("write");
+          expect(migrated.deliverables).toEqual([]);
+          expect(migrated.lastProjectedSeq).toBe(0);
+          expect(migrated.revision).toBe(0);
+
+          const rolledBack = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const [row] = yield* sql<{ readonly id: string }>`
+                  INSERT INTO xtwork_leader_tasks (
+                    id, leader_id, title, thread_id, origin_leader_id, origin_thread_id, created_at, updated_at
+                  ) VALUES (
+                    ${"rolled-back-wt"}, ${DEFAULT_LEADER_ID}, ${"回滚任务"}, ${"xtwork-work-rolled-back"},
+                    ${DEFAULT_LEADER_ID}, ${"xtwork-leader-origin"}, ${3000}, ${3000}
+                  )
+                  RETURNING id
+                `;
+                expect(row?.id).toBe("rolled-back-wt");
+                const readInside = yield* queue1.getTask("rolled-back-wt");
+                expect(readInside?.threadId).toBe("xtwork-work-rolled-back");
+                return yield* imError("force-rollback");
+              }),
+            )
+            .pipe(Effect.result);
+          expect(rolledBack._tag).toBe("Failure");
+          expect(queue1.getTaskBindingByThreadSync("xtwork-work-rolled-back")).toBeUndefined();
+
+          const queue2 = yield* makeLeaderTaskQueue({ leaders });
+          expect((yield* queue2.getTask("legacy-task-1"))?.title).toBe("旧版后台任务");
+        }).pipe(Effect.provide(dbLayer)),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("dispatches real work threads idempotently, rejects hash conflicts, binds specialists directly, and isolates scratch folders", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-slice2-dispatch-"));
+    const projWebDir = join(dir, "proj-web");
+    const projApiDir = join(dir, "proj-api");
+    const scratchRoot = join(dir, "scratch");
+    await mkdir(projWebDir, { recursive: true });
+    await mkdir(projApiDir, { recursive: true });
+    await mkdir(scratchRoot, { recursive: true });
+
+    try {
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      const rt = makeFakeRuntime({
+        realProjects: [
+          { id: "proj-web", title: "官网项目", workspaceRoot: projWebDir },
+          { id: "proj-api", title: "接口项目", workspaceRoot: projApiDir },
+        ],
+        scratchProjectId: "proj-internal-scratch",
+        scratchRoot,
+      });
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const chiefRes = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-init-1",
+            name: "小瞳总主管",
+            role: "统筹任务",
+          });
+          const chiefThreadId = ThreadId.make("xtwork-leader-chief-1");
+          yield* leaders.updateLeader(chiefRes.leader.id, { pinnedThreadId: chiefThreadId });
+
+          const designer = yield* leaders.createLeader({
+            name: "设计领航员",
+            role: "负责视觉和首屏布局",
+            defaultProjectId: "proj-web",
+          });
+          const designerThreadId = ThreadId.make("xtwork-leader-design-1");
+          yield* leaders.updateLeader(designer.id, { pinnedThreadId: designerThreadId });
+
+          const restrictedNav = yield* leaders.createLeader({
+            name: "受限领航员",
+            role: "仅限接口项目",
+            awarenessScope: { kind: "projects", projectIds: ["proj-api"] },
+          });
+          const noneNav = yield* leaders.createLeader({
+            name: "禁用本地领航员",
+            role: "仅限聊天",
+            awarenessScope: { kind: "none", projectIds: [] },
+          });
+
+          const chiefRunId = RunId.make("run-chief-1");
+          rt.registerThread({
+            id: chiefThreadId,
+            projectId: "proj-internal-scratch",
+            title: "小瞳总主管",
+            runs: [{ id: chiefRunId, userMessageId: "msg-user-origin-1", status: "running" }],
+          });
+
+          const taskQueue = yield* makeLeaderTaskQueue({
+            leaders,
+            orchestrator: rt.orchestrator as never,
+            projects: rt.projects as never,
+          });
+          const workThreads = yield* makeLeaderWorkThreads({
+            leaders,
+            taskQueue,
+            orchestrator: rt.orchestrator as never,
+            threadLaunch: rt.threadLaunch as never,
+            projects: rt.projects as never,
+            projectService: rt.projectService as never,
+          });
+          const mcpService = {
+            leaders,
+            taskQueue,
+            workThreads,
+            orchestrator: rt.orchestrator as never,
+          };
+          const chiefCaller = {
+            threadId: chiefThreadId,
+            runId: chiefRunId,
+            providerSessionId: "ps-chief-1",
+            requireProviderSession: true,
+          };
+
+          const wsAll = (yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__workspace_list",
+            {},
+          )) as {
+            projects: Array<{ id: string; title: string }>;
+            navigators: Array<{ id: string; name: string }>;
+            defaultProjectId: string | null;
+            noProjectAllowed: boolean;
+          };
+          expect(wsAll.projects.map((p) => p.id)).toEqual(["proj-web", "proj-api"]);
+          expect(JSON.stringify(wsAll)).not.toContain("proj-internal-scratch");
+          expect(JSON.stringify(wsAll)).not.toContain(projWebDir);
+          expect(wsAll.noProjectAllowed).toBe(true);
+          expect(wsAll.defaultProjectId).toBeNull();
+          expect(wsAll.navigators.some((n) => n.id === designer.id)).toBe(true);
+
+          const wsRestricted = (yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__workspace_list",
+            { assigneeLeaderId: restrictedNav.id },
+          )) as unknown as {
+            projects: Array<{ id: string; title: string }>;
+            noProjectAllowed: boolean;
+          };
+          expect(wsRestricted.projects.map((p) => p.id)).toEqual(["proj-api"]);
+          expect(wsRestricted.noProjectAllowed).toBe(false);
+
+          const wsNone = (yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__workspace_list",
+            { assigneeLeaderId: noneNav.id },
+          )) as unknown as {
+            projects: Array<{ id: string; title: string }>;
+            noProjectAllowed: boolean;
+          };
+          expect(wsNone.projects).toEqual([]);
+          expect(wsNone.noProjectAllowed).toBe(false);
+
+          const dispatched = (yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_dispatch",
+            {
+              clientRequestId: "req-group-1",
+              items: [
+                {
+                  title: "首页改版",
+                  description: "优化首屏视觉层次",
+                  assigneeLeaderId: designer.id,
+                },
+                {
+                  title: "整理竞品资料 A",
+                  description: "输出竞品对比文档 A",
+                  projectId: null,
+                  workspaceMode: "write",
+                },
+                {
+                  title: "检查构建配置",
+                  description: "只读检查构建脚本",
+                  projectId: "proj-api",
+                  workspaceMode: "read",
+                },
+              ],
+            },
+          )) as {
+            dispatchGroupId: string;
+            tasks: Array<{ taskId: string; threadId: string; status: string }>;
+          };
+          expect(dispatched.tasks).toHaveLength(3);
+          expect(rt.launchCalls).toHaveLength(3);
+
+          const taskDesign = (yield* taskQueue.getTask(dispatched.tasks[0]!.taskId))!;
+          const taskScratch = (yield* taskQueue.getTask(dispatched.tasks[1]!.taskId))!;
+          const taskRead = (yield* taskQueue.getTask(dispatched.tasks[2]!.taskId))!;
+
+          expect(taskDesign.leaderId).toBe(designer.id);
+          expect(taskDesign.projectId).toBe("proj-web");
+          expect(taskDesign.originLeaderId).toBe(chiefRes.leader.id);
+          expect(taskDesign.originThreadId).toBe(chiefThreadId);
+          expect(taskDesign.originRunId).toBe(chiefRunId);
+          expect(taskDesign.originRequestMessageId).toBe("msg-user-origin-1");
+          expect(rt.launchCalls[0]!.projectId).toBe("proj-web");
+          expect(rt.launchCalls[0]!.workspaceStrategy).toEqual({ type: "root" });
+
+          expect(taskScratch.leaderId).toBe(chiefRes.leader.id);
+          expect(taskScratch.projectId).toBeNull();
+          expect(rt.launchCalls[1]!.projectId).toBe("proj-internal-scratch");
+          expect(rt.launchCalls[1]!.workspaceStrategy).toEqual({
+            type: "existing_worktree",
+            worktreePath: join(scratchRoot, taskScratch.threadId!),
+          });
+          expect(rt.folderCalls).toHaveLength(1);
+
+          expect(taskRead.projectId).toBe("proj-api");
+          expect(taskRead.workspaceMode).toBe("read");
+
+          const legacyHandoffDenied = yield* taskQueue
+            .handoffTask({
+              taskId: taskDesign.id,
+              toLeaderId: chiefRes.leader.id,
+              actor: "user",
+            })
+            .pipe(Effect.result);
+          expect(legacyHandoffDenied._tag).toBe("Failure");
+          if (legacyHandoffDenied._tag === "Failure") {
+            expect(imError(legacyHandoffDenied.failure).code).toBe("WORK_THREAD_HANDOFF_FORBIDDEN");
+          }
+
+          const replayed = (yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_dispatch",
+            {
+              clientRequestId: "req-group-1",
+              items: [
+                {
+                  title: "首页改版",
+                  description: "优化首屏视觉层次",
+                  assigneeLeaderId: designer.id,
+                },
+                {
+                  title: "整理竞品资料 A",
+                  description: "输出竞品对比文档 A",
+                  projectId: null,
+                  workspaceMode: "write",
+                },
+                {
+                  title: "检查构建配置",
+                  description: "只读检查构建脚本",
+                  projectId: "proj-api",
+                  workspaceMode: "read",
+                },
+              ],
+            },
+          )) as {
+            dispatchGroupId: string;
+            tasks: Array<{ taskId: string; threadId: string; status: string }>;
+          };
+          expect(replayed.dispatchGroupId).toBe(dispatched.dispatchGroupId);
+          expect(replayed.tasks.map((t) => t.taskId)).toEqual(dispatched.tasks.map((t) => t.taskId));
+          expect(replayed.tasks.map((t) => t.threadId)).toEqual(dispatched.tasks.map((t) => t.threadId));
+          expect(rt.launchCalls).toHaveLength(3);
+
+          const hashConflict = yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_dispatch",
+            {
+              clientRequestId: "req-group-1",
+              items: [
+                {
+                  title: "完全不同的任务",
+                  description: "篡改了内容",
+                  projectId: "proj-api",
+                },
+              ],
+            },
+          ).pipe(Effect.result);
+          expect(hashConflict._tag).toBe("Failure");
+          if (hashConflict._tag === "Failure") {
+            expect(imError(hashConflict.failure).code).toBe("DISPATCH_HASH_CONFLICT");
+          }
+
+          const missingProjectErr = yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_dispatch",
+            {
+              clientRequestId: "req-missing-proj",
+              items: [{ title: "不存在项目", description: "测试", projectId: "proj-does-not-exist" }],
+            },
+          ).pipe(Effect.result);
+          expect(missingProjectErr._tag).toBe("Failure");
+          if (missingProjectErr._tag === "Failure") {
+            expect(imError(missingProjectErr.failure).code).toBe("PROJECT_NOT_FOUND");
+          }
+
+          const scratchAsExplicitErr = yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_dispatch",
+            {
+              clientRequestId: "req-scratch-explicit",
+              items: [{ title: "指定内部scratch", description: "测试", projectId: "proj-internal-scratch" }],
+            },
+          ).pipe(Effect.result);
+          expect(scratchAsExplicitErr._tag).toBe("Failure");
+
+          const unauthProjectErr = yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_dispatch",
+            {
+              clientRequestId: "req-unauth-proj",
+              items: [
+                {
+                  title: "越权访问项目",
+                  description: "测试",
+                  projectId: "proj-web",
+                  assigneeLeaderId: restrictedNav.id,
+                },
+              ],
+            },
+          ).pipe(Effect.result);
+          expect(unauthProjectErr._tag).toBe("Failure");
+          if (unauthProjectErr._tag === "Failure") {
+            expect(imError(unauthProjectErr.failure).code).toBe("PROJECT_UNAUTHORIZED");
+          }
+
+          const unauthNoProjectErr = yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_dispatch",
+            {
+              clientRequestId: "req-unauth-noproj",
+              items: [
+                {
+                  title: "越权无项目",
+                  description: "测试",
+                  projectId: null,
+                  assigneeLeaderId: restrictedNav.id,
+                },
+              ],
+            },
+          ).pipe(Effect.result);
+          expect(unauthNoProjectErr._tag).toBe("Failure");
+          if (unauthNoProjectErr._tag === "Failure") {
+            expect(imError(unauthNoProjectErr.failure).code).toBe("PROJECT_UNAUTHORIZED");
+          }
+
+          const statusForChief = (yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_status",
+            { dispatchGroupId: dispatched.dispatchGroupId },
+          )) as { tasks: Array<{ taskId: string }> };
+          expect(statusForChief.tasks).toHaveLength(3);
+
+          const injectedOriginRejected = yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_status",
+            { originLeaderId: designer.id },
+          ).pipe(Effect.result);
+          expect(injectedOriginRejected._tag).toBe("Failure");
+
+          const chiefUpdateDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            chiefCaller,
+            "navigator__task_update",
+            { taskId: taskDesign.id, outcomeKind: "completed", resultSummary: "chief cannot update" },
+          ).pipe(Effect.result);
+          expect(chiefUpdateDenied._tag).toBe("Failure");
+
+          const workCaller = {
+            threadId: taskScratch.threadId!,
+            runId: taskScratch.runId!,
+            providerSessionId: "ps-work-1",
+            requireProviderSession: true,
+          };
+
+          const workDispatchDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            workCaller,
+            "navigator__task_dispatch",
+            {
+              clientRequestId: "recursive-req",
+              items: [{ title: "递归", description: "禁止" }],
+            },
+          ).pipe(Effect.result);
+          expect(workDispatchDenied._tag).toBe("Failure");
+
+          const workOtherStatusDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            workCaller,
+            "navigator__task_status",
+            { taskId: taskDesign.id },
+          ).pipe(Effect.result);
+          expect(workOtherStatusDenied._tag).toBe("Failure");
+
+          const workOwnStatus = (yield* runNavigatorTaskTool(
+            mcpService,
+            workCaller,
+            "navigator__task_status",
+            {},
+          )) as { tasks: Array<{ taskId: string }> };
+          expect(workOwnStatus.tasks.map((t) => t.taskId)).toEqual([taskScratch.id]);
+
+          const staleRunDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            { ...workCaller, runId: "run-stale-999" },
+            "navigator__task_update",
+            { taskId: taskScratch.id, outcomeKind: "completed", resultSummary: "stale" },
+          ).pipe(Effect.result);
+          expect(staleRunDenied._tag).toBe("Failure");
+
+          const scratchWorkDir = join(scratchRoot, taskScratch.threadId!);
+          const outsideFile = join(dir, "secret.txt");
+          yield* Effect.promise(() => writeFile(outsideFile, "secret", "utf8"));
+          yield* Effect.promise(() => writeFile(join(scratchWorkDir, "report.md"), "# ok", "utf8"));
+          yield* Effect.promise(() => symlink(outsideFile, join(scratchWorkDir, "escape.md")));
+
+          const absDeliverableDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            workCaller,
+            "navigator__task_update",
+            {
+              taskId: taskScratch.id,
+              deliverables: [{ path: "/etc/passwd", title: "非法绝对路径" }],
+            },
+          ).pipe(Effect.result);
+          expect(absDeliverableDenied._tag).toBe("Failure");
+
+          const traversalDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            workCaller,
+            "navigator__task_update",
+            {
+              taskId: taskScratch.id,
+              deliverables: [{ path: "../secret.txt", title: "越界路径" }],
+            },
+          ).pipe(Effect.result);
+          expect(traversalDenied._tag).toBe("Failure");
+
+          const symlinkEscapeDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            workCaller,
+            "navigator__task_update",
+            {
+              taskId: taskScratch.id,
+              deliverables: [{ path: "escape.md", title: "符号链接越界" }],
+            },
+          ).pipe(Effect.result);
+          expect(symlinkEscapeDenied._tag).toBe("Failure");
+
+          const validWorkUpdate = (yield* runNavigatorTaskTool(
+            mcpService,
+            workCaller,
+            "navigator__task_update",
+            {
+              taskId: taskScratch.id,
+              status: "done",
+              outcomeKind: "completed",
+              resultSummary: "已生成竞品分析.md",
+              deliverables: [{ path: "report.md", title: "竞品分析" }],
+            },
+          )) as { updated: boolean; task: { status: string; outcomeKind: string; deliverables: Array<{ path: string; title: string }> } };
+          expect(validWorkUpdate.updated).toBe(true);
+          expect(validWorkUpdate.task.status).toBe("in_progress");
+          expect(validWorkUpdate.task.outcomeKind).toBe("completed");
+          expect(validWorkUpdate.task.deliverables).toEqual([{ path: "report.md", title: "竞品分析" }]);
+
+          const specialistDispatchDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            { threadId: designerThreadId, runId: "run-des-1", providerSessionId: "ps-des-1", requireProviderSession: true },
+            "navigator__task_dispatch",
+            { clientRequestId: "spec-req", items: [{ title: "专项派单", description: "禁止" }] },
+          ).pipe(Effect.result);
+          expect(specialistDispatchDenied._tag).toBe("Failure");
+
+          const specialistUpdateWorkDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            { threadId: designerThreadId, runId: "run-des-1", providerSessionId: "ps-des-1", requireProviderSession: true },
+            "navigator__task_update",
+            { taskId: taskDesign.id, resultSummary: "cannot mutate work thread from pinned chat" },
+          ).pipe(Effect.result);
+          expect(specialistUpdateWorkDenied._tag).toBe("Failure");
+
+          const externalDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            { ...chiefCaller, client: { sessionId: "ext-1", label: "External", access: "full-access" } },
+            "navigator__workspace_list",
+            {},
+          ).pipe(Effect.result);
+          expect(externalDenied._tag).toBe("Failure");
+
+          const missingSessionDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            { threadId: chiefThreadId, runId: chiefRunId },
+            "navigator__workspace_list",
+            {},
+          ).pipe(Effect.result);
+          expect(missingSessionDenied._tag).toBe("Failure");
+
+          const imCtx = normalizeExecutionContext({
+            source: "im",
+            leaderId: DEFAULT_LEADER_ID,
+            connectionId: "conn-1",
+            chatId: "chat-1",
+            chatKind: "dm",
+            senderRole: "owner",
+            replyAudience: "owner_dm",
+            isolatedWorkspaceRoot: dir,
+            companionScope: "private",
+          });
+          yield* leaders.persistPolicyBeforeLaunch({
+            commandId: "cmd-im-derived",
+            threadId: "derived-protected-thread-1",
+            context: imCtx,
+          });
+
+          const protectedDenied = yield* runNavigatorTaskTool(
+            mcpService,
+            { threadId: "derived-protected-thread-1", runId: "run-im-1", providerSessionId: "ps-im-1" },
+            "navigator__workspace_list",
+            {},
+          ).pipe(Effect.result);
+          expect(protectedDenied._tag).toBe("Failure");
+
+          setActiveXtworkPolicyHook({
+            isProtectedThread: leaders.isProtectedThreadSync,
+            resolveNavigatorCallerRole: (inv) => {
+              if (!inv || inv.client !== undefined) return "external";
+              const tid = inv.thread?.threadId;
+              const psid = inv.thread?.providerSessionId;
+              if (!tid || !psid) return "external";
+              if (inv.imExecution !== undefined || leaders.isProtectedThreadSync(tid)) return "protected";
+              const b = taskQueue.getTaskBindingByThreadSync(tid);
+              if (b) return b.isWorkThread ? "work_thread" : "legacy_task_thread";
+              const p = leaders.getLeaderByPinnedThreadSync(tid);
+              if (p) return leaders.getPrimaryLeaderIdSync() === p.id ? "primary_navigator" : "specialist_navigator";
+              return "ordinary";
+            },
+            resolveProviderPolicy: leaders.resolveProviderPolicySync,
+            hasPersistedRunPolicy: leaders.hasRunPolicySync,
+            bindRunPolicyInTxn: (c, t, r) => leaders.bindRunPolicySql(c, t, r).pipe(Effect.mapError(imError)),
+            publishBoundRunPolicySync: leaders.publishBoundRunPolicySync,
+            recordNativeThreadPolicy: (t, n, d) => leaders.recordNativeThreadPolicy(t, n, d).pipe(Effect.mapError(imError)),
+            getProtectedContext: leaders.getProtectedContextSync,
+          });
+          try {
+            expect(resolveXtworkNavigatorCallerRole({ thread: { threadId: chiefThreadId, providerSessionId: "ps-1" } })).toBe("primary_navigator");
+            expect(resolveXtworkNavigatorCallerRole({ thread: { threadId: taskDesign.threadId!, providerSessionId: "ps-2" } })).toBe("work_thread");
+            expect(resolveXtworkNavigatorCallerRole({ thread: { threadId: designerThreadId, providerSessionId: "ps-3" } })).toBe("specialist_navigator");
+            expect(resolveXtworkNavigatorCallerRole({ thread: { threadId: "xtwork-leader-spoofed-prefix", providerSessionId: "ps-4" } })).toBe("ordinary");
+            expect(resolveXtworkNavigatorCallerRole({ thread: { threadId: "xtwork-task-spoofed-prefix", providerSessionId: "ps-5" } })).toBe("ordinary");
+            expect(resolveXtworkNavigatorCallerRole({ thread: { threadId: "derived-protected-thread-1", providerSessionId: "ps-6" } })).toBe("protected");
+            expect(resolveXtworkNavigatorCallerRole({ thread: { threadId: chiefThreadId, providerSessionId: "ps-1" }, client: { sessionId: "ext" } })).toBe("external");
+            expect(resolveXtworkNavigatorCallerRole({ thread: { threadId: chiefThreadId } })).toBe("external");
+          } finally {
+            setActiveXtworkPolicyHook(undefined);
+          }
+        }).pipe(Effect.provide(dbLayer)),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to launch No-project work thread into shared scratch root when folderForThread fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-slice2-scratch-fail-"));
+    try {
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      const rt = makeFakeRuntime({
+        realProjects: [],
+        scratchProjectId: "proj-internal-scratch",
+        scratchRoot: join(dir, "scratch"),
+        failScratchFolder: true,
+      });
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-sf-1",
+            name: "小瞳",
+          });
+          const chiefThreadId = ThreadId.make("xtwork-leader-sf-1");
+          const chiefRunId = RunId.make("run-sf-1");
+          yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: chiefThreadId });
+          rt.registerThread({
+            id: chiefThreadId,
+            projectId: "proj-internal-scratch",
+            title: "小瞳",
+            runs: [{ id: chiefRunId, userMessageId: "msg-sf-1", status: "running" }],
+          });
+
+          const taskQueue = yield* makeLeaderTaskQueue({
+            leaders,
+            orchestrator: rt.orchestrator as never,
+            projects: rt.projects as never,
+          });
+          const workThreads = yield* makeLeaderWorkThreads({
+            leaders,
+            taskQueue,
+            orchestrator: rt.orchestrator as never,
+            threadLaunch: rt.threadLaunch as never,
+            projects: rt.projects as never,
+            projectService: rt.projectService as never,
+          });
+
+          const failed = yield* workThreads
+            .dispatchGroup({
+              origin: {
+                leaderId: chief.leader.id,
+                threadId: chiefThreadId,
+                runId: chiefRunId,
+                providerSessionId: "ps-sf-1",
+              },
+              clientRequestId: "req-sf-1",
+              items: [{ title: "无项目失败测试", description: "不应退回共享目录", projectId: null }],
+            })
+            .pipe(Effect.result);
+
+          expect(failed._tag).toBe("Failure");
+          if (failed._tag === "Failure") {
+            expect(imError(failed.failure).code).toBe("SCRATCH_FOLDER_UNAVAILABLE");
+          }
+          expect(rt.launchCalls).toHaveLength(0);
+          const tasks = yield* taskQueue.listTasks({ originThreadId: chiefThreadId });
+          expect(tasks).toHaveLength(1);
+          expect(tasks[0]!.status).toBe("blocked");
+          expect(tasks[0]!.outcomeKind).toBe("failed");
+        }).pipe(Effect.provide(dbLayer)),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates relative deliverable paths strictly", () => {
+    expect(parseRelativeDeliverablePath("docs/analysis.md")).toBe("docs/analysis.md");
+    expect(() => parseRelativeDeliverablePath("/abs/path.md")).toThrow();
+    expect(() => parseRelativeDeliverablePath("../outside.md")).toThrow();
+    expect(() => parseRelativeDeliverablePath("~/home.md")).toThrow();
+    expect(() => parseRelativeDeliverablePath("a/\0b.md")).toThrow();
+    expect(() => parseRelativeDeliverablePath("   ")).toThrow();
+  });
+});

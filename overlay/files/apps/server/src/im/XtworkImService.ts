@@ -14,7 +14,9 @@ import { randomUUID } from "node:crypto";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import { ProjectService } from "../project/ProjectService.ts";
 import { XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import { forkParked } from "../serverActivation.ts";
 import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
@@ -62,6 +64,11 @@ import {
   type LeaderTaskStatus,
 } from "./XtworkLeaderTaskQueue.ts";
 import {
+  makeLeaderWorkThreads,
+  type LeaderWorkThreads,
+} from "./XtworkLeaderWorkThreads.ts";
+import type { NavigatorMcpCallerRole } from "./XtworkImMcp.ts";
+import {
   makeScheduledTaskGuard,
   normalizeConcurrencyPolicy,
   sanitizeMaxConsecutiveFailures,
@@ -72,9 +79,20 @@ import {
   type LeaderInstructionService,
 } from "./XtworkLeaderInstructions.ts";
 
+export interface XtworkMcpCallerSnapshot {
+  readonly thread?: {
+    readonly threadId?: string | undefined;
+    readonly providerSessionId?: string | undefined;
+    readonly runId?: string | undefined;
+  } | undefined;
+  readonly client?: unknown;
+  readonly imExecution?: unknown;
+}
+
 export interface XtworkPolicyHook {
   readonly isProtectedThread: (threadId: string | undefined) => boolean;
   readonly isLeaderPinnedThread?: (threadId: string | undefined) => boolean;
+  readonly resolveNavigatorCallerRole?: (invocation: XtworkMcpCallerSnapshot | undefined) => NavigatorMcpCallerRole;
   readonly resolveNavigatorTurnContext?: (threadId: string) => Effect.Effect<string>;
   readonly resolveProviderPolicy: (
     threadId: string,
@@ -114,6 +132,22 @@ export function isXtworkLeaderPinnedThread(threadId: string | undefined): boolea
     return activePolicyHook.isLeaderPinnedThread(threadId);
   }
   return threadId.startsWith("xtwork-leader-");
+}
+
+export function resolveXtworkNavigatorCallerRole(
+  invocation: XtworkMcpCallerSnapshot | undefined,
+): NavigatorMcpCallerRole {
+  if (!invocation || invocation.client !== undefined) return "external";
+  const threadId = invocation.thread?.threadId;
+  const providerSessionId = invocation.thread?.providerSessionId;
+  if (!threadId || !providerSessionId) return "external";
+  if (invocation.imExecution !== undefined || isProtectedXtworkThread(threadId)) {
+    return "protected";
+  }
+  if (activePolicyHook?.resolveNavigatorCallerRole) {
+    return activePolicyHook.resolveNavigatorCallerRole(invocation);
+  }
+  return "ordinary";
 }
 
 export function resolveXtworkNavigatorTurnContext(threadId: string): Effect.Effect<string> {
@@ -172,6 +206,7 @@ interface ImService {
   readonly leaderMemories?: LeaderMemoryStore;
   readonly mentions?: LeaderMentionService;
   readonly taskQueue?: LeaderTaskQueue;
+  readonly workThreads?: LeaderWorkThreads;
   readonly scheduledTaskGuard?: ScheduledTaskGuardStore;
   readonly leaderInstructions?: LeaderInstructionService;
   readonly dispatch?: ImDispatcher;
@@ -716,7 +751,14 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   const repliedTurns = new Set<string>();
   const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
   const orchestrator = Option.getOrUndefined(yield* Effect.serviceOption(OrchestratorV2));
+  const threadLaunch = Option.getOrUndefined(yield* Effect.serviceOption(ThreadLaunchService));
   const projects = Option.getOrUndefined(yield* Effect.serviceOption(ManagedProjectFolders));
+  const projectService = Option.getOrUndefined(yield* Effect.serviceOption(ProjectService));
+  const scratchPromotion = yield* Effect.promise(() => import("../project/ScratchThreadPromotion.ts")).pipe(
+    Effect.flatMap((mod) => Effect.serviceOption(mod.ScratchThreadPromotion)),
+    Effect.map(Option.getOrUndefined),
+    Effect.orElseSucceed(() => undefined),
+  );
   const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
   const leaders = yield* makeLeaderStore().pipe(Effect.orElseSucceed(() => undefined));
   const options = yield* Effect.try({ try: bridgeOptions, catch: imError }).pipe(Effect.orElseSucceed(() => undefined));
@@ -780,6 +822,19 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
       }).pipe(Effect.orElseSucceed(() => undefined))
     : undefined;
 
+  const workThreads =
+    leaders && taskQueue
+      ? yield* makeLeaderWorkThreads({
+          leaders,
+          taskQueue,
+          ...(orchestrator ? { orchestrator } : {}),
+          ...(threadLaunch ? { threadLaunch } : {}),
+          ...(projects ? { projects } : {}),
+          ...(projectService ? { projectService } : {}),
+          ...(scratchPromotion ? { scratchPromotion } : {}),
+        }).pipe(Effect.orElseSucceed(() => undefined))
+      : undefined;
+
   if (mentions) {
     yield* mentions.reconcileStaleMentions().pipe(Effect.ignore);
   }
@@ -806,6 +861,28 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           Boolean(taskQueue?.isLeaderTaskThreadSync(threadId)) ||
           threadId.startsWith("xtwork-leader-")
         );
+      },
+      resolveNavigatorCallerRole: (invocation) => {
+        if (!invocation || invocation.client !== undefined) return "external";
+        const threadId = invocation.thread?.threadId;
+        const providerSessionId = invocation.thread?.providerSessionId;
+        if (!threadId || !providerSessionId) return "external";
+        if (invocation.imExecution !== undefined || leaders.isProtectedThreadSync(threadId) || isImThread(threadId)) {
+          return "protected";
+        }
+        const boundTask = taskQueue?.getTaskBindingByThreadSync(threadId);
+        if (boundTask) {
+          const owner = leaders.getLeaderSync(boundTask.leaderId);
+          if (!owner || owner.status === "archived") return "ordinary";
+          return boundTask.isWorkThread ? "work_thread" : "legacy_task_thread";
+        }
+        const pinned = leaders.getLeaderByPinnedThreadSync(threadId);
+        if (pinned && pinned.status !== "archived") {
+          return leaders.getPrimaryLeaderIdSync() === pinned.id
+            ? "primary_navigator"
+            : "specialist_navigator";
+        }
+        return "ordinary";
       },
       resolveNavigatorTurnContext: (threadId) =>
         Effect.gen(function* () {
@@ -864,6 +941,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     ...baseService,
     ...(mentions ? { mentions } : {}),
     ...(taskQueue ? { taskQueue } : {}),
+    ...(workThreads ? { workThreads } : {}),
     ...(scheduledTaskGuard ? { scheduledTaskGuard } : {}),
     ...(leaderInstructions ? { leaderInstructions } : {}),
   };
@@ -1657,6 +1735,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (!threadIdStr) return failure("缺少要转为领航员的对话标识。", 400);
       if (service.leaders.isProtectedThreadSync(threadIdStr) || isImThread(threadIdStr)) {
         return failure("受保护的远程 IM 对话不可转为桌面领航员。", 409);
+      }
+      if (service.taskQueue?.getTaskBindingByThreadSync(threadIdStr)) {
+        return failure("工作线程不可转为领航员。", 409);
       }
       const existingOwner = yield* service.leaders.getLeaderByPinnedThread(threadIdStr);
       if (existingOwner) {
