@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useProjects, useQuietThreadShells } from "../../state/entities";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { toastManager } from "../ui/toast";
@@ -41,7 +42,12 @@ import {
   type LeaderListItem,
   type LeaderOverview,
 } from "./leaderTypes";
-import { setPrimaryLeaderState, useLeaderDirectory } from "./leaderDirectoryStore";
+import {
+  isPrimaryDesktopEnvironment,
+  setLeaderDirectorySnapshot,
+  setPrimaryLeaderState,
+  useLeaderDirectory,
+} from "./leaderDirectoryStore";
 import {
   extractPinnedThreadSignal,
   isConnectionStrictlyOnline,
@@ -56,7 +62,6 @@ import { NavigatorAvatarEditor } from "./NavigatorAvatarEditor";
 import { LeaderMemoryPanel } from "./LeaderMemoryPanel";
 import { LeaderTaskQueuePanel } from "./LeaderTaskQueuePanel";
 import { LeaderInstructionUpdateCard } from "./LeaderInstructionUpdateCard";
-import { setLeaderDirectorySnapshot } from "./leaderDirectoryStore";
 
 export interface LeaderSupervisoryBarProps {
   readonly threadId: string;
@@ -231,7 +236,8 @@ export function LeaderSupervisoryBar({
   onOpenThread,
   availableProjects,
 }: LeaderSupervisoryBarProps) {
-  const desktop = typeof window !== "undefined" && Boolean(window.desktopBridge);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
   const lang = useNavigatorLang();
   const isEn = lang === "en";
   const navigate = useNavigate();
@@ -320,7 +326,7 @@ export function LeaderSupervisoryBar({
     setError("");
     setPausedNotice("");
     openedSnapshotRef.current = null;
-    if (!desktop) return;
+    if (!isPrimaryDesktop) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
@@ -435,7 +441,7 @@ export function LeaderSupervisoryBar({
       controller.abort();
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [desktop, threadId, isEn]);
+  }, [isPrimaryDesktop, threadId, isEn]);
 
   useEffect(() => {
     if (!overview || configOpen) return;
@@ -448,6 +454,7 @@ export function LeaderSupervisoryBar({
   }, [overview, configOpen]);
 
   useEffect(() => {
+    if (!isPrimaryDesktop) return;
     const onOpenConfig = (event: Event) => {
       const detail = (event as CustomEvent<{ leaderId?: string }>).detail;
       if (detail?.leaderId && overview?.leader.id && detail.leaderId !== overview.leader.id) {
@@ -483,7 +490,7 @@ export function LeaderSupervisoryBar({
     return () => {
       window.removeEventListener("xtwork:open-navigator-config", onOpenConfig);
     };
-  }, [overview]);
+  }, [isPrimaryDesktop, overview]);
 
   const isConfigDirty = useMemo(
     () =>
@@ -602,14 +609,14 @@ export function LeaderSupervisoryBar({
     nonOverlappingBlockedTasks;
 
   if (
-    !desktop ||
+    !isPrimaryDesktop ||
     !matchedLeaderId ||
     !overview ||
     loadedThreadId !== threadId ||
     overview.leader.pinnedThreadId !== threadId
   ) {
     const loadErrorBanner =
-      desktop && matchedLeaderId && loadError ? (
+      isPrimaryDesktop && matchedLeaderId && loadError ? (
         <div
           data-testid="leader-overview-error"
           role="alert"
@@ -642,7 +649,9 @@ export function LeaderSupervisoryBar({
   const isDefaultNavigator = leader.id === "leader-default";
   const defaultLeaderName =
     allLeaders.find((item) => item.leader.id === "leader-default")?.leader.name ?? (isEn ? "Default Navigator" : "小瞳");
-  const matchedShell = threadShells.find((shell) => shell.id === threadId);
+  const matchedShell = threadShells.find(
+    (shell) => shell.id === threadId && shell.environmentId === environmentId,
+  );
   const pinnedThreadSignal: NavigatorThreadSignal | null = matchedShell
     ? extractPinnedThreadSignal(matchedShell)
     : null;

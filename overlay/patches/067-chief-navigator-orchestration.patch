@@ -437,10 +437,25 @@ index 3e211144..6e1366a4 100644
  import { LeaderSupervisoryBar } from "./leader/LeaderSupervisoryBar";
  import { LeaderThreadCards } from "./leader/LeaderThreadCards";
 +import { LeaderWorkCardsProvider } from "./leader/LeaderWorkCardsContext";
- import { useLeaderDirectory } from "./leader/leaderDirectoryStore";
+-import { useLeaderDirectory } from "./leader/leaderDirectoryStore";
++import { isPrimaryDesktopEnvironment, useLeaderDirectory } from "./leader/leaderDirectoryStore";
  import { workspaceAreaProps } from "../lib/workspaceFocus";
  import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
-@@ -3664,6 +3665,13 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3531,7 +3532,11 @@ export default function ChatView(props: ChatViewProps) {
+   });
+ 
+   const isNavigatorThread =
+-    activeThread.id.startsWith("xtwork-leader-") ||
+-    leaderDirectory.pinnedThreadIds.has(activeThread.id);
++    isPrimaryDesktopEnvironment(
++      activeThread.environmentId,
++      primaryEnvironment?.environmentId ?? null,
++    ) &&
++    (activeThread.id.startsWith("xtwork-leader-") ||
++      leaderDirectory.pinnedThreadIds.has(activeThread.id));
+   const chatHeaderClassName = cn(
+     "relative bg-transparent [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
+@@ -3664,6 +3669,13 @@ export default function ChatView(props: ChatViewProps) {
                setThreadError={setThreadError}
                setThreadErrorBannerDismissTick={setThreadErrorBannerDismissTick}
              />
@@ -454,7 +469,7 @@ index 3e211144..6e1366a4 100644
              <div
                {...conversationArea}
                className="relative flex min-h-0 flex-1 flex-col bg-background"
-@@ -4115,6 +4123,7 @@ export default function ChatView(props: ChatViewProps) {
+@@ -4115,6 +4127,7 @@ export default function ChatView(props: ChatViewProps) {
                  </div>
                </div>
              </div>
@@ -624,13 +639,17 @@ index e4c96578..35c13b53 100644
      toggleProjectFolder,
      renderedSettledThreads,
      visibleSnoozedThreads,
-@@ -1377,8 +1460,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1377,8 +1460,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
        : null,
      keepEmptyFolders: (group) =>
        scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
 +    workTaskByThreadId: leaderDirectory.workTaskByThreadId,
 +    expandedDispatchedProjects,
-+    activeRouteThreadId: routeThreadRef?.threadId ?? null,
++    activeRouteThreadId:
++      routeThreadRef &&
++      isPrimaryDesktopEnvironment(routeThreadRef.environmentId, primaryEnvironmentId)
++        ? routeThreadRef.threadId
++        : null,
 +    primaryDesktopEnvironmentId:
 +      typeof window !== "undefined" && Boolean(window.desktopBridge) ? primaryEnvironmentId : null,
    });
@@ -647,7 +666,7 @@ index e4c96578..35c13b53 100644
    // Ranked across environments as the palette ranks them, so one
    // environment's list does not sit above another's better matches; rows
    // already shown keep their places while slower environments answer.
-@@ -1987,7 +2084,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1987,7 +2088,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      const pinnedRows = rowsOf(pinnedThreads, "pinned");
      items.push(...pinnedRows);
      items.push({ kind: "marker", marker: "pinned-divider" });
@@ -656,7 +675,7 @@ index e4c96578..35c13b53 100644
      items.push({ kind: "marker", marker: "active-placeholder" });
      items.push(...activeRows);
      if (workingThreads.length > 0) {
-@@ -2688,11 +2785,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2688,11 +2789,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                  canShareWithGuestAtom(threadRef.environmentId),
                ),
                canTurnIntoProject: canTurnThreadIntoProject(threadRef),
@@ -673,7 +692,7 @@ index e4c96578..35c13b53 100644
                turnIntoNavigatorLabel:
                  navigatorLang === "en" ? "Promote to Navigator" : "转为领航员",
                supports: {
-@@ -3580,7 +3677,32 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3580,7 +3681,32 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                          if (item.kind === "thread") {
                            // Folders draw active rows in their own place below.
                            if (projectFolders !== null && item.section === "active") continue;
@@ -707,7 +726,7 @@ index e4c96578..35c13b53 100644
                            continue;
                          }
                          if (projectFolders !== null && item.marker === "active-placeholder") {
-@@ -3605,6 +3727,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3605,6 +3731,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                  ),
                                );
                              }

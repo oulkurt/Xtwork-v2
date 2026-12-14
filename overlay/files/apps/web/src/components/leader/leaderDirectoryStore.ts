@@ -38,6 +38,8 @@ export interface LeaderDirectorySnapshot {
   readonly loaded: boolean;
 }
 
+export const WORK_THREAD_ID_PREFIX = "xtwork-work-";
+
 const EMPTY_SNAPSHOT: LeaderDirectorySnapshot = {
   items: [],
   leaders: [],
@@ -412,11 +414,6 @@ export function replaceWorkThreadMetaForOrigin(
     }
     const replacement = nextByThread.get(threadId);
     if (!replacement) {
-      const prevRemoved = removedRevisionByTaskId.get(existing.taskId);
-      removedRevisionByTaskId.set(
-        existing.taskId,
-        prevRemoved !== undefined ? Math.max(prevRemoved, existing.revision) : existing.revision,
-      );
       changed = true;
       continue;
     }
@@ -452,7 +449,8 @@ export function getWorkThreadMeta(
 }
 
 export function isDispatchedWorkThread(threadId: string | null | undefined): boolean {
-  return getWorkThreadMeta(threadId) !== null;
+  if (!threadId) return false;
+  return threadId.startsWith(WORK_THREAD_ID_PREFIX) || getWorkThreadMeta(threadId) !== null;
 }
 
 export function canPromoteThreadToNavigator(input: {

@@ -317,6 +317,7 @@ export function LeaderSidebarSlot({
   const [editingProjectValue, setEditingProjectValue] = useState<string>("");
   const lastPinnedKeyRef = useRef("");
   const createSubmitEpochRef = useRef(0);
+  const createAsFirstPrimaryRef = useRef(false);
   const createClientRequestIdRef = useRef<string>(createClientRequestId("sidebar-primary"));
   const fetchNowRef = useRef<(() => void) | null>(null);
 
@@ -473,6 +474,7 @@ export function LeaderSidebarSlot({
 
   function openCreateForm() {
     createSubmitEpochRef.current += 1;
+    createAsFirstPrimaryRef.current = primaryLeaderId === null && leaders.length === 0;
     createClientRequestIdRef.current = createClientRequestId("sidebar-primary");
     const picked = pickRandomNavigatorAvatar({ usedAvatarIds: usedShapeIds });
     setNewName("");
@@ -488,6 +490,7 @@ export function LeaderSidebarSlot({
 
   function closeCreateForm() {
     createSubmitEpochRef.current += 1;
+    createAsFirstPrimaryRef.current = false;
     setCreating(false);
     setSubmitting(false);
     setNewName("");
@@ -640,7 +643,7 @@ export function LeaderSidebarSlot({
     setSubmitting(true);
     setCreateError("");
     setOpenError("");
-    const creatingFirstPrimary = primaryLeaderId === null && leaders.length === 0;
+    const creatingFirstPrimary = createAsFirstPrimaryRef.current;
     let createdId: string | undefined;
     let createdThreadId: string | undefined;
     try {
@@ -714,6 +717,7 @@ export function LeaderSidebarSlot({
 
     const ownsDraft = createSubmitEpochRef.current === submitEpoch;
     if (ownsDraft) {
+      createAsFirstPrimaryRef.current = false;
       setNewName("");
       setNewAvatar(pickRandomNavigatorAvatar({ usedAvatarIds: usedShapeIds }).encoded);
       setCreateAvatarPopKey(0);

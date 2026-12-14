@@ -34,6 +34,7 @@ import { ChiefNavigatorOnboardingGate } from "./ChiefNavigatorOnboardingGate";
 import { LeaderInlineWorkCards } from "./LeaderInlineWorkCards";
 import { LeaderReplyQuoteBar } from "./LeaderReplyQuoteBar";
 import { LeaderSidebarSlot } from "./LeaderSidebarSlot";
+import { LeaderSupervisoryBar } from "./LeaderSupervisoryBar";
 import { LeaderWorkCardsProvider } from "./LeaderWorkCardsContext";
 import {
   LeaderDispatchedCollapseToggle,
@@ -2091,4 +2092,527 @@ it("keeps active reply-quote B intact when earlier in-flight reply-quote A settl
   );
   expect(getReplyQuoteError(envId, "thr-race")).toBeNull();
   expect(page.getByTestId("leader-reply-quote-error").query()).toBeNull();
+});
+
+it("preserves identical-text draft and cursor on quote B when in-flight quote A settles on the same thread", async () => {
+  stubDesktopBridge();
+  const previousSettings = getClientSettings();
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS });
+
+  const envId = EnvironmentId.make("local");
+  const originThreadId = ThreadId.make("thr-same-quote-switch");
+  const draftTarget = scopeThreadRef(envId, originThreadId);
+  const routeKey = scopedThreadKey(draftTarget);
+  const shell = makeThreadFixture({
+    environmentId: envId,
+    id: originThreadId,
+    projectId: ProjectId.make("proj-web"),
+    title: "总主管对话",
+  });
+
+  let resolveContinueA!: (res: Response) => void;
+  let fetchCalledA!: () => void;
+  const fetchStartedA = new Promise<void>((resolve) => {
+    fetchCalledA = resolve;
+  });
+  const sentTasks: string[] = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const match = url.match(/\/tasks\/([^/]+)\/continue$/);
+      sentTasks.push(match?.[1] ?? "");
+      fetchCalledA();
+      return new Promise<Response>((resolve) => {
+        resolveContinueA = resolve;
+      });
+    }),
+  );
+
+  useComposerDraftStore.getState().setPrompt(draftTarget, "继续");
+  setReplyQuote({
+    environmentId: envId,
+    originThreadId,
+    taskId: "task-a",
+    threadId: "thr-work-a",
+    title: "任务 A",
+    assigneeName: "研发",
+  });
+
+  const promptRef = { current: "继续" };
+  const currentRouteThreadKeyRef = { current: routeKey as string | null };
+  const resetCursorSpy = vi.fn();
+  let triggerSend!: () => Promise<void>;
+
+  function SameTextQuoteSwitchHarness() {
+    const composerImagesRef = useRef([]);
+    const composerFilesRef = useRef([]);
+    const composerTerminalContextsRef = useRef([]);
+    const feedbackUploadsInFlightRef = useRef(new Set<string>());
+    const composerRef = useRef({
+      getSendContext: () => ({
+        answeringPendingUserInput: false,
+        shownPendingApprovalIds: [],
+        prompt: promptRef.current,
+        images: [],
+        files: [],
+        terminalContexts: [],
+        previewAnnotations: [],
+        reviewComments: [],
+        threadContexts: [],
+        environmentContexts: [],
+        selectedPromptEffort: null,
+        selectedModelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+        multipleModelSelections: null,
+        providerAvailable: true,
+        selectedProvider: "codex",
+        selectedModel: "gpt-5.4",
+        selectedProviderModels: [],
+      }),
+      hasPendingAttachments: () => false,
+      validateProviderInput: () => true,
+      resetCursorState: resetCursorSpy,
+    } as never);
+
+    const { onSend } = useComposerSend({
+      environmentId: envId,
+      routeThreadKey: routeKey,
+      currentRouteThreadKeyRef,
+      draftId: null,
+      draftThread: null,
+      activeThread: shell,
+      activeThreadKey: routeKey,
+      activeThreadBranch: null,
+      activeProject: null,
+      activeProjectIsScratch: false,
+      activeProjectDefaultModelSelection: null,
+      activeMessageCount: 1,
+      isServerThread: true,
+      isLocalDraftThread: false,
+      isGitRepo: false,
+      phase: "idle" as never,
+      runtimeMode: "approval-required",
+      sendEnvMode: "local",
+      startFromOrigin: false,
+      localCheckoutBranchMismatch: null,
+      logicalProjectEnvironments: [] as never,
+      providerInstanceEntries: [],
+      composerRef,
+      composerDraftTarget: draftTarget,
+      promptRef,
+      composerImagesRef,
+      composerFilesRef,
+      composerTerminalContextsRef,
+      feedbackUploadsInFlightRef,
+      queuedRunEdit: {
+        editingRunId: null,
+        isEditing: false,
+        isSaving: false,
+        draftTarget: null,
+        editingAttachments: null,
+        beginEdit: vi.fn(),
+        cancelEdit: vi.fn(),
+        removeEditingAttachment: vi.fn(),
+        saveEdit: vi.fn(),
+      } as never,
+      isRevertingCheckpoint: false,
+      threadDetailLoading: false,
+      activeEnvironmentUnavailable: false,
+      isSendBusy: false,
+      sendQueuesBehindSetup: false,
+      isDraftHeroState: false,
+      panelAnimationsActive: false,
+      panelAnimationDurationMs: 0,
+      keepFullHistory: false,
+      freshSessionAvailable: false,
+      resumeCompactionTokens: null,
+      usageLimitsKey: null,
+      usageLimitsOffered: false,
+      openUsageLimits: () => false,
+      clearUsageLimitsFor: () => {},
+      needsLoadBalancing: false,
+      loadBalancing: { pending: null } as never,
+      refreshBeforeSend: () => null,
+      readPendingEnvironmentChange: () => null,
+      pendingApprovals: [],
+      respondingRequestIds: [],
+      activePendingUserInput: null,
+      onAdvanceActivePendingUserInput: vi.fn(),
+      onRespondToApproval: async () => AsyncResult.success({ sequence: 1 }),
+      beginLocalDispatch: vi.fn(),
+      resetLocalDispatch: vi.fn(),
+      beginWorktreeSetup: vi.fn(),
+      captureDraftHeroComposerRect: vi.fn(),
+      setDockedDraftHeroThreadKey: vi.fn(),
+      setSetupQueueSendThreadKey: vi.fn(),
+      setOptimisticUserMessages: vi.fn(),
+      optimisticBlobPreviews: { track: vi.fn(), release: vi.fn() },
+      setFeedbackSubmissionsByThreadKey: vi.fn(),
+      setThreadError: vi.fn(),
+      setKeepFullHistory: vi.fn(),
+      anchorNewTurn: vi.fn(),
+      acknowledgeActiveThreadWoke: vi.fn(),
+      sideChatDisabledReason: null,
+      handleNewThreadInActiveProject: vi.fn(),
+      persistThreadSettingsForNextTurn: async () => AsyncResult.success(undefined),
+      linkCheckoutPullRequest: vi.fn(),
+    });
+
+    triggerSend = () => onSend();
+    return <div data-testid="same-text-quote-harness">READY</div>;
+  }
+
+  await using _screen = await render(
+    <ToastProvider position="bottom-right" timeout={0}>
+      <SameTextQuoteSwitchHarness />
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  const sendPromiseA = triggerSend();
+  await fetchStartedA;
+
+  setReplyQuote({
+    environmentId: envId,
+    originThreadId,
+    taskId: "task-b",
+    threadId: "thr-work-b",
+    title: "任务 B",
+    assigneeName: "设计",
+  });
+  promptRef.current = "继续";
+  useComposerDraftStore.getState().setPrompt(draftTarget, "继续");
+
+  await triggerSend();
+  expect(sentTasks).toEqual(["task-a"]);
+
+  resolveContinueA(
+    jsonResponse({
+      continuation: {
+        taskId: "task-a",
+        threadId: "thr-work-a",
+        runId: "run-a",
+        delivery: "started",
+      },
+    }),
+  );
+  await sendPromiseA;
+
+  expect(getActiveReplyQuote(envId, originThreadId)?.taskId).toBe("task-b");
+  expect(promptRef.current).toBe("继续");
+  expect(useComposerDraftStore.getState().getComposerDraft(draftTarget)?.prompt).toBe("继续");
+  expect(resetCursorSpy).toHaveBeenCalledTimes(0);
+
+  __setClientSettingsForTests(previousSettings);
+});
+
+it("blocks LeaderSupervisoryBar on remote environments even when pinnedThreadId collides with a local Navigator", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const localEnv = EnvironmentId.make("local");
+  const remoteEnv = EnvironmentId.make("remote-ssh");
+  const collidingPinnedThreadId = "xtwork-leader-leader-default-colliding";
+  testEnvState.primaryEnvironmentId = localEnv;
+
+  const leaderItem = makeLeaderListItem("leader-default", "总主管", collidingPinnedThreadId, "proj-web");
+  setLeaderDirectorySnapshot([leaderItem]);
+  setPrimaryLeaderState({ primaryLeaderId: "leader-default", onboardingRequired: false });
+
+  const fetchSpy = vi.fn(async () => jsonResponse({ leaders: [leaderItem] }));
+  vi.stubGlobal("fetch", fetchSpy);
+
+  await using _screen = await render(
+    <ToastProvider position="bottom-right" timeout={0}>
+      <LeaderSupervisoryBar
+        threadId={collidingPinnedThreadId}
+        environmentId={remoteEnv}
+        renderHeader={(header) => <header data-testid="remote-sup-header">{header}</header>}
+        fallbackHeader={<span data-testid="remote-sup-fallback">Remote Thread Header</span>}
+      />
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByTestId("remote-sup-fallback")).toBeVisible();
+  window.dispatchEvent(
+    new CustomEvent("xtwork:open-navigator-config", { detail: { leaderId: "leader-default" } }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  expect(fetchSpy).toHaveBeenCalledTimes(0);
+  expect(page.getByTestId("leader-supervisory-bar").query()).toBeNull();
+  expect(page.getByTestId("leader-config-panel").query()).toBeNull();
+});
+
+it("replays POST /leaders/primary and PATCH on sidebar retry after partial 503 even when background poll populates leaders", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  let postPrimaryAttempts = 0;
+  let postRegularAttempts = 0;
+  const primaryPostBodies: Array<Record<string, unknown>> = [];
+  const patchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let storedLeader: LeaderListItem["leader"] | null = null;
+  const openedThreads: Array<{ envId: string; threadId: string }> = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        postPrimaryAttempts += 1;
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        primaryPostBodies.push(body);
+        if (postPrimaryAttempts === 1) {
+          storedLeader = {
+            ...makeLeaderListItem(
+              "leader-default",
+              String(body.name),
+              "xtwork-leader-default-retry-1",
+              (body.defaultProjectId as string | null) ?? null,
+            ).leader,
+            ...(typeof body.avatar === "string" ? { avatar: body.avatar } : {}),
+          };
+          return jsonResponse({ error: "线程初始化超时，请重试。" }, 503);
+        }
+        return jsonResponse({
+          primaryLeaderId: "leader-default",
+          leader: storedLeader,
+          threadId: "xtwork-leader-default-retry-1",
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders") && init?.method === "POST") {
+        postRegularAttempts += 1;
+        return jsonResponse({ leader: { id: "leader-duplicate" } });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/leader-default") && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patchCalls.push({ url, body });
+        storedLeader = {
+          ...storedLeader!,
+          ...(typeof body.name === "string" ? { name: body.name } : {}),
+          ...("defaultProjectId" in body
+            ? { defaultProjectId: (body.defaultProjectId as string | null) ?? null }
+            : {}),
+        };
+        return jsonResponse({ leader: storedLeader });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary")) {
+        return jsonResponse({
+          primaryLeaderId: storedLeader ? storedLeader.id : null,
+          leader: storedLeader,
+          onboardingRequired: storedLeader === null,
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders")) {
+        return jsonResponse({
+          leaders: storedLeader
+            ? [
+                {
+                  leader: storedLeader,
+                  bindings: [],
+                  connections: [],
+                  needsYouCount: 0,
+                  runningCount: 0,
+                  pendingApprovalCount: 0,
+                  pausedPendingCount: 0,
+                },
+              ]
+            : [],
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/tasks")) {
+        return jsonResponse({ tasks: [] });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await using _screen = await render(
+    <LeaderSidebarSlot
+      onOpenThread={(envId, threadId) => {
+        openedThreads.push({ envId, threadId });
+      }}
+    />,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByTestId("leader-create-chief-empty")).toBeVisible();
+  await page.getByTestId("leader-create-chief-empty").click();
+  await expect.element(page.getByTestId("leader-create-form")).toBeVisible();
+
+  await page.getByTestId("leader-create-name").fill("初版总主管");
+  await page.getByTestId("leader-create-form").element().querySelector('button[type="submit"]')?.dispatchEvent(
+    new MouseEvent("click", { bubbles: true, cancelable: true }),
+  );
+  await expect.element(page.getByRole("alert")).toBeVisible();
+  expect(page.getByRole("alert").element().textContent ?? "").toContain("线程初始化超时");
+
+  window.dispatchEvent(new Event("xtwork:leaders-changed"));
+  await expect.element(page.getByTestId("leader-row-leader-default")).toBeVisible();
+  await expect.element(page.getByTestId("leader-create-form")).toBeVisible();
+
+  await page.getByTestId("leader-create-name").fill("改名后的总主管");
+  await page.getByTestId("leader-create-default-project").selectOptions("proj-web");
+  await page.getByTestId("leader-create-form").element().querySelector('button[type="submit"]')?.dispatchEvent(
+    new MouseEvent("click", { bubbles: true, cancelable: true }),
+  );
+
+  await vi.waitFor(() => {
+    expect(postPrimaryAttempts).toBe(2);
+    expect(openedThreads).toEqual([
+      { envId: "local", threadId: "xtwork-leader-default-retry-1" },
+    ]);
+  });
+  expect(postRegularAttempts).toBe(0);
+  expect(primaryPostBodies[1]?.clientRequestId).toBe(primaryPostBodies[0]?.clientRequestId);
+  expect(patchCalls).toHaveLength(1);
+  expect(patchCalls[0]?.body).toEqual({
+    name: "改名后的总主管",
+    defaultProjectId: "proj-web",
+  });
+});
+
+it("keeps Promote to Navigator hidden for >100th xtwork-work- thread and keeps 4th local dispatched thread collapsed when a colliding remote thread is active", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+  const previousSettings = getClientSettings();
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+
+  const localEnv = EnvironmentId.make("local");
+  const remoteEnv = EnvironmentId.make("remote-ssh");
+  const projId = ProjectId.make("proj-web");
+  testEnvState.primaryEnvironmentId = localEnv;
+
+  const overflowWorkThread = makeThreadFixture({
+    environmentId: localEnv,
+    id: ThreadId.make("xtwork-work-0123456789abcdef0101"),
+    projectId: projId,
+    title: "Overflow 101 Work Thread",
+    updatedAt: "2026-01-01T00:08:00.000Z",
+  });
+  const localDispatched = [1, 2, 3, 4].map((idx) =>
+    makeThreadFixture({
+      environmentId: localEnv,
+      id: ThreadId.make(`thr-collide-${idx}`),
+      projectId: projId,
+      title: `Local Dispatched ${idx}`,
+      updatedAt: `2026-01-01T00:0${6 - idx}:00.000Z`,
+    }),
+  );
+  const collidingRemoteThread = makeThreadFixture({
+    environmentId: remoteEnv,
+    id: ThreadId.make("thr-collide-4"),
+    projectId: ProjectId.make("proj-remote"),
+    title: "Remote Colliding Active Thread",
+    updatedAt: "2026-01-01T00:07:00.000Z",
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders")) {
+        return jsonResponse({ leaders: [] });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary")) {
+        return jsonResponse({ primaryLeaderId: "leader-chief", leader: null, onboardingRequired: false });
+      }
+      if (url.endsWith("/api/xtwork/im/tasks")) {
+        return jsonResponse({ tasks: [] });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  for (let idx = 1; idx <= 4; idx += 1) {
+    upsertWorkThreadMeta({
+      taskId: `wt-collide-${idx}`,
+      threadId: `thr-collide-${idx}`,
+      title: `Local Dispatched ${idx}`,
+      assigneeLeaderId: "leader-design",
+      assigneeName: "设计领航员",
+      originLeaderId: "leader-chief",
+      originThreadId: "xtwork-leader-chief-1",
+      projectId: projId,
+      status: "in_progress",
+      workspaceMode: "write",
+      waitingReason: null,
+      outcomeKind: null,
+      revision: 1,
+    });
+  }
+  setWorkTasksLoaded(true);
+
+  testEnvState.threads = [overflowWorkThread, ...localDispatched, collidingRemoteThread];
+  testEnvState.routeThreadRef = {
+    environmentId: remoteEnv,
+    threadId: ThreadId.make("thr-collide-4"),
+  };
+
+  function OverflowHeaderHarness() {
+    const overflowMenu = useThreadActionMenu({
+      threadRef: scopeThreadRef(localEnv, overflowWorkThread.id),
+      projectCwd: "/projects/web",
+      onStartRename: () => {},
+      canShareWithGuest: false,
+    });
+    return (
+      <button
+        type="button"
+        data-testid="open-header-overflow-work"
+        onClick={() => overflowMenu.openMenu({ x: 10, y: 10 })}
+      >
+        Header Overflow
+      </button>
+    );
+  }
+
+  await using screen = await render(
+    <TooltipProvider>
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        <OverflowHeaderHarness />
+      </SidebarProvider>
+    </TooltipProvider>,
+    { router: "/" },
+  );
+
+  await expect.element(screen.getByText("Overflow 101 Work Thread").first()).toBeVisible();
+  await expect.element(screen.getByText("Local Dispatched 3").first()).toBeVisible();
+  expect(screen.getByText("Local Dispatched 4").query()).toBeNull();
+  const toggleEl = document.querySelector(
+    '[data-testid^="sidebar-dispatched-toggle-"]',
+  ) as HTMLButtonElement | null;
+  expect(toggleEl).not.toBeNull();
+  expect(toggleEl?.textContent ?? "").toContain("+1");
+
+  screen
+    .getByText("Overflow 101 Work Thread")
+    .first()
+    .element()
+    .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+  await vi.waitFor(() => {
+    expect(testEnvState.contextMenuShow).toHaveBeenCalledTimes(1);
+  });
+  const sidebarOverflowItems = testEnvState.contextMenuShow.mock.calls[0]?.[0] ?? [];
+  expect(
+    sidebarOverflowItems.some((item) => (item.id as ThreadActionMenuId) === "turn-into-navigator"),
+  ).toBe(false);
+
+  await page.getByTestId("open-header-overflow-work").click();
+  await vi.waitFor(() => {
+    expect(testEnvState.contextMenuShow).toHaveBeenCalledTimes(2);
+  });
+  const headerOverflowItems = testEnvState.contextMenuShow.mock.calls[1]?.[0] ?? [];
+  expect(
+    headerOverflowItems.some((item) => (item.id as ThreadActionMenuId) === "turn-into-navigator"),
+  ).toBe(false);
+
+  __setClientSettingsForTests(previousSettings);
 });

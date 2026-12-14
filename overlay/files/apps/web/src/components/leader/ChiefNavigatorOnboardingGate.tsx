@@ -8,6 +8,7 @@ import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import {
   fetchPrimaryLeaderState,
+  readLeaderDirectorySnapshot,
   setPrimaryLeaderState,
   useLeaderDirectory,
 } from "./leaderDirectoryStore";
@@ -159,6 +160,7 @@ export function ChiefNavigatorOnboardingGate({
   useEffect(() => {
     if (!active || onboardingRequired !== true) return;
     const onChanged = () => {
+      if (readLeaderDirectorySnapshot().onboardingRequired !== true) return;
       void fetchPrimaryLeaderState().catch(() => undefined);
     };
     window.addEventListener("xtwork:leaders-changed", onChanged);

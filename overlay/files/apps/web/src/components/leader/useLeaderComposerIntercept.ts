@@ -127,14 +127,18 @@ export async function interceptWorkCardReplyQuoteSend(input: {
     if (latestRetry && latestRetry.clientRequestId === clientRequestId) {
       pendingReplyRetryByTaskKey.delete(retryKey);
     }
-    clearReplyQuote(captured.environmentId, captured.originThreadId, matchExpected);
+    const clearedSameQuote = clearReplyQuote(
+      captured.environmentId,
+      captured.originThreadId,
+      matchExpected,
+    );
     toastManager.add({
       type: "success",
       title: input.isEn
         ? `Sent to "${captured.title}"`
         : `已回复工作线程「${captured.title}」`,
     });
-    return { handled: true, clearComposer: true };
+    return { handled: true, clearComposer: clearedSameQuote };
   } catch (cause) {
     if (isLeaderApiError(cause) && cause.code === "WORK_THREAD_APPROVAL_REQUIRED") {
       const description = input.isEn

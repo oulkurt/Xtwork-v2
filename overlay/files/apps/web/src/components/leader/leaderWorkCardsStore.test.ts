@@ -7,10 +7,12 @@ import {
   isDispatchedWorkThread,
   readLeaderDirectorySnapshot,
   removeWorkThreadMeta,
+  replaceWorkThreadMetaForOrigin,
   resetLeaderDirectorySnapshotForTests,
   setPrimaryLeaderState,
   setWorkTasksLoaded,
   upsertWorkThreadMeta,
+  WORK_THREAD_ID_PREFIX,
 } from "./leaderDirectoryStore";
 import {
   buildFlatDispatchedCollapsePlan,
@@ -652,7 +654,7 @@ describe("leaderWorkCardsStore", () => {
       ),
     );
     const resA1 = await sendA1;
-    expect(resA1).toEqual({ handled: true, clearComposer: true });
+    expect(resA1).toEqual({ handled: true, clearComposer: false });
     expect(getActiveReplyQuote("env-local", "thr-chief-1")?.taskId).toBe("task-b");
     expect(getReplyQuoteError("env-local", "thr-chief-1")).toBeNull();
 
@@ -1128,5 +1130,89 @@ describe("leaderWorkCardsStore", () => {
     });
     expect(isDispatchedWorkThread("thr-stale-1")).toBe(true);
     expect(getWorkThreadMeta("thr-stale-1")?.revision).toBe(6);
+  });
+
+  it("recognizes xtwork-work- prefix beyond the 100-task window and avoids snapshot tombstones suppressing same-revision upserts", () => {
+    vi.stubGlobal("window", {
+      desktopBridge: { xtwork: true },
+      dispatchEvent: () => true,
+    });
+    setWorkTasksLoaded(true);
+
+    const overflowWorkThreadId = `${WORK_THREAD_ID_PREFIX}0123456789abcdef0123`;
+    expect(getWorkThreadMeta(overflowWorkThreadId)).toBeNull();
+    expect(isDispatchedWorkThread(overflowWorkThreadId)).toBe(true);
+    expect(
+      canPromoteThreadToNavigator({
+        environmentId: "env-local",
+        primaryEnvironmentId: "env-local",
+        threadId: overflowWorkThreadId,
+      }),
+    ).toBe(false);
+    expect(
+      canPromoteThreadToNavigator({
+        environmentId: "env-local",
+        primaryEnvironmentId: "env-local",
+        threadId: "thr-regular-101",
+      }),
+    ).toBe(true);
+
+    upsertWorkThreadMeta({
+      taskId: "wt-snap-1",
+      threadId: "thr-snap-1",
+      title: "快照覆盖前任务",
+      assigneeLeaderId: "leader-design",
+      assigneeName: "设计领航员",
+      originLeaderId: "leader-chief",
+      originThreadId: "thr-chief-snap",
+      projectId: "proj-1",
+      status: "in_progress",
+      workspaceMode: "write",
+      waitingReason: null,
+      outcomeKind: null,
+      revision: 4,
+    });
+    expect(getWorkThreadMeta("thr-snap-1")?.revision).toBe(4);
+
+    replaceWorkThreadMetaForOrigin("thr-chief-snap", []);
+    expect(getWorkThreadMeta("thr-snap-1")).toBeNull();
+
+    upsertWorkThreadMeta({
+      taskId: "wt-snap-1",
+      threadId: "thr-snap-1",
+      title: "同版本重新到达",
+      assigneeLeaderId: "leader-design",
+      assigneeName: "设计领航员",
+      originLeaderId: "leader-chief",
+      originThreadId: "thr-chief-snap",
+      projectId: "proj-1",
+      status: "in_progress",
+      workspaceMode: "write",
+      waitingReason: null,
+      outcomeKind: null,
+      revision: 4,
+    });
+    expect(getWorkThreadMeta("thr-snap-1")?.title).toBe("同版本重新到达");
+    expect(getWorkThreadMeta("thr-snap-1")?.revision).toBe(4);
+
+    removeWorkThreadMeta("thr-snap-1", { taskId: "wt-snap-1", revision: 4 });
+    expect(getWorkThreadMeta("thr-snap-1")).toBeNull();
+
+    upsertWorkThreadMeta({
+      taskId: "wt-snap-1",
+      threadId: "thr-snap-1",
+      title: "显式删除后旧版本不应复活",
+      assigneeLeaderId: "leader-design",
+      assigneeName: "设计领航员",
+      originLeaderId: "leader-chief",
+      originThreadId: "thr-chief-snap",
+      projectId: "proj-1",
+      status: "in_progress",
+      workspaceMode: "write",
+      waitingReason: null,
+      outcomeKind: null,
+      revision: 4,
+    });
+    expect(getWorkThreadMeta("thr-snap-1")).toBeNull();
   });
 });
