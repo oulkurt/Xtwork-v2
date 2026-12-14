@@ -1214,18 +1214,28 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
             }
 
             const failingSql = Object.assign(
-              () => Effect.fail(new Error("simulated leader store sql init failure")),
+              () => Effect.fail(imError("simulated leader store sql init failure")),
               {
-                withTransaction: () => Effect.fail(new Error("simulated leader store sql init failure")),
+                withTransaction: () => Effect.fail(imError("simulated leader store sql init failure")),
               },
             );
-            const failingSqlLayer = Layer.succeed(SqlClient.SqlClient, failingSql as never);
             const brokenImLayer = xtworkImLayer.pipe(
-              Layer.provide(failingSqlLayer),
               Layer.provide(
-                Layer.succeed(ServerSettingsService, {
-                  getSettings: Effect.succeed({}),
-                } as never),
+                Layer.mergeAll(
+                  Layer.succeed(SqlClient.SqlClient, failingSql as never),
+                  NodeServices.layer,
+                  Layer.succeed(ManagedProjectFolders, {
+                    isScratchProject: () => Effect.succeed(false),
+                  } as never),
+                  Layer.succeed(OrchestratorV2, {
+                    getThreadShell: () => Effect.succeed(null),
+                    getThreadRecords: () => Effect.succeed({ runs: [], attempts: [], providerTurns: [], messages: [] }),
+                    dispatch: () => Effect.succeed({ storedEvents: [] }),
+                  } as never),
+                  Layer.succeed(ServerSettingsService, {
+                    getSettings: Effect.succeed({}),
+                  } as never),
+                ),
               ),
             );
             yield* Effect.scoped(
@@ -1349,5 +1359,90 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
     } finally {
       nodeFs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it("releases stopLock before rescheduling so settling a stopping lease while another waiting task is cancelled never deadlocks", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+          const runStates = new Map<string, RunStopInspection>([
+            ["thr-dl-a:run-dl-a", { runTerminal: true, hasRunningProviderTurn: false }],
+            ["thr-dl-b:run-dl-b", { runTerminal: true, hasRunningProviderTurn: false }],
+            ["thr-dl-c:run-dl-c", { runTerminal: false, hasRunningProviderTurn: true }],
+          ]);
+          const interrupted: string[] = [];
+          const scheduler = yield* makeCheckoutScheduler({
+            leaders,
+            taskQueue,
+            resolveCheckoutKey: () => Effect.succeed("/checkout/deadlock-free"),
+            orchestrator: {
+              dispatch: (cmd: { readonly type: string; readonly runId?: string }) =>
+                Effect.sync(() => {
+                  if (cmd.type === "run.interrupt" && cmd.runId) {
+                    interrupted.push(cmd.runId);
+                  }
+                  return {};
+                }),
+            } as never,
+            inspectRunState: (threadId, runId) =>
+              Effect.succeed(
+                runStates.get(`${threadId}:${runId}`) ?? {
+                  runTerminal: false,
+                  hasRunningProviderTurn: true,
+                },
+              ),
+          });
+
+          const now = yield* Clock.currentTimeMillis;
+          for (const [idx, [id, threadId]] of (
+            [
+              ["task-dl-a", "thr-dl-a"],
+              ["task-dl-b", "thr-dl-b"],
+              ["task-dl-c", "thr-dl-c"],
+            ] as const
+          ).entries()) {
+            yield* createWorkTaskSql(sql, {
+              id,
+              leaderId: "leader-default",
+              threadId,
+              originThreadId: "thr-chief",
+              projectId: "proj-dl",
+              workspaceMode: "write",
+              now: now + idx,
+            });
+          }
+
+          const leaseA = yield* scheduler.enqueueRunLease({ threadId: "thr-dl-a", runId: "run-dl-a" });
+          const leaseB = yield* scheduler.enqueueRunLease({ threadId: "thr-dl-b", runId: "run-dl-b" });
+          const leaseC = yield* scheduler.enqueueRunLease({ threadId: "thr-dl-c", runId: "run-dl-c" });
+          expect(leaseA?.state).toBe("held");
+          expect(leaseB?.state).toBe("waiting");
+          expect(leaseC?.state).toBe("waiting");
+
+          yield* sql`
+            UPDATE xtwork_leader_tasks
+            SET status = 'cancelled', outcome_kind = 'stopped', waiting_reason = NULL
+            WHERE id = 'task-dl-b'
+          `;
+          yield* sql`
+            UPDATE xtwork_leader_run_leases
+            SET state = 'stopping', stop_reason = 'user'
+            WHERE thread_id = 'thr-dl-a' AND run_id = 'run-dl-a'
+          `;
+
+          const settled = yield* scheduler.confirmAndSettleStop("thr-dl-a", "run-dl-a");
+          expect(settled.released).toBe(true);
+          expect(yield* scheduler.getLease("thr-dl-a", "run-dl-a")).toBeUndefined();
+          expect(yield* scheduler.getLease("thr-dl-b", "run-dl-b")).toBeUndefined();
+          expect((yield* scheduler.getLease("thr-dl-c", "run-dl-c"))?.state).toBe("held");
+          expect(interrupted).toContain("run-dl-b");
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
   });
 });

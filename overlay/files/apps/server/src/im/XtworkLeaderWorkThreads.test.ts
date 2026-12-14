@@ -1779,7 +1779,7 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
                   const found = yield* leaders.getLeader(id);
                   if (id === specialist.id && !archivedAfterPrecheck) {
                     archivedAfterPrecheck = true;
-                    yield* leaders.archiveLeader(specialist.id);
+                    yield* leaders.archiveLeader(specialist.id).pipe(Effect.orDie);
                   }
                   return found;
                 }),
@@ -1822,8 +1822,8 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
               .dispatchGroup({
                 origin: {
                   leaderId: chief.leader.id,
-                  threadId: "thr-chief-race",
-                  runId: "run-chief-race",
+                  threadId: ThreadId.make("thr-chief-race"),
+                  runId: RunId.make("run-chief-race"),
                   providerSessionId: "ps-chief-race",
                 },
                 clientRequestId: "req-archive-race-1",
@@ -1840,7 +1840,7 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
 
             expect(outcome._tag).toBe("Failure");
             if (outcome._tag === "Failure") {
-              expect(outcome.failure.code).toBe("ASSIGNEE_NOT_FOUND");
+              expect(imError(outcome.failure).code).toBe("ASSIGNEE_NOT_FOUND");
             }
             expect(yield* taskQueue.listTasks({ limit: 50 })).toEqual([]);
           }).pipe(Effect.provide(dbLayer)),

@@ -581,7 +581,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
     }
   });
 
-  const schedule = Effect.fnUntraced(function* () {
+  const schedule: () => Effect.Effect<number, ImError> = Effect.fnUntraced(function* () {
     const outcome = yield* scheduleLock.withPermit(
       Effect.gen(function* () {
         yield* retryUnresolvedWaitingLeases();
@@ -830,7 +830,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
   const finalizeStoppedLease = Effect.fnUntraced(function* (
     threadId: string,
     runId: string,
-  ) {
+  ): Effect.fn.Return<boolean, ImError> {
     const released = yield* sql
       .withTransaction(
         Effect.gen(function* () {
@@ -881,57 +881,73 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
       const key = leaseMapKey(threadId, runId);
       stopRequestedAt.delete(key);
       forceStopAttempted.delete(key);
-      yield* schedule();
     }
     return released;
   });
 
-  const confirmAndSettleStop = Effect.fnUntraced(function* (
+  const confirmAndSettleStop: (
     threadId: string,
     runId: string,
-  ) {
-    return yield* stopLock.withPermit(
-      Effect.gen(function* () {
-        const lease = yield* getLease(threadId, runId);
-        if (!lease || lease.stopReason === null) {
-          return { released: false, escalated: false };
-        }
-        const inspection = yield* inspectRunStopState(threadId, runId);
-        if (isStopConfirmed(inspection)) {
-          const released = yield* finalizeStoppedLease(threadId, runId);
-          return { released, escalated: false };
-        }
-        const key = leaseMapKey(threadId, runId);
-        const now = yield* nowMs();
-        const requestedAt = stopRequestedAt.get(key) ?? now;
-        if (!stopRequestedAt.has(key)) {
-          stopRequestedAt.set(key, requestedAt);
-        }
-        if (
-          now - requestedAt >= forceStopGraceMs &&
-          !forceStopAttempted.has(key) &&
-          deps.threadManagement
-        ) {
-          forceStopAttempted.add(key);
-          yield* deps.threadManagement
-            .forceStopThread({
-              threadId: ThreadId.make(threadId),
-              runId: RunId.make(runId),
-            })
-            .pipe(Effect.ignore);
-          const afterForce = yield* inspectRunStopState(threadId, runId);
-          if (isStopConfirmed(afterForce)) {
-            const released = yield* finalizeStoppedLease(threadId, runId);
-            return { released, escalated: true };
+  ) => Effect.Effect<{ readonly released: boolean; readonly escalated: boolean }, ImError> =
+    Effect.fnUntraced(function* (threadId: string, runId: string) {
+      const outcome = yield* stopLock.withPermit(
+        Effect.gen(function* () {
+          const lease = yield* getLease(threadId, runId);
+          if (!lease || lease.stopReason === null) {
+            return { released: false, escalated: false };
           }
-          return { released: false, escalated: true };
-        }
-        return { released: false, escalated: false };
-      }),
-    );
-  });
+          const inspection = yield* inspectRunStopState(threadId, runId);
+          if (isStopConfirmed(inspection)) {
+            const released = yield* finalizeStoppedLease(threadId, runId);
+            return { released, escalated: false };
+          }
+          const key = leaseMapKey(threadId, runId);
+          const now = yield* nowMs();
+          const requestedAt = stopRequestedAt.get(key) ?? now;
+          if (!stopRequestedAt.has(key)) {
+            stopRequestedAt.set(key, requestedAt);
+          }
+          if (
+            now - requestedAt >= forceStopGraceMs &&
+            !forceStopAttempted.has(key) &&
+            deps.threadManagement
+          ) {
+            forceStopAttempted.add(key);
+            yield* deps.threadManagement
+              .forceStopThread({
+                threadId: ThreadId.make(threadId),
+                runId: RunId.make(runId),
+              })
+              .pipe(Effect.ignore);
+            const afterForce = yield* inspectRunStopState(threadId, runId);
+            if (isStopConfirmed(afterForce)) {
+              const released = yield* finalizeStoppedLease(threadId, runId);
+              return { released, escalated: true };
+            }
+            return { released: false, escalated: true };
+          }
+          return { released: false, escalated: false };
+        }),
+      );
+      if (outcome.released) {
+        yield* schedule();
+      }
+      return outcome;
+    });
 
-  const requestStop = Effect.fnUntraced(function* (input: {
+  const requestStop: (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly reason: LeaseStopReason;
+  }) => Effect.Effect<
+    {
+      readonly found: boolean;
+      readonly state: LeaseState | null;
+      readonly released: boolean;
+      readonly escalated: boolean;
+    },
+    ImError
+  > = Effect.fnUntraced(function* (input: {
     readonly threadId: string;
     readonly runId: string;
     readonly reason: LeaseStopReason;
