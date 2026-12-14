@@ -428,204 +428,6 @@ index 8706d1a4..c3bf4d51 100644
        ctx.ui.notify(\`Workspace tools unavailable: \${message}\`, "warning");
      }
    });
-diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index e4c96578..a2f1fc89 100644
---- a/apps/web/src/components/Sidebar.tsx
-+++ b/apps/web/src/components/Sidebar.tsx
-@@ -1,9 +1,17 @@
- import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
- import { LeaderSidebarSlot } from "./leader/LeaderSidebarSlot";
- import {
-+  isDispatchedWorkThread,
-   isLeaderPinnedThreadId,
-   openPromoteNavigatorDialog,
-+  useLeaderDirectory,
- } from "./leader/leaderDirectoryStore";
-+import {
-+  LeaderDispatchedCollapseToggle,
-+  MAX_VISIBLE_DISPATCHED_PER_PROJECT,
-+  buildFlatDispatchedCollapsePlan,
-+  partitionProjectDispatchedThreads,
-+} from "./leader/leaderSidebarWorkThreads";
- import { useNavigatorLang } from "./leader/leaderTypes";
- import { PluginSidebarTopSlot } from "./plugins/PluginSidebarSlots";
- import { msg, T, useGT, useMessages } from "gt-react";
-@@ -936,6 +944,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
-   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
-   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
-   const navigatorLang = useNavigatorLang();
-+  const leaderDirectory = useLeaderDirectory();
-+  const [expandedDispatchedProjects, setExpandedDispatchedProjects] = useState<ReadonlySet<string>>(
-+    () => new Set(),
-+  );
-+  const toggleDispatchedProject = (projectKey: string) => {
-+    setExpandedDispatchedProjects((prev) => {
-+      const next = new Set(prev);
-+      if (next.has(projectKey)) {
-+        next.delete(projectKey);
-+      } else {
-+        next.add(projectKey);
-+      }
-+      return next;
-+    });
-+  };
-   const timestampFormat = useClientSettings((s) => s.timestampFormat);
-   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
-   const {
-@@ -2692,6 +2715,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
-                 typeof window !== "undefined" &&
-                 Boolean(window.desktopBridge) &&
-                 !isLeaderPinnedThreadId(thread.id) &&
-+                !isDispatchedWorkThread(thread.id) &&
-                 !thread.id.startsWith("xtwork-im-"),
-               turnIntoNavigatorLabel:
-                 navigatorLang === "en" ? "Promote to Navigator" : "转为领航员",
-@@ -3576,11 +3600,46 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
-                           onDraftContextMenu={handleDraftContextMenu}
-                         />,
-                       ];
-+                      const activeRouteThreadId = routeThreadRef?.threadId ?? null;
-+                      const flatDispatchedPlan =
-+                        projectFolders === null
-+                          ? buildFlatDispatchedCollapsePlan(
-+                              activeThreads,
-+                              leaderDirectory.workTaskByThreadId,
-+                              expandedDispatchedProjects,
-+                              activeRouteThreadId,
-+                            )
-+                          : null;
-                       for (const item of sidebarListItems) {
-                         if (item.kind === "thread") {
-                           // Folders draw active rows in their own place below.
-                           if (projectFolders !== null && item.section === "active") continue;
--                          items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
-+                          const resolvedThread = threadByKey.get(item.key)!;
-+                          if (
-+                            flatDispatchedPlan !== null &&
-+                            item.section === "active" &&
-+                            flatDispatchedPlan.hiddenThreadIds.has(resolvedThread.id)
-+                          ) {
-+                            continue;
-+                          }
-+                          items.push(renderThreadRow(resolvedThread, item.section));
-+                          if (flatDispatchedPlan !== null && item.section === "active") {
-+                            const toggle = flatDispatchedPlan.toggleAfterThreadId.get(
-+                              resolvedThread.id,
-+                            );
-+                            if (toggle) {
-+                              items.push(
-+                                <LeaderDispatchedCollapseToggle
-+                                  key={`dispatched-toggle:${toggle.projectKey}`}
-+                                  projectKey={toggle.projectKey}
-+                                  hiddenCount={toggle.hiddenCount}
-+                                  expanded={toggle.expanded}
-+                                  inFolder={false}
-+                                  onToggle={() => toggleDispatchedProject(toggle.projectKey)}
-+                                />,
-+                              );
-+                            }
-+                          }
-                           continue;
-                         }
-                         if (projectFolders !== null && item.marker === "active-placeholder") {
-@@ -3596,7 +3655,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
-                                 onContextMenu={handleProjectFolderContextMenu}
-                               />,
-                             );
--                            for (const thread of folder.threads) {
-+                            const dispatchedExpanded = expandedDispatchedProjects.has(
-+                              folder.group.projectKey,
-+                            );
-+                            const partitioned = partitionProjectDispatchedThreads(
-+                              folder.threads,
-+                              leaderDirectory.workTaskByThreadId,
-+                              dispatchedExpanded,
-+                              activeRouteThreadId,
-+                            );
-+                            for (const thread of partitioned.visibleThreads) {
-                               items.push(
-                                 renderThreadRow(
-                                   thread,
-@@ -3605,6 +3673,20 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
-                                 ),
-                               );
-                             }
-+                            if (
-+                              partitioned.totalDispatchedCount > MAX_VISIBLE_DISPATCHED_PER_PROJECT
-+                            ) {
-+                              items.push(
-+                                <LeaderDispatchedCollapseToggle
-+                                  key={`dispatched-toggle:${folder.group.projectKey}`}
-+                                  projectKey={folder.group.projectKey}
-+                                  hiddenCount={partitioned.hiddenDispatchedCount}
-+                                  expanded={dispatchedExpanded}
-+                                  inFolder
-+                                  onToggle={() => toggleDispatchedProject(folder.group.projectKey)}
-+                                />,
-+                              );
-+                            }
-                           }
-                           continue;
-                         }
-diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index 4fd567b5..1328892d 100644
---- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-+++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-@@ -1,6 +1,7 @@
- import { useAtomMount } from "@effect/atom-react";
- import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
- import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
-+import { LeaderWorkThreadBadge } from "../leader/leaderSidebarWorkThreads";
- import { ThreadTerminalStatusButton } from "../ThreadStatusIndicators";
- import { discardComposerDraft } from "../../lib/discardComposerDraft";
- import { contextMenuSourceOf } from "../../contextMenuSource";
-@@ -1396,6 +1397,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
-                 </span>
-               )}
-               {draftIndicator}
-+              <LeaderWorkThreadBadge threadId={thread.id} />
-               {title}
-               {multiline ? titleLineIcons : null}
-               {pinIndicator}
-@@ -1743,6 +1745,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
-               {props.sweepAction !== null ? dragDestination : null}
-             </div>
-             <div className="mt-1 flex min-w-0 items-center gap-1.5">
-+              <LeaderWorkThreadBadge threadId={thread.id} />
-               {title}
-               {isRegeneratingTitle ? (
-                 <span role="status" className="sr-only">
-diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
-index 0ac52a1f..a48cf4c5 100644
---- a/apps/web/src/routes/__root.tsx
-+++ b/apps/web/src/routes/__root.tsx
-@@ -25,6 +25,7 @@ import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachine
- import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
- import { DevReplayHost } from "../components/DevReplayHost";
- import { FirstRunGate } from "../components/onboarding/FirstRunGate";
-+import { ChiefNavigatorOnboardingGate } from "../components/leader/ChiefNavigatorOnboardingGate";
- import { ConnectOnboardingDialog } from "../components/cloud/ConnectOnboardingDialog";
- import { RelayClientInstallDialog } from "../components/cloud/RelayClientInstallDialog";
- import { SshPasswordPromptDialog } from "../components/desktop/SshPasswordPromptDialog";
-@@ -236,11 +237,13 @@ function RootRouteBranch() {
-           enabled={primaryEnvironmentAuthenticated && !isElectron}
-           hostedStatic={authGateState.status === "hosted-static"}
-         >
--          {appHosts}
--          {primaryEnvironmentAuthenticated ? (
--            <EventRouter skipInitialBootstrapNavigation={returningFromWelcome || isElectron} />
--          ) : null}
--          {appShell}
-+          <ChiefNavigatorOnboardingGate enabled={primaryEnvironmentAuthenticated}>
-+            {appHosts}
-+            {primaryEnvironmentAuthenticated ? (
-+              <EventRouter skipInitialBootstrapNavigation={returningFromWelcome || isElectron} />
-+            ) : null}
-+            {appShell}
-+          </ChiefNavigatorOnboardingGate>
-         </FirstRunGate>
-       )}
-       {/* Above both shells and the router, so drafts survive navigation, including to /welcome. */}
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
 index 3e211144..6e1366a4 100644
 --- a/apps/web/src/components/ChatView.tsx
@@ -660,8 +462,273 @@ index 3e211144..6e1366a4 100644
  
              {canOperatePreview && activeThreadRef && activeEnvironmentServerBrowser && !embedded ? (
                <PreviewSessionSync threadRef={activeThreadRef} />
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index e4c96578..35c13b53 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -1,10 +1,21 @@
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { LeaderSidebarSlot } from "./leader/LeaderSidebarSlot";
+ import {
+-  isLeaderPinnedThreadId,
++  canPromoteThreadToNavigator,
++  ensureLeaderDirectoryLoaded,
++  isPrimaryDesktopEnvironment,
+   openPromoteNavigatorDialog,
++  useLeaderDirectory,
+ } from "./leader/leaderDirectoryStore";
+-import { useNavigatorLang } from "./leader/leaderTypes";
++import {
++  LeaderDispatchedCollapseToggle,
++  buildFlatDispatchedCollapsePlan,
++  partitionProjectDispatchedThreads,
++} from "./leader/leaderSidebarWorkThreads";
++import {
++  useNavigatorLang,
++  type DispatchedWorkThreadSummary,
++} from "./leader/leaderTypes";
+ import { PluginSidebarTopSlot } from "./plugins/PluginSidebarSlots";
+ import { msg, T, useGT, useMessages } from "gt-react";
+ import { m } from "../i18n/messages";
+@@ -442,6 +453,10 @@ function useSidebarThreads(input: {
+   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
+   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
+   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
++  readonly workTaskByThreadId: ReadonlyMap<string, DispatchedWorkThreadSummary>;
++  readonly expandedDispatchedProjects: ReadonlySet<string>;
++  readonly activeRouteThreadId: string | null;
++  readonly primaryDesktopEnvironmentId: EnvironmentId | null;
+ }) {
+   const {
+     projectScopeKey,
+@@ -454,6 +469,10 @@ function useSidebarThreads(input: {
+     routeRowThreadKey,
+     folderGroups,
+     keepEmptyFolders: keepEmpty,
++    workTaskByThreadId,
++    expandedDispatchedProjects,
++    activeRouteThreadId,
++    primaryDesktopEnvironmentId,
+   } = input;
+   // Folders already separate the work, so boring mode has no Working shelf.
+   const workingShelfEnabled =
+@@ -547,22 +566,62 @@ function useSidebarThreads(input: {
+             projectExpandedById,
+             sidebarFolderExpansionKeys(folder.group),
+           );
++          const baseThreads = collapsed
++            ? routeThreadOnly(folder.threads, routeRowThreadKey)
++            : folder.threads;
++          const dispatchedExpanded = expandedDispatchedProjects.has(folder.group.projectKey);
++          const dispatchedPartition = collapsed
++            ? null
++            : partitionProjectDispatchedThreads(
++                baseThreads,
++                workTaskByThreadId,
++                dispatchedExpanded,
++                activeRouteThreadId,
++                primaryDesktopEnvironmentId,
++              );
+           return {
+             group: folder.group,
+             collapsed,
+             // A closed folder still shows the open thread, and hints at the rest.
+-            threads: collapsed
+-              ? routeThreadOnly(folder.threads, routeRowThreadKey)
+-              : folder.threads,
++            threads: dispatchedPartition ? dispatchedPartition.visibleThreads : baseThreads,
+             hiddenThreads: collapsed
+               ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
+               : EMPTY_THREADS,
++            hiddenDispatchedThreads: dispatchedPartition
++              ? dispatchedPartition.hiddenThreads
++              : EMPTY_THREADS,
++            dispatchedToggle:
++              dispatchedPartition && dispatchedPartition.showToggle
++                ? {
++                    projectKey: folder.group.projectKey,
++                    hiddenCount: dispatchedPartition.hiddenDispatchedCount,
++                    expanded: dispatchedExpanded,
++                  }
++                : null,
+           };
+         });
++  const flatDispatchedPlan =
++    projectFolders === null
++      ? buildFlatDispatchedCollapsePlan(
++          activeThreads,
++          workTaskByThreadId,
++          expandedDispatchedProjects,
++          activeRouteThreadId,
++          primaryDesktopEnvironmentId,
++        )
++      : null;
++  const visibleActiveThreads =
++    flatDispatchedPlan !== null ? flatDispatchedPlan.visibleThreads : activeThreads;
++  const hiddenDispatchedThreadKeys =
++    projectFolders === null
++      ? (flatDispatchedPlan?.hiddenThreads ?? EMPTY_THREADS).map(threadShellKey)
++      : projectFolders.flatMap((folder) =>
++          folder.hiddenDispatchedThreads.map(threadShellKey),
++        );
+   const orderedThreads = [
+     ...pinnedThreads,
+     ...(projectFolders === null
+-      ? activeThreads
++      ? visibleActiveThreads
+       : projectFolders.flatMap((folder) => folder.threads)),
+     ...visibleWorkingThreads,
+     ...visibleSnoozedThreads,
+@@ -605,6 +664,9 @@ function useSidebarThreads(input: {
+     workingShelfExpanded,
+     toggleWorkingShelf: () => setWorkingShelfExpanded((value) => !value),
+     projectFolders,
++    visibleActiveThreads,
++    flatDispatchedPlan,
++    hiddenDispatchedThreadKeys,
+     toggleProjectFolder: (group: SidebarProjectSnapshot) => {
+       const keys = sidebarFolderExpansionKeys(group);
+       setProjectExpanded(keys, !resolveProjectExpanded(projectExpandedById, keys));
+@@ -936,6 +998,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
+   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
+   const navigatorLang = useNavigatorLang();
++  const leaderDirectory = useLeaderDirectory();
++  useEffect(() => {
++    ensureLeaderDirectoryLoaded();
++  }, []);
++  const [expandedDispatchedProjects, setExpandedDispatchedProjects] = useState<ReadonlySet<string>>(
++    () => new Set(),
++  );
++  const toggleDispatchedProject = (projectKey: string) => {
++    setExpandedDispatchedProjects((prev) => {
++      const next = new Set(prev);
++      if (next.has(projectKey)) {
++        next.delete(projectKey);
++      } else {
++        next.add(projectKey);
++      }
++      return next;
++    });
++  };
+   const timestampFormat = useClientSettings((s) => s.timestampFormat);
+   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
+   const {
+@@ -1347,6 +1427,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     workingShelfExpanded,
+     toggleWorkingShelf,
+     projectFolders,
++    visibleActiveThreads,
++    flatDispatchedPlan,
++    hiddenDispatchedThreadKeys,
+     toggleProjectFolder,
+     renderedSettledThreads,
+     visibleSnoozedThreads,
+@@ -1377,8 +1460,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       : null,
+     keepEmptyFolders: (group) =>
+       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
++    workTaskByThreadId: leaderDirectory.workTaskByThreadId,
++    expandedDispatchedProjects,
++    activeRouteThreadId: routeThreadRef?.threadId ?? null,
++    primaryDesktopEnvironmentId:
++      typeof window !== "undefined" && Boolean(window.desktopBridge) ? primaryEnvironmentId : null,
+   });
+ 
++  const hiddenDispatchedKeySignature = hiddenDispatchedThreadKeys.join("\0");
++  useEffect(() => {
++    if (hiddenDispatchedThreadKeys.length === 0) return;
++    const selected = useThreadSelectionStore.getState().selectedThreadKeys;
++    if (selected.size === 0) return;
++    if (!hiddenDispatchedThreadKeys.some((key) => selected.has(key))) return;
++    removeFromSelection(hiddenDispatchedThreadKeys);
++  }, [hiddenDispatchedKeySignature, hiddenDispatchedThreadKeys, removeFromSelection]);
++
+   // Ranked across environments as the palette ranks them, so one
+   // environment's list does not sit above another's better matches; rows
+   // already shown keep their places while slower environments answer.
+@@ -1987,7 +2084,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     const pinnedRows = rowsOf(pinnedThreads, "pinned");
+     items.push(...pinnedRows);
+     items.push({ kind: "marker", marker: "pinned-divider" });
+-    const activeRows = rowsOf(activeThreads, "active");
++    const activeRows = rowsOf(visibleActiveThreads, "active");
+     items.push({ kind: "marker", marker: "active-placeholder" });
+     items.push(...activeRows);
+     if (workingThreads.length > 0) {
+@@ -2688,11 +2785,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                 canShareWithGuestAtom(threadRef.environmentId),
+               ),
+               canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+-              canTurnIntoNavigator:
+-                typeof window !== "undefined" &&
+-                Boolean(window.desktopBridge) &&
+-                !isLeaderPinnedThreadId(thread.id) &&
+-                !thread.id.startsWith("xtwork-im-"),
++              canTurnIntoNavigator: canPromoteThreadToNavigator({
++                environmentId: thread.environmentId,
++                primaryEnvironmentId,
++                threadId: thread.id,
++              }),
+               turnIntoNavigatorLabel:
+                 navigatorLang === "en" ? "Promote to Navigator" : "转为领航员",
+               supports: {
+@@ -3580,7 +3677,32 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                         if (item.kind === "thread") {
+                           // Folders draw active rows in their own place below.
+                           if (projectFolders !== null && item.section === "active") continue;
+-                          items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
++                          const resolvedThread = threadByKey.get(item.key)!;
++                          items.push(renderThreadRow(resolvedThread, item.section));
++                          if (
++                            flatDispatchedPlan !== null &&
++                            item.section === "active" &&
++                            isPrimaryDesktopEnvironment(
++                              resolvedThread.environmentId,
++                              primaryEnvironmentId,
++                            )
++                          ) {
++                            const toggle = flatDispatchedPlan.toggleAfterThreadId.get(
++                              resolvedThread.id,
++                            );
++                            if (toggle) {
++                              items.push(
++                                <LeaderDispatchedCollapseToggle
++                                  key={`dispatched-toggle:${toggle.projectKey}`}
++                                  projectKey={toggle.projectKey}
++                                  hiddenCount={toggle.hiddenCount}
++                                  expanded={toggle.expanded}
++                                  inFolder={false}
++                                  onToggle={() => toggleDispatchedProject(toggle.projectKey)}
++                                />,
++                              );
++                            }
++                          }
+                           continue;
+                         }
+                         if (projectFolders !== null && item.marker === "active-placeholder") {
+@@ -3605,6 +3727,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                                 ),
+                               );
+                             }
++                            if (folder.dispatchedToggle) {
++                              const toggle = folder.dispatchedToggle;
++                              items.push(
++                                <LeaderDispatchedCollapseToggle
++                                  key={`dispatched-toggle:${toggle.projectKey}`}
++                                  projectKey={toggle.projectKey}
++                                  hiddenCount={toggle.hiddenCount}
++                                  expanded={toggle.expanded}
++                                  inFolder
++                                  onToggle={() => toggleDispatchedProject(toggle.projectKey)}
++                                />,
++                              );
++                            }
+                           }
+                           continue;
+                         }
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 59cc8ed2..c639fe0b 100644
+index 59cc8ed2..cbdb261b 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -122,6 +122,7 @@ import { ComposerStashMenu } from "./ComposerStashMenu";
@@ -676,7 +743,7 @@ index 59cc8ed2..c639fe0b 100644
            onToggleMenu={toggleStashMenuStable}
          />
        </ComposerBanner.Dock>
-+      <LeaderReplyQuoteBar activeThreadId={activeThreadId} />
++      <LeaderReplyQuoteBar environmentId={environmentId} activeThreadId={activeThreadId} />
        <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} />
        <div className="relative">
          <ComposerSurface.Main
@@ -703,10 +770,10 @@ index 43c072f1..9f157b74 100644
        {row.kind === "proposed-plan" ? <ProposedPlanTimelineRow row={row} /> : null}
        {row.kind === "html-render" ? <HtmlRenderTimelineRow row={row} /> : null}
 diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
-index 01d654ee..e8d76972 100644
+index 01d654ee..acf7729e 100644
 --- a/apps/web/src/components/chat/useComposerSend.ts
 +++ b/apps/web/src/components/chat/useComposerSend.ts
-@@ -58,7 +58,11 @@ import {
+@@ -58,8 +58,14 @@ import {
  import { createModelSelection } from "@t3tools/shared/model";
  import { type SetStateAction, useLayoutEffect, useRef } from "react";
  import { useNavigate } from "@tanstack/react-router";
@@ -715,34 +782,65 @@ index 01d654ee..e8d76972 100644
 +  interceptLeaderComposerSend,
 +  interceptWorkCardReplyQuoteSend,
 +} from "../leader/useLeaderComposerIntercept";
++import { isPrimaryDesktopEnvironment } from "../leader/leaderDirectoryStore";
 +import { getActiveReplyQuote } from "../leader/leaderWorkCardsStore";
  import { useNavigatorLang } from "../leader/leaderTypes";
++import { usePrimaryEnvironmentId } from "../../state/environments";
  import {
    isAtomCommandInterrupted,
-@@ -433,6 +437,31 @@ export function useComposerSend(input: ComposerSendInput) {
+   settlePromise,
+@@ -383,6 +389,7 @@ export function useComposerSend(input: ComposerSendInput) {
+   const handleNewThread = useNewThreadHandler();
+   const navigate = useNavigate();
+   const navigatorLang = useNavigatorLang();
++  const primaryEnvironmentId = usePrimaryEnvironmentId();
+   const clientSettingsHydrated = useClientSettingsHydrated();
+   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
+     reportFailure: false,
+@@ -433,6 +440,51 @@ export function useComposerSend(input: ComposerSendInput) {
      // What the user pressed send on; uploads below can take a while, and a redirect must not
      // decline approvals for a draft that changed meanwhile.
      const promptAtSend = promptRef.current;
-+    const replyQuoteAtSend = getActiveReplyQuote(activeThread?.id ?? null);
++    const originThreadIdAtSend = activeThread?.id ?? null;
++    const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
++    const replyQuoteAtSend = isPrimaryDesktop
++      ? getActiveReplyQuote(environmentId, originThreadIdAtSend)
++      : null;
 +    if (replyQuoteAtSend !== null && !directAnnotation && !queuedRunEdit.isEditing) {
 +      const replySendCtx = composerRef.current?.getSendContext();
++      const hasShownPendingApproval = replySendCtx
++        ? replySendCtx.shownPendingApprovalIds.length > 0
++        : pendingApprovalsRef.current.length > 0;
 +      const answeringForReplyQuote =
 +        Boolean(activePendingUserInput) && replySendCtx?.answeringPendingUserInput !== false;
-+      if (!answeringForReplyQuote) {
++      if (!hasShownPendingApproval && !answeringForReplyQuote) {
++        const originRouteThreadKey = routeThreadKey;
++        const originDraftTarget = composerDraftTarget;
 +        const replyQuoteIntercepted = await interceptWorkCardReplyQuoteSend({
 +          prompt: promptAtSend,
-+          activeThreadId: activeThread?.id ?? null,
++          activeThreadId: originThreadIdAtSend,
 +          environmentId,
++          primaryEnvironmentId,
 +          hasAttachments:
-+            composerImagesRef.current.length > 0 || draftHasNonPromptContent(composerDraftTarget),
++            composerImagesRef.current.length > 0 || draftHasNonPromptContent(originDraftTarget),
 +          isServerThread,
 +          isEn: navigatorLang === "en",
 +        });
 +        if (replyQuoteIntercepted.handled) {
-+          if (replyQuoteIntercepted.clearComposer && promptRef.current === promptAtSend) {
-+            promptRef.current = "";
-+            setComposerDraftPrompt(composerDraftTarget, "");
-+            composerRef.current?.resetCursorState();
++          if (replyQuoteIntercepted.clearComposer) {
++            const stillOnOriginThread =
++              currentRouteThreadKeyRef.current === originRouteThreadKey;
++            const originDraftPrompt =
++              useComposerDraftStore.getState().getComposerDraft(originDraftTarget)?.prompt ?? "";
++            if (stillOnOriginThread) {
++              if (promptRef.current === promptAtSend) {
++                promptRef.current = "";
++                setComposerDraftPrompt(originDraftTarget, "");
++                composerRef.current?.resetCursorState();
++              }
++            } else if (originDraftPrompt === promptAtSend) {
++              setComposerDraftPrompt(originDraftTarget, "");
++            }
 +          }
 +          return;
 +        }
@@ -751,3 +849,101 @@ index 01d654ee..e8d76972 100644
      if (
        usageLimitsOffered &&
        usageLimitsKey !== null &&
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 4fd567b5..73c36c33 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -1,6 +1,7 @@
+ import { useAtomMount } from "@effect/atom-react";
+ import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
+ import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
++import { LeaderWorkThreadBadge } from "../leader/leaderSidebarWorkThreads";
+ import { ThreadTerminalStatusButton } from "../ThreadStatusIndicators";
+ import { discardComposerDraft } from "../../lib/discardComposerDraft";
+ import { contextMenuSourceOf } from "../../contextMenuSource";
+@@ -1396,6 +1397,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                 </span>
+               )}
+               {draftIndicator}
++              <LeaderWorkThreadBadge threadId={thread.id} environmentId={thread.environmentId} />
+               {title}
+               {multiline ? titleLineIcons : null}
+               {pinIndicator}
+@@ -1743,6 +1745,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+               {props.sweepAction !== null ? dragDestination : null}
+             </div>
+             <div className="mt-1 flex min-w-0 items-center gap-1.5">
++              <LeaderWorkThreadBadge threadId={thread.id} environmentId={thread.environmentId} />
+               {title}
+               {isRegeneratingTitle ? (
+                 <span role="status" className="sr-only">
+diff --git a/apps/web/src/hooks/useThreadActionMenu.ts b/apps/web/src/hooks/useThreadActionMenu.ts
+index d8a81305..f97b01d4 100644
+--- a/apps/web/src/hooks/useThreadActionMenu.ts
++++ b/apps/web/src/hooks/useThreadActionMenu.ts
+@@ -3,7 +3,8 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+ import { requestCustomSnooze } from "../components/CustomSnoozeDialog";
+ import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
+ import {
+-  isLeaderPinnedThreadId,
++  canPromoteThreadToNavigator,
++  ensureLeaderDirectoryLoaded,
+   openPromoteNavigatorDialog,
+ } from "../components/leader/leaderDirectoryStore";
+ import { useNavigatorLang } from "../components/leader/leaderTypes";
+@@ -144,6 +145,7 @@ export function useThreadActionMenu(input: {
+       };
+       const isRegeneratingTitle = thread.titleRegeneration != null;
+       const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId);
++      ensureLeaderDirectoryLoaded();
+       const items = buildThreadActionMenuItems({
+         canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
+         canFind: onFind !== undefined,
+@@ -160,11 +162,11 @@ export function useThreadActionMenu(input: {
+         snoozePresets,
+         canShareWithGuest,
+         canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+-        canTurnIntoNavigator:
+-          typeof window !== "undefined" &&
+-          Boolean(window.desktopBridge) &&
+-          !isLeaderPinnedThreadId(thread.id) &&
+-          !thread.id.startsWith("xtwork-im-"),
++        canTurnIntoNavigator: canPromoteThreadToNavigator({
++          environmentId: thread.environmentId,
++          primaryEnvironmentId,
++          threadId: thread.id,
++        }),
+         turnIntoNavigatorLabel: navigatorLang === "en" ? "Promote to Navigator" : "转为领航员",
+       });
+       const clicked = await settlePromise(() => api.contextMenu.show(items, position));
+diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
+index 0ac52a1f..a48cf4c5 100644
+--- a/apps/web/src/routes/__root.tsx
++++ b/apps/web/src/routes/__root.tsx
+@@ -25,6 +25,7 @@ import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachine
+ import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
+ import { DevReplayHost } from "../components/DevReplayHost";
+ import { FirstRunGate } from "../components/onboarding/FirstRunGate";
++import { ChiefNavigatorOnboardingGate } from "../components/leader/ChiefNavigatorOnboardingGate";
+ import { ConnectOnboardingDialog } from "../components/cloud/ConnectOnboardingDialog";
+ import { RelayClientInstallDialog } from "../components/cloud/RelayClientInstallDialog";
+ import { SshPasswordPromptDialog } from "../components/desktop/SshPasswordPromptDialog";
+@@ -236,11 +237,13 @@ function RootRouteBranch() {
+           enabled={primaryEnvironmentAuthenticated && !isElectron}
+           hostedStatic={authGateState.status === "hosted-static"}
+         >
+-          {appHosts}
+-          {primaryEnvironmentAuthenticated ? (
+-            <EventRouter skipInitialBootstrapNavigation={returningFromWelcome || isElectron} />
+-          ) : null}
+-          {appShell}
++          <ChiefNavigatorOnboardingGate enabled={primaryEnvironmentAuthenticated}>
++            {appHosts}
++            {primaryEnvironmentAuthenticated ? (
++              <EventRouter skipInitialBootstrapNavigation={returningFromWelcome || isElectron} />
++            ) : null}
++            {appShell}
++          </ChiefNavigatorOnboardingGate>
+         </FirstRunGate>
+       )}
+       {/* Above both shells and the router, so drafts survive navigation, including to /welcome. */}

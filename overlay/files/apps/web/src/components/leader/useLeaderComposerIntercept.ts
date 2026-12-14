@@ -1,6 +1,10 @@
+import { readPrimaryEnvironmentId } from "../../state/environments";
 import { toastManager } from "../ui/toast";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
-import { readLeaderDirectorySnapshot } from "./leaderDirectoryStore";
+import {
+  isPrimaryDesktopEnvironment,
+  readLeaderDirectorySnapshot,
+} from "./leaderDirectoryStore";
 import { parseLeadingNavigatorMention, parseRememberCommand } from "./leaderMentionParser";
 import {
   emitNavigatorCardsChanged,
@@ -22,39 +26,58 @@ export interface LeaderComposerInterceptResult {
   readonly clearComposer?: boolean;
 }
 
-interface PendingReplyContinueAttempt {
+interface PendingReplyContinueRetry {
   readonly text: string;
   readonly clientRequestId: string;
-  inFlight: boolean;
 }
 
-const pendingReplyContinueByKey = new Map<string, PendingReplyContinueAttempt>();
+const pendingReplyRetryByTaskKey = new Map<string, PendingReplyContinueRetry>();
+const inFlightReplySendByThreadKey = new Set<string>();
 
 export function resetWorkCardReplyAttemptsForTests(): void {
-  pendingReplyContinueByKey.clear();
+  pendingReplyRetryByTaskKey.clear();
+  inFlightReplySendByThreadKey.clear();
 }
 
 export async function interceptWorkCardReplyQuoteSend(input: {
   readonly prompt: string;
   readonly activeThreadId: string | null;
-  readonly environmentId?: string;
+  readonly environmentId?: string | null;
+  readonly primaryEnvironmentId?: string | null;
   readonly hasAttachments: boolean;
   readonly isServerThread: boolean;
   readonly isEn: boolean;
 }): Promise<LeaderComposerInterceptResult> {
-  if (typeof window === "undefined" || !window.desktopBridge) {
+  const resolvedPrimaryEnvironmentId =
+    input.primaryEnvironmentId !== undefined
+      ? input.primaryEnvironmentId
+      : readPrimaryEnvironmentId();
+  if (!isPrimaryDesktopEnvironment(input.environmentId, resolvedPrimaryEnvironmentId)) {
     return { handled: false };
   }
-  const quote = getActiveReplyQuote(input.activeThreadId);
+  const environmentId = input.environmentId!;
+  const quote = getActiveReplyQuote(environmentId, input.activeThreadId);
   if (!quote) {
     return { handled: false };
   }
+
+  const captured = {
+    environmentId: quote.environmentId,
+    originThreadId: quote.originThreadId,
+    taskId: quote.taskId,
+    title: quote.title,
+    quoteInstanceId: quote.quoteInstanceId,
+  };
+  const matchExpected = {
+    quoteInstanceId: captured.quoteInstanceId,
+    taskId: captured.taskId,
+  };
 
   if (input.hasAttachments) {
     const message = input.isEn
       ? "Reply-quote supports text only in V1. Remove attachments here or open the work thread directly."
       : "引用回复暂仅支持纯文本，请移除附件后再发送，或直接打开该工作线程发送附件。";
-    setReplyQuoteError(quote.originThreadId, message);
+    setReplyQuoteError(captured.environmentId, captured.originThreadId, message, matchExpected);
     toastManager.add({
       type: "warning",
       title: input.isEn ? "Reply-quote supports text only" : "引用回复暂仅支持纯文本",
@@ -72,49 +95,52 @@ export async function interceptWorkCardReplyQuoteSend(input: {
     return { handled: true, clearComposer: false };
   }
 
-  const attemptKey = `${quote.originThreadId}\0${quote.taskId}`;
-  const existing = pendingReplyContinueByKey.get(attemptKey);
-  if (existing && existing.inFlight && existing.text === trimmed) {
+  const threadKey = `${captured.environmentId}\0${captured.originThreadId}`;
+  if (inFlightReplySendByThreadKey.has(threadKey)) {
     return { handled: true, clearComposer: false };
   }
 
-  const attempt: PendingReplyContinueAttempt =
-    existing && existing.text === trimmed
-      ? { ...existing, inFlight: true }
-      : {
-          text: trimmed,
-          clientRequestId: createClientRequestId("reply-continue"),
-          inFlight: true,
-        };
-  pendingReplyContinueByKey.set(attemptKey, attempt);
-  setReplyQuoteError(quote.originThreadId, null);
+  const retryKey = `${captured.environmentId}\0${captured.originThreadId}\0${captured.taskId}`;
+  const existingRetry = pendingReplyRetryByTaskKey.get(retryKey);
+  const clientRequestId =
+    existingRetry && existingRetry.text === trimmed
+      ? existingRetry.clientRequestId
+      : createClientRequestId("reply-continue");
+  pendingReplyRetryByTaskKey.set(retryKey, {
+    text: trimmed,
+    clientRequestId,
+  });
+
+  inFlightReplySendByThreadKey.add(threadKey);
+  setReplyQuoteError(captured.environmentId, captured.originThreadId, null, matchExpected);
 
   try {
     await continueWorkTask({
-      originThreadId: quote.originThreadId,
-      taskId: quote.taskId,
+      originThreadId: captured.originThreadId,
+      taskId: captured.taskId,
       text: trimmed,
-      clientRequestId: attempt.clientRequestId,
-      ...(input.environmentId ? { environmentId: input.environmentId } : {}),
+      clientRequestId,
+      environmentId: captured.environmentId,
+      primaryEnvironmentId: resolvedPrimaryEnvironmentId,
     });
-    pendingReplyContinueByKey.delete(attemptKey);
-    clearReplyQuote(quote.originThreadId);
+    const latestRetry = pendingReplyRetryByTaskKey.get(retryKey);
+    if (latestRetry && latestRetry.clientRequestId === clientRequestId) {
+      pendingReplyRetryByTaskKey.delete(retryKey);
+    }
+    clearReplyQuote(captured.environmentId, captured.originThreadId, matchExpected);
     toastManager.add({
       type: "success",
       title: input.isEn
-        ? `Sent to "${quote.title}"`
-        : `已回复工作线程「${quote.title}」`,
+        ? `Sent to "${captured.title}"`
+        : `已回复工作线程「${captured.title}」`,
     });
     return { handled: true, clearComposer: true };
   } catch (cause) {
-    attempt.inFlight = false;
-    pendingReplyContinueByKey.set(attemptKey, attempt);
-
     if (isLeaderApiError(cause) && cause.code === "WORK_THREAD_APPROVAL_REQUIRED") {
       const description = input.isEn
         ? "This work thread is waiting for a native approval. Open the work thread to approve or deny it."
         : "该工作线程正在等待原生审批，普通文本无法代替审批。请打开工作线程完成审批。";
-      setReplyQuoteError(quote.originThreadId, description);
+      setReplyQuoteError(captured.environmentId, captured.originThreadId, description, matchExpected);
       toastManager.add({
         type: "warning",
         title: input.isEn ? "Approval required in work thread" : "工作线程正在等待审批",
@@ -130,13 +156,15 @@ export async function interceptWorkCardReplyQuoteSend(input: {
         ? "Failed to send reply to work thread."
         : "回复工作线程失败，请重试。",
     });
-    setReplyQuoteError(quote.originThreadId, description);
+    setReplyQuoteError(captured.environmentId, captured.originThreadId, description, matchExpected);
     toastManager.add({
       type: "error",
       title: input.isEn ? "Failed to send work-thread reply" : "回复工作线程失败",
       description,
     });
     return { handled: true, clearComposer: false };
+  } finally {
+    inFlightReplySendByThreadKey.delete(threadKey);
   }
 }
 

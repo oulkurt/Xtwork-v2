@@ -1,12 +1,35 @@
 import "~/index.css";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
-import { render } from "../../../test/render";
+import { page, userEvent } from "vite-plus/test/browser";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  RuntimeRequestId,
+  ThreadId,
+  type ContextMenuItem,
+  type LocalApi,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { ThreadPendingApproval } from "@t3tools/client-runtime/state/thread-requests";
+import { AsyncResult } from "effect/reactivity";
+import { act, render } from "../../../test/render";
+import { makeThreadFixture } from "../../test-fixtures";
+import { useComposerDraftStore } from "../../composerDraftStore";
+import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
+import { useThreadActionMenu } from "../../hooks/useThreadActionMenu";
+import { useThreadSelectionStore } from "../../threadSelectionStore";
+import type { Project } from "../../types";
+import Sidebar from "../Sidebar";
+import { SidebarProvider } from "../ui/sidebar";
 import { ToastProvider } from "../ui/toast";
 import { TooltipProvider } from "../ui/tooltip";
-import { buildThreadActionMenuItems } from "../threadActionMenu.logic";
+import { buildThreadActionMenuItems, type ThreadActionMenuId } from "../threadActionMenu.logic";
+import { useComposerSend } from "../chat/useComposerSend";
 import { ChiefNavigatorOnboardingGate } from "./ChiefNavigatorOnboardingGate";
 import { LeaderInlineWorkCards } from "./LeaderInlineWorkCards";
 import { LeaderReplyQuoteBar } from "./LeaderReplyQuoteBar";
@@ -23,6 +46,7 @@ import {
   resetLeaderDirectorySnapshotForTests,
   setLeaderDirectorySnapshot,
   setPrimaryLeaderState,
+  setWorkTasksLoaded,
   upsertWorkThreadMeta,
 } from "./leaderDirectoryStore";
 import {
@@ -33,6 +57,7 @@ import {
 import {
   applyWorkCardSseEvent,
   getActiveReplyQuote,
+  getReplyQuoteError,
   resetWorkCardsStoreForTests,
   setReplyQuote,
 } from "./leaderWorkCardsStore";
@@ -40,6 +65,50 @@ import {
   interceptWorkCardReplyQuoteSend,
   resetWorkCardReplyAttemptsForTests,
 } from "./useLeaderComposerIntercept";
+
+const testEnvState = vi.hoisted(() => {
+  const defaultProjects: Project[] = [
+    {
+      id: "proj-web" as ProjectId,
+      environmentId: "local" as EnvironmentId,
+      title: "官网项目",
+      workspaceRoot: "/projects/web",
+      repositoryIdentity: null,
+      defaultModelSelection: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      scripts: [],
+      isScratch: false,
+      archivedAt: null,
+    } as unknown as Project,
+    {
+      id: "proj-scratch" as ProjectId,
+      environmentId: "local" as EnvironmentId,
+      title: "无项目",
+      workspaceRoot: "/projects/scratch",
+      repositoryIdentity: null,
+      defaultModelSelection: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      scripts: [],
+      isScratch: true,
+      archivedAt: null,
+    } as unknown as Project,
+  ];
+  return {
+    primaryEnvironmentId: "local" as EnvironmentId,
+    defaultProjects,
+    projects: defaultProjects as readonly Project[],
+    threads: [] as readonly EnvironmentThreadShell[],
+    routeThreadRef: null as ScopedThreadRef | null,
+    contextMenuShow: vi.fn<
+      (
+        items: ReadonlyArray<ContextMenuItem<string>>,
+        position: { x: number; y: number },
+      ) => Promise<string | null>
+    >(async () => null),
+  };
+});
 
 vi.mock("../../environments/primary/desktopAuth", () => ({
   readDesktopPrimaryBearerToken: async () => "test-desktop-bearer",
@@ -49,7 +118,8 @@ vi.mock("../../state/environments", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../state/environments")>();
   return {
     ...actual,
-    usePrimaryEnvironmentId: () => EnvironmentId.make("local"),
+    usePrimaryEnvironmentId: () => testEnvState.primaryEnvironmentId,
+    readPrimaryEnvironmentId: () => testEnvState.primaryEnvironmentId,
   };
 });
 
@@ -57,25 +127,87 @@ vi.mock("../../state/entities", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../state/entities")>();
   return {
     ...actual,
-    useProjects: () => [
-      {
-        id: ProjectId.make("proj-web"),
-        environmentId: EnvironmentId.make("local"),
-        title: "官网项目",
-        isScratch: false,
-        archivedAt: null,
-      },
-      {
-        id: ProjectId.make("proj-scratch"),
-        environmentId: EnvironmentId.make("local"),
-        title: "无项目",
-        isScratch: true,
-        archivedAt: null,
-      },
-    ],
-    useQuietThreadShells: () => [],
+    useProjects: () => testEnvState.projects,
+    useQuietThreadShells: () => testEnvState.threads,
+    readThreadShell: (ref: ScopedThreadRef) =>
+      testEnvState.threads.find(
+        (thread) => thread.environmentId === ref.environmentId && thread.id === ref.threadId,
+      ) ?? null,
+    readEnvironmentServerConfigLoaded: () => true,
+    readEnvironmentSupportsAutoSettleOptOut: () => false,
   };
 });
+
+vi.mock("../../state/session", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/session")>();
+  return {
+    ...actual,
+    readEnvironmentScope: () => true,
+    useEnvironmentScope: () => true,
+  };
+});
+
+vi.mock("../../state/use-orchestration-command", () => ({
+  useOrchestrationCommand: () => async () => AsyncResult.success(undefined),
+}));
+
+vi.mock("../../hooks/useThreadRouteTarget", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../hooks/useThreadRouteTarget")>();
+  return {
+    ...actual,
+    useThreadRouteTarget: () =>
+      testEnvState.routeThreadRef
+        ? { kind: "server" as const, threadRef: testEnvState.routeThreadRef }
+        : null,
+  };
+});
+
+vi.mock("../../hooks/useNowMinute", () => ({
+  useNowMinute: () => "2026-01-01T00:00",
+}));
+
+vi.mock("../../hooks/useHandleNewThread", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../hooks/useHandleNewThread")>();
+  return {
+    ...actual,
+    useHandleNewThread: () => ({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: testEnvState.projects[0]
+        ? {
+            environmentId: testEnvState.projects[0].environmentId,
+            projectId: testEnvState.projects[0].id,
+          }
+        : null,
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: testEnvState.routeThreadRef,
+    }),
+  };
+});
+
+vi.mock("../../localApi", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../localApi")>();
+  return {
+    ...actual,
+    readLocalApi: () =>
+      ({
+        contextMenu: {
+          show: testEnvState.contextMenuShow,
+          close: () => {},
+        },
+        dialogs: {
+          confirm: async () => false,
+        },
+      }) as unknown as LocalApi,
+  };
+});
+
+vi.mock("../sidebar/SidebarChrome", () => ({
+  SidebarChromeHeader: () => null,
+  SidebarChromeFooter: () => null,
+}));
 
 function stubDesktopBridge() {
   vi.stubGlobal("desktopBridge", {
@@ -151,6 +283,12 @@ afterEach(() => {
   resetWorkCardsStoreForTests();
   resetLeaderDirectorySnapshotForTests();
   resetWorkCardReplyAttemptsForTests();
+  useThreadSelectionStore.getState().clearSelection();
+  testEnvState.primaryEnvironmentId = EnvironmentId.make("local");
+  testEnvState.projects = testEnvState.defaultProjects;
+  testEnvState.threads = [];
+  testEnvState.routeThreadRef = null;
+  testEnvState.contextMenuShow.mockReset().mockResolvedValue(null);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -549,7 +687,7 @@ it("handles reply-quote lifecycle, Escape/close/thread-switch clearing, plain-te
     isEn: false,
   });
   expect(approvalBlocked1).toEqual({ handled: true, clearComposer: false });
-  expect(getActiveReplyQuote("thr-chief-1")?.taskId).toBe("task-home");
+  expect(getActiveReplyQuote(envId, "thr-chief-1")?.taskId).toBe("task-home");
   await expect.element(page.getByTestId("leader-reply-quote-error")).toBeVisible();
   expect(page.getByTestId("leader-reply-quote-error").element().textContent).toContain("原生审批");
 
@@ -581,16 +719,17 @@ it("handles reply-quote lifecycle, Escape/close/thread-switch clearing, plain-te
   });
 
   setReplyQuote({
+    environmentId: envId,
+    originThreadId: "thr-chief-1",
     taskId: "task-home",
     threadId: "thr-work-home",
     title: "首页改版",
     assigneeName: "设计领航员",
-    originThreadId: "thr-chief-1",
   });
   await expect.element(page.getByTestId("leader-reply-quote-bar")).toBeVisible();
   await page.getByTestId("switch-thread-btn").click();
   await vi.waitFor(() => {
-    expect(getActiveReplyQuote("thr-chief-1")).toBeNull();
+    expect(getActiveReplyQuote(envId, "thr-chief-1")).toBeNull();
     expect(page.getByTestId("leader-reply-quote-bar").query()).toBeNull();
   });
 });
@@ -782,4 +921,1174 @@ it("pins primary Chief in sidebar, switches primary, patches defaultProjectId, r
     canTurnIntoNavigator: !isDispatchedWorkThread("thr-normal-1"),
   });
   expect(normalThreadMenu.some((item) => item.id === "turn-into-navigator")).toBe(true);
+});
+
+it("routes native approval feedback and decline replies away from reply-quote /continue for both supportsFeedback true and false", async () => {
+  stubDesktopBridge();
+  const previousSettings = getClientSettings();
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS });
+
+  const envId = EnvironmentId.make("local");
+  const threadId = ThreadId.make("thr-approval-1");
+  const draftTarget = scopeThreadRef(envId, threadId);
+  const routeKey = scopedThreadKey(draftTarget);
+  const threadShell = makeThreadFixture({
+    environmentId: envId,
+    id: threadId,
+    projectId: ProjectId.make("proj-web"),
+    title: "审批对话",
+  });
+
+  const continueSpy = vi.fn();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/continue")) {
+        continueSpy(url);
+      }
+      return jsonResponse({
+        continuation: {
+          taskId: "task-home",
+          threadId: "thr-work-home",
+          runId: "run-1",
+          delivery: "started",
+        },
+      });
+    }),
+  );
+
+  const approvalCalls: Array<{
+    requestId: RuntimeRequestId;
+    decision: string;
+    feedback?: string;
+  }> = [];
+
+  for (const supportsFeedback of [true, false] as const) {
+    approvalCalls.length = 0;
+    continueSpy.mockClear();
+    const requestId = RuntimeRequestId.make(`req-approval-${String(supportsFeedback)}`);
+    const approval: ThreadPendingApproval = {
+      requestId,
+      requestKind: "command",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      responseCapability: "live",
+      ...(supportsFeedback ? { supportsFeedback: true } : {}),
+    };
+
+    setReplyQuote({
+      environmentId: envId,
+      originThreadId: threadId,
+      taskId: "task-home",
+      threadId: "thr-work-home",
+      title: "首页改版",
+      assigneeName: "设计领航员",
+    });
+    useComposerDraftStore.getState().setPrompt(draftTarget, "不要删库，改用只读查询");
+
+    let sendTrigger: (() => Promise<void>) | null = null;
+    const resetCursorSpy = vi.fn();
+
+    function ApprovalSendHarness() {
+      const promptRef = useRef("不要删库，改用只读查询");
+      const currentRouteThreadKeyRef = useRef<string | null>(routeKey);
+      const composerImagesRef = useRef([]);
+      const composerFilesRef = useRef([]);
+      const composerTerminalContextsRef = useRef([]);
+      const feedbackUploadsInFlightRef = useRef(new Set<string>());
+      const composerRef = useRef({
+        getSendContext: () => ({
+          answeringPendingUserInput: false,
+          shownPendingApprovalIds: [requestId],
+          prompt: promptRef.current,
+          images: [],
+          files: [],
+          terminalContexts: [],
+          previewAnnotations: [],
+          reviewComments: [],
+          threadContexts: [],
+          environmentContexts: [],
+          selectedPromptEffort: null,
+          selectedModelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.4",
+          },
+          multipleModelSelections: null,
+          providerAvailable: true,
+          selectedProvider: "codex",
+          selectedModel: "gpt-5.4",
+          selectedProviderModels: [],
+        }),
+        hasPendingAttachments: () => false,
+        validateProviderInput: () => true,
+        resetCursorState: resetCursorSpy,
+      } as never);
+
+      const { onSend } = useComposerSend({
+        environmentId: envId,
+        routeThreadKey: routeKey,
+        currentRouteThreadKeyRef,
+        draftId: null,
+        draftThread: null,
+        activeThread: threadShell,
+        activeThreadKey: routeKey,
+        activeThreadBranch: null,
+        activeProject: testEnvState.defaultProjects[0] ?? null,
+        activeProjectIsScratch: false,
+        activeProjectDefaultModelSelection: null,
+        activeMessageCount: 1,
+        isServerThread: true,
+        isLocalDraftThread: false,
+        isGitRepo: false,
+        phase: "idle" as never,
+        runtimeMode: "approval-required",
+        sendEnvMode: "local",
+        startFromOrigin: false,
+        localCheckoutBranchMismatch: null,
+        logicalProjectEnvironments: [] as never,
+        providerInstanceEntries: [],
+        composerRef,
+        composerDraftTarget: draftTarget,
+        promptRef,
+        composerImagesRef,
+        composerFilesRef,
+        composerTerminalContextsRef,
+        feedbackUploadsInFlightRef,
+        queuedRunEdit: {
+          editingRunId: null,
+          isEditing: false,
+          isSaving: false,
+          draftTarget: null,
+          editingAttachments: null,
+          beginEdit: vi.fn(),
+          cancelEdit: vi.fn(),
+          removeEditingAttachment: vi.fn(),
+          saveEdit: vi.fn(),
+        } as never,
+        isRevertingCheckpoint: false,
+        threadDetailLoading: false,
+        activeEnvironmentUnavailable: false,
+        isSendBusy: false,
+        sendQueuesBehindSetup: false,
+        isDraftHeroState: false,
+        panelAnimationsActive: false,
+        panelAnimationDurationMs: 0,
+        keepFullHistory: false,
+        freshSessionAvailable: false,
+        resumeCompactionTokens: null,
+        usageLimitsKey: null,
+        usageLimitsOffered: false,
+        openUsageLimits: () => false,
+        clearUsageLimitsFor: () => {},
+        needsLoadBalancing: false,
+        loadBalancing: { pending: null } as never,
+        refreshBeforeSend: () => null,
+        readPendingEnvironmentChange: () => null,
+        pendingApprovals: [approval],
+        respondingRequestIds: [],
+        activePendingUserInput: null,
+        onAdvanceActivePendingUserInput: vi.fn(),
+        onRespondToApproval: async (reqId, decision, feedback) => {
+          approvalCalls.push({
+            requestId: reqId,
+            decision,
+            ...(feedback ? { feedback } : {}),
+          });
+          return AsyncResult.success({ sequence: 1 });
+        },
+        beginLocalDispatch: vi.fn(),
+        resetLocalDispatch: vi.fn(),
+        beginWorktreeSetup: vi.fn(),
+        captureDraftHeroComposerRect: vi.fn(),
+        setDockedDraftHeroThreadKey: vi.fn(),
+        setSetupQueueSendThreadKey: vi.fn(),
+        setOptimisticUserMessages: vi.fn(),
+        optimisticBlobPreviews: { track: vi.fn(), release: vi.fn() },
+        setFeedbackSubmissionsByThreadKey: vi.fn(),
+        setThreadError: vi.fn(),
+        setKeepFullHistory: vi.fn(),
+        anchorNewTurn: vi.fn(),
+        acknowledgeActiveThreadWoke: vi.fn(),
+        sideChatDisabledReason: null,
+        handleNewThreadInActiveProject: vi.fn(),
+        persistThreadSettingsForNextTurn: async () => AsyncResult.success(undefined),
+        linkCheckoutPullRequest: vi.fn(),
+      });
+
+      sendTrigger = () => onSend();
+      return <div data-testid="approval-harness-ready">READY</div>;
+    }
+
+    await using _screen = await render(
+      <ToastProvider position="bottom-right" timeout={0}>
+        <ApprovalSendHarness />
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByTestId("approval-harness-ready")).toBeVisible();
+    await act(async () => {
+      await sendTrigger!();
+    });
+
+    expect(continueSpy).toHaveBeenCalledTimes(0);
+    expect(approvalCalls).toHaveLength(1);
+    expect(approvalCalls[0]?.requestId).toBe(requestId);
+    expect(approvalCalls[0]?.decision).toBe("decline");
+    if (supportsFeedback) {
+      expect(approvalCalls[0]?.feedback).toBe("不要删库，改用只读查询");
+    }
+  }
+
+  __setClientSettingsForTests(previousSettings);
+});
+
+it("scopes mid-flight reply-quote draft clearing to the origin thread without clobbering the newly active thread", async () => {
+  stubDesktopBridge();
+  const previousSettings = getClientSettings();
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS });
+
+  const envId = EnvironmentId.make("local");
+  const threadAId = ThreadId.make("thr-origin-a");
+  const threadBId = ThreadId.make("thr-other-b");
+  const targetA = scopeThreadRef(envId, threadAId);
+  const targetB = scopeThreadRef(envId, threadBId);
+  const keyA = scopedThreadKey(targetA);
+  const keyB = scopedThreadKey(targetB);
+  const shellA = makeThreadFixture({
+    environmentId: envId,
+    id: threadAId,
+    projectId: ProjectId.make("proj-web"),
+    title: "线程 A",
+  });
+
+  for (const scenario of [
+    { label: "identical-text", promptA: "相同的草稿内容", promptB: "相同的草稿内容" },
+    { label: "different-text", promptA: "发给 A 工作线程", promptB: "线程 B 独立草稿" },
+  ] as const) {
+    let resolveContinue!: (res: Response) => void;
+    let fetchCalled!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      fetchCalled = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        fetchCalled();
+        return new Promise<Response>((resolve) => {
+          resolveContinue = resolve;
+        });
+      }),
+    );
+
+    useComposerDraftStore.getState().setPrompt(targetA, scenario.promptA);
+    useComposerDraftStore.getState().setPrompt(targetB, scenario.promptB);
+    setReplyQuote({
+      environmentId: envId,
+      originThreadId: threadAId,
+      taskId: `task-${scenario.label}`,
+      threadId: "thr-work-1",
+      title: "派发任务",
+      assigneeName: "研发",
+    });
+
+    const promptRef: { current: string } = { current: scenario.promptA };
+    const currentRouteThreadKeyRef = { current: keyA as string | null };
+    const resetCursorSpy = vi.fn();
+    let triggerSend!: () => Promise<void>;
+
+    function MidSendSwitchHarness() {
+      const composerImagesRef = useRef([]);
+      const composerFilesRef = useRef([]);
+      const composerTerminalContextsRef = useRef([]);
+      const feedbackUploadsInFlightRef = useRef(new Set<string>());
+      const composerRef = useRef({
+        getSendContext: () => ({
+          answeringPendingUserInput: false,
+          shownPendingApprovalIds: [],
+          prompt: promptRef.current,
+          images: [],
+          files: [],
+          terminalContexts: [],
+          previewAnnotations: [],
+          reviewComments: [],
+          threadContexts: [],
+          environmentContexts: [],
+          selectedPromptEffort: null,
+          selectedModelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.4",
+          },
+          multipleModelSelections: null,
+          providerAvailable: true,
+          selectedProvider: "codex",
+          selectedModel: "gpt-5.4",
+          selectedProviderModels: [],
+        }),
+        hasPendingAttachments: () => false,
+        validateProviderInput: () => true,
+        resetCursorState: resetCursorSpy,
+      } as never);
+
+      const { onSend } = useComposerSend({
+        environmentId: envId,
+        routeThreadKey: keyA,
+        currentRouteThreadKeyRef,
+        draftId: null,
+        draftThread: null,
+        activeThread: shellA,
+        activeThreadKey: keyA,
+        activeThreadBranch: null,
+        activeProject: null,
+        activeProjectIsScratch: false,
+        activeProjectDefaultModelSelection: null,
+        activeMessageCount: 1,
+        isServerThread: true,
+        isLocalDraftThread: false,
+        isGitRepo: false,
+        phase: "idle" as never,
+        runtimeMode: "approval-required",
+        sendEnvMode: "local",
+        startFromOrigin: false,
+        localCheckoutBranchMismatch: null,
+        logicalProjectEnvironments: [] as never,
+        providerInstanceEntries: [],
+        composerRef,
+        composerDraftTarget: targetA,
+        promptRef,
+        composerImagesRef,
+        composerFilesRef,
+        composerTerminalContextsRef,
+        feedbackUploadsInFlightRef,
+        queuedRunEdit: {
+          editingRunId: null,
+          isEditing: false,
+          isSaving: false,
+          draftTarget: null,
+          editingAttachments: null,
+          beginEdit: vi.fn(),
+          cancelEdit: vi.fn(),
+          removeEditingAttachment: vi.fn(),
+          saveEdit: vi.fn(),
+        } as never,
+        isRevertingCheckpoint: false,
+        threadDetailLoading: false,
+        activeEnvironmentUnavailable: false,
+        isSendBusy: false,
+        sendQueuesBehindSetup: false,
+        isDraftHeroState: false,
+        panelAnimationsActive: false,
+        panelAnimationDurationMs: 0,
+        keepFullHistory: false,
+        freshSessionAvailable: false,
+        resumeCompactionTokens: null,
+        usageLimitsKey: null,
+        usageLimitsOffered: false,
+        openUsageLimits: () => false,
+        clearUsageLimitsFor: () => {},
+        needsLoadBalancing: false,
+        loadBalancing: { pending: null } as never,
+        refreshBeforeSend: () => null,
+        readPendingEnvironmentChange: () => null,
+        pendingApprovals: [],
+        respondingRequestIds: [],
+        activePendingUserInput: null,
+        onAdvanceActivePendingUserInput: vi.fn(),
+        onRespondToApproval: async () => AsyncResult.success({ sequence: 1 }),
+        beginLocalDispatch: vi.fn(),
+        resetLocalDispatch: vi.fn(),
+        beginWorktreeSetup: vi.fn(),
+        captureDraftHeroComposerRect: vi.fn(),
+        setDockedDraftHeroThreadKey: vi.fn(),
+        setSetupQueueSendThreadKey: vi.fn(),
+        setOptimisticUserMessages: vi.fn(),
+        optimisticBlobPreviews: { track: vi.fn(), release: vi.fn() },
+        setFeedbackSubmissionsByThreadKey: vi.fn(),
+        setThreadError: vi.fn(),
+        setKeepFullHistory: vi.fn(),
+        anchorNewTurn: vi.fn(),
+        acknowledgeActiveThreadWoke: vi.fn(),
+        sideChatDisabledReason: null,
+        handleNewThreadInActiveProject: vi.fn(),
+        persistThreadSettingsForNextTurn: async () => AsyncResult.success(undefined),
+        linkCheckoutPullRequest: vi.fn(),
+      });
+
+      triggerSend = () => onSend();
+      return <div data-testid={`mid-send-${scenario.label}`}>READY</div>;
+    }
+
+    await using _screen = await render(
+      <ToastProvider position="bottom-right" timeout={0}>
+        <MidSendSwitchHarness />
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    const sendPromise = triggerSend();
+    await fetchStarted;
+    currentRouteThreadKeyRef.current = keyB;
+    promptRef.current = scenario.promptB;
+
+    resolveContinue(
+      jsonResponse({
+        continuation: {
+          taskId: `task-${scenario.label}`,
+          threadId: "thr-work-1",
+          runId: "run-ok",
+          delivery: "started",
+        },
+      }),
+    );
+    await sendPromise;
+
+    expect(useComposerDraftStore.getState().getComposerDraft(targetA)?.prompt ?? "").toBe("");
+    expect(useComposerDraftStore.getState().getComposerDraft(targetB)?.prompt).toBe(
+      scenario.promptB,
+    );
+    expect(promptRef.current).toBe(scenario.promptB);
+    expect(resetCursorSpy).toHaveBeenCalledTimes(0);
+  }
+
+  __setClientSettingsForTests(previousSettings);
+});
+
+it("excludes collapsed dispatched threads from Shift-click range selection and batch Delete in both flat and folder modes, and hides +0 toggle when 4th dispatched thread is active", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+  const previousSettings = getClientSettings();
+
+  const envId = EnvironmentId.make("local");
+  const projId = ProjectId.make("proj-web");
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders")) {
+        return jsonResponse({ leaders: [] });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary")) {
+        return jsonResponse({ primaryLeaderId: "leader-chief", leader: null, onboardingRequired: false });
+      }
+      if (url.endsWith("/api/xtwork/im/tasks")) {
+        return jsonResponse({ tasks: [] });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  for (const mode of ["flat", "folder"] as const) {
+    resetLeaderDirectorySnapshotForTests();
+    useThreadSelectionStore.getState().clearSelection();
+    testEnvState.contextMenuShow.mockReset().mockResolvedValue(null);
+
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: mode === "folder",
+    });
+
+    const makeTimedThread = (id: string, title: string, iso: string): EnvironmentThreadShell => ({
+      ...makeThreadFixture({
+        environmentId: envId,
+        id: ThreadId.make(id),
+        projectId: projId,
+        title,
+        latestUserMessageAt: iso,
+      }),
+      createdAt: iso,
+      updatedAt: iso,
+    });
+
+    const threads: EnvironmentThreadShell[] = [
+      makeTimedThread("thr-n1", "Normal One", "2026-01-01T00:07:00.000Z"),
+      makeTimedThread("thr-d1", "Dispatched 1", "2026-01-01T00:06:00.000Z"),
+      makeTimedThread("thr-d2", "Dispatched 2", "2026-01-01T00:05:00.000Z"),
+      makeTimedThread("thr-d3", "Dispatched 3", "2026-01-01T00:04:00.000Z"),
+      makeTimedThread("thr-d4", "Dispatched 4", "2026-01-01T00:03:00.000Z"),
+      makeTimedThread("thr-d5", "Dispatched 5", "2026-01-01T00:02:00.000Z"),
+      makeTimedThread("thr-n2", "Normal Two", "2026-01-01T00:01:00.000Z"),
+    ];
+
+    for (let idx = 1; idx <= 5; idx += 1) {
+      upsertWorkThreadMeta({
+        taskId: `wt-${mode}-${idx}`,
+        threadId: `thr-d${idx}`,
+        title: `Dispatched ${idx}`,
+        assigneeLeaderId: "leader-design",
+        assigneeName: "设计领航员",
+        originLeaderId: "leader-chief",
+        originThreadId: "xtwork-leader-chief-1",
+        projectId: projId,
+        status: "in_progress",
+        workspaceMode: "write",
+        waitingReason: null,
+        outcomeKind: null,
+        revision: 1,
+      });
+    }
+    setWorkTasksLoaded(true);
+
+    testEnvState.threads = threads;
+    testEnvState.routeThreadRef = { environmentId: envId, threadId: ThreadId.make("thr-n1") };
+
+    await using screen = await render(
+      <TooltipProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </TooltipProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(screen.getByText("Normal One").first()).toBeVisible();
+    await expect.element(screen.getByText("Normal Two").first()).toBeVisible();
+    expect(screen.getByText("Dispatched 4").query()).toBeNull();
+    expect(screen.getByText("Dispatched 5").query()).toBeNull();
+
+    const firstRow = screen.getByText("Normal One").first();
+    const lastRow = screen.getByText("Normal Two").first();
+    await userEvent.click(firstRow);
+    await userEvent.click(lastRow, { modifiers: ["Shift"] });
+
+    const selectedKeys = [...useThreadSelectionStore.getState().selectedThreadKeys];
+    expect(selectedKeys).toHaveLength(5);
+    expect(selectedKeys.some((k) => k.endsWith(":thr-d4") || k.endsWith(":thr-d5"))).toBe(false);
+
+    const lastRowEl = lastRow.element();
+    lastRowEl.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }),
+    );
+    await vi.waitFor(() => {
+      expect(testEnvState.contextMenuShow).toHaveBeenCalledTimes(1);
+    });
+    const menuItems = testEnvState.contextMenuShow.mock.calls[0]?.[0] ?? [];
+    const deleteItem = menuItems.find((item) => item.id === "delete");
+    expect(deleteItem?.label).toBe("Delete (5)");
+
+    const toggleEl = document.querySelector(
+      '[data-testid^="sidebar-dispatched-toggle-"]',
+    ) as HTMLButtonElement | null;
+    expect(toggleEl).not.toBeNull();
+    toggleEl!.click();
+    await expect.element(screen.getByText("Dispatched 4").first()).toBeVisible();
+    const d4Key = scopedThreadKey(scopeThreadRef(envId, ThreadId.make("thr-d4")));
+    await act(() => {
+      useThreadSelectionStore.getState().toggleThread(d4Key);
+    });
+    expect(useThreadSelectionStore.getState().selectedThreadKeys.has(d4Key)).toBe(true);
+    const collapseEl = document.querySelector(
+      '[data-testid^="sidebar-dispatched-toggle-"]',
+    ) as HTMLButtonElement | null;
+    collapseEl!.click();
+    await vi.waitFor(() => {
+      expect(screen.getByText("Dispatched 4").query()).toBeNull();
+      expect(useThreadSelectionStore.getState().selectedThreadKeys.has(d4Key)).toBe(false);
+    });
+  }
+
+  resetLeaderDirectorySnapshotForTests();
+  useThreadSelectionStore.getState().clearSelection();
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    boringSidebarEnabled: true,
+  });
+
+  const fourDispatchedThreads = [1, 2, 3, 4].map((idx) =>
+    makeThreadFixture({
+      environmentId: envId,
+      id: ThreadId.make(`thr-four-${idx}`),
+      projectId: projId,
+      title: `Four Dispatched ${idx}`,
+      updatedAt: `2026-01-01T00:0${5 - idx}:00.000Z`,
+    }),
+  );
+  for (let idx = 1; idx <= 4; idx += 1) {
+    upsertWorkThreadMeta({
+      taskId: `wt-four-${idx}`,
+      threadId: `thr-four-${idx}`,
+      title: `Four Dispatched ${idx}`,
+      assigneeLeaderId: "leader-design",
+      assigneeName: "设计领航员",
+      originLeaderId: "leader-chief",
+      originThreadId: "xtwork-leader-chief-1",
+      projectId: projId,
+      status: "in_progress",
+      workspaceMode: "write",
+      waitingReason: null,
+      outcomeKind: null,
+      revision: 1,
+    });
+  }
+  setWorkTasksLoaded(true);
+  testEnvState.threads = fourDispatchedThreads;
+  testEnvState.routeThreadRef = { environmentId: envId, threadId: ThreadId.make("thr-four-4") };
+
+  await using fourScreen = await render(
+    <TooltipProvider>
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    </TooltipProvider>,
+    { router: "/" },
+  );
+
+  for (let idx = 1; idx <= 4; idx += 1) {
+    await expect.element(fourScreen.getByText(`Four Dispatched ${idx}`).first()).toBeVisible();
+  }
+  expect(document.querySelector('[data-testid^="sidebar-dispatched-toggle-"]')).toBeNull();
+  expect(document.body.textContent ?? "").not.toContain("+0");
+
+  __setClientSettingsForTests(previousSettings);
+});
+
+it("blocks remote environment work cards, SSE stream, reply-quote bar, and work-thread badge even on colliding threadId", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const localEnv = EnvironmentId.make("local");
+  const remoteEnv = EnvironmentId.make("remote-ssh");
+  const collidingThreadId = "xtwork-leader-leader-default-shared";
+
+  testEnvState.primaryEnvironmentId = localEnv;
+
+  const fetchSpy = vi.fn(async () => jsonResponse({}));
+  vi.stubGlobal("fetch", fetchSpy);
+
+  applyWorkCardSseEvent(localEnv, collidingThreadId, {
+    type: "snapshot",
+    tasks: [makeCard({ taskId: "task-local-only", originMessageId: "msg-1" })],
+  });
+  setReplyQuote({
+    environmentId: localEnv,
+    originThreadId: collidingThreadId,
+    taskId: "task-local-only",
+    threadId: "thr-work-local",
+    title: "仅本机卡片",
+    assigneeName: "研发",
+  });
+  upsertWorkThreadMeta({
+    taskId: "wt-local-only",
+    threadId: collidingThreadId,
+    title: "仅本机工作线程",
+    assigneeLeaderId: "leader-design",
+    assigneeName: "设计领航员",
+    originLeaderId: "leader-chief",
+    originThreadId: "thr-chief",
+    projectId: "proj-web",
+    status: "in_progress",
+    workspaceMode: "write",
+    waitingReason: null,
+    outcomeKind: null,
+    revision: 1,
+  });
+
+  await using _screen = await render(
+    <TooltipProvider>
+      <ToastProvider position="bottom-right" timeout={0}>
+        <LeaderWorkCardsProvider
+          environmentId={remoteEnv}
+          threadId={collidingThreadId}
+          enabled
+        >
+          <LeaderInlineWorkCards messageId="msg-1" />
+          <LeaderReplyQuoteBar environmentId={remoteEnv} activeThreadId={collidingThreadId} />
+          <LeaderWorkThreadBadge threadId={collidingThreadId} environmentId={remoteEnv} />
+        </LeaderWorkCardsProvider>
+      </ToastProvider>
+    </TooltipProvider>,
+    { router: "/" },
+  );
+
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(fetchSpy).toHaveBeenCalledTimes(0);
+  expect(page.getByTestId("leader-work-card-task-local-only").query()).toBeNull();
+  expect(page.getByTestId("leader-reply-quote-bar").query()).toBeNull();
+  expect(page.getByTestId(`sidebar-work-thread-badge-${collidingThreadId}`).query()).toBeNull();
+});
+
+it("patches modified name and defaultProjectId when onboarding retry replays the original leader after partial 503", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 860);
+
+  let postAttempt = 0;
+  let patchAttempt = 0;
+  const postBodies: Array<Record<string, unknown>> = [];
+  const patchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let completedResult: { threadId: string; primaryLeaderId: string } | null = null;
+  let storedLeader: {
+    id: string;
+    name: string;
+    avatar: string;
+    role: string;
+    defaultProjectId: string | null;
+  } | null = null;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({
+          primaryLeaderId: null,
+          leader: null,
+          onboardingRequired: true,
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        postAttempt += 1;
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        postBodies.push(body);
+        if (postAttempt === 1) {
+          storedLeader = {
+            id: "leader-default",
+            name: String(body.name),
+            avatar: String(body.avatar),
+            role: String(body.role),
+            defaultProjectId: (body.defaultProjectId as string | null) ?? null,
+          };
+          return jsonResponse({ error: "线程初始化超时，请重试。" }, 503);
+        }
+        return jsonResponse({
+          primaryLeaderId: "leader-default",
+          leader: {
+            ...storedLeader!,
+            status: "active",
+            pinnedThreadId: "xtwork-leader-leader-default-replay",
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            ownerDmDesktopGrants: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          threadId: "xtwork-leader-leader-default-replay",
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/leader-default") && init?.method === "PATCH") {
+        patchAttempt += 1;
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patchCalls.push({ url, body });
+        if (patchAttempt === 1) {
+          return jsonResponse({ error: "保存更新失败，请重试。" }, 500);
+        }
+        storedLeader = {
+          ...storedLeader!,
+          ...(typeof body.name === "string" ? { name: body.name } : {}),
+          ...(typeof body.role === "string" ? { role: body.role } : {}),
+          ...(typeof body.avatar === "string" ? { avatar: body.avatar } : {}),
+          ...("defaultProjectId" in body
+            ? { defaultProjectId: (body.defaultProjectId as string | null) ?? null }
+            : {}),
+        };
+        return jsonResponse({ leader: storedLeader });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await using _screen = await render(
+    <ChiefNavigatorOnboardingGate
+      enabled
+      onCompleted={(res) => {
+        completedResult = { threadId: res.threadId, primaryLeaderId: res.primaryLeaderId };
+      }}
+    >
+      <div data-testid="app-shell-after-patch">APP_READY</div>
+    </ChiefNavigatorOnboardingGate>,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+  await page.getByTestId("chief-onboarding-name").fill("旧名称主管");
+  await page.getByTestId("chief-onboarding-submit").click();
+  await expect.element(page.getByTestId("chief-onboarding-error")).toBeVisible();
+
+  await page.getByTestId("chief-onboarding-name").fill("新名称总主管");
+  await page.getByTestId("chief-onboarding-project").selectOptions("proj-web");
+  await page.getByTestId("chief-onboarding-submit").click();
+
+  await expect.element(page.getByTestId("chief-onboarding-error")).toBeVisible();
+  expect(page.getByTestId("app-shell-after-patch").query()).toBeNull();
+  expect(completedResult).toBeNull();
+  expect(patchCalls).toHaveLength(1);
+  expect(patchCalls[0]?.body).toEqual({
+    name: "新名称总主管",
+    defaultProjectId: "proj-web",
+  });
+
+  await page.getByTestId("chief-onboarding-submit").click();
+  await expect.element(page.getByTestId("app-shell-after-patch")).toBeVisible();
+  expect(postBodies[1]?.clientRequestId).toBe(postBodies[0]?.clientRequestId);
+  expect(postBodies[2]?.clientRequestId).toBe(postBodies[0]?.clientRequestId);
+  expect(patchCalls).toHaveLength(2);
+  expect(patchCalls[1]?.body).toEqual({
+    name: "新名称总主管",
+    defaultProjectId: "proj-web",
+  });
+  expect(completedResult).toEqual({
+    threadId: "xtwork-leader-leader-default-replay",
+    primaryLeaderId: "leader-default",
+  });
+});
+
+it("hides Promote to Navigator before work-task directory loads and on dispatched work threads in both Sidebar and useThreadActionMenu", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+  const previousSettings = getClientSettings();
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: false });
+
+  const envId = EnvironmentId.make("local");
+  const projId = ProjectId.make("proj-web");
+  const normalThread = makeThreadFixture({
+    environmentId: envId,
+    id: ThreadId.make("thr-normal-promote"),
+    projectId: projId,
+    title: "Normal Thread",
+  });
+  const workThread = makeThreadFixture({
+    environmentId: envId,
+    id: ThreadId.make("thr-work-promote"),
+    projectId: projId,
+    title: "Work Thread",
+  });
+
+  let resolveTasks!: (res: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/tasks")) {
+        return new Promise<Response>((resolve) => {
+          resolveTasks = resolve;
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders")) {
+        return Promise.resolve(jsonResponse({ leaders: [] }));
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary")) {
+        return Promise.resolve(
+          jsonResponse({ primaryLeaderId: "leader-chief", leader: null, onboardingRequired: false }),
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    }),
+  );
+
+  testEnvState.threads = [normalThread, workThread];
+  testEnvState.routeThreadRef = { environmentId: envId, threadId: normalThread.id };
+
+  function HeaderMenuHarness() {
+    const normalMenu = useThreadActionMenu({
+      threadRef: scopeThreadRef(envId, normalThread.id),
+      projectCwd: "/projects/web",
+      onStartRename: () => {},
+      canShareWithGuest: false,
+    });
+    const workMenu = useThreadActionMenu({
+      threadRef: scopeThreadRef(envId, workThread.id),
+      projectCwd: "/projects/web",
+      onStartRename: () => {},
+      canShareWithGuest: false,
+    });
+    return (
+      <>
+        <button
+          type="button"
+          data-testid="open-header-menu-normal"
+          onClick={() => normalMenu.openMenu({ x: 10, y: 10 })}
+        >
+          Header Normal
+        </button>
+        <button
+          type="button"
+          data-testid="open-header-menu-work"
+          onClick={() => workMenu.openMenu({ x: 10, y: 10 })}
+        >
+          Header Work
+        </button>
+      </>
+    );
+  }
+
+  await using screen = await render(
+    <TooltipProvider>
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        <HeaderMenuHarness />
+      </SidebarProvider>
+    </TooltipProvider>,
+    { router: "/" },
+  );
+
+  await expect.element(screen.getByText("Work Thread").first()).toBeVisible();
+
+  screen
+    .getByText("Work Thread")
+    .first()
+    .element()
+    .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+  await vi.waitFor(() => {
+    expect(testEnvState.contextMenuShow).toHaveBeenCalledTimes(1);
+  });
+  const sidebarBeforeLoadItems = testEnvState.contextMenuShow.mock.calls[0]?.[0] ?? [];
+  expect(
+    sidebarBeforeLoadItems.some((item) => (item.id as ThreadActionMenuId) === "turn-into-navigator"),
+  ).toBe(false);
+
+  await page.getByTestId("open-header-menu-work").click();
+  await vi.waitFor(() => {
+    expect(testEnvState.contextMenuShow).toHaveBeenCalledTimes(2);
+  });
+  const headerBeforeLoadItems = testEnvState.contextMenuShow.mock.calls[1]?.[0] ?? [];
+  expect(
+    headerBeforeLoadItems.some((item) => (item.id as ThreadActionMenuId) === "turn-into-navigator"),
+  ).toBe(false);
+
+  resolveTasks(
+    jsonResponse({
+      tasks: [
+        {
+          id: "wt-promote-guard",
+          leaderId: "leader-design",
+          leaderName: "设计领航员",
+          leaderAvatar: "",
+          todoItemId: null,
+          title: "Work Thread",
+          description: "",
+          projectId: projId,
+          status: "in_progress",
+          tags: [],
+          blockedReason: null,
+          resultSummary: null,
+          handoffNote: null,
+          handoffFromLeaderId: null,
+          threadId: workThread.id,
+          runId: "run-1",
+          attemptCount: 1,
+          maxAttempts: 5,
+          createdAt: 1,
+          updatedAt: 1,
+          startedAt: 1,
+          completedAt: null,
+          originLeaderId: "leader-chief",
+          originThreadId: "xtwork-leader-chief-1",
+          workspaceMode: "write",
+          revision: 1,
+        },
+      ],
+    }),
+  );
+
+  await vi.waitFor(() => {
+    expect(isDispatchedWorkThread(workThread.id)).toBe(true);
+  });
+
+  screen
+    .getByText("Work Thread")
+    .first()
+    .element()
+    .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+  await vi.waitFor(() => {
+    expect(testEnvState.contextMenuShow).toHaveBeenCalledTimes(3);
+  });
+  const sidebarWorkAfterLoad = testEnvState.contextMenuShow.mock.calls[2]?.[0] ?? [];
+  expect(
+    sidebarWorkAfterLoad.some((item) => (item.id as ThreadActionMenuId) === "turn-into-navigator"),
+  ).toBe(false);
+
+  await page.getByTestId("open-header-menu-work").click();
+  await vi.waitFor(() => {
+    expect(testEnvState.contextMenuShow).toHaveBeenCalledTimes(4);
+  });
+  const headerWorkAfterLoad = testEnvState.contextMenuShow.mock.calls[3]?.[0] ?? [];
+  expect(
+    headerWorkAfterLoad.some((item) => (item.id as ThreadActionMenuId) === "turn-into-navigator"),
+  ).toBe(false);
+
+  screen
+    .getByText("Normal Thread")
+    .first()
+    .element()
+    .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+  await vi.waitFor(() => {
+    expect(testEnvState.contextMenuShow).toHaveBeenCalledTimes(5);
+  });
+  const sidebarNormalAfterLoad = testEnvState.contextMenuShow.mock.calls[4]?.[0] ?? [];
+  expect(
+    sidebarNormalAfterLoad.some((item) => (item.id as ThreadActionMenuId) === "turn-into-navigator"),
+  ).toBe(true);
+
+  await page.getByTestId("open-header-menu-normal").click();
+  await vi.waitFor(() => {
+    expect(testEnvState.contextMenuShow).toHaveBeenCalledTimes(6);
+  });
+  const headerNormalAfterLoad = testEnvState.contextMenuShow.mock.calls[5]?.[0] ?? [];
+  expect(
+    headerNormalAfterLoad.some((item) => (item.id as ThreadActionMenuId) === "turn-into-navigator"),
+  ).toBe(true);
+
+  __setClientSettingsForTests(previousSettings);
+});
+
+it("renders reachable Create Chief Navigator entry in LeaderSidebarSlot when leaders list is empty", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const primaryCreateBodies: Array<Record<string, unknown>> = [];
+  const openedThreads: Array<{ envId: string; threadId: string }> = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        primaryCreateBodies.push(body);
+        return jsonResponse({
+          primaryLeaderId: "leader-default",
+          leader: makeLeaderListItem("leader-default", String(body.name), "xtwork-leader-default-empty-1").leader,
+          threadId: "xtwork-leader-default-empty-1",
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary")) {
+        return jsonResponse({
+          primaryLeaderId: null,
+          leader: null,
+          onboardingRequired: true,
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders")) {
+        return jsonResponse({
+          leaders: primaryCreateBodies.length > 0
+            ? [makeLeaderListItem("leader-default", String(primaryCreateBodies[0]!.name), "xtwork-leader-default-empty-1")]
+            : [],
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/tasks")) {
+        return jsonResponse({ tasks: [] });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await using _screen = await render(
+    <LeaderSidebarSlot
+      onOpenThread={(envId, threadId) => {
+        openedThreads.push({ envId, threadId });
+      }}
+    />,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByTestId("leader-sidebar-slot")).toBeVisible();
+  await expect.element(page.getByTestId("leader-create-chief-empty")).toBeVisible();
+  await expect.element(page.getByTestId("leader-create-chief-empty")).toHaveTextContent("创建总主管");
+
+  await page.getByTestId("leader-create-chief-empty").click();
+  await expect.element(page.getByTestId("leader-create-form")).toBeVisible();
+  await page.getByTestId("leader-create-name").fill("首位总主管");
+  await page.getByTestId("leader-create-form").element().querySelector('button[type="submit"]')?.dispatchEvent(
+    new MouseEvent("click", { bubbles: true, cancelable: true }),
+  );
+
+  await vi.waitFor(() => {
+    expect(primaryCreateBodies).toHaveLength(1);
+    expect(openedThreads).toEqual([
+      { envId: "local", threadId: "xtwork-leader-default-empty-1" },
+    ]);
+  });
+  expect(typeof primaryCreateBodies[0]?.clientRequestId).toBe("string");
+  expect(primaryCreateBodies[0]?.name).toBe("首位总主管");
+});
+
+it("keeps active reply-quote B intact when earlier in-flight reply-quote A settles with success or error in browser", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+  const envId = EnvironmentId.make("local");
+  const resolvers: Array<(res: Response) => void> = [];
+  const requests: Array<{ taskId: string; text: string }> = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/navigator-cards/events")) {
+        return Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify({ tasks: [] })}\n\n`),
+                );
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } },
+          ),
+        );
+      }
+      if (url.includes("/continue")) {
+        const body = JSON.parse(String(init?.body)) as { text: string };
+        const match = url.match(/\/tasks\/([^/]+)\/continue$/);
+        requests.push({ taskId: match?.[1] ?? "", text: body.text });
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(jsonResponse({}));
+    }),
+  );
+
+  await using _screen = await render(
+    <ToastProvider position="bottom-right" timeout={0}>
+      <LeaderWorkCardsProvider environmentId={envId} threadId="thr-race" enabled>
+        <LeaderReplyQuoteBar environmentId={envId} activeThreadId="thr-race" />
+      </LeaderWorkCardsProvider>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  setReplyQuote({
+    environmentId: envId,
+    originThreadId: "thr-race",
+    taskId: "task-a",
+    threadId: "thr-wa",
+    title: "任务 A",
+    assigneeName: "研发",
+  });
+  await expect.element(page.getByTestId("leader-reply-quote-label")).toHaveTextContent(
+    "回复「任务 A」 · 研发",
+  );
+
+  const inFlightA = interceptWorkCardReplyQuoteSend({
+    prompt: "发给 A",
+    activeThreadId: "thr-race",
+    environmentId: envId,
+    primaryEnvironmentId: envId,
+    hasAttachments: false,
+    isServerThread: true,
+    isEn: false,
+  });
+  await vi.waitFor(() => {
+    expect(requests).toHaveLength(1);
+  });
+
+  setReplyQuote({
+    environmentId: envId,
+    originThreadId: "thr-race",
+    taskId: "task-b",
+    threadId: "thr-wb",
+    title: "任务 B",
+    assigneeName: "设计",
+  });
+  await expect.element(page.getByTestId("leader-reply-quote-label")).toHaveTextContent(
+    "回复「任务 B」 · 设计",
+  );
+
+  resolvers[0]!(jsonResponse({ error: "A 失败" }, 500));
+  await inFlightA;
+
+  await expect.element(page.getByTestId("leader-reply-quote-label")).toHaveTextContent(
+    "回复「任务 B」 · 设计",
+  );
+  expect(getReplyQuoteError(envId, "thr-race")).toBeNull();
+  expect(page.getByTestId("leader-reply-quote-error").query()).toBeNull();
 });

@@ -13,8 +13,10 @@ import {
   ReplyIcon,
   SquareIcon,
 } from "lucide-react";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
+import { isPrimaryDesktopEnvironment } from "./leaderDirectoryStore";
 import { useLeaderWorkCardsContext } from "./LeaderWorkCardsContext";
 import {
   useNavigatorLang,
@@ -110,6 +112,7 @@ function statusBadgeClass(tone: WorkCardStatusPresentation["tone"]): string {
 interface InlineWorkCardItemProps {
   readonly card: WorkCard;
   readonly environmentId: EnvironmentId;
+  readonly primaryEnvironmentId: EnvironmentId | null;
   readonly originThreadId: string;
   readonly isQuoted: boolean;
   readonly lang: NavigatorLang;
@@ -120,6 +123,7 @@ interface InlineWorkCardItemProps {
 const InlineWorkCardItem = memo(function InlineWorkCardItem({
   card,
   environmentId,
+  primaryEnvironmentId,
   originThreadId,
   isQuoted,
   lang,
@@ -145,19 +149,22 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
   const primaryText = card.blockedReason ?? card.resultSummary;
 
   const handleReply = () => {
+    if (!isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId)) return;
     setActionError("");
     setReplyQuote({
+      environmentId,
+      originThreadId,
       taskId: card.taskId,
       threadId: card.threadId,
       title: card.title,
       assigneeName: card.assigneeName || (isEn ? "Navigator" : "领航员"),
-      originThreadId,
     });
     onFocusComposer?.();
   };
 
   const handleStop = async () => {
     if (busyAction !== null) return;
+    if (!isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId)) return;
     setBusyAction("stop");
     setActionError("");
     try {
@@ -165,6 +172,7 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
         originThreadId,
         taskId: card.taskId,
         environmentId,
+        primaryEnvironmentId,
       });
     } catch (cause) {
       setActionError(
@@ -179,6 +187,7 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
 
   const handlePromote = async () => {
     if (busyAction !== null) return;
+    if (!isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId)) return;
     setBusyAction("promote");
     setActionError("");
     try {
@@ -186,6 +195,7 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
         originThreadId,
         taskId: card.taskId,
         environmentId,
+        primaryEnvironmentId,
       });
     } catch (cause) {
       setActionError(
@@ -397,15 +407,26 @@ export const LeaderInlineWorkCards = memo(function LeaderInlineWorkCards({
   onFocusComposer: onFocusComposerProp,
 }: LeaderInlineWorkCardsProps) {
   const ctx = useLeaderWorkCardsContext();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const navigate = useNavigate();
   const lang = useNavigatorLang();
   const environmentId = environmentIdProp ?? ctx?.environmentId ?? null;
   const originThreadId = originThreadIdProp ?? ctx?.originThreadId ?? null;
+  const isPrimaryDesktop =
+    isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId) &&
+    (ctx ? ctx.enabled : true);
 
-  const cards = useMessageWorkCards(environmentId, originThreadId, messageId);
-  const activeQuote = useActiveReplyQuote(cards.length > 0 ? originThreadId : null);
+  const cards = useMessageWorkCards(
+    isPrimaryDesktop ? environmentId : null,
+    isPrimaryDesktop ? originThreadId : null,
+    isPrimaryDesktop ? messageId : null,
+  );
+  const activeQuote = useActiveReplyQuote(
+    isPrimaryDesktop ? environmentId : null,
+    isPrimaryDesktop && cards.length > 0 ? originThreadId : null,
+  );
 
-  if (!environmentId || !originThreadId || cards.length === 0) {
+  if (!isPrimaryDesktop || !environmentId || !originThreadId || cards.length === 0) {
     return null;
   }
 
@@ -434,6 +455,7 @@ export const LeaderInlineWorkCards = memo(function LeaderInlineWorkCards({
           key={card.taskId}
           card={card}
           environmentId={environmentId}
+          primaryEnvironmentId={primaryEnvironmentId}
           originThreadId={originThreadId}
           isQuoted={activeQuote?.taskId === card.taskId}
           lang={lang}

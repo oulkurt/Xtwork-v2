@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
+import { readPrimaryEnvironmentId } from "../../state/environments";
 import {
   readLeaderDirectorySnapshot,
   removeWorkThreadMeta,
@@ -24,11 +25,27 @@ import {
 } from "./leaderTypes";
 
 export interface ActiveReplyQuote {
+  readonly environmentId: string;
+  readonly originThreadId: string;
   readonly taskId: string;
   readonly threadId: string;
   readonly title: string;
   readonly assigneeName: string;
+  readonly quoteInstanceId: number;
+}
+
+export interface SetReplyQuoteInput {
+  readonly environmentId: string;
   readonly originThreadId: string;
+  readonly taskId: string;
+  readonly threadId: string;
+  readonly title: string;
+  readonly assigneeName: string;
+}
+
+export interface ReplyQuoteMatchExpected {
+  readonly quoteInstanceId?: number;
+  readonly taskId?: string;
 }
 
 export interface ParsedWorkCardSseFrame {
@@ -78,15 +95,15 @@ interface ThreadStoreEntry {
   nextOrder: number;
   snapshot: WorkCardsThreadSnapshot;
   refCount: number;
-  closed: boolean;
+  generation: number;
   activeController: AbortController | null;
-  streamStarted: boolean;
 }
 
 const entriesByKey = new Map<string, ThreadStoreEntry>();
-const replyQuoteByThreadId = new Map<string, ActiveReplyQuote>();
-const replyQuoteErrorByThreadId = new Map<string, string>();
-const replyQuoteListenersByThreadId = new Map<string, Set<() => void>>();
+const replyQuoteByKey = new Map<string, ActiveReplyQuote>();
+const replyQuoteErrorByKey = new Map<string, string>();
+const replyQuoteListenersByKey = new Map<string, Set<() => void>>();
+let nextReplyQuoteInstanceId = 1;
 
 function makeStoreKey(environmentId: string, originThreadId: string): string {
   return `${environmentId}\0${originThreadId}`;
@@ -339,9 +356,8 @@ function getOrCreateEntry(environmentId: string, originThreadId: string): Thread
     nextOrder: 0,
     snapshot: EMPTY_THREAD_SNAPSHOT,
     refCount: 0,
-    closed: false,
+    generation: 0,
     activeController: null,
-    streamStarted: false,
   };
   entriesByKey.set(key, created);
   return created;
@@ -498,14 +514,13 @@ function applyRemoveEvent(entry: ThreadStoreEntry, taskId: string, revision: num
   }
   entry.removedRevisionByTaskId.set(taskId, revision);
   if (!existing) {
+    removeWorkThreadMeta("", { taskId, revision });
     return;
   }
   entry.cardsByTaskId.delete(taskId);
   const prevMessageId = existing.originMessageId;
   const bucketChanged = prevMessageId ? rebuildMessageBucket(entry, prevMessageId) : false;
-  if (existing.threadId) {
-    removeWorkThreadMeta(existing.threadId, { taskId, revision });
-  }
+  removeWorkThreadMeta(existing.threadId, { taskId, revision });
   rebuildAllCardsSnapshot(entry);
   if (bucketChanged && prevMessageId) {
     notifyMessageListeners(entry, prevMessageId);
@@ -547,66 +562,81 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function startEntryStream(entry: ThreadStoreEntry): void {
-  if (entry.streamStarted) return;
-  entry.streamStarted = true;
-  entry.closed = false;
+function isRemoteEnvironmentBlocked(
+  environmentId: string | null | undefined,
+  primaryEnvironmentId?: string | null,
+): boolean {
+  if (!environmentId) return false;
+  const resolvedPrimary =
+    primaryEnvironmentId !== undefined ? primaryEnvironmentId : readPrimaryEnvironmentId();
+  return resolvedPrimary !== null && resolvedPrimary.length > 0 && environmentId !== resolvedPrimary;
+}
 
-  const runLoop = async () => {
-    let delayMs = reconnectConfig.initialDelayMs;
+async function runSseLoop(entry: ThreadStoreEntry, myGen: number): Promise<void> {
+  let delayMs = reconnectConfig.initialDelayMs;
+  const isStale = () => entry.generation !== myGen || entry.refCount <= 0;
 
-    while (!entry.closed && entry.refCount > 0) {
-      const controller = new AbortController();
-      entry.activeController = controller;
-      try {
-        const token = await readDesktopPrimaryBearerToken();
-        if (entry.closed || entry.refCount <= 0) break;
+  while (!isStale()) {
+    const controller = new AbortController();
+    entry.activeController = controller;
+    try {
+      const token = await readDesktopPrimaryBearerToken();
+      if (isStale() || controller.signal.aborted) break;
 
-        const headers: Record<string, string> = {
-          Accept: "text/event-stream",
-        };
-        if (token) {
-          headers.Authorization = `Bearer ${token}`;
-        }
+      const headers: Record<string, string> = {
+        Accept: "text/event-stream",
+      };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
 
-        const response = await fetch(
-          `/api/xtwork/im/threads/${encodeURIComponent(entry.originThreadId)}/navigator-cards/events`,
-          {
-            method: "GET",
-            headers,
-            cache: "no-store",
-            signal: controller.signal,
-          },
+      const response = await fetch(
+        `/api/xtwork/im/threads/${encodeURIComponent(entry.originThreadId)}/navigator-cards/events`,
+        {
+          method: "GET",
+          headers,
+          cache: "no-store",
+          signal: controller.signal,
+        },
+      );
+      if (isStale() || controller.signal.aborted) {
+        void response.body?.cancel().catch(() => undefined);
+        break;
+      }
+
+      if (!response.ok || !response.body) {
+        throw createLeaderApiError(
+          `工作卡片事件流连接失败 (HTTP ${response.status})`,
+          response.status,
         );
+      }
 
-        if (!response.ok || !response.body) {
-          throw createLeaderApiError(
-            `工作卡片事件流连接失败 (HTTP ${response.status})`,
-            response.status,
-          );
+      delayMs = reconnectConfig.initialDelayMs;
+      rebuildAllCardsSnapshot(entry, { connected: true, lastError: null });
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (!isStale() && !controller.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (isStale() || controller.signal.aborted) {
+          void reader.cancel().catch(() => undefined);
+          break;
         }
-
-        delayMs = reconnectConfig.initialDelayMs;
-        rebuildAllCardsSnapshot(entry, { connected: true, lastError: null });
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder("utf-8");
-        let buffer = "";
-
-        while (!entry.closed && entry.refCount > 0) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const parsed = parseWorkCardSseChunk(buffer);
-          buffer = parsed.remainder;
-          for (const frame of parsed.frames) {
-            const event = parseWorkCardSseFrame(frame);
-            if (event) {
-              applyWorkCardSseEvent(entry.environmentId, entry.originThreadId, event);
-            }
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parsed = parseWorkCardSseChunk(buffer);
+        buffer = parsed.remainder;
+        for (const frame of parsed.frames) {
+          const event = parseWorkCardSseFrame(frame);
+          if (event) {
+            applyWorkCardSseEvent(entry.environmentId, entry.originThreadId, event);
           }
         }
+      }
 
+      if (!isStale() && !controller.signal.aborted) {
         const trailing = `${buffer}${decoder.decode()}`;
         if (trailing.trim().length > 0) {
           const parsed = parseWorkCardSseChunk(`${trailing}\n\n`);
@@ -617,46 +647,52 @@ function startEntryStream(entry: ThreadStoreEntry): void {
             }
           }
         }
-      } catch (cause) {
-        if (entry.closed || controller.signal.aborted || entry.refCount <= 0) {
-          break;
-        }
-        const message = cause instanceof Error ? cause.message : "工作卡片实时连接已断开。";
-        rebuildAllCardsSnapshot(entry, { connected: false, lastError: message });
-      } finally {
-        if (entry.activeController === controller) {
-          entry.activeController = null;
-        }
-        if (entry.snapshot.connected) {
-          rebuildAllCardsSnapshot(entry, { connected: false });
-        }
       }
-
-      if (entry.closed || entry.refCount <= 0) break;
-      const waitController = new AbortController();
-      entry.activeController = waitController;
-      const jitter =
-        reconnectConfig.jitterMs > 0
-          ? Math.floor(Math.random() * reconnectConfig.jitterMs)
-          : 0;
-      await sleepWithAbort(delayMs + jitter, waitController.signal);
-      if (entry.activeController === waitController) {
+    } catch (cause) {
+      if (isStale() || controller.signal.aborted) {
+        break;
+      }
+      const message = cause instanceof Error ? cause.message : "工作卡片实时连接已断开。";
+      rebuildAllCardsSnapshot(entry, { connected: false, lastError: message });
+    } finally {
+      if (entry.activeController === controller) {
         entry.activeController = null;
       }
-      delayMs = Math.min(reconnectConfig.maxDelayMs, Math.round(delayMs * 1.8));
+      if (!isStale() && entry.snapshot.connected) {
+        rebuildAllCardsSnapshot(entry, { connected: false });
+      }
     }
 
-    entry.streamStarted = false;
-  };
+    if (isStale()) break;
+    const waitController = new AbortController();
+    entry.activeController = waitController;
+    const jitter =
+      reconnectConfig.jitterMs > 0
+        ? Math.floor(Math.random() * reconnectConfig.jitterMs)
+        : 0;
+    await sleepWithAbort(delayMs + jitter, waitController.signal);
+    if (entry.activeController === waitController) {
+      entry.activeController = null;
+    }
+    if (isStale() || waitController.signal.aborted) break;
+    delayMs = Math.min(reconnectConfig.maxDelayMs, Math.round(delayMs * 1.8));
+  }
+}
 
-  void runLoop();
+function startEntryStream(entry: ThreadStoreEntry): void {
+  entry.generation += 1;
+  const prevController = entry.activeController;
+  entry.activeController = null;
+  prevController?.abort();
+  const myGen = entry.generation;
+  void runSseLoop(entry, myGen);
 }
 
 function stopEntryStream(entry: ThreadStoreEntry): void {
-  entry.closed = true;
-  entry.activeController?.abort();
+  entry.generation += 1;
+  const controller = entry.activeController;
   entry.activeController = null;
-  entry.streamStarted = false;
+  controller?.abort();
   if (entry.snapshot.connected) {
     rebuildAllCardsSnapshot(entry, { connected: false });
   }
@@ -665,7 +701,11 @@ function stopEntryStream(entry: ThreadStoreEntry): void {
 export function retainWorkCardsStream(
   environmentId: string,
   originThreadId: string,
+  options?: { readonly primaryEnvironmentId?: string | null },
 ): () => void {
+  if (isRemoteEnvironmentBlocked(environmentId, options?.primaryEnvironmentId)) {
+    return () => {};
+  }
   const entry = getOrCreateEntry(environmentId, originThreadId);
   entry.refCount += 1;
   if (entry.refCount === 1) {
@@ -769,28 +809,35 @@ export function useThreadWorkCardsSnapshot(
   );
 }
 
-function notifyReplyQuoteListeners(originThreadId: string): void {
-  const listeners = replyQuoteListenersByThreadId.get(originThreadId);
+function notifyReplyQuoteListeners(key: string): void {
+  const listeners = replyQuoteListenersByKey.get(key);
   if (!listeners) return;
   for (const listener of listeners) {
     listener();
   }
 }
 
-export function emitFocusComposerEvent(originThreadId?: string): void {
+export function emitFocusComposerEvent(originThreadId?: string, environmentId?: string): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(
       new CustomEvent("xtwork:focus-composer", {
-        detail: originThreadId ? { threadId: originThreadId } : undefined,
+        detail:
+          originThreadId || environmentId
+            ? {
+                ...(originThreadId ? { threadId: originThreadId } : {}),
+                ...(environmentId ? { environmentId } : {}),
+              }
+            : undefined,
       }),
     );
   }
 }
 
-export function setReplyQuote(quote: ActiveReplyQuote): void {
-  const prev = replyQuoteByThreadId.get(quote.originThreadId);
-  const hadError = replyQuoteErrorByThreadId.has(quote.originThreadId);
-  replyQuoteErrorByThreadId.delete(quote.originThreadId);
+export function setReplyQuote(quote: SetReplyQuoteInput): ActiveReplyQuote {
+  const key = makeStoreKey(quote.environmentId, quote.originThreadId);
+  const prev = replyQuoteByKey.get(key);
+  const hadError = replyQuoteErrorByKey.has(key);
+  replyQuoteErrorByKey.delete(key);
   if (
     prev &&
     prev.taskId === quote.taskId &&
@@ -799,81 +846,130 @@ export function setReplyQuote(quote: ActiveReplyQuote): void {
     prev.assigneeName === quote.assigneeName &&
     !hadError
   ) {
-    emitFocusComposerEvent(quote.originThreadId);
-    return;
+    emitFocusComposerEvent(quote.originThreadId, quote.environmentId);
+    return prev;
   }
-  replyQuoteByThreadId.set(quote.originThreadId, quote);
-  notifyReplyQuoteListeners(quote.originThreadId);
-  emitFocusComposerEvent(quote.originThreadId);
+  const created: ActiveReplyQuote = {
+    ...quote,
+    quoteInstanceId: nextReplyQuoteInstanceId++,
+  };
+  replyQuoteByKey.set(key, created);
+  notifyReplyQuoteListeners(key);
+  emitFocusComposerEvent(quote.originThreadId, quote.environmentId);
+  return created;
 }
 
-export function clearReplyQuote(originThreadId: string): void {
-  const hadQuote = replyQuoteByThreadId.delete(originThreadId);
-  const hadError = replyQuoteErrorByThreadId.delete(originThreadId);
+function replyQuoteMatchesExpected(
+  current: ActiveReplyQuote | undefined,
+  expected: ReplyQuoteMatchExpected,
+): boolean {
+  if (!current) return false;
+  if (expected.quoteInstanceId !== undefined && current.quoteInstanceId !== expected.quoteInstanceId) {
+    return false;
+  }
+  if (expected.taskId !== undefined && current.taskId !== expected.taskId) {
+    return false;
+  }
+  return true;
+}
+
+export function clearReplyQuote(
+  environmentId: string,
+  originThreadId: string,
+  expected?: ReplyQuoteMatchExpected,
+): boolean {
+  const key = makeStoreKey(environmentId, originThreadId);
+  if (expected && !replyQuoteMatchesExpected(replyQuoteByKey.get(key), expected)) {
+    return false;
+  }
+  const hadQuote = replyQuoteByKey.delete(key);
+  const hadError = replyQuoteErrorByKey.delete(key);
   if (hadQuote || hadError) {
-    notifyReplyQuoteListeners(originThreadId);
+    notifyReplyQuoteListeners(key);
+    return true;
   }
+  return false;
 }
 
-export function setReplyQuoteError(originThreadId: string, error: string | null): void {
-  const normalized = error && error.trim().length > 0 ? error.trim() : null;
-  const prev = replyQuoteErrorByThreadId.get(originThreadId) ?? null;
-  if (prev === normalized) return;
-  if (normalized === null) {
-    replyQuoteErrorByThreadId.delete(originThreadId);
-  } else {
-    replyQuoteErrorByThreadId.set(originThreadId, normalized);
+export function setReplyQuoteError(
+  environmentId: string,
+  originThreadId: string,
+  error: string | null,
+  expected?: ReplyQuoteMatchExpected,
+): boolean {
+  const key = makeStoreKey(environmentId, originThreadId);
+  if (expected && !replyQuoteMatchesExpected(replyQuoteByKey.get(key), expected)) {
+    return false;
   }
-  notifyReplyQuoteListeners(originThreadId);
+  const normalized = error && error.trim().length > 0 ? error.trim() : null;
+  const prev = replyQuoteErrorByKey.get(key) ?? null;
+  if (prev === normalized) return true;
+  if (normalized === null) {
+    replyQuoteErrorByKey.delete(key);
+  } else {
+    replyQuoteErrorByKey.set(key, normalized);
+  }
+  notifyReplyQuoteListeners(key);
+  return true;
 }
 
 export function getActiveReplyQuote(
+  environmentId: string | null | undefined,
   originThreadId: string | null | undefined,
 ): ActiveReplyQuote | null {
-  if (!originThreadId) return null;
-  return replyQuoteByThreadId.get(originThreadId) ?? null;
+  if (!environmentId || !originThreadId) return null;
+  return replyQuoteByKey.get(makeStoreKey(environmentId, originThreadId)) ?? null;
 }
 
-export function getReplyQuoteError(originThreadId: string | null | undefined): string | null {
-  if (!originThreadId) return null;
-  return replyQuoteErrorByThreadId.get(originThreadId) ?? null;
+export function getReplyQuoteError(
+  environmentId: string | null | undefined,
+  originThreadId: string | null | undefined,
+): string | null {
+  if (!environmentId || !originThreadId) return null;
+  return replyQuoteErrorByKey.get(makeStoreKey(environmentId, originThreadId)) ?? null;
 }
 
-function subscribeReplyQuote(originThreadId: string, listener: () => void): () => void {
-  let set = replyQuoteListenersByThreadId.get(originThreadId);
+function subscribeReplyQuote(key: string, listener: () => void): () => void {
+  let set = replyQuoteListenersByKey.get(key);
   if (!set) {
     set = new Set();
-    replyQuoteListenersByThreadId.set(originThreadId, set);
+    replyQuoteListenersByKey.set(key, set);
   }
   set.add(listener);
   return () => {
-    const current = replyQuoteListenersByThreadId.get(originThreadId);
+    const current = replyQuoteListenersByKey.get(key);
     if (!current) return;
     current.delete(listener);
     if (current.size === 0) {
-      replyQuoteListenersByThreadId.delete(originThreadId);
+      replyQuoteListenersByKey.delete(key);
     }
   };
 }
 
 export function useActiveReplyQuote(
+  environmentId: string | null | undefined,
   originThreadId: string | null | undefined,
 ): ActiveReplyQuote | null {
   return useSyncExternalStore(
     (onStoreChange) =>
-      originThreadId ? subscribeReplyQuote(originThreadId, onStoreChange) : () => {},
-    () => getActiveReplyQuote(originThreadId),
+      environmentId && originThreadId
+        ? subscribeReplyQuote(makeStoreKey(environmentId, originThreadId), onStoreChange)
+        : () => {},
+    () => getActiveReplyQuote(environmentId, originThreadId),
     () => null,
   );
 }
 
 export function useReplyQuoteError(
+  environmentId: string | null | undefined,
   originThreadId: string | null | undefined,
 ): string | null {
   return useSyncExternalStore(
     (onStoreChange) =>
-      originThreadId ? subscribeReplyQuote(originThreadId, onStoreChange) : () => {},
-    () => getReplyQuoteError(originThreadId),
+      environmentId && originThreadId
+        ? subscribeReplyQuote(makeStoreKey(environmentId, originThreadId), onStoreChange)
+        : () => {},
+    () => getReplyQuoteError(environmentId, originThreadId),
     () => null,
   );
 }
@@ -920,8 +1016,12 @@ export async function continueWorkTask(input: {
   readonly text: string;
   readonly clientRequestId: string;
   readonly environmentId?: string;
+  readonly primaryEnvironmentId?: string | null;
   readonly signal?: AbortSignal;
 }): Promise<ContinueWorkTaskResponse> {
+  if (isRemoteEnvironmentBlocked(input.environmentId, input.primaryEnvironmentId)) {
+    throw createLeaderApiError("工作线程操作仅支持本机环境。", 400, "NON_PRIMARY_ENVIRONMENT");
+  }
   const res = await leaderApiRequest<ContinueWorkTaskResponse>(
     `threads/${encodeURIComponent(input.originThreadId)}/tasks/${encodeURIComponent(input.taskId)}/continue`,
     {
@@ -946,8 +1046,12 @@ export async function stopWorkTask(input: {
   readonly originThreadId: string;
   readonly taskId: string;
   readonly environmentId?: string;
+  readonly primaryEnvironmentId?: string | null;
   readonly signal?: AbortSignal;
 }): Promise<StopWorkTaskResponse> {
+  if (isRemoteEnvironmentBlocked(input.environmentId, input.primaryEnvironmentId)) {
+    throw createLeaderApiError("工作线程操作仅支持本机环境。", 400, "NON_PRIMARY_ENVIRONMENT");
+  }
   return leaderApiRequest<StopWorkTaskResponse>(
     `threads/${encodeURIComponent(input.originThreadId)}/tasks/${encodeURIComponent(input.taskId)}/stop`,
     {
@@ -962,8 +1066,12 @@ export async function promoteWorkThread(input: {
   readonly originThreadId: string;
   readonly taskId: string;
   readonly environmentId?: string;
+  readonly primaryEnvironmentId?: string | null;
   readonly signal?: AbortSignal;
 }): Promise<PromoteWorkThreadResponse> {
+  if (isRemoteEnvironmentBlocked(input.environmentId, input.primaryEnvironmentId)) {
+    throw createLeaderApiError("工作线程操作仅支持本机环境。", 400, "NON_PRIMARY_ENVIRONMENT");
+  }
   const res = await leaderApiRequest<PromoteWorkThreadResponse>(
     `threads/${encodeURIComponent(input.originThreadId)}/tasks/${encodeURIComponent(input.taskId)}/promote`,
     {
@@ -997,16 +1105,17 @@ export function resetWorkCardsStoreForTests(): void {
     entry.refCount = 0;
   }
   entriesByKey.clear();
-  const threadIds = new Set<string>([
-    ...replyQuoteByThreadId.keys(),
-    ...replyQuoteErrorByThreadId.keys(),
-    ...replyQuoteListenersByThreadId.keys(),
+  const keys = new Set<string>([
+    ...replyQuoteByKey.keys(),
+    ...replyQuoteErrorByKey.keys(),
+    ...replyQuoteListenersByKey.keys(),
   ]);
-  replyQuoteByThreadId.clear();
-  replyQuoteErrorByThreadId.clear();
-  for (const threadId of threadIds) {
-    notifyReplyQuoteListeners(threadId);
+  replyQuoteByKey.clear();
+  replyQuoteErrorByKey.clear();
+  nextReplyQuoteInstanceId = 1;
+  for (const key of keys) {
+    notifyReplyQuoteListeners(key);
   }
-  replyQuoteListenersByThreadId.clear();
+  replyQuoteListenersByKey.clear();
   reconnectConfig = DEFAULT_RECONNECT_CONFIG;
 }

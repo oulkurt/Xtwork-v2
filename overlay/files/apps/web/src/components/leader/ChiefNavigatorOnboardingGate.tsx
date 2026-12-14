@@ -17,6 +17,7 @@ import {
   leaderApiRequest,
   useNavigatorLang,
   type CreatePrimaryLeaderResponse,
+  type LeaderProfile,
 } from "./leaderTypes";
 import { createClientRequestId } from "./leaderWorkCardsStore";
 import {
@@ -230,17 +231,47 @@ export function ChiefNavigatorOnboardingGate({
     if (!trimmedName || submitting) return;
     setSubmitting(true);
     setSubmitError("");
+    const submittedName = trimmedName;
+    const submittedAvatar = avatar.trim();
+    const submittedRole = role.trim();
+    const submittedDefaultProjectId = defaultProjectId ? defaultProjectId : null;
     try {
       const created = await leaderApiRequest<CreatePrimaryLeaderResponse>("leaders/primary", {
         method: "POST",
         body: {
           clientRequestId: clientRequestIdRef.current,
-          name: trimmedName,
-          avatar: avatar.trim(),
-          role: role.trim(),
-          defaultProjectId: defaultProjectId ? defaultProjectId : null,
+          name: submittedName,
+          avatar: submittedAvatar,
+          role: submittedRole,
+          defaultProjectId: submittedDefaultProjectId,
         },
       });
+      const returnedLeader = created.leader;
+      const resolvedLeaderId = returnedLeader?.id || created.primaryLeaderId;
+      const patchBody: Record<string, unknown> = {};
+      if (returnedLeader) {
+        if (returnedLeader.name !== submittedName) {
+          patchBody.name = submittedName;
+        }
+        if (returnedLeader.avatar !== submittedAvatar) {
+          patchBody.avatar = submittedAvatar;
+        }
+        if (returnedLeader.role !== submittedRole) {
+          patchBody.role = submittedRole;
+        }
+        if ((returnedLeader.defaultProjectId ?? null) !== submittedDefaultProjectId) {
+          patchBody.defaultProjectId = submittedDefaultProjectId;
+        }
+      }
+      if (resolvedLeaderId && Object.keys(patchBody).length > 0) {
+        await leaderApiRequest<{ readonly leader?: LeaderProfile }>(
+          `leaders/${encodeURIComponent(resolvedLeaderId)}`,
+          {
+            method: "PATCH",
+            body: patchBody,
+          },
+        );
+      }
       setPrimaryLeaderState({
         primaryLeaderId: created.primaryLeaderId,
         onboardingRequired: false,

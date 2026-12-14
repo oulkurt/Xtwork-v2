@@ -1,6 +1,8 @@
 import { ChevronDownIcon, ChevronUpIcon, CornerDownRightIcon } from "lucide-react";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
+  isPrimaryDesktopEnvironment,
   useDispatchedWorkThreadMeta,
   useLeaderDirectory,
 } from "./leaderDirectoryStore";
@@ -13,62 +15,108 @@ export const MAX_VISIBLE_DISPATCHED_PER_PROJECT = 3;
 
 export interface PartitionedProjectDispatchedThreads<T> {
   readonly visibleThreads: readonly T[];
+  readonly hiddenThreads: readonly T[];
   readonly hiddenDispatchedCount: number;
+  readonly collapsedHiddenDispatchedCount: number;
   readonly totalDispatchedCount: number;
+  readonly showToggle: boolean;
 }
 
-export function partitionProjectDispatchedThreads<T extends { readonly id: string }>(
+function isScopedDispatchedThread(
+  thread: { readonly id: string; readonly environmentId?: string },
+  workTaskByThreadId: ReadonlyMap<string, DispatchedWorkThreadSummary>,
+  primaryEnvironmentId?: string | null,
+): boolean {
+  if (primaryEnvironmentId !== undefined) {
+    if (!primaryEnvironmentId) return false;
+    if (thread.environmentId !== undefined && thread.environmentId !== primaryEnvironmentId) {
+      return false;
+    }
+  }
+  return workTaskByThreadId.has(thread.id);
+}
+
+export function partitionProjectDispatchedThreads<
+  T extends { readonly id: string; readonly environmentId?: string },
+>(
   threads: readonly T[],
   workTaskByThreadId: ReadonlyMap<string, DispatchedWorkThreadSummary>,
   expanded: boolean,
   activeThreadId?: string | null,
+  primaryEnvironmentId?: string | null,
 ): PartitionedProjectDispatchedThreads<T> {
-  if (workTaskByThreadId.size === 0) {
+  if (workTaskByThreadId.size === 0 || primaryEnvironmentId === null) {
     return {
       visibleThreads: threads,
+      hiddenThreads: [],
       hiddenDispatchedCount: 0,
+      collapsedHiddenDispatchedCount: 0,
       totalDispatchedCount: 0,
+      showToggle: false,
     };
   }
   let totalDispatchedCount = 0;
   for (const thread of threads) {
-    if (workTaskByThreadId.has(thread.id)) {
+    if (isScopedDispatchedThread(thread, workTaskByThreadId, primaryEnvironmentId)) {
       totalDispatchedCount += 1;
     }
   }
-  if (totalDispatchedCount <= MAX_VISIBLE_DISPATCHED_PER_PROJECT || expanded) {
+  if (totalDispatchedCount <= MAX_VISIBLE_DISPATCHED_PER_PROJECT) {
     return {
       visibleThreads: threads,
+      hiddenThreads: [],
       hiddenDispatchedCount: 0,
+      collapsedHiddenDispatchedCount: 0,
       totalDispatchedCount,
+      showToggle: false,
     };
   }
 
   let keptDispatched = 0;
-  const visibleThreads: T[] = [];
-  let hiddenDispatchedCount = 0;
+  const collapsedVisibleThreads: T[] = [];
+  const collapsedHiddenThreads: T[] = [];
 
   for (const thread of threads) {
-    if (!workTaskByThreadId.has(thread.id)) {
-      visibleThreads.push(thread);
+    if (!isScopedDispatchedThread(thread, workTaskByThreadId, primaryEnvironmentId)) {
+      collapsedVisibleThreads.push(thread);
       continue;
     }
     if (keptDispatched < MAX_VISIBLE_DISPATCHED_PER_PROJECT || thread.id === activeThreadId) {
-      visibleThreads.push(thread);
+      collapsedVisibleThreads.push(thread);
       keptDispatched += 1;
     } else {
-      hiddenDispatchedCount += 1;
+      collapsedHiddenThreads.push(thread);
     }
   }
 
+  const collapsedHiddenDispatchedCount = collapsedHiddenThreads.length;
+  if (expanded) {
+    return {
+      visibleThreads: threads,
+      hiddenThreads: [],
+      hiddenDispatchedCount: 0,
+      collapsedHiddenDispatchedCount,
+      totalDispatchedCount,
+      showToggle: collapsedHiddenDispatchedCount > 0,
+    };
+  }
+
+  const visibleDispatchedCount = totalDispatchedCount - collapsedHiddenDispatchedCount;
+  const hiddenDispatchedCount = totalDispatchedCount - visibleDispatchedCount;
+
   return {
-    visibleThreads,
+    visibleThreads: collapsedVisibleThreads,
+    hiddenThreads: collapsedHiddenThreads,
     hiddenDispatchedCount,
+    collapsedHiddenDispatchedCount,
     totalDispatchedCount,
+    showToggle: hiddenDispatchedCount > 0,
   };
 }
 
-export interface FlatDispatchedCollapsePlan {
+export interface FlatDispatchedCollapsePlan<T = { readonly id: string }> {
+  readonly visibleThreads: readonly T[];
+  readonly hiddenThreads: readonly T[];
   readonly hiddenThreadIds: ReadonlySet<string>;
   readonly toggleAfterThreadId: ReadonlyMap<
     string,
@@ -81,25 +129,36 @@ export interface FlatDispatchedCollapsePlan {
 }
 
 export function buildFlatDispatchedCollapsePlan<
-  T extends { readonly id: string; readonly projectId: string | null },
+  T extends {
+    readonly id: string;
+    readonly projectId: string | null;
+    readonly environmentId?: string;
+  },
 >(
   threads: readonly T[],
   workTaskByThreadId: ReadonlyMap<string, DispatchedWorkThreadSummary>,
   expandedProjects: ReadonlySet<string>,
   activeThreadId?: string | null,
-): FlatDispatchedCollapsePlan {
+  primaryEnvironmentId?: string | null,
+): FlatDispatchedCollapsePlan<T> {
   const hiddenThreadIds = new Set<string>();
+  const hiddenThreadsSet = new Set<T>();
   const toggleAfterThreadId = new Map<
     string,
     { readonly projectKey: string; readonly hiddenCount: number; readonly expanded: boolean }
   >();
-  if (workTaskByThreadId.size === 0) {
-    return { hiddenThreadIds, toggleAfterThreadId };
+  if (workTaskByThreadId.size === 0 || primaryEnvironmentId === null) {
+    return {
+      visibleThreads: threads,
+      hiddenThreads: [],
+      hiddenThreadIds,
+      toggleAfterThreadId,
+    };
   }
 
   const dispatchedByProject = new Map<string, T[]>();
   for (const thread of threads) {
-    if (!workTaskByThreadId.has(thread.id)) continue;
+    if (!isScopedDispatchedThread(thread, workTaskByThreadId, primaryEnvironmentId)) continue;
     const projectKey = thread.projectId ?? "__no_project__";
     const list = dispatchedByProject.get(projectKey);
     if (list) {
@@ -111,6 +170,21 @@ export function buildFlatDispatchedCollapsePlan<
 
   for (const [projectKey, list] of dispatchedByProject.entries()) {
     if (list.length <= MAX_VISIBLE_DISPATCHED_PER_PROJECT) continue;
+    let kept = 0;
+    let lastVisibleId: string | null = null;
+    const collapsedHiddenForProject: T[] = [];
+    for (const thread of list) {
+      if (kept < MAX_VISIBLE_DISPATCHED_PER_PROJECT || thread.id === activeThreadId) {
+        kept += 1;
+        lastVisibleId = thread.id;
+      } else {
+        collapsedHiddenForProject.push(thread);
+      }
+    }
+    const collapsedHiddenCount = collapsedHiddenForProject.length;
+    if (collapsedHiddenCount === 0) {
+      continue;
+    }
     const expanded = expandedProjects.has(projectKey);
     if (expanded) {
       const last = list[list.length - 1];
@@ -119,24 +193,39 @@ export function buildFlatDispatchedCollapsePlan<
       }
       continue;
     }
-    let kept = 0;
-    let lastVisibleId: string | null = null;
-    let hiddenCount = 0;
-    for (const thread of list) {
-      if (kept < MAX_VISIBLE_DISPATCHED_PER_PROJECT || thread.id === activeThreadId) {
-        kept += 1;
-        lastVisibleId = thread.id;
-      } else {
-        hiddenThreadIds.add(thread.id);
-        hiddenCount += 1;
-      }
+    for (const thread of collapsedHiddenForProject) {
+      hiddenThreadsSet.add(thread);
+      hiddenThreadIds.add(thread.id);
     }
-    if (lastVisibleId && hiddenCount > 0) {
-      toggleAfterThreadId.set(lastVisibleId, { projectKey, hiddenCount, expanded: false });
+    if (lastVisibleId) {
+      toggleAfterThreadId.set(lastVisibleId, {
+        projectKey,
+        hiddenCount: collapsedHiddenCount,
+        expanded: false,
+      });
     }
   }
 
-  return { hiddenThreadIds, toggleAfterThreadId };
+  if (hiddenThreadsSet.size === 0) {
+    return {
+      visibleThreads: threads,
+      hiddenThreads: [],
+      hiddenThreadIds,
+      toggleAfterThreadId,
+    };
+  }
+
+  const visibleThreads: T[] = [];
+  const hiddenThreads: T[] = [];
+  for (const thread of threads) {
+    if (hiddenThreadsSet.has(thread)) {
+      hiddenThreads.push(thread);
+    } else {
+      visibleThreads.push(thread);
+    }
+  }
+
+  return { visibleThreads, hiddenThreads, hiddenThreadIds, toggleAfterThreadId };
 }
 
 export interface LeaderDispatchedCollapseToggleProps {
@@ -156,6 +245,10 @@ export function LeaderDispatchedCollapseToggle({
 }: LeaderDispatchedCollapseToggleProps) {
   const lang = useNavigatorLang();
   const isEn = lang === "en";
+
+  if (!expanded && hiddenCount <= 0) {
+    return null;
+  }
 
   return (
     <li className="list-none">
@@ -187,13 +280,26 @@ export function LeaderDispatchedCollapseToggle({
   );
 }
 
-export function LeaderWorkThreadBadge({ threadId }: { readonly threadId: string }) {
-  const meta = useDispatchedWorkThreadMeta(threadId);
+export function LeaderWorkThreadBadge({
+  threadId,
+  environmentId,
+}: {
+  readonly threadId: string;
+  readonly environmentId?: string | null;
+}) {
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const desktop = typeof window !== "undefined" && Boolean(window.desktopBridge);
+  const allowed =
+    desktop &&
+    (environmentId === undefined
+      ? true
+      : isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId));
+  const meta = useDispatchedWorkThreadMeta(allowed ? threadId : null);
   const { leaders, primaryLeaderId } = useLeaderDirectory();
   const lang = useNavigatorLang();
   const isEn = lang === "en";
 
-  if (!meta) return null;
+  if (!allowed || !meta) return null;
 
   const originLeader =
     (meta.originLeaderId ? leaders.find((l) => l.id === meta.originLeaderId) : null) ??

@@ -148,41 +148,42 @@
 
 ## 7. 前端 Phase A：WorkCard Store、首次引导门禁、内联卡片与引用回复
 
-所有前端业务逻辑与 UI 组件位于 `overlay/files/apps/web/src/components/leader/`，仅在 `overlay/patches/067-chief-navigator-orchestration.patch` 中为 7 个上游 Web 文件添加薄挂载点（`routes/__root.tsx`、`Sidebar.tsx`、`SidebarThreadRow.tsx`、`ChatView.tsx`、`MessagesTimeline.tsx`、`ChatComposer.tsx`、`useComposerSend.ts`）。
+所有前端业务逻辑与 UI 组件位于 `overlay/files/apps/web/src/components/leader/`，仅在 `overlay/patches/067-chief-navigator-orchestration.patch` 中为 8 个上游 Web 文件添加薄挂载点（`routes/__root.tsx`、`Sidebar.tsx`、`SidebarThreadRow.tsx`、`ChatView.tsx`、`MessagesTimeline.tsx`、`ChatComposer.tsx`、`useComposerSend.ts`、`hooks/useThreadActionMenu.ts`）。
 
 ### 7.1 WorkCard SSE Store 与目录状态
-- `leaderTypes.ts`：扩展 `LeaderProfile.defaultProjectId`、`NavigatorThreadCardsResponse.tasks`，新增 `WorkCard`、`WorkCardSseEvent`、`PrimaryLeaderResponse`、`CreatePrimaryLeaderResponse`、`ContinueWorkTaskResponse`、`PromoteWorkThreadResponse`、`StopWorkTaskResponse`、`DispatchedWorkThreadSummary` 及保留 `status`/`code` 的 `leaderApiRequest`。
-- `leaderDirectoryStore.ts`：追踪 `primaryLeaderId`、`onboardingRequired` 与 `workTaskByThreadId`（提供 `fetchPrimaryLeaderState`、`setPrimaryLeaderState`、`fetchDispatchedWorkThreads`、`upsertWorkThreadMeta`、`removeWorkThreadMeta`、`getWorkThreadMeta`、`isDispatchedWorkThread`、`useDispatchedWorkThreadMeta`），由 SSE 与 `/tasks` 同步更新，驱动侧栏工作线程标识与折叠。
+- `leaderTypes.ts`：扩展 `LeaderProfile.defaultProjectId`、`NavigatorThreadCardsResponse.tasks`，新增 `WorkCard`、`WorkCardSseEvent`、`PrimaryLeaderResponse`、`CreatePrimaryLeaderResponse`、`ContinueWorkTaskResponse`、`PromoteWorkThreadResponse`、`StopWorkTaskResponse`、`DispatchedWorkThreadSummary` 及保留 `status`/`code` 的 `leaderApiRequest`；HTTP 200 响应严格校验正文读取与 JSON 解析（不再静默吞掉流中止或截断正文，仅 204/205 或显式空响应放行）。
+- `leaderDirectoryStore.ts`：追踪 `primaryLeaderId`、`onboardingRequired`、`workTasksLoaded` 与 `workTaskByThreadId`（提供 `isPrimaryDesktopEnvironment`、`canPromoteThreadToNavigator`、`fetchPrimaryLeaderState`、`setPrimaryLeaderState`、`fetchDispatchedWorkThreads`、`upsertWorkThreadMeta`、`removeWorkThreadMeta`、`getWorkThreadMeta`、`isDispatchedWorkThread`、`useDispatchedWorkThreadMeta`）；按 `taskId` 维护最高 `revision` 与移除墓碑 `removedRevisionByTaskId`，避免延迟轮询复活已被 SSE `remove` 移除的侧栏工作线程徽标。
 - `leaderWorkCardsStore.ts`：
-  - 按 `(environmentId, originThreadId)` 管理连接与卡片状态，使用带 `desktop-bootstrap` bearer 的 `fetch` + `AbortController` 订阅 `GET /api/xtwork/im/threads/:originThreadId/navigator-cards/events`，断线后按指数退避自动重连并接收完整 `snapshot` 同步。
+  - 严格按 `(environmentId, originThreadId)` 隔离连接、卡片与引用回复状态，并通过 `isPrimaryDesktopEnvironment` 门控仅在桌面端本机主环境打开 SSE 与调用本机 HTTP 接口（远端环境零本地 SSE/变更调用与零卡片叠加）。
+  - 使用单调 `generation` 代际令牌与 `AbortController` 同步取消在途 `fetch` 和重连退避 `sleep`，在退避期间释放并立即重订阅时严格保持单连接、零连接泄漏。
   - 严格执行 `revision` 单调性（低版本 `upsert`/`remove` 被拒绝；同版本 `remove` 优先于 `upsert`，不会复活已删除卡片）。
   - 按 `originMessageId` 建立稳定引用索引及细粒度消息监听器（`useMessageWorkCards`），两阶段锚点迁移时仅通知受影响的消息行，无关消息零重渲染。
-  - 管理每对话独立的引用回复状态（`ActiveReplyQuote`、`setReplyQuote`、`clearReplyQuote`、`useActiveReplyQuote`、`setReplyQuoteError`）并封装 `continueWorkTask`、`stopWorkTask`、`promoteWorkThread` 变更调用。
+  - 管理按 `(environmentId, originThreadId)` 隔离且带单调 `quoteInstanceId` 的引用回复状态（`ActiveReplyQuote`、`setReplyQuote`、`clearReplyQuote`、`useActiveReplyQuote`、`setReplyQuoteError`）并封装 `continueWorkTask`、`stopWorkTask`、`promoteWorkThread` 变更调用。
 
 ### 7.2 首次总主管引导门禁与侧栏交互
 - `ChiefNavigatorOnboardingGate.tsx`：挂载于 `routes/__root.tsx` 的桌面端认证后壳层内，调用 `GET /api/xtwork/im/leaders/primary`：
   - 老用户（`onboardingRequired === false`）零闪烁直接放行。
   - 全新安装（`onboardingRequired === true`）展示居中创建页：头像预览与随机（`NavigatorBotAvatar`）、可编辑名称与随机按钮、职责预设、默认项目选择器（默认“无项目”，排除内部 scratch 项目）。
-  - 使用表单级持久化 `clientRequestId` 调用 `POST /api/xtwork/im/leaders/primary`，瞬态建线程失败重试严格幂等不重复创建领航员；成功后更新目录状态、派发 `xtwork:leaders-changed` 并直接跳转至总主管专属对话。
+  - 使用表单级持久化 `clientRequestId` 调用 `POST /api/xtwork/im/leaders/primary`，瞬态建线程失败重试严格幂等不重复创建领航员；若重放返回的 `leader` 与用户重试前修改的 `name`/`avatar`/`role`/`defaultProjectId` 不一致，则自动先调用 `PATCH /api/xtwork/im/leaders/:id` 同步用户修改（失败时停留在表单报错不丢编辑），全部完成后更新目录状态、派发 `xtwork:leaders-changed` 并直接跳转至总主管专属对话。
 - `LeaderSidebarSlot.tsx` & `LeaderSupervisoryBar.tsx`：
-  - 总主管始终置顶（index 0）并展示“总主管 / Chief”徽标。
-  - 非总主管活跃领航员支持“设为总主管”（`PATCH /leaders/primary`），领航员创建表单与行内/设置面板均支持配置 `defaultProjectId`（`PATCH /leaders/:id`）；当尚未存在领航员时侧栏新建表单走幂等 `POST /leaders/primary`。
-- `leaderSidebarWorkThreads.tsx` + `Sidebar.tsx` + `SidebarThreadRow.tsx`：
-  - 派发工作线程仅在所属项目或“无项目”下出现一次，不重复出现在领航员区。
+  - 总主管始终置顶（index 0）并展示“总主管 / Chief”徽标；当领航员列表加载完成且为空时保留清晰的领航员区块与“创建总主管”入口按钮，点击即可打开首位创建表单。
+  - 非总主管活跃领航员支持“设为总主管”（`PATCH /leaders/primary`），领航员创建表单与行内/设置面板均支持配置 `defaultProjectId`（`PATCH /leaders/:id`）；当尚未存在领航员时侧栏新建表单走幂等 `POST /leaders/primary` 并在重放字段差异时自动 `PATCH` 补齐。
+- `leaderSidebarWorkThreads.tsx` + `Sidebar.tsx` + `SidebarThreadRow.tsx` + `hooks/useThreadActionMenu.ts`：
+  - 派发工作线程仅在所属项目或“无项目”下出现一次，不重复出现在领航员区；徽标与折叠逻辑均严格限定于本机主环境。
   - 侧栏行渲染柔和的派发来源图标及悬停提示（展示派发总主管与执行领航员名称、只读标识）。
-  - 单项目下超过 3 条派发工作线程时自动折叠并显示 `+N 更多派发对话` / `+N more dispatched threads` 切换按钮（当前激活路由线程始终保留可见）。
-  - 派发工作线程禁用右键/线程菜单中的“转为领航员”（`!isDispatchedWorkThread(thread.id)`）。
+  - 单项目下超过 3 条派发工作线程时按实际隐藏条数（`totalDispatched - visibleDispatched`）折叠，在平铺模式与文件夹模式下将同一份折叠后可见列表同时用于渲染与 Shift 范围选择/批量删除（并自动清理被折叠线程的幽灵选中），且仅在 `hiddenCount > 0` 或折叠后确实可隐藏线程时显示切换按钮（绝不出现 `+0 更多派发对话`）。
+  - 侧栏右键菜单与对话顶部菜单（`useThreadActionMenu.ts`）统一通过 `canPromoteThreadToNavigator` 门控：工作线程目录尚未加载完成前（`!workTasksLoaded`）、已识别派发工作线程或非本机主环境线程均隐藏“转为领航员”。
 
 ### 7.3 内联工作卡片与引用回复拦截规则
-- `LeaderWorkCardsContext.tsx`（挂载于 `ChatView.tsx`）：仅在桌面端领航员/总主管服务端对话激活 SSE 订阅，并在切换对话或卸载时自动释放流与清空当前引用回复。
+- `LeaderWorkCardsContext.tsx`（挂载于 `ChatView.tsx`）：仅在桌面端本机主环境的领航员/总主管服务端对话激活 SSE 订阅，并在切换对话或卸载时自动释放流与清空当前 `(environmentId, originThreadId)` 引用回复。
 - `LeaderInlineWorkCards.tsx`（挂载于 `MessagesTimeline.tsx` 已测量的消息行内部，而非 `assistant-meta`）：
-  - 普通消息无卡片时返回 `null`（零布局偏移），卡片严格以 `card.taskId` 为 React key。
+  - 普通消息无卡片或非本机主环境时返回 `null`（零布局偏移），卡片严格以 `card.taskId` 为 React key。
   - 完整呈现状态/等待原因（`进行中`、`等待同目录写入`、`等待并发名额`、`领航员已暂停`、`准备中`、`等待审批`、`需要你`、`正在停止`、`已完成`、`已停止`、`执行失败`）、执行领航员、项目/无项目标签、只读标识、摘要/阻塞原因、交付物与汇报状态。
   - 接入全部真实动作：`打开`、`回复`（设置引用条并聚焦输入框）、`停止`（活跃/等待态）与 `保存为项目`（非运行中无项目工作线程）。
 - `LeaderReplyQuoteBar.tsx`（挂载于 `ChatComposer.tsx` 输入框上方）与 `useLeaderComposerIntercept.ts`（接入 `useComposerSend.ts` 常规斜杠/提及解析之前）：
   - 展示 `↩ 回复「任务标题」 · 执行者`、快捷打开、关闭按钮 `×` 及内联错误提示；`Escape` 仅在引用条激活时清除引用，不影响正常 Esc 行为；切换对话自动清除引用。
-  - V1 引用回复仅路由纯文本：原生待回答输入（`answeringQuestion`）、排队消息编辑（`queuedRunEdit.isEditing`）与直接批注（`directAnnotation`）保持原生链路不被误拦截；携带附件时拦截并弹出纯文本提示，完整保留附件、草稿与引用条。
-  - 纯文本发送使用按 `(originThreadId, taskId, text)` 持久化的 `clientRequestId` 调用 `POST /threads/:id/tasks/:taskId/continue`：成功后清除引用条，并仅在草稿未发生中途修改（`promptRef.current === promptAtSend`）时清空输入框；失败保留引用条与草稿，遇到 `409 WORK_THREAD_APPROVAL_REQUIRED` 明确提示打开工作线程处理原生审批。
+  - V1 引用回复仅在本机主环境且不存在已展示原生审批（`shownPendingApprovalIds.length === 0`）、非待回答用户输入（`answeringQuestion`）、非排队消息编辑（`queuedRunEdit.isEditing`）与非直接批注（`directAnnotation`）时拦截纯文本；原生审批反馈/拒绝始终走原生审批链路；携带附件时拦截并弹出纯文本提示，完整保留附件、草稿与引用条。
+  - 按 `(environmentId, originThreadId)` 串行防重入阻断在途双击重复发送，按 `(environmentId, originThreadId, taskId, quoteInstanceId)` 校验请求回执后再清除引用条或写入错误（切换至新引用 B 绝不被旧请求 A 覆盖或污染）；失败重试复用同一 `clientRequestId`，成功或更换文本后清理缓存以分配全新 ID；成功后按原始线程草稿键精准清理未变更的原线程持久化草稿，仅当当前激活路由仍是原线程且实时文本未变时才清空实时输入框与光标，切换对话绝不误清目标对话草稿。
 
 ## 8. 验证命令
 

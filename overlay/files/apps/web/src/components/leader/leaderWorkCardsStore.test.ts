@@ -1,14 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  canPromoteThreadToNavigator,
   fetchDispatchedWorkThreads,
   fetchPrimaryLeaderState,
   getWorkThreadMeta,
   isDispatchedWorkThread,
   readLeaderDirectorySnapshot,
+  removeWorkThreadMeta,
   resetLeaderDirectorySnapshotForTests,
   setPrimaryLeaderState,
+  setWorkTasksLoaded,
+  upsertWorkThreadMeta,
 } from "./leaderDirectoryStore";
-import { isLeaderApiError, type WorkCard } from "./leaderTypes";
+import {
+  buildFlatDispatchedCollapsePlan,
+  partitionProjectDispatchedThreads,
+} from "./leaderSidebarWorkThreads";
+import { isLeaderApiError, leaderApiRequest, type WorkCard } from "./leaderTypes";
 import {
   applyWorkCardSseEvent,
   clearReplyQuote,
@@ -28,6 +36,10 @@ import {
   stopWorkTask,
   subscribeWorkCardsForMessage,
 } from "./leaderWorkCardsStore";
+import {
+  interceptWorkCardReplyQuoteSend,
+  resetWorkCardReplyAttemptsForTests,
+} from "./useLeaderComposerIntercept";
 
 vi.mock("../../environments/primary/desktopAuth", () => ({
   readDesktopPrimaryBearerToken: async () => "desktop-test-token",
@@ -77,6 +89,7 @@ function makeSseResponse(chunks: readonly string[]): Response {
 afterEach(() => {
   resetWorkCardsStoreForTests();
   resetLeaderDirectorySnapshotForTests();
+  resetWorkCardReplyAttemptsForTests();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -268,32 +281,60 @@ describe("leaderWorkCardsStore", () => {
     expect(getWorkCardsThreadSnapshot(envId, originId).connected).toBe(false);
   });
 
-  it("manages per-thread reply-quote and error state independently", () => {
-    setReplyQuote({
+  it("manages per-environment and per-thread reply-quote and error state with unique quoteInstanceId", () => {
+    const q1 = setReplyQuote({
+      environmentId: "local",
+      originThreadId: "thr-chief-a",
       taskId: "task-1",
       threadId: "thr-w1",
       title: "首页改版",
       assigneeName: "设计领航员",
-      originThreadId: "thr-chief-a",
     });
-    expect(getActiveReplyQuote("thr-chief-a")?.taskId).toBe("task-1");
-    expect(getActiveReplyQuote("thr-chief-b")).toBeNull();
+    expect(getActiveReplyQuote("local", "thr-chief-a")?.taskId).toBe("task-1");
+    expect(getActiveReplyQuote("remote", "thr-chief-a")).toBeNull();
+    expect(getActiveReplyQuote("local", "thr-chief-b")).toBeNull();
 
-    setReplyQuoteError("thr-chief-a", "需要先审批");
-    expect(getReplyQuoteError("thr-chief-a")).toBe("需要先审批");
+    setReplyQuoteError("local", "thr-chief-a", "需要先审批", {
+      quoteInstanceId: q1.quoteInstanceId,
+      taskId: "task-1",
+    });
+    expect(getReplyQuoteError("local", "thr-chief-a")).toBe("需要先审批");
 
-    setReplyQuote({
+    const q2 = setReplyQuote({
+      environmentId: "local",
+      originThreadId: "thr-chief-a",
       taskId: "task-2",
       threadId: "thr-w2",
       title: "检查构建",
       assigneeName: "总主管",
-      originThreadId: "thr-chief-a",
     });
-    expect(getActiveReplyQuote("thr-chief-a")?.taskId).toBe("task-2");
-    expect(getReplyQuoteError("thr-chief-a")).toBeNull();
+    expect(q2.quoteInstanceId).toBeGreaterThan(q1.quoteInstanceId);
+    expect(getActiveReplyQuote("local", "thr-chief-a")?.taskId).toBe("task-2");
+    expect(getReplyQuoteError("local", "thr-chief-a")).toBeNull();
 
-    clearReplyQuote("thr-chief-a");
-    expect(getActiveReplyQuote("thr-chief-a")).toBeNull();
+    expect(
+      clearReplyQuote("local", "thr-chief-a", {
+        quoteInstanceId: q1.quoteInstanceId,
+        taskId: "task-1",
+      }),
+    ).toBe(false);
+    expect(getActiveReplyQuote("local", "thr-chief-a")?.taskId).toBe("task-2");
+
+    expect(
+      setReplyQuoteError("local", "thr-chief-a", "旧错误", {
+        quoteInstanceId: q1.quoteInstanceId,
+        taskId: "task-1",
+      }),
+    ).toBe(false);
+    expect(getReplyQuoteError("local", "thr-chief-a")).toBeNull();
+
+    expect(
+      clearReplyQuote("local", "thr-chief-a", {
+        quoteInstanceId: q2.quoteInstanceId,
+        taskId: "task-2",
+      }),
+    ).toBe(true);
+    expect(getActiveReplyQuote("local", "thr-chief-a")).toBeNull();
   });
 
   it("executes continue, stop, and promote mutations with error code preservation and local updates", async () => {
@@ -520,9 +561,572 @@ describe("leaderWorkCardsStore", () => {
 
     const dispatched = await fetchDispatchedWorkThreads();
     expect(dispatched).toHaveLength(1);
+    expect(readLeaderDirectorySnapshot().workTasksLoaded).toBe(true);
     expect(isDispatchedWorkThread("thr-dispatched-1")).toBe(true);
     expect(getWorkThreadMeta("thr-dispatched-1")?.assigneeName).toBe("设计领航员");
     expect(getWorkThreadMeta("thr-dispatched-1")?.workspaceMode).toBe("read");
     expect(isDispatchedWorkThread("thr-legacy-1")).toBe(false);
+  });
+
+  it("prevents concurrent reply-quote overwrite, blocks in-flight double-send, and keeps deterministic clientRequestId semantics", async () => {
+    vi.stubGlobal("window", {
+      desktopBridge: { xtwork: true },
+      dispatchEvent: () => true,
+    });
+
+    const sent: Array<{ taskId: string; text: string; clientRequestId: string }> = [];
+    const resolvers: Array<{
+      resolve: (value: Response) => void;
+      reject: (reason?: unknown) => void;
+    }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const body = JSON.parse(String(init?.body)) as { text: string; clientRequestId: string };
+        const taskMatch = url.match(/\/tasks\/([^/]+)\/continue$/);
+        sent.push({
+          taskId: taskMatch?.[1] ?? "",
+          text: body.text,
+          clientRequestId: body.clientRequestId,
+        });
+        return new Promise<Response>((resolve, reject) => {
+          resolvers.push({ resolve, reject });
+        });
+      }),
+    );
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-chief-1",
+      taskId: "task-a",
+      threadId: "thr-work-a",
+      title: "任务 A",
+      assigneeName: "研发",
+    });
+
+    const sendA1 = interceptWorkCardReplyQuoteSend({
+      prompt: "one",
+      activeThreadId: "thr-chief-1",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    const doubleClickA = await interceptWorkCardReplyQuoteSend({
+      prompt: "one",
+      activeThreadId: "thr-chief-1",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    expect(doubleClickA).toEqual({ handled: true, clearComposer: false });
+    await vi.waitFor(() => {
+      expect(sent).toHaveLength(1);
+    });
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-chief-1",
+      taskId: "task-b",
+      threadId: "thr-work-b",
+      title: "任务 B",
+      assigneeName: "设计",
+    });
+
+    resolvers[0]!.resolve(
+      new Response(
+        JSON.stringify({
+          continuation: {
+            taskId: "task-a",
+            threadId: "thr-work-a",
+            runId: "run-1",
+            delivery: "started",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const resA1 = await sendA1;
+    expect(resA1).toEqual({ handled: true, clearComposer: true });
+    expect(getActiveReplyQuote("env-local", "thr-chief-1")?.taskId).toBe("task-b");
+    expect(getReplyQuoteError("env-local", "thr-chief-1")).toBeNull();
+
+    const sendB1 = interceptWorkCardReplyQuoteSend({
+      prompt: "fail-b",
+      activeThreadId: "thr-chief-1",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    await vi.waitFor(() => {
+      expect(sent).toHaveLength(2);
+    });
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-chief-1",
+      taskId: "task-c",
+      threadId: "thr-work-c",
+      title: "任务 C",
+      assigneeName: "测试",
+    });
+
+    resolvers[1]!.resolve(
+      new Response(JSON.stringify({ error: "服务器繁忙" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await sendB1;
+    expect(getActiveReplyQuote("env-local", "thr-chief-1")?.taskId).toBe("task-c");
+    expect(getReplyQuoteError("env-local", "thr-chief-1")).toBeNull();
+
+    let callMode: "fail" | "ok" = "fail";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const body = JSON.parse(String(init?.body)) as { text: string; clientRequestId: string };
+        const taskMatch = url.match(/\/tasks\/([^/]+)\/continue$/);
+        sent.push({
+          taskId: taskMatch?.[1] ?? "",
+          text: body.text,
+          clientRequestId: body.clientRequestId,
+        });
+        if (callMode === "fail") {
+          return new Response(JSON.stringify({ error: "暂不可用" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            continuation: {
+              taskId: taskMatch?.[1] ?? "",
+              threadId: "thr-work-c",
+              runId: "run-next",
+              delivery: "started",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
+    await interceptWorkCardReplyQuoteSend({
+      prompt: "one",
+      activeThreadId: "thr-chief-1",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    const failedOneId = sent[sent.length - 1]!.clientRequestId;
+
+    callMode = "ok";
+    await interceptWorkCardReplyQuoteSend({
+      prompt: "one",
+      activeThreadId: "thr-chief-1",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    const retryOneId = sent[sent.length - 1]!.clientRequestId;
+    expect(retryOneId).toBe(failedOneId);
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-chief-1",
+      taskId: "task-c",
+      threadId: "thr-work-c",
+      title: "任务 C",
+      assigneeName: "测试",
+    });
+    await interceptWorkCardReplyQuoteSend({
+      prompt: "two",
+      activeThreadId: "thr-chief-1",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    const twoId = sent[sent.length - 1]!.clientRequestId;
+    expect(twoId).not.toBe(failedOneId);
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-chief-1",
+      taskId: "task-c",
+      threadId: "thr-work-c",
+      title: "任务 C",
+      assigneeName: "测试",
+    });
+    await interceptWorkCardReplyQuoteSend({
+      prompt: "one",
+      activeThreadId: "thr-chief-1",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    const secondOneId = sent[sent.length - 1]!.clientRequestId;
+    expect(secondOneId).not.toBe(failedOneId);
+    expect(secondOneId).not.toBe(twoId);
+  });
+
+  it("blocks remote environment SSE, work-task mutations, reply-quote intercept, and sidebar collapsing", async () => {
+    vi.stubGlobal("window", {
+      desktopBridge: { xtwork: true },
+      dispatchEvent: () => true,
+    });
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const release = retainWorkCardsStream("env-remote", "thr-same", {
+      primaryEnvironmentId: "env-local",
+    });
+    await Promise.resolve();
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+    release();
+
+    await expect(
+      continueWorkTask({
+        originThreadId: "thr-same",
+        taskId: "task-1",
+        text: "hello",
+        clientRequestId: "crq-remote",
+        environmentId: "env-remote",
+        primaryEnvironmentId: "env-local",
+      }),
+    ).rejects.toSatisfy((err: unknown) => isLeaderApiError(err) && err.code === "NON_PRIMARY_ENVIRONMENT");
+
+    await expect(
+      stopWorkTask({
+        originThreadId: "thr-same",
+        taskId: "task-1",
+        environmentId: "env-remote",
+        primaryEnvironmentId: "env-local",
+      }),
+    ).rejects.toSatisfy((err: unknown) => isLeaderApiError(err) && err.code === "NON_PRIMARY_ENVIRONMENT");
+
+    await expect(
+      promoteWorkThread({
+        originThreadId: "thr-same",
+        taskId: "task-1",
+        environmentId: "env-remote",
+        primaryEnvironmentId: "env-local",
+      }),
+    ).rejects.toSatisfy((err: unknown) => isLeaderApiError(err) && err.code === "NON_PRIMARY_ENVIRONMENT");
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-same",
+      taskId: "task-1",
+      threadId: "thr-w1",
+      title: "本机任务",
+      assigneeName: "研发",
+    });
+    const remoteIntercept = await interceptWorkCardReplyQuoteSend({
+      prompt: "hello remote",
+      activeThreadId: "thr-same",
+      environmentId: "env-remote",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    expect(remoteIntercept).toEqual({ handled: false });
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    setWorkTasksLoaded(true);
+    expect(
+      canPromoteThreadToNavigator({
+        environmentId: "env-remote",
+        primaryEnvironmentId: "env-local",
+        threadId: "thr-normal",
+      }),
+    ).toBe(false);
+    expect(
+      canPromoteThreadToNavigator({
+        environmentId: "env-local",
+        primaryEnvironmentId: "env-local",
+        threadId: "thr-normal",
+      }),
+    ).toBe(true);
+
+    const workMap = new Map(
+      [1, 2, 3, 4, 5].map((idx) => [
+        `thr-d-${idx}`,
+        {
+          taskId: `wt-${idx}`,
+          threadId: `thr-d-${idx}`,
+          title: `任务 ${idx}`,
+          assigneeLeaderId: "leader-1",
+          assigneeName: "研发",
+          originLeaderId: "leader-chief",
+          originThreadId: "thr-chief",
+          projectId: "proj-1",
+          status: "in_progress" as const,
+          workspaceMode: "write" as const,
+          waitingReason: null,
+          outcomeKind: null,
+          revision: 1,
+        },
+      ]),
+    );
+    const remoteThreads = [1, 2, 3, 4, 5].map((idx) => ({
+      id: `thr-d-${idx}`,
+      projectId: "proj-1",
+      environmentId: "env-remote",
+    }));
+    const folderPart = partitionProjectDispatchedThreads(
+      remoteThreads,
+      workMap,
+      false,
+      null,
+      "env-local",
+    );
+    expect(folderPart.visibleThreads).toHaveLength(5);
+    expect(folderPart.showToggle).toBe(false);
+
+    const flatPlan = buildFlatDispatchedCollapsePlan(
+      remoteThreads,
+      workMap,
+      new Set(),
+      null,
+      "env-local",
+    );
+    expect(flatPlan.visibleThreads).toHaveLength(5);
+    expect(flatPlan.hiddenThreads).toHaveLength(0);
+  });
+
+  it("rejects HTTP 200 responses when body stream fails or JSON is truncated, preserving reply quote and draft", async () => {
+    vi.stubGlobal("window", {
+      desktopBridge: { xtwork: true },
+      dispatchEvent: () => true,
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        const brokenStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(new Error("connection reset mid-body"));
+          },
+        });
+        return new Response(brokenStream, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-chief-stream",
+      taskId: "task-stream",
+      threadId: "thr-w-stream",
+      title: "流中断测试",
+      assigneeName: "研发",
+    });
+
+    const streamFailResult = await interceptWorkCardReplyQuoteSend({
+      prompt: "不要丢草稿",
+      activeThreadId: "thr-chief-stream",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    expect(streamFailResult).toEqual({ handled: true, clearComposer: false });
+    expect(getActiveReplyQuote("env-local", "thr-chief-stream")?.taskId).toBe("task-stream");
+    expect(getReplyQuoteError("env-local", "thr-chief-stream")).toBeTruthy();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        return new Response('{"continuation":', {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    await expect(
+      continueWorkTask({
+        originThreadId: "thr-chief-stream",
+        taskId: "task-stream",
+        text: "truncated",
+        clientRequestId: "crq-trunc",
+        environmentId: "env-local",
+        primaryEnvironmentId: "env-local",
+      }),
+    ).rejects.toSatisfy((err: unknown) => isLeaderApiError(err) && err.code === "INVALID_RESPONSE_BODY");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 204 })),
+    );
+    await expect(leaderApiRequest("noop", { method: "DELETE" })).resolves.toBeUndefined();
+  });
+
+  it("does not leak duplicate SSE connections when released and immediately re-subscribed during reconnect backoff", async () => {
+    configureWorkCardsStoreForTests({ initialDelayMs: 180, maxDelayMs: 360, jitterMs: 0 });
+    const envId = "local";
+    const originId = "thr-chief-reconnect-race";
+
+    const signals: AbortSignal[] = [];
+    let fetchCount = 0;
+    let resolveFirstFetch!: () => void;
+    const firstFetchDone = new Promise<void>((resolve) => {
+      resolveFirstFetch = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        fetchCount += 1;
+        if (init?.signal) {
+          signals.push(init.signal);
+        }
+        if (fetchCount === 1) {
+          resolveFirstFetch();
+          return new Response(JSON.stringify({ error: "temporary unavailable" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify({ tasks: [] })}\n\n`),
+              );
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }),
+    );
+
+    const release1 = retainWorkCardsStream(envId, originId);
+    await firstFetchDone;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchCount).toBe(1);
+
+    release1();
+    const release2 = retainWorkCardsStream(envId, originId);
+
+    await vi.waitFor(() => {
+      expect(fetchCount).toBe(2);
+      expect(getWorkCardsThreadSnapshot(envId, originId).connected).toBe(true);
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    expect(fetchCount).toBe(2);
+    const activeBeforeFinalRelease = signals.filter((s, idx) => idx > 0 && !s.aborted);
+    expect(activeBeforeFinalRelease).toHaveLength(1);
+
+    release2();
+    expect(signals.slice(1).every((s) => s.aborted)).toBe(true);
+    expect(getWorkCardsThreadSnapshot(envId, originId).connected).toBe(false);
+  });
+
+  it("ignores stale directory poll entries after SSE remove tombstone", async () => {
+    upsertWorkThreadMeta({
+      taskId: "wt-stale-1",
+      threadId: "thr-stale-1",
+      title: "待移除工作线程",
+      assigneeLeaderId: "leader-design",
+      assigneeName: "设计领航员",
+      originLeaderId: "leader-chief",
+      originThreadId: "thr-chief-1",
+      projectId: "proj-1",
+      status: "in_progress",
+      workspaceMode: "write",
+      waitingReason: null,
+      outcomeKind: null,
+      revision: 4,
+    });
+    expect(isDispatchedWorkThread("thr-stale-1")).toBe(true);
+
+    removeWorkThreadMeta("thr-stale-1", { taskId: "wt-stale-1", revision: 5 });
+    expect(isDispatchedWorkThread("thr-stale-1")).toBe(false);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            tasks: [
+              {
+                id: "wt-stale-1",
+                leaderId: "leader-design",
+                leaderName: "设计领航员",
+                leaderAvatar: "",
+                todoItemId: null,
+                title: "待移除工作线程",
+                description: "",
+                projectId: "proj-1",
+                status: "in_progress",
+                tags: [],
+                blockedReason: null,
+                resultSummary: null,
+                handoffNote: null,
+                handoffFromLeaderId: null,
+                threadId: "thr-stale-1",
+                runId: "run-1",
+                attemptCount: 1,
+                maxAttempts: 5,
+                createdAt: 1,
+                updatedAt: 1,
+                startedAt: 1,
+                completedAt: null,
+                originLeaderId: "leader-chief",
+                originThreadId: "thr-chief-1",
+                workspaceMode: "write",
+                revision: 4,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+
+    await fetchDispatchedWorkThreads();
+    expect(isDispatchedWorkThread("thr-stale-1")).toBe(false);
+    expect(getWorkThreadMeta("thr-stale-1")).toBeNull();
+
+    upsertWorkThreadMeta({
+      taskId: "wt-stale-1",
+      threadId: "thr-stale-1",
+      title: "重新激活任务",
+      assigneeLeaderId: "leader-design",
+      assigneeName: "设计领航员",
+      originLeaderId: "leader-chief",
+      originThreadId: "thr-chief-1",
+      projectId: "proj-1",
+      status: "in_progress",
+      workspaceMode: "write",
+      waitingReason: null,
+      outcomeKind: null,
+      revision: 6,
+    });
+    expect(isDispatchedWorkThread("thr-stale-1")).toBe(true);
+    expect(getWorkThreadMeta("thr-stale-1")?.revision).toBe(6);
   });
 });

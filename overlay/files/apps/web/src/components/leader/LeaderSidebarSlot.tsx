@@ -298,6 +298,7 @@ export function LeaderSidebarSlot({
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const { primaryLeaderId } = useLeaderDirectory();
   const [leaders, setLeaders] = useState<readonly LeaderListItem[]>([]);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [openError, setOpenError] = useState("");
   const [openingId, setOpeningId] = useState<string | null>(null);
@@ -344,10 +345,11 @@ export function LeaderSidebarSlot({
   const threadShellById = useMemo(() => {
     const map = new Map<string, NavigatorThreadSignal>();
     for (const shell of threadShells) {
+      if (primaryEnvironmentId && shell.environmentId !== primaryEnvironmentId) continue;
       map.set(shell.id, extractPinnedThreadSignal(shell));
     }
     return map;
-  }, [threadShells]);
+  }, [threadShells, primaryEnvironmentId]);
 
   const usedShapeIds = useMemo(
     () => leaders.map((item) => parseNavigatorAvatar(item.leader.avatar, item.leader.id).shapeId),
@@ -402,6 +404,7 @@ export function LeaderSidebarSlot({
         const res = await leaderRequest<{ leaders?: LeaderListItem[] }>("leaders", undefined, controller.signal);
         if (!controller.signal.aborted && Array.isArray(res.leaders)) {
           setLeaders(res.leaders);
+          setHasLoaded(true);
           notifyPinnedIds(res.leaders);
           setLoadError("");
         }
@@ -459,7 +462,7 @@ export function LeaderSidebarSlot({
   }, [desktop, isEn, lang]);
 
   if (!desktop) return null;
-  if (leaders.length === 0 && !loadError && !creating) {
+  if (!hasLoaded && leaders.length === 0 && !loadError && !creating) {
     return (
       <>
         <PromoteToNavigatorDialog />
@@ -642,18 +645,44 @@ export function LeaderSidebarSlot({
     let createdThreadId: string | undefined;
     try {
       if (creatingFirstPrimary) {
+        const submittedAvatar = newAvatar.trim();
+        const submittedRole = newRole.trim();
+        const submittedDefaultProjectId = newDefaultProjectId ? newDefaultProjectId : null;
         const created = await leaderApiRequest<CreatePrimaryLeaderResponse>("leaders/primary", {
           method: "POST",
           body: {
             clientRequestId: createClientRequestIdRef.current,
             name: trimmed,
-            ...(newAvatar.trim() ? { avatar: newAvatar.trim() } : {}),
-            ...(newRole.trim() ? { role: newRole.trim() } : {}),
-            defaultProjectId: newDefaultProjectId ? newDefaultProjectId : null,
+            ...(submittedAvatar ? { avatar: submittedAvatar } : {}),
+            ...(submittedRole ? { role: submittedRole } : {}),
+            defaultProjectId: submittedDefaultProjectId,
           },
         });
-        createdId = created.primaryLeaderId || created.leader?.id;
+        const returnedLeader = created.leader;
+        createdId = created.primaryLeaderId || returnedLeader?.id;
         createdThreadId = created.threadId;
+        if (returnedLeader && createdId) {
+          const patchBody: Record<string, unknown> = {};
+          if (returnedLeader.name !== trimmed) patchBody.name = trimmed;
+          if (submittedAvatar && returnedLeader.avatar !== submittedAvatar) {
+            patchBody.avatar = submittedAvatar;
+          }
+          if (submittedRole && returnedLeader.role !== submittedRole) {
+            patchBody.role = submittedRole;
+          }
+          if ((returnedLeader.defaultProjectId ?? null) !== submittedDefaultProjectId) {
+            patchBody.defaultProjectId = submittedDefaultProjectId;
+          }
+          if (Object.keys(patchBody).length > 0) {
+            await leaderApiRequest<{ readonly leader?: LeaderProfile }>(
+              `leaders/${encodeURIComponent(createdId)}`,
+              {
+                method: "PATCH",
+                body: patchBody,
+              },
+            );
+          }
+        }
         if (createdId) {
           setPrimaryLeaderState({
             primaryLeaderId: createdId,
@@ -989,6 +1018,18 @@ export function LeaderSidebarSlot({
               </button>
             </div>
           </form>
+        ) : null}
+
+        {hasLoaded && sortedLeaders.length === 0 && !creating && !loadError ? (
+          <button
+            type="button"
+            data-testid="leader-create-chief-empty"
+            onClick={openCreateForm}
+            className="xtwork-press flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-sidebar-border/80 bg-background/60 px-2.5 py-2 text-xs font-medium text-sidebar-foreground/85 transition-colors hover:border-primary/50 hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+          >
+            <CrownIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+            <span>{isEn ? "Create Chief Navigator" : "创建总主管"}</span>
+          </button>
         ) : null}
 
         <div className="flex max-h-[36vh] flex-col gap-1 overflow-y-auto">

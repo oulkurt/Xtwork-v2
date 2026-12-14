@@ -1,7 +1,11 @@
 import { createContext, use, useCallback, useEffect, useMemo, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { ThreadId, type EnvironmentId } from "@t3tools/contracts";
-import { ensureLeaderDirectoryLoaded } from "./leaderDirectoryStore";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import {
+  ensureLeaderDirectoryLoaded,
+  isPrimaryDesktopEnvironment,
+} from "./leaderDirectoryStore";
 import { clearReplyQuote, retainWorkCardsStream } from "./leaderWorkCardsStore";
 
 export interface LeaderWorkCardsContextValue {
@@ -31,24 +35,30 @@ export function LeaderWorkCardsProvider({
   onFocusComposer,
   children,
 }: LeaderWorkCardsProviderProps) {
-  const desktop = typeof window !== "undefined" && Boolean(window.desktopBridge);
-  const active = desktop && enabled && threadId.length > 0;
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
+  const active = isPrimaryDesktop && enabled && threadId.length > 0;
   const navigate = useNavigate();
 
   useEffect(() => {
     if (!active) return;
     ensureLeaderDirectoryLoaded();
-    const release = retainWorkCardsStream(environmentId, threadId);
+    const release = retainWorkCardsStream(environmentId, threadId, {
+      primaryEnvironmentId,
+    });
     return () => {
       release();
-      clearReplyQuote(threadId);
+      clearReplyQuote(environmentId, threadId);
     };
-  }, [active, environmentId, threadId]);
+  }, [active, environmentId, primaryEnvironmentId, threadId]);
 
   useEffect(() => {
-    if (!threadId || !onFocusComposer) return;
+    if (!active || !threadId || !onFocusComposer) return;
     const onFocusEvent = (event: Event) => {
-      const detail = (event as CustomEvent<{ threadId?: string }>).detail;
+      const detail = (
+        event as CustomEvent<{ threadId?: string; environmentId?: string }>
+      ).detail;
+      if (detail?.environmentId && detail.environmentId !== environmentId) return;
       if (detail?.threadId && detail.threadId !== threadId) return;
       onFocusComposer();
     };
@@ -56,7 +66,7 @@ export function LeaderWorkCardsProvider({
     return () => {
       window.removeEventListener("xtwork:focus-composer", onFocusEvent);
     };
-  }, [threadId, onFocusComposer]);
+  }, [active, environmentId, threadId, onFocusComposer]);
 
   const openThread = useCallback(
     (targetThreadId: string) => {

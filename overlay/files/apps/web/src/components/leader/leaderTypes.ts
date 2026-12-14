@@ -580,8 +580,19 @@ export async function leaderApiRequest<T>(
     ...(options.signal ? { signal: options.signal } : {}),
     ...(hasBody ? { body: JSON.stringify(options.body) } : {}),
   });
-  const value = (await res.json().catch(() => null)) as Record<string, unknown> | null;
   if (!res.ok) {
+    const rawErrorText = await res.text().catch(() => "");
+    let value: Record<string, unknown> | null = null;
+    if (rawErrorText.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(rawErrorText) as unknown;
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          value = parsed as Record<string, unknown>;
+        }
+      } catch {
+        value = null;
+      }
+    }
     const message =
       value && typeof value.error === "string" && value.error.trim().length > 0
         ? value.error
@@ -592,7 +603,21 @@ export async function leaderApiRequest<T>(
         : undefined;
     throw createLeaderApiError(message, res.status, code);
   }
-  return (value ?? {}) as T;
+  if (res.status === 204 || res.status === 205) {
+    return undefined as T;
+  }
+  const rawText = await res.text();
+  if (rawText.trim().length === 0) {
+    if (res.headers.get("content-length") === "0") {
+      return {} as T;
+    }
+    throw createLeaderApiError("服务返回了空响应，请重试。", res.status, "INVALID_RESPONSE_BODY");
+  }
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw createLeaderApiError("服务响应解析失败，请重试。", res.status, "INVALID_RESPONSE_BODY");
+  }
 }
 
 export async function leaderRequest<T>(
