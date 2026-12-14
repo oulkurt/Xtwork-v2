@@ -1751,4 +1751,103 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects dispatchGroup inside the insert transaction when a specialist Navigator is archived right after pre-check", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-archive-dispatch-race-"));
+    try {
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const leaders = yield* makeLeaderStore();
+            const chief = yield* leaders.createPrimaryLeader({
+              clientRequestId: "chief-race-1",
+              name: "小瞳",
+            });
+            const specialist = yield* leaders.createLeader({
+              name: "将被归档的专家",
+              role: "后端",
+            });
+            yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: "thr-chief-race" });
+            const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+            let archivedAfterPrecheck = false;
+            const racingLeaders: typeof leaders = {
+              ...leaders,
+              getLeader: (id) =>
+                Effect.gen(function* () {
+                  const found = yield* leaders.getLeader(id);
+                  if (id === specialist.id && !archivedAfterPrecheck) {
+                    archivedAfterPrecheck = true;
+                    yield* leaders.archiveLeader(specialist.id);
+                  }
+                  return found;
+                }),
+            };
+
+            const workThreads = yield* makeLeaderWorkThreads({
+              leaders: racingLeaders,
+              taskQueue,
+              orchestrator: {
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    runs: [
+                      {
+                        id: "run-chief-race",
+                        status: "running",
+                        userMessageId: "msg-user-race",
+                      },
+                    ],
+                    messages: [],
+                  }),
+              } as never,
+              projectService: {
+                snapshot: Effect.succeed({
+                  projects: [
+                    {
+                      id: "proj-race",
+                      title: "RaceRepo",
+                      workspaceRoot: dir,
+                      deletedAt: null,
+                    },
+                  ],
+                }),
+              } as never,
+              threadLaunch: {
+                launch: () => Effect.die("should not launch archived assignee"),
+              } as never,
+            });
+
+            const outcome = yield* workThreads
+              .dispatchGroup({
+                origin: {
+                  leaderId: chief.leader.id,
+                  threadId: "thr-chief-race",
+                  runId: "run-chief-race",
+                  providerSessionId: "ps-chief-race",
+                },
+                clientRequestId: "req-archive-race-1",
+                items: [
+                  {
+                    title: "竞态派单任务",
+                    description: "验证插入事务内二次校验执行者状态",
+                    projectId: "proj-race",
+                    assigneeLeaderId: specialist.id,
+                  },
+                ],
+              })
+              .pipe(Effect.result);
+
+            expect(outcome._tag).toBe("Failure");
+            if (outcome._tag === "Failure") {
+              expect(outcome.failure.code).toBe("ASSIGNEE_NOT_FOUND");
+            }
+            expect(yield* taskQueue.listTasks({ limit: 50 })).toEqual([]);
+          }).pipe(Effect.provide(dbLayer)),
+        ),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

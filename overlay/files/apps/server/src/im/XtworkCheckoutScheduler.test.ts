@@ -1194,4 +1194,160 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
       ),
     );
   });
+
+  it("blocks required coordinator recovery when unregistered or when LeaderStore init fails, and refuses admitting unresolved realpath or pre-run cancelled tasks", async () => {
+    const tmpRoot = nodeFs.mkdtempSync(nodePath.join(tmpdir(), "xtwork-r2-sched-"));
+    try {
+      const missingTarget = nodePath.join(tmpRoot, "missing-checkout");
+      expect(resolveCheckoutKeyForPath(missingTarget)).toBeNull();
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            setRegisteredCoordinatorRecovery(undefined);
+            const missingRecovery = yield* recoverRegisteredCoordinator({ required: true }).pipe(
+              Effect.result,
+            );
+            expect(missingRecovery._tag).toBe("Failure");
+            if (missingRecovery._tag === "Failure") {
+              expect(missingRecovery.failure.code).toBe("COORDINATOR_RECOVERY_UNREGISTERED");
+            }
+
+            const failingSql = Object.assign(
+              () => Effect.fail(new Error("simulated leader store sql init failure")),
+              {
+                withTransaction: () => Effect.fail(new Error("simulated leader store sql init failure")),
+              },
+            );
+            const failingSqlLayer = Layer.succeed(SqlClient.SqlClient, failingSql as never);
+            const brokenImLayer = xtworkImLayer.pipe(
+              Layer.provide(failingSqlLayer),
+              Layer.provide(
+                Layer.succeed(ServerSettingsService, {
+                  getSettings: Effect.succeed({}),
+                } as never),
+              ),
+            );
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                yield* XtworkIm;
+                const brokenRecovery = yield* recoverRegisteredCoordinator({ required: true }).pipe(
+                  Effect.result,
+                );
+                expect(brokenRecovery._tag).toBe("Failure");
+              }).pipe(Effect.provide(brokenImLayer)),
+            );
+
+            const sql = yield* SqlClient.SqlClient;
+            const leaders = yield* makeLeaderStore();
+            yield* leaders.ensureDefaultLeader();
+            const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+            const projectRoot = nodePath.join(tmpRoot, "delayed-repo");
+            const aliasLink = nodePath.join(tmpRoot, "delayed-alias");
+            nodeFs.symlinkSync(projectRoot, aliasLink);
+            const threadPaths = new Map<string, string>([
+              ["thr-unresolved-a", projectRoot],
+              ["thr-unresolved-b", aliasLink],
+              ["thr-cancel-race", projectRoot],
+            ]);
+            const interruptedRuns: string[] = [];
+            const scheduler = yield* makeCheckoutScheduler({
+              leaders,
+              taskQueue,
+              orchestrator: {
+                dispatch: (cmd: { readonly type: string; readonly runId?: string }) =>
+                  Effect.sync(() => {
+                    if (cmd.type === "run.interrupt" && cmd.runId) {
+                      interruptedRuns.push(cmd.runId);
+                    }
+                    return {};
+                  }),
+                getThreadShell: (threadId: ThreadId) =>
+                  Effect.succeed({
+                    id: threadId,
+                    projectId: "proj-delayed",
+                    worktreePath: threadPaths.get(String(threadId)) ?? null,
+                  }),
+              } as never,
+              inspectRunState: () =>
+                Effect.succeed({ runTerminal: false, hasRunningProviderTurn: true }),
+            });
+
+            const now = yield* Clock.currentTimeMillis;
+            yield* createWorkTaskSql(sql, {
+              id: "task-unres-a",
+              leaderId: "leader-default",
+              threadId: "thr-unresolved-a",
+              originThreadId: "thr-chief",
+              projectId: "proj-delayed",
+              workspaceMode: "write",
+              now,
+            });
+            yield* createWorkTaskSql(sql, {
+              id: "task-unres-b",
+              leaderId: "leader-default",
+              threadId: "thr-unresolved-b",
+              originThreadId: "thr-chief",
+              projectId: "proj-delayed",
+              workspaceMode: "write",
+              now: now + 1,
+            });
+
+            const leaseA = yield* scheduler.enqueueRunLease({
+              threadId: "thr-unresolved-a",
+              runId: "run-unres-a",
+            });
+            const leaseB = yield* scheduler.enqueueRunLease({
+              threadId: "thr-unresolved-b",
+              runId: "run-unres-b",
+            });
+            expect(leaseA?.state).toBe("waiting");
+            expect(leaseB?.state).toBe("waiting");
+            expect((yield* taskQueue.getTask("task-unres-a"))?.waitingReason).toBe("preparing");
+            expect((yield* taskQueue.getTask("task-unres-b"))?.waitingReason).toBe("preparing");
+
+            nodeFs.mkdirSync(projectRoot, { recursive: true });
+            const admitted = yield* scheduler.schedule();
+            expect(admitted).toBe(1);
+            const afterA = yield* scheduler.getLease("thr-unresolved-a", "run-unres-a");
+            const afterB = yield* scheduler.getLease("thr-unresolved-b", "run-unres-b");
+            expect(afterA?.state).toBe("held");
+            expect(afterB?.state).toBe("waiting");
+            expect(afterA?.checkoutKey).toBe(afterB?.checkoutKey);
+            expect((yield* taskQueue.getTask("task-unres-b"))?.waitingReason).toBe("checkout_busy");
+
+            yield* createWorkTaskSql(sql, {
+              id: "task-cancel-race",
+              leaderId: "leader-default",
+              threadId: "thr-cancel-race",
+              originThreadId: "thr-chief",
+              projectId: "proj-delayed",
+              workspaceMode: "read",
+              now: now + 2,
+            });
+            const stopBeforeRun = yield* scheduler.stopTask("task-cancel-race", "user");
+            expect(stopBeforeRun.released).toBe(true);
+            expect((yield* taskQueue.getTask("task-cancel-race"))?.status).toBe("cancelled");
+
+            const lateLease = yield* scheduler.enqueueRunLease({
+              threadId: "thr-cancel-race",
+              runId: "run-late-start",
+            });
+            expect(lateLease?.state).toBe("waiting");
+            expect(lateLease?.stopReason).toBe("user");
+            const admittedLate = yield* scheduler.schedule();
+            expect(admittedLate).toBe(0);
+            expect((yield* scheduler.getLease("thr-cancel-race", "run-late-start"))?.state).toBe("waiting");
+            const lateTask = yield* taskQueue.getTask("task-cancel-race");
+            expect(lateTask?.status).toBe("cancelled");
+            expect(lateTask?.outcomeKind).toBe("stopped");
+            expect(interruptedRuns).toContain("run-late-start");
+          }).pipe(Effect.provide(sqliteMemoryLayer)),
+        ),
+      );
+    } finally {
+      nodeFs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

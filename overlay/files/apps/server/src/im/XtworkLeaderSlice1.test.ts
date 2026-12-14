@@ -12,7 +12,7 @@ import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -2237,5 +2237,96 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         }
       }).pipe(Effect.provide(sqlLayer)),
     );
+  });
+
+  it("never overwrites the primary leader ROLE.md when two concurrent POST /leaders race on an empty DB", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-concurrent-role-"));
+    try {
+      const memory = new XtworkImMemory(dir);
+      const sqlLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const fakeHost = {
+            available: true,
+            request: async (method: string) => {
+              if (method === "connections.list") return { connections: [] };
+              if (method === "paused.list") return { items: [], heldCount: 0 };
+              return { ok: true };
+            },
+          };
+          const imServiceLayer = Layer.succeed(XtworkIm, {
+            host: fakeHost as never,
+            memory,
+            approvals: new ImApprovals(),
+            leaders,
+            markReplySucceeded: () => {},
+            hasReplySucceeded: () => false,
+            eventsSince: () => [],
+          });
+          const authLayer = Layer.succeed(EnvironmentAuth, {
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: "s-role-race",
+                subject: "desktop-bootstrap",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              }),
+          } as never);
+          const appLayer = Layer.mergeAll(
+            xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+            authLayer,
+          ).pipe(
+            Layer.provide(HttpPlatform.layer),
+            Layer.provide(Etag.layerWeak),
+            Layer.provide(NodeServices.layer),
+          );
+          const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+          try {
+            const postLeader = (name: string, role: string) =>
+              Effect.promise(async () => {
+                const res = await handler(
+                  new Request("http://localhost/api/xtwork/im/leaders", {
+                    method: "POST",
+                    headers: {
+                      authorization: "Bearer desktop-token",
+                      "content-type": "application/json",
+                    },
+                    body: JSON.stringify({ name, role }),
+                  }),
+                );
+                return { status: res.status, json: (await res.json()) as { leader: { id: string; role: string } } };
+              });
+
+            const results = yield* Effect.all(
+              [
+                postLeader("甲主管", "甲的专属职责"),
+                postLeader("乙成员", "乙的专属职责"),
+              ],
+              { concurrency: "unbounded" },
+            );
+            expect(results.every((r) => r.status === 200)).toBe(true);
+            const primaryRes = results.find((r) => r.json.leader.id === DEFAULT_LEADER_ID)!;
+            const secondRes = results.find((r) => r.json.leader.id !== DEFAULT_LEADER_ID)!;
+            expect(primaryRes).toBeDefined();
+            expect(secondRes).toBeDefined();
+
+            const primaryRoleFile = yield* Effect.promise(() =>
+              memory.read("role", undefined, primaryRes.json.leader.id),
+            );
+            const secondRoleFile = yield* Effect.promise(() =>
+              memory.read("role", undefined, secondRes.json.leader.id),
+            );
+            expect(primaryRoleFile.trim()).toBe(primaryRes.json.leader.role);
+            expect(secondRoleFile.trim()).toBe(secondRes.json.leader.role);
+            expect(primaryRoleFile.trim()).not.toBe(secondRoleFile.trim());
+          } finally {
+            yield* Effect.promise(() => dispose());
+          }
+        }).pipe(Effect.provide(sqlLayer)),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

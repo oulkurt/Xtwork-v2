@@ -150,10 +150,23 @@ export function setRegisteredCoordinatorRecovery(
   activeCoordinatorRecovery = recovery;
 }
 
-export function recoverRegisteredCoordinator(): Effect.Effect<void, ImError> {
-  return Effect.suspend(() =>
-    activeCoordinatorRecovery ? activeCoordinatorRecovery() : Effect.void,
-  );
+export function recoverRegisteredCoordinator(options?: {
+  readonly required?: boolean;
+}): Effect.Effect<void, ImError> {
+  return Effect.suspend(() => {
+    if (activeCoordinatorRecovery) {
+      return activeCoordinatorRecovery();
+    }
+    if (options?.required === true) {
+      return Effect.fail(
+        new ImError({
+          message: "工作线程调度协调器未注册，已阻止启动后台执行器。",
+          code: "COORDINATOR_RECOVERY_UNREGISTERED",
+        }),
+      );
+    }
+    return Effect.void;
+  });
 }
 
 export function verifyXtworkWorkThreadTurnStart(input: {
@@ -823,7 +836,8 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     Effect.orElseSucceed(() => undefined),
   );
   const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
-  const leaders = yield* makeLeaderStore().pipe(Effect.orElseSucceed(() => undefined));
+  const leadersResult = yield* makeLeaderStore().pipe(Effect.result);
+  const leaders = leadersResult._tag === "Success" ? leadersResult.success : undefined;
   const options = yield* Effect.try({ try: bridgeOptions, catch: imError }).pipe(Effect.orElseSucceed(() => undefined));
   const memory = options ? new XtworkImMemory(options.companionDir) : undefined;
   if (memory) {
@@ -867,7 +881,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     : undefined;
 
   let activeCheckoutScheduler: CheckoutScheduler | undefined;
-  const taskQueue = leaders
+  const taskQueueResult = leaders
     ? yield* makeLeaderTaskQueue({
         leaders,
         ...(orchestrator ? { orchestrator } : {}),
@@ -895,8 +909,9 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             Effect.ignore,
           );
         },
-      }).pipe(Effect.orElseSucceed(() => undefined))
+      }).pipe(Effect.result)
     : undefined;
+  const taskQueue = taskQueueResult?._tag === "Success" ? taskQueueResult.success : undefined;
 
   const checkoutSchedulerResult =
     leaders && taskQueue
@@ -930,8 +945,19 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           yield* checkoutScheduler.shutdown();
         }),
     );
-  } else if (checkoutSchedulerResult?._tag === "Failure") {
-    const failedRecovery = () => Effect.fail(imError(checkoutSchedulerResult.failure));
+  } else {
+    const initError =
+      leadersResult._tag === "Failure"
+        ? imError(leadersResult.failure)
+        : taskQueueResult?._tag === "Failure"
+          ? imError(taskQueueResult.failure)
+          : checkoutSchedulerResult?._tag === "Failure"
+            ? imError(checkoutSchedulerResult.failure)
+            : new ImError({
+                message: "工作线程调度协调器未能初始化。",
+                code: "COORDINATOR_INIT_FAILED",
+              });
+    const failedRecovery = () => Effect.fail(initError);
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         setRegisteredCoordinatorRecovery(failedRecovery);
@@ -2149,15 +2175,6 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           typeof params.clientRequestId === "string" && params.clientRequestId.trim().length > 0
             ? params.clientRequestId.trim()
             : `leaders-post:${randomUUID()}`;
-        const existingDefault = yield* service.leaders.getLeader(DEFAULT_LEADER_ID);
-        if (service.memory && roleText && !existingDefault) {
-          const writeRole = yield* tryWork(() =>
-            service.memory!.write("role", roleText, undefined, DEFAULT_LEADER_ID),
-          ).pipe(Effect.result);
-          if (writeRole._tag === "Failure") {
-            return failure(writeRole.failure.message, 400);
-          }
-        }
         const primaryCreated = yield* service.leaders
           .createPrimaryLeader({
             clientRequestId: primaryRequestId,
@@ -2171,9 +2188,10 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
         if (primaryCreated._tag === "Success") {
           if (
+            primaryCreated.success.created &&
             service.memory &&
-            roleText &&
-            primaryCreated.success.leader.id !== DEFAULT_LEADER_ID
+            roleText !== undefined &&
+            roleText.length > 0
           ) {
             yield* tryWork(() =>
               service.memory!.write("role", roleText, undefined, primaryCreated.success.leader.id),

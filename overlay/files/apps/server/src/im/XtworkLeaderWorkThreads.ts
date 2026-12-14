@@ -600,6 +600,30 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             }
 
             const toInsert = resolvedItems!;
+            const distinctLeaderIds = new Set<string>([primary.id]);
+            for (const item of toInsert) {
+              distinctLeaderIds.add(item.assigneeLeaderId);
+            }
+            for (const leaderId of distinctLeaderIds) {
+              const [leaderRow] = yield* sql<{ readonly id: string; readonly status: string }>`
+                SELECT id, status
+                FROM xtwork_leaders
+                WHERE id = ${leaderId}
+                LIMIT 1
+              `;
+              if (!leaderRow || leaderRow.status === "archived") {
+                return yield* new ImError({
+                  message:
+                    leaderId === primary.id
+                      ? "当前总主管不存在或已归档。"
+                      : "指定的执行领航员不存在或已归档。",
+                  code:
+                    leaderId === primary.id
+                      ? "PRIMARY_LEADER_UNAVAILABLE"
+                      : "ASSIGNEE_NOT_FOUND",
+                });
+              }
+            }
             const now = yield* Clock.currentTimeMillis;
             const created: LeaderTaskRecord[] = [];
             for (let idx = 0; idx < toInsert.length; idx += 1) {
