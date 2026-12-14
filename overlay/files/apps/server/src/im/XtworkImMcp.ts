@@ -168,6 +168,7 @@ export type NavigatorTaskToolName = keyof typeof navigatorTaskSchemas;
 export type NavigatorMcpCallerRole =
   | "primary_navigator"
   | "work_thread"
+  | "read_only_work_thread"
   | "specialist_navigator"
   | "legacy_task_thread"
   | "ordinary"
@@ -270,6 +271,9 @@ function roleAllowsTool(role: NavigatorMcpCallerRole, tool: string, listing: boo
       return false;
     }
     return true;
+  }
+  if (role === "read_only_work_thread") {
+    return tool === "navigator__task_update" || tool === "navigator__task_status";
   }
   if (role === "work_thread") {
     if (WORK_THREAD_FORBIDDEN_TOOLS.has(tool)) {
@@ -729,6 +733,9 @@ export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
       return yield* imError("该工具仅可在领航员对话中使用。");
     }
     const boundTask = service.taskQueue?.getTaskBindingByThreadSync(threadId);
+    if (boundTask?.isWorkThread && boundTask.workspaceMode === "read") {
+      return yield* imError("只读模式工作线程不可调用领航员记忆工具。");
+    }
     const leader = boundTask
       ? service.leaders.getLeaderSync(boundTask.leaderId) ??
         (yield* service.leaders.getLeader(boundTask.leaderId))

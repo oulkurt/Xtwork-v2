@@ -12,6 +12,7 @@ import * as Semaphore from "effect/Semaphore";
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { randomUUID } from "node:crypto";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
+import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
@@ -21,6 +22,10 @@ import { XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import { forkParked } from "../serverActivation.ts";
 import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
 import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
+import {
+  makeCheckoutScheduler,
+  type CheckoutScheduler,
+} from "./XtworkCheckoutScheduler.ts";
 import { bridgeOptions, type BridgePayload, isRecord, XtworkImBridgeHost } from "./XtworkImBridgeHost.ts";
 import { activeStatuses, decodeInbound, isTerminal, makeDispatcher, type ImDispatcher } from "./XtworkImDispatch.ts";
 import { MAX_COMPANION_FILE_BYTES, XtworkImMemory, memoryScope } from "./XtworkImMemory.ts";
@@ -65,8 +70,11 @@ import {
 } from "./XtworkLeaderTaskQueue.ts";
 import {
   makeLeaderWorkThreads,
+  scopeAllowsNoProject,
+  scopeAllowsProject,
   type LeaderWorkThreads,
 } from "./XtworkLeaderWorkThreads.ts";
+import type { WorkspaceMode } from "./XtworkLeaderTaskQueue.ts";
 import type { NavigatorMcpCallerRole } from "./XtworkImMcp.ts";
 import {
   makeScheduledTaskGuard,
@@ -78,6 +86,14 @@ import {
   makeLeaderInstructionService,
   type LeaderInstructionService,
 } from "./XtworkLeaderInstructions.ts";
+
+export const READ_ONLY_WORK_THREAD_POLICY_DIGEST = "xtwork:work-thread:read";
+
+export interface XtworkWorkThreadStartCheck {
+  readonly allowed: boolean;
+  readonly reason?: string;
+  readonly workspaceMode?: WorkspaceMode;
+}
 
 export interface XtworkMcpCallerSnapshot {
   readonly thread?: {
@@ -94,6 +110,12 @@ export interface XtworkPolicyHook {
   readonly isLeaderPinnedThread?: (threadId: string | undefined) => boolean;
   readonly resolveNavigatorCallerRole?: (invocation: XtworkMcpCallerSnapshot | undefined) => NavigatorMcpCallerRole;
   readonly resolveNavigatorTurnContext?: (threadId: string) => Effect.Effect<string>;
+  readonly verifyWorkThreadTurnStart?: (input: {
+    readonly threadId: string;
+    readonly projectId: string;
+    readonly providerInstanceId: string;
+    readonly providerDriver?: string;
+  }) => Effect.Effect<XtworkWorkThreadStartCheck>;
   readonly resolveProviderPolicy: (
     threadId: string,
     runId?: string | null,
@@ -115,9 +137,41 @@ export interface XtworkPolicyHook {
 }
 
 let activePolicyHook: XtworkPolicyHook | undefined;
+let activeCoordinatorRecovery: (() => Effect.Effect<void>) | undefined;
 
 export function setActiveXtworkPolicyHook(hook: XtworkPolicyHook | undefined): void {
   activePolicyHook = hook;
+}
+
+export function setRegisteredCoordinatorRecovery(
+  recovery: (() => Effect.Effect<void>) | undefined,
+): void {
+  activeCoordinatorRecovery = recovery;
+}
+
+export function recoverRegisteredCoordinator(): Effect.Effect<void> {
+  if (!activeCoordinatorRecovery) return Effect.void;
+  return activeCoordinatorRecovery().pipe(Effect.ignore);
+}
+
+export function verifyXtworkWorkThreadTurnStart(input: {
+  readonly threadId: string;
+  readonly projectId: string;
+  readonly providerInstanceId: string;
+  readonly providerDriver?: string;
+}): Effect.Effect<XtworkWorkThreadStartCheck> {
+  if (!input.threadId || isProtectedXtworkThread(input.threadId)) {
+    return Effect.succeed({ allowed: true });
+  }
+  if (activePolicyHook?.verifyWorkThreadTurnStart) {
+    return activePolicyHook.verifyWorkThreadTurnStart(input).pipe(
+      Effect.orElseSucceed(() => ({
+        allowed: false,
+        reason: "无法验证工作线程的执行权限，已拒绝本次启动。",
+      })),
+    );
+  }
+  return Effect.succeed({ allowed: true });
 }
 
 export function isProtectedXtworkThread(threadId: string | undefined): boolean {
@@ -207,6 +261,7 @@ interface ImService {
   readonly mentions?: LeaderMentionService;
   readonly taskQueue?: LeaderTaskQueue;
   readonly workThreads?: LeaderWorkThreads;
+  readonly checkoutScheduler?: CheckoutScheduler;
   readonly scheduledTaskGuard?: ScheduledTaskGuardStore;
   readonly leaderInstructions?: LeaderInstructionService;
   readonly dispatch?: ImDispatcher;
@@ -751,7 +806,13 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   const repliedTurns = new Set<string>();
   const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
   const orchestrator = Option.getOrUndefined(yield* Effect.serviceOption(OrchestratorV2));
+  const effectOutbox = Option.getOrUndefined(yield* Effect.serviceOption(EffectOutboxV2));
   const threadLaunch = Option.getOrUndefined(yield* Effect.serviceOption(ThreadLaunchService));
+  const threadManagement = yield* Effect.promise(() => import("../orchestration-v2/ThreadManagementService.ts")).pipe(
+    Effect.flatMap((mod) => Effect.serviceOption(mod.ThreadManagementService)),
+    Effect.map(Option.getOrUndefined),
+    Effect.orElseSucceed(() => undefined),
+  );
   const projects = Option.getOrUndefined(yield* Effect.serviceOption(ManagedProjectFolders));
   const projectService = Option.getOrUndefined(yield* Effect.serviceOption(ProjectService));
   const scratchPromotion = yield* Effect.promise(() => import("../project/ScratchThreadPromotion.ts")).pipe(
@@ -822,6 +883,37 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
       }).pipe(Effect.orElseSucceed(() => undefined))
     : undefined;
 
+  const checkoutScheduler =
+    leaders && taskQueue
+      ? yield* makeCheckoutScheduler({
+          leaders,
+          taskQueue,
+          ...(orchestrator ? { orchestrator } : {}),
+          ...(projection ? { projection } : {}),
+          ...(effectOutbox ? { effectOutbox } : {}),
+          ...(projects ? { managedProjects: projects } : {}),
+          ...(projectService ? { projectService } : {}),
+          ...(threadManagement ? { threadManagement } : {}),
+        }).pipe(Effect.orElseSucceed(() => undefined))
+      : undefined;
+
+  if (checkoutScheduler) {
+    const recoveryFn = () => checkoutScheduler.recoverOnStartup().pipe(Effect.ignore);
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        setRegisteredCoordinatorRecovery(recoveryFn);
+        return recoveryFn;
+      }),
+      (registered) =>
+        Effect.gen(function* () {
+          if (activeCoordinatorRecovery === registered) {
+            setRegisteredCoordinatorRecovery(undefined);
+          }
+          yield* checkoutScheduler.shutdown();
+        }),
+    );
+  }
+
   const workThreads =
     leaders && taskQueue
       ? yield* makeLeaderWorkThreads({
@@ -832,6 +924,16 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           ...(projects ? { projects } : {}),
           ...(projectService ? { projectService } : {}),
           ...(scratchPromotion ? { scratchPromotion } : {}),
+          ...(checkoutScheduler
+            ? {
+                onWorkThreadDispatched: ({ threadId, runId }) =>
+                  runId
+                    ? checkoutScheduler
+                        .enqueueRunLease({ threadId, runId })
+                        .pipe(Effect.asVoid, Effect.ignore)
+                    : Effect.void,
+              }
+            : {}),
         }).pipe(Effect.orElseSucceed(() => undefined))
       : undefined;
 
@@ -874,7 +976,10 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         if (boundTask) {
           const owner = leaders.getLeaderSync(boundTask.leaderId);
           if (!owner || owner.status === "archived") return "ordinary";
-          return boundTask.isWorkThread ? "work_thread" : "legacy_task_thread";
+          if (boundTask.isWorkThread) {
+            return boundTask.workspaceMode === "read" ? "read_only_work_thread" : "work_thread";
+          }
+          return "legacy_task_thread";
         }
         const pinned = leaders.getLeaderByPinnedThreadSync(threadId);
         if (pinned && pinned.status !== "archived") {
@@ -916,7 +1021,90 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             allowSilentAutoMemory: true,
           });
         }).pipe(Effect.orElseSucceed(() => "")),
-      resolveProviderPolicy: leaders.resolveProviderPolicySync,
+      verifyWorkThreadTurnStart: (input) =>
+        Effect.gen(function* () {
+          if (!taskQueue) return { allowed: true };
+          const cached = taskQueue.getTaskBindingByThreadSync(input.threadId);
+          const task = cached
+            ? yield* taskQueue.getTask(cached.taskId).pipe(Effect.orElseSucceed(() => undefined))
+            : yield* taskQueue.getTaskByThreadId(input.threadId).pipe(Effect.orElseSucceed(() => undefined));
+          if (!task || task.originThreadId === null) {
+            return { allowed: true };
+          }
+          const assignee =
+            leaders.getLeaderSync(task.leaderId) ??
+            (yield* leaders.getLeader(task.leaderId).pipe(Effect.orElseSucceed(() => undefined)));
+          if (!assignee || assignee.status === "archived") {
+            return {
+              allowed: false,
+              workspaceMode: task.workspaceMode,
+              reason: "该工作线程所属的领航员已归档或不存在，无法继续执行。",
+            };
+          }
+          if (assignee.status === "paused") {
+            return {
+              allowed: false,
+              workspaceMode: task.workspaceMode,
+              reason: "该工作线程所属的领航员当前处于暂停状态。",
+            };
+          }
+          const originLeader =
+            task.originLeaderId && task.originLeaderId !== assignee.id
+              ? leaders.getLeaderSync(task.originLeaderId) ??
+                (yield* leaders.getLeader(task.originLeaderId).pipe(Effect.orElseSucceed(() => undefined)))
+              : undefined;
+          if (task.projectId === null) {
+            const assigneeAllowed = scopeAllowsNoProject(assignee.awarenessScope);
+            const originAllowed = originLeader ? scopeAllowsNoProject(originLeader.awarenessScope) : true;
+            if (!assigneeAllowed || !originAllowed) {
+              return {
+                allowed: false,
+                workspaceMode: task.workspaceMode,
+                reason: "当前领航员权限范围已变更，不再允许在无项目工作区执行此任务。",
+              };
+            }
+          } else {
+            const assigneeAllowed = scopeAllowsProject(assignee.awarenessScope, task.projectId);
+            const originAllowed = originLeader
+              ? scopeAllowsProject(originLeader.awarenessScope, task.projectId)
+              : true;
+            if (!assigneeAllowed || !originAllowed) {
+              return {
+                allowed: false,
+                workspaceMode: task.workspaceMode,
+                reason: "当前领航员权限范围已变更，不再允许访问目标项目。",
+              };
+            }
+          }
+          if (task.workspaceMode === "read") {
+            const isBundledPi =
+              input.providerInstanceId === PI_INSTANCE_ID &&
+              (input.providerDriver === undefined || input.providerDriver === "pi");
+            if (!isBundledPi) {
+              return {
+                allowed: false,
+                workspaceMode: "read",
+                reason: "只读模式工作线程仅支持内置小瞳 Agent（Pi）执行，当前提供方不支持强制只读工具限制。",
+              };
+            }
+          }
+          return { allowed: true, workspaceMode: task.workspaceMode };
+        }),
+      resolveProviderPolicy: (threadId, runId, resumingNativeThreadId) => {
+        if (leaders.isProtectedThreadSync(threadId) || isImThread(threadId)) {
+          return leaders.resolveProviderPolicySync(threadId, runId, resumingNativeThreadId);
+        }
+        const boundTask = taskQueue?.getTaskBindingByThreadSync(threadId);
+        if (boundTask?.isWorkThread && boundTask.workspaceMode === "read") {
+          return {
+            protected: false,
+            policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST,
+            failClosed: false,
+            policyChanged: false,
+          };
+        }
+        return leaders.resolveProviderPolicySync(threadId, runId, resumingNativeThreadId);
+      },
       hasPersistedRunPolicy: leaders.hasRunPolicySync,
       bindRunPolicyInTxn: (commandId, threadId, runId) =>
         leaders.bindRunPolicySql(commandId, threadId, runId).pipe(Effect.mapError(imError)),
@@ -942,6 +1130,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     ...(mentions ? { mentions } : {}),
     ...(taskQueue ? { taskQueue } : {}),
     ...(workThreads ? { workThreads } : {}),
+    ...(checkoutScheduler ? { checkoutScheduler } : {}),
     ...(scheduledTaskGuard ? { scheduledTaskGuard } : {}),
     ...(leaderInstructions ? { leaderInstructions } : {}),
   };
@@ -1612,6 +1801,36 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
 
   if (isThreadNavigatorPath) {
     const segments = rawPath.split("/").filter(Boolean);
+    if (
+      writing &&
+      request.method === "POST" &&
+      segments.length === 5 &&
+      segments[2] === "tasks" &&
+      segments[4] === "stop"
+    ) {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
+      const targetTaskId = decodeURIComponent(segments[3] ?? "").trim();
+      if (!targetThreadId || !targetTaskId) return failure("缺少对话或任务标识。", 400);
+      if (!service.taskQueue || !service.checkoutScheduler) {
+        return failure("工作线程调度服务暂不可用。", 503);
+      }
+      const task = yield* service.taskQueue
+        .getTask(targetTaskId)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (!task || task.originThreadId !== targetThreadId) {
+        return failure("找不到对应的工作线程任务。", 404);
+      }
+      const stopResult = yield* service.checkoutScheduler
+        .stopTask(targetTaskId, "user")
+        .pipe(Effect.result);
+      if (stopResult._tag === "Failure") {
+        return failure(stopResult.failure.message, 500);
+      }
+      const latestTask = yield* service.taskQueue
+        .getTask(targetTaskId)
+        .pipe(Effect.orElseSucceed(() => task));
+      return response({ task: latestTask, stop: stopResult.success });
+    }
     if (!writing && segments.length === 3 && segments[2] === "navigator-cards") {
       const targetThreadId = decodeURIComponent(segments[1] ?? "");
       if (!targetThreadId) return failure("缺少对话标识。", 400);
@@ -2258,6 +2477,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           }
           if (!nextPaused && service.taskQueue) {
             yield* service.taskQueue.kickLeader(updated.id).pipe(Effect.ignore);
+          }
+          if (!nextPaused && service.checkoutScheduler) {
+            yield* service.checkoutScheduler.schedule().pipe(Effect.ignore);
           }
           return response({ leader: updated, pausedPending });
         }),

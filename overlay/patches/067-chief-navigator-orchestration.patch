@@ -1,21 +1,17 @@
 diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
-index 4a0b7273..0f81c6cf 100644
+index 4a0b7273..99980ff3 100644
 --- a/apps/server/src/mcp/McpHttpServer.ts
 +++ b/apps/server/src/mcp/McpHttpServer.ts
-@@ -94,7 +94,11 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
+@@ -94,7 +94,7 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
  import { MCP_HTTP_PATH } from "../httpCors.ts";
  import { requestUrl } from "../requestUrl.ts";
  import * as XtworkImMcp from "../im/XtworkImMcp.ts";
 -import { isProtectedXtworkThread, isXtworkLeaderPinnedThread, XtworkIm } from "../im/XtworkImService.ts";
-+import {
-+  isProtectedXtworkThread,
-+  resolveXtworkNavigatorCallerRole,
-+  XtworkIm,
-+} from "../im/XtworkImService.ts";
++import { isProtectedXtworkThread, resolveXtworkNavigatorCallerRole, XtworkIm } from "../im/XtworkImService.ts";
  import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
  import * as XtworkFeedbackMcp from "../xtwork/feedbackMcp.ts";
  import * as XtworkExternalMcp from "../xtwork/mcpExternalProjection.ts";
-@@ -1418,8 +1422,21 @@ export const layerTools = Layer.mergeAll(
+@@ -1418,8 +1418,22 @@ export const layerTools = Layer.mergeAll(
          const invocation = Option.getOrUndefined(scope);
          const threadId = invocation?.thread?.threadId;
          const isProtected = isProtectedXtworkThread(threadId);
@@ -25,6 +21,7 @@ index 4a0b7273..0f81c6cf 100644
 +        const isNavigatorThread =
 +          callerRole === "primary_navigator" ||
 +          callerRole === "work_thread" ||
++          callerRole === "read_only_work_thread" ||
 +          callerRole === "specialist_navigator" ||
 +          callerRole === "legacy_task_thread";
 +        return method.startsWith("tools/") &&
@@ -39,7 +36,7 @@ index 4a0b7273..0f81c6cf 100644
            ? false
            : true;
        }),
-@@ -1432,7 +1449,9 @@ const layerToolExposure = Layer.effect(
+@@ -1432,7 +1446,9 @@ const layerToolExposure = Layer.effect(
      const server = yield* McpServer.McpServer;
      return McpToolExposure.make(
        () =>
@@ -50,3 +47,312 @@ index 4a0b7273..0f81c6cf 100644
        () => server.notifications["notifications/tools/list_changed"]({}),
      );
    }),
+diff --git a/apps/server/src/orchestration-v2/EffectOutbox.ts b/apps/server/src/orchestration-v2/EffectOutbox.ts
+index 69fd6068..1e2928c8 100644
+--- a/apps/server/src/orchestration-v2/EffectOutbox.ts
++++ b/apps/server/src/orchestration-v2/EffectOutbox.ts
+@@ -31,6 +31,7 @@ import * as Schema from "effect/Schema";
+ import * as SqlClient from "effect/sql/SqlClient";
+ 
+ import { forkParked } from "../serverActivation.ts";
++import { isXtworkCheckoutLeaseGateEnabled } from "../im/XtworkCheckoutScheduler.ts";
+ 
+ export const OrchestrationEffectRequestV2 = Schema.Union([
+   Schema.Struct({
+@@ -386,6 +387,20 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
+                 ) < ${maxRunningTitleGenerations}
+               )`
+         }
++        AND ${
++          isXtworkCheckoutLeaseGateEnabled()
++            ? sql`(
++                candidate.effect_type NOT IN ('provider-turn.start', 'provider-turn.restart')
++                OR EXISTS (
++                  SELECT 1
++                  FROM xtwork_leader_run_leases AS lease
++                  WHERE lease.thread_id = candidate.thread_id
++                    AND lease.run_id = json_extract(candidate.payload_json, '$.runId')
++                    AND lease.state = 'held'
++                )
++              )`
++            : sql`1 = 1`
++        }
+       `;
+ 
+     const cancellationSignal = (effectId: string) => {
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+index 87ad7e80..69b9003d 100644
+--- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -4,6 +4,7 @@ import {
+   recordXtworkNativeThreadPolicy,
+   resolveXtworkNavigatorTurnContext,
+   resolveXtworkProviderPolicy,
++  verifyXtworkWorkThreadTurnStart,
+ } from "../im/XtworkImService.ts";
+ import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+ import {
+@@ -897,6 +898,34 @@ export const layer: Layer.Layer<
+         run,
+         checkpointScope,
+       });
++      const workThreadStartCheck = yield* verifyXtworkWorkThreadTurnStart({
++        threadId: projection.thread.id,
++        projectId: projection.thread.projectId,
++        providerInstanceId: run.modelSelection.instanceId,
++        providerDriver: providerThread.driver,
++      });
++      if (!workThreadStartCheck.allowed) {
++        yield* settleRunBeforeStart({
++          run,
++          rootNode,
++          attempt,
++          turnItems: projection.turnItems,
++          signal: "xtwork-work-thread-policy-denied",
++          status: "failed",
++          now: yield* DateTime.now,
++          providerInstanceId: run.providerInstanceId,
++          itemProviderThreadId: providerThread.id,
++          item: {
++            type: "error",
++            title: "Work thread execution denied",
++            failure: makeProviderFailure({
++              class: "permission_error",
++              message: workThreadStartCheck.reason ?? "Work thread execution is not permitted.",
++            }),
++          },
++        });
++        return;
++      }
+       const xtworkPolicy = resolveXtworkProviderPolicy(
+         projection.thread.id,
+         run.id,
+@@ -1006,6 +1035,7 @@ export const layer: Layer.Layer<
+       const codingAgentInstructions = yield* Effect.gen(function* () {
+         const turnCodingAgentOverride = providerMessage.context?.codingAgentOverride;
+         if (
++          workThreadStartCheck.workspaceMode === "read" ||
+           run.modelSelection.instanceId !== PI_INSTANCE_ID ||
+           turnCodingAgentOverride === "builtin_once" ||
+           goalCommand ||
+diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
+index da06fd60..b30f7a25 100644
+--- a/apps/server/src/orchestration-v2/runtimeLayer.ts
++++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
+@@ -396,6 +396,7 @@ export const layerProduction = Layer.mergeAll(
+     Layer.provide(Layer.merge(layerThreadManagementProvided, ProjectionStore.layer)),
+   ),
+   layer,
++  EffectOutbox.layer,
+   layerManagedProjectFoldersProvided,
+   layerThreadLaunchProvided,
+   layerScheduledTaskProvided,
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index d861e39d..d7377760 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -1366,6 +1366,9 @@ const layerMakeServer = Layer.unwrap(
+     const layerRuntimeServices = ServerRuntimeStartup.layerWithOptions({
+       activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
+       abort: (error) => Deferred.die(activation, error).pipe(Effect.asVoid),
++      beforeEffectWorker: Deferred.await(routesReady).pipe(
++        Effect.andThen(XtworkIm.recoverRegisteredCoordinator()),
++      ),
+       awaitAuxiliaryParked: Effect.all(
+         [
+           Deferred.await(runtimeStateParked),
+diff --git a/apps/server/src/serverRuntimeStartup.ts b/apps/server/src/serverRuntimeStartup.ts
+index 0d84e991..93623ce7 100644
+--- a/apps/server/src/serverRuntimeStartup.ts
++++ b/apps/server/src/serverRuntimeStartup.ts
+@@ -389,6 +389,7 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
+ interface StartupOptions {
+   readonly activate?: Effect.Effect<void>;
+   readonly awaitAuxiliaryParked?: Effect.Effect<void>;
++  readonly beforeEffectWorker?: Effect.Effect<void>;
+   readonly abort?: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
+ }
+ 
+@@ -425,23 +426,27 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
+     ImportError,
+     RecoveryError,
+     DelegationError,
++    BeforeWorkerError,
+     WorkerError,
+     BootstrapError,
+     ImportContext,
+     RecoveryContext,
+     DelegationContext,
++    BeforeWorkerContext,
+     WorkerContext,
+     BootstrapContext,
+   >(input: {
+     readonly importLegacyShells: Effect.Effect<Import, ImportError, ImportContext>;
+     readonly recover: Effect.Effect<Recovery, RecoveryError, RecoveryContext>;
+     readonly recoverDelegatedTasks: Effect.Effect<void, DelegationError, DelegationContext>;
++    readonly beforeEffectWorker: Effect.Effect<void, BeforeWorkerError, BeforeWorkerContext>;
+     readonly startEffectWorker: Effect.Effect<void, WorkerError, WorkerContext>;
+     readonly autoBootstrap: Effect.Effect<Bootstrap, BootstrapError, BootstrapContext>;
+   }) {
+     yield* input.importLegacyShells;
+     const recovery = yield* input.recover;
+     yield* input.recoverDelegatedTasks;
++    yield* input.beforeEffectWorker;
+     yield* input.startEffectWorker;
+     const bootstrap = yield* input.autoBootstrap;
+     return { recovery, bootstrap } as const;
+@@ -555,6 +560,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
+         "orchestration-v2.delegated-tasks.recover",
+         orchestrator.recoverDelegatedTasks,
+       ),
++      beforeEffectWorker: runStartupPhase(
++        "orchestration-v2.xtwork-coordinator.recover",
++        options?.beforeEffectWorker ?? Effect.void,
++      ),
+       startEffectWorker: runStartupPhase(
+         "orchestration-v2.effect-worker.start",
+         startEffectWorkerWithRelay({
+diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
+index c8839011..361d4f8b 100644
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -475,6 +475,46 @@ interface PiWake {
+   readonly events: Array<PiRpcRecord>;
+ }
+ 
++const XTWORK_READONLY_WORK_THREAD_POLICY_DIGEST = "xtwork:work-thread:read";
++const XTWORK_READONLY_PI_TOOLS = "read,grep,find,ls";
++
++function stripReadOnlyConflictingPiArgs(args: ReadonlyArray<string>): ReadonlyArray<string> {
++  const out: string[] = [];
++  for (let i = 0; i < args.length; i += 1) {
++    const arg = args[i];
++    if (arg === undefined) continue;
++    if (
++      arg === "--extension" ||
++      arg === "-e" ||
++      arg === "--tools" ||
++      arg === "-t" ||
++      arg === "--exclude-tools" ||
++      arg === "-xt"
++    ) {
++      i += 1;
++      continue;
++    }
++    if (
++      arg === "--no-tools" ||
++      arg === "-nt" ||
++      arg === "--no-builtin-tools" ||
++      arg === "-nbt" ||
++      arg === "--no-extensions" ||
++      arg === "-ne" ||
++      arg.startsWith("--extension=") ||
++      arg.startsWith("-e=") ||
++      arg.startsWith("--tools=") ||
++      arg.startsWith("-t=") ||
++      arg.startsWith("--exclude-tools=") ||
++      arg.startsWith("-xt=")
++    ) {
++      continue;
++    }
++    out.push(arg);
++  }
++  return out;
++}
++
+ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+   options: PiAdapterV2Options,
+ ) {
+@@ -511,6 +551,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+       const mcpSession = yield* mcpSessions.read(input.threadId);
+       const protectedPolicy = mcpSession?.xtworkProtectedPolicy;
+       const imSession = protectedPolicy?.protected === true || input.threadId.startsWith("xtwork-im-");
++      const readOnlyWorkThread =
++        !imSession && protectedPolicy?.policyDigest === XTWORK_READONLY_WORK_THREAD_POLICY_DIGEST;
+       const teamSession = input.threadId.startsWith("xtwork-team-");
+       if (imSession && (protectedPolicy?.failClosed === true || !protectedPolicy?.policyDigest)) {
+         return yield* protocolError("Protected session is missing a verified execution policy.");
+@@ -587,10 +629,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+                 XTWORK_NO_PROJECT_SESSION: "1",
+               }
+             : {};
++          const sanitizedOptionsEnv = { ...options.environment };
++          delete sanitizedOptionsEnv.XTWORK_READONLY_WORK_THREAD;
++          const launchArgs = imSession
++            ? [...resolvedLaunchArgs.args, "--no-context-files"]
++            : readOnlyWorkThread
++              ? [
++                  ...stripReadOnlyConflictingPiArgs(resolvedLaunchArgs.args),
++                  "--no-extensions",
++                  "--tools",
++                  XTWORK_READONLY_PI_TOOLS,
++                ]
++              : resolvedLaunchArgs.args;
+           const launch = buildPiRpcLaunch({
+-            launchArgs: imSession ? [...resolvedLaunchArgs.args, "--no-context-files"] : resolvedLaunchArgs.args,
++            launchArgs,
+             environment: {
+-              ...options.environment,
++              ...sanitizedOptionsEnv,
+               ...noProjectEnv,
+               T3CODE_THREAD_ID: input.threadId,
+               ...(imSession
+@@ -599,6 +653,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+                     XTWORK_POLICY_DIGEST: protectedPolicy?.policyDigest ?? "",
+                   }
+                 : {}),
++              ...(readOnlyWorkThread ? { XTWORK_READONLY_WORK_THREAD: "1" } : {}),
+             },
+             mcpSession,
+             extensionPath,
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 8706d1a4..c3bf4d51 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -496,12 +496,28 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     process.env.XTWORK_PROTECTED_SESSION === "1" ||
+     process.env.T3CODE_THREAD_ID?.startsWith("xtwork-im-") === true;
+   const teamSession = process.env.T3CODE_THREAD_ID?.startsWith("xtwork-team-") === true;
++  const readOnlyWorkThread = !imSession && !teamSession && process.env.XTWORK_READONLY_WORK_THREAD === "1";
++  const READ_ONLY_WORK_THREAD_BRIDGE_TOOLS = new Set(["navigator__task_update", "navigator__task_status"]);
+ 
+   pi.on("tool_call", async (event, ctx) => {
+     if (teamSession) {
+       if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
+       return { block: true, reason: "Team channel sessions cannot run host tools." };
+     }
++    if (readOnlyWorkThread) {
++      if (READ_ONLY_TOOLS.has(event.toolName)) return;
++      const extensionPath = env(EXTENSION_PATH_ENV);
++      const isBridgeTool = extensionPath !== undefined && typeof pi.getAllTools === "function" &&
++        pi.getAllTools().some((tool) => tool.name === event.toolName &&
++          typeof tool.sourceInfo?.path === "string" &&
++          NodePath.resolve(tool.sourceInfo.path) === NodePath.resolve(extensionPath));
++      const toolName = isBridgeTool
++        ? catalog.find((tool) => ["mcp__t3-code__", "mcp__t3_code__"].some(
++          (prefix) => event.toolName === prefix + tool.name))?.name
++        : undefined;
++      if (toolName !== undefined && READ_ONLY_WORK_THREAD_BRIDGE_TOOLS.has(toolName)) return;
++      return { block: true, reason: "Read-only work thread cannot run mutating or unapproved tools." };
++    }
+     if (imSession) {
+       if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
+       const extensionPath = env(EXTENSION_PATH_ENV);
+@@ -584,7 +600,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+         if (tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(registeredName);
+         mcpToolLabels.set(registeredName, label);
+         const exposure = prefix === "mcp__t3_code__" ? "hidden" :
+-          !imSession && !teamSession && deferOptionalTools && !directTools.has(name) ? "deferred" : "direct";
++          !imSession && !teamSession && !readOnlyWorkThread && deferOptionalTools && !directTools.has(name) ? "deferred" : "direct";
+         pi.registerTool({
+           name: registeredName,
+           label,
+@@ -647,7 +663,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     // restores, while retaining deferred exposure for Pi's allowlist rules.
+     // Pi still applies --tools/--exclude-tools to this active loadout.
+     const required = [
+-      ...(hasToolSearch ? ["tool_search"] : []),
++      ...(hasToolSearch && !readOnlyWorkThread ? ["tool_search"] : []),
+       ...(ctx.model?.api === "openai-completions" ? catalog.map((tool) => "mcp__t3-code__" + tool.name) : []),
+     ];
+     const missing = required.filter((name) => !active.includes(name));

@@ -70,5 +70,6 @@
 
 ## 6. 关联文档
 
+- 总主管 V1 真实工作线程、Checkout 写锁调度与 Pi 真只读架构：[chief-navigator-v1.md](./chief-navigator-v1.md)
 - Phase 1 设计与记忆隔离：[navigator-memory-and-mentions.md](./navigator-memory-and-mentions.md)
 - Phase 3 定时任务防重入熔断与受控指令迁移：[scheduled-task-guardrails-and-instructions.md](./scheduled-task-guardrails-and-instructions.md)

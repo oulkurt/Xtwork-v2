@@ -1,0 +1,1132 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
+import { CommandId, RunId, ThreadId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join as joinPath, resolve as resolvePath } from "node:path";
+import type { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
+import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import type { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import type { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import type { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import type { ProjectService } from "../project/ProjectService.ts";
+import { isTerminal } from "./XtworkImDispatch.ts";
+import { ImError, imError } from "./XtworkImSecurity.ts";
+import type { LeaderStore } from "./XtworkLeaderStore.ts";
+import type {
+  LeaderTaskQueue,
+  TaskThreadBinding,
+  TaskWaitingReason,
+  WorkspaceMode,
+} from "./XtworkLeaderTaskQueue.ts";
+
+export const MAX_BACKGROUND_SLOTS = 3;
+export const DEFAULT_EXECUTION_TIMEOUT_MS = 15 * 60 * 1000;
+export const DEFAULT_FORCE_STOP_GRACE_MS = 5_000;
+export const DEFAULT_SWEEP_INTERVAL_MS = 2_000;
+
+export type LeaseState = "waiting" | "held" | "stopping";
+export type LeaseStopReason = "timeout" | "user";
+
+export interface RunLeaseRecord {
+  readonly ticket: number;
+  readonly threadId: string;
+  readonly runId: string;
+  readonly taskId: string | null;
+  readonly checkoutKey: string;
+  readonly workspaceMode: WorkspaceMode;
+  readonly state: LeaseState;
+  readonly slot: number | null;
+  readonly admittedAt: number | null;
+  readonly stopReason: LeaseStopReason | null;
+}
+
+export interface RunStopInspection {
+  readonly runTerminal: boolean;
+  readonly hasRunningProviderTurn: boolean;
+}
+
+export interface StopRequestResult {
+  readonly found: boolean;
+  readonly state: LeaseState | null;
+  readonly released: boolean;
+  readonly escalated: boolean;
+}
+
+type LeaseRow = {
+  readonly ticket: number;
+  readonly threadId: string;
+  readonly runId: string;
+  readonly taskId: string | null;
+  readonly checkoutKey: string;
+  readonly workspaceMode: string;
+  readonly state: string;
+  readonly slot: number | null;
+  readonly admittedAt: number | null;
+  readonly stopReason: string | null;
+};
+
+type TaskScheduleRow = {
+  readonly id: string;
+  readonly leaderId: string;
+  readonly status: string;
+  readonly waitingReason: string | null;
+  readonly runId: string | null;
+};
+
+const activeLeaseGateOwners = new Set<symbol>();
+
+export function isXtworkCheckoutLeaseGateEnabled(): boolean {
+  return activeLeaseGateOwners.size > 0;
+}
+
+export function enableXtworkCheckoutLeaseGate(owner: symbol): void {
+  activeLeaseGateOwners.add(owner);
+}
+
+export function disableXtworkCheckoutLeaseGate(owner: symbol): void {
+  activeLeaseGateOwners.delete(owner);
+}
+
+function tryRealpath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return resolvePath(target);
+  }
+}
+
+function findGitWorktreeTopLevel(startDir: string): string | null {
+  let current = startDir;
+  while (true) {
+    if (existsSync(joinPath(current, ".git"))) {
+      return tryRealpath(current);
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+export function resolveCheckoutKeyForPath(
+  rawPath: string,
+  options?: { readonly isScratch?: boolean },
+): string {
+  const real = tryRealpath(rawPath);
+  if (options?.isScratch === true) {
+    return real;
+  }
+  return findGitWorktreeTopLevel(real) ?? real;
+}
+
+function hydrateLeaseRow(row: LeaseRow): RunLeaseRecord {
+  return {
+    ticket: Number(row.ticket),
+    threadId: row.threadId,
+    runId: row.runId,
+    taskId: row.taskId ?? null,
+    checkoutKey: row.checkoutKey,
+    workspaceMode: row.workspaceMode === "read" ? "read" : "write",
+    state: row.state === "held" || row.state === "stopping" ? row.state : "waiting",
+    slot: row.slot === null || row.slot === undefined ? null : Number(row.slot),
+    admittedAt: row.admittedAt === null || row.admittedAt === undefined ? null : Number(row.admittedAt),
+    stopReason: row.stopReason === "timeout" || row.stopReason === "user" ? row.stopReason : null,
+  };
+}
+
+function nextFreeSlot(usedSlots: ReadonlySet<number>): number | null {
+  for (let slot = 1; slot <= MAX_BACKGROUND_SLOTS; slot += 1) {
+    if (!usedSlots.has(slot)) return slot;
+  }
+  return null;
+}
+
+function leaseMapKey(threadId: string, runId: string): string {
+  return `${threadId}:${runId}`;
+}
+
+export interface CheckoutSchedulerDeps {
+  readonly leaders: LeaderStore;
+  readonly taskQueue: LeaderTaskQueue;
+  readonly orchestrator?: Pick<OrchestratorV2["Service"], "dispatch" | "getThreadRecords" | "streamDomainEvents">;
+  readonly projection?: Pick<ProjectionStoreV2["Service"], "findThread">;
+  readonly effectOutbox?: Pick<EffectOutboxV2["Service"], "notifyAvailable">;
+  readonly managedProjects?: Pick<ManagedProjectFolders["Service"], "isScratchProject">;
+  readonly projectService?: Pick<ProjectService["Service"], "getById">;
+  readonly threadManagement?: Pick<ThreadManagementService["Service"], "forceStopThread">;
+  readonly resolveCheckoutKey?: (
+    threadId: string,
+    boundTask?: TaskThreadBinding,
+  ) => Effect.Effect<string | undefined>;
+  readonly inspectRunState?: (threadId: string, runId: string) => Effect.Effect<RunStopInspection>;
+  readonly executionTimeoutMs?: number;
+  readonly forceStopGraceMs?: number;
+  readonly sweepIntervalMs?: number;
+  readonly now?: () => number;
+}
+
+export interface CheckoutScheduler {
+  readonly enqueueRunLease: (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly initialState?: "waiting" | "held";
+    readonly checkoutKeyOverride?: string;
+    readonly deferSchedule?: boolean;
+  }) => Effect.Effect<RunLeaseRecord | undefined, ImError>;
+  readonly schedule: () => Effect.Effect<number, ImError>;
+  readonly onRunSettled: (input: {
+    readonly threadId: string;
+    readonly runId: string;
+  }) => Effect.Effect<boolean, ImError>;
+  readonly requestStop: (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly reason: LeaseStopReason;
+  }) => Effect.Effect<StopRequestResult, ImError>;
+  readonly stopTask: (
+    taskId: string,
+    reason?: LeaseStopReason,
+  ) => Effect.Effect<StopRequestResult, ImError>;
+  readonly confirmAndSettleStop: (
+    threadId: string,
+    runId: string,
+  ) => Effect.Effect<{ readonly released: boolean; readonly escalated: boolean }, ImError>;
+  readonly sweep: () => Effect.Effect<void, ImError>;
+  readonly recoverOnStartup: (options?: {
+    readonly startBackgroundLoops?: boolean;
+  }) => Effect.Effect<void, ImError>;
+  readonly shutdown: () => Effect.Effect<void>;
+  readonly listLeases: () => Effect.Effect<readonly RunLeaseRecord[], ImError>;
+  readonly getLease: (
+    threadId: string,
+    runId: string,
+  ) => Effect.Effect<RunLeaseRecord | undefined, ImError>;
+}
+
+export const makeCheckoutScheduler = Effect.fnUntraced(function* (
+  deps: CheckoutSchedulerDeps,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const scheduleLock = Semaphore.makeUnsafe(1);
+  const stopLock = Semaphore.makeUnsafe(1);
+  const gateOwner = Symbol("xtwork-checkout-lease-gate");
+  const executionTimeoutMs = deps.executionTimeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS;
+  const forceStopGraceMs = deps.forceStopGraceMs ?? DEFAULT_FORCE_STOP_GRACE_MS;
+  const sweepIntervalMs = deps.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
+  const stopRequestedAt = new Map<string, number>();
+  const forceStopAttempted = new Set<string>();
+  const backgroundFibers: Array<Fiber.Fiber<unknown, unknown>> = [];
+  let loopsStarted = false;
+
+  const nowMs = (): Effect.Effect<number> =>
+    deps.now ? Effect.sync(deps.now) : Clock.currentTimeMillis;
+
+  const selectLeaseColumns = sql.unsafe(
+    'ticket, thread_id AS "threadId", run_id AS "runId", task_id AS "taskId", checkout_key AS "checkoutKey", workspace_mode AS "workspaceMode", state, slot, admitted_at AS "admittedAt", stop_reason AS "stopReason"',
+  );
+
+  yield* sql
+    .withTransaction(
+      Effect.gen(function* () {
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS xtwork_leader_run_leases (
+            ticket INTEGER PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            task_id TEXT REFERENCES xtwork_leader_tasks(id),
+            checkout_key TEXT NOT NULL,
+            workspace_mode TEXT NOT NULL CHECK(workspace_mode IN ('read','write')),
+            state TEXT NOT NULL CHECK(state IN ('waiting','held','stopping')),
+            slot INTEGER CHECK(slot BETWEEN 1 AND 3),
+            admitted_at INTEGER,
+            stop_reason TEXT CHECK(stop_reason IN ('timeout','user')),
+            UNIQUE(thread_id, run_id),
+            CHECK((slot IS NOT NULL) = (task_id IS NOT NULL AND state != 'waiting'))
+          )
+        `;
+        yield* sql`
+          CREATE UNIQUE INDEX IF NOT EXISTS ux_leader_slot
+            ON xtwork_leader_run_leases(slot)
+            WHERE slot IS NOT NULL
+        `;
+        yield* sql`
+          CREATE UNIQUE INDEX IF NOT EXISTS ux_leader_writer
+            ON xtwork_leader_run_leases(checkout_key)
+            WHERE task_id IS NOT NULL AND workspace_mode = 'write' AND state != 'waiting'
+        `;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ix_leader_checkout
+            ON xtwork_leader_run_leases(checkout_key, state, ticket)
+        `;
+      }),
+    )
+    .pipe(Effect.mapError(imError));
+
+  const tableExists = (tableName: string): Effect.Effect<boolean> =>
+    sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${tableName} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orElseSucceed(() => false),
+    );
+
+  const loadBoundTask = Effect.fnUntraced(function* (
+    threadId: string,
+  ) {
+    const cached = deps.taskQueue.getTaskBindingByThreadSync(threadId);
+    if (cached) return cached;
+    const dbTask = yield* deps.taskQueue
+      .getTaskByThreadId(threadId)
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (!dbTask) return undefined;
+    return {
+      taskId: dbTask.id,
+      leaderId: dbTask.leaderId,
+      originLeaderId: dbTask.originLeaderId,
+      originThreadId: dbTask.originThreadId,
+      workspaceMode: dbTask.workspaceMode,
+      isWorkThread: dbTask.originThreadId !== null,
+    };
+  });
+
+  const resolveCheckoutKeyForThread = Effect.fnUntraced(function* (
+    threadId: string,
+    boundTask?: TaskThreadBinding,
+  ) {
+    if (deps.resolveCheckoutKey) {
+      const override = yield* deps
+        .resolveCheckoutKey(threadId, boundTask)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (override && override.trim().length > 0) {
+        return override.trim();
+      }
+    }
+    const thread = deps.projection
+      ? yield* deps.projection
+          .findThread(ThreadId.make(threadId))
+          .pipe(Effect.orElseSucceed(() => null))
+      : null;
+    const worktreePath = thread?.worktreePath ?? null;
+    const projectId = thread?.projectId ?? null;
+    let isScratchProject = false;
+    if (boundTask?.isWorkThread) {
+      const task = yield* deps.taskQueue
+        .getTask(boundTask.taskId)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      isScratchProject = task?.projectId === null;
+    } else if (projectId !== null && deps.managedProjects) {
+      isScratchProject = yield* deps.managedProjects
+        .isScratchProject(projectId)
+        .pipe(Effect.orElseSucceed(() => false));
+    }
+    if (isScratchProject) {
+      if (worktreePath) {
+        return resolveCheckoutKeyForPath(worktreePath, { isScratch: true });
+      }
+      return `scratch:${threadId}`;
+    }
+    if (worktreePath) {
+      return resolveCheckoutKeyForPath(worktreePath);
+    }
+    if (projectId !== null && deps.projectService) {
+      const project = yield* deps.projectService
+        .getById(projectId)
+        .pipe(
+          Effect.map(Option.getOrUndefined),
+          Effect.orElseSucceed(() => undefined),
+        );
+      if (project?.workspaceRoot) {
+        return resolveCheckoutKeyForPath(project.workspaceRoot);
+      }
+    }
+    return `thread:${threadId}`;
+  });
+
+  const inspectRunStopState = Effect.fnUntraced(function* (
+    threadId: string,
+    runId: string,
+  ) {
+    if (deps.inspectRunState) {
+      return yield* deps.inspectRunState(threadId, runId).pipe(
+        Effect.orElseSucceed(() => ({ runTerminal: false, hasRunningProviderTurn: true })),
+      );
+    }
+    if (deps.orchestrator) {
+      const records = yield* deps.orchestrator
+        .getThreadRecords(ThreadId.make(threadId), ["runs", "attempts", "providerTurns"])
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (!records) {
+        return { runTerminal: true, hasRunningProviderTurn: false };
+      }
+      const run = records.runs.find((candidate) => candidate.id === runId);
+      const attemptIds = new Set<string>(
+        records.attempts.filter((attempt) => attempt.runId === runId).map((attempt) => attempt.id),
+      );
+      if (run?.activeAttemptId) {
+        attemptIds.add(run.activeAttemptId);
+      }
+      const hasRunningProviderTurn = records.providerTurns.some(
+        (turn) =>
+          turn.runAttemptId !== null &&
+          attemptIds.has(turn.runAttemptId) &&
+          turn.status === "running",
+      );
+      const runTerminal = run === undefined || isTerminal(run.status);
+      return { runTerminal, hasRunningProviderTurn };
+    }
+    const hasRunsTable = yield* tableExists("orchestration_v2_projection_runs");
+    if (!hasRunsTable) {
+      return { runTerminal: false, hasRunningProviderTurn: false };
+    }
+    const [runRow] = yield* sql<{ readonly status: string }>`
+      SELECT status
+      FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${threadId} AND run_id = ${runId}
+      LIMIT 1
+    `.pipe(Effect.orElseSucceed(() => [] as const));
+    const runTerminal =
+      !runRow ||
+      runRow.status === "completed" ||
+      runRow.status === "failed" ||
+      runRow.status === "cancelled" ||
+      runRow.status === "interrupted" ||
+      runRow.status === "rolled_back";
+    const hasTurnsTable = yield* tableExists("orchestration_v2_projection_provider_turns");
+    const hasAttemptsTable = yield* tableExists("orchestration_v2_projection_run_attempts");
+    if (!hasTurnsTable || !hasAttemptsTable) {
+      return { runTerminal, hasRunningProviderTurn: false };
+    }
+    const [runningTurn] = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count
+      FROM orchestration_v2_projection_provider_turns AS turn
+      INNER JOIN orchestration_v2_projection_run_attempts AS attempt
+        ON attempt.attempt_id = turn.run_attempt_id
+      WHERE attempt.thread_id = ${threadId}
+        AND attempt.run_id = ${runId}
+        AND turn.status = 'running'
+    `.pipe(Effect.orElseSucceed(() => [] as const));
+    return {
+      runTerminal,
+      hasRunningProviderTurn: Number(runningTurn?.count ?? 0) > 0,
+    };
+  });
+
+  const getLease = Effect.fnUntraced(function* (
+    threadId: string,
+    runId: string,
+  ) {
+    const [row] = yield* sql<LeaseRow>`
+      SELECT ${selectLeaseColumns}
+      FROM xtwork_leader_run_leases
+      WHERE thread_id = ${threadId} AND run_id = ${runId}
+      LIMIT 1
+    `.pipe(Effect.mapError(imError));
+    return row ? hydrateLeaseRow(row) : undefined;
+  });
+
+  const listLeases = Effect.fnUntraced(function* () {
+    const rows = yield* sql<LeaseRow>`
+      SELECT ${selectLeaseColumns}
+      FROM xtwork_leader_run_leases
+      ORDER BY ticket ASC
+    `.pipe(Effect.mapError(imError));
+    return rows.map(hydrateLeaseRow);
+  });
+
+  const updateTaskWaitingReasonInTxn = Effect.fnUntraced(function* (
+    task: TaskScheduleRow,
+    reason: TaskWaitingReason,
+    now: number,
+  ) {
+    if (task.status === "in_progress" && task.waitingReason === reason) {
+      return;
+    }
+    yield* sql`
+      UPDATE xtwork_leader_tasks
+      SET status = 'in_progress',
+          waiting_reason = ${reason},
+          updated_at = ${now},
+          revision = revision + 1
+      WHERE id = ${task.id}
+    `;
+  });
+
+  const schedule = Effect.fnUntraced(function* () {
+    return yield* scheduleLock.withPermit(
+      Effect.gen(function* () {
+        const admitted = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const now = yield* nowMs();
+              const rawLeases = yield* sql<LeaseRow>`
+                SELECT ${selectLeaseColumns}
+                FROM xtwork_leader_run_leases
+                ORDER BY ticket ASC
+              `;
+              const leases = rawLeases.map(hydrateLeaseRow);
+              const usedSlots = new Set<number>();
+              const workWriterCheckouts = new Set<string>();
+              const userActiveCheckouts = new Set<string>();
+              for (const lease of leases) {
+                if (lease.state === "waiting") continue;
+                if (lease.slot !== null) usedSlots.add(lease.slot);
+                if (lease.taskId !== null && lease.workspaceMode === "write") {
+                  workWriterCheckouts.add(lease.checkoutKey);
+                } else if (lease.taskId === null) {
+                  userActiveCheckouts.add(lease.checkoutKey);
+                }
+              }
+              let admittedCount = 0;
+              for (const lease of leases) {
+                if (lease.state !== "waiting") continue;
+                if (lease.stopReason !== null) continue;
+                if (lease.taskId === null) {
+                  if (workWriterCheckouts.has(lease.checkoutKey)) {
+                    continue;
+                  }
+                  yield* sql`
+                    UPDATE xtwork_leader_run_leases
+                    SET state = 'held',
+                        admitted_at = ${now}
+                    WHERE ticket = ${lease.ticket} AND state = 'waiting'
+                  `;
+                  userActiveCheckouts.add(lease.checkoutKey);
+                  admittedCount += 1;
+                  continue;
+                }
+                const [task] = yield* sql<TaskScheduleRow>`
+                  SELECT id,
+                         leader_id AS "leaderId",
+                         status,
+                         waiting_reason AS "waitingReason",
+                         run_id AS "runId"
+                  FROM xtwork_leader_tasks
+                  WHERE id = ${lease.taskId}
+                  LIMIT 1
+                `;
+                if (!task) {
+                  yield* sql`DELETE FROM xtwork_leader_run_leases WHERE ticket = ${lease.ticket}`;
+                  continue;
+                }
+                const leader = yield* deps.leaders
+                  .getLeader(task.leaderId)
+                  .pipe(Effect.orElseSucceed(() => undefined));
+                if (!leader || leader.status === "archived") {
+                  continue;
+                }
+                if (leader.status === "paused") {
+                  yield* updateTaskWaitingReasonInTxn(task, "navigator_paused", now);
+                  continue;
+                }
+                if (
+                  lease.workspaceMode === "write" &&
+                  (workWriterCheckouts.has(lease.checkoutKey) ||
+                    userActiveCheckouts.has(lease.checkoutKey))
+                ) {
+                  yield* updateTaskWaitingReasonInTxn(task, "checkout_busy", now);
+                  continue;
+                }
+                const freeSlot = nextFreeSlot(usedSlots);
+                if (freeSlot === null) {
+                  yield* updateTaskWaitingReasonInTxn(task, "capacity", now);
+                  continue;
+                }
+                yield* sql`
+                  UPDATE xtwork_leader_run_leases
+                  SET state = 'held',
+                      slot = ${freeSlot},
+                      admitted_at = ${now}
+                  WHERE ticket = ${lease.ticket} AND state = 'waiting'
+                `;
+                usedSlots.add(freeSlot);
+                if (lease.workspaceMode === "write") {
+                  workWriterCheckouts.add(lease.checkoutKey);
+                }
+                yield* sql`
+                  UPDATE xtwork_leader_tasks
+                  SET status = 'in_progress',
+                      waiting_reason = NULL,
+                      outcome_kind = NULL,
+                      run_id = ${lease.runId},
+                      updated_at = ${now},
+                      revision = revision + 1
+                  WHERE id = ${lease.taskId}
+                `;
+                admittedCount += 1;
+              }
+              return admittedCount;
+            }),
+          )
+          .pipe(Effect.mapError(imError));
+        if (admitted > 0 && deps.effectOutbox) {
+          yield* deps.effectOutbox.notifyAvailable(admitted).pipe(Effect.ignore);
+        }
+        return admitted;
+      }),
+    );
+  });
+
+  const enqueueRunLease = Effect.fnUntraced(function* (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly initialState?: "waiting" | "held";
+    readonly checkoutKeyOverride?: string;
+    readonly deferSchedule?: boolean;
+  }) {
+    const existing = yield* getLease(input.threadId, input.runId);
+    if (existing) {
+      if (existing.state === "waiting" && input.deferSchedule !== true) {
+        yield* schedule();
+        return yield* getLease(input.threadId, input.runId);
+      }
+      return existing;
+    }
+    const boundTask = yield* loadBoundTask(input.threadId);
+    const isWorkThread = boundTask?.isWorkThread === true;
+    const taskId = isWorkThread ? boundTask.taskId : null;
+    const workspaceMode: WorkspaceMode = isWorkThread ? boundTask.workspaceMode : "write";
+    const checkoutKey =
+      input.checkoutKeyOverride && input.checkoutKeyOverride.trim().length > 0
+        ? input.checkoutKeyOverride.trim()
+        : yield* resolveCheckoutKeyForThread(input.threadId, boundTask);
+    const now = yield* nowMs();
+    const insertHeldUser = input.initialState === "held" && taskId === null;
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          if (insertHeldUser) {
+            yield* sql`
+              INSERT INTO xtwork_leader_run_leases (
+                thread_id, run_id, task_id, checkout_key, workspace_mode, state, slot, admitted_at, stop_reason
+              )
+              VALUES (
+                ${input.threadId}, ${input.runId}, NULL, ${checkoutKey}, 'write', 'held', NULL, ${now}, NULL
+              )
+              ON CONFLICT(thread_id, run_id) DO NOTHING
+            `;
+          } else {
+            yield* sql`
+              INSERT INTO xtwork_leader_run_leases (
+                thread_id, run_id, task_id, checkout_key, workspace_mode, state, slot, admitted_at, stop_reason
+              )
+              VALUES (
+                ${input.threadId}, ${input.runId}, ${taskId}, ${checkoutKey}, ${workspaceMode}, 'waiting', NULL, NULL, NULL
+              )
+              ON CONFLICT(thread_id, run_id) DO NOTHING
+            `;
+          }
+        }),
+      )
+      .pipe(Effect.mapError(imError));
+    if (input.deferSchedule !== true) {
+      yield* schedule();
+    }
+    return yield* getLease(input.threadId, input.runId);
+  });
+
+  const finalizeStoppedLease = Effect.fnUntraced(function* (
+    threadId: string,
+    runId: string,
+  ) {
+    const released = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const [row] = yield* sql<LeaseRow>`
+            SELECT ${selectLeaseColumns}
+            FROM xtwork_leader_run_leases
+            WHERE thread_id = ${threadId} AND run_id = ${runId}
+            LIMIT 1
+          `;
+          if (!row) return false;
+          const lease = hydrateLeaseRow(row);
+          const now = yield* nowMs();
+          if (lease.taskId !== null && lease.stopReason !== null) {
+            if (lease.stopReason === "timeout") {
+              yield* sql`
+                UPDATE xtwork_leader_tasks
+                SET status = 'blocked',
+                    outcome_kind = 'failed',
+                    waiting_reason = NULL,
+                    blocked_reason = COALESCE(NULLIF(blocked_reason, ''), '任务执行超时，已停止。'),
+                    run_id = NULL,
+                    updated_at = ${now},
+                    revision = revision + 1
+                WHERE id = ${lease.taskId}
+              `;
+            } else {
+              yield* sql`
+                UPDATE xtwork_leader_tasks
+                SET status = 'cancelled',
+                    outcome_kind = 'stopped',
+                    waiting_reason = NULL,
+                    run_id = NULL,
+                    updated_at = ${now},
+                    revision = revision + 1
+                WHERE id = ${lease.taskId}
+              `;
+            }
+          }
+          yield* sql`
+            DELETE FROM xtwork_leader_run_leases
+            WHERE thread_id = ${threadId} AND run_id = ${runId}
+          `;
+          return true;
+        }),
+      )
+      .pipe(Effect.mapError(imError));
+    if (released) {
+      const key = leaseMapKey(threadId, runId);
+      stopRequestedAt.delete(key);
+      forceStopAttempted.delete(key);
+      yield* schedule();
+    }
+    return released;
+  });
+
+  const confirmAndSettleStop = Effect.fnUntraced(function* (
+    threadId: string,
+    runId: string,
+  ) {
+    return yield* stopLock.withPermit(
+      Effect.gen(function* () {
+        const lease = yield* getLease(threadId, runId);
+        if (!lease || lease.stopReason === null) {
+          return { released: false, escalated: false };
+        }
+        const inspection = yield* inspectRunStopState(threadId, runId);
+        if (inspection.runTerminal && !inspection.hasRunningProviderTurn) {
+          const released = yield* finalizeStoppedLease(threadId, runId);
+          return { released, escalated: false };
+        }
+        const key = leaseMapKey(threadId, runId);
+        const now = yield* nowMs();
+        const requestedAt = stopRequestedAt.get(key) ?? now;
+        if (!stopRequestedAt.has(key)) {
+          stopRequestedAt.set(key, requestedAt);
+        }
+        if (
+          now - requestedAt >= forceStopGraceMs &&
+          !forceStopAttempted.has(key) &&
+          deps.threadManagement
+        ) {
+          forceStopAttempted.add(key);
+          yield* deps.threadManagement
+            .forceStopThread({
+              threadId: ThreadId.make(threadId),
+              runId: RunId.make(runId),
+            })
+            .pipe(Effect.ignore);
+          const afterForce = yield* inspectRunStopState(threadId, runId);
+          if (afterForce.runTerminal && !afterForce.hasRunningProviderTurn) {
+            const released = yield* finalizeStoppedLease(threadId, runId);
+            return { released, escalated: true };
+          }
+          return { released: false, escalated: true };
+        }
+        return { released: false, escalated: false };
+      }),
+    );
+  });
+
+  const requestStop = Effect.fnUntraced(function* (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly reason: LeaseStopReason;
+  }) {
+    const existing = yield* getLease(input.threadId, input.runId);
+    if (!existing) {
+      return { found: false, state: null, released: false, escalated: false };
+    }
+    const now = yield* nowMs();
+    const key = leaseMapKey(input.threadId, input.runId);
+    if (!stopRequestedAt.has(key)) {
+      stopRequestedAt.set(key, now);
+    }
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const [row] = yield* sql<LeaseRow>`
+            SELECT ${selectLeaseColumns}
+            FROM xtwork_leader_run_leases
+            WHERE thread_id = ${input.threadId} AND run_id = ${input.runId}
+            LIMIT 1
+          `;
+          if (!row) return;
+          const current = hydrateLeaseRow(row);
+          if (current.state === "held") {
+            yield* sql`
+              UPDATE xtwork_leader_run_leases
+              SET state = 'stopping',
+                  stop_reason = COALESCE(stop_reason, ${input.reason})
+              WHERE thread_id = ${input.threadId} AND run_id = ${input.runId} AND state = 'held'
+            `;
+          } else if (current.state === "waiting") {
+            yield* sql`
+              UPDATE xtwork_leader_run_leases
+              SET stop_reason = COALESCE(stop_reason, ${input.reason})
+              WHERE thread_id = ${input.threadId} AND run_id = ${input.runId} AND state = 'waiting'
+            `;
+          }
+          if (current.taskId !== null) {
+            yield* sql`
+              UPDATE xtwork_leader_tasks
+              SET status = 'in_progress',
+                  waiting_reason = 'stopping',
+                  updated_at = ${now},
+                  revision = revision + 1
+              WHERE id = ${current.taskId}
+            `;
+          }
+        }),
+      )
+      .pipe(Effect.mapError(imError));
+    if (deps.orchestrator) {
+      yield* deps.orchestrator
+        .dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make(`xtwork-stop:${input.reason}:${input.threadId}:${input.runId}`),
+          threadId: ThreadId.make(input.threadId),
+          runId: RunId.make(input.runId),
+          reason:
+            input.reason === "timeout"
+              ? "Work thread execution timed out."
+              : "Stopped by user.",
+        })
+        .pipe(Effect.ignore);
+    }
+    const settled = yield* confirmAndSettleStop(input.threadId, input.runId);
+    const after = yield* getLease(input.threadId, input.runId);
+    return {
+      found: true,
+      state: after?.state ?? null,
+      released: settled.released,
+      escalated: settled.escalated,
+    };
+  });
+
+  const stopTask = Effect.fnUntraced(function* (
+    taskId: string,
+    reason: LeaseStopReason = "user",
+  ) {
+    const [row] = yield* sql<LeaseRow>`
+      SELECT ${selectLeaseColumns}
+      FROM xtwork_leader_run_leases
+      WHERE task_id = ${taskId}
+      ORDER BY ticket DESC
+      LIMIT 1
+    `.pipe(Effect.mapError(imError));
+    if (row) {
+      return yield* requestStop({
+        threadId: row.threadId,
+        runId: row.runId,
+        reason,
+      });
+    }
+    const task = yield* deps.taskQueue.getTask(taskId).pipe(Effect.mapError(imError));
+    if (!task) {
+      return { found: false, state: null, released: false, escalated: false };
+    }
+    if (task.threadId && task.runId) {
+      return yield* requestStop({
+        threadId: task.threadId,
+        runId: task.runId,
+        reason,
+      });
+    }
+    const now = yield* nowMs();
+    yield* sql`
+      UPDATE xtwork_leader_tasks
+      SET status = ${reason === "timeout" ? "blocked" : "cancelled"},
+          outcome_kind = ${reason === "timeout" ? "failed" : "stopped"},
+          waiting_reason = NULL,
+          run_id = NULL,
+          updated_at = ${now},
+          revision = revision + 1
+      WHERE id = ${taskId}
+    `.pipe(Effect.mapError(imError));
+    return { found: true, state: null, released: true, escalated: false };
+  });
+
+  const onRunSettled = Effect.fnUntraced(function* (input: {
+    readonly threadId: string;
+    readonly runId: string;
+  }) {
+    const lease = yield* getLease(input.threadId, input.runId);
+    if (!lease) return false;
+    if (lease.stopReason !== null || lease.state === "stopping") {
+      const result = yield* confirmAndSettleStop(input.threadId, input.runId);
+      return result.released;
+    }
+    const inspection = yield* inspectRunStopState(input.threadId, input.runId);
+    if (!inspection.runTerminal || inspection.hasRunningProviderTurn) {
+      return false;
+    }
+    yield* sql
+      .withTransaction(
+        sql`
+          DELETE FROM xtwork_leader_run_leases
+          WHERE thread_id = ${input.threadId}
+            AND run_id = ${input.runId}
+            AND state != 'stopping'
+            AND stop_reason IS NULL
+        `,
+      )
+      .pipe(Effect.mapError(imError));
+    yield* schedule();
+    return true;
+  });
+
+  const reconcilePendingOutboxRuns = Effect.fnUntraced(function* () {
+    const hasOutbox = yield* tableExists("orchestration_v2_effect_outbox");
+    if (!hasOutbox) return;
+    const rows = yield* sql<{ readonly threadId: string; readonly runId: string }>`
+      SELECT DISTINCT
+        thread_id AS "threadId",
+        json_extract(payload_json, '$.runId') AS "runId"
+      FROM orchestration_v2_effect_outbox
+      WHERE status = 'pending'
+        AND effect_type IN ('provider-turn.start', 'provider-turn.restart')
+        AND json_extract(payload_json, '$.runId') IS NOT NULL
+    `.pipe(Effect.orElseSucceed(() => [] as const));
+    for (const row of rows) {
+      if (!row.threadId || !row.runId) continue;
+      const existing = yield* getLease(row.threadId, row.runId).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (!existing) {
+        yield* enqueueRunLease({ threadId: row.threadId, runId: row.runId }).pipe(Effect.ignore);
+      }
+    }
+  });
+
+  const sweep = Effect.fnUntraced(function* () {
+    yield* reconcilePendingOutboxRuns();
+    const leases = yield* listLeases();
+    const now = yield* nowMs();
+    for (const lease of leases) {
+      if (lease.state === "stopping" || lease.stopReason !== null) {
+        yield* confirmAndSettleStop(lease.threadId, lease.runId).pipe(Effect.ignore);
+        continue;
+      }
+      if (lease.state === "held") {
+        if (
+          lease.taskId !== null &&
+          lease.admittedAt !== null &&
+          now - lease.admittedAt >= executionTimeoutMs
+        ) {
+          yield* requestStop({
+            threadId: lease.threadId,
+            runId: lease.runId,
+            reason: "timeout",
+          }).pipe(Effect.ignore);
+          continue;
+        }
+        const inspection = yield* inspectRunStopState(lease.threadId, lease.runId);
+        if (inspection.runTerminal && !inspection.hasRunningProviderTurn) {
+          yield* onRunSettled({ threadId: lease.threadId, runId: lease.runId }).pipe(Effect.ignore);
+        }
+      }
+    }
+    yield* schedule();
+  });
+
+  const handleDomainEvent = Effect.fnUntraced(function* (event: {
+    readonly type: string;
+    readonly threadId: string;
+    readonly runId?: string | null | undefined;
+    readonly payload?: unknown;
+  }) {
+    const payload =
+      event.payload && typeof event.payload === "object"
+        ? (event.payload as Record<string, unknown>)
+        : undefined;
+    const runIdFromPayload =
+      typeof payload?.id === "string"
+        ? payload.id
+        : typeof payload?.runId === "string"
+          ? payload.runId
+          : undefined;
+    const runId = event.runId ?? runIdFromPayload ?? undefined;
+    if (event.type === "run.created" && runId) {
+      const status = typeof payload?.status === "string" ? payload.status : "starting";
+      if (status === "starting" || status === "running" || status === "waiting") {
+        yield* enqueueRunLease({ threadId: event.threadId, runId }).pipe(Effect.ignore);
+      }
+      return;
+    }
+    if (event.type === "run.updated" && runId) {
+      const status = typeof payload?.status === "string" ? payload.status : "";
+      if (status === "starting" || status === "running" || status === "waiting") {
+        yield* enqueueRunLease({ threadId: event.threadId, runId }).pipe(Effect.ignore);
+      } else if (
+        status === "completed" ||
+        status === "failed" ||
+        status === "cancelled" ||
+        status === "interrupted" ||
+        status === "rolled_back"
+      ) {
+        yield* onRunSettled({ threadId: event.threadId, runId }).pipe(Effect.ignore);
+      }
+      return;
+    }
+    if (event.type === "provider-turn.updated") {
+      const status = typeof payload?.status === "string" ? payload.status : "";
+      if (status !== "running") {
+        if (runId) {
+          yield* onRunSettled({ threadId: event.threadId, runId }).pipe(Effect.ignore);
+        } else {
+          const leases = yield* listLeases().pipe(Effect.orElseSucceed(() => []));
+          for (const lease of leases) {
+            if (lease.threadId === event.threadId) {
+              yield* onRunSettled({ threadId: lease.threadId, runId: lease.runId }).pipe(
+                Effect.ignore,
+              );
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (event.type === "thread.archived" || event.type === "thread.deleted") {
+      const leases = yield* listLeases().pipe(Effect.orElseSucceed(() => []));
+      for (const lease of leases) {
+        if (lease.threadId === event.threadId) {
+          yield* requestStop({
+            threadId: lease.threadId,
+            runId: lease.runId,
+            reason: "user",
+          }).pipe(Effect.ignore);
+        }
+      }
+    }
+  });
+
+  const startBackgroundLoops = Effect.fnUntraced(function* () {
+    if (loopsStarted) return;
+    loopsStarted = true;
+    if (deps.orchestrator) {
+      const orchestrator = deps.orchestrator;
+      const streamFiber = yield* Effect.forkDetach(
+        orchestrator.streamDomainEvents.pipe(
+          Stream.runForEach((event) =>
+            handleDomainEvent({
+              type: event.type,
+              threadId: event.threadId,
+              runId: event.runId,
+              payload: event.payload,
+            }),
+          ),
+          Effect.ignore,
+          Effect.repeat(Schedule.spaced(Duration.millis(1_000))),
+        ),
+      );
+      backgroundFibers.push(streamFiber);
+    }
+    const sweeperFiber = yield* Effect.forkDetach(
+      sweep().pipe(
+        Effect.ignore,
+        Effect.repeat(Schedule.spaced(Duration.millis(sweepIntervalMs))),
+      ),
+    );
+    backgroundFibers.push(sweeperFiber);
+  });
+
+  const recoverOnStartup = Effect.fnUntraced(function* (options?: {
+    readonly startBackgroundLoops?: boolean;
+  }) {
+    const existingLeases = yield* listLeases();
+    for (const lease of existingLeases) {
+      if (lease.state === "stopping" || lease.stopReason !== null) {
+        yield* requestStop({
+          threadId: lease.threadId,
+          runId: lease.runId,
+          reason: lease.stopReason ?? "user",
+        }).pipe(Effect.ignore);
+        continue;
+      }
+      const inspection = yield* inspectRunStopState(lease.threadId, lease.runId);
+      if (inspection.runTerminal && !inspection.hasRunningProviderTurn) {
+        yield* sql`
+          DELETE FROM xtwork_leader_run_leases
+          WHERE thread_id = ${lease.threadId} AND run_id = ${lease.runId}
+        `.pipe(Effect.mapError(imError));
+      }
+    }
+    const hasRunsTable = yield* tableExists("orchestration_v2_projection_runs");
+    if (hasRunsTable) {
+      const activeRuns = yield* sql<{
+        readonly threadId: string;
+        readonly runId: string;
+        readonly status: string;
+      }>`
+        SELECT thread_id AS "threadId", run_id AS "runId", status
+        FROM orchestration_v2_projection_runs
+        WHERE status IN ('starting', 'running', 'waiting')
+      `.pipe(Effect.orElseSucceed(() => [] as const));
+      const waitingRuns: Array<{ readonly threadId: string; readonly runId: string }> = [];
+      for (const run of activeRuns) {
+        const boundTask = yield* loadBoundTask(run.threadId);
+        if (!boundTask?.isWorkThread && (run.status === "running" || run.status === "waiting")) {
+          yield* enqueueRunLease({
+            threadId: run.threadId,
+            runId: run.runId,
+            initialState: "held",
+            deferSchedule: true,
+          }).pipe(Effect.ignore);
+        } else {
+          waitingRuns.push({ threadId: run.threadId, runId: run.runId });
+        }
+      }
+      for (const run of waitingRuns) {
+        yield* enqueueRunLease({
+          threadId: run.threadId,
+          runId: run.runId,
+          initialState: "waiting",
+          deferSchedule: true,
+        }).pipe(Effect.ignore);
+      }
+    }
+    yield* reconcilePendingOutboxRuns();
+    yield* schedule();
+    enableXtworkCheckoutLeaseGate(gateOwner);
+    if (deps.effectOutbox) {
+      yield* deps.effectOutbox.notifyAvailable(MAX_BACKGROUND_SLOTS).pipe(Effect.ignore);
+    }
+    if (options?.startBackgroundLoops !== false) {
+      yield* startBackgroundLoops();
+    }
+  });
+
+  const shutdown = Effect.fnUntraced(function* () {
+    disableXtworkCheckoutLeaseGate(gateOwner);
+    const fibers = backgroundFibers.splice(0, backgroundFibers.length);
+    loopsStarted = false;
+    yield* Effect.forEach(fibers, (fiber) => Fiber.interrupt(fiber).pipe(Effect.ignore), {
+      discard: true,
+    });
+  });
+
+  const scheduler: CheckoutScheduler = {
+    enqueueRunLease,
+    schedule,
+    onRunSettled,
+    requestStop,
+    stopTask,
+    confirmAndSettleStop,
+    sweep,
+    recoverOnStartup,
+    shutdown,
+    listLeases,
+    getLease,
+  };
+  return scheduler;
+});
