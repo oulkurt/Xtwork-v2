@@ -156,6 +156,7 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
     await Effect.runPromise(
       Effect.gen(function* () {
         const leaders = yield* makeLeaderStore();
+        yield* leaders.ensureDefaultLeader();
         yield* leaders.updateLeader(DEFAULT_LEADER_ID, {
           imPolicy: sanitizeImDelegationPolicy({
             ownerDm: { delegationMode: "always_ask", progressReportMode: "completion_and_blocked", allowedProjectIds: [] },
@@ -298,6 +299,7 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
     await Effect.runPromise(
       Effect.gen(function* () {
         const leaders = yield* makeLeaderStore();
+        yield* leaders.ensureDefaultLeader();
         yield* leaders.updateLeader(DEFAULT_LEADER_ID, {
           imPolicy: sanitizeImDelegationPolicy({
             ownerDm: {
@@ -772,6 +774,7 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
     await Effect.runPromise(
       Effect.gen(function* () {
         const leaders = yield* makeLeaderStore();
+        yield* leaders.ensureDefaultLeader();
         const approvals = new ImApprovals();
         const pendingBindingSyncs = new Map<string, string>();
         const serviceLayer = Layer.succeed(XtworkIm, {
@@ -1444,6 +1447,7 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
         ) VALUES ('bind-legacy-1', ${DEFAULT_LEADER_ID}, 'conn-legacy-wechat', 1, 1, 1000, NULL)`;
 
         const leaders = yield* makeLeaderStore();
+        yield* leaders.ensureDefaultLeader();
         const migrated = yield* leaders.activeBindingForConnection("conn-legacy-wechat");
         expect(migrated?.platform).toBeNull();
 

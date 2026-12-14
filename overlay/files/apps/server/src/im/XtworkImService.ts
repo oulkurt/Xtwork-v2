@@ -30,6 +30,7 @@ import {
   hashArgs,
   imError,
   ImApprovals,
+  ImError,
   isImThread,
   normalizeExecutionContext,
   resolveProgressReportMode,
@@ -37,7 +38,6 @@ import {
   untrustedEnvelope,
   type AwarenessScope,
   type ImDelegationPolicy,
-  type ImError,
   type ImProgressReportMode,
   type ReplyAudience,
   type TurnExecutionContext,
@@ -490,7 +490,7 @@ export const makeBridgeEventHandler = (
       if (connId && host.available) {
         const claimed = isConnectionClaimed(payload);
         const binding = yield* leaders
-          .ensureBinding(connId, DEFAULT_LEADER_ID, connPlatform, claimed)
+          .ensureBinding(connId, undefined, connPlatform, claimed)
           .pipe(Effect.orElseSucceed(() => undefined));
         if (!binding) return;
         const ownerLeader = yield* leaders.getLeader(binding.leaderId);
@@ -554,7 +554,7 @@ export const makeBridgeEventHandler = (
           if (connId) {
             const activeBinding = yield* leaders.activeBindingForConnection(connId).pipe(Effect.orElseSucceed(() => undefined));
             const currentBinding =
-              activeBinding ?? (yield* leaders.ensureBinding(connId, DEFAULT_LEADER_ID).pipe(Effect.orElseSucceed(() => undefined)));
+              activeBinding ?? (yield* leaders.ensureBinding(connId).pipe(Effect.orElseSucceed(() => undefined)));
             if (currentBinding) {
               const currentLeader = yield* leaders.getLeader(currentBinding.leaderId).pipe(Effect.orElseSucceed(() => undefined));
               const currentPaused = currentLeader?.status === "paused";
@@ -871,8 +871,8 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   const migratedRole = yield* tryWork(() => memory.read("role", undefined, DEFAULT_LEADER_ID)).pipe(
     Effect.orElseSucceed(() => ""),
   );
-  const defaultLeader = yield* leaders.ensureDefaultLeader();
-  if (migratedRole && !defaultLeader.role) {
+  const existingDefaultLeader = yield* leaders.getLeader(DEFAULT_LEADER_ID);
+  if (existingDefaultLeader && migratedRole && !existingDefaultLeader.role) {
     yield* leaders.updateLeader(DEFAULT_LEADER_ID, { role: migratedRole });
   }
 
@@ -884,7 +884,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     callRaw: (method: string, params?: BridgePayload, signal?: AbortSignal) => Promise<unknown>,
     triggerReplay = false,
   ) {
-    const defaultLdr = yield* leaders.ensureDefaultLeader();
+    const defaultLdr = yield* leaders.getLeader(DEFAULT_LEADER_ID);
     const allLeaders = yield* leaders.listLeaders();
     const leaderById = new Map(allLeaders.map((l) => [l.id, l]));
     const leaderPauseGenerations = Object.fromEntries(allLeaders.map((l) => [l.id, l.pauseGeneration]));
@@ -906,7 +906,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
       const connPlatform = sanitizeBindingPlatform(conn.platform) ?? undefined;
       const claimed = isConnectionClaimed(conn);
       const binding = yield* leaders
-        .ensureBinding(conn.id, DEFAULT_LEADER_ID, connPlatform, claimed)
+        .ensureBinding(conn.id, undefined, connPlatform, claimed)
         .pipe(Effect.orElseSucceed(() => undefined));
       if (!binding) continue;
       const leaderRecord = leaderById.get(binding.leaderId);
@@ -930,9 +930,13 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           leaderPauseGenerations,
           leaderPausedById,
           leaderPauseVersions,
-          defaultLeaderPaused: defaultLdr.status === "paused",
-          defaultLeaderPauseGeneration: defaultLdr.pauseGeneration,
-          defaultLeaderPauseVersion: defaultLdr.pauseVersion,
+          ...(defaultLdr
+            ? {
+                defaultLeaderPaused: defaultLdr.status === "paused",
+                defaultLeaderPauseGeneration: defaultLdr.pauseGeneration,
+                defaultLeaderPauseVersion: defaultLdr.pauseVersion,
+              }
+            : {}),
           ...(triggerReplay ? { triggerReplay: true } : {}),
         },
         signal,
@@ -993,53 +997,80 @@ const writeMethods = new Set([
 ]);
 const response = (value: unknown, status = 200) =>
   HttpServerResponse.jsonUnsafe(value ?? {}, { status, headers: { "cache-control": "no-store" } });
-const failure = (error: string, status: number) => response({ error }, status);
+const failure = (error: string, status: number, code?: string) =>
+  response({ error, ...(code ? { code } : {}) }, status);
+
+const parseOptionalDefaultProjectId = (
+  raw: unknown,
+): { readonly ok: true; readonly present: false } | { readonly ok: true; readonly present: true; readonly value: string | null } | { readonly ok: false; readonly error: string } => {
+  if (raw === undefined) return { ok: true, present: false };
+  if (raw === null) return { ok: true, present: true, value: null };
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) return { ok: true, present: true, value: trimmed };
+  }
+  return { ok: false, error: "无效的默认项目标识。" };
+};
 
 const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
   service: ImService,
   leaderId: string,
   forceNew: boolean,
+  deterministicKey?: string,
 ) {
-  if (!service.leaders || !service.orchestrator || !service.projects) {
-    return yield* imError("Leader workspace service is unavailable.");
-  }
-  const leader = yield* service.leaders.getLeader(leaderId);
-  if (!leader || leader.status === "archived") return yield* imError("Leader not found.");
-  if (!forceNew && leader.pinnedThreadId) {
-    const existing = yield* service.orchestrator.getThreadShell(ThreadId.make(leader.pinnedThreadId)).pipe(
-      Effect.orElseSucceed(() => null),
-    );
-    if (existing !== null && existing.deletedAt === null && existing.archivedAt === null) {
-      return { leader, threadId: leader.pinnedThreadId };
-    }
-  }
-  const { projectId } = yield* service.projects.ensureScratchProject;
-  const threadId = ThreadId.make(`xtwork-leader-${leader.id}-${randomUUID().slice(0, 8)}`);
-  const commandId = CommandId.make(`leader-thread:${leader.id}:${Date.now()}:${randomUUID().slice(0, 6)}`);
-  yield* service.orchestrator.dispatch({
-    type: "thread.create",
-    commandId,
-    threadId,
-    projectId,
-    title: leader.name,
-    modelSelection: { instanceId: PI_INSTANCE_ID, model: `${MODEL_PROVIDER}/${STANDARD_MODEL}` },
-    worktreePath: null,
-    branch: null,
-    runtimeMode: "approval-required",
-    interactionMode: "default",
-    createdBy: "user",
-    creationSource: "server",
-  });
-  const updated = (yield* service.leaders.updateLeader(leader.id, { pinnedThreadId: threadId })) ?? leader;
-  return { leader: updated, threadId };
+  return yield* withLeaderLock(
+    service,
+    leaderId,
+    Effect.gen(function* () {
+      if (!service.leaders || !service.orchestrator || !service.projects) {
+        return yield* imError("Leader workspace service is unavailable.");
+      }
+      const leader = yield* service.leaders.getLeader(leaderId);
+      if (!leader || leader.status === "archived") return yield* imError("Leader not found.");
+      if (!forceNew && leader.pinnedThreadId) {
+        const existing = yield* service.orchestrator.getThreadShell(ThreadId.make(leader.pinnedThreadId)).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (existing !== null && existing.deletedAt === null && existing.archivedAt === null) {
+          return { leader, threadId: leader.pinnedThreadId };
+        }
+      }
+      const threadId = !forceNew && deterministicKey
+        ? ThreadId.make(`xtwork-leader-${leader.id}-${hashArgs([leader.id, deterministicKey]).slice(0, 8)}`)
+        : ThreadId.make(`xtwork-leader-${leader.id}-${randomUUID().slice(0, 8)}`);
+      const existingDeterministic = !forceNew && deterministicKey
+        ? yield* service.orchestrator.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null))
+        : null;
+      if (!existingDeterministic || existingDeterministic.deletedAt !== null || existingDeterministic.archivedAt !== null) {
+        const { projectId } = yield* service.projects.ensureScratchProject;
+        const commandId = !forceNew && deterministicKey
+          ? CommandId.make(`leader-thread:${leader.id}:${hashArgs(deterministicKey).slice(0, 16)}`)
+          : CommandId.make(`leader-thread:${leader.id}:${Date.now()}:${randomUUID().slice(0, 6)}`);
+        yield* service.orchestrator.dispatch({
+          type: "thread.create",
+          commandId,
+          threadId,
+          projectId,
+          title: leader.name,
+          modelSelection: { instanceId: PI_INSTANCE_ID, model: `${MODEL_PROVIDER}/${STANDARD_MODEL}` },
+          worktreePath: null,
+          branch: null,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdBy: "user",
+          creationSource: "server",
+        });
+      }
+      const updated = (yield* service.leaders.updateLeader(leader.id, { pinnedThreadId: threadId })) ?? leader;
+      return { leader: updated, threadId };
+    }),
+  );
 });
 
 const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, leaderId: string) {
   if (!service.leaders) return yield* imError("Leader service is unavailable.");
-  const leader =
-    (yield* service.leaders.getLeader(leaderId)) ??
-    (leaderId === DEFAULT_LEADER_ID ? yield* service.leaders.ensureDefaultLeader() : undefined);
-  if (!leader) return yield* imError("Leader not found.");
+  const leader = yield* service.leaders.getLeader(leaderId);
+  if (!leader) return yield* new ImError({ message: "Leader not found.", code: "LEADER_NOT_FOUND" });
   const bindings = yield* service.leaders.listBindings(leader.id);
   const rawConnections = service.host?.available
     ? yield* call(service.host, "connections.list", {}).pipe(
@@ -1065,7 +1096,7 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
     if (isRecord(conn) && typeof conn.id === "string") {
       const connPlatform = sanitizeBindingPlatform(conn.platform) ?? undefined;
       const claimed = isConnectionClaimed(conn);
-      const binding = yield* service.leaders.ensureBinding(conn.id, DEFAULT_LEADER_ID, connPlatform, claimed).pipe(
+      const binding = yield* service.leaders.ensureBinding(conn.id, undefined, connPlatform, claimed).pipe(
         Effect.orElseSucceed(() => undefined),
       );
       if (binding && ((connPlatform && binding.platform !== connPlatform) || (claimed && !binding.claimed))) {
@@ -1536,6 +1567,90 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       : Option.some({} as unknown);
     const params = Option.isSome(body) && isRecord(body.value) ? body.value : {};
 
+    if (segments.length === 2 && segments[1] === "primary") {
+      if (!writing) {
+        const primaryLeaderId = yield* service.leaders.getPrimaryLeaderId();
+        const leader = primaryLeaderId ? yield* service.leaders.getLeader(primaryLeaderId) : undefined;
+        const activeLeader = leader && leader.status !== "archived" ? leader : null;
+        return response({
+          primaryLeaderId: activeLeader ? activeLeader.id : null,
+          leader: activeLeader,
+          onboardingRequired: activeLeader === null,
+        });
+      }
+      if (request.method === "POST") {
+        const clientRequestId =
+          typeof params.clientRequestId === "string" ? params.clientRequestId.trim() : "";
+        if (!clientRequestId) {
+          return failure("缺少有效的请求标识。", 400, "INVALID_PRIMARY_REQUEST");
+        }
+        const name = typeof params.name === "string" ? params.name.trim() : "";
+        if (!name) {
+          return failure("请填写总主管名字。", 400, "INVALID_LEADER_NAME");
+        }
+        const roleText = typeof params.role === "string" ? params.role : undefined;
+        if (roleText !== undefined && Buffer.byteLength(roleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
+          return failure("角色说明不能超过 64 KiB。", 400);
+        }
+        const parsedProject = parseOptionalDefaultProjectId(params.defaultProjectId);
+        if (!parsedProject.ok) {
+          return failure(parsedProject.error, 400);
+        }
+        const created = yield* service.leaders
+          .createPrimaryLeader({
+            clientRequestId,
+            name,
+            ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
+            ...(roleText !== undefined ? { role: roleText } : {}),
+            ...(parsedProject.present ? { defaultProjectId: parsedProject.value } : {}),
+          })
+          .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+        if (created._tag === "Failure") {
+          const code = created.failure.code;
+          const status = code === "PRIMARY_LEADER_ALREADY_EXISTS" ? 409 : 400;
+          return failure(created.failure.message, status, code);
+        }
+        if (created.success.created && service.memory && roleText !== undefined && roleText.length > 0) {
+          yield* tryWork(() => service.memory!.write("role", roleText, undefined, created.success.leader.id)).pipe(
+            Effect.ignore,
+          );
+        }
+        const threadOutcome = yield* ensureLeaderDesktopThread(
+          service,
+          created.success.leader.id,
+          false,
+          `primary:${clientRequestId}`,
+        ).pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+        if (threadOutcome._tag === "Failure") {
+          return failure(threadOutcome.failure.message, 503, threadOutcome.failure.code);
+        }
+        return response({
+          primaryLeaderId: created.success.primaryLeaderId,
+          leader: threadOutcome.success.leader,
+          threadId: threadOutcome.success.threadId,
+        });
+      }
+      if (request.method === "PATCH") {
+        const nextPrimaryLeaderId =
+          typeof params.primaryLeaderId === "string" ? params.primaryLeaderId.trim() : "";
+        if (!nextPrimaryLeaderId) {
+          return failure("请指定有效的总主管标识。", 400, "INVALID_PRIMARY_LEADER");
+        }
+        const updated = yield* service.leaders
+          .setPrimaryLeader(nextPrimaryLeaderId)
+          .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+        if (updated._tag === "Failure") {
+          const status = updated.failure.code === "LEADER_NOT_FOUND" ? 404 : 400;
+          return failure(updated.failure.message, status, updated.failure.code);
+        }
+        return response({
+          primaryLeaderId: updated.success.primaryLeaderId,
+          leader: updated.success.leader,
+        });
+      }
+      return failure("找不到对应的总主管操作。", 405);
+    }
+
     if (writing && segments.length === 2 && segments[1] === "promote-thread") {
       if (!service.orchestrator) return failure("对话编排服务暂不可用。", 503);
       const threadIdStr = typeof params.threadId === "string" ? params.threadId.trim() : "";
@@ -1563,6 +1678,10 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       const roleText = typeof params.role === "string" ? params.role : undefined;
       if (roleText !== undefined && Buffer.byteLength(roleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
         return failure("角色说明不能超过 64 KiB。", 400);
+      }
+      const parsedPromoteProject = parseOptionalDefaultProjectId(params.defaultProjectId);
+      if (!parsedPromoteProject.ok) {
+        return failure(parsedPromoteProject.error, 400);
       }
       const awarenessScope: AwarenessScope = isRecord(params.awarenessScope)
         ? {
@@ -1597,6 +1716,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
           ...(roleText !== undefined ? { role: roleText } : {}),
           pinnedThreadId: threadIdStr,
+          ...(parsedPromoteProject.present ? { defaultProjectId: parsedPromoteProject.value } : {}),
           awarenessScope,
         })
         .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
@@ -1618,7 +1738,6 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     }
 
     if (!writing && segments.length === 1) {
-      yield* service.leaders.ensureDefaultLeader();
       const leaders = yield* service.leaders.listLeaders();
       const items = yield* Effect.forEach(leaders, (leader) =>
         fetchLeaderOverview(service, leader.id).pipe(
@@ -1663,6 +1782,10 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (roleText !== undefined && Buffer.byteLength(roleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
         return failure("角色说明不能超过 64 KiB。", 400);
       }
+      const parsedCreateProject = parseOptionalDefaultProjectId(params.defaultProjectId);
+      if (!parsedCreateProject.ok) {
+        return failure(parsedCreateProject.error, 400);
+      }
       const awarenessScope = isRecord(params.awarenessScope)
         ? ({
             kind:
@@ -1692,6 +1815,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           name,
           ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
           ...(roleText !== undefined ? { role: roleText } : {}),
+          ...(parsedCreateProject.present ? { defaultProjectId: parsedCreateProject.value } : {}),
           ...(awarenessScope ? { awarenessScope } : {}),
           ...(imPolicy ? { imPolicy } : {}),
         })
@@ -1707,7 +1831,11 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
 
     if (!writing && subAction === "overview") {
       return yield* fetchLeaderOverview(service, leaderId).pipe(
-        Effect.match({ onSuccess: (val) => response(val), onFailure: (err) => failure(err.message, 400) }),
+        Effect.mapError((cause) => imError(cause)),
+        Effect.match({
+          onSuccess: (val) => response(val),
+          onFailure: (err) => failure(err.message, err.code === "LEADER_NOT_FOUND" ? 404 : 400, err.code),
+        }),
       );
     }
 
@@ -1777,6 +1905,10 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           const existingTarget = yield* leadersStore.getLeader(leaderId);
           if (!existingTarget || existingTarget.status === "archived") {
             return failure("找不到对应的领航员。", 404);
+          }
+          const currentPrimaryId = yield* leadersStore.getPrimaryLeaderId();
+          if (currentPrimaryId === existingTarget.id) {
+            return failure("当前总主管不可直接归档，请先指定新的总主管后再归档。", 409, "PRIMARY_LEADER_ARCHIVE_FORBIDDEN");
           }
           if (!service.host?.available) {
             return failure("远程连接服务离线，无法确认暂停积压队列是否已清空，暂不可归档。", 503);
@@ -1872,7 +2004,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             const currentBinding =
               (yield* leadersStore.activeBindingForConnection(connId)) ??
               (yield* leadersStore
-                .ensureBinding(connId, DEFAULT_LEADER_ID, connPlatform, connClaimed)
+                .ensureBinding(connId, undefined, connPlatform, connClaimed)
                 .pipe(Effect.orElseSucceed(() => undefined)));
             if (!currentBinding) continue;
             recordBindingEpoch(service, currentBinding.connectionId, currentBinding.epoch);
@@ -1914,8 +2046,12 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             .archiveLeader(leaderId)
             .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
           if (archived._tag === "Failure") {
-            const status = archived.failure.code === "LEADER_HAS_ACTIVE_BINDINGS" ? 409 : 400;
-            return failure(archived.failure.message, status);
+            const status =
+              archived.failure.code === "LEADER_HAS_ACTIVE_BINDINGS" ||
+              archived.failure.code === "PRIMARY_LEADER_ARCHIVE_FORBIDDEN"
+                ? 409
+                : 400;
+            return failure(archived.failure.message, status, archived.failure.code);
           }
           if (!archived.success) {
             return failure("找不到对应的领航员。", 404);
@@ -1925,13 +2061,17 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       );
     }
 
-    if (writing && subAction === "update") {
+    if (writing && ((request.method === "PATCH" && segments.length === 2) || subAction === "update")) {
       if (params.name !== undefined && (typeof params.name !== "string" || params.name.trim().length === 0)) {
         return failure("领航员名字不能为空。", 400);
       }
       const roleText = typeof params.role === "string" ? params.role : undefined;
       if (roleText !== undefined && Buffer.byteLength(roleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
         return failure("角色说明不能超过 64 KiB。", 400);
+      }
+      const parsedUpdateProject = parseOptionalDefaultProjectId(params.defaultProjectId);
+      if (!parsedUpdateProject.ok) {
+        return failure(parsedUpdateProject.error, 400);
       }
       return yield* withLeaderLock(
         service,
@@ -1984,6 +2124,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             ...(typeof params.name === "string" ? { name: params.name } : {}),
             ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
             ...(roleText !== undefined ? { role: roleText } : {}),
+            ...(parsedUpdateProject.present ? { defaultProjectId: parsedUpdateProject.value } : {}),
             ...(awarenessScope ? { awarenessScope } : {}),
             ...(imPolicy ? { imPolicy } : {}),
           });
@@ -2627,7 +2768,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             const connPlatform = sanitizeBindingPlatform(conn.platform) ?? undefined;
             const claimed = isConnectionClaimed(conn);
             const binding = yield* leadersStore
-              .ensureBinding(connId, DEFAULT_LEADER_ID, connPlatform, claimed)
+              .ensureBinding(connId, undefined, connPlatform, claimed)
               .pipe(Effect.orElseSucceed(() => undefined));
             if (!binding) return null;
             if ((connPlatform && binding.platform !== connPlatform) || (claimed && !binding.claimed)) {

@@ -312,6 +312,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           const leaderMemories = yield* makeLeaderMemoryStore();
           yield* leaders.updateLeader(DEFAULT_LEADER_ID, { pinnedThreadId: "thread-nav-pinned" });
 
@@ -549,6 +550,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           const leaderMemories = yield* makeLeaderMemoryStore();
           const mentions = yield* makeLeaderMentionService({
             leaders,

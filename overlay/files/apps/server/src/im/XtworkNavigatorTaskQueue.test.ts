@@ -282,6 +282,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           const queue = yield* makeLeaderTaskQueue({
             leaders,
             orchestrator: fakeOrch.service as never,
@@ -406,6 +407,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           leadersRef = leaders as never;
           const engLeader = yield* leaders.createLeader({
             name: "研发领航员",
@@ -494,6 +496,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           const queue = yield* makeLeaderTaskQueue({
             leaders,
             orchestrator: fakeOrch.service as never,
@@ -573,6 +576,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           yield* leaders.updateLeader(DEFAULT_LEADER_ID, { status: "paused" });
           const engLeader = yield* leaders.createLeader({ name: "代码评审", role: "评审" });
           yield* leaders.updateLeader(engLeader.id, { status: "paused" });

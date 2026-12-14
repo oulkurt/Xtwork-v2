@@ -209,7 +209,10 @@ export const makeDispatcher = Effect.fnUntraced(function* (
   for (const row of legacyRows) {
     const ctx = contextOf(row);
     if (!ctx.connectionId || ctx.bindingId) continue;
-    const binding = yield* leaders.ensureBinding(ctx.connectionId, ctx.leaderId ?? DEFAULT_LEADER_ID);
+    const binding = yield* leaders
+      .ensureBinding(ctx.connectionId, ctx.leaderId ?? DEFAULT_LEADER_ID)
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (!binding) continue;
     const migrated = normalizeExecutionContext({
       ...ctx,
       leaderId: binding.leaderId,
@@ -279,7 +282,7 @@ export const makeDispatcher = Effect.fnUntraced(function* (
         return yield* imError("Rejected replayed IM dispatch whose historical tuple conflicts with stored delivery.");
       }
     } else if (!previous) {
-      binding = yield* leaders.ensureBinding(inbound.connectionId, DEFAULT_LEADER_ID);
+      binding = yield* leaders.ensureBinding(inbound.connectionId);
     }
     const activeLeaderId = prevContext
       ? (prevContext.leaderId ?? DEFAULT_LEADER_ID)
