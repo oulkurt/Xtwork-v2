@@ -2045,4 +2045,45 @@ describe("resolveStdioSpawnInvocation Windows command resolution", () => {
       ),
     ).toThrow(McpTransportError);
   });
+
+  it("prefers PATHEXT executable in a later PATH directory over an earlier extensionless POSIX shim", () => {
+    const files = new Set([
+      "C:\\msys64\\usr\\bin\\npx",
+      "C:\\Program Files\\nodejs\\npx.cmd",
+    ]);
+    const result = resolveStdioSpawnInvocation(
+      "npx",
+      ["-y", "pkg"],
+      {
+        PATH: "C:\\msys64\\usr\\bin;C:\\Program Files\\nodejs",
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+      },
+      {
+        platform: "win32",
+        isFile: (candidate) => files.has(candidate),
+      },
+    );
+    expect(result.command).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(result.windowsVerbatimArguments).toBe(true);
+    expect(result.args[3]).toContain("C:\\Program^ Files\\nodejs\\npx.cmd");
+  });
+
+  it("resolves relative command with relative cwd to a single absolute path without double-joining cwd", () => {
+    const files = new Set(["C:\\workspace\\demo\\bin\\serve.cmd"]);
+    const result = resolveStdioSpawnInvocation(
+      ".\\bin\\serve.cmd",
+      ["--port", "3000"],
+      { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+      {
+        platform: "win32",
+        cwd: "demo",
+        baseDir: "C:\\workspace",
+        isFile: (candidate) => files.has(candidate),
+      },
+    );
+    expect(result.command).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(result.windowsVerbatimArguments).toBe(true);
+    expect(result.args[3]).toContain("C:\\workspace\\demo\\bin\\serve.cmd");
+    expect(result.args[3]).not.toContain("demo\\demo");
+  });
 });

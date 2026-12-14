@@ -79,20 +79,23 @@ const findWindowsCommand = (
   command: string,
   env: NodeJS.ProcessEnv,
   cwd: string | undefined,
+  baseDir: string,
   isFile: (filePath: string) => boolean,
 ): string | null => {
   const pathExt = parseWindowsPathExt(env);
   const lower = command.toLowerCase();
   const hasPathExt = pathExt.some((ext) => lower.endsWith(ext.toLowerCase()));
-  const candidatesFor = (base: string): readonly string[] =>
-    hasPathExt ? [base] : [...pathExt.map((ext) => `${base}${ext}`), base];
 
   if (command.includes("/") || command.includes("\\")) {
-    const probeBase =
-      !win32Path.isAbsolute(command) && cwd !== undefined
-        ? win32Path.join(cwd, command)
-        : command;
-    for (const candidate of candidatesFor(probeBase)) {
+    const resolvedBase = win32Path.isAbsolute(command)
+      ? command
+      : cwd !== undefined
+        ? win32Path.resolve(win32Path.resolve(baseDir, cwd), command)
+        : win32Path.resolve(baseDir, command);
+    const candidates = hasPathExt
+      ? [resolvedBase]
+      : [...pathExt.map((ext) => `${resolvedBase}${ext}`), resolvedBase];
+    for (const candidate of candidates) {
       if (isFile(candidate)) return candidate;
     }
     return null;
@@ -107,14 +110,27 @@ const findWindowsCommand = (
   const searchDirs =
     bundledNodeBin && bundledNodeBin.length > 0 ? [...pathDirs, bundledNodeBin] : pathDirs;
 
+  const uniqueDirs: string[] = [];
   const seen = new Set<string>();
   for (const dir of searchDirs) {
     const dedupeKey = dir.toLowerCase();
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
+    uniqueDirs.push(dir);
+  }
+
+  for (const dir of uniqueDirs) {
     const base = win32Path.join(dir, command);
-    for (const candidate of candidatesFor(base)) {
+    const candidates = hasPathExt ? [base] : pathExt.map((ext) => `${base}${ext}`);
+    for (const candidate of candidates) {
       if (isFile(candidate)) return candidate;
+    }
+  }
+
+  if (!hasPathExt) {
+    for (const dir of uniqueDirs) {
+      const bareCandidate = win32Path.join(dir, command);
+      if (isFile(bareCandidate)) return bareCandidate;
     }
   }
   return null;
@@ -127,6 +143,7 @@ export function resolveStdioSpawnInvocation(
   options?: {
     readonly platform?: NodeJS.Platform;
     readonly cwd?: string;
+    readonly baseDir?: string;
     readonly isFile?: (filePath: string) => boolean;
   },
 ): StdioSpawnInvocation {
@@ -136,7 +153,8 @@ export function resolveStdioSpawnInvocation(
   }
 
   const isFile = options?.isFile ?? defaultIsRegularFile;
-  const resolved = findWindowsCommand(command, env, options?.cwd, isFile) ?? command;
+  const baseDir = options?.baseDir ?? process.cwd();
+  const resolved = findWindowsCommand(command, env, options?.cwd, baseDir, isFile) ?? command;
   const hasExplicitExt = /\.[A-Za-z0-9]+$/.test(win32Path.basename(resolved));
   const needsCmdShell =
     isWindowsBatchPath(resolved) ||
