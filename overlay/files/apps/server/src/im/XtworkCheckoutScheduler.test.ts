@@ -2479,7 +2479,7 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
             runs: ReadonlyArray<{
               readonly id: string;
               readonly ordinal: number;
-              readonly status: "starting" | "running" | "interrupted" | "completed";
+              readonly status: OrchestrationV2ThreadProjection["runs"][number]["status"];
               readonly userMessageId: string;
             }>,
           ): OrchestrationV2ThreadProjection => ({
@@ -2595,7 +2595,7 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
                       id: String(r.id),
                       ordinal: r.ordinal,
                       status: r.status,
-                      userMessageId: r.userMessageId ?? null,
+                      userMessageId: String(r.userMessageId),
                     }),
                   );
                   snapshots.set(cmd.threadId, {
@@ -3148,6 +3148,114 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
             "launch/stop:task-rapid-direct:stopped",
           ]);
         }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("stops already-timed-out held work leases during recoverOnStartup before enabling EffectOutbox claim gate", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            CREATE TABLE IF NOT EXISTS orchestration_v2_effect_outbox (
+              effect_id TEXT PRIMARY KEY,
+              command_id TEXT NOT NULL,
+              thread_id TEXT NOT NULL,
+              effect_type TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              status TEXT NOT NULL,
+              attempt_count INTEGER NOT NULL DEFAULT 0,
+              available_at TEXT NOT NULL,
+              lease_owner TEXT,
+              lease_expires_at TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              completed_at TEXT,
+              last_error TEXT
+            )
+          `;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-startup-timeout",
+            name: "小瞳总主管",
+          });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+          yield* createWorkTaskSql(sql, {
+            id: "task-expired-boot",
+            leaderId: chief.leader.id,
+            threadId: "thr-expired-boot",
+            originThreadId: "thr-chief-expired-boot",
+            projectId: "proj-expired-boot",
+            workspaceMode: "write",
+          });
+          taskQueue.registerTaskBindings([(yield* taskQueue.getTask("task-expired-boot"))!]);
+
+          const now = yield* Clock.currentTimeMillis;
+            const interrupted: string[] = [];
+            const scheduler = yield* makeCheckoutScheduler({
+              leaders,
+              taskQueue,
+              effectOutbox: outbox,
+              executionTimeoutMs: 1_000,
+              sweepIntervalMs: 60_000,
+              resolveCheckoutKey: () => Effect.succeed("/checkout/expired-boot"),
+              orchestrator: {
+                dispatch: (cmd: { readonly type: string; readonly runId?: string }) =>
+                  Effect.sync(() => {
+                    if (cmd.type === "run.interrupt" && cmd.runId) {
+                      interrupted.push(cmd.runId);
+                    }
+                    return { sequence: 1, storedEvents: [] };
+                  }),
+                streamDomainEvents: Stream.never,
+              } as never,
+              inspectRunState: () =>
+                Effect.succeed({
+                  runTerminal: false,
+                  hasRunningProviderTurn: true,
+                  confirmed: true,
+                }),
+            });
+
+            yield* sql`
+              INSERT INTO xtwork_leader_run_leases (
+                ticket, thread_id, run_id, task_id, checkout_key, workspace_mode, state, slot, admitted_at, stop_reason
+              )
+              VALUES (
+                1, 'thr-expired-boot', 'run-expired-boot', 'task-expired-boot', '/checkout/expired-boot', 'write', 'held', 1, ${now - 30_000}, NULL
+              )
+            `;
+            yield* sql`
+              UPDATE xtwork_leader_tasks
+              SET status = 'in_progress', run_id = 'run-expired-boot'
+              WHERE id = 'task-expired-boot'
+            `;
+            yield* outbox.enqueue([
+              {
+                id: "eff-expired-boot-start",
+                commandId: CommandId.make("cmd-expired-boot-start"),
+                threadId: ThreadId.make("thr-expired-boot"),
+                request: {
+                  type: "provider-turn.start",
+                  runId: RunId.make("run-expired-boot"),
+                },
+              },
+            ]);
+
+            yield* scheduler.recoverOnStartup({ strict: true, startBackgroundLoops: false });
+            expect(isXtworkCheckoutLeaseGateEnabled()).toBe(true);
+            expect(interrupted).toEqual(["run-expired-boot"]);
+            const lease = yield* scheduler.getLease("thr-expired-boot", "run-expired-boot");
+            expect(lease?.state).toBe("stopping");
+            expect(lease?.stopReason).toBe("timeout");
+            const claimed = yield* outbox.claimNext({ workerId: "worker-expired-boot" });
+            expect(Option.isNone(claimed)).toBe(true);
+          yield* scheduler.shutdown();
+        }).pipe(
+          Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(sqliteMemoryLayer))),
+        ),
       ),
     );
   });

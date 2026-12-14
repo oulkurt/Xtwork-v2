@@ -597,15 +597,18 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
         .pipe(Effect.exit);
       if (Exit.isSuccess(snapRes)) {
         const proj = snapRes.value.projection;
-        const run = proj.runs.find((candidate) => candidate.id === runId);
+        const projRuns = Array.isArray(proj.runs) ? proj.runs : [];
+        const projAttempts = Array.isArray(proj.attempts) ? proj.attempts : [];
+        const projTurns = Array.isArray(proj.providerTurns) ? proj.providerTurns : [];
+        const run = projRuns.find((candidate) => candidate.id === runId);
         if (run && isTerminalRunStatus(run.status)) {
           const attemptIds = new Set<string>(
-            proj.attempts.filter((attempt) => attempt.runId === runId).map((attempt) => attempt.id),
+            projAttempts.filter((attempt) => attempt.runId === runId).map((attempt) => attempt.id),
           );
           if (run.activeAttemptId) {
             attemptIds.add(run.activeAttemptId);
           }
-          const hasRunningProviderTurn = proj.providerTurns.some(
+          const hasRunningProviderTurn = projTurns.some(
             (turn) =>
               turn.runAttemptId !== null &&
               attemptIds.has(turn.runAttemptId) &&
@@ -624,17 +627,20 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
         .pipe(Effect.exit);
       if (Exit.isSuccess(recordsRes)) {
         const records = recordsRes.value;
-        const run = records.runs.find((candidate) => candidate.id === runId);
+        const recRuns = Array.isArray(records.runs) ? records.runs : [];
+        const recAttempts = Array.isArray(records.attempts) ? records.attempts : [];
+        const recTurns = Array.isArray(records.providerTurns) ? records.providerTurns : [];
+        const run = recRuns.find((candidate) => candidate.id === runId);
         if (run && isTerminalRunStatus(run.status)) {
           const attemptIds = new Set<string>(
-            records.attempts
+            recAttempts
               .filter((attempt) => attempt.runId === runId)
               .map((attempt) => attempt.id),
           );
           if (run.activeAttemptId) {
             attemptIds.add(run.activeAttemptId);
           }
-          const hasRunningProviderTurn = records.providerTurns.some(
+          const hasRunningProviderTurn = recTurns.some(
             (turn) =>
               turn.runAttemptId !== null &&
               attemptIds.has(turn.runAttemptId) &&
@@ -647,9 +653,15 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
         }
       }
     }
-    const hasRunsTable = yield* tableExists("orchestration_v2_projection_runs");
-    const hasTurnsTable = yield* tableExists("orchestration_v2_projection_provider_turns");
-    const hasAttemptsTable = yield* tableExists("orchestration_v2_projection_run_attempts");
+    const hasRunsTable = yield* tableExists("orchestration_v2_projection_runs").pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    const hasTurnsTable = yield* tableExists("orchestration_v2_projection_provider_turns").pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    const hasAttemptsTable = yield* tableExists("orchestration_v2_projection_run_attempts").pipe(
+      Effect.orElseSucceed(() => false),
+    );
     if (!hasRunsTable || !hasTurnsTable || !hasAttemptsTable) {
       return false;
     }
@@ -2222,6 +2234,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
     return yield* Effect.gen(function* () {
       yield* recoverActiveUserLeases({ strict });
       const existingLeases = yield* listLeases();
+      const recoveryNow = yield* nowMs();
       for (const lease of existingLeases) {
         if (lease.state === "stopping" || lease.stopReason !== null) {
           const stopEff = requestStop({
@@ -2242,6 +2255,24 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
             DELETE FROM xtwork_leader_run_leases
             WHERE thread_id = ${lease.threadId} AND run_id = ${lease.runId}
           `.pipe(Effect.mapError(imError));
+          continue;
+        }
+        if (
+          lease.state === "held" &&
+          lease.taskId !== null &&
+          lease.admittedAt !== null &&
+          recoveryNow - lease.admittedAt >= executionTimeoutMs
+        ) {
+          const timeoutEff = requestStop({
+            threadId: lease.threadId,
+            runId: lease.runId,
+            reason: "timeout",
+          });
+          if (strict) {
+            yield* timeoutEff;
+          } else {
+            yield* timeoutEff.pipe(Effect.ignore);
+          }
         }
       }
       const hasRunsTable = yield* tableExists("orchestration_v2_projection_runs", strict);
