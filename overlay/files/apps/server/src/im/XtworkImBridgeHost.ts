@@ -31,6 +31,8 @@ export function bridgeOptions(env = process.env): BridgeOptions | undefined {
   return { entry, dataDir, companionDir };
 }
 
+const MAX_PRE_READY_BRIDGE_EVENTS = 2048;
+
 interface BridgeConnection {
   readonly child: ChildProcessByStdio<Writable, Readable, null>;
   readonly pending: Map<number, { resolve(value: unknown): void; reject(error: Error): void }>;
@@ -38,6 +40,37 @@ interface BridgeConnection {
   readonly events: Array<[string, BridgePayload]>;
   ready: boolean;
   readonly failureReset: ReturnType<typeof setTimeout>;
+}
+
+const ALLOWED_BRIDGE_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "TZ",
+  "SYSTEMROOT",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "COMSPEC",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+]);
+
+export function filterBridgeEnv(sourceEnv: NodeJS.ProcessEnv): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    const upper = name.toUpperCase();
+    if (ALLOWED_BRIDGE_ENV_KEYS.has(upper) || upper.startsWith("LC_")) {
+      result[name] = value;
+    }
+  }
+  return result;
 }
 
 export class XtworkImBridgeHost {
@@ -73,11 +106,7 @@ export class XtworkImBridgeHost {
   start() {
     if (this.connection || this.closing || this.restart) return;
     const { entry, dataDir, companionDir } = this.options;
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-      ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "LANG", "TZ", "SystemRoot",
-        "APPDATA", "LOCALAPPDATA", "USERPROFILE", "ComSpec", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"].includes(name) ||
-      name.startsWith("LC_"),
-    ));
+    const env = filterBridgeEnv(process.env);
     const child = spawn(process.execPath, [entry], {
       env: {
         ...env,
@@ -86,6 +115,7 @@ export class XtworkImBridgeHost {
         XTWORK_IM_PROTOCOL_VERSION: "1",
       },
       stdio: ["pipe", "pipe", "inherit"],
+      windowsHide: true,
     });
     const connection: BridgeConnection = {
       child,
@@ -121,7 +151,12 @@ export class XtworkImBridgeHost {
           const payload = isRecord(frame.params) ? frame.params : frame.payload;
           if (typeof event !== "string" || !isRecord(payload)) throw new Error("Invalid IM bridge frame.");
           if (connection.ready) this.onEvent(event, payload);
-          else connection.events.push([event, payload]);
+          else {
+            if (connection.events.length >= MAX_PRE_READY_BRIDGE_EVENTS) {
+              connection.events.shift();
+            }
+            connection.events.push([event, payload]);
+          }
         }
       } catch {
         stop();

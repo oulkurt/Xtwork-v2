@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 
 const GT_DATA_FORMATS = ["ICU", "JSX", "STRING", null];
 const SOURCE_BRAND = "T3 Code";
@@ -350,16 +351,27 @@ export function brandTranslationCatalog(catalog, brandName, brandedMessageKeys) 
 export function assertNoLeakedUserVisibleBrand(distDir) {
   const leaks = [];
   for (const entry of readdirSync(distDir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const compression = entry.name.endsWith(".gz")
+      ? "gz"
+      : entry.name.endsWith(".br")
+        ? "br"
+        : null;
+    const baseName = compression ? entry.name.slice(0, -3) : entry.name;
     if (
-      !entry.isFile() ||
-      !/\.(?:mjs|js|html|css|json)$/.test(entry.name) ||
-      entry.name.endsWith(".map") ||
-      /(?:OpenSourceLicenses|THIRD_PARTY|package\.json)/i.test(entry.name)
+      !/\.(?:mjs|js|html|css|json)$/.test(baseName) ||
+      baseName.endsWith(".map") ||
+      /(?:OpenSourceLicenses|THIRD_PARTY|package\.json)/i.test(baseName)
     ) {
       continue;
     }
     const filePath = join(entry.parentPath, entry.name);
-    const content = readFileSync(filePath, "utf8");
+    const content =
+      compression === "gz"
+        ? gunzipSync(readFileSync(filePath)).toString("utf8")
+        : compression === "br"
+          ? brotliDecompressSync(readFileSync(filePath)).toString("utf8")
+          : readFileSync(filePath, "utf8");
     for (const phrase of USER_VISIBLE_BRAND_LEAKS) {
       if (content.includes(phrase)) {
         leaks.push(`${relative(distDir, filePath)}: ${phrase}`);

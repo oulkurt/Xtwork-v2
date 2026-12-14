@@ -178,29 +178,51 @@ export function threadContext(input: {
 /** Remembers which replies of each thread the agent has been shown, so context is not repeated. */
 export class ShownReplies {
   private readonly shown = new Map<string, Set<string>>();
+  private readonly maxThreads = 500;
+  private readonly maxRepliesPerThread = 500;
 
   /** Replies before `upTo` the agent has not been shown yet; marks them and `upTo` as shown. */
   take(thread: string, replies: readonly Reply[], upTo: string): Reply[] {
-    let seen = this.shown.get(thread);
-    if (!seen) {
-      seen = new Set();
-      this.shown.set(thread, seen);
-    }
+    const seen = this.touchThread(thread);
     const out: Reply[] = [];
     for (const reply of replies) {
       if (reply.id === upTo) break;
       if (!seen.has(reply.id)) out.push(reply);
     }
-    for (const reply of out) seen.add(reply.id);
-    seen.add(upTo);
+    for (const reply of out) this.rememberReply(seen, reply.id);
+    this.rememberReply(seen, upTo);
     return out;
   }
 
   /** The agent wrote this reply itself, through Xtwork. */
   add(thread: string, replyId: string): void {
-    const seen = this.shown.get(thread) ?? new Set<string>();
-    seen.add(replyId);
+    const seen = this.touchThread(thread);
+    this.rememberReply(seen, replyId);
+  }
+
+  private touchThread(thread: string): Set<string> {
+    let seen = this.shown.get(thread);
+    if (seen) {
+      this.shown.delete(thread);
+    } else {
+      if (this.shown.size >= this.maxThreads) {
+        const oldest = this.shown.keys().next().value;
+        if (oldest !== undefined) this.shown.delete(oldest);
+      }
+      seen = new Set<string>();
+    }
     this.shown.set(thread, seen);
+    return seen;
+  }
+
+  private rememberReply(seen: Set<string>, replyId: string): void {
+    if (seen.has(replyId)) {
+      seen.delete(replyId);
+    } else if (seen.size >= this.maxRepliesPerThread) {
+      const oldest = seen.values().next().value;
+      if (oldest !== undefined) seen.delete(oldest);
+    }
+    seen.add(replyId);
   }
 }
 

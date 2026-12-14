@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
-import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
+import type { AgentAwarenessThread, ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -813,13 +813,27 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
       },
     };
 
+    const reads: Array<{ runs: number; messages: number }> = [];
+    const history = Array.from({ length: 200 }, (_, i) => ({ id: `old-${i}`, userMessageId: `old-user-${i}`, status: "completed" }));
+    const allRuns = [...history, { id: "run-s3-1", userMessageId, status: "completed" }];
+    const allMessages = [
+      ...history.flatMap((run, i) => Array.from({ length: i % 5 }, (_, j) => ({ id: `${run.id}-${j}`, runId: run.id, role: "assistant", text: "unrelated history" }))),
+      { id: userMessageId, runId: "run-s3-1", role: "user", text: "request" },
+      { id: "part-1", runId: "run-s3-1", role: "assistant", text: "Task finished!" },
+      { id: "part-2", runId: "run-s3-1", role: "assistant", text: "All pieces retained." },
+    ];
     const fakeDispatch = {
       orchestrator: {
-        getThreadRecords: () =>
-          Effect.succeed({
-            runs: [{ id: "run-s3-1", userMessageId, status: "completed" }],
-            messages: [{ runId: "run-s3-1", role: "assistant", text: "Task finished!" }],
-          }),
+        getThreadRecords: (_threadId: ThreadId, fields: readonly string[], filter?: ProjectionRecordFilter) => {
+          const runs = fields.includes("runs") ? allRuns.filter((run) => filter?.runIds === undefined || filter.runIds.some((id) => id === run.id)) : [];
+          const messages = fields.includes("messages") ? allMessages.filter((message) =>
+            (filter?.messageIds === undefined || filter.messageIds.some((id) => id === message.id)) &&
+            (filter?.messageRunIds === undefined || filter.messageRunIds.some((id) => id === message.runId)) &&
+            (filter?.messageRoles === undefined || filter.messageRoles.some((role) => role === message.role)),
+          ) : [];
+          reads.push({ runs: runs.length, messages: messages.length });
+          return Effect.succeed({ runs, messages });
+        },
       },
       settle: (key: string) =>
         Effect.sync(() => {
@@ -846,6 +860,10 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
     await Effect.runPromise(sync(row));
     expect(bridgeMsgState).toBe("replied");
     expect(settledKeys).toEqual([inbound.key]);
+    expect(bridgeCalls.filter((call) => call.method === "messages.reply").map((call) => call.params?.text)).toEqual([
+      "Task finished!\n\nAll pieces retained.", "Task finished!\n\nAll pieces retained.",
+    ]);
+    expect(reads.every((read) => read.runs <= 1 && read.messages <= 2)).toBe(true);
 
     // Permanent failure classification settles as "fail", never "reply"
     expect(classifyDeliverySendOutcome(undefined, { code: "CONNECTION_OFFLINE" })).toBe("temporary_failure");
@@ -1439,7 +1457,10 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         getThreadRecords: () =>
           Effect.succeed({
             runs: [{ id: "run-s17-1", userMessageId, status: runStatus }],
-            messages: [{ runId: "run-s17-1", role: "assistant", text: "Final output" }],
+            messages: [
+              { id: userMessageId, runId: "run-s17-1", role: "user", text: "request" },
+              { runId: "run-s17-1", role: "assistant", text: "Final output" },
+            ],
           }),
       },
       settle: (key: string) =>

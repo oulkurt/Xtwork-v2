@@ -994,20 +994,22 @@ const eventsStreamHandler = Effect.fn("XtworkPlugins.eventsStream")(function* (
 ) {
   const authResult = yield* authorizeRequest(false);
   if (!authResult.ok) return authResult.response;
-  const eventStream = Stream.callback<string>((queue) =>
-    Effect.acquireRelease(
-      Effect.sync(() => {
-        const unsubscribe = plugins.events.subscribe((event) => {
-          Queue.offerUnsafe(
-            queue,
-            `event: ${event.event}\ndata: ${JSON.stringify(event.data ?? {})}\n\n`,
-          );
-        });
-        Queue.offerUnsafe(queue, ": connected\n\n");
-        return unsubscribe;
-      }),
-      (unsubscribe) => Effect.sync(unsubscribe),
-    ),
+  const eventStream = Stream.callback<string>(
+    (queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          const unsubscribe = plugins.events.subscribe((event) => {
+            Queue.offerUnsafe(
+              queue,
+              `event: ${event.event}\ndata: ${JSON.stringify(event.data ?? {})}\n\n`,
+            );
+          });
+          Queue.offerUnsafe(queue, ": connected\n\n");
+          return unsubscribe;
+        }),
+        (unsubscribe) => Effect.sync(unsubscribe),
+      ),
+    { bufferSize: 256, strategy: "sliding" },
   );
   const heartbeat = Stream.tick(HEARTBEAT_INTERVAL).pipe(Stream.map(() => ": ping\n\n"));
   return HttpServerResponse.stream(

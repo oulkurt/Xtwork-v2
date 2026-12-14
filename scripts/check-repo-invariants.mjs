@@ -57,6 +57,11 @@ export function checkLockAndBrand(rootDir, errors) {
     if (!/^[0-9a-f]{64}$/.test(String(lock.nodeMacArm64Sha256 ?? ""))) {
       pushError(errors, "lock-node-sha256", "upstream.lock", "nodeMacArm64Sha256 must be a 64-char hex digest");
     }
+    for (const optionalKey of ["nodeWinX64Sha256", "nodeLinuxX64Sha256", "nodeLinuxArm64Sha256"]) {
+      if (lock[optionalKey] !== undefined && !/^[0-9a-f]{64}$/.test(String(lock[optionalKey]))) {
+        pushError(errors, "lock-node-sha256", "upstream.lock", `${optionalKey} must be a 64-char hex digest`);
+      }
+    }
     const goModPath = join(rootDir, "shell", "go.mod");
     if (existsSync(goModPath)) {
       const goMod = readFileSync(goModPath, "utf8");

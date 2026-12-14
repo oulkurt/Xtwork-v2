@@ -1,5 +1,5 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { brandTranslationCatalog, buildBrandedMessageKeys } from "./brandCatalog.mjs";
 import { brand, build, gitOutput, lock, overlay, readJson, root, run, source, t3 } from "./project.mjs";
 
@@ -22,12 +22,14 @@ if (!gitOutput(source, "rev-parse", "--verify", `${lock.commit}^{commit}`)) {
   run("git", ["-C", source, "fetch", "--depth=1", "origin", lock.commit]);
 }
 if (!existsSync(t3)) {
-  run("git", ["-C", source, "worktree", "add", "--detach", t3, lock.commit]);
+  run("git", ["-C", source, "-c", "core.autocrlf=false", "worktree", "add", "--detach", t3, lock.commit]);
 } else {
-  if (gitOutput(t3, "rev-parse", "--show-toplevel") !== t3) {
+  const topLevel = gitOutput(t3, "rev-parse", "--show-toplevel");
+  const normalizePath = (value) => (process.platform === "win32" ? resolve(value).toLowerCase() : resolve(value));
+  if (!topLevel || normalizePath(topLevel) !== normalizePath(t3)) {
     throw new Error(`Expected a generated T3 worktree at ${t3}`);
   }
-  run("git", ["-C", t3, "-c", "core.trustctime=false", "reset", "--hard", lock.commit]);
+  run("git", ["-C", t3, "-c", "core.trustctime=false", "-c", "core.autocrlf=false", "reset", "--hard", lock.commit]);
   run("git", ["-C", t3, "clean", "-fd"]);
 }
 
@@ -39,7 +41,7 @@ const patches = existsSync(patchDir)
     })
   : [];
 for (const patch of patches) {
-  run("git", ["-C", t3, "-c", "core.trustctime=false", "apply", "--index", join(patchDir, patch)]);
+  run("git", ["-C", t3, "-c", "core.trustctime=false", "-c", "core.autocrlf=false", "apply", "--index", join(patchDir, patch)]);
 }
 for (const dir of ["files", "packages"]) {
   const from = join(overlay, dir);

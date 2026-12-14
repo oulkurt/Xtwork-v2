@@ -1677,7 +1677,7 @@ export async function startBundledPi(
   options: StartBundledPiOptions = {},
 ) {
   const launcher = resolve(binaryPath);
-  const shellPath = join(dirname(launcher), "pi-shell");
+  const shellPath = join(dirname(launcher), process.platform === "win32" ? "pi-shell.cmd" : "pi-shell");
   if (!options.skipBinaryAccessCheck) {
     await Promise.all([access(launcher, constants.X_OK), access(shellPath, constants.X_OK)]);
   }

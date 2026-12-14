@@ -341,7 +341,7 @@ describe("JSONL IPC daemon & ImBridge end-to-end", () => {
       assert.throws(() => validateDownloadPath("/etc/passwd", allowedRoot), isOutsideErr);
       assert.throws(() => validateDownloadPath(`${allowedRoot}2/file.txt`, allowedRoot), isOutsideErr);
       const symlinkEscape = join(allowedRoot, "link-out");
-      symlinkSync(outsideDir, symlinkEscape);
+      symlinkSync(outsideDir, symlinkEscape, process.platform === "win32" ? "junction" : undefined);
       assert.throws(() => validateDownloadPath(join(symlinkEscape, "evil.txt"), allowedRoot), isOutsideErr);
       const danglingEscape = join(allowedRoot, "dangling-out.txt");
       symlinkSync(join(outsideDir, "nonexistent.txt"), danglingEscape);

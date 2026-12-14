@@ -6,46 +6,19 @@
  * tests and builds succeed standalone even before individual channel modules are present.
  */
 
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import type { Channel, Platform } from "./channel.ts";
-
-interface AdapterEntry {
-  readonly platform: Platform;
-  readonly dir: string;
-  readonly file: string;
-  readonly exportName: string;
-}
-
-const LAUNCH_ADAPTERS: readonly AdapterEntry[] = [
-  { platform: "feishu", dir: "feishu", file: "feishu", exportName: "feishuChannel" },
-  { platform: "wecom", dir: "wecom", file: "wecom", exportName: "wecomChannel" },
-  { platform: "wechat", dir: "wechat", file: "wechat", exportName: "wechatChannel" },
-];
+import { feishuChannel } from "./feishu/feishu.ts";
+import { wechatChannel } from "./wechat/wechat.ts";
+import { wecomChannel } from "./wecom/wecom.ts";
 
 export type ChannelMap = Partial<Record<Platform, Channel>>;
 
-/**
- * Load all available channel adapters (`feishu`, `wecom`, `wechat`).
- * Works both when running raw TypeScript (Node 24+ strip-types) and compiled JS (`dist/`).
- */
 export async function loadChannels(overrides?: ChannelMap): Promise<ChannelMap> {
-  const channels: ChannelMap = {};
-  const ext = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
-
-  for (const entry of LAUNCH_ADAPTERS) {
-    if (overrides?.[entry.platform]) {
-      channels[entry.platform] = overrides[entry.platform];
-      continue;
-    }
-    const url = new URL(`./${entry.dir}/${entry.file}${ext}`, import.meta.url);
-    if (!existsSync(fileURLToPath(url))) continue;
-    const mod = (await import(url.href)) as Record<string, unknown>;
-    const factory = mod[entry.exportName];
-    if (typeof factory === "function") {
-      channels[entry.platform] = (factory as () => Channel)();
-    }
-  }
+  const channels: ChannelMap = {
+    feishu: overrides?.feishu ?? feishuChannel(),
+    wecom: overrides?.wecom ?? wecomChannel(),
+    wechat: overrides?.wechat ?? wechatChannel(),
+  };
 
   if (overrides) {
     for (const [platform, channel] of Object.entries(overrides)) {

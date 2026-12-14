@@ -70,3 +70,14 @@ func TestBackendEnvironmentPreservesExplicitDocumentsDir(t *testing.T) {
 		t.Fatalf("expected XTWORK_DOCUMENTS_DIR=%q, got %q", filepath.Clean(customDocs), got)
 	}
 }
+
+func TestPlatformResourceBinNames(t *testing.T) {
+	win := platformResourceBinNames("windows")
+	if win.node != "node.exe" || win.pi != "pi.cmd" || win.pluginHost != "xtwork-plugin-host.exe" {
+		t.Fatalf("unexpected windows bin names: %+v", win)
+	}
+	mac := platformResourceBinNames("darwin")
+	if mac.node != "node" || mac.pi != "pi" || mac.pluginHost != "xtwork-plugin-host" {
+		t.Fatalf("unexpected darwin bin names: %+v", mac)
+	}
+}

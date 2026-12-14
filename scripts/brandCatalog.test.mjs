@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import {
   assertNoLeakedRuntimeBrand,
   assertNoLeakedUserVisibleBrand,
@@ -150,6 +151,18 @@ test("assertNoLeakedUserVisibleBrand rejects leaked server, prompt, SVG, and UI 
       writeFileSync(cleanFile, leaked);
       assert.throws(() => assertNoLeakedUserVisibleBrand(dir));
     }
+    writeFileSync(cleanFile, 'export const clean = "小瞳 Work";\n');
+    const cleanGz = join(dir, "clean.js.gz");
+    writeFileSync(cleanGz, gzipSync(Buffer.from('export const ok = "小瞳 Work";\n', "utf8")));
+    assert.doesNotThrow(() => assertNoLeakedUserVisibleBrand(dir));
+    rmSync(cleanGz);
+    const compressedLeak = 'export const msg = "The T3 Code server failed";\n';
+    writeFileSync(join(dir, "leaked.js.gz"), gzipSync(Buffer.from(compressedLeak, "utf8")));
+    assert.throws(() => assertNoLeakedUserVisibleBrand(dir));
+    rmSync(join(dir, "leaked.js.gz"));
+    writeFileSync(join(dir, "leaked.js.br"), brotliCompressSync(Buffer.from(compressedLeak, "utf8")));
+    assert.throws(() => assertNoLeakedUserVisibleBrand(dir));
+    rmSync(join(dir, "leaked.js.br"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

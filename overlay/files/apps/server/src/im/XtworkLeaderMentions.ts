@@ -352,9 +352,15 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
           createdRun?.type === "run.created" ? createdRun.payload.id : undefined;
 
         if (!targetRunId) {
+          const { messages } = yield* orchestrator
+            .getThreadRecords(targetThreadId, ["messages"], { messageIds: [messageId] })
+            .pipe(Effect.orElseSucceed(() => ({ messages: [] })));
+          const fallbackRunId = messages[0]?.runId;
           const records = yield* orchestrator
-            .getThreadRecords(targetThreadId, ["runs", "messages"])
-            .pipe(Effect.orElseSucceed(() => ({ runs: [], messages: [] })));
+            .getThreadRecords(targetThreadId, ["runs"], {
+              runIds: fallbackRunId == null ? [] : [fallbackRunId],
+            })
+            .pipe(Effect.orElseSucceed(() => ({ runs: [] })));
           const fallbackRun = records.runs.find((r) => r.userMessageId === messageId);
           if (!fallbackRun) {
             yield* markMention(input.mentionId, {
@@ -393,7 +399,11 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
     const deadline = Date.now() + maxWaitMs;
     while (Date.now() <= deadline) {
       const records = yield* orchestrator
-        .getThreadRecords(targetThreadId, ["runs", "messages"])
+        .getThreadRecords(targetThreadId, ["runs", "messages"], {
+          runIds: [targetRunId],
+          messageRunIds: [targetRunId],
+          messageRoles: ["assistant"],
+        })
         .pipe(Effect.orElseSucceed(() => ({ runs: [], messages: [] })));
       const run = records.runs.find((candidate) => candidate.id === targetRunId);
       if (run && isTerminal(run.status)) {
@@ -558,7 +568,11 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
       const mention = rowToMention(row);
       if (deps.orchestrator && mention.targetThreadId && mention.targetRunId) {
         const records = yield* deps.orchestrator
-          .getThreadRecords(ThreadId.make(mention.targetThreadId), ["runs", "messages"])
+          .getThreadRecords(ThreadId.make(mention.targetThreadId), ["runs", "messages"], {
+            runIds: [RunId.make(mention.targetRunId)],
+            messageRunIds: [RunId.make(mention.targetRunId)],
+            messageRoles: ["assistant"],
+          })
           .pipe(Effect.orElseSucceed(() => ({ runs: [], messages: [] })));
         const run = records.runs.find((candidate) => candidate.id === mention.targetRunId);
         if (run && isTerminal(run.status)) {
