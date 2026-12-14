@@ -103,7 +103,7 @@ describe("xtworkSkills constants and guards", () => {
       },
       disabledSkillIds: [],
       extraction: {
-        enabled: true,
+        enabled: false,
         minToolCalls: 5,
         autoSave: false,
       },

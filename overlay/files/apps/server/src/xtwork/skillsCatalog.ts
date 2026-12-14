@@ -840,7 +840,10 @@ export function normalizeSuggestionsStoreData(raw: unknown): SkillsSuggestionsSt
       suggestions.push(normalized);
     }
   }
-  suggestions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  suggestions.sort(
+    (a, b) =>
+      b.createdAt.localeCompare(a.createdAt) || b.updatedAt.localeCompare(a.updatedAt),
+  );
   return {
     version: 1,
     cursors,

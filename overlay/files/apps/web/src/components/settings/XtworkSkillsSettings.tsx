@@ -663,7 +663,7 @@ export function XtworkSkillsSettings() {
               <div className="min-w-0 space-y-0.5">
                 <h2 className="text-sm font-semibold text-foreground">自动技能提取</h2>
                 <p className="xtwork-cjk-prose text-xs text-muted-foreground">
-                  从长对话中自动提取可复用的技能
+                  默认关闭；开启后会将已完成对话的内容与工具调用发送至已配置的内置小瞳模型，用于分析并提取可复用技能
                 </p>
               </div>
               <Switch

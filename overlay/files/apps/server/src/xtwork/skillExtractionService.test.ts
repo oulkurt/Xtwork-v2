@@ -170,6 +170,7 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
         writeFileSync(join(externalDir, "SKILL.md"), externalOriginal, "utf8");
 
         const skills = yield* makeSkillsService({ baseDir, homeDir });
+        yield* skills.updateConfig({ extraction: { enabled: true } });
         let toolCount = 4;
         let modelCalls = 0;
 
@@ -277,6 +278,25 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
         const baseDir = join(root, "base");
         const homeDir = join(root, "home");
         const skills = yield* makeSkillsService({ baseDir, homeDir });
+        const defaultDisabledExtraction = yield* makeSkillExtractionService({
+          skills,
+          startWatcher: false,
+          modelRunner: () =>
+            Effect.die("modelRunner must not run while extraction is disabled by default"),
+          loadThreadData: () =>
+            Effect.succeed({
+              messages: makeMessages(2),
+              toolCalls: makeToolCalls(6),
+              totalToolCalls: 6,
+            }),
+        });
+        expect(
+          yield* defaultDisabledExtraction.evaluateCompletedRun({
+            threadId: "thread-default-off",
+            runId: "run-0",
+          }),
+        ).toEqual({ status: "skipped", reason: "disabled" });
+        yield* skills.updateConfig({ extraction: { enabled: true } });
 
         const noModelExtraction = yield* makeSkillExtractionService({
           skills,
@@ -453,6 +473,7 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
         } as unknown as Context.Service.Shape<typeof ServerSettings.ServerSettingsService>);
 
         const skills = yield* makeSkillsService({ baseDir, homeDir });
+        yield* skills.updateConfig({ extraction: { enabled: true } });
         const extraction = yield* makeSkillExtractionService({
           skills,
           startWatcher: false,
@@ -777,6 +798,7 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
         writeFileSync(join(importedDir, "scripts", "deploy.sh"), "#!/bin/sh\necho ops\n", "utf8");
 
         const skills = yield* makeSkillsService({ baseDir, homeDir });
+        yield* skills.updateConfig({ extraction: { enabled: true } });
         const extraction = yield* makeSkillExtractionService({
           skills,
           startWatcher: false,
@@ -848,6 +870,7 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
 
         const capturedPrompts: string[] = [];
         const skills = yield* makeSkillsService({ baseDir, homeDir });
+        yield* skills.updateConfig({ extraction: { enabled: true } });
         let toolCount = 5;
         const extraction = yield* makeSkillExtractionService({
           skills,

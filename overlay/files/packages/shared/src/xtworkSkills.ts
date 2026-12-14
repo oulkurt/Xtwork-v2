@@ -117,7 +117,7 @@ export const DEFAULT_XTWORK_SKILLS_CONFIG: XtworkSkillsConfig = {
   },
   disabledSkillIds: [],
   extraction: {
-    enabled: true,
+    enabled: false,
     minToolCalls: DEFAULT_SKILL_EXTRACTION_MIN_TOOL_CALLS,
     autoSave: false,
   },

@@ -767,4 +767,150 @@ it.layer(NodeServices.layer)("XtworkSkills service", (it) => {
       }
     }),
   );
+
+  it.effect("preserves imported target skill name across repeated CoW updates even when author renames it", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-preserve-name-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const importedDir = join(homeDir, ".agents", "skills", "my_tool");
+        mkdirSync(importedDir, { recursive: true });
+        writeFileSync(
+          join(importedDir, "SKILL.md"),
+          "---\nname: my_tool\ndescription: Original imported tool\n---\n\nOriginal.\n",
+          "utf8",
+        );
+
+        const service = yield* makeSkillsService({ baseDir, homeDir }).pipe(
+          Effect.provide(NodeServices.layer),
+        );
+        const initial = yield* service.getSnapshot();
+        const imported = initial.skills.find((item) => item.name === "my_tool");
+        expect(imported?.source).toBe("agents");
+
+        const firstUpdate = yield* service.autoSaveExtractedSkill({
+          id: "sug-rename-1",
+          threadId: "thread-rename",
+          runId: "run-1",
+          action: "update",
+          skillName: "my-tool",
+          skillDescription: "Updated v1",
+          reasoning: "Improved steps",
+          content: "---\nname: my-tool\ndescription: Updated v1\n---\n\nV1.\n",
+          targetSkillId: imported!.id,
+          targetSkillPath: importedDir,
+        });
+        expect(firstUpdate.suggestion.skillName).toBe("my_tool");
+        expect(firstUpdate.snapshot.skills.filter((item) => item.enabled).map((item) => item.name)).toEqual([
+          "my_tool",
+        ]);
+        expect(firstUpdate.snapshot.skills.find((item) => item.name === "my_tool")?.source).toBe(
+          "personal",
+        );
+
+        const secondUpdate = yield* service.autoSaveExtractedSkill({
+          id: "sug-rename-2",
+          threadId: "thread-rename",
+          runId: "run-2",
+          action: "update",
+          skillName: "my-tool",
+          skillDescription: "Updated v2",
+          reasoning: "Improved again",
+          content: "---\nname: my-tool\ndescription: Updated v2\n---\n\nV2.\n",
+          targetSkillId: imported!.id,
+          targetSkillPath: importedDir,
+        });
+        expect(secondUpdate.suggestion.skillName).toBe("my_tool");
+        expect(secondUpdate.suggestion.savedPath).toBe(firstUpdate.suggestion.savedPath);
+        expect(secondUpdate.snapshot.skills.filter((item) => item.enabled).map((item) => item.name)).toEqual([
+          "my_tool",
+        ]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("makes acceptSuggestion idempotent under repeated or concurrent accepts and keeps newer pending suggestions visible when older ones are dismissed", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-accept-order-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        mkdirSync(baseDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+
+        const service = yield* makeSkillsService({ baseDir, homeDir }).pipe(
+          Effect.provide(NodeServices.layer),
+        );
+
+        yield* service.upsertSuggestion({
+          id: "sug-idem-1",
+          threadId: "thread-idem",
+          runId: "run-1",
+          status: "pending",
+          action: "create",
+          skillName: "release",
+          skillDescription: "Release checklist",
+          reasoning: "Reusable",
+          content: "---\nname: release\ndescription: Release checklist\n---\n\nSteps.\n",
+          createdAt: "2026-12-10T10:00:00.000Z",
+          updatedAt: "2026-12-10T10:00:00.000Z",
+        });
+
+        const [firstAccept, secondAccept] = yield* Effect.all(
+          [service.acceptSuggestion("sug-idem-1"), service.acceptSuggestion("sug-idem-1")],
+          { concurrency: "unbounded" },
+        );
+        expect(firstAccept.suggestion.status).toBe("created");
+        expect(secondAccept.suggestion.status).toBe("created");
+        expect(secondAccept.suggestion.savedPath).toBe(firstAccept.suggestion.savedPath);
+        const snap = yield* service.getSnapshot();
+        expect(snap.skills.filter((item) => item.source === "personal").map((item) => item.name)).toEqual([
+          "release",
+        ]);
+
+        yield* service.upsertSuggestion({
+          id: "sug-order-old",
+          threadId: "thread-order",
+          runId: "run-1",
+          status: "pending",
+          action: "create",
+          skillName: "old-skill",
+          skillDescription: "Old",
+          reasoning: "Old",
+          content: "---\nname: old-skill\ndescription: Old\n---\n\nOld.\n",
+          createdAt: "2026-12-10T10:00:00.000Z",
+          updatedAt: "2026-12-10T10:00:00.000Z",
+        });
+        yield* service.upsertSuggestion({
+          id: "sug-order-new",
+          threadId: "thread-order",
+          runId: "run-2",
+          status: "pending",
+          action: "create",
+          skillName: "new-skill",
+          skillDescription: "New",
+          reasoning: "New",
+          content: "---\nname: new-skill\ndescription: New\n---\n\nNew.\n",
+          createdAt: "2026-12-10T10:05:00.000Z",
+          updatedAt: "2026-12-10T10:05:00.000Z",
+        });
+
+        yield* service.dismissSuggestion("sug-order-old");
+        const latestAfterDismiss = yield* service.getLatestSuggestionForThread("thread-order");
+        expect(latestAfterDismiss?.id).toBe("sug-order-new");
+        expect(latestAfterDismiss?.status).toBe("pending");
+
+        const reloaded = yield* makeSkillsService({ baseDir, homeDir }).pipe(
+          Effect.provide(NodeServices.layer),
+        );
+        const latestAfterReload = yield* reloaded.getLatestSuggestionForThread("thread-order");
+        expect(latestAfterReload?.id).toBe("sug-order-new");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
 });

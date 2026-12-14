@@ -711,11 +711,10 @@ export const makeSkillsService = Effect.fnUntraced(function* (
           : undefined;
 
       if (establishedPersonalShadow !== undefined) {
-        const collidingPersonal = findPersonalEntryByLowerName(
-          parsed.name.toLowerCase(),
-          establishedPersonalShadow.summary.id,
-        );
-        if (collidingPersonal !== undefined) {
+        if (
+          parsed.name.trim().toLowerCase() !==
+          establishedPersonalShadow.summary.name.trim().toLowerCase()
+        ) {
           contentToWrite = yield* rewriteContentNameOrFail(
             contentToWrite,
             establishedPersonalShadow.summary.name,
@@ -754,18 +753,20 @@ export const makeSkillsService = Effect.fnUntraced(function* (
           catch: (error) => mapCatalogError(error, "分配个人技能目录失败。"),
         });
 
-        const collidingPersonal = findPersonalEntryByLowerName(parsed.name.toLowerCase());
-        if (collidingPersonal !== undefined) {
-          if (isNonPersonalUpdate && sourceSkillName !== undefined) {
-            if (findPersonalEntryByLowerName(sourceSkillName.toLowerCase()) !== undefined) {
-              return yield* new SkillsServiceError({
-                status: 409,
-                message: `个人技能「${sourceSkillName}」已存在同名冲突，无法覆盖。`,
-                code: "SKILL_NAME_CONFLICT",
-              });
-            }
+        if (isNonPersonalUpdate && sourceSkillName !== undefined) {
+          if (findPersonalEntryByLowerName(sourceSkillName.toLowerCase()) !== undefined) {
+            return yield* new SkillsServiceError({
+              status: 409,
+              message: `个人技能「${sourceSkillName}」已存在同名冲突，无法覆盖。`,
+              code: "SKILL_NAME_CONFLICT",
+            });
+          }
+          if (parsed.name.trim().toLowerCase() !== sourceSkillName.trim().toLowerCase()) {
             contentToWrite = yield* rewriteContentNameOrFail(contentToWrite, sourceSkillName);
-          } else {
+          }
+        } else {
+          const collidingPersonal = findPersonalEntryByLowerName(parsed.name.toLowerCase());
+          if (collidingPersonal !== undefined) {
             const uniqueName = allocateUniquePersonalName(resolvedSlug);
             contentToWrite = yield* rewriteContentNameOrFail(contentToWrite, uniqueName);
           }
@@ -855,7 +856,9 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   const getLatestSuggestionForThread = Effect.fnUntraced(function* (threadId: string) {
     const trimmed = threadId.trim();
     if (trimmed.length === 0) return null;
-    return suggestionsStore.suggestions.find((item) => item.threadId === trimmed) ?? null;
+    const matching = suggestionsStore.suggestions.filter((item) => item.threadId === trimmed);
+    if (matching.length === 0) return null;
+    return matching.find((item) => item.status === "pending") ?? matching[0] ?? null;
   });
 
   const listSuggestions = Effect.fnUntraced(function* (threadId?: string) {
@@ -892,66 +895,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   });
 
   const acceptSuggestion = Effect.fnUntraced(function* (id: string, overrideContent?: string) {
-    const existing = suggestionsStore.suggestions.find((item) => item.id === id);
-    if (existing === undefined) {
-      return yield* new SkillsServiceError({
-        status: 404,
-        message: "找不到指定的技能提取建议。",
-        code: "SUGGESTION_NOT_FOUND",
-      });
-    }
-    const contentToSave = overrideContent !== undefined ? overrideContent : existing.content;
-    const savedSkill = yield* saveSkillCopyOnWrite({
-      action: existing.action,
-      skillName: existing.skillName,
-      content: contentToSave,
-      ...(existing.targetSkillId !== undefined ? { targetSkillId: existing.targetSkillId } : {}),
-      ...(existing.targetSkillPath !== undefined
-        ? { targetSkillPath: existing.targetSkillPath }
-        : {}),
-    });
-
-    const timestamp = yield* nowIso;
-    const updatedSuggestion = yield* suggestionsLock.withPermits(1)(
-      Effect.gen(function* () {
-        const current = suggestionsStore.suggestions.find((item) => item.id === id) ?? existing;
-        const nextRecord: SkillExtractionSuggestion = {
-          ...current,
-          status: current.action === "update" ? "updated" : "created",
-          skillName: savedSkill.savedSkillName,
-          content: savedSkill.savedContent,
-          savedPath: savedSkill.savedPath,
-          updatedAt: timestamp,
-        };
-        const persisted = yield* Effect.tryPromise({
-          try: () =>
-            writeSuggestionsStore(suggestionsPath, {
-              version: 1,
-              cursors: suggestionsStore.cursors,
-              suggestions: upsertSuggestionRecord(suggestionsStore.suggestions, nextRecord),
-            }),
-          catch: (error) => mapCatalogError(error, "更新技能建议状态失败。"),
-        });
-        suggestionsStore = persisted;
-        return nextRecord;
-      }),
-    );
-
-    yield* emitSkillsChanged("suggestion_accepted");
-    yield* emitEvent({
-      type: "suggestion_updated",
-      timestamp,
-      suggestion: updatedSuggestion,
-    });
-    return {
-      suggestion: updatedSuggestion,
-      snapshot: savedSkill.snapshot,
-    };
-  });
-
-  const dismissSuggestion = Effect.fnUntraced(function* (id: string) {
-    const timestamp = yield* nowIso;
-    const updatedSuggestion = yield* suggestionsLock.withPermits(1)(
+    const result = yield* catalogLock.withPermits(1)(
       Effect.gen(function* () {
         const existing = suggestionsStore.suggestions.find((item) => item.id === id);
         if (existing === undefined) {
@@ -960,6 +904,98 @@ export const makeSkillsService = Effect.fnUntraced(function* (
             message: "找不到指定的技能提取建议。",
             code: "SUGGESTION_NOT_FOUND",
           });
+        }
+        if (existing.status === "created" || existing.status === "updated") {
+          return {
+            alreadyAccepted: true as const,
+            suggestion: existing,
+            snapshot: catalogState.snapshot,
+          };
+        }
+        if (existing.status === "dismissed") {
+          return yield* new SkillsServiceError({
+            status: 409,
+            message: "该技能提取建议已被忽略。",
+            code: "SUGGESTION_ALREADY_DISMISSED",
+          });
+        }
+
+        const contentToSave = overrideContent !== undefined ? overrideContent : existing.content;
+        const savedSkill = yield* saveSkillCopyOnWriteUnsafe({
+          action: existing.action,
+          skillName: existing.skillName,
+          content: contentToSave,
+          ...(existing.targetSkillId !== undefined
+            ? { targetSkillId: existing.targetSkillId }
+            : {}),
+          ...(existing.targetSkillPath !== undefined
+            ? { targetSkillPath: existing.targetSkillPath }
+            : {}),
+        });
+
+        const timestamp = yield* nowIso;
+        const updatedSuggestion = yield* suggestionsLock.withPermits(1)(
+          Effect.gen(function* () {
+            const current = suggestionsStore.suggestions.find((item) => item.id === id) ?? existing;
+            const nextRecord: SkillExtractionSuggestion = {
+              ...current,
+              status: current.action === "update" ? "updated" : "created",
+              skillName: savedSkill.savedSkillName,
+              content: savedSkill.savedContent,
+              savedPath: savedSkill.savedPath,
+              updatedAt: timestamp,
+            };
+            const persisted = yield* Effect.tryPromise({
+              try: () =>
+                writeSuggestionsStore(suggestionsPath, {
+                  version: 1,
+                  cursors: suggestionsStore.cursors,
+                  suggestions: upsertSuggestionRecord(suggestionsStore.suggestions, nextRecord),
+                }),
+              catch: (error) => mapCatalogError(error, "更新技能建议状态失败。"),
+            });
+            suggestionsStore = persisted;
+            return nextRecord;
+          }),
+        );
+
+        return {
+          alreadyAccepted: false as const,
+          timestamp,
+          suggestion: updatedSuggestion,
+          snapshot: savedSkill.snapshot,
+        };
+      }),
+    );
+
+    if (!result.alreadyAccepted) {
+      yield* emitSkillsChanged("suggestion_accepted");
+      yield* emitEvent({
+        type: "suggestion_updated",
+        timestamp: result.timestamp,
+        suggestion: result.suggestion,
+      });
+    }
+    return {
+      suggestion: result.suggestion,
+      snapshot: result.snapshot,
+    };
+  });
+
+  const dismissSuggestion = Effect.fnUntraced(function* (id: string) {
+    const timestamp = yield* nowIso;
+    const outcome = yield* suggestionsLock.withPermits(1)(
+      Effect.gen(function* () {
+        const existing = suggestionsStore.suggestions.find((item) => item.id === id);
+        if (existing === undefined) {
+          return yield* new SkillsServiceError({
+            status: 404,
+            message: "找不到指定的技能提取建议。",
+            code: "SUGGESTION_NOT_FOUND",
+          });
+        }
+        if (existing.status === "dismissed") {
+          return { changed: false as const, suggestion: existing };
         }
         const nextRecord: SkillExtractionSuggestion = {
           ...existing,
@@ -976,16 +1012,18 @@ export const makeSkillsService = Effect.fnUntraced(function* (
           catch: (error) => mapCatalogError(error, "忽略技能建议失败。"),
         });
         suggestionsStore = persisted;
-        return nextRecord;
+        return { changed: true as const, suggestion: nextRecord };
       }),
     );
 
-    yield* emitEvent({
-      type: "suggestion_updated",
-      timestamp,
-      suggestion: updatedSuggestion,
-    });
-    return { suggestion: updatedSuggestion };
+    if (outcome.changed) {
+      yield* emitEvent({
+        type: "suggestion_updated",
+        timestamp,
+        suggestion: outcome.suggestion,
+      });
+    }
+    return { suggestion: outcome.suggestion };
   });
 
   const autoSaveExtractedSkill = Effect.fnUntraced(function* (

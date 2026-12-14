@@ -313,13 +313,24 @@ it("persists external folder toggles, single skill toggles, and auto-extraction 
   await expect.element(screen.getByTestId("skills-enabled-count")).toHaveTextContent("已启用 1");
 
   const rangeSlider = screen.getByRole("slider", { name: "最少工具调用次数" });
+  const autoSaveCheckbox = screen.getByRole("checkbox", { name: "自动保存提取的技能" });
+  await expect.element(rangeSlider).toBeDisabled();
+  await expect.element(autoSaveCheckbox).toBeDisabled();
+
+  await screen.getByRole("switch", { name: "自动技能提取" }).click();
+  await vi.waitFor(() => {
+    expect(configPatches).toContainEqual({ extraction: { enabled: true } });
+  });
+  await expect.element(rangeSlider).toBeEnabled();
+  await expect.element(autoSaveCheckbox).toBeEnabled();
+
   await rangeSlider.fill("12");
   await vi.waitFor(() => {
     expect(configPatches).toContainEqual({ extraction: { minToolCalls: 12 } });
   });
   await expect.element(screen.getByTestId("skills-min-tool-calls-value")).toHaveTextContent("12");
 
-  await screen.getByRole("checkbox", { name: "自动保存提取的技能" }).click();
+  await autoSaveCheckbox.click();
   await vi.waitFor(() => {
     expect(configPatches).toContainEqual({ extraction: { autoSave: true } });
   });
@@ -329,7 +340,7 @@ it("persists external folder toggles, single skill toggles, and auto-extraction 
     expect(configPatches).toContainEqual({ extraction: { enabled: false } });
   });
   await expect.element(rangeSlider).toBeDisabled();
-  await expect.element(screen.getByRole("checkbox", { name: "自动保存提取的技能" })).toBeDisabled();
+  await expect.element(autoSaveCheckbox).toBeDisabled();
 });
 
 it("lazily loads and caches skill content, refreshes and opens personal folder, and requires confirmation only for deleting personal skills", async () => {

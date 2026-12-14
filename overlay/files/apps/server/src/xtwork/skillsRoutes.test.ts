@@ -220,7 +220,7 @@ it.layer(NodeServices.layer)("skillsRoutes", (it) => {
           (updateCfg.body.config as { extraction: { minToolCalls: number; autoSave: boolean } })
             .extraction,
         ).toEqual({
-          enabled: true,
+          enabled: false,
           minToolCalls: 8,
           autoSave: true,
         });

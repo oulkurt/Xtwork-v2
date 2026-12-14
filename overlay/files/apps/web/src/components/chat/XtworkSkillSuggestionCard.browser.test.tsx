@@ -501,3 +501,56 @@ it("keeps newer SSE suggestion visible and interactive when an earlier dismiss r
     suggestionB.content,
   );
 });
+
+it("ignores an SSE suggestion_updated for a dismissed older suggestion while a newer pending suggestion is shown", async () => {
+  let sseController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const newerPending = makeSuggestion({
+    id: "sug-new-pending",
+    threadId: "thread-sse-order",
+    skillName: "fresh-pending-skill",
+    skillDescription: "新的待处理建议",
+    createdAt: "2026-12-10T10:10:00.000Z",
+    updatedAt: "2026-12-10T10:10:00.000Z",
+  });
+  const olderDismissed = makeSuggestion({
+    id: "sug-old-dismissed",
+    threadId: "thread-sse-order",
+    status: "dismissed",
+    skillName: "stale-dismissed-skill",
+    skillDescription: "旧的已忽略建议",
+    createdAt: "2026-12-10T10:00:00.000Z",
+    updatedAt: "2026-12-10T10:20:00.000Z",
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/skills/events") {
+        return createHoldOpenSseResponse(init?.signal, (controller) => {
+          sseController = controller;
+        });
+      }
+      if (url.pathname === "/api/xtwork/skills/suggestions") {
+        return Response.json({ suggestion: newerPending, suggestions: [newerPending, olderDismissed] });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkSkillSuggestionCard threadId="thread-sse-order" />);
+  await expect.element(screen.getByText("fresh-pending-skill")).toBeVisible();
+  await vi.waitFor(() => {
+    expect(sseController).not.toBeNull();
+  });
+
+  sseController!.enqueue(
+    new TextEncoder().encode(
+      `data: ${JSON.stringify({ type: "suggestion_updated", timestamp: "2026-12-10T10:20:00.000Z", suggestion: olderDismissed })}\n\n`,
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  await expect.element(screen.getByTestId("xtwork-skill-suggestion-card")).toBeVisible();
+  await expect.element(screen.getByText("fresh-pending-skill")).toBeVisible();
+});

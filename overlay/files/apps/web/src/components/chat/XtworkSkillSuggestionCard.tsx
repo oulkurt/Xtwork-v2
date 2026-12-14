@@ -94,8 +94,27 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
       if (!mountedRef.current) return;
       if (event.type === "suggestion_updated") {
         if (event.suggestion.threadId !== threadId) return;
+        const current = currentSuggestionRef.current;
+        if (current !== null && current.id !== event.suggestion.id) {
+          if (current.status === "pending" && event.suggestion.status !== "pending") {
+            return;
+          }
+          if (
+            event.suggestion.createdAt < current.createdAt &&
+            !(event.suggestion.status === "pending" && current.status !== "pending")
+          ) {
+            return;
+          }
+        }
         liveVersionRef.current += 1;
         applySuggestion(event.suggestion);
+        if (
+          current !== null &&
+          current.id === event.suggestion.id &&
+          event.suggestion.status === "dismissed"
+        ) {
+          void loadSuggestion(controller.signal);
+        }
         return;
       }
       if (event.type === "extraction_progress") {
