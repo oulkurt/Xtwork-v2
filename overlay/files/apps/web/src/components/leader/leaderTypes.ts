@@ -90,9 +90,109 @@ export interface LeaderMemoryReceiptItem {
   readonly updatedAt: number;
 }
 
+export type WorkCardWorkspaceMode = "read" | "write";
+export type WorkCardOutcomeKind = "completed" | "needs_user" | "failed" | "stopped";
+export type WorkCardWaitingReason =
+  | "checkout_busy"
+  | "capacity"
+  | "navigator_paused"
+  | "preparing"
+  | "approval"
+  | "user_input"
+  | "stopping";
+export type WorkCardReportState = "pending" | "delivered" | "failed" | null;
+
+export interface WorkCardDeliverable {
+  readonly path: string;
+  readonly title: string;
+}
+
+export interface WorkCard {
+  readonly taskId: string;
+  readonly threadId: string;
+  readonly originMessageId: string;
+  readonly dispatchGroupId: string;
+  readonly assigneeLeaderId: string;
+  readonly assigneeName: string;
+  readonly title: string;
+  readonly projectId: string | null;
+  readonly projectTitle: string;
+  readonly isNoProject: boolean;
+  readonly workspaceMode: WorkCardWorkspaceMode;
+  readonly status: LeaderTaskStatus;
+  readonly outcomeKind: WorkCardOutcomeKind | null;
+  readonly waitingReason: WorkCardWaitingReason | null;
+  readonly resultSummary: string | null;
+  readonly blockedReason: string | null;
+  readonly deliverables: readonly WorkCardDeliverable[];
+  readonly reportState: WorkCardReportState;
+  readonly revision: number;
+}
+
+export type WorkCardSseEvent =
+  | { readonly type: "snapshot"; readonly tasks: readonly WorkCard[] }
+  | { readonly type: "upsert"; readonly task: WorkCard }
+  | { readonly type: "remove"; readonly taskId: string; readonly revision: number }
+  | { readonly type: "heartbeat" };
+
+export interface PrimaryLeaderResponse {
+  readonly primaryLeaderId: string | null;
+  readonly leader: LeaderProfile | null;
+  readonly onboardingRequired: boolean;
+}
+
+export interface CreatePrimaryLeaderResponse {
+  readonly primaryLeaderId: string;
+  readonly leader: LeaderProfile;
+  readonly threadId: string;
+}
+
+export type ContinueWorkTaskDelivery = "steered" | "queued" | "started";
+
+export interface ContinueWorkTaskResponse {
+  readonly task?: LeaderTaskItem;
+  readonly card?: WorkCard;
+  readonly continuation: {
+    readonly taskId: string;
+    readonly threadId: string;
+    readonly runId: string | null;
+    readonly delivery: ContinueWorkTaskDelivery;
+    readonly replayed?: boolean;
+  };
+}
+
+export interface PromoteWorkThreadResponse {
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly task?: LeaderTaskItem;
+  readonly card?: WorkCard;
+}
+
+export interface StopWorkTaskResponse {
+  readonly task?: LeaderTaskItem;
+  readonly stop?: unknown;
+}
+
+export interface DispatchedWorkThreadSummary {
+  readonly taskId: string;
+  readonly threadId: string;
+  readonly title: string;
+  readonly assigneeLeaderId: string;
+  readonly assigneeName: string;
+  readonly originLeaderId: string | null;
+  readonly originThreadId: string | null;
+  readonly projectId: string | null;
+  readonly status: LeaderTaskStatus;
+  readonly workspaceMode: WorkCardWorkspaceMode;
+  readonly waitingReason: WorkCardWaitingReason | null;
+  readonly outcomeKind: WorkCardOutcomeKind | null;
+  readonly revision: number;
+}
+
 export interface NavigatorThreadCardsResponse {
   readonly mentions: readonly LeaderMentionItem[];
   readonly memoryReceipts: readonly LeaderMemoryReceiptItem[];
+  readonly tasks?: readonly WorkCard[];
 }
 
 export interface LeaderAwarenessScope {
@@ -162,6 +262,7 @@ export interface LeaderProfile {
   readonly role: string;
   readonly status: "active" | "paused" | "archived";
   readonly pinnedThreadId: string | null;
+  readonly defaultProjectId?: string | null;
   readonly awarenessScope: LeaderAwarenessScope;
   readonly ownerDmDesktopGrants: readonly string[];
   readonly imPolicy?: ImDelegationPolicy;
@@ -219,6 +320,17 @@ export interface LeaderTaskItem {
   readonly updatedAt: number;
   readonly startedAt: number | null;
   readonly completedAt: number | null;
+  readonly originLeaderId?: string | null;
+  readonly originThreadId?: string | null;
+  readonly originRunId?: string | null;
+  readonly originRequestMessageId?: string | null;
+  readonly originMessageId?: string | null;
+  readonly dispatchGroupId?: string | null;
+  readonly workspaceMode?: WorkCardWorkspaceMode;
+  readonly outcomeKind?: WorkCardOutcomeKind | null;
+  readonly waitingReason?: WorkCardWaitingReason | null;
+  readonly deliverables?: readonly WorkCardDeliverable[];
+  readonly revision?: number;
 }
 
 export interface LeaderTaskSummaryCounts {
@@ -425,24 +537,71 @@ export const LEADER_ROLE_TEMPLATES: readonly {
   },
 ];
 
+export type LeaderApiError = Error & {
+  readonly status: number;
+  readonly code?: string;
+};
+
+export function createLeaderApiError(
+  message: string,
+  status: number,
+  code?: string,
+): LeaderApiError {
+  const error = new Error(message) as LeaderApiError;
+  Object.defineProperty(error, "status", { value: status, enumerable: true });
+  if (code !== undefined) {
+    Object.defineProperty(error, "code", { value: code, enumerable: true });
+  }
+  return error;
+}
+
+export function isLeaderApiError(error: unknown): error is LeaderApiError {
+  return error instanceof Error && typeof Reflect.get(error, "status") === "number";
+}
+
+export async function leaderApiRequest<T>(
+  path: string,
+  options: {
+    readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
+    readonly body?: unknown;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<T> {
+  const token = await readDesktopPrimaryBearerToken();
+  if (!token) throw createLeaderApiError("请先连接本机服务。", 401, "NO_DESKTOP_TOKEN");
+  const hasBody = options.body !== undefined;
+  const method = options.method ?? (hasBody ? "POST" : "GET");
+  const res = await fetch(`/api/xtwork/im/${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(hasBody ? { body: JSON.stringify(options.body) } : {}),
+  });
+  const value = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!res.ok) {
+    const message =
+      value && typeof value.error === "string" && value.error.trim().length > 0
+        ? value.error
+        : "领航员服务暂不可用。";
+    const code =
+      value && typeof value.code === "string" && value.code.trim().length > 0
+        ? value.code
+        : undefined;
+    throw createLeaderApiError(message, res.status, code);
+  }
+  return (value ?? {}) as T;
+}
+
 export async function leaderRequest<T>(
   path: string,
   payload?: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<T> {
-  const token = await readDesktopPrimaryBearerToken();
-  if (!token) throw new Error("请先连接本机服务。");
-  const res = await fetch(`/api/xtwork/im/${path}`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(payload ? { "Content-Type": "application/json" } : {}),
-    },
+  return leaderApiRequest<T>(path, {
+    ...(payload !== undefined ? { method: "POST", body: payload } : { method: "GET" }),
     ...(signal ? { signal } : {}),
-    ...(payload ? { method: "POST", body: JSON.stringify(payload) } : {}),
   });
-  const value = await res.json();
-  if (!res.ok) {
-    throw new Error(typeof value?.error === "string" ? value.error : "领航员服务暂不可用。");
-  }
-  return value as T;
 }
