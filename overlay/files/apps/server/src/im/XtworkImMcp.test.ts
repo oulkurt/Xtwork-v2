@@ -36,10 +36,12 @@ describe("XtworkImMcp policy exposure", () => {
   it("enforces the complete fail-closed permission matrix across all caller roles", () => {
     expect(isNavigatorTaskTool("navigator__workspace_list")).toBe(true);
     expect(isNavigatorTaskTool("navigator__task_dispatch")).toBe(true);
+    expect(isNavigatorTaskTool("navigator__task_continue")).toBe(true);
     expect(isNavigatorTaskTool("navigator__task_status")).toBe(true);
     expect(isNavigatorTaskTool("navigator__task_update")).toBe(true);
     expect(isNavigatorTool("navigator__workspace_list")).toBe(true);
     expect(isNavigatorTool("navigator__task_dispatch")).toBe(true);
+    expect(isNavigatorTool("navigator__task_continue")).toBe(true);
     expect(isNavigatorTool("navigator__task_status")).toBe(true);
 
     const check = (role: NavigatorMcpCallerRole, tool: string, listing = true) =>
@@ -47,6 +49,7 @@ describe("XtworkImMcp policy exposure", () => {
 
     expect(check("primary_navigator", "navigator__workspace_list")).toBe(true);
     expect(check("primary_navigator", "navigator__task_dispatch")).toBe(true);
+    expect(check("primary_navigator", "navigator__task_continue")).toBe(true);
     expect(check("primary_navigator", "navigator__task_status")).toBe(true);
     expect(check("primary_navigator", "navigator__task_update")).toBe(false);
     expect(check("primary_navigator", "navigator__task_handoff")).toBe(false);
@@ -54,10 +57,15 @@ describe("XtworkImMcp policy exposure", () => {
 
     expect(check("work_thread", "navigator__workspace_list")).toBe(false);
     expect(check("work_thread", "navigator__task_dispatch")).toBe(false);
+    expect(check("work_thread", "navigator__task_continue")).toBe(false);
     expect(check("work_thread", "navigator__task_status")).toBe(true);
     expect(check("work_thread", "navigator__task_update")).toBe(true);
     expect(check("work_thread", "navigator__task_list")).toBe(false);
     expect(check("work_thread", "navigator__task_handoff")).toBe(false);
+    expect(check("read_only_work_thread", "navigator__task_continue")).toBe(false);
+    expect(check("read_only_work_thread", "navigator__task_dispatch")).toBe(false);
+    expect(check("read_only_work_thread", "navigator__task_status")).toBe(true);
+    expect(check("read_only_work_thread", "navigator__task_update")).toBe(true);
     for (const recursiveTool of WORK_THREAD_FORBIDDEN_TOOLS) {
       expect(check("work_thread", recursiveTool, true)).toBe(false);
       expect(check("work_thread", recursiveTool, false)).toBe(false);
@@ -69,13 +77,16 @@ describe("XtworkImMcp policy exposure", () => {
 
     expect(check("specialist_navigator", "navigator__workspace_list")).toBe(false);
     expect(check("specialist_navigator", "navigator__task_dispatch")).toBe(false);
+    expect(check("specialist_navigator", "navigator__task_continue")).toBe(false);
     expect(check("specialist_navigator", "navigator__task_status")).toBe(true);
     expect(check("specialist_navigator", "navigator__task_update")).toBe(true);
     expect(check("specialist_navigator", "navigator__task_list")).toBe(true);
+    expect(check("legacy_task_thread", "navigator__task_continue")).toBe(false);
 
     for (const deniedRole of ["ordinary", "protected", "external"] as const) {
       expect(check(deniedRole, "navigator__workspace_list")).toBe(false);
       expect(check(deniedRole, "navigator__task_dispatch")).toBe(false);
+      expect(check(deniedRole, "navigator__task_continue")).toBe(false);
       expect(check(deniedRole, "navigator__task_status")).toBe(false);
       expect(check(deniedRole, "navigator__task_update")).toBe(false);
       expect(check(deniedRole, "navigator__task_list")).toBe(false);

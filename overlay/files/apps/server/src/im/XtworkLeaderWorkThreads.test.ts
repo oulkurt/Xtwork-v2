@@ -68,9 +68,11 @@ import {
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import { makeLeaderTaskQueue } from "./XtworkLeaderTaskQueue.ts";
 import {
+  deriveContinueDispatchIds,
   makeLeaderWorkThreads,
   parseRelativeDeliverablePath,
 } from "./XtworkLeaderWorkThreads.ts";
+import { makeLeaderTaskProjection } from "./XtworkLeaderTaskProjection.ts";
 
 const nodeFsp = process.getBuiltinModule("node:fs/promises") as {
   readonly mkdir: (path: string, opts?: { readonly recursive?: boolean }) => Promise<string | undefined>;
@@ -1578,7 +1580,7 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
     }
   });
 
-  it("routes legacy work-thread cancel through checkoutScheduler.stopTask and rejects legacy wake/handoff/patch on new work threads", async () => {
+  it("routes legacy work-thread cancel and wake through unified handlers, blocks cross-leader spoofing, and rejects legacy handoff/patch", async () => {
     const dir = await mkdtemp(join(tmpdir(), "xtwork-legacy-panel-work-"));
     try {
       const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
@@ -1593,6 +1595,41 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
             });
             const specialist = yield* leaders.createLeader({ name: "专项领航员", role: "开发" });
 
+            const dispatchedContinueCmds: Array<{ readonly commandId: string; readonly text: string }> = [];
+            const fakeOrch = {
+              getThreadShell: (tid: ThreadId) =>
+                Effect.succeed({
+                  id: tid,
+                  projectId: ProjectId.make("proj-1"),
+                  title: "Work",
+                  worktreePath: null,
+                  deletedAt: null,
+                  archivedAt: null,
+                }),
+              getThreadRecords: () => Effect.succeed({ runs: [], messages: [], runtimeRequests: [] }),
+              dispatch: (cmd: { readonly type: string; readonly commandId?: string; readonly text?: string; readonly threadId?: ThreadId }) => {
+                if (cmd.type === "message.dispatch") {
+                  dispatchedContinueCmds.push({
+                    commandId: String(cmd.commandId ?? ""),
+                    text: String(cmd.text ?? ""),
+                  });
+                  return Effect.succeed({
+                    sequence: 12,
+                    storedEvents: [
+                      {
+                        sequence: 12,
+                        event: {
+                          type: "run.created",
+                          payload: { id: RunId.make("run-woken-1"), status: "starting" },
+                        },
+                      },
+                    ],
+                  });
+                }
+                return Effect.succeed({ sequence: 1, storedEvents: [] });
+              },
+            };
+
             let schedulerRef: Effect.Success<ReturnType<typeof makeCheckoutScheduler>> | undefined;
             const taskQueue = yield* makeLeaderTaskQueue({
               leaders,
@@ -1600,6 +1637,11 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
                 schedulerRef
                   ? schedulerRef.stopTask(taskId, "user")
                   : Effect.fail(imError("missing scheduler")),
+            });
+            const workThreads = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              orchestrator: fakeOrch as never,
             });
             const runStates = new Map<string, RunStopInspection>([
               ["thr-work-active:run-work-active", { runTerminal: false, hasRunningProviderTurn: true }],
@@ -1656,6 +1698,7 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
               approvals: new ImApprovals(),
               leaders,
               taskQueue,
+              workThreads,
               checkoutScheduler: scheduler,
               markReplySucceeded: () => {},
               hasReplySucceeded: () => false,
@@ -1695,14 +1738,37 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
                   return { status: res.status, json: (await res.json()) as Record<string, unknown> };
                 });
 
-              const wakeRes = yield* callApi(
+              const spoofWake = yield* callApi(
                 "POST",
-                `leaders/${chief.leader.id}/tasks/wt-blocked-1/wake`,
-                { replyText: "继续" },
+                `leaders/${specialist.id}/tasks/wt-blocked-1/wake`,
+                { replyText: "越权唤醒" },
               );
-              expect(wakeRes.status).toBe(409);
-              expect(wakeRes.json.code).toBe("WORK_THREAD_WAKE_FORBIDDEN");
-              expect((yield* taskQueue.getTask("wt-blocked-1"))?.status).toBe("blocked");
+              expect(spoofWake.status).toBe(403);
+              expect(spoofWake.json.code).toBe("TASK_FORBIDDEN");
+
+              const spoofHandoff = yield* callApi(
+                "POST",
+                `leaders/${specialist.id}/tasks/wt-blocked-1/handoff`,
+                { targetLeaderId: chief.leader.id },
+              );
+              expect(spoofHandoff.status).toBe(403);
+              expect(spoofHandoff.json.code).toBe("TASK_FORBIDDEN");
+
+              const spoofPatch = yield* callApi(
+                "PATCH",
+                `leaders/${specialist.id}/tasks/wt-blocked-1`,
+                { status: "done" },
+              );
+              expect(spoofPatch.status).toBe(403);
+              expect(spoofPatch.json.code).toBe("TASK_FORBIDDEN");
+
+              const spoofCancel = yield* callApi(
+                "POST",
+                `leaders/${specialist.id}/tasks/wt-active-1/cancel`,
+                {},
+              );
+              expect(spoofCancel.status).toBe(403);
+              expect(spoofCancel.json.code).toBe("TASK_FORBIDDEN");
 
               const handoffRes = yield* callApi(
                 "POST",
@@ -1720,6 +1786,16 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
               expect(patchRes.status).toBe(409);
               expect(patchRes.json.code).toBe("WORK_THREAD_UPDATE_FORBIDDEN");
               expect((yield* taskQueue.getTask("wt-blocked-1"))?.status).toBe("blocked");
+
+              const wakeRes = yield* callApi(
+                "POST",
+                `leaders/${chief.leader.id}/tasks/wt-blocked-1/wake`,
+                { replyText: "采用方案 A 继续" },
+              );
+              expect(wakeRes.status).toBe(200);
+              expect(dispatchedContinueCmds.length).toBe(1);
+              expect(dispatchedContinueCmds[0]!.text).toBe("采用方案 A 继续");
+              expect((yield* taskQueue.getTask("wt-blocked-1"))?.status).toBe("queued");
 
               const cancelRes = yield* callApi(
                 "POST",
@@ -1843,6 +1919,361 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
               expect(imError(outcome.failure).code).toBe("ASSIGNEE_NOT_FOUND");
             }
             expect(yield* taskQueue.listTasks({ limit: 50 })).toEqual([]);
+          }).pipe(Effect.provide(dbLayer)),
+        ),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports unified continueTask across terminal/active states, idempotent replay, approval guard, and strict navigator__task_continue permission matrix", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-slice5-continue-"));
+    try {
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const leaders = yield* makeLeaderStore();
+            const chief = yield* leaders.createPrimaryLeader({
+              clientRequestId: "chief-s5-1",
+              name: "小瞳总主管",
+            });
+            const specialist = yield* leaders.createLeader({
+              name: "专项领航员",
+              role: "研发",
+            });
+            const chiefThreadId = ThreadId.make("thr-chief-s5");
+            const specialistThreadId = ThreadId.make("thr-spec-s5");
+            yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: chiefThreadId });
+            yield* leaders.updateLeader(specialist.id, { pinnedThreadId: specialistThreadId });
+            const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+            const taskProjection = yield* makeLeaderTaskProjection({ leaders, taskQueue });
+
+            const now = yield* Clock.currentTimeMillis;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                result_summary, deliverables_json, thread_id, run_id, attempt_count, max_attempts,
+                origin_leader_id, origin_thread_id, origin_run_id, origin_request_message_id,
+                dispatch_group_id, dispatch_hash, workspace_mode, outcome_kind, last_synced_run_id,
+                created_at, updated_at, completed_at, revision
+              )
+              VALUES (
+                'wt-done-s5', ${chief.leader.id}, '已完成任务', 'desc', 'proj-1',
+                'done', '[]', '旧摘要', '[{"path":"a.md","title":"旧报告"}]',
+                'thr-work-done-s5', NULL, 5, 1,
+                ${chief.leader.id}, ${chiefThreadId}, 'run-chief-s5', 'msg-req-s5',
+                'dg-s5', 'hash-s5', 'write', 'completed', 'run-old-1',
+                ${now}, ${now}, ${now}, 3
+              )
+            `;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                thread_id, run_id, origin_leader_id, origin_thread_id, origin_run_id,
+                origin_request_message_id, dispatch_group_id, dispatch_hash,
+                workspace_mode, created_at, updated_at, revision
+              )
+              VALUES (
+                'wt-active-s5', ${specialist.id}, '运行中任务', 'desc', 'proj-1',
+                'in_progress', '[]', 'thr-work-active-s5', 'run-active-s5',
+                ${chief.leader.id}, ${chiefThreadId}, 'run-chief-s5', 'msg-req-s5',
+                'dg-s5', 'hash-s5', 'write', ${now}, ${now}, 2
+              )
+            `;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                thread_id, run_id, origin_leader_id, origin_thread_id, origin_run_id,
+                origin_request_message_id, dispatch_group_id, dispatch_hash,
+                workspace_mode, created_at, updated_at, revision
+              )
+              VALUES (
+                'wt-other-origin', ${chief.leader.id}, '其他来源任务', 'desc', 'proj-1',
+                'done', '[]', 'thr-work-other-origin', NULL,
+                ${chief.leader.id}, 'thr-other-chief', 'run-other', 'msg-other',
+                'dg-other', 'hash-other', 'write', ${now}, ${now}, 1
+              )
+            `;
+            const doneTask = (yield* taskQueue.getTask("wt-done-s5"))!;
+            const activeTask = (yield* taskQueue.getTask("wt-active-s5"))!;
+            taskQueue.registerTaskBindings([doneTask, activeTask]);
+
+            yield* taskProjection.insertReportInTxn({
+              task: doneTask,
+              runId: "run-old-1",
+              reportKind: "completed",
+              now,
+            });
+
+            let activeApprovalPending = false;
+            let activeDispatchBehavior: "steer" | "queue" = "steer";
+            const seenReceipts = new Map<string, { readonly sequence: number; readonly storedEvents: readonly unknown[] }>();
+            const dispatchedLog: Array<Record<string, unknown>> = [];
+            let seq = 20;
+
+            const fakeOrch = {
+              getThreadShell: (tid: ThreadId) =>
+                Effect.succeed({
+                  id: tid,
+                  projectId: ProjectId.make("proj-1"),
+                  title: "Work",
+                  worktreePath: null,
+                  deletedAt: null,
+                  archivedAt: null,
+                }),
+              getThreadRecords: (tid: ThreadId) =>
+                Effect.succeed({
+                  runs:
+                    tid === "thr-work-active-s5"
+                      ? [{ id: RunId.make("run-active-s5"), status: "running", userMessageId: "msg-init" }]
+                      : [],
+                  messages: [],
+                  runtimeRequests:
+                    tid === "thr-work-active-s5" && activeApprovalPending
+                      ? [{ id: "rr-app-1", nodeId: "node-1", kind: "command", status: "pending" }]
+                      : [],
+                }),
+              dispatch: (cmd: {
+                readonly type: string;
+                readonly commandId: string;
+                readonly threadId: string;
+                readonly messageId: string;
+                readonly text: string;
+                readonly deliveryIntent?: string;
+                readonly dispatchMode?: unknown;
+              }) => {
+                const cached = seenReceipts.get(cmd.commandId);
+                if (cached) {
+                  return Effect.succeed({ ...cached, replayed: true as const });
+                }
+                seq += 1;
+                dispatchedLog.push(cmd);
+                let storedEvents: readonly unknown[];
+                if (cmd.threadId === "thr-work-done-s5") {
+                  storedEvents = [
+                    {
+                      sequence: seq,
+                      event: {
+                        type: "run.created",
+                        payload: { id: RunId.make(`run-restarted-${seq}`), status: "starting" },
+                      },
+                    },
+                  ];
+                } else if (activeDispatchBehavior === "steer") {
+                  storedEvents = [
+                    {
+                      sequence: seq,
+                      event: {
+                        type: "turn-item.updated",
+                        runId: RunId.make("run-active-s5"),
+                        payload: {
+                          type: "user_message",
+                          messageId: cmd.messageId,
+                          runId: RunId.make("run-active-s5"),
+                        },
+                      },
+                    },
+                  ];
+                } else {
+                  storedEvents = [
+                    {
+                      sequence: seq,
+                      event: {
+                        type: "run.created",
+                        payload: { id: RunId.make(`run-queued-${seq}`), status: "queued" },
+                      },
+                    },
+                  ];
+                }
+                const receipt = { sequence: seq, storedEvents };
+                seenReceipts.set(cmd.commandId, receipt);
+                return Effect.succeed(receipt);
+              },
+            };
+
+            const enqueuedLeases: string[] = [];
+            const workThreads = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              orchestrator: fakeOrch as never,
+              onWorkThreadDispatched: ({ threadId, runId }) =>
+                Effect.sync(() => {
+                  enqueuedLeases.push(`${threadId}:${runId}`);
+                }),
+              onTasksChanged: (ids, opts) => taskProjection.notifyTasksChanged(ids, opts),
+            });
+
+            const res1 = yield* workThreads.continueTask({
+              taskId: "wt-done-s5",
+              text: "请再补充性能基准测试",
+              clientRequestId: "cont-req-1",
+              caller: { kind: "desktop", originThreadId: chiefThreadId },
+            });
+            expect(res1.delivery).toBe("started");
+            expect(res1.runId).toMatch(/^run-restarted-/);
+            const expectedIds = deriveContinueDispatchIds("wt-done-s5", "cont-req-1");
+            expect(dispatchedLog[0]?.commandId).toBe(expectedIds.commandId);
+            expect(dispatchedLog[0]?.messageId).toBe(expectedIds.messageId);
+            expect(dispatchedLog[0]?.deliveryIntent).toBe("auto");
+            expect(dispatchedLog[0]?.dispatchMode).toEqual({ type: "queue_after_active" });
+            expect(enqueuedLeases.length).toBe(1);
+
+            const afterRestart = (yield* taskQueue.getTask("wt-done-s5"))!;
+            expect(afterRestart.status).toBe("queued");
+            expect(afterRestart.attemptCount).toBe(6);
+            expect(afterRestart.outcomeKind).toBeNull();
+            expect(afterRestart.resultSummary).toBeNull();
+            expect(afterRestart.deliverables).toEqual([]);
+            const historicalReports = yield* taskProjection.listReportsForTask("wt-done-s5");
+            expect(historicalReports.length).toBe(1);
+            expect(historicalReports[0]!.runId).toBe("run-old-1");
+
+            const replayRes = yield* workThreads.continueTask({
+              taskId: "wt-done-s5",
+              text: "请再补充性能基准测试",
+              clientRequestId: "cont-req-1",
+              caller: { kind: "desktop", originThreadId: chiefThreadId },
+            });
+            expect(replayRes).toEqual(res1);
+            expect((yield* taskQueue.getTask("wt-done-s5"))?.attemptCount).toBe(6);
+
+            activeApprovalPending = true;
+            const approvalBlocked = yield* workThreads
+              .continueTask({
+                taskId: "wt-active-s5",
+                text: "同意继续",
+                clientRequestId: "cont-approval-1",
+                caller: { kind: "desktop", originThreadId: chiefThreadId },
+              })
+              .pipe(Effect.result);
+            expect(approvalBlocked._tag).toBe("Failure");
+            if (approvalBlocked._tag === "Failure") {
+              expect(approvalBlocked.failure.code).toBe("WORK_THREAD_APPROVAL_REQUIRED");
+            }
+
+            activeApprovalPending = false;
+            activeDispatchBehavior = "steer";
+            const steered = yield* workThreads.continueTask({
+              taskId: "wt-active-s5",
+              text: "顺便改一下首屏标题",
+              clientRequestId: "cont-steer-1",
+              caller: { kind: "desktop", originThreadId: chiefThreadId },
+            });
+            expect(steered.delivery).toBe("steered");
+            expect(steered.runId).toBe("run-active-s5");
+
+            activeDispatchBehavior = "queue";
+            const queued = yield* workThreads.continueTask({
+              taskId: "wt-active-s5",
+              text: "下一轮再做暗色模式",
+              clientRequestId: "cont-queue-1",
+              caller: { kind: "desktop", originThreadId: chiefThreadId },
+            });
+            expect(queued.delivery).toBe("queued");
+            expect(queued.runId).toMatch(/^run-queued-/);
+
+            const mcpService = {
+              leaders,
+              taskQueue,
+              workThreads,
+              orchestrator: fakeOrch as never,
+            };
+            const mcpSuccess = (yield* runNavigatorTaskTool(
+              mcpService,
+              {
+                threadId: chiefThreadId,
+                runId: "run-chief-live",
+                providerSessionId: "ps-chief-s5",
+                requireProviderSession: true,
+              },
+              "navigator__task_continue",
+              {
+                taskId: "wt-active-s5",
+                text: "来自总主管的追问",
+                clientRequestId: "mcp-cont-1",
+              },
+            )) as { delivery: string; taskId: string };
+            expect(mcpSuccess.taskId).toBe("wt-active-s5");
+            expect(mcpSuccess.delivery).toBe("queued");
+
+            const unknownKeyErr = yield* runNavigatorTaskTool(
+              mcpService,
+              {
+                threadId: chiefThreadId,
+                runId: "run-chief-live",
+                providerSessionId: "ps-chief-s5",
+                requireProviderSession: true,
+              },
+              "navigator__task_continue",
+              {
+                taskId: "wt-active-s5",
+                text: "追问",
+                clientRequestId: "mcp-cont-bad",
+                extraField: true,
+              },
+            ).pipe(Effect.result);
+            expect(unknownKeyErr._tag).toBe("Failure");
+
+            const spoofedOriginErr = yield* runNavigatorTaskTool(
+              mcpService,
+              {
+                threadId: chiefThreadId,
+                runId: "run-chief-live",
+                providerSessionId: "ps-chief-s5",
+                requireProviderSession: true,
+              },
+              "navigator__task_continue",
+              {
+                taskId: "wt-other-origin",
+                text: "越权继续",
+                clientRequestId: "mcp-cont-spoof",
+              },
+            ).pipe(Effect.result);
+            expect(spoofedOriginErr._tag).toBe("Failure");
+
+            const deniedCallers = [
+              { threadId: specialistThreadId, providerSessionId: "ps-spec" },
+              { threadId: "thr-work-active-s5", providerSessionId: "ps-wt" },
+              { threadId: "ordinary-thread-1", providerSessionId: "ps-ord" },
+              { threadId: "xtwork-im-dm-1", providerSessionId: "ps-im" },
+              {
+                threadId: chiefThreadId,
+                providerSessionId: "ps-im-exec",
+                execution: {
+                  turnId: "t-1",
+                  threadId: chiefThreadId,
+                  context: normalizeExecutionContext({
+                    source: "im",
+                    leaderId: chief.leader.id,
+                    connectionId: "conn-1",
+                    chatId: "chat-1",
+                    chatKind: "group",
+                    senderRole: "member",
+                    replyAudience: "group",
+                    isolatedWorkspaceRoot: null,
+                    companionScope: "group:chat-1",
+                  }),
+                } as never,
+              },
+              { threadId: chiefThreadId, providerSessionId: "ps-ext", client: { id: "external-1" } },
+              { threadId: chiefThreadId },
+            ];
+            for (const caller of deniedCallers) {
+              const denied = yield* runNavigatorTaskTool(
+                mcpService,
+                { ...caller, requireProviderSession: true },
+                "navigator__task_continue",
+                {
+                  taskId: "wt-active-s5",
+                  text: "不应允许",
+                  clientRequestId: "mcp-cont-denied",
+                },
+              ).pipe(Effect.result);
+              expect(denied._tag).toBe("Failure");
+            }
           }).pipe(Effect.provide(dbLayer)),
         ),
       );

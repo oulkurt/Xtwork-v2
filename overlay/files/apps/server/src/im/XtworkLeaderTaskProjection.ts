@@ -1666,7 +1666,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
 
           const nextProjectedSeq = Math.max(task.lastProjectedSeq, snapshotSequence);
 
-          if (stateChanged) {
+          if (stateChanged || reportStateChanged) {
             yield* sql`
               UPDATE xtwork_leader_tasks
               SET project_id = ${projectedProjectId},
@@ -1826,17 +1826,31 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
     report: TaskReportRecord,
     reason: string,
   ) {
-    yield* sql`
-      UPDATE xtwork_leader_task_reports
-      SET attempts = attempts + 1,
-          last_error = ${reason},
-          next_attempt_at = ${PERMANENT_REPORT_FAILURE_AT}
-      WHERE task_id = ${report.taskId}
-        AND run_id = ${report.runId}
-        AND report_kind = ${report.reportKind}
-        AND delivered_at IS NULL
-        AND superseded_at IS NULL
-    `.pipe(Effect.mapError(imError));
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const updated = yield* sql<{ readonly taskId: string }>`
+            UPDATE xtwork_leader_task_reports
+            SET attempts = attempts + 1,
+                last_error = ${reason},
+                next_attempt_at = ${PERMANENT_REPORT_FAILURE_AT}
+            WHERE task_id = ${report.taskId}
+              AND run_id = ${report.runId}
+              AND report_kind = ${report.reportKind}
+              AND delivered_at IS NULL
+              AND superseded_at IS NULL
+            RETURNING task_id AS "taskId"
+          `;
+          if (updated.length > 0) {
+            yield* sql`
+              UPDATE xtwork_leader_tasks
+              SET revision = revision + 1
+              WHERE id = ${report.taskId}
+            `;
+          }
+        }),
+      )
+      .pipe(Effect.mapError(imError));
   });
 
   const drainDueReports = Effect.fnUntraced(function* () {
@@ -1940,16 +1954,30 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
 
           const finishedAt = yield* nowMs();
           if (dispatched._tag === "Success") {
-            yield* sql`
-              UPDATE xtwork_leader_task_reports
-              SET delivered_at = ${finishedAt},
-                  last_error = NULL
-              WHERE task_id = ${report.taskId}
-                AND run_id = ${report.runId}
-                AND report_kind = ${report.reportKind}
-                AND delivered_at IS NULL
-                AND superseded_at IS NULL
-            `.pipe(Effect.mapError(imError));
+            yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const updated = yield* sql<{ readonly taskId: string }>`
+                    UPDATE xtwork_leader_task_reports
+                    SET delivered_at = ${finishedAt},
+                        last_error = NULL
+                    WHERE task_id = ${report.taskId}
+                      AND run_id = ${report.runId}
+                      AND report_kind = ${report.reportKind}
+                      AND delivered_at IS NULL
+                      AND superseded_at IS NULL
+                    RETURNING task_id AS "taskId"
+                  `;
+                  if (updated.length > 0) {
+                    yield* sql`
+                      UPDATE xtwork_leader_tasks
+                      SET revision = revision + 1
+                      WHERE id = ${report.taskId}
+                    `;
+                  }
+                }),
+              )
+              .pipe(Effect.mapError(imError));
             deliveredCount += 1;
             mutatedTaskIds.add(report.taskId);
             continue;

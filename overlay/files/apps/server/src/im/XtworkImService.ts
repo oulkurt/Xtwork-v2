@@ -3,12 +3,14 @@ import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope, CommandId, M
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { randomUUID } from "node:crypto";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
@@ -72,6 +74,8 @@ import {
 import {
   makeLeaderTaskProjection,
   type LeaderTaskProjection,
+  type WorkCard,
+  type WorkCardSseEvent,
 } from "./XtworkLeaderTaskProjection.ts";
 import {
   makeLeaderWorkThreads,
@@ -291,6 +295,7 @@ interface ImService {
   readonly projects?: ManagedProjectFolders["Service"];
   readonly approvals: ImApprovals;
   readonly pendingBindingSyncs?: Map<string, string>;
+  readonly navigatorCardsHeartbeatMs?: number;
   readonly markReplySucceeded: (turnId: string) => void;
   readonly hasReplySucceeded: (turnId: string) => boolean;
   readonly eventsSince: (after: number) => ReadonlyArray<BridgeEvent>;
@@ -1042,6 +1047,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           leaders,
           taskQueue,
           ...(orchestrator ? { orchestrator } : {}),
+          ...(projection ? { projection } : {}),
           ...(threadLaunch ? { threadLaunch } : {}),
           ...(projects ? { projects } : {}),
           ...(projectService ? { projectService } : {}),
@@ -1416,6 +1422,36 @@ const response = (value: unknown, status = 200) =>
   HttpServerResponse.jsonUnsafe(value ?? {}, { status, headers: { "cache-control": "no-store" } });
 const failure = (error: string, status: number, code?: string) =>
   response({ error, ...(code ? { code } : {}) }, status);
+
+const DEFAULT_NAVIGATOR_CARDS_HEARTBEAT_MS = 25_000;
+
+const formatWorkCardSseFrame = (event: WorkCardSseEvent): string => {
+  if (event.type === "snapshot") {
+    return `event: snapshot\ndata: ${JSON.stringify({ tasks: event.tasks })}\n\n`;
+  }
+  if (event.type === "upsert") {
+    return `event: upsert\ndata: ${JSON.stringify({ task: event.task })}\n\n`;
+  }
+  if (event.type === "remove") {
+    return `event: remove\ndata: ${JSON.stringify({ taskId: event.taskId, revision: event.revision })}\n\n`;
+  }
+  return "event: heartbeat\ndata: {}\n\n";
+};
+
+const mapContinueErrorStatus = (code: string | undefined): number => {
+  if (code === "TASK_NOT_FOUND") return 404;
+  if (code === "FORBIDDEN_ORIGIN") return 403;
+  if (
+    code === "WORK_THREAD_APPROVAL_REQUIRED" ||
+    code === "WORK_THREAD_STOPPING" ||
+    code === "WORK_THREAD_UNAVAILABLE" ||
+    code === "ASSIGNEE_NOT_FOUND"
+  ) {
+    return 409;
+  }
+  if (code === "WORK_THREAD_SERVICE_UNAVAILABLE") return 503;
+  return 400;
+};
 
 const parseOptionalDefaultProjectId = (
   raw: unknown,
@@ -1981,6 +2017,150 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         .pipe(Effect.orElseSucceed(() => task));
       return response({ task: latestTask, stop: stopResult.success });
     }
+    if (
+      writing &&
+      request.method === "POST" &&
+      segments.length === 5 &&
+      segments[2] === "tasks" &&
+      segments[4] === "continue"
+    ) {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
+      const targetTaskId = decodeURIComponent(segments[3] ?? "").trim();
+      if (!targetThreadId || !targetTaskId) return failure("缺少对话或任务标识。", 400);
+      if (!service.taskQueue || !service.workThreads) {
+        return failure("工作线程服务暂不可用。", 503, "WORK_THREAD_SERVICE_UNAVAILABLE");
+      }
+      const rawBody = yield* request.json.pipe(
+        Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(64)),
+        Effect.option,
+      );
+      if (Option.isNone(rawBody) || !isRecord(rawBody.value)) {
+        return failure("需要有效的请求数据。", 400);
+      }
+      const text = typeof rawBody.value.text === "string" ? rawBody.value.text : "";
+      const clientRequestId =
+        typeof rawBody.value.clientRequestId === "string" ? rawBody.value.clientRequestId : "";
+      const task = yield* service.taskQueue
+        .getTask(targetTaskId)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (!task || task.originThreadId !== targetThreadId) {
+        return failure("找不到对应的工作线程任务。", 404, "TASK_NOT_FOUND");
+      }
+      const continued = yield* service.workThreads
+        .continueTask({
+          taskId: targetTaskId,
+          text,
+          clientRequestId,
+          caller: { kind: "desktop", originThreadId: targetThreadId },
+        })
+        .pipe(Effect.result);
+      if (continued._tag === "Failure") {
+        const code = continued.failure.code;
+        return failure(continued.failure.message, mapContinueErrorStatus(code), code);
+      }
+      const latestTask =
+        (yield* service.taskQueue.getTask(targetTaskId).pipe(Effect.orElseSucceed(() => undefined))) ??
+        task;
+      const card = service.taskProjection
+        ? yield* service.taskProjection
+            .buildWorkCard(latestTask)
+            .pipe(Effect.orElseSucceed(() => undefined))
+        : undefined;
+      return response({
+        task: latestTask,
+        ...(card ? { card } : {}),
+        continuation: continued.success,
+      });
+    }
+    if (
+      !writing &&
+      segments.length === 4 &&
+      segments[2] === "navigator-cards" &&
+      segments[3] === "events"
+    ) {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
+      if (!targetThreadId) return failure("缺少对话标识。", 400);
+      if (!service.taskProjection) {
+        return failure("工作卡片事件流服务暂不可用。", 503);
+      }
+      const taskProjection = service.taskProjection;
+      const heartbeatMs =
+        service.navigatorCardsHeartbeatMs ?? DEFAULT_NAVIGATOR_CARDS_HEARTBEAT_MS;
+      const eventStream = Stream.callback<string>(
+        (queue) =>
+          Effect.acquireRelease(
+            Effect.gen(function* () {
+              let snapshotSent = false;
+              let closed = false;
+              const buffered: WorkCardSseEvent[] = [];
+              const sentRevisionByTaskId = new Map<string, number>();
+
+              const emitDelta = (event: WorkCardSseEvent) => {
+                if (closed) return;
+                if (event.type === "upsert") {
+                  const prev = sentRevisionByTaskId.get(event.task.taskId) ?? -1;
+                  if (event.task.revision <= prev) return;
+                  sentRevisionByTaskId.set(event.task.taskId, event.task.revision);
+                  Queue.offerUnsafe(queue, formatWorkCardSseFrame(event));
+                  return;
+                }
+                if (event.type === "remove") {
+                  const prev = sentRevisionByTaskId.get(event.taskId) ?? -1;
+                  if (event.revision < prev) return;
+                  sentRevisionByTaskId.set(event.taskId, event.revision);
+                  Queue.offerUnsafe(queue, formatWorkCardSseFrame(event));
+                }
+              };
+
+              const unsubscribe = taskProjection.subscribeWorkCards(targetThreadId, (event) => {
+                if (closed) return;
+                if (!snapshotSent) {
+                  buffered.push(event);
+                  return;
+                }
+                emitDelta(event);
+              });
+
+              const snapshotTasks = yield* taskProjection
+                .listWorkCardsForOriginThread(targetThreadId)
+                .pipe(Effect.orElseSucceed(() => [] as readonly WorkCard[]));
+              if (!closed) {
+                for (const card of snapshotTasks) {
+                  sentRevisionByTaskId.set(card.taskId, card.revision);
+                }
+                Queue.offerUnsafe(
+                  queue,
+                  formatWorkCardSseFrame({ type: "snapshot", tasks: snapshotTasks }),
+                );
+                snapshotSent = true;
+                for (const pending of buffered.splice(0, buffered.length)) {
+                  emitDelta(pending);
+                }
+              }
+              return () => {
+                closed = true;
+                unsubscribe();
+              };
+            }),
+            (cleanup) => Effect.sync(cleanup),
+          ),
+        { bufferSize: 256, strategy: "sliding" },
+      );
+      const heartbeat = Stream.tick(Duration.millis(heartbeatMs)).pipe(
+        Stream.drop(1),
+        Stream.map(() => formatWorkCardSseFrame({ type: "heartbeat" })),
+      );
+      return HttpServerResponse.stream(
+        eventStream.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }), Stream.encodeText),
+        {
+          contentType: "text/event-stream",
+          headers: {
+            "cache-control": "no-store, no-transform",
+            "x-accel-buffering": "no",
+          },
+        },
+      );
+    }
     if (!writing && segments.length === 3 && segments[2] === "navigator-cards") {
       const targetThreadId = decodeURIComponent(segments[1] ?? "");
       if (!targetThreadId) return failure("缺少对话标识。", 400);
@@ -1998,7 +2178,12 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           leaderAvatar: ownerLeader?.avatar ?? "",
         };
       });
-      return response({ mentions, memoryReceipts });
+      const tasks = service.taskProjection
+        ? yield* service.taskProjection
+            .listWorkCardsForOriginThread(targetThreadId)
+            .pipe(Effect.orElseSucceed(() => [] as readonly WorkCard[]))
+        : [];
+      return response({ mentions, memoryReceipts, tasks });
     }
     return failure("找不到对应的对话操作。", 404);
   }
@@ -2898,7 +3083,46 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       }
 
       if (taskId && writing && taskVerb === "wake") {
+        const targetTask = yield* service.taskQueue.getTask(taskId).pipe(Effect.orElseSucceed(() => undefined));
+        if (!targetTask) {
+          return failure("找不到对应的后台任务。", 404, "TASK_NOT_FOUND");
+        }
+        if (targetTask.leaderId !== existing.id) {
+          return failure("该任务不属于当前领航员。", 403, "TASK_FORBIDDEN");
+        }
         const replyText = typeof params.replyText === "string" ? params.replyText : "";
+        if (targetTask.originThreadId !== null) {
+          if (!service.workThreads) {
+            return failure("工作线程服务暂不可用。", 503, "WORK_THREAD_SERVICE_UNAVAILABLE");
+          }
+          const cleanReply = replyText.trim() || "请继续执行当前任务。";
+          const clientRequestId =
+            typeof params.clientRequestId === "string" && params.clientRequestId.trim().length > 0
+              ? params.clientRequestId.trim()
+              : `legacy-wake:${targetTask.id}:${hashArgs([cleanReply, targetTask.revision]).slice(0, 16)}`;
+          const continued = yield* service.workThreads
+            .continueTask({
+              taskId: targetTask.id,
+              text: cleanReply,
+              clientRequestId,
+              caller: { kind: "desktop", originThreadId: targetTask.originThreadId },
+            })
+            .pipe(Effect.result);
+          if (continued._tag === "Failure") {
+            const code = continued.failure.code;
+            return failure(continued.failure.message, mapContinueErrorStatus(code), code);
+          }
+          const latestTask =
+            (yield* service.taskQueue.getTask(targetTask.id).pipe(Effect.orElseSucceed(() => undefined))) ??
+            targetTask;
+          const tasks = yield* service.taskQueue.listTasks({ leaderId: existing.id });
+          return response({
+            task: latestTask,
+            continuation: continued.success,
+            tasks,
+            counts: summarizeTaskCounts(tasks),
+          });
+        }
         const addTags = Array.isArray(params.addTags) ? sanitizeTaskTags(params.addTags) : undefined;
         const woken = yield* service.taskQueue
           .wakeTask({
@@ -2917,6 +3141,13 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       }
 
       if (taskId && writing && taskVerb === "handoff") {
+        const targetTask = yield* service.taskQueue.getTask(taskId).pipe(Effect.orElseSucceed(() => undefined));
+        if (!targetTask) {
+          return failure("找不到对应的后台任务。", 404, "TASK_NOT_FOUND");
+        }
+        if (targetTask.leaderId !== existing.id) {
+          return failure("该任务不属于当前领航员。", 403, "TASK_FORBIDDEN");
+        }
         const targetLeaderId = typeof params.targetLeaderId === "string" ? params.targetLeaderId.trim() : "";
         if (!targetLeaderId) return failure("请选择要转交的目标领航员。", 400);
         const note = typeof params.note === "string" ? params.note : "";
@@ -2940,6 +3171,13 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       }
 
       if (taskId && (request.method === "PATCH" || (request.method === "POST" && taskVerb === "update"))) {
+        const targetTask = yield* service.taskQueue.getTask(taskId).pipe(Effect.orElseSucceed(() => undefined));
+        if (!targetTask) {
+          return failure("找不到对应的后台任务。", 404, "TASK_NOT_FOUND");
+        }
+        if (targetTask.leaderId !== existing.id) {
+          return failure("该任务不属于当前领航员。", 403, "TASK_FORBIDDEN");
+        }
         const rawStatus = typeof params.status === "string" ? params.status : undefined;
         const status: LeaderTaskStatus | undefined =
           rawStatus === "queued" ||
@@ -2980,6 +3218,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         const targetTask = yield* service.taskQueue.getTask(taskId).pipe(Effect.orElseSucceed(() => undefined));
         if (!targetTask) {
           return failure("找不到对应的后台任务。", 404, "TASK_NOT_FOUND");
+        }
+        if (targetTask.leaderId !== existing.id) {
+          return failure("该任务不属于当前领航员。", 403, "TASK_FORBIDDEN");
         }
         if (targetTask.originThreadId !== null) {
           if (!service.checkoutScheduler) {

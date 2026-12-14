@@ -125,6 +125,15 @@ const navigatorTaskSchemas = {
     },
     ["clientRequestId", "items"],
   ],
+  navigator__task_continue: [
+    "Continue an existing work thread dispatched from this primary Navigator conversation with follow-up instructions.",
+    {
+      taskId: field,
+      text: field,
+      clientRequestId: field,
+    },
+    ["taskId", "text", "clientRequestId"],
+  ],
   navigator__task_status: [
     "Inspect status of work threads dispatched from this Navigator conversation or this bound work thread.",
     {
@@ -181,6 +190,7 @@ export const WORK_THREAD_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
   "t3_thread_launch",
   "schedule_task",
   "navigator__task_dispatch",
+  "navigator__task_continue",
   "navigator__workspace_list",
   "navigator__task_handoff",
   "navigator__task_list",
@@ -242,6 +252,7 @@ const assertAllowedKeys = (input: Record<string, unknown>, allowed: ReadonlySet<
 const WORKSPACE_LIST_KEYS = new Set(["assigneeLeaderId"]);
 const TASK_DISPATCH_KEYS = new Set(["clientRequestId", "items"]);
 const TASK_DISPATCH_ITEM_KEYS = new Set(["title", "description", "projectId", "assigneeLeaderId", "workspaceMode"]);
+const TASK_CONTINUE_KEYS = new Set(["taskId", "text", "clientRequestId"]);
 const TASK_STATUS_KEYS = new Set(["taskId", "dispatchGroupId"]);
 const TASK_UPDATE_KEYS = new Set([
   "taskId",
@@ -282,7 +293,11 @@ function roleAllowsTool(role: NavigatorMcpCallerRole, tool: string, listing: boo
     return true;
   }
   if (role === "specialist_navigator" || role === "legacy_task_thread") {
-    if (tool === "navigator__workspace_list" || tool === "navigator__task_dispatch") {
+    if (
+      tool === "navigator__workspace_list" ||
+      tool === "navigator__task_dispatch" ||
+      tool === "navigator__task_continue"
+    ) {
       return false;
     }
     return true;
@@ -359,6 +374,7 @@ export const runNavigatorTaskTool = Effect.fnUntraced(function* (
     (caller.requireProviderSession === true ||
       name === "navigator__workspace_list" ||
       name === "navigator__task_dispatch" ||
+      name === "navigator__task_continue" ||
       name === "navigator__task_status") &&
     !hasSession
   ) {
@@ -484,6 +500,41 @@ export const runNavigatorTaskTool = Effect.fnUntraced(function* (
         status: t.status,
       })),
     };
+  }
+
+  if (name === "navigator__task_continue") {
+    if (!isPrimaryPinned) {
+      return yield* imError("仅本机当前总主管的专属对话可继续工作线程。");
+    }
+    if (!service.workThreads) {
+      return yield* imError("工作线程服务暂不可用。");
+    }
+    yield* Effect.try({
+      try: () => assertAllowedKeys(args, TASK_CONTINUE_KEYS),
+      catch: imError,
+    });
+    const continueTaskId = yield* Effect.try({
+      try: () => nonEmptyTrimmedField(args, "taskId"),
+      catch: imError,
+    });
+    const text = yield* Effect.try({
+      try: () => nonEmptyTrimmedField(args, "text"),
+      catch: imError,
+    });
+    const clientRequestId = yield* Effect.try({
+      try: () => nonEmptyTrimmedField(args, "clientRequestId"),
+      catch: imError,
+    });
+    return yield* service.workThreads.continueTask({
+      taskId: continueTaskId,
+      text,
+      clientRequestId,
+      caller: {
+        kind: "primary_navigator",
+        leaderId: pinnedLeader.id,
+        threadId: caller.threadId,
+      },
+    });
   }
 
   if (name === "navigator__task_status") {

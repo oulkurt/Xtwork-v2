@@ -1,10 +1,19 @@
-import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import { resolveMessageDispatchIntent } from "../orchestration-v2/CommandPolicy.ts";
 import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import type { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import type { ThreadLaunchService, ThreadLaunchWorkspaceStrategy } from "../orchestration-v2/ThreadLaunchService.ts";
 import type { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import type { ProjectService } from "../project/ProjectService.ts";
@@ -33,11 +42,51 @@ import {
   type TaskRow,
   type WorkspaceMode,
 } from "./XtworkLeaderTaskQueue.ts";
+import { isApprovalRuntimeRequestKind } from "./XtworkLeaderTaskProjection.ts";
 
 export const MAX_DISPATCH_ITEMS = 10;
 export const MAX_DELIVERABLES = 20;
 export const MAX_DELIVERABLE_TITLE_CHARS = 200;
 export const MAX_DELIVERABLE_PATH_CHARS = 500;
+export const MAX_CONTINUE_TEXT_CHARS = 16_000;
+
+export type ContinueTaskCaller =
+  | {
+      readonly kind: "desktop";
+      readonly originThreadId: string;
+    }
+  | {
+      readonly kind: "primary_navigator";
+      readonly leaderId: string;
+      readonly threadId: string;
+    };
+
+export interface ContinueTaskInput {
+  readonly taskId: string;
+  readonly text: string;
+  readonly clientRequestId: string;
+  readonly caller: ContinueTaskCaller;
+}
+
+export type ContinueDeliveryKind = "steered" | "queued" | "started";
+
+export interface ContinueTaskResult {
+  readonly taskId: string;
+  readonly threadId: string;
+  readonly runId: string | null;
+  readonly delivery: ContinueDeliveryKind;
+}
+
+export function deriveContinueDispatchIds(
+  taskId: string,
+  clientRequestId: string,
+): { readonly commandId: CommandId; readonly messageId: MessageId } {
+  const digest = hashArgs([taskId, clientRequestId]).slice(0, 24);
+  return {
+    commandId: CommandId.make(`work-continue-cmd:${digest}`),
+    messageId: MessageId.make(`work-continue-msg:${digest}`),
+  };
+}
 
 export interface WorkThreadOrigin {
   readonly leaderId: string;
@@ -191,6 +240,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
   readonly leaders: LeaderStore;
   readonly taskQueue: LeaderTaskQueue;
   readonly orchestrator?: OrchestratorV2["Service"];
+  readonly projection?: Pick<ProjectionStoreV2["Service"], "getThreadSnapshot">;
   readonly threadLaunch?: ThreadLaunchService["Service"];
   readonly projects?: ManagedProjectFolders["Service"];
   readonly projectService?: ProjectService["Service"];
@@ -222,6 +272,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
   const sql = yield* SqlClient.SqlClient;
   const selectCols = sql.unsafe(TASK_ROW_COLUMNS_SQL);
   const groupLocks = new Map<string, Semaphore.Semaphore>();
+  const continueLocks = new Map<string, Semaphore.Semaphore>();
 
   const lockForGroup = (groupId: string): Semaphore.Semaphore => {
     let sem = groupLocks.get(groupId);
@@ -231,6 +282,23 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
     }
     return sem;
   };
+
+  const lockForContinue = (taskId: string): Semaphore.Semaphore => {
+    let sem = continueLocks.get(taskId);
+    if (!sem) {
+      sem = Semaphore.makeUnsafe(1);
+      continueLocks.set(taskId, sem);
+    }
+    return sem;
+  };
+
+  const hasLeaseTable = (): Effect.Effect<boolean> =>
+    sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'xtwork_leader_run_leases' LIMIT 1
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orElseSucceed(() => false),
+    );
 
   const listActiveRealProjects = Effect.fnUntraced(function* () {
     if (!deps.projectService) {
@@ -1032,6 +1100,324 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
     );
   });
 
+  const continueTask = Effect.fnUntraced(function* (input: ContinueTaskInput) {
+    const cleanTaskId = typeof input.taskId === "string" ? input.taskId.trim() : "";
+    if (!cleanTaskId) {
+      return yield* new ImError({ message: "缺少有效的工作任务标识。", code: "TASK_NOT_FOUND" });
+    }
+    const cleanText = typeof input.text === "string" ? input.text.trim() : "";
+    if (!cleanText || cleanText.length > MAX_CONTINUE_TEXT_CHARS) {
+      return yield* new ImError({
+        message: `继续工作回复需为 1 到 ${MAX_CONTINUE_TEXT_CHARS} 个字符。`,
+        code: "INVALID_CONTINUE_TEXT",
+      });
+    }
+    const cleanRequestId =
+      typeof input.clientRequestId === "string" ? input.clientRequestId.trim() : "";
+    if (!cleanRequestId) {
+      return yield* new ImError({
+        message: "必须提供非空的 clientRequestId。",
+        code: "INVALID_REQUEST_ID",
+      });
+    }
+    if (!deps.orchestrator) {
+      return yield* new ImError({
+        message: "对话编排服务暂不可用。",
+        code: "WORK_THREAD_SERVICE_UNAVAILABLE",
+      });
+    }
+    const orchestrator = deps.orchestrator;
+
+    return yield* lockForContinue(cleanTaskId).withPermit(
+      Effect.gen(function* () {
+        const task = yield* deps.taskQueue.getTask(cleanTaskId);
+        if (!task || !task.threadId || task.originThreadId === null || task.originLeaderId === null) {
+          return yield* new ImError({
+            message: "找不到对应的工作线程任务。",
+            code: "TASK_NOT_FOUND",
+          });
+        }
+
+        if (input.caller.kind === "desktop") {
+          if (task.originThreadId !== input.caller.originThreadId) {
+            return yield* new ImError({
+              message: "找不到当前总主管对话下的目标工作线程任务。",
+              code: "TASK_NOT_FOUND",
+            });
+          }
+        } else {
+          if (
+            deps.leaders.isProtectedThreadSync(input.caller.threadId) ||
+            isImThread(input.caller.threadId)
+          ) {
+            return yield* new ImError({
+              message: "受保护的远程对话禁止继续本地工作线程。",
+              code: "FORBIDDEN_ORIGIN",
+            });
+          }
+          const primary = yield* deps.leaders.getPrimaryLeader();
+          if (
+            !primary ||
+            primary.status === "archived" ||
+            primary.id !== input.caller.leaderId ||
+            primary.pinnedThreadId !== input.caller.threadId
+          ) {
+            return yield* new ImError({
+              message: "仅本机当前总主管的专属对话允许继续工作线程。",
+              code: "FORBIDDEN_ORIGIN",
+            });
+          }
+          if (
+            task.originLeaderId !== input.caller.leaderId ||
+            task.originThreadId !== input.caller.threadId
+          ) {
+            return yield* new ImError({
+              message: "仅允许继续当前总主管对话发出的工作线程。",
+              code: "FORBIDDEN_ORIGIN",
+            });
+          }
+        }
+
+        const assignee = yield* deps.leaders.getLeader(task.leaderId);
+        if (!assignee || assignee.status === "archived") {
+          return yield* new ImError({
+            message: "该工作线程的执行领航员不存在或已归档，无法继续。",
+            code: "ASSIGNEE_NOT_FOUND",
+          });
+        }
+
+        const workThreadId = ThreadId.make(task.threadId);
+        const shell = yield* orchestrator
+          .getThreadShell(workThreadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (!shell || shell.deletedAt !== null || shell.archivedAt !== null) {
+          return yield* new ImError({
+            message: "工作线程已归档或已删除，无法继续。",
+            code: "WORK_THREAD_UNAVAILABLE",
+          });
+        }
+
+        if (task.waitingReason === "stopping") {
+          return yield* new ImError({
+            message: "工作线程正在停止中，请等待停止完成后再继续。",
+            code: "WORK_THREAD_STOPPING",
+          });
+        }
+
+        if (yield* hasLeaseTable()) {
+          const stoppingLeases = yield* sql<{ readonly runId: string }>`
+            SELECT run_id AS "runId"
+            FROM xtwork_leader_run_leases
+            WHERE task_id = ${task.id}
+              AND (state = 'stopping' OR stop_reason IS NOT NULL)
+            LIMIT 1
+          `.pipe(Effect.mapError(imError));
+          if (stoppingLeases.length > 0) {
+            return yield* new ImError({
+              message: "工作线程正在停止中，请等待停止完成后再继续。",
+              code: "WORK_THREAD_STOPPING",
+            });
+          }
+        }
+
+        let preProjection: OrchestrationV2ThreadProjection | undefined;
+        let hasPendingApproval = false;
+        if (deps.projection) {
+          const snapRes = yield* deps.projection.getThreadSnapshot(workThreadId).pipe(Effect.result);
+          if (snapRes._tag === "Success") {
+            preProjection = snapRes.success.projection;
+            hasPendingApproval = preProjection.runtimeRequests.some(
+              (req) => req.status === "pending" && isApprovalRuntimeRequestKind(req.kind),
+            );
+          }
+        }
+        if (preProjection === undefined) {
+          const records = yield* orchestrator
+            .getThreadRecords(workThreadId, ["runs", "runtimeRequests"])
+            .pipe(Effect.orElseSucceed(() => ({ runs: [], runtimeRequests: [] })));
+          hasPendingApproval = records.runtimeRequests.some(
+            (req) => req.status === "pending" && isApprovalRuntimeRequestKind(req.kind),
+          );
+        }
+        if (hasPendingApproval) {
+          return yield* new ImError({
+            message: "该工作线程存在待处理的原生审批请求，请前往工作线程处理审批，不可用普通文本替代批准。",
+            code: "WORK_THREAD_APPROVAL_REQUIRED",
+          });
+        }
+
+        const { commandId, messageId } = deriveContinueDispatchIds(task.id, cleanRequestId);
+        const dispatched = yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId,
+            threadId: workThreadId,
+            messageId,
+            text: cleanText,
+            attachments: [],
+            createdBy: input.caller.kind === "desktop" ? "user" : "agent",
+            creationSource: "server",
+            deliveryIntent: "auto",
+            dispatchMode: { type: "queue_after_active" },
+          })
+          .pipe(Effect.mapError((cause) => imError(cause)));
+
+        let delivery: ContinueDeliveryKind | undefined;
+        let resolvedRunId: string | null = null;
+
+        for (const stored of dispatched.storedEvents) {
+          const ev = stored.event;
+          if (ev.type === "run.created") {
+            resolvedRunId = ev.payload.id;
+            delivery = ev.payload.status === "queued" ? "queued" : "started";
+            break;
+          }
+        }
+
+        if (delivery === undefined) {
+          for (const stored of dispatched.storedEvents) {
+            const ev = stored.event;
+            if (
+              ev.type === "turn-item.updated" &&
+              ev.payload.type === "user_message" &&
+              ev.payload.messageId === messageId
+            ) {
+              resolvedRunId = ev.payload.runId ?? ev.runId ?? null;
+              delivery = "steered";
+              break;
+            }
+            if (ev.type === "message.updated" && ev.payload.id === messageId) {
+              resolvedRunId = ev.payload.runId ?? ev.runId ?? null;
+              delivery = "steered";
+              break;
+            }
+          }
+        }
+
+        if (delivery === undefined && preProjection !== undefined) {
+          const intended = resolveMessageDispatchIntent(
+            preProjection,
+            { type: "queue_after_active" },
+            "auto",
+          );
+          if (intended.type === "steer_active" || intended.type === "restart_active") {
+            delivery = "steered";
+            resolvedRunId = intended.targetRunId;
+          } else if (intended.type === "queue_after_active") {
+            delivery = "queued";
+          } else {
+            delivery = "started";
+          }
+        }
+
+        if (delivery === undefined || resolvedRunId === null) {
+          const records = yield* orchestrator
+            .getThreadRecords(workThreadId, ["runs", "messages"])
+            .pipe(Effect.orElseSucceed(() => ({ runs: [], messages: [] })));
+          const matchedMsg = records.messages.find((m) => m.id === messageId);
+          if (resolvedRunId === null && matchedMsg?.runId) {
+            resolvedRunId = matchedMsg.runId;
+          }
+          const matchedRun =
+            (resolvedRunId !== null
+              ? records.runs.find((r) => r.id === resolvedRunId)
+              : undefined) ?? records.runs.find((r) => r.userMessageId === messageId);
+          if (matchedRun) {
+            resolvedRunId = matchedRun.id;
+            if (delivery === undefined) {
+              delivery =
+                matchedRun.userMessageId !== messageId
+                  ? "steered"
+                  : matchedRun.status === "queued"
+                    ? "queued"
+                    : "started";
+            }
+          }
+          if (delivery === undefined) {
+            const activeRun = records.runs.find((r) =>
+              (activeStatuses as readonly string[]).includes(r.status),
+            );
+            delivery = activeRun ? "queued" : "started";
+            if (resolvedRunId === null && activeRun) {
+              resolvedRunId = activeRun.id;
+            }
+          }
+        }
+
+        const finalDelivery: ContinueDeliveryKind = delivery;
+        const dispatchSeq =
+          typeof dispatched.sequence === "number" && Number.isFinite(dispatched.sequence)
+            ? dispatched.sequence
+            : 0;
+
+        if (dispatched.replayed !== true) {
+          const now = yield* Clock.currentTimeMillis;
+          if (finalDelivery === "started") {
+            yield* sql.withTransaction(
+              sql`
+                UPDATE xtwork_leader_tasks
+                SET status = 'queued',
+                    outcome_kind = NULL,
+                    waiting_reason = NULL,
+                    result_summary = NULL,
+                    blocked_reason = NULL,
+                    deliverables_json = '[]',
+                    run_id = ${resolvedRunId},
+                    attempt_count = attempt_count + 1,
+                    completed_at = NULL,
+                    last_projected_seq = MAX(last_projected_seq, ${dispatchSeq}),
+                    revision = revision + 1,
+                    updated_at = ${now}
+                WHERE id = ${task.id}
+              `,
+            );
+            if (resolvedRunId !== null && deps.onWorkThreadDispatched) {
+              yield* deps
+                .onWorkThreadDispatched({
+                  taskId: task.id,
+                  threadId: workThreadId,
+                  runId: RunId.make(resolvedRunId),
+                  workspaceMode: task.workspaceMode,
+                })
+                .pipe(Effect.ignore);
+            }
+            if (deps.onTasksChanged) {
+              yield* deps.onTasksChanged([task.id], { wakeReports: false }).pipe(Effect.ignore);
+            }
+          } else if (finalDelivery === "steered") {
+            if (task.waitingReason === "user_input" || task.status !== "in_progress") {
+              yield* sql.withTransaction(
+                sql`
+                  UPDATE xtwork_leader_tasks
+                  SET status = 'in_progress',
+                      outcome_kind = CASE WHEN waiting_reason = 'user_input' THEN NULL ELSE outcome_kind END,
+                      waiting_reason = CASE WHEN waiting_reason = 'user_input' THEN NULL ELSE waiting_reason END,
+                      run_id = COALESCE(${resolvedRunId}, run_id),
+                      last_projected_seq = MAX(last_projected_seq, ${dispatchSeq}),
+                      revision = revision + 1,
+                      updated_at = ${now}
+                  WHERE id = ${task.id}
+                `,
+              );
+              if (deps.onTasksChanged) {
+                yield* deps.onTasksChanged([task.id], { wakeReports: false }).pipe(Effect.ignore);
+              }
+            }
+          } else if (deps.onTasksChanged) {
+            yield* deps.onTasksChanged([task.id], { wakeReports: false }).pipe(Effect.ignore);
+          }
+        }
+
+        return {
+          taskId: task.id,
+          threadId: task.threadId,
+          runId: resolvedRunId,
+          delivery: finalDelivery,
+        } satisfies ContinueTaskResult;
+      }).pipe(Effect.mapError(imError)),
+    );
+  });
+
   const promoteWorkThread = Effect.fnUntraced(function* (taskId: string) {
     if (!deps.scratchPromotion) {
       return yield* new ImError({
@@ -1063,6 +1449,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
   return {
     listWorkspaces,
     dispatchGroup,
+    continueTask,
     validateDeliverablesForTask,
     promoteWorkThread,
   };
