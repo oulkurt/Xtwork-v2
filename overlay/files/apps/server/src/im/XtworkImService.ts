@@ -70,6 +70,10 @@ import {
   type LeaderTaskStatus,
 } from "./XtworkLeaderTaskQueue.ts";
 import {
+  makeLeaderTaskProjection,
+  type LeaderTaskProjection,
+} from "./XtworkLeaderTaskProjection.ts";
+import {
   makeLeaderWorkThreads,
   scopeAllowsNoProject,
   scopeAllowsProject,
@@ -275,6 +279,7 @@ interface ImService {
   readonly leaderMemories?: LeaderMemoryStore;
   readonly mentions?: LeaderMentionService;
   readonly taskQueue?: LeaderTaskQueue;
+  readonly taskProjection?: LeaderTaskProjection;
   readonly workThreads?: LeaderWorkThreads;
   readonly checkoutScheduler?: CheckoutScheduler;
   readonly scheduledTaskGuard?: ScheduledTaskGuardStore;
@@ -881,6 +886,21 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     : undefined;
 
   let activeCheckoutScheduler: CheckoutScheduler | undefined;
+  let activeTaskProjection: LeaderTaskProjection | undefined;
+  const syncTodoCompletion = ({ todoItemId, status }: { readonly todoItemId: string; readonly status: LeaderTaskStatus }) => {
+    if (status !== "done" || !plugins?.host) return Effect.void;
+    const host = plugins.host;
+    return tryWork((signal) =>
+      host.callView({ pluginId: "todo", method: "complete" }, { id: todoItemId, done: true }, signal),
+    ).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          plugins.events.emit({ event: "plugin.viewsNotify", data: { pluginId: "todo" } });
+        }),
+      ),
+      Effect.ignore,
+    );
+  };
   const taskQueueResult = leaders
     ? yield* makeLeaderTaskQueue({
         leaders,
@@ -895,23 +915,36 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
                   code: "WORK_THREAD_SCHEDULER_UNAVAILABLE",
                 }),
               ),
-        onTodoSync: ({ todoItemId, status }) => {
-          if (status !== "done" || !plugins?.host) return Effect.void;
-          const host = plugins.host;
-          return tryWork((signal) =>
-            host.callView({ pluginId: "todo", method: "complete" }, { id: todoItemId, done: true }, signal),
-          ).pipe(
-            Effect.tap(() =>
-              Effect.sync(() => {
-                plugins.events.emit({ event: "plugin.viewsNotify", data: { pluginId: "todo" } });
-              }),
-            ),
-            Effect.ignore,
-          );
-        },
+        onTaskMutated: (taskId) =>
+          activeTaskProjection
+            ? activeTaskProjection.notifyTaskChanged(taskId, { wakeReports: false })
+            : Effect.void,
+        onTodoSync: syncTodoCompletion,
       }).pipe(Effect.result)
     : undefined;
   const taskQueue = taskQueueResult?._tag === "Success" ? taskQueueResult.success : undefined;
+
+  const taskProjectionResult =
+    leaders && taskQueue
+      ? yield* makeLeaderTaskProjection({
+          leaders,
+          taskQueue,
+          ...(orchestrator ? { orchestrator } : {}),
+          ...(projection ? { projection } : {}),
+          ...(projects ? { managedProjects: projects } : {}),
+          ...(projectService ? { projectService } : {}),
+          onTodoSync: syncTodoCompletion,
+          onRunTerminalObserved: ({ threadId, runId }) =>
+            activeCheckoutScheduler
+              ? activeCheckoutScheduler
+                  .onRunSettled({ threadId, runId })
+                  .pipe(Effect.asVoid, Effect.ignore)
+              : Effect.void,
+        }).pipe(Effect.result)
+      : undefined;
+  const taskProjection =
+    taskProjectionResult?._tag === "Success" ? taskProjectionResult.success : undefined;
+  activeTaskProjection = taskProjection;
 
   const checkoutSchedulerResult =
     leaders && taskQueue
@@ -924,14 +957,36 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           ...(projects ? { managedProjects: projects } : {}),
           ...(projectService ? { projectService } : {}),
           ...(threadManagement ? { threadManagement } : {}),
+          ...(taskProjection
+            ? {
+                resolveProjectTitle: (projectId) => taskProjection.resolveProjectTitle(projectId),
+                onStopSettledInTxn: ({ task, runId, reportKind, projectTitle, now }) =>
+                  taskProjection
+                    .insertReportInTxn({
+                      task,
+                      runId,
+                      reportKind,
+                      ...(projectTitle !== undefined ? { projectTitle } : {}),
+                      now,
+                    })
+                    .pipe(Effect.asVoid),
+                onTasksChanged: (taskIds, opts) => taskProjection.notifyTasksChanged(taskIds, opts),
+              }
+            : {}),
         }).pipe(Effect.result)
       : undefined;
   const checkoutScheduler =
     checkoutSchedulerResult?._tag === "Success" ? checkoutSchedulerResult.success : undefined;
   activeCheckoutScheduler = checkoutScheduler;
 
-  if (checkoutScheduler) {
-    const recoveryFn = () => checkoutScheduler.recoverOnStartup();
+  if (checkoutScheduler && taskProjection) {
+    const recoveryFn = () =>
+      Effect.gen(function* () {
+        yield* taskProjection.startEventSubscription();
+        yield* taskProjection.reconcileAllBoundThreads();
+        yield* checkoutScheduler.recoverOnStartup();
+        yield* taskProjection.startReportConsumer();
+      });
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         setRegisteredCoordinatorRecovery(recoveryFn);
@@ -942,6 +997,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           if (activeCoordinatorRecovery === registered) {
             setRegisteredCoordinatorRecovery(undefined);
           }
+          yield* taskProjection.shutdown();
           yield* checkoutScheduler.shutdown();
         }),
     );
@@ -951,12 +1007,14 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         ? imError(leadersResult.failure)
         : taskQueueResult?._tag === "Failure"
           ? imError(taskQueueResult.failure)
-          : checkoutSchedulerResult?._tag === "Failure"
-            ? imError(checkoutSchedulerResult.failure)
-            : new ImError({
-                message: "工作线程调度协调器未能初始化。",
-                code: "COORDINATOR_INIT_FAILED",
-              });
+          : taskProjectionResult?._tag === "Failure"
+            ? imError(taskProjectionResult.failure)
+            : checkoutSchedulerResult?._tag === "Failure"
+              ? imError(checkoutSchedulerResult.failure)
+              : new ImError({
+                  message: "工作线程调度协调器未能初始化。",
+                  code: "COORDINATOR_INIT_FAILED",
+                });
     const failedRecovery = () => Effect.fail(initError);
     yield* Effect.acquireRelease(
       Effect.sync(() => {
@@ -964,9 +1022,15 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         return failedRecovery;
       }),
       (registered) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           if (activeCoordinatorRecovery === registered) {
             setRegisteredCoordinatorRecovery(undefined);
+          }
+          if (taskProjection) {
+            yield* taskProjection.shutdown();
+          }
+          if (checkoutScheduler) {
+            yield* checkoutScheduler.shutdown();
           }
         }),
     );
@@ -982,6 +1046,23 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           ...(projects ? { projects } : {}),
           ...(projectService ? { projectService } : {}),
           ...(scratchPromotion ? { scratchPromotion } : {}),
+          ...(taskProjection
+            ? {
+                resolveProjectTitle: (projectId) => taskProjection.resolveProjectTitle(projectId),
+                onLaunchPreFailureInTxn: ({ task, launchCommandId, reason, projectTitle, now }) =>
+                  taskProjection
+                    .insertReportInTxn({
+                      task,
+                      runId: `launch/${launchCommandId}`,
+                      reportKind: "failed",
+                      ...(projectTitle !== undefined ? { projectTitle } : {}),
+                      now,
+                      blockedReasonOverride: reason,
+                    })
+                    .pipe(Effect.asVoid),
+                onTasksChanged: (taskIds, opts) => taskProjection.notifyTasksChanged(taskIds, opts),
+              }
+            : {}),
           ...(checkoutScheduler
             ? {
                 onWorkThreadDispatched: ({ threadId, runId }) =>
@@ -1197,6 +1278,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     ...baseService,
     ...(mentions ? { mentions } : {}),
     ...(taskQueue ? { taskQueue } : {}),
+    ...(taskProjection ? { taskProjection } : {}),
     ...(workThreads ? { workThreads } : {}),
     ...(checkoutScheduler ? { checkoutScheduler } : {}),
     ...(scheduledTaskGuard ? { scheduledTaskGuard } : {}),
@@ -2595,6 +2677,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           }
           if (!nextPaused && service.checkoutScheduler) {
             yield* service.checkoutScheduler.schedule().pipe(Effect.ignore);
+          }
+          if (!nextPaused && service.taskProjection) {
+            yield* service.taskProjection.wakeReportConsumer().pipe(Effect.ignore);
           }
           return response({ leader: updated, pausedPending });
         }),

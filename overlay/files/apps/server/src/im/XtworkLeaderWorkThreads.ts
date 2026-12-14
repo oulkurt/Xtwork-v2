@@ -206,6 +206,18 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
   }) => Effect.Effect<void>;
+  readonly resolveProjectTitle?: (projectId: string | null) => Effect.Effect<string>;
+  readonly onLaunchPreFailureInTxn?: (input: {
+    readonly task: LeaderTaskRecord;
+    readonly launchCommandId: string;
+    readonly reason: string;
+    readonly projectTitle?: string;
+    readonly now: number;
+  }) => Effect.Effect<void, ImError>;
+  readonly onTasksChanged?: (
+    taskIds: readonly string[],
+    options?: { readonly wakeReports?: boolean },
+  ) => Effect.Effect<void>;
 }) {
   const sql = yield* SqlClient.SqlClient;
   const selectCols = sql.unsafe(TASK_ROW_COLUMNS_SQL);
@@ -656,28 +668,66 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
         );
 
         deps.taskQueue.registerTaskBindings(persisted.tasks);
+        if (!persisted.replayed && deps.onTasksChanged) {
+          yield* deps
+            .onTasksChanged(
+              persisted.tasks.map((t) => t.id),
+              { wakeReports: false },
+            )
+            .pipe(Effect.ignore);
+        }
 
         const markClaimedFailed = Effect.fnUntraced(function* (
           taskId: string,
           claimedRevision: number,
           reason: string,
+          launchCommandId: string,
+          projectId: string | null,
         ) {
+          const projectTitle = deps.resolveProjectTitle
+            ? yield* deps.resolveProjectTitle(projectId).pipe(Effect.orElseSucceed(() => undefined))
+            : undefined;
           const failedAt = yield* Clock.currentTimeMillis;
-          const updatedRows = yield* sql<TaskRow>`
-            UPDATE xtwork_leader_tasks
-            SET status = 'blocked',
-                outcome_kind = 'failed',
-                blocked_reason = ${reason},
-                waiting_reason = NULL,
-                revision = revision + 1,
-                updated_at = ${failedAt}
-            WHERE id = ${taskId}
-              AND revision = ${claimedRevision}
-              AND status = 'in_progress'
-            RETURNING ${selectCols}
-          `;
-          if (updatedRows.length > 0) {
-            return deps.taskQueue.hydrateRow(updatedRows[0]!);
+          const outcome = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const updatedRows = yield* sql<TaskRow>`
+                UPDATE xtwork_leader_tasks
+                SET status = 'blocked',
+                    outcome_kind = 'failed',
+                    blocked_reason = ${reason},
+                    waiting_reason = NULL,
+                    revision = revision + 1,
+                    updated_at = ${failedAt}
+                WHERE id = ${taskId}
+                  AND revision = ${claimedRevision}
+                  AND status = 'in_progress'
+                RETURNING ${selectCols}
+              `;
+              if (updatedRows.length === 0) {
+                return { updated: undefined as LeaderTaskRecord | undefined, reportInserted: false };
+              }
+              const updatedTask = deps.taskQueue.hydrateRow(updatedRows[0]!);
+              let reportInserted = false;
+              if (updatedTask.originThreadId !== null && deps.onLaunchPreFailureInTxn) {
+                yield* deps.onLaunchPreFailureInTxn({
+                  task: updatedTask,
+                  launchCommandId,
+                  reason,
+                  ...(projectTitle !== undefined ? { projectTitle } : {}),
+                  now: failedAt,
+                });
+                reportInserted = true;
+              }
+              return { updated: updatedTask, reportInserted };
+            }),
+          );
+          if (outcome.updated) {
+            if (deps.onTasksChanged) {
+              yield* deps
+                .onTasksChanged([outcome.updated.id], { wakeReports: outcome.reportInserted })
+                .pipe(Effect.ignore);
+            }
+            return outcome.updated;
           }
           return yield* deps.taskQueue.getTask(taskId);
         });
@@ -738,6 +788,8 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
           }
           const task = deps.taskQueue.hydrateRow(claimedRows[0]!);
           const claimedRevision = task.revision;
+          const launchCommandId = CommandId.make(`work-launch:${dispatchGroupId}:${idx}`);
+          const initialMessageId = MessageId.make(`work-msg:${dispatchGroupId}:${idx}`);
 
           let launchProjectId: ProjectId;
           let workspaceStrategy: ThreadLaunchWorkspaceStrategy;
@@ -747,7 +799,14 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
           } else {
             if (!deps.projects) {
               const reason = "无项目工作目录服务暂不可用，已停止启动。";
-              const failedRow = (yield* markClaimedFailed(task.id, claimedRevision, reason)) ?? task;
+              const failedRow =
+                (yield* markClaimedFailed(
+                  task.id,
+                  claimedRevision,
+                  reason,
+                  launchCommandId,
+                  task.projectId,
+                )) ?? task;
               firstScratchError ??= reason;
               finalTasks.push({
                 taskId: failedRow.id,
@@ -765,7 +824,14 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             );
             if (ensured._tag === "Failure") {
               const reason = ensured.failure.message || "无法准备无项目工作区，已停止启动。";
-              const failedRow = (yield* markClaimedFailed(task.id, claimedRevision, reason)) ?? task;
+              const failedRow =
+                (yield* markClaimedFailed(
+                  task.id,
+                  claimedRevision,
+                  reason,
+                  launchCommandId,
+                  task.projectId,
+                )) ?? task;
               firstScratchError ??= reason;
               finalTasks.push({
                 taskId: failedRow.id,
@@ -789,7 +855,14 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                 folderRes._tag === "Failure"
                   ? folderRes.failure.message
                   : "无法为无项目工作线程分配独立工作目录，已停止启动。";
-              const failedRow = (yield* markClaimedFailed(task.id, claimedRevision, reason)) ?? task;
+              const failedRow =
+                (yield* markClaimedFailed(
+                  task.id,
+                  claimedRevision,
+                  reason,
+                  launchCommandId,
+                  task.projectId,
+                )) ?? task;
               firstScratchError ??= reason;
               finalTasks.push({
                 taskId: failedRow.id,
@@ -824,8 +897,6 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             continue;
           }
 
-          const launchCommandId = CommandId.make(`work-launch:${dispatchGroupId}:${idx}`);
-          const initialMessageId = MessageId.make(`work-msg:${dispatchGroupId}:${idx}`);
           const launched = yield* deps.threadLaunch!
             .launch({
               commandId: launchCommandId,
@@ -851,7 +922,14 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
 
           if (launched._tag === "Failure") {
             const reason = launched.failure.message || "无法启动工作线程。";
-            const failedRow = (yield* markClaimedFailed(task.id, claimedRevision, reason)) ?? task;
+            const failedRow =
+              (yield* markClaimedFailed(
+                task.id,
+                claimedRevision,
+                reason,
+                launchCommandId,
+                task.projectId,
+              )) ?? task;
             finalTasks.push({
               taskId: failedRow.id,
               threadId: failedRow.threadId!,
@@ -925,6 +1003,9 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
               .pipe(Effect.ignore);
           }
           const finalRow = (yield* deps.taskQueue.getTask(task.id)) ?? latestAfterLaunch;
+          if (postLaunchRows.length > 0 && deps.onTasksChanged) {
+            yield* deps.onTasksChanged([finalRow.id], { wakeReports: false }).pipe(Effect.ignore);
+          }
           finalTasks.push({
             taskId: finalRow.id,
             threadId: finalRow.threadId!,

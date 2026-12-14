@@ -323,6 +323,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     readonly summary?: string | null;
   }) => Effect.Effect<void>;
   readonly onStopWorkThread?: (taskId: string) => Effect.Effect<unknown, ImError>;
+  readonly onTaskMutated?: (taskId: string) => Effect.Effect<void>;
   readonly pollIntervalMs?: number;
   readonly maxWaitMs?: number;
 }) {
@@ -1093,7 +1094,9 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
           ? (input.blockedReason ?? existing.blockedReason ?? "").trim()
           : input.blockedReason !== undefined
             ? (input.blockedReason ?? "").trim() || null
-            : existing.blockedReason;
+            : nextOutcome === "completed"
+              ? null
+              : existing.blockedReason;
       if ((nextOutcome === "needs_user" || input.status === "blocked") && !blockedReason) {
         return yield* new ImError({
           message: "将任务标记为需要用户确认时必须写明具体问题或原因。",
@@ -1132,6 +1135,9 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       }
       const updated = hydrateRow(updatedRow);
       syncTaskBindingCache(updated);
+      if (deps.onTaskMutated) {
+        yield* deps.onTaskMutated(updated.id).pipe(Effect.ignore);
+      }
       return updated;
     }
 
