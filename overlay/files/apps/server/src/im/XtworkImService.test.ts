@@ -782,4 +782,168 @@ describe("XtworkImService routing", () => {
       ),
     );
   });
+
+  it("guarantees snapshot before heartbeat on slow snapshot, halts cleanly on shutdown during slow snapshot, and delivers buffered same-revision remove once", async () => {
+    const sqliteMemoryLayer = NodeSqliteClient.layer({ filename: ":memory:" }).pipe(
+      Layer.provide(NodeServices.layer),
+    );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-sse-r2-15",
+            name: "小瞳总主管",
+          });
+          yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: "thr-chief-sse-r2" });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+          const baseProjection = yield* makeLeaderTaskProjection({ leaders, taskQueue });
+          const now = yield* Clock.currentTimeMillis;
+
+          yield* sql`
+            INSERT INTO xtwork_leader_tasks (
+              id, leader_id, title, description, status, tags_json,
+              thread_id, origin_leader_id, origin_thread_id, origin_run_id,
+              origin_request_message_id, origin_message_id, dispatch_group_id, dispatch_hash,
+              workspace_mode, created_at, updated_at, revision
+            )
+            VALUES (
+              'w-same-rev', ${chief.leader.id}, '同版本删除测试', 'desc', 'in_progress', '[]',
+              'thr-w-same-rev', ${chief.leader.id}, 'thr-chief-sse-r2', 'run-sse-r2',
+              'msg-sse-r2', 'msg-sse-r2', 'dg-sse-r2', 'h-sse-r2',
+              'write', ${now}, ${now}, 1
+            )
+          `;
+
+          const snapEntered1 = yield* Deferred.make<void>();
+          const snapRelease1 = yield* Deferred.make<void>();
+          const snapEntered2 = yield* Deferred.make<void>();
+          const snapNeverRelease = yield* Deferred.make<void>();
+          let snapshotCall = 0;
+
+          const wrappedProjection: typeof baseProjection = {
+            ...baseProjection,
+            listWorkCardsForOriginThread: (originThreadId) =>
+              Effect.gen(function* () {
+                const callNum = ++snapshotCall;
+                const cards = yield* baseProjection.listWorkCardsForOriginThread(originThreadId);
+                if (callNum === 1) {
+                  yield* Deferred.succeed(snapEntered1, undefined);
+                  yield* Deferred.await(snapRelease1);
+                } else if (callNum === 2) {
+                  yield* Deferred.succeed(snapEntered2, undefined);
+                  yield* Deferred.await(snapNeverRelease);
+                }
+                return cards;
+              }),
+          };
+
+          const imServiceLayer = Layer.succeed(XtworkIm, {
+            approvals: new ImApprovals(),
+            leaders,
+            taskQueue,
+            taskProjection: wrappedProjection,
+            navigatorCardsHeartbeatMs: 25,
+            markReplySucceeded: () => {},
+            hasReplySucceeded: () => false,
+            eventsSince: () => [],
+          });
+          const authLayer = Layer.succeed(EnvironmentAuth, {
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: "s-sse-r2",
+                subject: "desktop-bootstrap",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              }),
+          } as never);
+          const appLayer = Layer.mergeAll(
+            xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+            authLayer,
+          ).pipe(
+            Layer.provide(HttpPlatform.layer),
+            Layer.provide(Etag.layerWeak),
+            Layer.provide(NodeServices.layer),
+          );
+
+          const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+          try {
+            const ac1 = createAbortController();
+            const sse1Promise = handler(
+              new Request("http://localhost/api/xtwork/im/threads/thr-chief-sse-r2/navigator-cards/events", {
+                method: "GET",
+                headers: { authorization: "Bearer desktop-token" },
+                signal: ac1.signal,
+              }),
+            );
+            yield* Deferred.await(snapEntered1);
+            yield* Effect.sleep("85 millis");
+            yield* baseProjection.notifyTaskRemoved("thr-chief-sse-r2", "w-same-rev", 1);
+            yield* baseProjection.notifyTaskRemoved("thr-chief-sse-r2", "w-same-rev", 1);
+            yield* Deferred.succeed(snapRelease1, undefined);
+
+            const res1 = yield* Effect.promise(() => sse1Promise);
+            expect(res1.status).toBe(200);
+            const reader1 = res1.body!.getReader();
+            const decoder = new TextDecoder();
+            let raw1 = "";
+            yield* Effect.promise(async () => {
+              for (let i = 0; i < 60 && !(raw1.includes("event: snapshot\n") && raw1.includes("event: remove\n") && raw1.includes("event: heartbeat\n")); i += 1) {
+                const chunk = await reader1.read();
+                if (chunk.done) break;
+                raw1 += decoder.decode(chunk.value, { stream: true });
+              }
+            });
+
+            yield* baseProjection.notifyTaskRemoved("thr-chief-sse-r2", "w-same-rev", 1);
+            yield* Effect.sleep("40 millis");
+            yield* Effect.promise(async () => {
+              const chunk = await reader1.read();
+              if (!chunk.done) {
+                raw1 += decoder.decode(chunk.value, { stream: true });
+              }
+            });
+
+            const frames1 = raw1.split("\n\n").filter((f) => f.trim().length > 0);
+            expect(frames1[0]?.startsWith("event: snapshot\n")).toBe(true);
+            const removeFrames1 = frames1.filter((f) => f.startsWith("event: remove\n"));
+            expect(removeFrames1.length).toBe(1);
+            expect(removeFrames1[0]).toContain('"taskId":"w-same-rev","revision":1');
+            ac1.abort();
+
+            const ac2 = createAbortController();
+            const sse2Promise = handler(
+              new Request("http://localhost/api/xtwork/im/threads/thr-chief-sse-r2/navigator-cards/events", {
+                method: "GET",
+                headers: { authorization: "Bearer desktop-token" },
+                signal: ac2.signal,
+              }),
+            );
+            yield* Deferred.await(snapEntered2);
+            yield* Effect.sleep("60 millis");
+            yield* baseProjection.shutdown();
+
+            const res2 = yield* Effect.promise(() => sse2Promise);
+            const reader2 = res2.body!.getReader();
+            const raw2Opt = yield* Effect.promise(async () => {
+              let collected = "";
+              while (true) {
+                const chunk = await reader2.read();
+                if (chunk.done) return collected;
+                collected += decoder.decode(chunk.value, { stream: true });
+              }
+            }).pipe(Effect.timeoutOption("1000 millis"));
+            expect(Option.isSome(raw2Opt)).toBe(true);
+            if (Option.isSome(raw2Opt)) {
+              expect(raw2Opt.value).toBe("");
+            }
+            ac2.abort();
+          } finally {
+            yield* Effect.promise(() => dispose());
+          }
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
 });

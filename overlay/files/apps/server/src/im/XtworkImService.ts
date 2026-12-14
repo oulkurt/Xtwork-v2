@@ -4,8 +4,10 @@ import * as ByteSize from "effect/ByteSize";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -946,6 +948,18 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
                   .onRunSettled({ threadId, runId })
                   .pipe(Effect.asVoid, Effect.ignore)
               : Effect.void,
+          onCancelledLaunchRunObserved: ({ threadId, runId, userMessageId }) =>
+            activeCheckoutScheduler
+              ? activeCheckoutScheduler
+                  .requestStop({
+                    threadId,
+                    runId,
+                    reason: "user",
+                    ...(userMessageId !== undefined ? { userMessageId } : {}),
+                    createIfMissing: true,
+                  })
+                  .pipe(Effect.asVoid, Effect.ignore)
+              : Effect.void,
         }).pipe(Effect.result)
       : undefined;
   const taskProjection =
@@ -985,7 +999,75 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     checkoutSchedulerResult?._tag === "Success" ? checkoutSchedulerResult.success : undefined;
   activeCheckoutScheduler = checkoutScheduler;
 
-  if (checkoutScheduler && taskProjection) {
+  const workThreadsResult =
+    leaders && taskQueue
+      ? yield* makeLeaderWorkThreads({
+          leaders,
+          taskQueue,
+          ...(orchestrator ? { orchestrator } : {}),
+          ...(projection ? { projection } : {}),
+          ...(threadLaunch ? { threadLaunch } : {}),
+          ...(projects ? { projects } : {}),
+          ...(projectService ? { projectService } : {}),
+          ...(scratchPromotion ? { scratchPromotion } : {}),
+          ...(taskProjection
+            ? {
+                resolveProjectTitle: (projectId) => taskProjection.resolveProjectTitle(projectId),
+                onLaunchPreFailureInTxn: ({ task, launchCommandId, reason, projectTitle, now }) =>
+                  taskProjection
+                    .insertReportInTxn({
+                      task,
+                      runId: `launch/${launchCommandId}`,
+                      reportKind: "failed",
+                      ...(projectTitle !== undefined ? { projectTitle } : {}),
+                      now,
+                      blockedReasonOverride: reason,
+                    })
+                    .pipe(Effect.asVoid),
+                onTasksChanged: (taskIds, opts) => taskProjection.notifyTasksChanged(taskIds, opts),
+              }
+            : {}),
+          ...(checkoutScheduler
+            ? {
+                onWorkThreadDispatched: ({ threadId, runId, userMessageId }) =>
+                  runId
+                    ? checkoutScheduler
+                        .enqueueRunLease({
+                          threadId,
+                          runId,
+                          ...(userMessageId !== undefined ? { userMessageId } : {}),
+                        })
+                        .pipe(Effect.asVoid, Effect.ignore)
+                    : Effect.void,
+                onWorkThreadCancelledDuringLaunch: ({ threadId, runId, userMessageId }) =>
+                  checkoutScheduler
+                    .enqueueRunLease({
+                      threadId,
+                      runId,
+                      deferSchedule: true,
+                      ...(userMessageId !== undefined ? { userMessageId } : {}),
+                    })
+                    .pipe(
+                      Effect.andThen(() =>
+                        checkoutScheduler.requestStop({
+                          threadId,
+                          runId,
+                          reason: "user",
+                          ...(userMessageId !== undefined ? { userMessageId } : {}),
+                          createIfMissing: true,
+                        }),
+                      ),
+                      Effect.asVoid,
+                      Effect.ignore,
+                    ),
+              }
+            : {}),
+        }).pipe(Effect.result)
+      : undefined;
+  const workThreads =
+    workThreadsResult?._tag === "Success" ? workThreadsResult.success : undefined;
+
+  if (checkoutScheduler && taskProjection && workThreads) {
     const recoveryFn = () =>
       Effect.gen(function* () {
         yield* checkoutScheduler.beginStartupRecovery();
@@ -1030,10 +1112,12 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             ? imError(taskProjectionResult.failure)
             : checkoutSchedulerResult?._tag === "Failure"
               ? imError(checkoutSchedulerResult.failure)
-              : new ImError({
-                  message: "工作线程调度协调器未能初始化。",
-                  code: "COORDINATOR_INIT_FAILED",
-                });
+              : workThreadsResult?._tag === "Failure"
+                ? imError(workThreadsResult.failure)
+                : new ImError({
+                    message: "工作线程调度协调器未能初始化。",
+                    code: "COORDINATOR_INIT_FAILED",
+                  });
     const failedRecovery = () => Effect.fail(initError);
     yield* Effect.acquireRelease(
       Effect.sync(() => {
@@ -1054,57 +1138,6 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         }),
     );
   }
-
-  const workThreads =
-    leaders && taskQueue
-      ? yield* makeLeaderWorkThreads({
-          leaders,
-          taskQueue,
-          ...(orchestrator ? { orchestrator } : {}),
-          ...(projection ? { projection } : {}),
-          ...(threadLaunch ? { threadLaunch } : {}),
-          ...(projects ? { projects } : {}),
-          ...(projectService ? { projectService } : {}),
-          ...(scratchPromotion ? { scratchPromotion } : {}),
-          ...(taskProjection
-            ? {
-                resolveProjectTitle: (projectId) => taskProjection.resolveProjectTitle(projectId),
-                onLaunchPreFailureInTxn: ({ task, launchCommandId, reason, projectTitle, now }) =>
-                  taskProjection
-                    .insertReportInTxn({
-                      task,
-                      runId: `launch/${launchCommandId}`,
-                      reportKind: "failed",
-                      ...(projectTitle !== undefined ? { projectTitle } : {}),
-                      now,
-                      blockedReasonOverride: reason,
-                    })
-                    .pipe(Effect.asVoid),
-                onTasksChanged: (taskIds, opts) => taskProjection.notifyTasksChanged(taskIds, opts),
-              }
-            : {}),
-          ...(checkoutScheduler
-            ? {
-                onWorkThreadDispatched: ({ threadId, runId }) =>
-                  runId
-                    ? checkoutScheduler
-                        .enqueueRunLease({ threadId, runId })
-                        .pipe(Effect.asVoid, Effect.ignore)
-                    : Effect.void,
-                onWorkThreadCancelledDuringLaunch: ({ threadId, runId }) =>
-                  checkoutScheduler
-                    .enqueueRunLease({ threadId, runId, deferSchedule: true })
-                    .pipe(
-                      Effect.andThen(() =>
-                        checkoutScheduler.requestStop({ threadId, runId, reason: "user" }),
-                      ),
-                      Effect.asVoid,
-                      Effect.ignore,
-                    ),
-              }
-            : {}),
-        }).pipe(Effect.orElseSucceed(() => undefined))
-      : undefined;
 
   if (mentions) {
     yield* mentions.reconcileStaleMentions().pipe(Effect.ignore);
@@ -2155,13 +2188,14 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           let wakePending = false;
           const sentStateByTaskId = new Map<
             string,
-            { readonly revision: number; readonly kind: "snapshot" | "upsert" | "remove" }
+            { readonly revision: number; readonly kind: "upsert" | "remove" }
           >();
           const pendingByTaskId = new Map<
             string,
             Extract<WorkCardSseEvent, { readonly type: "upsert" | "remove" }>
           >();
           const wakeQueue = yield* Queue.unbounded<void, Cause.Done>();
+          const shutdownDeferred = yield* Deferred.make<void>();
 
           const closeStream = () => {
             if (closed) return;
@@ -2169,6 +2203,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             wakePending = false;
             pendingByTaskId.clear();
             Queue.endUnsafe(wakeQueue);
+            Deferred.doneUnsafe(shutdownDeferred, Exit.void);
           };
 
           const notifyWake = () => {
@@ -2208,18 +2243,27 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             }),
           );
 
-          const snapshotTasks = yield* taskProjection
-            .listWorkCardsForOriginThread(targetThreadId)
-            .pipe(Effect.orElseSucceed(() => [] as readonly WorkCard[]));
-
           if (closed) {
             return Stream.empty;
           }
 
+          const snapshotOutcome = yield* Effect.raceFirst(
+            taskProjection.listWorkCardsForOriginThread(targetThreadId).pipe(
+              Effect.orElseSucceed(() => [] as readonly WorkCard[]),
+              Effect.map((tasks) => ({ kind: "snapshot" as const, tasks })),
+            ),
+            Deferred.await(shutdownDeferred).pipe(Effect.as({ kind: "closed" as const })),
+          );
+
+          if (closed || snapshotOutcome.kind === "closed") {
+            return Stream.empty;
+          }
+          const snapshotTasks = snapshotOutcome.tasks;
+
           for (const card of snapshotTasks) {
             sentStateByTaskId.set(card.taskId, {
               revision: card.revision,
-              kind: "snapshot",
+              kind: "upsert",
             });
           }
           const snapshotFrame = formatWorkCardSseFrame({
@@ -2227,7 +2271,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             tasks: snapshotTasks,
           });
 
-          const drainPending = (bufferedAgainstSnapshot: boolean): readonly string[] => {
+          const drainPending = (): readonly string[] => {
             wakePending = false;
             const frames: string[] = [];
             for (const [taskId, event] of [...pendingByTaskId.entries()]) {
@@ -2242,9 +2286,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
                 frames.push(formatWorkCardSseFrame(event));
                 continue;
               }
-              if (bufferedAgainstSnapshot) {
-                if (prev && event.revision <= prev.revision) continue;
-              } else if (
+              if (
                 prev &&
                 (event.revision < prev.revision ||
                   (event.revision === prev.revision && prev.kind === "remove"))
@@ -2261,29 +2303,32 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           };
 
           snapshotEmitted = true;
-          const initialDeltas = drainPending(true);
+          const initialDeltas = drainPending();
           const initialStream = Stream.fromIterable([snapshotFrame, ...initialDeltas]);
+          if (closed) {
+            return Stream.empty;
+          }
           const liveStream = Stream.fromQueue(wakeQueue).pipe(
-            Stream.map(() => drainPending(false)),
+            Stream.map(() => drainPending()),
             Stream.flattenIterable,
           );
-          return Stream.concat(initialStream, liveStream);
+          const heartbeatStream = Stream.tick(Duration.millis(heartbeatMs)).pipe(
+            Stream.drop(1),
+            Stream.map(() => formatWorkCardSseFrame({ type: "heartbeat" })),
+          );
+          return Stream.concat(
+            initialStream,
+            liveStream.pipe(Stream.merge(heartbeatStream, { haltStrategy: "left" })),
+          );
         }),
       ).pipe(Stream.scoped);
-      const heartbeat = Stream.tick(Duration.millis(heartbeatMs)).pipe(
-        Stream.drop(1),
-        Stream.map(() => formatWorkCardSseFrame({ type: "heartbeat" })),
-      );
-      return HttpServerResponse.stream(
-        eventStream.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }), Stream.encodeText),
-        {
-          contentType: "text/event-stream",
-          headers: {
-            "cache-control": "no-store, no-transform",
-            "x-accel-buffering": "no",
-          },
+      return HttpServerResponse.stream(eventStream.pipe(Stream.encodeText), {
+        contentType: "text/event-stream",
+        headers: {
+          "cache-control": "no-store, no-transform",
+          "x-accel-buffering": "no",
         },
-      );
+      });
     }
     if (!writing && segments.length === 3 && segments[2] === "navigator-cards") {
       const targetThreadId = decodeURIComponent(segments[1] ?? "");

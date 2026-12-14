@@ -22,6 +22,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Etag from "effect/http/Etag";
+import * as Fiber from "effect/Fiber";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
@@ -2077,6 +2078,855 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
           const taskAfterStaleSettle = (yield* taskQueue.getTask("task-restart"))!;
           expect(taskAfterStaleSettle.status).toBe("in_progress");
           expect(taskAfterStaleSettle.runId).toBe("r3-continue");
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("fails strict recovery on unresolved active user checkout, upgrades pre-existing unresolved user waiting lease ahead of background writers, and blocks background writers while any user checkout is unresolved", async () => {
+    const tmpRoot = nodeFs.mkdtempSync(nodePath.join(tmpdir(), "xtwork-sched-p0-1-r2-"));
+    try {
+      const sharedCheckout = nodePath.join(tmpRoot, "shared-repo-r2");
+      nodeFs.mkdirSync(sharedCheckout, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(sharedCheckout, ".git"), "gitdir: /tmp/fake-r2");
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const outbox = yield* EffectOutbox.EffectOutboxV2;
+            const now = yield* Clock.currentTimeMillis;
+            const nowUtc = yield* DateTime.now;
+            const nowIso = DateTime.formatIso(nowUtc);
+
+            yield* sql`
+              CREATE TABLE IF NOT EXISTS orchestration_v2_effect_outbox (
+                effect_id TEXT PRIMARY KEY,
+                command_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                effect_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                available_at TEXT NOT NULL,
+                lease_owner TEXT,
+                lease_expires_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                last_error TEXT
+              )
+            `;
+            yield* sql`
+              CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                provider TEXT NOT NULL,
+                provider_thread_id TEXT,
+                status TEXT NOT NULL,
+                requested_at TEXT NOT NULL,
+                completed_at TEXT,
+                payload_json TEXT NOT NULL
+              )
+            `;
+            yield* sql`
+              CREATE TABLE IF NOT EXISTS orchestration_v2_projection_run_attempts (
+                attempt_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                status TEXT NOT NULL
+              )
+            `;
+            yield* sql`
+              CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_turns (
+                provider_turn_id TEXT PRIMARY KEY,
+                run_attempt_id TEXT,
+                status TEXT NOT NULL
+              )
+            `;
+
+            const makeRunProj = (
+              tid: string,
+              runId: string,
+              status: "starting" | "running" | "completed",
+            ): OrchestrationV2ThreadProjection => ({
+              thread: {
+                id: ThreadId.make(tid),
+                projectId: ProjectId.make("proj-shared-r2"),
+                title: tid,
+                providerInstanceId: ProviderInstanceId.make("pi"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("pi"),
+                  model: "xtwork/standard",
+                },
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                worktreePath: null,
+                branch: null,
+                activeProviderThreadId: null,
+                lineage: {
+                  rootThreadId: ThreadId.make(tid),
+                  parentThreadId: null,
+                  relationshipToParent: "root",
+                },
+                forkedFrom: null,
+                createdAt: nowUtc,
+                updatedAt: nowUtc,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              } as unknown as OrchestrationV2ThreadProjection["thread"],
+              runs: [
+                {
+                  id: RunId.make(runId),
+                  threadId: ThreadId.make(tid),
+                  ordinal: 1,
+                  providerInstanceId: ProviderInstanceId.make("pi"),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("pi"),
+                    model: "xtwork/standard",
+                  },
+                  providerThreadId: ProviderThreadId.make(`pt-${runId}`),
+                  userMessageId: MessageId.make(`msg-${runId}`),
+                  rootNodeId: NodeId.make(`node-${runId}`),
+                  activeAttemptId: RunAttemptId.make(`att-${runId}`),
+                  status,
+                  requestedAt: nowUtc,
+                  startedAt: nowUtc,
+                  completedAt: status === "completed" ? nowUtc : null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              ],
+              attempts: [],
+              nodes: [],
+              subagents: [],
+              providerSessions: [],
+              providerThreads: [],
+              providerTurns: [],
+              runtimeRequests: [],
+              messages: [],
+              plans: [],
+              turnItems: [],
+              checkpointScopes: [],
+              checkpoints: [],
+              contextHandoffs: [],
+              contextTransfers: [],
+              visibleTurnItems: [],
+              updatedAt: nowUtc,
+            });
+
+            const snapshots = new Map<string, OrchestrationV2ThreadProjection>([
+              ["thr-old-r2", makeRunProj("thr-old-r2", "run-old-r2", "completed")],
+              ["thr-next-r2", makeRunProj("thr-next-r2", "run-next-r2", "starting")],
+              ["thr-personal-r2", makeRunProj("thr-personal-r2", "run-personal-r2", "running")],
+            ]);
+
+            let failProjectLookup = true;
+
+            const fakeOrchestrator = {
+              getThreadShell: (tid: ThreadId) => {
+                const snap = snapshots.get(tid);
+                return Effect.succeed(snap ? snap.thread : null);
+              },
+              getThreadRecords: (tid: ThreadId) => {
+                const snap = snapshots.get(tid);
+                return Effect.succeed({
+                  runs: snap?.runs ?? [],
+                  attempts: [],
+                  providerTurns: [],
+                });
+              },
+              dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+              streamDomainEvents: Stream.never,
+            };
+
+            const fakeProjection = {
+              findThread: (tid: ThreadId) => {
+                const snap = snapshots.get(tid);
+                return Effect.succeed(snap ? snap.thread : null);
+              },
+              getThreadSnapshot: (tid: ThreadId) => {
+                const snap = snapshots.get(tid);
+                if (!snap) {
+                  return Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: tid }));
+                }
+                return Effect.succeed({
+                  schemaVersion: 1,
+                  snapshotSequence: 5,
+                  projection: snap,
+                });
+              },
+            };
+
+            const imLayer = xtworkImLayer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(SqlClient.SqlClient, sql),
+                  Layer.succeed(EffectOutbox.EffectOutboxV2, outbox),
+                  Layer.succeed(OrchestratorV2, fakeOrchestrator as never),
+                  Layer.succeed(ProjectionStoreV2, fakeProjection as never),
+                  Layer.succeed(ManagedProjectFolders, {
+                    isScratchProject: () => Effect.succeed(false),
+                  } as never),
+                  Layer.succeed(ProjectService, {
+                    getById: (pid: ProjectId) =>
+                      Effect.suspend(() => {
+                        if (failProjectLookup) {
+                          return Effect.fail(imError("transient project lookup failure"));
+                        }
+                        return Effect.succeed(
+                          pid === "proj-shared-r2"
+                            ? Option.some({
+                                id: pid,
+                                title: "Shared Repo R2",
+                                workspaceRoot: sharedCheckout,
+                              })
+                            : Option.none(),
+                        );
+                      }),
+                  } as never),
+                  Layer.succeed(ServerSettingsService, {} as never),
+                  NodeServices.layer,
+                ),
+              ),
+            );
+
+            yield* Effect.gen(function* () {
+              const im = yield* XtworkIm;
+              const chief = yield* im.leaders!.createPrimaryLeader({
+                clientRequestId: "chief-p0-1-r2",
+                name: "小瞳总主管",
+              });
+              yield* im.leaders!.updateLeader(chief.leader.id, {
+                pinnedThreadId: "thr-chief-p0-1-r2",
+              });
+
+              yield* createWorkTaskSql(sql, {
+                id: "task-old-r2",
+                leaderId: chief.leader.id,
+                threadId: "thr-old-r2",
+                originThreadId: "thr-chief-p0-1-r2",
+                projectId: "proj-shared-r2",
+                workspaceMode: "write",
+                now: now - 5000,
+              });
+              yield* sql`
+                UPDATE xtwork_leader_tasks
+                SET status = 'in_progress', run_id = 'run-old-r2', origin_message_id = 'msg-anchor'
+                WHERE id = 'task-old-r2'
+              `;
+              yield* createWorkTaskSql(sql, {
+                id: "task-next-r2",
+                leaderId: chief.leader.id,
+                threadId: "thr-next-r2",
+                originThreadId: "thr-chief-p0-1-r2",
+                projectId: "proj-shared-r2",
+                workspaceMode: "write",
+                now: now - 4000,
+              });
+              yield* sql`
+                UPDATE xtwork_leader_tasks
+                SET status = 'queued', run_id = 'run-next-r2', origin_message_id = 'msg-anchor'
+                WHERE id = 'task-next-r2'
+              `;
+              im.taskQueue!.registerTaskBindings([
+                (yield* im.taskQueue!.getTask("task-old-r2"))!,
+                (yield* im.taskQueue!.getTask("task-next-r2"))!,
+              ]);
+
+              const resolvedKey = resolveCheckoutKeyForPath(sharedCheckout)!;
+              yield* sql`
+                INSERT INTO xtwork_leader_run_leases (
+                  ticket, thread_id, run_id, task_id, checkout_key, workspace_mode, state, slot, admitted_at, stop_reason
+                )
+                VALUES
+                  (1, 'thr-old-r2', 'run-old-r2', 'task-old-r2', ${resolvedKey}, 'write', 'held', 1, ${now - 5000}, NULL),
+                  (2, 'thr-next-r2', 'run-next-r2', 'task-next-r2', ${resolvedKey}, 'write', 'waiting', NULL, NULL, NULL),
+                  (3, 'thr-personal-r2', 'run-personal-r2', NULL, 'unresolved:thr-personal-r2', 'write', 'waiting', NULL, NULL, NULL)
+              `;
+
+              yield* sql`
+                INSERT INTO orchestration_v2_projection_runs (
+                  run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json
+                )
+                VALUES
+                  ('run-old-r2', 'thr-old-r2', 1, 'pi', 'pt-old', 'completed', ${nowIso}, ${nowIso}, '{}'),
+                  ('run-next-r2', 'thr-next-r2', 1, 'pi', 'pt-next', 'starting', ${nowIso}, NULL, '{}'),
+                  ('run-personal-r2', 'thr-personal-r2', 1, 'pi', 'pt-personal', 'running', ${nowIso}, NULL, '{}')
+              `;
+
+              yield* outbox.enqueue([
+                {
+                  id: "eff-next-start-r2",
+                  commandId: CommandId.make("cmd-next-start-r2"),
+                  threadId: ThreadId.make("thr-next-r2"),
+                  request: {
+                    type: "provider-turn.start",
+                    runId: RunId.make("run-next-r2"),
+                  },
+                },
+              ]);
+
+              const firstRecovery = yield* recoverRegisteredCoordinator({ required: true }).pipe(
+                Effect.result,
+              );
+              expect(firstRecovery._tag).toBe("Failure");
+              if (firstRecovery._tag === "Failure") {
+                expect(firstRecovery.failure.code).toBe("USER_CHECKOUT_UNRESOLVED");
+              }
+              expect(isXtworkCheckoutLeaseGateEnabled()).toBe(false);
+              expect(
+                (yield* im.checkoutScheduler!.getLease("thr-next-r2", "run-next-r2"))?.state,
+              ).toBe("waiting");
+
+              const runtimeGuardAdmitted = yield* im.checkoutScheduler!.schedule();
+              expect(runtimeGuardAdmitted).toBe(0);
+              expect(
+                (yield* im.checkoutScheduler!.getLease("thr-next-r2", "run-next-r2"))?.state,
+              ).toBe("waiting");
+
+              failProjectLookup = false;
+              yield* recoverRegisteredCoordinator({ required: true });
+              expect(isXtworkCheckoutLeaseGateEnabled()).toBe(true);
+
+              const leases = yield* im.checkoutScheduler!.listLeases();
+              expect(leases.find((l) => l.runId === "run-old-r2")).toBeUndefined();
+              const personalLease = leases.find((l) => l.runId === "run-personal-r2");
+              const nextLease = leases.find((l) => l.runId === "run-next-r2");
+              expect(personalLease?.state).toBe("held");
+              expect(personalLease?.checkoutKey).toBe(resolvedKey);
+              expect(nextLease?.state).toBe("waiting");
+              expect(leases.filter((l) => l.state === "held").map((l) => l.runId)).toEqual([
+                "run-personal-r2",
+              ]);
+
+              const nextTask = (yield* im.taskQueue!.getTask("task-next-r2"))!;
+              expect(nextTask.waitingReason).toBe("checkout_busy");
+
+              const claimed = yield* outbox.claimNext({ workerId: "worker-p0-r2" });
+              expect(Option.isNone(claimed)).toBe(true);
+
+              yield* sql`DELETE FROM xtwork_leader_run_leases`;
+              yield* sql`
+                INSERT INTO xtwork_leader_run_leases (
+                  ticket, thread_id, run_id, task_id, checkout_key, workspace_mode, state, slot, admitted_at, stop_reason
+                )
+                VALUES
+                  (10, 'thr-next-r2', 'run-next-r2', 'task-next-r2', ${resolvedKey}, 'write', 'waiting', NULL, NULL, NULL),
+                  (20, 'thr-personal-r2', 'run-personal-r2', NULL, 'unresolved:thr-personal-r2', 'write', 'waiting', NULL, NULL, NULL)
+              `;
+              failProjectLookup = true;
+              expect(yield* im.checkoutScheduler!.schedule()).toBe(0);
+              expect(
+                (yield* im.checkoutScheduler!.getLease("thr-next-r2", "run-next-r2"))?.state,
+              ).toBe("waiting");
+              expect((yield* im.taskQueue!.getTask("task-next-r2"))?.waitingReason).toBe(
+                "preparing",
+              );
+
+              failProjectLookup = false;
+              expect(yield* im.checkoutScheduler!.schedule()).toBe(1);
+              expect(
+                (yield* im.checkoutScheduler!.getLease("thr-personal-r2", "run-personal-r2"))?.state,
+              ).toBe("held");
+              expect(
+                (yield* im.checkoutScheduler!.getLease("thr-next-r2", "run-next-r2"))?.state,
+              ).toBe("waiting");
+              expect((yield* im.taskQueue!.getTask("task-next-r2"))?.waitingReason).toBe(
+                "checkout_busy",
+              );
+            }).pipe(Effect.provide(imLayer));
+          }).pipe(
+            Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(sqliteMemoryLayer))),
+          ),
+        ),
+      );
+    } finally {
+      nodeFs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks cancelled initial launch run in both Projection-first and Scheduler-first orders without duplicate stopped reports while allowing new rework runs", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-p0-2-r2",
+            name: "小瞳总主管",
+          });
+          yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: "thr-chief-p02-r2" });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+          const nowUtc = yield* DateTime.now;
+          const snapshots = new Map<
+            string,
+            { readonly snapshotSequence: number; readonly projection: OrchestrationV2ThreadProjection }
+          >();
+          const inspectStates = new Map<string, RunStopInspection>();
+          const interruptedRuns: string[] = [];
+          let seq = 1;
+          let resolveDelayMs = 0;
+          let schedulerRef: Effect.Success<ReturnType<typeof makeCheckoutScheduler>> | undefined;
+
+          const makeProj = (
+            threadId: string,
+            runs: ReadonlyArray<{
+              readonly id: string;
+              readonly ordinal: number;
+              readonly status: "starting" | "running" | "interrupted" | "completed";
+              readonly userMessageId: string;
+            }>,
+          ): OrchestrationV2ThreadProjection => ({
+            thread: {
+              id: ThreadId.make(threadId),
+              projectId: ProjectId.make("proj-p02-r2"),
+              title: threadId,
+              providerInstanceId: ProviderInstanceId.make("pi"),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("pi"),
+                model: "xtwork/standard",
+              },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              worktreePath: null,
+              branch: null,
+              activeProviderThreadId: null,
+              lineage: {
+                rootThreadId: ThreadId.make(threadId),
+                parentThreadId: null,
+                relationshipToParent: "root",
+              },
+              forkedFrom: null,
+              createdAt: nowUtc,
+              updatedAt: nowUtc,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            } as unknown as OrchestrationV2ThreadProjection["thread"],
+            runs: runs.map((r) => ({
+              id: RunId.make(r.id),
+              threadId: ThreadId.make(threadId),
+              ordinal: r.ordinal,
+              providerInstanceId: ProviderInstanceId.make("pi"),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("pi"),
+                model: "xtwork/standard",
+              },
+              providerThreadId: ProviderThreadId.make(`pt-${r.id}`),
+              userMessageId: MessageId.make(r.userMessageId),
+              rootNodeId: NodeId.make(`node-${r.id}`),
+              activeAttemptId: RunAttemptId.make(`att-${r.id}`),
+              status: r.status,
+              requestedAt: nowUtc,
+              startedAt: nowUtc,
+              completedAt: r.status === "interrupted" || r.status === "completed" ? nowUtc : null,
+              checkpointId: null,
+              contextHandoffId: null,
+            })),
+            attempts: [],
+            nodes: [],
+            subagents: [],
+            providerSessions: [],
+            providerThreads: [],
+            providerTurns: [],
+            runtimeRequests: [],
+            messages: [],
+            plans: [],
+            turnItems: [],
+            checkpointScopes: [],
+            checkpoints: [],
+            contextHandoffs: [],
+            contextTransfers: [],
+            visibleTurnItems: [],
+            updatedAt: nowUtc,
+          });
+
+          const fakeOrch = {
+            getThreadShell: (tid: ThreadId) =>
+              Effect.succeed({
+                id: tid,
+                projectId: ProjectId.make("proj-p02-r2"),
+                title: tid,
+                worktreePath: null,
+                deletedAt: null,
+                archivedAt: null,
+              }),
+            getThreadRecords: (tid: ThreadId) => {
+              const snap = snapshots.get(tid);
+              return Effect.succeed({
+                runs: snap?.projection.runs ?? [],
+                messages: [],
+                attempts: [],
+                providerTurns: [],
+                runtimeRequests: [],
+              });
+            },
+            dispatch: (cmd: {
+              readonly type: string;
+              readonly runId?: string;
+              readonly threadId: ThreadId;
+              readonly messageId?: MessageId;
+            }) =>
+              Effect.sync(() => {
+                if (cmd.type === "run.interrupt" && cmd.runId) {
+                  interruptedRuns.push(cmd.runId);
+                  inspectStates.set(`${cmd.threadId}:${cmd.runId}`, {
+                    runTerminal: true,
+                    hasRunningProviderTurn: false,
+                  });
+                  return { sequence: ++seq, storedEvents: [] };
+                }
+                if (cmd.type === "message.dispatch") {
+                  const nextRunId = RunId.make("r2-rework-cont");
+                  inspectStates.set(`${cmd.threadId}:${nextRunId}`, {
+                    runTerminal: false,
+                    hasRunningProviderTurn: true,
+                  });
+                  snapshots.set(cmd.threadId, {
+                    snapshotSequence: ++seq,
+                    projection: makeProj(cmd.threadId, [
+                      {
+                        id: "r1-proj-first",
+                        ordinal: 1,
+                        status: "interrupted",
+                        userMessageId: "work-msg:dg-pf:0",
+                      },
+                      {
+                        id: nextRunId,
+                        ordinal: 2,
+                        status: "running",
+                        userMessageId: cmd.messageId ?? "work-continue-msg:r2",
+                      },
+                    ]),
+                  });
+                  return {
+                    sequence: seq,
+                    storedEvents: [
+                      {
+                        sequence: seq,
+                        event: {
+                          type: "run.created",
+                          threadId: cmd.threadId,
+                          runId: nextRunId,
+                          payload: {
+                            id: nextRunId,
+                            status: "starting",
+                            userMessageId: cmd.messageId ?? "work-continue-msg:r2",
+                          },
+                        },
+                      },
+                    ],
+                  };
+                }
+                return { sequence: ++seq, storedEvents: [] };
+              }),
+            streamDomainEvents: Stream.never,
+          };
+
+          const taskProjection = yield* makeLeaderTaskProjection({
+            leaders,
+            taskQueue,
+            orchestrator: fakeOrch as never,
+            projection: {
+              getThreadSnapshot: (tid) => {
+                const snap = snapshots.get(tid);
+                return snap
+                  ? Effect.succeed({ schemaVersion: 1, ...snap })
+                  : Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: tid }));
+              },
+            },
+            onCancelledLaunchRunObserved: ({ threadId, runId, userMessageId }) =>
+              schedulerRef
+                ? schedulerRef
+                    .requestStop({
+                      threadId,
+                      runId,
+                      reason: "user",
+                      ...(userMessageId !== undefined ? { userMessageId } : {}),
+                      createIfMissing: true,
+                    })
+                    .pipe(Effect.asVoid, Effect.ignore)
+                : Effect.void,
+            onRunTerminalObserved: ({ threadId, runId }) =>
+              schedulerRef
+                ? schedulerRef.onRunSettled({ threadId, runId }).pipe(Effect.asVoid, Effect.ignore)
+                : Effect.void,
+          });
+
+          const scheduler = yield* makeCheckoutScheduler({
+            leaders,
+            taskQueue,
+            orchestrator: fakeOrch as never,
+            projection: {
+              findThread: () => Effect.succeed(null),
+              getThreadSnapshot: (tid) => {
+                const snap = snapshots.get(tid);
+                return snap
+                  ? Effect.succeed({ schemaVersion: 1, ...snap })
+                  : Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: tid }));
+              },
+            },
+            resolveCheckoutKey: () =>
+              Effect.gen(function* () {
+                if (resolveDelayMs > 0) {
+                  yield* Effect.sleep(`${resolveDelayMs} millis`);
+                }
+                return "/checkout/p02-r2";
+              }),
+            inspectRunState: (threadId, runId) =>
+              Effect.succeed(
+                inspectStates.get(`${threadId}:${runId}`) ?? {
+                  runTerminal: false,
+                  hasRunningProviderTurn: true,
+                },
+              ),
+            onStopSettledInTxn: ({ task, runId, reportKind, projectTitle, now }) =>
+              taskProjection
+                .insertReportInTxn({
+                  task,
+                  runId,
+                  reportKind,
+                  ...(projectTitle !== undefined ? { projectTitle } : {}),
+                  now,
+                })
+                .pipe(Effect.asVoid),
+            onTasksChanged: (ids, opts) => taskProjection.notifyTasksChanged(ids, opts),
+          });
+          schedulerRef = scheduler;
+
+          const workThreads = yield* makeLeaderWorkThreads({
+            leaders,
+            taskQueue,
+            orchestrator: fakeOrch as never,
+            projection: {
+              getThreadSnapshot: (tid) => {
+                const snap = snapshots.get(tid);
+                return snap
+                  ? Effect.succeed({ schemaVersion: 1, ...snap })
+                  : Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: tid }));
+              },
+            },
+            onWorkThreadDispatched: ({ threadId, runId, userMessageId }) =>
+              runId
+                ? scheduler
+                    .enqueueRunLease({
+                      threadId,
+                      runId,
+                      ...(userMessageId !== undefined ? { userMessageId } : {}),
+                    })
+                    .pipe(Effect.asVoid, Effect.ignore)
+                : Effect.void,
+          });
+
+          yield* Effect.addFinalizer(() =>
+            Effect.gen(function* () {
+              yield* scheduler.shutdown();
+              yield* taskProjection.shutdown();
+            }),
+          );
+
+          yield* createWorkTaskSql(sql, {
+            id: "task-proj-first",
+            leaderId: chief.leader.id,
+            threadId: "thr-proj-first",
+            originThreadId: "thr-chief-p02-r2",
+            projectId: "proj-p02-r2",
+            workspaceMode: "write",
+          });
+          yield* sql`
+            UPDATE xtwork_leader_tasks
+            SET launch_message_id = 'work-msg:dg-pf:0'
+            WHERE id = 'task-proj-first'
+          `;
+          taskQueue.registerTaskBindings([(yield* taskQueue.getTask("task-proj-first"))!]);
+
+          const stopPf = yield* scheduler.stopTask("task-proj-first", "user");
+          expect(stopPf.released).toBe(true);
+          const pfAfterPreStop = (yield* taskQueue.getTask("task-proj-first"))!;
+          expect(pfAfterPreStop.status).toBe("cancelled");
+          expect(pfAfterPreStop.outcomeKind).toBe("stopped");
+          expect(pfAfterPreStop.launchCancelledAt).not.toBeNull();
+
+          snapshots.set("thr-proj-first", {
+            snapshotSequence: ++seq,
+            projection: makeProj("thr-proj-first", [
+              {
+                id: "r1-proj-first",
+                ordinal: 1,
+                status: "starting",
+                userMessageId: "work-msg:dg-pf:0",
+              },
+            ]),
+          });
+          inspectStates.set("thr-proj-first:r1-proj-first", {
+            runTerminal: false,
+            hasRunningProviderTurn: true,
+          });
+          resolveDelayMs = 35;
+          const delayedEnqueueFiber = yield* Effect.forkChild(
+            scheduler.enqueueRunLease({
+              threadId: "thr-proj-first",
+              runId: "r1-proj-first",
+              userMessageId: "work-msg:dg-pf:0",
+            }),
+          );
+          yield* taskProjection.syncThread("thr-proj-first");
+          yield* Effect.sleep("60 millis");
+          const pfLeaseAfterRace = yield* Fiber.await(delayedEnqueueFiber);
+          expect(pfLeaseAfterRace._tag).toBe("Success");
+
+          expect(interruptedRuns).toContain("r1-proj-first");
+          expect(
+            (yield* scheduler.getLease("thr-proj-first", "r1-proj-first"))?.state,
+          ).toBeUndefined();
+          const pfTaskMid = (yield* taskQueue.getTask("task-proj-first"))!;
+          expect(pfTaskMid.status).toBe("cancelled");
+          expect(pfTaskMid.outcomeKind).toBe("stopped");
+          expect(pfTaskMid.runId).toBeNull();
+
+          snapshots.set("thr-proj-first", {
+            snapshotSequence: ++seq,
+            projection: makeProj("thr-proj-first", [
+              {
+                id: "r1-proj-first",
+                ordinal: 1,
+                status: "interrupted",
+                userMessageId: "work-msg:dg-pf:0",
+              },
+            ]),
+          });
+          yield* taskProjection.syncThread("thr-proj-first");
+          const pfReports = yield* taskProjection.listReportsForTask("task-proj-first");
+          expect(pfReports.map((r) => `${r.runId}:${r.reportKind}`)).toEqual([
+            "launch/stop:task-proj-first:stopped",
+          ]);
+          const pfTaskSettled = (yield* taskQueue.getTask("task-proj-first"))!;
+          expect(pfTaskSettled.status).toBe("cancelled");
+          expect(pfTaskSettled.outcomeKind).toBe("stopped");
+          expect(pfTaskSettled.lastSyncedRunId).toBe("r1-proj-first");
+
+          resolveDelayMs = 0;
+          const contAfterCancel = yield* workThreads.continueTask({
+            taskId: "task-proj-first",
+            text: "重新执行",
+            clientRequestId: "cont-after-prelaunch-cancel",
+            caller: { kind: "desktop", originThreadId: "thr-chief-p02-r2" },
+          });
+          expect(contAfterCancel.runId).toBe("r2-rework-cont");
+          expect(
+            (yield* scheduler.getLease("thr-proj-first", "r2-rework-cont"))?.state,
+          ).toBe("held");
+          yield* taskProjection.syncThread("thr-proj-first");
+          const pfReworkTask = (yield* taskQueue.getTask("task-proj-first"))!;
+          expect(pfReworkTask.status).toBe("in_progress");
+          expect(pfReworkTask.runId).toBe("r2-rework-cont");
+          expect(pfReworkTask.launchCancelledAt).toBeNull();
+          expect(interruptedRuns).not.toContain("r2-rework-cont");
+          inspectStates.set("thr-proj-first:r2-rework-cont", {
+            runTerminal: true,
+            hasRunningProviderTurn: false,
+          });
+          yield* scheduler.onRunSettled({ threadId: "thr-proj-first", runId: "r2-rework-cont" });
+
+          yield* createWorkTaskSql(sql, {
+            id: "task-sched-first",
+            leaderId: chief.leader.id,
+            threadId: "thr-sched-first",
+            originThreadId: "thr-chief-p02-r2",
+            projectId: "proj-p02-r2",
+            workspaceMode: "write",
+          });
+          yield* sql`
+            UPDATE xtwork_leader_tasks
+            SET launch_message_id = 'work-msg:dg-sf:0'
+            WHERE id = 'task-sched-first'
+          `;
+          taskQueue.registerTaskBindings([(yield* taskQueue.getTask("task-sched-first"))!]);
+
+          yield* scheduler.stopTask("task-sched-first", "user");
+          inspectStates.set("thr-sched-first:r1-sched-first", {
+            runTerminal: false,
+            hasRunningProviderTurn: true,
+          });
+          snapshots.set("thr-sched-first", {
+            snapshotSequence: ++seq,
+            projection: makeProj("thr-sched-first", [
+              {
+                id: "r1-sched-first",
+                ordinal: 1,
+                status: "starting",
+                userMessageId: "work-msg:dg-sf:0",
+              },
+            ]),
+          });
+          yield* scheduler.enqueueRunLease({
+            threadId: "thr-sched-first",
+            runId: "r1-sched-first",
+            userMessageId: "work-msg:dg-sf:0",
+          });
+          expect(interruptedRuns).toContain("r1-sched-first");
+          expect(
+            (yield* scheduler.getLease("thr-sched-first", "r1-sched-first"))?.state,
+          ).toBeUndefined();
+
+          snapshots.set("thr-sched-first", {
+            snapshotSequence: ++seq,
+            projection: makeProj("thr-sched-first", [
+              {
+                id: "r1-sched-first",
+                ordinal: 1,
+                status: "interrupted",
+                userMessageId: "work-msg:dg-sf:0",
+              },
+            ]),
+          });
+          yield* taskProjection.syncThread("thr-sched-first");
+          const sfReports = yield* taskProjection.listReportsForTask("task-sched-first");
+          expect(sfReports.map((r) => `${r.runId}:${r.reportKind}`)).toEqual([
+            "launch/stop:task-sched-first:stopped",
+          ]);
+
+          inspectStates.set("thr-sched-first:r2-direct-user", {
+            runTerminal: false,
+            hasRunningProviderTurn: true,
+          });
+          snapshots.set("thr-sched-first", {
+            snapshotSequence: ++seq,
+            projection: makeProj("thr-sched-first", [
+              {
+                id: "r1-sched-first",
+                ordinal: 1,
+                status: "interrupted",
+                userMessageId: "work-msg:dg-sf:0",
+              },
+              {
+                id: "r2-direct-user",
+                ordinal: 2,
+                status: "running",
+                userMessageId: "msg-user-direct-2",
+              },
+            ]),
+          });
+          const sfDirectLease = yield* scheduler.enqueueRunLease({
+            threadId: "thr-sched-first",
+            runId: "r2-direct-user",
+            userMessageId: "msg-user-direct-2",
+          });
+          expect(sfDirectLease?.state).toBe("held");
+          expect(interruptedRuns).not.toContain("r2-direct-user");
+          yield* taskProjection.syncThread("thr-sched-first");
+          const sfDirectTask = (yield* taskQueue.getTask("task-sched-first"))!;
+          expect(sfDirectTask.status).toBe("in_progress");
+          expect(sfDirectTask.runId).toBe("r2-direct-user");
+          expect(sfDirectTask.launchCancelledAt).toBeNull();
         }).pipe(Effect.provide(sqliteMemoryLayer)),
       ),
     );

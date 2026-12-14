@@ -2873,4 +2873,210 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("reserves pending continuation before dispatch so post-dispatch write failure plus message lookup failure still blocks hash conflict without poisoning clean dispatch failures", async () => {
+    const sqliteMemoryLayer = NodeSqliteClient.layer({ filename: ":memory:" }).pipe(
+      Layer.provide(NodeServices.layer),
+    );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const realSql = yield* SqlClient.SqlClient;
+          let failPostDispatchContinuationOnce = false;
+
+          const flakySql = Object.assign(
+            (strings: TemplateStringsArray, ...values: readonly unknown[]) => {
+              const raw = strings.join("?");
+              if (
+                failPostDispatchContinuationOnce &&
+                raw.includes("xtwork_leader_task_continuations") &&
+                raw.includes("ON CONFLICT(task_id, client_request_id) DO UPDATE")
+              ) {
+                failPostDispatchContinuationOnce = false;
+                return Effect.fail(imError("simulated post-dispatch continuation update failure"));
+              }
+              return realSql(strings, ...values);
+            },
+            realSql,
+          );
+
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-r2-10",
+            name: "小瞳总主管",
+          });
+          const chiefThreadId = ThreadId.make("thr-chief-r2-10");
+          yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: chiefThreadId });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+          const now = yield* Clock.currentTimeMillis;
+
+          yield* realSql`
+            INSERT INTO xtwork_leader_tasks (
+              id, leader_id, title, description, project_id, status, tags_json,
+              thread_id, origin_leader_id, origin_thread_id, origin_run_id,
+              origin_request_message_id, origin_message_id, dispatch_group_id, dispatch_hash,
+              workspace_mode, created_at, updated_at, revision
+            )
+            VALUES (
+              'wt-r2-10', ${chief.leader.id}, '两阶段幂等任务', 'desc', 'proj-10', 'done', '[]',
+              'thr-wt-r2-10', ${chief.leader.id}, ${chiefThreadId}, 'run-c10',
+              'msg-c10', 'msg-c10', 'dg-r2-10', 'h-r2-10',
+              'write', ${now}, ${now}, 1
+            )
+          `;
+
+          const dispatchedCmds: Array<{
+            readonly commandId: string;
+            readonly messageId: string;
+            readonly text: string;
+          }> = [];
+          let failDispatchOnce = false;
+          let seenCommandId: string | undefined;
+
+          const wt = yield* makeLeaderWorkThreads({
+            leaders,
+            taskQueue,
+            orchestrator: {
+              getThreadShell: (tid: ThreadId) =>
+                Effect.succeed({
+                  id: tid,
+                  projectId: ProjectId.make("proj-10"),
+                  title: "Work",
+                  worktreePath: null,
+                  deletedAt: null,
+                  archivedAt: null,
+                }),
+              getThreadRecords: (_tid: ThreadId, slices: readonly string[]) => {
+                if (slices.includes("messages")) {
+                  return Effect.fail(imError("simulated message lookup failure"));
+                }
+                return Effect.succeed({ runs: [], messages: [], runtimeRequests: [] });
+              },
+              dispatch: (cmd: {
+                readonly commandId: string;
+                readonly messageId: string;
+                readonly text: string;
+              }) =>
+                Effect.gen(function* () {
+                  if (failDispatchOnce) {
+                    failDispatchOnce = false;
+                    return yield* imError("simulated clean pre-acceptance dispatch failure");
+                  }
+                  dispatchedCmds.push({
+                    commandId: cmd.commandId,
+                    messageId: cmd.messageId,
+                    text: cmd.text,
+                  });
+                  const replayed = seenCommandId === cmd.commandId;
+                  seenCommandId = cmd.commandId;
+                  return {
+                    sequence: 42,
+                    replayed,
+                    storedEvents: [
+                      {
+                        sequence: 42,
+                        event: {
+                          type: "run.created",
+                          payload: { id: RunId.make("run-blue-r2-10"), status: "starting" },
+                        },
+                      },
+                    ],
+                  };
+                }),
+            } as never,
+          }).pipe(
+            Effect.provideService(SqlClient.SqlClient, flakySql as unknown as SqlClient.SqlClient),
+          );
+
+          failPostDispatchContinuationOnce = true;
+          const blueFail = yield* wt
+            .continueTask({
+              taskId: "wt-r2-10",
+              text: "blue",
+              clientRequestId: "req-two-phase-1",
+              caller: { kind: "desktop", originThreadId: chiefThreadId },
+            })
+            .pipe(Effect.result);
+          expect(blueFail._tag).toBe("Failure");
+          expect(dispatchedCmds.length).toBe(1);
+
+          const [pendingRow] = yield* realSql<{ readonly status: string }>`
+            SELECT status
+            FROM xtwork_leader_task_continuations
+            WHERE task_id = 'wt-r2-10' AND client_request_id = 'req-two-phase-1'
+          `;
+          expect(pendingRow?.status).toBe("pending");
+
+          const redConflict = yield* wt
+            .continueTask({
+              taskId: "wt-r2-10",
+              text: "red",
+              clientRequestId: "req-two-phase-1",
+              caller: { kind: "desktop", originThreadId: chiefThreadId },
+            })
+            .pipe(Effect.result);
+          expect(redConflict._tag).toBe("Failure");
+          if (redConflict._tag === "Failure") {
+            expect(redConflict.failure.code).toBe("CONTINUE_HASH_CONFLICT");
+          }
+          expect(dispatchedCmds.length).toBe(1);
+
+          const blueReplay = yield* wt.continueTask({
+            taskId: "wt-r2-10",
+            text: "blue",
+            clientRequestId: "req-two-phase-1",
+            caller: { kind: "desktop", originThreadId: chiefThreadId },
+          });
+          expect(blueReplay.runId).toBe("run-blue-r2-10");
+          expect(blueReplay.replayed).toBe(true);
+          expect(dispatchedCmds.length).toBe(2);
+          expect(dispatchedCmds[1]!.commandId).toBe(dispatchedCmds[0]!.commandId);
+          expect(dispatchedCmds[1]!.messageId).toBe(dispatchedCmds[0]!.messageId);
+
+          const [acceptedRow] = yield* realSql<{ readonly status: string }>`
+            SELECT status
+            FROM xtwork_leader_task_continuations
+            WHERE task_id = 'wt-r2-10' AND client_request_id = 'req-two-phase-1'
+          `;
+          expect(acceptedRow?.status).toBe("accepted");
+
+          const blueSecondReplay = yield* wt.continueTask({
+            taskId: "wt-r2-10",
+            text: "blue",
+            clientRequestId: "req-two-phase-1",
+            caller: { kind: "desktop", originThreadId: chiefThreadId },
+          });
+          expect(blueSecondReplay.replayed).toBe(true);
+          expect(dispatchedCmds.length).toBe(2);
+
+          failDispatchOnce = true;
+          const cleanFail = yield* wt
+            .continueTask({
+              taskId: "wt-r2-10",
+              text: "first-attempt-fail",
+              clientRequestId: "req-clean-fail-1",
+              caller: { kind: "desktop", originThreadId: chiefThreadId },
+            })
+            .pipe(Effect.result);
+          expect(cleanFail._tag).toBe("Failure");
+
+          const residualRows = yield* realSql<{ readonly status: string }>`
+            SELECT status
+            FROM xtwork_leader_task_continuations
+            WHERE task_id = 'wt-r2-10' AND client_request_id = 'req-clean-fail-1'
+          `;
+          expect(residualRows.length).toBe(0);
+
+          const retryClean = yield* wt.continueTask({
+            taskId: "wt-r2-10",
+            text: "retry-with-different-text",
+            clientRequestId: "req-clean-fail-1",
+            caller: { kind: "desktop", originThreadId: chiefThreadId },
+          });
+          expect(retryClean.replayed).toBe(false);
+          expect(retryClean.runId).toBe("run-blue-r2-10");
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
 });

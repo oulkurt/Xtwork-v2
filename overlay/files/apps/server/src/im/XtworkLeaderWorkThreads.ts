@@ -86,6 +86,7 @@ type ContinuationRow = {
   readonly messageId: string;
   readonly runId: string | null;
   readonly delivery: string;
+  readonly status: string;
   readonly createdAt: number;
 };
 
@@ -287,11 +288,13 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
     readonly threadId: ThreadId;
     readonly runId: RunId | null;
     readonly workspaceMode: WorkspaceMode;
+    readonly userMessageId?: MessageId;
   }) => Effect.Effect<void>;
   readonly onWorkThreadCancelledDuringLaunch?: (input: {
     readonly taskId: string;
     readonly threadId: ThreadId;
     readonly runId: RunId;
+    readonly userMessageId?: MessageId;
   }) => Effect.Effect<void>;
   readonly resolveProjectTitle?: (projectId: string | null) => Effect.Effect<string>;
   readonly onLaunchPreFailureInTxn?: (input: {
@@ -313,19 +316,31 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
 
   yield* sql
     .withTransaction(
-      sql`
-        CREATE TABLE IF NOT EXISTS xtwork_leader_task_continuations (
-          task_id TEXT NOT NULL REFERENCES xtwork_leader_tasks(id),
-          client_request_id TEXT NOT NULL,
-          text_hash TEXT NOT NULL,
-          command_id TEXT NOT NULL,
-          message_id TEXT NOT NULL,
-          run_id TEXT,
-          delivery TEXT NOT NULL CHECK(delivery IN ('steered','queued','started')),
-          created_at INTEGER NOT NULL,
-          PRIMARY KEY(task_id, client_request_id)
-        )
-      `,
+      Effect.gen(function* () {
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS xtwork_leader_task_continuations (
+            task_id TEXT NOT NULL REFERENCES xtwork_leader_tasks(id),
+            client_request_id TEXT NOT NULL,
+            text_hash TEXT NOT NULL,
+            command_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            run_id TEXT,
+            delivery TEXT NOT NULL CHECK(delivery IN ('steered','queued','started')),
+            status TEXT NOT NULL DEFAULT 'accepted' CHECK(status IN ('pending','accepted')),
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(task_id, client_request_id)
+          )
+        `;
+        const contCols = yield* sql<{ readonly name: string }>`
+          PRAGMA table_info(xtwork_leader_task_continuations)
+        `;
+        if (!contCols.some((c) => c.name === "status")) {
+          yield* sql`
+            ALTER TABLE xtwork_leader_task_continuations
+            ADD COLUMN status TEXT NOT NULL DEFAULT 'accepted' CHECK(status IN ('pending','accepted'))
+          `;
+        }
+      }),
     )
     .pipe(Effect.mapError(imError));
 
@@ -768,6 +783,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
               const item = toInsert[idx]!;
               const taskId = `wt-${groupShort}-${String(idx).padStart(2, "0")}`;
               const threadId = `xtwork-work-${hashArgs([dispatchGroupId, idx, "thread"]).slice(0, 20)}`;
+              const initialMessageId = `work-msg:${dispatchGroupId}:${idx}`;
               const [inserted] = yield* sql<TaskRow>`
                 INSERT INTO xtwork_leader_tasks (
                   id, leader_id, todo_item_id, title, description, project_id, status, tags_json,
@@ -775,7 +791,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                   thread_id, run_id, attempt_count, max_attempts, created_at, updated_at, started_at, completed_at,
                   origin_leader_id, origin_thread_id, origin_run_id, origin_request_message_id, origin_message_id,
                   dispatch_group_id, dispatch_hash, workspace_mode, outcome_kind, waiting_reason,
-                  deliverables_json, last_synced_run_id, last_projected_seq, revision
+                  deliverables_json, last_synced_run_id, last_projected_seq, revision, launch_message_id
                 ) VALUES (
                   ${taskId}, ${item.assigneeLeaderId}, ${null}, ${item.title}, ${item.description},
                   ${item.projectId}, ${"queued"}, ${"[]"},
@@ -783,7 +799,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                   ${threadId}, ${null}, ${0}, ${5}, ${now + idx}, ${now + idx}, ${null}, ${null},
                   ${primary.id}, ${origin.threadId}, ${origin.runId}, ${originRequestMessageId}, ${null},
                   ${dispatchGroupId}, ${dispatchHash}, ${item.workspaceMode}, ${null}, ${null},
-                  ${"[]"}, ${null}, ${0}, ${1}
+                  ${"[]"}, ${null}, ${0}, ${1}, ${initialMessageId}
                 )
                 RETURNING ${selectCols}
               `;
@@ -884,15 +900,19 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
           }
 
           const claimNow = yield* Clock.currentTimeMillis;
+          const launchCommandId = CommandId.make(`work-launch:${dispatchGroupId}:${idx}`);
+          const initialMessageId = MessageId.make(`work-msg:${dispatchGroupId}:${idx}`);
           const claimedRows = yield* sql<TaskRow>`
             UPDATE xtwork_leader_tasks
             SET status = 'in_progress',
                 waiting_reason = 'preparing',
                 attempt_count = CASE WHEN attempt_count = 0 THEN 1 ELSE attempt_count END,
                 started_at = COALESCE(started_at, ${claimNow}),
+                launch_message_id = COALESCE(launch_message_id, ${initialMessageId}),
                 revision = revision + 1,
                 updated_at = ${claimNow}
             WHERE id = ${persistedTask.id}
+              AND launch_cancelled_at IS NULL
               AND (
                 status = 'queued'
                 OR (status = 'in_progress' AND waiting_reason = 'preparing' AND run_id IS NULL AND outcome_kind IS NULL)
@@ -913,8 +933,6 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             continue;
           }
           const task = deps.taskQueue.hydrateRow(claimedRows[0]!);
-          const launchCommandId = CommandId.make(`work-launch:${dispatchGroupId}:${idx}`);
-          const initialMessageId = MessageId.make(`work-msg:${dispatchGroupId}:${idx}`);
 
           let launchProjectId: ProjectId;
           let workspaceStrategy: ThreadLaunchWorkspaceStrategy;
@@ -1003,6 +1021,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
           const preLaunchCheck = yield* deps.taskQueue.getTask(task.id);
           if (
             !preLaunchCheck ||
+            preLaunchCheck.launchCancelledAt !== null ||
             preLaunchCheck.status !== "in_progress" ||
             preLaunchCheck.waitingReason === "stopping"
           ) {
@@ -1079,6 +1098,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                 revision = revision + 1,
                 updated_at = ${now}
             WHERE id = ${task.id}
+              AND launch_cancelled_at IS NULL
               AND status IN ('queued', 'in_progress')
               AND (run_id IS NULL OR run_id = ${runId})
               AND (last_synced_run_id IS NULL OR last_synced_run_id != ${runId})
@@ -1092,7 +1112,9 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
               : ((yield* deps.taskQueue.getTask(task.id)) ?? task);
           const stoppedDuringLaunch =
             postLaunchRows.length === 0 &&
-            (latestAfterLaunch.status === "cancelled" || latestAfterLaunch.waitingReason === "stopping");
+            (latestAfterLaunch.launchCancelledAt !== null ||
+              latestAfterLaunch.status === "cancelled" ||
+              latestAfterLaunch.waitingReason === "stopping");
           const alreadySettledRun = runId !== null && latestAfterLaunch.lastSyncedRunId === runId;
           if (stoppedDuringLaunch) {
             if (runId) {
@@ -1102,6 +1124,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                     taskId: task.id,
                     threadId: targetThreadId,
                     runId: RunId.make(runId),
+                    userMessageId: initialMessageId,
                   })
                   .pipe(Effect.ignore);
               } else {
@@ -1123,6 +1146,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                 threadId: targetThreadId,
                 runId: runId ? RunId.make(runId) : null,
                 workspaceMode: task.workspaceMode,
+                userMessageId: initialMessageId,
               })
               .pipe(Effect.ignore);
           }
@@ -1243,6 +1267,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                  message_id AS "messageId",
                  run_id AS "runId",
                  delivery,
+                 status,
                  created_at AS "createdAt"
           FROM xtwork_leader_task_continuations
           WHERE task_id = ${task.id} AND client_request_id = ${cleanRequestId}
@@ -1255,13 +1280,15 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
               code: "CONTINUE_HASH_CONFLICT",
             });
           }
-          return {
-            taskId: task.id,
-            threadId: task.threadId,
-            runId: existingContinuation.runId ?? null,
-            delivery: existingContinuation.delivery as ContinueDeliveryKind,
-            replayed: true,
-          } satisfies ContinueTaskResult;
+          if (existingContinuation.status === "accepted") {
+            return {
+              taskId: task.id,
+              threadId: task.threadId,
+              runId: existingContinuation.runId ?? null,
+              delivery: existingContinuation.delivery as ContinueDeliveryKind,
+              replayed: true,
+            } satisfies ContinueTaskResult;
+          }
         }
 
         const assignee = yield* deps.leaders.getLeader(task.leaderId);
@@ -1340,7 +1367,58 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
 
         const preDispatchSeq = task.lastProjectedSeq;
         const { commandId, messageId } = deriveContinueDispatchIds(task.id, cleanRequestId);
-        const dispatched = yield* orchestrator
+        const reservedAt = yield* Clock.currentTimeMillis;
+        const reservation = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const [currentRow] = yield* sql<ContinuationRow>`
+              SELECT task_id AS "taskId",
+                     client_request_id AS "clientRequestId",
+                     text_hash AS "textHash",
+                     command_id AS "commandId",
+                     message_id AS "messageId",
+                     run_id AS "runId",
+                     delivery,
+                     status,
+                     created_at AS "createdAt"
+              FROM xtwork_leader_task_continuations
+              WHERE task_id = ${task.id} AND client_request_id = ${cleanRequestId}
+              LIMIT 1
+            `;
+            if (currentRow) {
+              if (currentRow.textHash !== textHash) {
+                return yield* new ImError({
+                  message: "相同的 clientRequestId 携带了不同的继续内容。",
+                  code: "CONTINUE_HASH_CONFLICT",
+                });
+              }
+              if (currentRow.status === "accepted") {
+                return { kind: "accepted" as const, row: currentRow };
+              }
+              return { kind: "pending" as const, insertedFresh: false };
+            }
+            yield* sql`
+              INSERT INTO xtwork_leader_task_continuations (
+                task_id, client_request_id, text_hash, command_id, message_id, run_id, delivery, status, created_at
+              )
+              VALUES (
+                ${task.id}, ${cleanRequestId}, ${textHash}, ${commandId}, ${messageId},
+                NULL, 'started', 'pending', ${reservedAt}
+              )
+            `;
+            return { kind: "pending" as const, insertedFresh: true };
+          }),
+        );
+        if (reservation.kind === "accepted") {
+          return {
+            taskId: task.id,
+            threadId: task.threadId,
+            runId: reservation.row.runId ?? null,
+            delivery: reservation.row.delivery as ContinueDeliveryKind,
+            replayed: true,
+          } satisfies ContinueTaskResult;
+        }
+
+        const dispatchRes = yield* orchestrator
           .dispatch({
             type: "message.dispatch",
             commandId,
@@ -1353,16 +1431,26 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             deliveryIntent: "auto",
             dispatchMode: { type: "queue_after_active" },
           })
-          .pipe(
-            Effect.mapError((cause) =>
-              isCommandIdConflictError(cause)
-                ? new ImError({
-                    message: "相同的 clientRequestId 携带了不同的继续内容。",
-                    code: "CONTINUE_HASH_CONFLICT",
-                  })
-                : imError(cause),
-            ),
-          );
+          .pipe(Effect.result);
+
+        if (dispatchRes._tag === "Failure") {
+          const isConflict = isCommandIdConflictError(dispatchRes.failure);
+          if (!isConflict && reservation.insertedFresh) {
+            yield* sql`
+              DELETE FROM xtwork_leader_task_continuations
+              WHERE task_id = ${task.id}
+                AND client_request_id = ${cleanRequestId}
+                AND status = 'pending'
+            `.pipe(Effect.ignore);
+          }
+          return yield* isConflict
+            ? new ImError({
+                message: "相同的 clientRequestId 携带了不同的继续内容。",
+                code: "CONTINUE_HASH_CONFLICT",
+              })
+            : imError(dispatchRes.failure);
+        }
+        const dispatched = dispatchRes.success;
 
         if (dispatched.replayed === true) {
           const replayedMsgs = yield* orchestrator
@@ -1471,13 +1559,17 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
           Effect.gen(function* () {
             yield* sql`
               INSERT INTO xtwork_leader_task_continuations (
-                task_id, client_request_id, text_hash, command_id, message_id, run_id, delivery, created_at
+                task_id, client_request_id, text_hash, command_id, message_id, run_id, delivery, status, created_at
               )
               VALUES (
                 ${task.id}, ${cleanRequestId}, ${textHash}, ${commandId}, ${messageId},
-                ${resolvedRunId}, ${finalDelivery}, ${now}
+                ${resolvedRunId}, ${finalDelivery}, 'accepted', ${now}
               )
-              ON CONFLICT(task_id, client_request_id) DO NOTHING
+              ON CONFLICT(task_id, client_request_id) DO UPDATE SET
+                run_id = excluded.run_id,
+                delivery = excluded.delivery,
+                status = 'accepted'
+              WHERE xtwork_leader_task_continuations.text_hash = excluded.text_hash
             `;
             if (dispatched.replayed === true) {
               return { updated: false, alreadySettled: false };
@@ -1507,6 +1599,14 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             }
             const projectionAdvanced = current.lastProjectedSeq > preDispatchSeq;
             if (projectionAdvanced || alreadySettled) {
+              if (current.launchCancelledAt !== null && !alreadySettled) {
+                yield* sql`
+                  UPDATE xtwork_leader_tasks
+                  SET launch_cancelled_at = NULL,
+                      updated_at = ${now}
+                  WHERE id = ${task.id}
+                `;
+              }
               return { updated: false, alreadySettled };
             }
             if (finalDelivery === "started") {
@@ -1518,6 +1618,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                 const updatedRows = yield* sql<{ readonly id: string }>`
                   UPDATE xtwork_leader_tasks
                   SET attempt_count = attempt_count + 1,
+                      launch_cancelled_at = NULL,
                       last_projected_seq = MAX(last_projected_seq, ${dispatchSeq}),
                       updated_at = ${now}
                   WHERE id = ${task.id}
@@ -1537,6 +1638,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                     run_id = ${resolvedRunId},
                     attempt_count = attempt_count + 1,
                     completed_at = NULL,
+                    launch_cancelled_at = NULL,
                     last_projected_seq = MAX(last_projected_seq, ${dispatchSeq}),
                     revision = revision + 1,
                     updated_at = ${now}
@@ -1547,13 +1649,18 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
               return { updated: updatedRows.length > 0, alreadySettled: false };
             }
             if (finalDelivery === "steered") {
-              if (current.waitingReason === "user_input" || current.status !== "in_progress") {
+              if (
+                current.waitingReason === "user_input" ||
+                current.status !== "in_progress" ||
+                current.launchCancelledAt !== null
+              ) {
                 const updatedRows = yield* sql<{ readonly id: string }>`
                   UPDATE xtwork_leader_tasks
                   SET status = 'in_progress',
                       outcome_kind = CASE WHEN waiting_reason = 'user_input' THEN NULL ELSE outcome_kind END,
                       waiting_reason = CASE WHEN waiting_reason = 'user_input' THEN NULL ELSE waiting_reason END,
                       run_id = COALESCE(${resolvedRunId}, run_id),
+                      launch_cancelled_at = NULL,
                       last_projected_seq = MAX(last_projected_seq, ${dispatchSeq}),
                       revision = revision + 1,
                       updated_at = ${now}
@@ -1563,6 +1670,14 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                 `;
                 return { updated: updatedRows.length > 0, alreadySettled: false };
               }
+            }
+            if (current.launchCancelledAt !== null) {
+              yield* sql`
+                UPDATE xtwork_leader_tasks
+                SET launch_cancelled_at = NULL,
+                    updated_at = ${now}
+                WHERE id = ${task.id}
+              `;
             }
             return { updated: false, alreadySettled: false };
           }),
@@ -1581,6 +1696,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                 threadId: workThreadId,
                 runId: RunId.make(resolvedRunId),
                 workspaceMode: task.workspaceMode,
+                userMessageId: messageId,
               })
               .pipe(Effect.ignore);
           }

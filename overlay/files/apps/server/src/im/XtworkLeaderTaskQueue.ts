@@ -194,6 +194,8 @@ export interface LeaderTaskRecord {
   readonly lastSyncedRunId: string | null;
   readonly lastProjectedSeq: number;
   readonly revision: number;
+  readonly launchMessageId: string | null;
+  readonly launchCancelledAt: number | null;
 }
 
 export interface LeaderTaskSummaryCounts {
@@ -239,6 +241,8 @@ export interface TaskRow {
   readonly lastSyncedRunId?: string | null;
   readonly lastProjectedSeq?: number | null;
   readonly revision?: number | null;
+  readonly launchMessageId?: string | null;
+  readonly launchCancelledAt?: number | null;
 }
 
 export const TASK_ROW_COLUMNS_SQL = `id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
@@ -254,7 +258,32 @@ export const TASK_ROW_COLUMNS_SQL = `id, leader_id AS "leaderId", todo_item_id A
   dispatch_hash AS "dispatchHash", workspace_mode AS "workspaceMode",
   outcome_kind AS "outcomeKind", waiting_reason AS "waitingReason",
   deliverables_json AS "deliverablesJson", last_synced_run_id AS "lastSyncedRunId",
-  last_projected_seq AS "lastProjectedSeq", revision`;
+  last_projected_seq AS "lastProjectedSeq", revision,
+  launch_message_id AS "launchMessageId", launch_cancelled_at AS "launchCancelledAt"`;
+
+export function isCancelledInitialLaunchRun(
+  task: {
+    readonly launchCancelledAt: number | null;
+    readonly launchMessageId: string | null;
+    readonly lastSyncedRunId: string | null;
+  },
+  run: {
+    readonly id: string;
+    readonly userMessageId?: string | null | undefined;
+  },
+): boolean {
+  if (task.launchCancelledAt === null) {
+    return false;
+  }
+  const runUserMessageId = run.userMessageId ?? null;
+  if (runUserMessageId !== null && runUserMessageId.startsWith("work-continue-msg:")) {
+    return false;
+  }
+  if (task.launchMessageId !== null && runUserMessageId !== null) {
+    return runUserMessageId === task.launchMessageId;
+  }
+  return task.lastSyncedRunId === null || task.lastSyncedRunId === run.id;
+}
 
 function parseTagsJson(raw: string): readonly string[] {
   try {
@@ -382,7 +411,9 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
           CHECK(json_valid(deliverables_json) AND json_type(deliverables_json)='array'),
         last_synced_run_id TEXT,
         last_projected_seq INTEGER NOT NULL DEFAULT 0 CHECK(last_projected_seq >= 0),
-        revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0)
+        revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
+        launch_message_id TEXT,
+        launch_cancelled_at INTEGER
       )`;
 
       const taskCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_leader_tasks)`;
@@ -431,6 +462,12 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       }
       if (!hasCol("revision")) {
         yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0)`;
+      }
+      if (!hasCol("launch_message_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN launch_message_id TEXT`;
+      }
+      if (!hasCol("launch_cancelled_at")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN launch_cancelled_at INTEGER`;
       }
 
       yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_tasks_leader_status
@@ -503,6 +540,11 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       lastSyncedRunId: row.lastSyncedRunId ?? null,
       lastProjectedSeq: Number(row.lastProjectedSeq ?? 0),
       revision: Number(row.revision ?? 0),
+      launchMessageId: row.launchMessageId ?? null,
+      launchCancelledAt:
+        row.launchCancelledAt === null || row.launchCancelledAt === undefined
+          ? null
+          : Number(row.launchCancelledAt),
     };
   };
 

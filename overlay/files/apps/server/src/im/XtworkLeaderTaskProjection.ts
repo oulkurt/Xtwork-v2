@@ -2,6 +2,7 @@ import {
   CommandId,
   MessageId,
   ProjectId,
+  RunId,
   ThreadId,
   type OrchestrationV2Notification,
   type OrchestrationV2Run,
@@ -26,6 +27,7 @@ import { ImError, hashArgs, imError } from "./XtworkImSecurity.ts";
 import type { LeaderStore } from "./XtworkLeaderStore.ts";
 import {
   TASK_ROW_COLUMNS_SQL,
+  isCancelledInitialLaunchRun,
   normalizeOutcomeKind,
   parseDeliverablesJson,
   type Deliverable,
@@ -43,6 +45,7 @@ export const DEFAULT_REPORT_BACKOFF_MS = 1_000;
 export const MAX_REPORT_BACKOFF_MS = 60_000;
 export const DEFAULT_REPORT_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_STREAM_RECONNECT_DELAY_MS = 1_000;
+export const DEFAULT_RECONCILE_POLL_INTERVAL_MS = 2_000;
 export const NO_PROJECT_TITLE = "无项目";
 const MAX_FALLBACK_SUMMARY_CHARS = 500;
 
@@ -69,6 +72,7 @@ export interface TaskReportRecord {
   readonly runId: string;
   readonly reportKind: ReportKind;
   readonly payloadJson: string;
+  readonly payloadVersion: number;
   readonly payload: TaskReportPayload | null;
   readonly attempts: number;
   readonly nextAttemptAt: number;
@@ -112,6 +116,7 @@ type ReportRow = {
   readonly runId: string;
   readonly reportKind: string;
   readonly payloadJson: string;
+  readonly payloadVersion?: number | null;
   readonly attempts: number;
   readonly nextAttemptAt: number;
   readonly createdAt: number;
@@ -216,8 +221,13 @@ export function deriveReportDispatchIds(
   taskId: string,
   runId: string,
   reportKind: ReportKind,
+  payloadVersion?: number,
 ): { readonly commandId: CommandId; readonly messageId: MessageId } {
-  const digest = hashArgs([taskId, runId, reportKind]).slice(0, 24);
+  const keyParts =
+    reportKind === "needs_user" && payloadVersion !== undefined && payloadVersion > 1
+      ? [taskId, runId, reportKind, payloadVersion]
+      : [taskId, runId, reportKind];
+  const digest = hashArgs(keyParts).slice(0, 24);
   return {
     commandId: CommandId.make(`xtwork-report-cmd:${digest}`),
     messageId: MessageId.make(`xtwork-report-msg:${digest}`),
@@ -288,6 +298,7 @@ function hydrateReportRow(row: ReportRow): TaskReportRecord {
     runId: row.runId,
     reportKind: normalizeOutcomeKind(row.reportKind) ?? "failed",
     payloadJson: row.payloadJson,
+    payloadVersion: Number(row.payloadVersion ?? 1),
     payload: parseReportPayload(row.payloadJson),
     attempts: Number(row.attempts ?? 0),
     nextAttemptAt: Number(row.nextAttemptAt),
@@ -556,27 +567,19 @@ function extractRunFailureReason(
   return null;
 }
 
-function isCompletedNonStreamingAssistantItem(
-  item: Extract<
-    OrchestrationV2ThreadProjection["turnItems"][number],
-    { readonly type: "assistant_message" }
-  >,
-): boolean {
-  return item.status === "completed" && item.streaming !== true;
-}
-
 function findAnchorAssistantMessageId(
   projection: OrchestrationV2ThreadProjection,
   originRunId: string,
-  isRunTerminal: boolean,
 ): string | null {
   const candidates = projection.turnItems
     .filter(
       (item): item is Extract<(typeof projection.turnItems)[number], { readonly type: "assistant_message" }> =>
         item.type === "assistant_message" &&
         item.runId === originRunId &&
-        item.status !== "cancelled" &&
-        item.status !== "failed" &&
+        item.status === "completed" &&
+        item.streaming !== true &&
+        item.phase !== "commentary" &&
+        item.phase !== "partial_answer" &&
         typeof item.messageId === "string" &&
         item.messageId.trim().length > 0 &&
         (item.text.trim().length > 0 ||
@@ -586,34 +589,23 @@ function findAnchorAssistantMessageId(
     .toSorted((a, b) => a.ordinal - b.ordinal);
 
   if (candidates.length === 0) return null;
-  const completedCandidates = candidates.filter(isCompletedNonStreamingAssistantItem);
-  const completedFinalAnswers = completedCandidates.filter((item) => item.phase === "final_answer");
-  if (completedFinalAnswers.length > 0) {
-    return completedFinalAnswers.at(-1)!.messageId;
+  const finalAnswers = candidates.filter((item) => item.phase === "final_answer");
+  if (finalAnswers.length > 0) {
+    return finalAnswers.at(-1)!.messageId;
   }
-  const completedNonDraft = completedCandidates.filter(
-    (item) => item.phase !== "commentary" && item.phase !== "partial_answer",
+  return candidates.at(-1)!.messageId;
+}
+
+function hasStreamingAssistantItemForRun(
+  projection: OrchestrationV2ThreadProjection,
+  originRunId: string,
+): boolean {
+  return projection.turnItems.some(
+    (item) =>
+      item.type === "assistant_message" &&
+      item.runId === originRunId &&
+      (item.streaming === true || item.status === "running"),
   );
-  if (completedNonDraft.length > 0) {
-    return completedNonDraft.at(-1)!.messageId;
-  }
-  if (isRunTerminal) {
-    const finalAnswers = candidates.filter((item) => item.phase === "final_answer");
-    if (finalAnswers.length > 0) {
-      return finalAnswers.at(-1)!.messageId;
-    }
-    const nonDraft = candidates.filter(
-      (item) => item.phase !== "commentary" && item.phase !== "partial_answer",
-    );
-    if (nonDraft.length > 0) {
-      return nonDraft.at(-1)!.messageId;
-    }
-    if (completedCandidates.length > 0) {
-      return completedCandidates.at(-1)!.messageId;
-    }
-    return candidates.at(-1)!.messageId;
-  }
-  return null;
 }
 
 export function computeReportState(
@@ -664,7 +656,12 @@ export interface TaskProjectionDeps {
     OrchestratorV2["Service"],
     "dispatch" | "streamDomainEvents"
   > &
-    Partial<Pick<OrchestratorV2["Service"], "getThreadShell" | "getThreadRecords">>;
+    Partial<
+      Pick<
+        OrchestratorV2["Service"],
+        "getThreadShell" | "getThreadRecords" | "streamStoredEventsFrom"
+      >
+    >;
   readonly projection?: Pick<ProjectionStoreV2["Service"], "getThreadSnapshot">;
   readonly managedProjects?: Pick<ManagedProjectFolders["Service"], "isScratchProject">;
   readonly projectService?: Pick<ProjectService["Service"], "getById">;
@@ -677,11 +674,17 @@ export interface TaskProjectionDeps {
     readonly threadId: string;
     readonly runId: string;
   }) => Effect.Effect<void>;
+  readonly onCancelledLaunchRunObserved?: (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly userMessageId?: string | null;
+  }) => Effect.Effect<void>;
   readonly now?: () => number;
   readonly reportBackoffBaseMs?: number;
   readonly reportBackoffMaxMs?: number;
   readonly reportPollIntervalMs?: number;
   readonly streamReconnectDelayMs?: number;
+  readonly reconcilePollIntervalMs?: number;
 }
 
 export interface InsertReportInTxnInput {
@@ -758,13 +761,15 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
   const sql = yield* SqlClient.SqlClient;
   const selectCols = sql.unsafe(TASK_ROW_COLUMNS_SQL);
   const selectReportCols = sql.unsafe(
-    'rowid, task_id AS "taskId", run_id AS "runId", report_kind AS "reportKind", payload_json AS "payloadJson", attempts, next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", last_error AS "lastError", delivered_at AS "deliveredAt", superseded_at AS "supersededAt"',
+    'rowid, task_id AS "taskId", run_id AS "runId", report_kind AS "reportKind", payload_json AS "payloadJson", payload_version AS "payloadVersion", attempts, next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", last_error AS "lastError", delivered_at AS "deliveredAt", superseded_at AS "supersededAt"',
   );
 
   const reportBackoffBaseMs = deps.reportBackoffBaseMs ?? DEFAULT_REPORT_BACKOFF_MS;
   const reportBackoffMaxMs = deps.reportBackoffMaxMs ?? MAX_REPORT_BACKOFF_MS;
   const reportPollIntervalMs = deps.reportPollIntervalMs ?? DEFAULT_REPORT_POLL_INTERVAL_MS;
   const streamReconnectDelayMs = deps.streamReconnectDelayMs ?? DEFAULT_STREAM_RECONNECT_DELAY_MS;
+  const reconcilePollIntervalMs =
+    deps.reconcilePollIntervalMs ?? DEFAULT_RECONCILE_POLL_INTERVAL_MS;
 
   const threadLocks = new Map<string, Semaphore.Semaphore>();
   const projectTitleCache = new Map<string, string>();
@@ -806,6 +811,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
               'completed','needs_user','failed','stopped'
             )),
             payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+            payload_version INTEGER NOT NULL DEFAULT 1,
             attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
             next_attempt_at INTEGER NOT NULL,
             created_at INTEGER NOT NULL,
@@ -815,6 +821,15 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             PRIMARY KEY(task_id, run_id, report_kind)
           )
         `;
+        const reportCols = yield* sql<{ readonly name: string }>`
+          PRAGMA table_info(xtwork_leader_task_reports)
+        `;
+        if (!reportCols.some((c) => c.name === "payload_version")) {
+          yield* sql`
+            ALTER TABLE xtwork_leader_task_reports
+            ADD COLUMN payload_version INTEGER NOT NULL DEFAULT 1
+          `;
+        }
         yield* sql`
           CREATE INDEX IF NOT EXISTS ix_leader_report_due
             ON xtwork_leader_task_reports(next_attempt_at, created_at)
@@ -960,7 +975,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
     const tasks = rows.map(deps.taskQueue.hydrateRow);
     const reportRows = yield* sql<ReportRow>`
       SELECT r.rowid, r.task_id AS "taskId", r.run_id AS "runId", r.report_kind AS "reportKind",
-        r.payload_json AS "payloadJson", r.attempts, r.next_attempt_at AS "nextAttemptAt",
+        r.payload_json AS "payloadJson", r.payload_version AS "payloadVersion", r.attempts, r.next_attempt_at AS "nextAttemptAt",
         r.created_at AS "createdAt", r.last_error AS "lastError",
         r.delivered_at AS "deliveredAt", r.superseded_at AS "supersededAt"
       FROM xtwork_leader_task_reports AS r
@@ -1081,19 +1096,26 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
     const payloadJson = stringifyJson(payload);
     const inserted = yield* sql<{ readonly taskId: string }>`
       INSERT INTO xtwork_leader_task_reports (
-        task_id, run_id, report_kind, payload_json, next_attempt_at, created_at
+        task_id, run_id, report_kind, payload_json, payload_version, next_attempt_at, created_at
       )
       VALUES (
-        ${input.task.id}, ${input.runId}, ${input.reportKind}, ${payloadJson}, ${now}, ${now}
+        ${input.task.id}, ${input.runId}, ${input.reportKind}, ${payloadJson}, 1, ${now}, ${now}
       )
       ON CONFLICT(task_id, run_id, report_kind) DO UPDATE SET
         payload_json = excluded.payload_json,
+        payload_version = xtwork_leader_task_reports.payload_version + 1,
         attempts = 0,
         next_attempt_at = excluded.next_attempt_at,
         last_error = NULL,
         superseded_at = NULL
       WHERE xtwork_leader_task_reports.delivered_at IS NULL
-        AND xtwork_leader_task_reports.superseded_at IS NOT NULL
+        AND (
+          xtwork_leader_task_reports.superseded_at IS NOT NULL
+          OR (
+            excluded.report_kind = 'needs_user'
+            AND xtwork_leader_task_reports.payload_json != excluded.payload_json
+          )
+        )
       RETURNING task_id AS "taskId"
     `.pipe(Effect.mapError(imError));
     return inserted.length > 0;
@@ -1134,8 +1156,8 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
       SELECT ${selectCols}
       FROM xtwork_leader_tasks
       WHERE origin_thread_id = ${originThreadId}
-        AND origin_message_id IS NULL
         AND origin_run_id IS NOT NULL
+        AND (origin_message_id IS NULL OR origin_message_id = origin_request_message_id)
       ORDER BY created_at ASC, id ASC
     `.pipe(Effect.mapError(imError));
     if (unanchoredRows.length === 0) return 0;
@@ -1176,18 +1198,17 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
         const originRun = projection.runs.find((run) => run.id === originRunId);
         const isRunTerminal =
           originRun !== undefined ? TERMINAL_RUN_STATUSES.has(originRun.status) : threadClosed;
-        const assistantMsgId = findAnchorAssistantMessageId(
-          projection,
-          originRunId,
-          isRunTerminal,
-        );
+        const assistantMsgId = findAnchorAssistantMessageId(projection, originRunId);
         if (assistantMsgId !== null) {
           migrations.push({
             originRunId,
             messageId: assistantMsgId,
             fallbackToRequest: false,
           });
-        } else if (isRunTerminal) {
+        } else if (
+          isRunTerminal &&
+          !hasStreamingAssistantItemForRun(projection, originRunId)
+        ) {
           migrations.push({
             originRunId,
             messageId: null,
@@ -1226,7 +1247,8 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
                     updated_at = ${now}
                 WHERE origin_thread_id = ${originThreadId}
                   AND origin_run_id = ${migration.originRunId}
-                  AND origin_message_id IS NULL
+                  AND (origin_message_id IS NULL OR origin_message_id = origin_request_message_id)
+                  AND (origin_message_id IS NULL OR origin_message_id != ${migration.messageId})
                 RETURNING id
               `;
               for (const r of rows) updatedIds.push(r.id);
@@ -1361,6 +1383,10 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
               reportInserted: false,
               todoSync: null as { readonly todoItemId: string; readonly summary: string | null } | null,
               terminalRunIds: [] as string[],
+              cancelledLaunchRunsToStop: [] as Array<{
+                readonly runId: string;
+                readonly userMessageId: string | null;
+              }>,
             };
           }
           const task = deps.taskQueue.hydrateRow(row);
@@ -1370,6 +1396,10 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
               reportInserted: false,
               todoSync: null,
               terminalRunIds: [],
+              cancelledLaunchRunsToStop: [] as Array<{
+                readonly runId: string;
+                readonly userMessageId: string | null;
+              }>,
             };
           }
 
@@ -1379,6 +1409,10 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             WHERE task_id = ${task.id}
           `;
           const existingReports = existingReportRows.map(hydrateReportRow);
+          const hasPreLaunchStopReport = existingReports.some(
+            (report) =>
+              report.runId === `launch/stop:${task.id}` && report.reportKind === "stopped",
+          );
           const committedTerminalByRunId = new Map<string, "completed" | "failed" | "stopped">();
           const hadCommittedCompletedBeforeTxn = new Set<string>();
           for (const report of existingReports) {
@@ -1459,6 +1493,10 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
           let reportInserted = false;
           let reportStateChanged = false;
           const terminalRunIds: string[] = [];
+          const cancelledLaunchRunsToStop: Array<{
+            readonly runId: string;
+            readonly userMessageId: string | null;
+          }> = [];
 
           const supersedeUndeliveredNeedsUser = (targetRunId: string) =>
             sql<{ readonly taskId: string }>`
@@ -1486,6 +1524,29 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
               continue;
             }
             terminalRunIds.push(run.id);
+            if (isCancelledInitialLaunchRun(task, run)) {
+              yield* supersedeUndeliveredNeedsUser(run.id);
+              if (hasPreLaunchStopReport) {
+                committedTerminalByRunId.set(run.id, "stopped");
+                continue;
+              }
+              if (!committedTerminalByRunId.has(run.id)) {
+                const inserted = yield* insertReportInTxn({
+                  task: { ...task, projectId: projectedProjectId },
+                  runId: run.id,
+                  reportKind: "stopped",
+                  projectTitle,
+                  now,
+                  blockedReasonOverride: null,
+                });
+                committedTerminalByRunId.set(run.id, "stopped");
+                if (inserted) {
+                  reportInserted = true;
+                  reportStateChanged = true;
+                }
+              }
+              continue;
+            }
             const existingTerminal = committedTerminalByRunId.get(run.id) ?? null;
             if (existingTerminal !== null) {
               yield* supersedeUndeliveredNeedsUser(run.id);
@@ -1635,6 +1696,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
           let nextRunId: string | null = task.runId;
           let nextLastSyncedRunId: string | null = task.lastSyncedRunId;
           let nextCompletedAt: number | null = task.completedAt;
+          let nextLaunchCancelledAt: number | null = task.launchCancelledAt;
           let shouldTriggerTodoSync = false;
 
           const snapshotMissingCurrentRun =
@@ -1648,186 +1710,210 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             const isNewRun =
               displayRun.id !== task.runId && displayRun.id !== task.lastSyncedRunId;
             const hasActiveTurn = runHasRunningProviderTurn(projection, displayRun);
+            const isCancelledInitialDisplay = isCancelledInitialLaunchRun(task, displayRun);
 
-            nextResultSummary = meta.resultSummary;
-            nextBlockedReason = meta.blockedReason;
-            nextDeliverables = meta.deliverables;
-            if (isNewRun) {
-              nextOutcomeKind = null;
-              nextCompletedAt = null;
-            }
-
-            if (EXECUTING_RUN_STATUSES.has(displayRun.status)) {
-              nextRunId = displayRun.id;
-              nextStatus = "in_progress";
-              nextCompletedAt = null;
-              const isStopping =
-                lease?.state === "stopping" ||
-                (lease !== undefined && lease.stopReason !== null) ||
-                (task.runId === displayRun.id && task.waitingReason === "stopping");
-              if (isStopping) {
-                yield* supersedeUndeliveredNeedsUser(displayRun.id);
-                nextWaitingReason = "stopping";
-                nextOutcomeKind = null;
-              } else if (lease?.state === "waiting") {
-                yield* supersedeUndeliveredNeedsUser(displayRun.id);
-                nextWaitingReason =
-                  task.waitingReason !== null && LEASE_WAITING_REASONS.has(task.waitingReason)
-                    ? task.waitingReason
-                    : "preparing";
-                if (!nextBlockedReason) {
-                  nextOutcomeKind = null;
-                }
-              } else {
-                const openReq = classifyOpenRuntimeRequestsForRun(projection, displayRun);
-                if (openReq === "approval") {
-                  nextWaitingReason = "approval";
-                  nextOutcomeKind = "needs_user";
-                  const inserted = yield* insertReportInTxn({
-                    task: {
-                      ...task,
-                      projectId: projectedProjectId,
-                      resultSummary: nextResultSummary,
-                      blockedReason: nextBlockedReason,
-                      deliverables: nextDeliverables,
-                    },
-                    runId: displayRun.id,
-                    reportKind: "needs_user",
-                    projectTitle,
-                    now,
-                    blockedReasonOverride: nextBlockedReason ?? "工作线程正在等待系统审批确认。",
-                  });
-                  if (inserted) {
-                    reportInserted = true;
-                    reportStateChanged = true;
-                  }
-                } else if (openReq === "user_input") {
-                  nextWaitingReason = "user_input";
-                  nextOutcomeKind = "needs_user";
-                  const inserted = yield* insertReportInTxn({
-                    task: {
-                      ...task,
-                      projectId: projectedProjectId,
-                      resultSummary: nextResultSummary,
-                      blockedReason: nextBlockedReason,
-                      deliverables: nextDeliverables,
-                    },
-                    runId: displayRun.id,
-                    reportKind: "needs_user",
-                    projectTitle,
-                    now,
-                    blockedReasonOverride: nextBlockedReason ?? "工作线程正在等待用户回答。",
-                  });
-                  if (inserted) {
-                    reportInserted = true;
-                    reportStateChanged = true;
-                  }
-                } else {
-                  yield* supersedeUndeliveredNeedsUser(displayRun.id);
-                  nextWaitingReason = null;
-                  const hasExplicitBotNeedsUser =
-                    meta.outcomeKind === "needs_user" &&
-                    Boolean(meta.blockedReason && meta.blockedReason.trim().length > 0);
-                  if (hasExplicitBotNeedsUser) {
-                    nextOutcomeKind = "needs_user";
-                  } else {
-                    nextOutcomeKind = meta.outcomeKind === "completed" ? "completed" : null;
-                  }
-                }
+            if (isCancelledInitialDisplay) {
+              nextStatus = "cancelled";
+              nextOutcomeKind = "stopped";
+              nextWaitingReason = null;
+              nextRunId = null;
+              nextCompletedAt = task.completedAt ?? now;
+              if (
+                EXECUTING_RUN_STATUSES.has(displayRun.status) ||
+                displayRun.status === "queued" ||
+                hasActiveTurn
+              ) {
+                cancelledLaunchRunsToStop.push({
+                  runId: displayRun.id,
+                  userMessageId: displayRun.userMessageId ?? null,
+                });
+              } else if (TERMINAL_RUN_STATUSES.has(displayRun.status)) {
+                nextLastSyncedRunId = displayRun.id;
               }
-            } else if (displayRun.status === "queued") {
-              nextRunId = displayRun.id;
-              nextStatus = "queued";
-              nextOutcomeKind = null;
-              nextWaitingReason =
-                lease?.state === "waiting" &&
-                task.waitingReason !== null &&
-                LEASE_WAITING_REASONS.has(task.waitingReason)
-                  ? task.waitingReason
-                  : null;
-              nextCompletedAt = null;
-            } else if (TERMINAL_RUN_STATUSES.has(displayRun.status)) {
-              if (hasActiveTurn) {
+            } else {
+              if (task.launchCancelledAt !== null) {
+                nextLaunchCancelledAt = null;
+              }
+              nextResultSummary = meta.resultSummary;
+              nextBlockedReason = meta.blockedReason;
+              nextDeliverables = meta.deliverables;
+              if (isNewRun) {
+                nextOutcomeKind = null;
+                nextCompletedAt = null;
+              }
+
+              if (EXECUTING_RUN_STATUSES.has(displayRun.status)) {
                 nextRunId = displayRun.id;
                 nextStatus = "in_progress";
-                nextWaitingReason = "stopping";
-                nextOutcomeKind = null;
-              } else {
-                const committedTerminal = committedTerminalByRunId.get(displayRun.id) ?? null;
-                nextRunId = null;
-                nextLastSyncedRunId = displayRun.id;
-                if (committedTerminal === "failed") {
-                  nextStatus = "blocked";
-                  nextOutcomeKind = "failed";
-                  nextWaitingReason = null;
-                  nextBlockedReason =
-                    (task.lastSyncedRunId === displayRun.id && task.blockedReason
-                      ? task.blockedReason
-                      : null) ??
-                    meta.blockedReason ??
-                    extractRunFailureReason(projection, displayRun.id) ??
-                    (lease?.stopReason === "timeout" || displayRun.status !== "failed"
-                      ? "任务执行超时，已停止。"
-                      : "工作线程执行失败。");
-                  nextCompletedAt = null;
-                } else if (committedTerminal === "stopped") {
-                  nextStatus = "cancelled";
-                  nextOutcomeKind = "stopped";
-                  nextWaitingReason = null;
-                  nextCompletedAt =
-                    task.status === "cancelled" && task.lastSyncedRunId === displayRun.id
-                      ? (task.completedAt ?? now)
-                      : now;
-                } else if (committedTerminal === "completed" || displayRun.status === "completed") {
-                  const explicitNeedsUser =
-                    committedTerminal === null &&
-                    meta.outcomeKind === "needs_user" &&
-                    Boolean(meta.blockedReason && meta.blockedReason.trim().length > 0);
-                  if (explicitNeedsUser) {
-                    nextStatus = "blocked";
+                nextCompletedAt = null;
+                const isStopping =
+                  lease?.state === "stopping" ||
+                  (lease !== undefined && lease.stopReason !== null) ||
+                  (task.runId === displayRun.id && task.waitingReason === "stopping");
+                if (isStopping) {
+                  yield* supersedeUndeliveredNeedsUser(displayRun.id);
+                  nextWaitingReason = "stopping";
+                  nextOutcomeKind = null;
+                } else if (lease?.state === "waiting") {
+                  yield* supersedeUndeliveredNeedsUser(displayRun.id);
+                  nextWaitingReason =
+                    task.waitingReason !== null && LEASE_WAITING_REASONS.has(task.waitingReason)
+                      ? task.waitingReason
+                      : "preparing";
+                  if (!nextBlockedReason) {
+                    nextOutcomeKind = null;
+                  }
+                } else {
+                  const openReq = classifyOpenRuntimeRequestsForRun(projection, displayRun);
+                  if (openReq === "approval") {
+                    nextWaitingReason = "approval";
                     nextOutcomeKind = "needs_user";
+                    const inserted = yield* insertReportInTxn({
+                      task: {
+                        ...task,
+                        projectId: projectedProjectId,
+                        resultSummary: nextResultSummary,
+                        blockedReason: nextBlockedReason,
+                        deliverables: nextDeliverables,
+                      },
+                      runId: displayRun.id,
+                      reportKind: "needs_user",
+                      projectTitle,
+                      now,
+                      blockedReasonOverride: nextBlockedReason ?? "工作线程正在等待系统审批确认。",
+                    });
+                    if (inserted) {
+                      reportInserted = true;
+                      reportStateChanged = true;
+                    }
+                  } else if (openReq === "user_input") {
                     nextWaitingReason = "user_input";
-                    nextCompletedAt = null;
+                    nextOutcomeKind = "needs_user";
+                    const inserted = yield* insertReportInTxn({
+                      task: {
+                        ...task,
+                        projectId: projectedProjectId,
+                        resultSummary: nextResultSummary,
+                        blockedReason: nextBlockedReason,
+                        deliverables: nextDeliverables,
+                      },
+                      runId: displayRun.id,
+                      reportKind: "needs_user",
+                      projectTitle,
+                      now,
+                      blockedReasonOverride: nextBlockedReason ?? "工作线程正在等待用户回答。",
+                    });
+                    if (inserted) {
+                      reportInserted = true;
+                      reportStateChanged = true;
+                    }
                   } else {
                     yield* supersedeUndeliveredNeedsUser(displayRun.id);
-                    const fallbackSummary = extractFinalAssistantSummary(projection, displayRun.id);
-                    nextStatus = "done";
-                    nextOutcomeKind = "completed";
                     nextWaitingReason = null;
-                    nextBlockedReason = null;
-                    nextResultSummary = meta.resultSummary ?? fallbackSummary;
-                    nextCompletedAt =
-                      task.status === "done" && task.lastSyncedRunId === displayRun.id
-                        ? (task.completedAt ?? now)
-                        : now;
-                    if (
-                      task.todoItemId !== null &&
-                      !hadCommittedCompletedBeforeTxn.has(displayRun.id) &&
-                      (task.status !== "done" ||
-                        task.outcomeKind !== "completed" ||
-                        task.lastSyncedRunId !== displayRun.id)
-                    ) {
-                      shouldTriggerTodoSync = true;
+                    const hasExplicitBotNeedsUser =
+                      meta.outcomeKind === "needs_user" &&
+                      Boolean(meta.blockedReason && meta.blockedReason.trim().length > 0);
+                    if (hasExplicitBotNeedsUser) {
+                      nextOutcomeKind = "needs_user";
+                    } else {
+                      nextOutcomeKind = meta.outcomeKind === "completed" ? "completed" : null;
                     }
                   }
-                } else if (displayRun.status === "failed") {
-                  const failureReason =
-                    meta.blockedReason ??
-                    extractRunFailureReason(projection, displayRun.id) ??
-                    "工作线程执行失败。";
-                  nextStatus = "blocked";
-                  nextOutcomeKind = "failed";
-                  nextWaitingReason = null;
-                  nextBlockedReason = failureReason;
-                  nextCompletedAt = null;
+                }
+              } else if (displayRun.status === "queued") {
+                nextRunId = displayRun.id;
+                nextStatus = "queued";
+                nextOutcomeKind = null;
+                nextWaitingReason =
+                  lease?.state === "waiting" &&
+                  task.waitingReason !== null &&
+                  LEASE_WAITING_REASONS.has(task.waitingReason)
+                    ? task.waitingReason
+                    : null;
+                nextCompletedAt = null;
+              } else if (TERMINAL_RUN_STATUSES.has(displayRun.status)) {
+                if (hasActiveTurn) {
+                  nextRunId = displayRun.id;
+                  nextStatus = "in_progress";
+                  nextWaitingReason = "stopping";
+                  nextOutcomeKind = null;
                 } else {
-                  nextStatus = "cancelled";
-                  nextOutcomeKind = "stopped";
-                  nextWaitingReason = null;
-                  nextCompletedAt =
-                    task.status === "cancelled" && task.lastSyncedRunId === displayRun.id
-                      ? (task.completedAt ?? now)
-                      : now;
+                  const committedTerminal = committedTerminalByRunId.get(displayRun.id) ?? null;
+                  nextRunId = null;
+                  nextLastSyncedRunId = displayRun.id;
+                  if (committedTerminal === "failed") {
+                    nextStatus = "blocked";
+                    nextOutcomeKind = "failed";
+                    nextWaitingReason = null;
+                    nextBlockedReason =
+                      (task.lastSyncedRunId === displayRun.id && task.blockedReason
+                        ? task.blockedReason
+                        : null) ??
+                      meta.blockedReason ??
+                      extractRunFailureReason(projection, displayRun.id) ??
+                      (lease?.stopReason === "timeout" || displayRun.status !== "failed"
+                        ? "任务执行超时，已停止。"
+                        : "工作线程执行失败。");
+                    nextCompletedAt = null;
+                  } else if (committedTerminal === "stopped") {
+                    nextStatus = "cancelled";
+                    nextOutcomeKind = "stopped";
+                    nextWaitingReason = null;
+                    nextCompletedAt =
+                      task.status === "cancelled" && task.lastSyncedRunId === displayRun.id
+                        ? (task.completedAt ?? now)
+                        : now;
+                  } else if (committedTerminal === "completed" || displayRun.status === "completed") {
+                    const explicitNeedsUser =
+                      committedTerminal === null &&
+                      meta.outcomeKind === "needs_user" &&
+                      Boolean(meta.blockedReason && meta.blockedReason.trim().length > 0);
+                    if (explicitNeedsUser) {
+                      nextStatus = "blocked";
+                      nextOutcomeKind = "needs_user";
+                      nextWaitingReason = "user_input";
+                      nextCompletedAt = null;
+                    } else {
+                      yield* supersedeUndeliveredNeedsUser(displayRun.id);
+                      const fallbackSummary = extractFinalAssistantSummary(projection, displayRun.id);
+                      nextStatus = "done";
+                      nextOutcomeKind = "completed";
+                      nextWaitingReason = null;
+                      nextBlockedReason = null;
+                      nextResultSummary = meta.resultSummary ?? fallbackSummary;
+                      nextCompletedAt =
+                        task.status === "done" && task.lastSyncedRunId === displayRun.id
+                          ? (task.completedAt ?? now)
+                          : now;
+                      if (
+                        task.todoItemId !== null &&
+                        !hadCommittedCompletedBeforeTxn.has(displayRun.id) &&
+                        (task.status !== "done" ||
+                          task.outcomeKind !== "completed" ||
+                          task.lastSyncedRunId !== displayRun.id)
+                      ) {
+                        shouldTriggerTodoSync = true;
+                      }
+                    }
+                  } else if (displayRun.status === "failed") {
+                    const failureReason =
+                      meta.blockedReason ??
+                      extractRunFailureReason(projection, displayRun.id) ??
+                      "工作线程执行失败。";
+                    nextStatus = "blocked";
+                    nextOutcomeKind = "failed";
+                    nextWaitingReason = null;
+                    nextBlockedReason = failureReason;
+                    nextCompletedAt = null;
+                  } else {
+                    nextStatus = "cancelled";
+                    nextOutcomeKind = "stopped";
+                    nextWaitingReason = null;
+                    nextCompletedAt =
+                      task.status === "cancelled" && task.lastSyncedRunId === displayRun.id
+                        ? (task.completedAt ?? now)
+                        : now;
+                  }
                 }
               }
             }
@@ -1882,7 +1968,8 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             nextBlockedReason !== task.blockedReason ||
             nextDeliverablesJson !== prevDeliverablesJson ||
             nextRunId !== task.runId ||
-            nextLastSyncedRunId !== task.lastSyncedRunId;
+            nextLastSyncedRunId !== task.lastSyncedRunId ||
+            nextLaunchCancelledAt !== task.launchCancelledAt;
 
           const nextProjectedSeq = Math.max(task.lastProjectedSeq, snapshotSequence);
 
@@ -1900,6 +1987,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
                   last_synced_run_id = ${nextLastSyncedRunId},
                   last_projected_seq = ${nextProjectedSeq},
                   completed_at = ${nextCompletedAt},
+                  launch_cancelled_at = ${nextLaunchCancelledAt},
                   revision = revision + 1,
                   updated_at = ${now}
               WHERE id = ${task.id}
@@ -1920,6 +2008,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
                 ? { todoItemId: task.todoItemId, summary: nextResultSummary }
                 : null,
             terminalRunIds,
+            cancelledLaunchRunsToStop,
           };
         }),
       )
@@ -1933,6 +2022,30 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
           summary: txnOutcome.todoSync.summary,
         })
         .pipe(Effect.ignore);
+    }
+
+    if (txnOutcome.cancelledLaunchRunsToStop.length > 0) {
+      for (const item of txnOutcome.cancelledLaunchRunsToStop) {
+        if (deps.onCancelledLaunchRunObserved) {
+          yield* deps
+            .onCancelledLaunchRunObserved({
+              threadId,
+              runId: item.runId,
+              userMessageId: item.userMessageId,
+            })
+            .pipe(Effect.ignore);
+        } else if (deps.orchestrator) {
+          yield* deps.orchestrator
+            .dispatch({
+              type: "run.interrupt",
+              commandId: CommandId.make(`xtwork-stop:user:${threadId}:${item.runId}`),
+              threadId: ThreadId.make(threadId),
+              runId: RunId.make(item.runId),
+              reason: "Stopped by user.",
+            })
+            .pipe(Effect.ignore);
+        }
+      }
     }
 
     if (deps.onRunTerminalObserved && txnOutcome.terminalRunIds.length > 0) {
@@ -2034,13 +2147,6 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
     }
   });
 
-  const enableEventDrain = Effect.fnUntraced(function* () {
-    if (!startupDrainHeld) return;
-    startupDrainHeld = false;
-    drainHoldCount = Math.max(0, drainHoldCount - 1);
-    yield* flushHeldEvents();
-  });
-
   const reconcileAllBoundThreads = Effect.fnUntraced(function* (options?: {
     readonly strict?: boolean;
   }) {
@@ -2062,8 +2168,8 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
       SELECT DISTINCT origin_thread_id AS "originThreadId"
       FROM xtwork_leader_tasks
       WHERE origin_thread_id IS NOT NULL
-        AND origin_message_id IS NULL
         AND origin_run_id IS NOT NULL
+        AND (origin_message_id IS NULL OR origin_message_id = origin_request_message_id)
     `.pipe(Effect.mapError(imError));
 
     const threadIds = new Set<string>();
@@ -2101,6 +2207,8 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
               AND report_kind = ${report.reportKind}
               AND delivered_at IS NULL
               AND superseded_at IS NULL
+              AND payload_version = ${report.payloadVersion}
+              AND payload_json = ${report.payloadJson}
             RETURNING task_id AS "taskId"
           `;
           if (updated.length > 0) {
@@ -2134,6 +2242,8 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
         AND report_kind = ${report.reportKind}
         AND delivered_at IS NULL
         AND superseded_at IS NULL
+        AND payload_version = ${report.payloadVersion}
+        AND payload_json = ${report.payloadJson}
     `.pipe(Effect.mapError(imError));
   });
 
@@ -2169,6 +2279,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
         `.pipe(Effect.mapError(imError));
 
         let deliveredCount = 0;
+        let needsRedrain = false;
         const mutatedTaskIds = new Set<string>();
 
         for (const rawRow of dueRows) {
@@ -2250,31 +2361,32 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             }
           }
 
-          const payload =
-            report.payload ??
-            buildReportPayload({
-              task,
-              runId: report.runId,
-              reportKind: report.reportKind,
-              projectTitle: yield* resolveProjectTitle(task.projectId),
-            });
-          const { commandId, messageId } = deriveReportDispatchIds(
-            report.taskId,
-            report.runId,
-            report.reportKind,
-          );
-          const text = formatWorkThreadReportText(payload, report.reportKind);
-          const notification: OrchestrationV2Notification = {
-            source: { kind: "system" },
-            outcome: mapReportKindToNotificationOutcome(report.reportKind),
-            summary: formatNotificationSummary(payload, report.reportKind),
-            detail: text,
-          };
-
           const preDispatchFresh = yield* reloadPendingReportRow(report);
           if (!preDispatchFresh) {
             continue;
           }
+          const freshReport = hydrateReportRow(preDispatchFresh);
+          const payload =
+            freshReport.payload ??
+            buildReportPayload({
+              task,
+              runId: freshReport.runId,
+              reportKind: freshReport.reportKind,
+              projectTitle: yield* resolveProjectTitle(task.projectId),
+            });
+          const { commandId, messageId } = deriveReportDispatchIds(
+            freshReport.taskId,
+            freshReport.runId,
+            freshReport.reportKind,
+            freshReport.payloadVersion,
+          );
+          const text = formatWorkThreadReportText(payload, freshReport.reportKind);
+          const notification: OrchestrationV2Notification = {
+            source: { kind: "system" },
+            outcome: mapReportKindToNotificationOutcome(freshReport.reportKind),
+            summary: formatNotificationSummary(payload, freshReport.reportKind),
+            detail: text,
+          };
 
           const dispatched = yield* orchestrator
             .dispatch({
@@ -2293,51 +2405,65 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
 
           const finishedAt = yield* nowMs();
           if (dispatched._tag === "Success") {
-            yield* sql
+            const acked = yield* sql
               .withTransaction(
                 Effect.gen(function* () {
                   const updated = yield* sql<{ readonly taskId: string }>`
                     UPDATE xtwork_leader_task_reports
                     SET delivered_at = ${finishedAt},
                         last_error = NULL
-                    WHERE task_id = ${report.taskId}
-                      AND run_id = ${report.runId}
-                      AND report_kind = ${report.reportKind}
+                    WHERE task_id = ${freshReport.taskId}
+                      AND run_id = ${freshReport.runId}
+                      AND report_kind = ${freshReport.reportKind}
                       AND delivered_at IS NULL
                       AND superseded_at IS NULL
+                      AND payload_version = ${freshReport.payloadVersion}
+                      AND payload_json = ${freshReport.payloadJson}
                     RETURNING task_id AS "taskId"
                   `;
                   if (updated.length > 0) {
                     yield* sql`
                       UPDATE xtwork_leader_tasks
                       SET revision = revision + 1
-                      WHERE id = ${report.taskId}
+                      WHERE id = ${freshReport.taskId}
                     `;
+                    return true;
                   }
+                  return false;
                 }),
               )
               .pipe(Effect.mapError(imError));
-            deliveredCount += 1;
-            mutatedTaskIds.add(report.taskId);
+            if (acked) {
+              deliveredCount += 1;
+              mutatedTaskIds.add(freshReport.taskId);
+            } else {
+              const replacement = yield* reloadPendingReportRow(freshReport);
+              if (replacement) {
+                needsRedrain = true;
+              }
+            }
             continue;
           }
 
           const errMsg = errorMessageText(dispatched.failure);
           if (isPermanentReportDispatchError(dispatched.failure)) {
-            yield* markReportPermanentlyFailed(report, errMsg);
-            mutatedTaskIds.add(report.taskId);
+            yield* markReportPermanentlyFailed(freshReport, errMsg);
+            mutatedTaskIds.add(freshReport.taskId);
           } else {
-            yield* scheduleReportTransientRetry(report, errMsg, finishedAt);
-            mutatedTaskIds.add(report.taskId);
+            yield* scheduleReportTransientRetry(freshReport, errMsg, finishedAt);
+            mutatedTaskIds.add(freshReport.taskId);
           }
         }
 
-        return { deliveredCount, mutatedTaskIds: [...mutatedTaskIds] };
+        return { deliveredCount, mutatedTaskIds: [...mutatedTaskIds], needsRedrain };
       }),
     );
 
     if (outcome.mutatedTaskIds.length > 0) {
       yield* notifyTasksChanged(outcome.mutatedTaskIds, { wakeReports: false });
+    }
+    if (outcome.needsRedrain) {
+      yield* wakeReportConsumer();
     }
     return outcome.deliveredCount;
   });
@@ -2350,10 +2476,59 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
       SELECT 1 AS matched
       FROM xtwork_leader_tasks
       WHERE (thread_id = ${threadId} AND origin_thread_id IS NOT NULL)
-         OR (origin_thread_id = ${threadId} AND origin_message_id IS NULL)
+         OR (
+           origin_thread_id = ${threadId}
+           AND (origin_message_id IS NULL OR origin_message_id = origin_request_message_id)
+         )
       LIMIT 1
     `.pipe(Effect.orElseSucceed(() => [] as const));
     return hit !== undefined;
+  });
+
+  const readLatestOrchestrationEventSequence = Effect.fnUntraced(function* () {
+    if (!(yield* tableExists("orchestration_events"))) return 0;
+    const rows = yield* sql<{ readonly maxSeq: number | null }>`
+      SELECT COALESCE(MAX(sequence), 0) AS "maxSeq"
+      FROM orchestration_events
+    `.pipe(Effect.orElseSucceed(() => [] as const));
+    return Number(rows[0]?.maxSeq ?? 0);
+  });
+
+  const spawnCatchUpReconcile = Effect.fnUntraced(function* () {
+    const delays = [50, 150, 400];
+    const fiber = yield* Effect.forkDetach(
+      Effect.gen(function* () {
+        for (const ms of delays) {
+          yield* Effect.sleep(Duration.millis(ms));
+          if (!subscriptionStarted) return;
+          if (drainHoldCount === 0) {
+            yield* reconcileAllBoundThreads().pipe(Effect.ignore);
+          }
+        }
+      }),
+    );
+    activeSyncFibers.add(fiber);
+    yield* Effect.forkDetach(
+      Fiber.await(fiber).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            activeSyncFibers.delete(fiber);
+          }),
+        ),
+        Effect.ignore,
+      ),
+    );
+    return fiber;
+  });
+
+  const enableEventDrain = Effect.fnUntraced(function* () {
+    if (!startupDrainHeld) return;
+    startupDrainHeld = false;
+    drainHoldCount = Math.max(0, drainHoldCount - 1);
+    yield* flushHeldEvents();
+    if (subscriptionStarted) {
+      yield* spawnCatchUpReconcile();
+    }
   });
 
   const startEventSubscription = Effect.fnUntraced(function* (options?: {
@@ -2367,6 +2542,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
     }
     const orchestrator = deps.orchestrator;
     let connectCount = 0;
+    let lastObservedGlobalSeq: number | undefined;
     const streamFiber = yield* Effect.forkDetach(
       Effect.gen(function* () {
         connectCount += 1;
@@ -2376,23 +2552,48 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
           drainHoldCount += 1;
           heldForReconnect = true;
         }
-        const consumerFiber = yield* Effect.forkDetach(
-          orchestrator.streamDomainEvents.pipe(
-            Stream.runForEach((event) =>
-              Effect.gen(function* () {
-                if (!PROJECTED_EVENT_TYPES.has(event.type)) return;
-                const relevant = yield* isRelevantThread(event.threadId);
-                if (!relevant) return;
-                yield* scheduleCoalescedSync(event.threadId, {
-                  deletedHint: event.type === "thread.deleted",
-                });
-              }),
+        const handleStreamEvent = Effect.fnUntraced(function* (event: {
+          readonly type: string;
+          readonly threadId: string;
+        }) {
+          if (!PROJECTED_EVENT_TYPES.has(event.type)) return;
+          const relevant = yield* isRelevantThread(event.threadId);
+          if (!relevant) return;
+          yield* scheduleCoalescedSync(event.threadId, {
+            deletedHint: event.type === "thread.deleted",
+          });
+        });
+        let consumerFiber: Fiber.Fiber<unknown, unknown>;
+        if (orchestrator.streamStoredEventsFrom) {
+          if (lastObservedGlobalSeq === undefined) {
+            lastObservedGlobalSeq = yield* readLatestOrchestrationEventSequence();
+          }
+          const startAfterSeq = lastObservedGlobalSeq;
+          consumerFiber = yield* Effect.forkDetach(
+            orchestrator.streamStoredEventsFrom({ afterSequence: startAfterSeq }).pipe(
+              Stream.runForEach((stored) =>
+                Effect.gen(function* () {
+                  if (stored.sequence > (lastObservedGlobalSeq ?? 0)) {
+                    lastObservedGlobalSeq = stored.sequence;
+                  }
+                  yield* handleStreamEvent(stored.event);
+                }),
+              ),
+              Effect.ignore,
             ),
-            Effect.ignore,
-          ),
-          { startImmediately: true },
-        );
+            { startImmediately: true },
+          );
+        } else {
+          consumerFiber = yield* Effect.forkDetach(
+            orchestrator.streamDomainEvents.pipe(
+              Stream.runForEach((event) => handleStreamEvent(event)),
+              Effect.ignore,
+            ),
+            { startImmediately: true },
+          );
+        }
         activeSyncFibers.add(consumerFiber);
+        let catchUpFiber: Fiber.Fiber<unknown, unknown> | undefined;
         yield* Effect.gen(function* () {
           yield* Effect.yieldNow;
           if (isReconnect) {
@@ -2400,6 +2601,9 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             drainHoldCount = Math.max(0, drainHoldCount - 1);
             heldForReconnect = false;
             yield* flushHeldEvents();
+            catchUpFiber = yield* spawnCatchUpReconcile();
+          } else if (!startupDrainHeld) {
+            catchUpFiber = yield* spawnCatchUpReconcile();
           }
           yield* Fiber.await(consumerFiber).pipe(Effect.ignore);
         }).pipe(
@@ -2409,6 +2613,10 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
                 drainHoldCount = Math.max(0, drainHoldCount - 1);
                 heldForReconnect = false;
                 yield* flushHeldEvents();
+              }
+              if (catchUpFiber !== undefined) {
+                activeSyncFibers.delete(catchUpFiber);
+                yield* Fiber.interrupt(catchUpFiber).pipe(Effect.ignore);
               }
               activeSyncFibers.delete(consumerFiber);
               yield* Fiber.interrupt(consumerFiber).pipe(Effect.ignore);
@@ -2420,7 +2628,18 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
       ),
       { startImmediately: true },
     );
-    backgroundFibers.push(streamFiber);
+    const periodicReconcileFiber = yield* Effect.forkDetach(
+      Effect.sleep(Duration.millis(reconcilePollIntervalMs)).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            if (!subscriptionStarted || drainHoldCount > 0) return;
+            yield* reconcileAllBoundThreads().pipe(Effect.ignore);
+          }),
+        ),
+        Effect.forever,
+      ),
+    );
+    backgroundFibers.push(streamFiber, periodicReconcileFiber);
     yield* Effect.yieldNow;
   });
 

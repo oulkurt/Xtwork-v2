@@ -2531,4 +2531,890 @@ describe("Chief Navigator V1 Slice 4: Event Projection, Two-Phase Anchoring & Tr
       ),
     );
   });
+
+  it("never flips completed task back to in_progress/stopping when user stop or timeout arrives inside onTodoSync before lease release", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-r2-3",
+            name: "小瞳总主管",
+          });
+          yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: "thr-chief-r2-3" });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+          const snapshots = new Map<
+            string,
+            { readonly snapshotSequence: number; readonly projection: OrchestrationV2ThreadProjection }
+          >();
+          const inspectStates = new Map<
+            string,
+            { readonly runTerminal: boolean; readonly hasRunningProviderTurn: boolean }
+          >();
+          const todoSynced: string[] = [];
+          let schedulerRef: Effect.Success<ReturnType<typeof makeCheckoutScheduler>> | undefined;
+
+          const fakeOrch = {
+            getThreadShell: (tid: ThreadId) =>
+              Effect.succeed({
+                id: tid,
+                projectId: ProjectId.make("proj-r2-3"),
+                title: tid,
+                worktreePath: null,
+                deletedAt: null,
+                archivedAt: null,
+              }),
+            getThreadRecords: () =>
+              Effect.succeed({ runs: [], messages: [], attempts: [], providerTurns: [], runtimeRequests: [] }),
+            dispatch: (cmd: OrchestrationV2Command) =>
+              Effect.sync(() => {
+                if (cmd.type === "message.dispatch") {
+                  return {
+                    sequence: 99,
+                    storedEvents: [
+                      {
+                        sequence: 99,
+                        event: {
+                          type: "run.created",
+                          threadId: cmd.threadId,
+                          runId: RunId.make(`run-cont-${cmd.threadId}`),
+                          payload: { id: RunId.make(`run-cont-${cmd.threadId}`), status: "starting" },
+                        },
+                      },
+                    ],
+                  };
+                }
+                return { sequence: 50, storedEvents: [] };
+              }),
+            streamDomainEvents: Stream.empty as never,
+          };
+
+          const proj = yield* makeLeaderTaskProjection({
+            leaders,
+            taskQueue,
+            orchestrator: fakeOrch as never,
+            projection: {
+              getThreadSnapshot: (tid) => {
+                const snap = snapshots.get(tid);
+                return snap
+                  ? Effect.succeed({ schemaVersion: 1, ...snap })
+                  : Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: tid }));
+              },
+            },
+            onTodoSync: ({ todoItemId }) =>
+              Effect.gen(function* () {
+                todoSynced.push(todoItemId);
+                if (!schedulerRef) return;
+                if (todoItemId === "todo-late-user-stop") {
+                  yield* schedulerRef.stopTask("wt-late-user-stop", "user").pipe(Effect.ignore);
+                } else if (todoItemId === "todo-late-timeout") {
+                  yield* schedulerRef
+                    .requestStop({
+                      threadId: "thr-late-timeout",
+                      runId: "r-late-timeout",
+                      reason: "timeout",
+                    })
+                    .pipe(Effect.ignore);
+                }
+              }),
+            onRunTerminalObserved: ({ threadId, runId }) =>
+              schedulerRef
+                ? schedulerRef.onRunSettled({ threadId, runId }).pipe(Effect.asVoid, Effect.ignore)
+                : Effect.void,
+          });
+
+          const scheduler = yield* makeCheckoutScheduler({
+            leaders,
+            taskQueue,
+            orchestrator: fakeOrch as never,
+            resolveCheckoutKey: (tid) => Effect.succeed(`/checkout/${tid}`),
+            inspectRunState: (threadId, runId) =>
+              Effect.succeed(
+                inspectStates.get(`${threadId}:${runId}`) ?? {
+                  runTerminal: true,
+                  hasRunningProviderTurn: false,
+                },
+              ),
+            onStopSettledInTxn: ({ task, runId, reportKind, projectTitle, now }) =>
+              proj
+                .insertReportInTxn({
+                  task,
+                  runId,
+                  reportKind,
+                  ...(projectTitle !== undefined ? { projectTitle } : {}),
+                  now,
+                })
+                .pipe(Effect.asVoid),
+            onTasksChanged: (ids, opts) => proj.notifyTasksChanged(ids, opts),
+          });
+          schedulerRef = scheduler;
+
+          const workThreads = yield* makeLeaderWorkThreads({
+            leaders,
+            taskQueue,
+            orchestrator: fakeOrch as never,
+            projection: {
+              getThreadSnapshot: (tid) => {
+                const snap = snapshots.get(tid);
+                return snap
+                  ? Effect.succeed({ schemaVersion: 1, ...snap })
+                  : Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: tid }));
+              },
+            },
+          });
+
+          yield* Effect.addFinalizer(() =>
+            Effect.gen(function* () {
+              yield* scheduler.shutdown();
+              yield* proj.shutdown();
+            }),
+          );
+
+          yield* insertWorkTaskSql(sql, {
+            id: "wt-late-user-stop",
+            leaderId: chief.leader.id,
+            originLeaderId: chief.leader.id,
+            originThreadId: "thr-chief-r2-3",
+            originRunId: "run-c3-r2",
+            originRequestMessageId: "msg-c3-r2",
+            originMessageId: "msg-c3-r2",
+            threadId: "thr-late-user-stop",
+            runId: "r-late-user-stop",
+            status: "in_progress",
+            todoItemId: "todo-late-user-stop",
+          });
+          yield* insertWorkTaskSql(sql, {
+            id: "wt-late-timeout",
+            leaderId: chief.leader.id,
+            originLeaderId: chief.leader.id,
+            originThreadId: "thr-chief-r2-3",
+            originRunId: "run-c3-r2",
+            originRequestMessageId: "msg-c3-r2",
+            originMessageId: "msg-c3-r2",
+            threadId: "thr-late-timeout",
+            runId: "r-late-timeout",
+            status: "in_progress",
+            todoItemId: "todo-late-timeout",
+          });
+          taskQueue.registerTaskBindings([
+            (yield* taskQueue.getTask("wt-late-user-stop"))!,
+            (yield* taskQueue.getTask("wt-late-timeout"))!,
+          ]);
+
+          inspectStates.set("thr-late-user-stop:r-late-user-stop", {
+            runTerminal: false,
+            hasRunningProviderTurn: true,
+          });
+          inspectStates.set("thr-late-timeout:r-late-timeout", {
+            runTerminal: false,
+            hasRunningProviderTurn: true,
+          });
+          expect(
+            (
+              yield* scheduler.enqueueRunLease({
+                threadId: "thr-late-user-stop",
+                runId: "r-late-user-stop",
+              })
+            )?.state,
+          ).toBe("held");
+          expect(
+            (
+              yield* scheduler.enqueueRunLease({
+                threadId: "thr-late-timeout",
+                runId: "r-late-timeout",
+              })
+            )?.state,
+          ).toBe("held");
+
+          inspectStates.set("thr-late-user-stop:r-late-user-stop", {
+            runTerminal: true,
+            hasRunningProviderTurn: false,
+          });
+          inspectStates.set("thr-late-timeout:r-late-timeout", {
+            runTerminal: true,
+            hasRunningProviderTurn: false,
+          });
+          snapshots.set("thr-late-user-stop", {
+            snapshotSequence: 10,
+            projection: makeBaseProjection({
+              threadId: "thr-late-user-stop",
+              runs: [
+                makeRun({
+                  id: "r-late-user-stop",
+                  threadId: "thr-late-user-stop",
+                  ordinal: 1,
+                  status: "completed",
+                }),
+              ],
+              turnItems: [
+                makeAssistantTurnItem({
+                  id: "ti-lu",
+                  threadId: "thr-late-user-stop",
+                  runId: "r-late-user-stop",
+                  messageId: "msg-lu",
+                  text: "已完成工作一",
+                  ordinal: 1,
+                }),
+              ],
+            }),
+          });
+          snapshots.set("thr-late-timeout", {
+            snapshotSequence: 10,
+            projection: makeBaseProjection({
+              threadId: "thr-late-timeout",
+              runs: [
+                makeRun({
+                  id: "r-late-timeout",
+                  threadId: "thr-late-timeout",
+                  ordinal: 1,
+                  status: "completed",
+                }),
+              ],
+              turnItems: [
+                makeAssistantTurnItem({
+                  id: "ti-lt",
+                  threadId: "thr-late-timeout",
+                  runId: "r-late-timeout",
+                  messageId: "msg-lt",
+                  text: "已完成工作二",
+                  ordinal: 1,
+                }),
+              ],
+            }),
+          });
+
+          yield* proj.syncThread("thr-late-user-stop");
+          yield* proj.syncThread("thr-late-timeout");
+
+          for (const [taskId, threadId, runId] of [
+            ["wt-late-user-stop", "thr-late-user-stop", "r-late-user-stop"],
+            ["wt-late-timeout", "thr-late-timeout", "r-late-timeout"],
+          ] as const) {
+            const task = (yield* taskQueue.getTask(taskId))!;
+            expect(task.status).toBe("done");
+            expect(task.outcomeKind).toBe("completed");
+            expect(task.waitingReason).toBeNull();
+            expect(task.runId).toBeNull();
+            expect(yield* scheduler.getLease(threadId, runId)).toBeUndefined();
+            const reports = yield* proj.listReportsForTask(taskId);
+            expect(reports.map((r) => `${r.runId}:${r.reportKind}`)).toEqual([
+              `${runId}:completed`,
+            ]);
+            const cont = yield* workThreads.continueTask({
+              taskId,
+              text: "继续补充细节",
+              clientRequestId: `cont-${taskId}`,
+              caller: { kind: "desktop", originThreadId: "thr-chief-r2-3" },
+            });
+            expect(cont.delivery).toBe("started");
+          }
+          expect(todoSynced).toEqual(["todo-late-user-stop", "todo-late-timeout"]);
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("propagates xtwork_leader_task_continuations initialization failure into recoverRegisteredCoordinator fail-closed", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const realSql = yield* SqlClient.SqlClient;
+          const failingSql = Object.assign(
+            (strings: TemplateStringsArray, ...values: readonly unknown[]) => {
+              const raw = strings.join("?");
+              if (raw.includes("xtwork_leader_task_continuations")) {
+                return Effect.fail(imError("simulated continuations DDL failure"));
+              }
+              return realSql(strings, ...values);
+            },
+            realSql,
+          );
+          const failLayer = xtworkImLayer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(SqlClient.SqlClient, failingSql as unknown as SqlClient.SqlClient),
+                Layer.succeed(OrchestratorV2, {
+                  streamDomainEvents: Stream.empty,
+                } as never),
+                Layer.succeed(ManagedProjectFolders, {
+                  isScratchProject: () => Effect.succeed(false),
+                } as never),
+                Layer.succeed(ServerSettingsService, {} as never),
+                NodeServices.layer,
+              ),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const im = yield* XtworkIm;
+            expect(im.leaders).toBeDefined();
+            expect(im.taskQueue).toBeDefined();
+            expect(im.taskProjection).toBeDefined();
+            expect(im.checkoutScheduler).toBeDefined();
+            expect(im.workThreads).toBeUndefined();
+            const res = yield* recoverRegisteredCoordinator({ required: true }).pipe(Effect.result);
+            expect(res._tag).toBe("Failure");
+            if (res._tag === "Failure") {
+              expect(res.failure.message).toContain("simulated continuations DDL failure");
+            }
+            expect(isXtworkCheckoutLeaseGateEnabled()).toBe(false);
+          }).pipe(Effect.provide(failLayer));
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("catches seq 6 completion that lands during 35ms async Stream.unwrap latestSequence setup on reconnect even when no seq 7 arrives", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-r2-5",
+            name: "小瞳总主管",
+          });
+          yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: "thr-chief-r2-5" });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+          const snapshots = new Map<
+            string,
+            { readonly snapshotSequence: number; readonly projection: OrchestrationV2ThreadProjection }
+          >([
+            [
+              "thr-async-reconn",
+              {
+                snapshotSequence: 5,
+                projection: makeBaseProjection({
+                  threadId: "thr-async-reconn",
+                  runs: [
+                    makeRun({
+                      id: "run-async-1",
+                      threadId: "thr-async-reconn",
+                      ordinal: 1,
+                      status: "running",
+                    }),
+                  ],
+                }),
+              },
+            ],
+          ]);
+
+          let connectCount = 0;
+          let latestSeq = 5;
+          let liveQueue: Queue.Queue<OrchestrationV2DomainEvent, Cause.Done> | undefined;
+          let transitionedDuringDelay = false;
+
+          const proj = yield* makeLeaderTaskProjection({
+            leaders,
+            taskQueue,
+            streamReconnectDelayMs: 20,
+            orchestrator: {
+              dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }) as never,
+              streamDomainEvents: Stream.unwrap(
+                Effect.gen(function* () {
+                  connectCount += 1;
+                  if (connectCount === 1) {
+                    return Stream.fail(imError("initial disconnect"));
+                  }
+                  yield* Effect.sleep("35 millis");
+                  const subscribedAfter = latestSeq;
+                  const q = yield* Queue.unbounded<OrchestrationV2DomainEvent, Cause.Done>();
+                  liveQueue = q;
+                  expect(subscribedAfter).toBe(6);
+                  return Stream.fromQueue(q);
+                }),
+              ) as never,
+            },
+            projection: {
+              getThreadSnapshot: (tid) =>
+                Effect.gen(function* () {
+                  const snap = snapshots.get(tid);
+                  if (!snap) {
+                    return yield* new ProjectionStoreThreadNotFoundError({ threadId: tid });
+                  }
+                  if (
+                    tid === "thr-async-reconn" &&
+                    connectCount >= 2 &&
+                    !transitionedDuringDelay
+                  ) {
+                    transitionedDuringDelay = true;
+                    const returningSnap = snap;
+                    latestSeq = 6;
+                    snapshots.set("thr-async-reconn", {
+                      snapshotSequence: 6,
+                      projection: makeBaseProjection({
+                        threadId: "thr-async-reconn",
+                        runs: [
+                          makeRun({
+                            id: "run-async-1",
+                            threadId: "thr-async-reconn",
+                            ordinal: 1,
+                            status: "completed",
+                          }),
+                        ],
+                        turnItems: [
+                          makeAssistantTurnItem({
+                            id: "ti-async-done",
+                            threadId: "thr-async-reconn",
+                            runId: "run-async-1",
+                            messageId: "msg-async-done",
+                            text: "35ms异步重连窗口完成",
+                            ordinal: 1,
+                          }),
+                        ],
+                      }),
+                    });
+                    return { schemaVersion: 1, ...returningSnap };
+                  }
+                  return { schemaVersion: 1, ...snap };
+                }),
+            },
+          });
+          yield* Effect.addFinalizer(() => proj.shutdown());
+
+          yield* insertWorkTaskSql(sql, {
+            id: "wt-async-reconn",
+            leaderId: chief.leader.id,
+            originLeaderId: chief.leader.id,
+            originThreadId: "thr-chief-r2-5",
+            originRunId: "run-c5-r2",
+            originRequestMessageId: "msg-c5-r2",
+            originMessageId: "msg-c5-r2",
+            threadId: "thr-async-reconn",
+            runId: "run-async-1",
+            status: "in_progress",
+          });
+          taskQueue.registerTaskBindings([(yield* taskQueue.getTask("wt-async-reconn"))!]);
+
+          yield* proj.startEventSubscription();
+          yield* Effect.sleep("260 millis");
+
+          expect(connectCount).toBeGreaterThanOrEqual(2);
+          expect(transitionedDuringDelay).toBe(true);
+          expect(liveQueue).toBeDefined();
+          const taskAfter = (yield* taskQueue.getTask("wt-async-reconn"))!;
+          expect(taskAfter.status).toBe("done");
+          expect(taskAfter.outcomeKind).toBe("completed");
+          expect(taskAfter.lastProjectedSeq).toBe(6);
+          expect(taskAfter.resultSummary).toBe("35ms异步重连窗口完成");
+          const reports = yield* proj.listReportsForTask("wt-async-reconn");
+          expect(reports.map((r) => `${r.runId}:${r.reportKind}`)).toEqual([
+            "run-async-1:completed",
+          ]);
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("replaces undelivered approval needs_user with explicit question on same run and protects outbox dispatch from stale payload or mid-dispatch replacement", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-r2-6-13",
+            name: "小瞳总主管",
+          });
+          yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: "thr-chief-r2-613" });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+          const snapshots = new Map<
+            string,
+            { readonly snapshotSequence: number; readonly projection: OrchestrationV2ThreadProjection }
+          >();
+          const dispatched: Array<{ readonly commandId: string; readonly messageId: string; readonly text: string }> = [];
+          let mutateOnGetThreadShell = false;
+          let mutateDuringDispatchOnce = false;
+          let projRef: Effect.Success<ReturnType<typeof makeLeaderTaskProjection>> | undefined;
+
+          const proj = yield* makeLeaderTaskProjection({
+            leaders,
+            taskQueue,
+            orchestrator: {
+              getThreadShell: (tid: ThreadId) =>
+                Effect.gen(function* () {
+                  if (mutateOnGetThreadShell && projRef) {
+                    mutateOnGetThreadShell = false;
+                    yield* taskQueue.updateTask({
+                      taskId: "wt-r2-shell-race",
+                      actor: "bot",
+                      callerLeaderId: chief.leader.id,
+                      callerRunId: "r-shell-1",
+                      outcomeKind: "needs_user",
+                      blockedReason: "请选择蓝色或绿色？",
+                    });
+                    snapshots.set("thr-r2-shell-race", {
+                      snapshotSequence: 2,
+                      projection: makeBaseProjection({
+                        threadId: "thr-r2-shell-race",
+                        runs: [
+                          makeRun({
+                            id: "r-shell-1",
+                            threadId: "thr-r2-shell-race",
+                            ordinal: 1,
+                            status: "completed",
+                          }),
+                        ],
+                        runtimeRequests: [
+                          makeRuntimeRequest({
+                            id: "rr-shell-1",
+                            nodeId: "node-r-shell-1",
+                            kind: "command",
+                            status: "resolved",
+                          }),
+                        ],
+                      }),
+                    });
+                    yield* projRef.syncThread("thr-r2-shell-race");
+                  }
+                  return {
+                    id: tid,
+                    projectId: ProjectId.make("proj-613"),
+                    title: "Chief",
+                    worktreePath: null,
+                    archivedAt: null,
+                    deletedAt: null,
+                  };
+                }),
+              dispatch: (cmd: OrchestrationV2Command) =>
+                Effect.gen(function* () {
+                  if (cmd.type === "message.dispatch") {
+                    dispatched.push({
+                      commandId: cmd.commandId,
+                      messageId: cmd.messageId,
+                      text: cmd.text,
+                    });
+                    if (mutateDuringDispatchOnce && projRef) {
+                      mutateDuringDispatchOnce = false;
+                      const currentTask = (yield* taskQueue.getTask("wt-r2-inflight-race"))!;
+                      yield* projRef.insertReportInTxn({
+                        task: currentTask,
+                        runId: "r-inflight-1",
+                        reportKind: "needs_user",
+                        blockedReasonOverride: "请选择蓝色或绿色？",
+                      });
+                    }
+                  }
+                  return { sequence: 100, storedEvents: [] };
+                }),
+              streamDomainEvents: Stream.empty as never,
+            } as never,
+            projection: {
+              getThreadSnapshot: (tid) => {
+                const snap = snapshots.get(tid);
+                return snap
+                  ? Effect.succeed({ schemaVersion: 1, ...snap })
+                  : Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: tid }));
+              },
+            },
+          });
+          projRef = proj;
+          yield* Effect.addFinalizer(() => proj.shutdown());
+
+          yield* insertWorkTaskSql(sql, {
+            id: "wt-r2-p6",
+            leaderId: chief.leader.id,
+            originLeaderId: chief.leader.id,
+            originThreadId: "thr-chief-r2-613",
+            originRunId: "run-c613",
+            originRequestMessageId: "msg-c613",
+            originMessageId: "msg-c613",
+            threadId: "thr-r2-p6",
+            runId: "r-p6-1",
+            status: "in_progress",
+          });
+          snapshots.set("thr-r2-p6", {
+            snapshotSequence: 1,
+            projection: makeBaseProjection({
+              threadId: "thr-r2-p6",
+              runs: [makeRun({ id: "r-p6-1", threadId: "thr-r2-p6", ordinal: 1, status: "running" })],
+              runtimeRequests: [
+                makeRuntimeRequest({
+                  id: "rr-p6-1",
+                  nodeId: "node-r-p6-1",
+                  kind: "command",
+                  status: "pending",
+                }),
+              ],
+            }),
+          });
+          yield* proj.syncThread("thr-r2-p6");
+          const [beforeReplace] = yield* proj.listReportsForTask("wt-r2-p6");
+          expect(beforeReplace?.payloadVersion).toBe(1);
+          expect(beforeReplace?.payload?.blockedReason).toBe("工作线程正在等待系统审批确认。");
+
+          yield* taskQueue.updateTask({
+            taskId: "wt-r2-p6",
+            actor: "bot",
+            callerLeaderId: chief.leader.id,
+            callerRunId: "r-p6-1",
+            outcomeKind: "needs_user",
+            blockedReason: "请选择蓝色或绿色？",
+          });
+          snapshots.set("thr-r2-p6", {
+            snapshotSequence: 2,
+            projection: makeBaseProjection({
+              threadId: "thr-r2-p6",
+              runs: [makeRun({ id: "r-p6-1", threadId: "thr-r2-p6", ordinal: 1, status: "completed" })],
+              runtimeRequests: [
+                makeRuntimeRequest({
+                  id: "rr-p6-1",
+                  nodeId: "node-r-p6-1",
+                  kind: "command",
+                  status: "resolved",
+                }),
+              ],
+            }),
+          });
+          yield* proj.syncThread("thr-r2-p6");
+          const [afterReplace] = yield* proj.listReportsForTask("wt-r2-p6");
+          expect(afterReplace?.payloadVersion).toBe(2);
+          expect(afterReplace?.payload?.blockedReason).toBe("请选择蓝色或绿色？");
+
+          yield* proj.drainDueReports();
+          expect(dispatched.length).toBe(1);
+          expect(dispatched[0]!.text).toContain("请选择蓝色或绿色？");
+          expect(dispatched[0]!.text).not.toContain("工作线程正在等待系统审批确认。");
+          dispatched.length = 0;
+
+          yield* insertWorkTaskSql(sql, {
+            id: "wt-r2-shell-race",
+            leaderId: chief.leader.id,
+            originLeaderId: chief.leader.id,
+            originThreadId: "thr-chief-r2-613",
+            originRunId: "run-c613",
+            originRequestMessageId: "msg-c613",
+            originMessageId: "msg-c613",
+            threadId: "thr-r2-shell-race",
+            runId: "r-shell-1",
+            status: "in_progress",
+          });
+          snapshots.set("thr-r2-shell-race", {
+            snapshotSequence: 1,
+            projection: makeBaseProjection({
+              threadId: "thr-r2-shell-race",
+              runs: [
+                makeRun({
+                  id: "r-shell-1",
+                  threadId: "thr-r2-shell-race",
+                  ordinal: 1,
+                  status: "running",
+                }),
+              ],
+              runtimeRequests: [
+                makeRuntimeRequest({
+                  id: "rr-shell-1",
+                  nodeId: "node-r-shell-1",
+                  kind: "command",
+                  status: "pending",
+                }),
+              ],
+            }),
+          });
+          yield* proj.syncThread("thr-r2-shell-race");
+          mutateOnGetThreadShell = true;
+          expect(yield* proj.drainDueReports()).toBe(1);
+          expect(dispatched.length).toBe(1);
+          expect(dispatched[0]!.text).toContain("请选择蓝色或绿色？");
+          expect(dispatched[0]!.text).not.toContain("工作线程正在等待系统审批确认。");
+          const [shellRepAfter] = yield* proj.listReportsForTask("wt-r2-shell-race");
+          expect(shellRepAfter?.deliveredAt).not.toBeNull();
+          expect(shellRepAfter?.payloadVersion).toBe(2);
+          dispatched.length = 0;
+
+          yield* insertWorkTaskSql(sql, {
+            id: "wt-r2-inflight-race",
+            leaderId: chief.leader.id,
+            originLeaderId: chief.leader.id,
+            originThreadId: "thr-chief-r2-613",
+            originRunId: "run-c613",
+            originRequestMessageId: "msg-c613",
+            originMessageId: "msg-c613",
+            threadId: "thr-r2-inflight-race",
+            runId: "r-inflight-1",
+            status: "in_progress",
+          });
+          const inflightTask = (yield* taskQueue.getTask("wt-r2-inflight-race"))!;
+          yield* proj.insertReportInTxn({
+            task: inflightTask,
+            runId: "r-inflight-1",
+            reportKind: "needs_user",
+            blockedReasonOverride: "旧审批等待确认",
+          });
+          mutateDuringDispatchOnce = true;
+          expect(yield* proj.drainDueReports()).toBe(0);
+          expect(dispatched.length).toBe(1);
+          expect(dispatched[0]!.text).toContain("旧审批等待确认");
+          const [inflightRepMid] = yield* proj.listReportsForTask("wt-r2-inflight-race");
+          expect(inflightRepMid?.deliveredAt).toBeNull();
+          expect(inflightRepMid?.payloadVersion).toBe(2);
+          expect(inflightRepMid?.payload?.blockedReason).toBe("请选择蓝色或绿色？");
+
+          expect(yield* proj.drainDueReports()).toBe(1);
+          expect(dispatched.length).toBe(2);
+          expect(dispatched[1]!.text).toContain("请选择蓝色或绿色？");
+          expect(dispatched[1]!.commandId).not.toBe(dispatched[0]!.commandId);
+          expect(dispatched[1]!.messageId).not.toBe(dispatched[0]!.messageId);
+          const [inflightRepEnd] = yield* proj.listReportsForTask("wt-r2-inflight-race");
+          expect(inflightRepEnd?.deliveredAt).not.toBeNull();
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("never anchors origin_message_id to streaming partial_answer even when origin run is terminal, and migrates to final_answer when it arrives", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-r2-12",
+            name: "小瞳总主管",
+          });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+          const snapshots = new Map<
+            string,
+            { readonly snapshotSequence: number; readonly projection: OrchestrationV2ThreadProjection }
+          >();
+          const proj = yield* makeLeaderTaskProjection({
+            leaders,
+            taskQueue,
+            projection: {
+              getThreadSnapshot: (tid) => {
+                const snap = snapshots.get(tid);
+                return snap
+                  ? Effect.succeed({ schemaVersion: 1, ...snap })
+                  : Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: tid }));
+              },
+            },
+          });
+          yield* Effect.addFinalizer(() => proj.shutdown());
+
+          yield* insertWorkTaskSql(sql, {
+            id: "wt-r2-term-partial",
+            leaderId: chief.leader.id,
+            originLeaderId: chief.leader.id,
+            originThreadId: "thr-chief-r2-12",
+            originRunId: "run-chief-r2-12",
+            originRequestMessageId: "msg-user-r2-12",
+            threadId: "thr-work-r2-12",
+          });
+
+          snapshots.set("thr-chief-r2-12", {
+            snapshotSequence: 1,
+            projection: makeBaseProjection({
+              threadId: "thr-chief-r2-12",
+              runs: [
+                makeRun({
+                  id: "run-chief-r2-12",
+                  threadId: "thr-chief-r2-12",
+                  ordinal: 1,
+                  status: "completed",
+                  userMessageId: "msg-user-r2-12",
+                }),
+              ],
+              turnItems: [
+                makeAssistantTurnItem({
+                  id: "ti-term-partial-1",
+                  threadId: "thr-chief-r2-12",
+                  runId: "run-chief-r2-12",
+                  messageId: "msg-partial-draft",
+                  text: "正在流式输出的草稿...",
+                  ordinal: 1,
+                  phase: "partial_answer",
+                  status: "running",
+                  streaming: true,
+                }),
+              ],
+            }),
+          });
+          expect(yield* proj.syncOriginThread("thr-chief-r2-12")).toBe(0);
+          let task = (yield* taskQueue.getTask("wt-r2-term-partial"))!;
+          expect(task.originMessageId).toBeNull();
+          expect((yield* proj.buildWorkCard(task)).originMessageId).toBe("msg-user-r2-12");
+
+          snapshots.set("thr-chief-r2-12", {
+            snapshotSequence: 2,
+            projection: makeBaseProjection({
+              threadId: "thr-chief-r2-12",
+              runs: [
+                makeRun({
+                  id: "run-chief-r2-12",
+                  threadId: "thr-chief-r2-12",
+                  ordinal: 1,
+                  status: "completed",
+                  userMessageId: "msg-user-r2-12",
+                }),
+              ],
+              turnItems: [
+                makeAssistantTurnItem({
+                  id: "ti-term-partial-1",
+                  threadId: "thr-chief-r2-12",
+                  runId: "run-chief-r2-12",
+                  messageId: "msg-partial-draft",
+                  text: "仅部分草稿完成",
+                  ordinal: 1,
+                  phase: "partial_answer",
+                  status: "completed",
+                  streaming: false,
+                }),
+              ],
+            }),
+          });
+          yield* proj.syncOriginThread("thr-chief-r2-12");
+          task = (yield* taskQueue.getTask("wt-r2-term-partial"))!;
+          expect(task.originMessageId).not.toBe("msg-partial-draft");
+          expect((yield* proj.buildWorkCard(task)).originMessageId).toBe("msg-user-r2-12");
+
+          snapshots.set("thr-chief-r2-12", {
+            snapshotSequence: 3,
+            projection: makeBaseProjection({
+              threadId: "thr-chief-r2-12",
+              runs: [
+                makeRun({
+                  id: "run-chief-r2-12",
+                  threadId: "thr-chief-r2-12",
+                  ordinal: 1,
+                  status: "completed",
+                  userMessageId: "msg-user-r2-12",
+                }),
+              ],
+              turnItems: [
+                makeAssistantTurnItem({
+                  id: "ti-term-partial-1",
+                  threadId: "thr-chief-r2-12",
+                  runId: "run-chief-r2-12",
+                  messageId: "msg-partial-draft",
+                  text: "仅部分草稿完成",
+                  ordinal: 1,
+                  phase: "partial_answer",
+                  status: "completed",
+                  streaming: false,
+                }),
+                makeAssistantTurnItem({
+                  id: "ti-term-final-2",
+                  threadId: "thr-chief-r2-12",
+                  runId: "run-chief-r2-12",
+                  messageId: "msg-final",
+                  text: "最终完成回答。",
+                  ordinal: 2,
+                  phase: "final_answer",
+                  status: "completed",
+                  streaming: false,
+                }),
+              ],
+            }),
+          });
+          expect(yield* proj.syncOriginThread("thr-chief-r2-12")).toBe(1);
+          task = (yield* taskQueue.getTask("wt-r2-term-partial"))!;
+          expect(task.originMessageId).toBe("msg-final");
+          expect((yield* proj.buildWorkCard(task)).originMessageId).toBe("msg-final");
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
 });
