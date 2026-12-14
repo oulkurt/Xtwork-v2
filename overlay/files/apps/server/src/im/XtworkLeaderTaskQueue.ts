@@ -271,8 +271,9 @@ export function isCancelledInitialLaunchRun(
     readonly id: string;
     readonly userMessageId?: string | null | undefined;
   },
+  hasPreLaunchStopReport = false,
 ): boolean {
-  if (task.launchCancelledAt === null) {
+  if (task.launchCancelledAt === null && !hasPreLaunchStopReport) {
     return false;
   }
   const runUserMessageId = run.userMessageId ?? null;

@@ -1599,14 +1599,6 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             }
             const projectionAdvanced = current.lastProjectedSeq > preDispatchSeq;
             if (projectionAdvanced || alreadySettled) {
-              if (current.launchCancelledAt !== null && !alreadySettled) {
-                yield* sql`
-                  UPDATE xtwork_leader_tasks
-                  SET launch_cancelled_at = NULL,
-                      updated_at = ${now}
-                  WHERE id = ${task.id}
-                `;
-              }
               return { updated: false, alreadySettled };
             }
             if (finalDelivery === "started") {
@@ -1618,7 +1610,6 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                 const updatedRows = yield* sql<{ readonly id: string }>`
                   UPDATE xtwork_leader_tasks
                   SET attempt_count = attempt_count + 1,
-                      launch_cancelled_at = NULL,
                       last_projected_seq = MAX(last_projected_seq, ${dispatchSeq}),
                       updated_at = ${now}
                   WHERE id = ${task.id}
@@ -1638,7 +1629,6 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                     run_id = ${resolvedRunId},
                     attempt_count = attempt_count + 1,
                     completed_at = NULL,
-                    launch_cancelled_at = NULL,
                     last_projected_seq = MAX(last_projected_seq, ${dispatchSeq}),
                     revision = revision + 1,
                     updated_at = ${now}
@@ -1651,8 +1641,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             if (finalDelivery === "steered") {
               if (
                 current.waitingReason === "user_input" ||
-                current.status !== "in_progress" ||
-                current.launchCancelledAt !== null
+                current.status !== "in_progress"
               ) {
                 const updatedRows = yield* sql<{ readonly id: string }>`
                   UPDATE xtwork_leader_tasks
@@ -1660,7 +1649,6 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                       outcome_kind = CASE WHEN waiting_reason = 'user_input' THEN NULL ELSE outcome_kind END,
                       waiting_reason = CASE WHEN waiting_reason = 'user_input' THEN NULL ELSE waiting_reason END,
                       run_id = COALESCE(${resolvedRunId}, run_id),
-                      launch_cancelled_at = NULL,
                       last_projected_seq = MAX(last_projected_seq, ${dispatchSeq}),
                       revision = revision + 1,
                       updated_at = ${now}
@@ -1670,14 +1658,6 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
                 `;
                 return { updated: updatedRows.length > 0, alreadySettled: false };
               }
-            }
-            if (current.launchCancelledAt !== null) {
-              yield* sql`
-                UPDATE xtwork_leader_tasks
-                SET launch_cancelled_at = NULL,
-                    updated_at = ${now}
-                WHERE id = ${task.id}
-              `;
             }
             return { updated: false, alreadySettled: false };
           }),

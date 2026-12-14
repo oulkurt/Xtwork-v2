@@ -2590,18 +2590,21 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
                     runTerminal: false,
                     hasRunningProviderTurn: true,
                   });
+                  const existingRuns = (snapshots.get(cmd.threadId)?.projection.runs ?? []).map(
+                    (r) => ({
+                      id: String(r.id),
+                      ordinal: r.ordinal,
+                      status: r.status,
+                      userMessageId: r.userMessageId ?? null,
+                    }),
+                  );
                   snapshots.set(cmd.threadId, {
                     snapshotSequence: ++seq,
                     projection: makeProj(cmd.threadId, [
-                      {
-                        id: "r1-proj-first",
-                        ordinal: 1,
-                        status: "interrupted",
-                        userMessageId: "work-msg:dg-pf:0",
-                      },
+                      ...existingRuns,
                       {
                         id: nextRunId,
-                        ordinal: 2,
+                        ordinal: existingRuns.length + 1,
                         status: "running",
                         userMessageId: cmd.messageId ?? "work-continue-msg:r2",
                       },
@@ -2828,8 +2831,13 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
           const pfReworkTask = (yield* taskQueue.getTask("task-proj-first"))!;
           expect(pfReworkTask.status).toBe("in_progress");
           expect(pfReworkTask.runId).toBe("r2-rework-cont");
-          expect(pfReworkTask.launchCancelledAt).toBeNull();
+          expect(pfReworkTask.launchCancelledAt).not.toBeNull();
           expect(interruptedRuns).not.toContain("r2-rework-cont");
+          yield* taskProjection.syncThread("thr-proj-first");
+          const pfReportsAfterRework = yield* taskProjection.listReportsForTask("task-proj-first");
+          expect(pfReportsAfterRework.map((r) => `${r.runId}:${r.reportKind}`)).toEqual([
+            "launch/stop:task-proj-first:stopped",
+          ]);
           inspectStates.set("thr-proj-first:r2-rework-cont", {
             runTerminal: true,
             hasRunningProviderTurn: false,
@@ -2923,10 +2931,222 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
           expect(sfDirectLease?.state).toBe("held");
           expect(interruptedRuns).not.toContain("r2-direct-user");
           yield* taskProjection.syncThread("thr-sched-first");
+          yield* taskProjection.syncThread("thr-sched-first");
           const sfDirectTask = (yield* taskQueue.getTask("task-sched-first"))!;
           expect(sfDirectTask.status).toBe("in_progress");
           expect(sfDirectTask.runId).toBe("r2-direct-user");
-          expect(sfDirectTask.launchCancelledAt).toBeNull();
+          expect(sfDirectTask.launchCancelledAt).not.toBeNull();
+          const sfReportsAfterRework = yield* taskProjection.listReportsForTask("task-sched-first");
+          expect(sfReportsAfterRework.map((r) => `${r.runId}:${r.reportKind}`)).toEqual([
+            "launch/stop:task-sched-first:stopped",
+          ]);
+          inspectStates.set("thr-sched-first:r2-direct-user", {
+            runTerminal: true,
+            hasRunningProviderTurn: false,
+          });
+          yield* scheduler.onRunSettled({
+            threadId: "thr-sched-first",
+            runId: "r2-direct-user",
+          });
+
+          yield* sql`
+            CREATE TABLE IF NOT EXISTS test_held_audit (
+              seq INTEGER PRIMARY KEY AUTOINCREMENT,
+              thread_id TEXT NOT NULL,
+              run_id TEXT NOT NULL
+            )
+          `;
+          yield* sql`
+            CREATE TRIGGER IF NOT EXISTS trg_test_held_insert
+            AFTER INSERT ON xtwork_leader_run_leases
+            WHEN NEW.state = 'held'
+            BEGIN
+              INSERT INTO test_held_audit(thread_id, run_id) VALUES (NEW.thread_id, NEW.run_id);
+            END
+          `;
+          yield* sql`
+            CREATE TRIGGER IF NOT EXISTS trg_test_held_update
+            AFTER UPDATE OF state ON xtwork_leader_run_leases
+            WHEN NEW.state = 'held' AND OLD.state != 'held'
+            BEGIN
+              INSERT INTO test_held_audit(thread_id, run_id) VALUES (NEW.thread_id, NEW.run_id);
+            END
+          `;
+
+          yield* createWorkTaskSql(sql, {
+            id: "task-rapid-cont",
+            leaderId: chief.leader.id,
+            threadId: "thr-rapid-cont",
+            originThreadId: "thr-chief-p02-r2",
+            projectId: "proj-p02-r2",
+            workspaceMode: "write",
+          });
+          yield* sql`
+            UPDATE xtwork_leader_tasks
+            SET launch_message_id = 'work-msg:dg-rapid:0'
+            WHERE id = 'task-rapid-cont'
+          `;
+          taskQueue.registerTaskBindings([(yield* taskQueue.getTask("task-rapid-cont"))!]);
+
+          yield* scheduler.stopTask("task-rapid-cont", "user");
+          inspectStates.set("thr-rapid-cont:r1-rapid", {
+            runTerminal: false,
+            hasRunningProviderTurn: true,
+          });
+          snapshots.set("thr-rapid-cont", {
+            snapshotSequence: ++seq,
+            projection: makeProj("thr-rapid-cont", [
+              {
+                id: "r1-rapid",
+                ordinal: 1,
+                status: "starting",
+                userMessageId: "work-msg:dg-rapid:0",
+              },
+            ]),
+          });
+          resolveDelayMs = 80;
+          const delayedR1Fiber = yield* Effect.forkChild(
+            scheduler.enqueueRunLease({
+              threadId: "thr-rapid-cont",
+              runId: "r1-rapid",
+              userMessageId: "work-msg:dg-rapid:0",
+            }),
+          );
+          yield* Effect.sleep("10 millis");
+          yield* taskProjection.syncThread("thr-rapid-cont");
+          snapshots.set("thr-rapid-cont", {
+            snapshotSequence: ++seq,
+            projection: makeProj("thr-rapid-cont", [
+              {
+                id: "r1-rapid",
+                ordinal: 1,
+                status: "interrupted",
+                userMessageId: "work-msg:dg-rapid:0",
+              },
+            ]),
+          });
+          yield* taskProjection.syncThread("thr-rapid-cont");
+
+          resolveDelayMs = 0;
+          inspectStates.set("thr-rapid-cont:r2-rework-cont", {
+            runTerminal: false,
+            hasRunningProviderTurn: true,
+          });
+          const rapidContRes = yield* workThreads.continueTask({
+            taskId: "task-rapid-cont",
+            text: "立即重跑",
+            clientRequestId: "rapid-cont-after-interrupt",
+            caller: { kind: "desktop", originThreadId: "thr-chief-p02-r2" },
+          });
+          expect(rapidContRes.runId).toBe("r2-rework-cont");
+          yield* Fiber.await(delayedR1Fiber);
+          yield* taskProjection.syncThread("thr-rapid-cont");
+          yield* taskProjection.syncThread("thr-rapid-cont");
+
+          const heldAuditRows = yield* sql<{ readonly runId: string }>`
+            SELECT run_id AS "runId"
+            FROM test_held_audit
+            WHERE thread_id = 'thr-rapid-cont'
+            ORDER BY seq ASC
+          `;
+          expect(heldAuditRows.map((row) => row.runId)).toEqual(["r2-rework-cont"]);
+          const rapidReports = yield* taskProjection.listReportsForTask("task-rapid-cont");
+          expect(rapidReports.map((r) => `${r.runId}:${r.reportKind}`)).toEqual([
+            "launch/stop:task-rapid-cont:stopped",
+          ]);
+          inspectStates.set("thr-rapid-cont:r2-rework-cont", {
+            runTerminal: true,
+            hasRunningProviderTurn: false,
+          });
+          yield* scheduler.onRunSettled({
+            threadId: "thr-rapid-cont",
+            runId: "r2-rework-cont",
+          });
+
+          yield* createWorkTaskSql(sql, {
+            id: "task-rapid-direct",
+            leaderId: chief.leader.id,
+            threadId: "thr-rapid-direct",
+            originThreadId: "thr-chief-p02-r2",
+            projectId: "proj-p02-r2",
+            workspaceMode: "write",
+          });
+          yield* sql`
+            UPDATE xtwork_leader_tasks
+            SET launch_message_id = 'work-msg:dg-rapid-direct:0'
+            WHERE id = 'task-rapid-direct'
+          `;
+          taskQueue.registerTaskBindings([(yield* taskQueue.getTask("task-rapid-direct"))!]);
+
+          yield* scheduler.stopTask("task-rapid-direct", "user");
+          inspectStates.set("thr-rapid-direct:r1-rapid-direct", {
+            runTerminal: false,
+            hasRunningProviderTurn: true,
+          });
+          snapshots.set("thr-rapid-direct", {
+            snapshotSequence: ++seq,
+            projection: makeProj("thr-rapid-direct", [
+              {
+                id: "r1-rapid-direct",
+                ordinal: 1,
+                status: "starting",
+                userMessageId: "work-msg:dg-rapid-direct:0",
+              },
+            ]),
+          });
+          resolveDelayMs = 80;
+          const delayedDirectR1Fiber = yield* Effect.forkChild(
+            scheduler.enqueueRunLease({
+              threadId: "thr-rapid-direct",
+              runId: "r1-rapid-direct",
+              userMessageId: "work-msg:dg-rapid-direct:0",
+            }),
+          );
+          yield* Effect.sleep("10 millis");
+          yield* taskProjection.syncThread("thr-rapid-direct");
+          snapshots.set("thr-rapid-direct", {
+            snapshotSequence: ++seq,
+            projection: makeProj("thr-rapid-direct", [
+              {
+                id: "r1-rapid-direct",
+                ordinal: 1,
+                status: "interrupted",
+                userMessageId: "work-msg:dg-rapid-direct:0",
+              },
+              {
+                id: "r2-rapid-direct",
+                ordinal: 2,
+                status: "starting",
+                userMessageId: "msg-direct-rapid-2",
+              },
+            ]),
+          });
+          inspectStates.set("thr-rapid-direct:r2-rapid-direct", {
+            runTerminal: false,
+            hasRunningProviderTurn: true,
+          });
+          resolveDelayMs = 0;
+          const rapidDirectLease = yield* scheduler.enqueueRunLease({
+            threadId: "thr-rapid-direct",
+            runId: "r2-rapid-direct",
+            userMessageId: "msg-direct-rapid-2",
+          });
+          expect(rapidDirectLease?.state).toBe("held");
+          yield* Fiber.await(delayedDirectR1Fiber);
+          yield* taskProjection.syncThread("thr-rapid-direct");
+          yield* taskProjection.syncThread("thr-rapid-direct");
+
+          const directHeldRows = yield* sql<{ readonly runId: string }>`
+            SELECT run_id AS "runId"
+            FROM test_held_audit
+            WHERE thread_id = 'thr-rapid-direct'
+            ORDER BY seq ASC
+          `;
+          expect(directHeldRows.map((row) => row.runId)).toEqual(["r2-rapid-direct"]);
+          const rapidDirectReports = yield* taskProjection.listReportsForTask("task-rapid-direct");
+          expect(rapidDirectReports.map((r) => `${r.runId}:${r.reportKind}`)).toEqual([
+            "launch/stop:task-rapid-direct:stopped",
+          ]);
         }).pipe(Effect.provide(sqliteMemoryLayer)),
       ),
     );

@@ -104,8 +104,9 @@ function shouldAutoStopWorkRun(
   },
   runId: string,
   userMessageId?: string | null,
+  hasPreLaunchStopReport = false,
 ): boolean {
-  if (isCancelledInitialLaunchRun(task, { id: runId, userMessageId })) {
+  if (isCancelledInitialLaunchRun(task, { id: runId, userMessageId }, hasPreLaunchStopReport)) {
     return true;
   }
   const runUserMsgId = userMessageId ?? null;
@@ -586,6 +587,100 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
     };
   });
 
+  const isRunAlreadyTerminalInStore = Effect.fnUntraced(function* (
+    threadId: string,
+    runId: string,
+  ): Effect.fn.Return<boolean> {
+    if (typeof deps.projection?.getThreadSnapshot === "function") {
+      const snapRes = yield* deps.projection
+        .getThreadSnapshot(ThreadId.make(threadId))
+        .pipe(Effect.exit);
+      if (Exit.isSuccess(snapRes)) {
+        const proj = snapRes.value.projection;
+        const run = proj.runs.find((candidate) => candidate.id === runId);
+        if (run && isTerminalRunStatus(run.status)) {
+          const attemptIds = new Set<string>(
+            proj.attempts.filter((attempt) => attempt.runId === runId).map((attempt) => attempt.id),
+          );
+          if (run.activeAttemptId) {
+            attemptIds.add(run.activeAttemptId);
+          }
+          const hasRunningProviderTurn = proj.providerTurns.some(
+            (turn) =>
+              turn.runAttemptId !== null &&
+              attemptIds.has(turn.runAttemptId) &&
+              !isTerminalProviderTurnStatus(turn.status),
+          );
+          return !hasRunningProviderTurn;
+        }
+        if (run) {
+          return false;
+        }
+      }
+    }
+    if (typeof deps.orchestrator?.getThreadRecords === "function") {
+      const recordsRes = yield* deps.orchestrator
+        .getThreadRecords(ThreadId.make(threadId), ["runs", "attempts", "providerTurns"])
+        .pipe(Effect.exit);
+      if (Exit.isSuccess(recordsRes)) {
+        const records = recordsRes.value;
+        const run = records.runs.find((candidate) => candidate.id === runId);
+        if (run && isTerminalRunStatus(run.status)) {
+          const attemptIds = new Set<string>(
+            records.attempts
+              .filter((attempt) => attempt.runId === runId)
+              .map((attempt) => attempt.id),
+          );
+          if (run.activeAttemptId) {
+            attemptIds.add(run.activeAttemptId);
+          }
+          const hasRunningProviderTurn = records.providerTurns.some(
+            (turn) =>
+              turn.runAttemptId !== null &&
+              attemptIds.has(turn.runAttemptId) &&
+              !isTerminalProviderTurnStatus(turn.status),
+          );
+          return !hasRunningProviderTurn;
+        }
+        if (run) {
+          return false;
+        }
+      }
+    }
+    const hasRunsTable = yield* tableExists("orchestration_v2_projection_runs");
+    const hasTurnsTable = yield* tableExists("orchestration_v2_projection_provider_turns");
+    const hasAttemptsTable = yield* tableExists("orchestration_v2_projection_run_attempts");
+    if (!hasRunsTable || !hasTurnsTable || !hasAttemptsTable) {
+      return false;
+    }
+    const runRowsRes = yield* sql<{ readonly status: string }>`
+      SELECT status
+      FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${threadId} AND run_id = ${runId}
+      LIMIT 1
+    `.pipe(Effect.result);
+    if (runRowsRes._tag === "Failure" || runRowsRes.success.length === 0) {
+      return false;
+    }
+    const runRow = runRowsRes.success[0]!;
+    if (!isTerminalRunStatus(runRow.status)) {
+      return false;
+    }
+    const turnRowsRes = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count
+      FROM orchestration_v2_projection_provider_turns AS turn
+      INNER JOIN orchestration_v2_projection_run_attempts AS attempt
+        ON attempt.attempt_id = turn.run_attempt_id
+      WHERE attempt.thread_id = ${threadId}
+        AND attempt.run_id = ${runId}
+        AND turn.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+    `.pipe(Effect.result);
+    if (turnRowsRes._tag === "Failure" || turnRowsRes.success.length === 0) {
+      return false;
+    }
+    return Number(turnRowsRes.success[0]!.count) === 0;
+  });
+
   const getLease = Effect.fnUntraced(function* (
     threadId: string,
     runId: string,
@@ -669,8 +764,9 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
     reason: TaskWaitingReason,
     now: number,
     runUserMessageId: string | null,
+    hasPreLaunchStopReport = false,
   ) {
-    if (shouldAutoStopWorkRun(task, runId, runUserMessageId)) {
+    if (shouldAutoStopWorkRun(task, runId, runUserMessageId, hasPreLaunchStopReport)) {
       return false;
     }
     if (task.runId !== null && task.runId !== runId) {
@@ -690,7 +786,6 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
             blocked_reason = NULL,
             deliverables_json = '[]',
             completed_at = NULL,
-            launch_cancelled_at = NULL,
             run_id = ${runId},
             updated_at = ${now},
             revision = revision + 1
@@ -736,19 +831,45 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
     }
   });
 
-  const preloadWaitingLaunchUserMessageIds = Effect.fnUntraced(function* () {
-    const rows = yield* sql<{
-      readonly threadId: string;
-      readonly runId: string;
-    }>`
-      SELECT l.thread_id AS "threadId", l.run_id AS "runId"
-      FROM xtwork_leader_run_leases AS l
-      INNER JOIN xtwork_leader_tasks AS t ON t.id = l.task_id
-      WHERE l.state = 'waiting'
-        AND l.stop_reason IS NULL
-        AND l.task_id IS NOT NULL
-        AND (t.launch_cancelled_at IS NOT NULL OR t.status = 'cancelled' OR t.outcome_kind = 'stopped')
-    `.pipe(Effect.mapError(imError));
+  const preloadWaitingLaunchUserMessageIds = Effect.fnUntraced(function* (
+    hasReportsTable: boolean,
+  ) {
+    const rows = hasReportsTable
+      ? yield* sql<{
+          readonly threadId: string;
+          readonly runId: string;
+        }>`
+          SELECT l.thread_id AS "threadId", l.run_id AS "runId"
+          FROM xtwork_leader_run_leases AS l
+          INNER JOIN xtwork_leader_tasks AS t ON t.id = l.task_id
+          WHERE l.state = 'waiting'
+            AND l.stop_reason IS NULL
+            AND l.task_id IS NOT NULL
+            AND (
+              t.launch_cancelled_at IS NOT NULL
+              OR t.status = 'cancelled'
+              OR t.outcome_kind = 'stopped'
+              OR EXISTS (
+                SELECT 1
+                FROM xtwork_leader_task_reports AS r
+                WHERE r.task_id = t.id
+                  AND r.run_id = 'launch/stop:' || t.id
+                  AND r.report_kind = 'stopped'
+              )
+            )
+        `.pipe(Effect.mapError(imError))
+      : yield* sql<{
+          readonly threadId: string;
+          readonly runId: string;
+        }>`
+          SELECT l.thread_id AS "threadId", l.run_id AS "runId"
+          FROM xtwork_leader_run_leases AS l
+          INNER JOIN xtwork_leader_tasks AS t ON t.id = l.task_id
+          WHERE l.state = 'waiting'
+            AND l.stop_reason IS NULL
+            AND l.task_id IS NOT NULL
+            AND (t.launch_cancelled_at IS NOT NULL OR t.status = 'cancelled' OR t.outcome_kind = 'stopped')
+        `.pipe(Effect.mapError(imError));
     const result = new Map<string, string | null>();
     for (const row of rows) {
       const msgId = yield* resolveRunUserMessageId(row.threadId, row.runId);
@@ -771,7 +892,8 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
           };
         }
         yield* retryUnresolvedWaitingLeases();
-        const waitingUserMsgIds = yield* preloadWaitingLaunchUserMessageIds();
+        const hasReportsTable = yield* tableExists("xtwork_leader_task_reports");
+        const waitingUserMsgIds = yield* preloadWaitingLaunchUserMessageIds(hasReportsTable);
         const result = yield* sql
           .withTransaction(
             Effect.gen(function* () {
@@ -850,7 +972,26 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                   waitingUserMsgIds.get(leaseMapKey(lease.threadId, lease.runId)) ??
                   runUserMessageIdCache.get(leaseMapKey(lease.threadId, lease.runId)) ??
                   null;
-                if (shouldAutoStopWorkRun(task, lease.runId, runUserMessageId)) {
+                let hasPreLaunchStopReport = false;
+                if (hasReportsTable) {
+                  const preStopRows = yield* sql<{ readonly reportKind: string }>`
+                    SELECT report_kind AS "reportKind"
+                    FROM xtwork_leader_task_reports
+                    WHERE task_id = ${task.id}
+                      AND run_id = ${`launch/stop:${task.id}`}
+                      AND report_kind = 'stopped'
+                    LIMIT 1
+                  `;
+                  hasPreLaunchStopReport = preStopRows.length > 0;
+                }
+                if (
+                  shouldAutoStopWorkRun(
+                    task,
+                    lease.runId,
+                    runUserMessageId,
+                    hasPreLaunchStopReport,
+                  )
+                ) {
                   yield* sql`
                     UPDATE xtwork_leader_run_leases
                     SET stop_reason = COALESCE(stop_reason, 'user')
@@ -870,6 +1011,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                       "preparing",
                       now,
                       runUserMessageId,
+                      hasPreLaunchStopReport,
                     )
                   ) {
                     mutatedTaskIds.add(task.id);
@@ -890,6 +1032,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                       "navigator_paused",
                       now,
                       runUserMessageId,
+                      hasPreLaunchStopReport,
                     )
                   ) {
                     mutatedTaskIds.add(task.id);
@@ -908,6 +1051,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                       "checkout_busy",
                       now,
                       runUserMessageId,
+                      hasPreLaunchStopReport,
                     )
                   ) {
                     mutatedTaskIds.add(task.id);
@@ -923,6 +1067,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                       "capacity",
                       now,
                       runUserMessageId,
+                      hasPreLaunchStopReport,
                     )
                   ) {
                     mutatedTaskIds.add(task.id);
@@ -951,7 +1096,6 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                           blocked_reason = NULL,
                           deliverables_json = '[]',
                           completed_at = NULL,
-                          launch_cancelled_at = NULL,
                           run_id = ${lease.runId},
                           updated_at = ${now},
                           revision = revision + 1
@@ -964,7 +1108,6 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                       SET status = 'in_progress',
                           waiting_reason = NULL,
                           outcome_kind = NULL,
-                          launch_cancelled_at = NULL,
                           run_id = ${lease.runId},
                           updated_at = ${now},
                           revision = revision + 1
@@ -1060,6 +1203,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
         : yield* resolveCheckoutKeyForThread(input.threadId, boundTask);
     const checkoutKey =
       resolvedCheckoutKey ?? `${UNRESOLVED_CHECKOUT_KEY_PREFIX}${input.threadId}`;
+    const hasReportsTable = yield* tableExists("xtwork_leader_task_reports");
     let runUserMessageId: string | null =
       typeof input.userMessageId === "string" && input.userMessageId.trim().length > 0
         ? input.userMessageId.trim()
@@ -1068,9 +1212,22 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
       const preTask = yield* deps.taskQueue
         .getTask(taskId)
         .pipe(Effect.orElseSucceed(() => undefined));
+      let preHasStopReport = false;
+      if (hasReportsTable) {
+        const preStop = yield* sql<{ readonly reportKind: string }>`
+          SELECT report_kind AS "reportKind"
+          FROM xtwork_leader_task_reports
+          WHERE task_id = ${taskId}
+            AND run_id = ${`launch/stop:${taskId}`}
+            AND report_kind = 'stopped'
+          LIMIT 1
+        `.pipe(Effect.orElseSucceed(() => [] as const));
+        preHasStopReport = preStop.length > 0;
+      }
       if (
         preTask &&
         (preTask.launchCancelledAt !== null ||
+          preHasStopReport ||
           preTask.status === "cancelled" ||
           preTask.outcomeKind === "stopped")
       ) {
@@ -1082,6 +1239,12 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
       input.initialState === "held" &&
       taskId === null &&
       !isUnresolvedCheckoutKey(checkoutKey);
+    if (!insertHeldUser) {
+      const alreadyTerminal = yield* isRunAlreadyTerminalInStore(input.threadId, input.runId);
+      if (alreadyTerminal) {
+        return yield* getLease(input.threadId, input.runId);
+      }
+    }
     const enqueueResult = yield* sql
       .withTransaction(
         Effect.gen(function* () {
@@ -1125,7 +1288,27 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
               WHERE id = ${taskId}
               LIMIT 1
             `;
-            if (taskState && shouldAutoStopWorkRun(taskState, input.runId, runUserMessageId)) {
+            let hasPreLaunchStopReport = false;
+            if (hasReportsTable) {
+              const preStopRows = yield* sql<{ readonly reportKind: string }>`
+                SELECT report_kind AS "reportKind"
+                FROM xtwork_leader_task_reports
+                WHERE task_id = ${taskId}
+                  AND run_id = ${`launch/stop:${taskId}`}
+                  AND report_kind = 'stopped'
+                LIMIT 1
+              `;
+              hasPreLaunchStopReport = preStopRows.length > 0;
+            }
+            if (
+              taskState &&
+              shouldAutoStopWorkRun(
+                taskState,
+                input.runId,
+                runUserMessageId,
+                hasPreLaunchStopReport,
+              )
+            ) {
               if (taskState.lastSyncedRunId === input.runId) {
                 return { cancelledOnEnqueue: false, alreadySettledCancelled: true };
               }
@@ -1189,7 +1372,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
             .pipe(Effect.orElseSucceed(() => undefined))
         : undefined;
     const runUserMessageId =
-      preTask && preTask.launchCancelledAt !== null
+      preTask && (preTask.launchCancelledAt !== null || preTask.launchMessageId !== null)
         ? yield* resolveRunUserMessageId(threadId, runId)
         : null;
     const hasReportsTable = yield* tableExists("xtwork_leader_task_reports");
@@ -1229,15 +1412,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                 LIMIT 1
               `;
               alreadyTerminallyReported = existingTerminal.length > 0;
-              if (
-                !alreadyTerminallyReported &&
-                lease.stopReason === "user" &&
-                currentTask !== undefined &&
-                isCancelledInitialLaunchRun(currentTask, {
-                  id: runId,
-                  userMessageId: runUserMessageId,
-                })
-              ) {
+              if (!alreadyTerminallyReported && lease.stopReason === "user" && currentTask !== undefined) {
                 const preLaunchStop = yield* sql<{ readonly reportKind: string }>`
                   SELECT report_kind AS "reportKind"
                   FROM xtwork_leader_task_reports
@@ -1246,7 +1421,16 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                     AND report_kind = 'stopped'
                   LIMIT 1
                 `;
-                hasPreLaunchStopReport = preLaunchStop.length > 0;
+                if (
+                  preLaunchStop.length > 0 &&
+                  isCancelledInitialLaunchRun(
+                    currentTask,
+                    { id: runId, userMessageId: runUserMessageId },
+                    true,
+                  )
+                ) {
+                  hasPreLaunchStopReport = true;
+                }
               }
             }
             const taskAlreadySettledForRun =
@@ -1297,6 +1481,8 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                     revision = revision + 1
                 WHERE id = ${lease.taskId}
                   AND (run_id IS NULL OR run_id = ${runId})
+                  AND (last_synced_run_id IS NULL OR last_synced_run_id = ${runId})
+                  AND status NOT IN ('done', 'blocked')
                 RETURNING id
               `;
               if (syncedRows.length > 0) {
@@ -1947,9 +2133,13 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
       backgroundFibers.push(streamFiber);
     }
     const sweeperFiber = yield* Effect.forkDetach(
-      sweep().pipe(
-        Effect.ignore,
-        Effect.repeat(Schedule.spaced(Duration.millis(sweepIntervalMs))),
+      Effect.sleep(Duration.millis(sweepIntervalMs)).pipe(
+        Effect.andThen(
+          sweep().pipe(
+            Effect.ignore,
+            Effect.repeat(Schedule.spaced(Duration.millis(sweepIntervalMs))),
+          ),
+        ),
       ),
     );
     backgroundFibers.push(sweeperFiber);

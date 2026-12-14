@@ -1524,7 +1524,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
               continue;
             }
             terminalRunIds.push(run.id);
-            if (isCancelledInitialLaunchRun(task, run)) {
+            if (isCancelledInitialLaunchRun(task, run, hasPreLaunchStopReport)) {
               yield* supersedeUndeliveredNeedsUser(run.id);
               if (hasPreLaunchStopReport) {
                 committedTerminalByRunId.set(run.id, "stopped");
@@ -1696,8 +1696,18 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
           let nextRunId: string | null = task.runId;
           let nextLastSyncedRunId: string | null = task.lastSyncedRunId;
           let nextCompletedAt: number | null = task.completedAt;
-          let nextLaunchCancelledAt: number | null = task.launchCancelledAt;
           let shouldTriggerTodoSync = false;
+
+          const queuedStopRunIds = new Set<string>();
+          for (const candidate of [...executingRuns, ...queuedRuns]) {
+            if (isCancelledInitialLaunchRun(task, candidate, hasPreLaunchStopReport)) {
+              queuedStopRunIds.add(candidate.id);
+              cancelledLaunchRunsToStop.push({
+                runId: candidate.id,
+                userMessageId: candidate.userMessageId ?? null,
+              });
+            }
+          }
 
           const snapshotMissingCurrentRun =
             task.runId !== null &&
@@ -1710,7 +1720,11 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             const isNewRun =
               displayRun.id !== task.runId && displayRun.id !== task.lastSyncedRunId;
             const hasActiveTurn = runHasRunningProviderTurn(projection, displayRun);
-            const isCancelledInitialDisplay = isCancelledInitialLaunchRun(task, displayRun);
+            const isCancelledInitialDisplay = isCancelledInitialLaunchRun(
+              task,
+              displayRun,
+              hasPreLaunchStopReport,
+            );
 
             if (isCancelledInitialDisplay) {
               nextStatus = "cancelled";
@@ -1723,17 +1737,17 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
                 displayRun.status === "queued" ||
                 hasActiveTurn
               ) {
-                cancelledLaunchRunsToStop.push({
-                  runId: displayRun.id,
-                  userMessageId: displayRun.userMessageId ?? null,
-                });
+                if (!queuedStopRunIds.has(displayRun.id)) {
+                  queuedStopRunIds.add(displayRun.id);
+                  cancelledLaunchRunsToStop.push({
+                    runId: displayRun.id,
+                    userMessageId: displayRun.userMessageId ?? null,
+                  });
+                }
               } else if (TERMINAL_RUN_STATUSES.has(displayRun.status)) {
                 nextLastSyncedRunId = displayRun.id;
               }
             } else {
-              if (task.launchCancelledAt !== null) {
-                nextLaunchCancelledAt = null;
-              }
               nextResultSummary = meta.resultSummary;
               nextBlockedReason = meta.blockedReason;
               nextDeliverables = meta.deliverables;
@@ -1968,8 +1982,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             nextBlockedReason !== task.blockedReason ||
             nextDeliverablesJson !== prevDeliverablesJson ||
             nextRunId !== task.runId ||
-            nextLastSyncedRunId !== task.lastSyncedRunId ||
-            nextLaunchCancelledAt !== task.launchCancelledAt;
+            nextLastSyncedRunId !== task.lastSyncedRunId;
 
           const nextProjectedSeq = Math.max(task.lastProjectedSeq, snapshotSequence);
 
@@ -1987,7 +2000,6 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
                   last_synced_run_id = ${nextLastSyncedRunId},
                   last_projected_seq = ${nextProjectedSeq},
                   completed_at = ${nextCompletedAt},
-                  launch_cancelled_at = ${nextLaunchCancelledAt},
                   revision = revision + 1,
                   updated_at = ${now}
               WHERE id = ${task.id}
