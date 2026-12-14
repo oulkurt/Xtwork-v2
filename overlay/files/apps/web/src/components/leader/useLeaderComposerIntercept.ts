@@ -1,16 +1,143 @@
 import { toastManager } from "../ui/toast";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import { readLeaderDirectorySnapshot } from "./leaderDirectoryStore";
 import { parseLeadingNavigatorMention, parseRememberCommand } from "./leaderMentionParser";
 import {
   emitNavigatorCardsChanged,
   emitNavigatorsChanged,
+  isLeaderApiError,
   leaderRequest,
   type LeaderMentionItem,
 } from "./leaderTypes";
+import {
+  clearReplyQuote,
+  continueWorkTask,
+  createClientRequestId,
+  getActiveReplyQuote,
+  setReplyQuoteError,
+} from "./leaderWorkCardsStore";
 
 export interface LeaderComposerInterceptResult {
   readonly handled: boolean;
   readonly clearComposer?: boolean;
+}
+
+interface PendingReplyContinueAttempt {
+  readonly text: string;
+  readonly clientRequestId: string;
+  inFlight: boolean;
+}
+
+const pendingReplyContinueByKey = new Map<string, PendingReplyContinueAttempt>();
+
+export function resetWorkCardReplyAttemptsForTests(): void {
+  pendingReplyContinueByKey.clear();
+}
+
+export async function interceptWorkCardReplyQuoteSend(input: {
+  readonly prompt: string;
+  readonly activeThreadId: string | null;
+  readonly environmentId?: string;
+  readonly hasAttachments: boolean;
+  readonly isServerThread: boolean;
+  readonly isEn: boolean;
+}): Promise<LeaderComposerInterceptResult> {
+  if (typeof window === "undefined" || !window.desktopBridge) {
+    return { handled: false };
+  }
+  const quote = getActiveReplyQuote(input.activeThreadId);
+  if (!quote) {
+    return { handled: false };
+  }
+
+  if (input.hasAttachments) {
+    const message = input.isEn
+      ? "Reply-quote supports text only in V1. Remove attachments here or open the work thread directly."
+      : "引用回复暂仅支持纯文本，请移除附件后再发送，或直接打开该工作线程发送附件。";
+    setReplyQuoteError(quote.originThreadId, message);
+    toastManager.add({
+      type: "warning",
+      title: input.isEn ? "Reply-quote supports text only" : "引用回复暂仅支持纯文本",
+      description: message,
+    });
+    return { handled: true, clearComposer: false };
+  }
+
+  const trimmed = input.prompt.trim();
+  if (!trimmed) {
+    return { handled: true, clearComposer: false };
+  }
+
+  if (!input.isServerThread || !input.activeThreadId) {
+    return { handled: true, clearComposer: false };
+  }
+
+  const attemptKey = `${quote.originThreadId}\0${quote.taskId}`;
+  const existing = pendingReplyContinueByKey.get(attemptKey);
+  if (existing && existing.inFlight && existing.text === trimmed) {
+    return { handled: true, clearComposer: false };
+  }
+
+  const attempt: PendingReplyContinueAttempt =
+    existing && existing.text === trimmed
+      ? { ...existing, inFlight: true }
+      : {
+          text: trimmed,
+          clientRequestId: createClientRequestId("reply-continue"),
+          inFlight: true,
+        };
+  pendingReplyContinueByKey.set(attemptKey, attempt);
+  setReplyQuoteError(quote.originThreadId, null);
+
+  try {
+    await continueWorkTask({
+      originThreadId: quote.originThreadId,
+      taskId: quote.taskId,
+      text: trimmed,
+      clientRequestId: attempt.clientRequestId,
+      ...(input.environmentId ? { environmentId: input.environmentId } : {}),
+    });
+    pendingReplyContinueByKey.delete(attemptKey);
+    clearReplyQuote(quote.originThreadId);
+    toastManager.add({
+      type: "success",
+      title: input.isEn
+        ? `Sent to "${quote.title}"`
+        : `已回复工作线程「${quote.title}」`,
+    });
+    return { handled: true, clearComposer: true };
+  } catch (cause) {
+    attempt.inFlight = false;
+    pendingReplyContinueByKey.set(attemptKey, attempt);
+
+    if (isLeaderApiError(cause) && cause.code === "WORK_THREAD_APPROVAL_REQUIRED") {
+      const description = input.isEn
+        ? "This work thread is waiting for a native approval. Open the work thread to approve or deny it."
+        : "该工作线程正在等待原生审批，普通文本无法代替审批。请打开工作线程完成审批。";
+      setReplyQuoteError(quote.originThreadId, description);
+      toastManager.add({
+        type: "warning",
+        title: input.isEn ? "Approval required in work thread" : "工作线程正在等待审批",
+        description,
+      });
+      return { handled: true, clearComposer: false };
+    }
+
+    const description = formatXtworkError(cause, {
+      lang: input.isEn ? "en" : "zh",
+      draftPreserved: true,
+      fallback: input.isEn
+        ? "Failed to send reply to work thread."
+        : "回复工作线程失败，请重试。",
+    });
+    setReplyQuoteError(quote.originThreadId, description);
+    toastManager.add({
+      type: "error",
+      title: input.isEn ? "Failed to send work-thread reply" : "回复工作线程失败",
+      description,
+    });
+    return { handled: true, clearComposer: false };
+  }
 }
 
 export async function interceptLeaderComposerSend(input: {

@@ -626,3 +626,128 @@ index 0ac52a1f..a48cf4c5 100644
          </FirstRunGate>
        )}
        {/* Above both shells and the router, so drafts survive navigation, including to /welcome. */}
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 3e211144..6e1366a4 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -15,6 +15,7 @@ import { usePluginDockStore } from "./plugins/pluginDockStore";
+ import type { ReactNode } from "react";
+ import { LeaderSupervisoryBar } from "./leader/LeaderSupervisoryBar";
+ import { LeaderThreadCards } from "./leader/LeaderThreadCards";
++import { LeaderWorkCardsProvider } from "./leader/LeaderWorkCardsContext";
+ import { useLeaderDirectory } from "./leader/leaderDirectoryStore";
+ import { workspaceAreaProps } from "../lib/workspaceFocus";
+ import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+@@ -3664,6 +3665,13 @@ export default function ChatView(props: ChatViewProps) {
+               setThreadError={setThreadError}
+               setThreadErrorBannerDismissTick={setThreadErrorBannerDismissTick}
+             />
++            <LeaderWorkCardsProvider
++              environmentId={activeThread.environmentId}
++              threadId={activeThread.id}
++              enabled={isServerThread && isNavigatorThread}
++              onOpenThread={onOpenRelatedThreadStable}
++              onFocusComposer={focusComposerStable}
++            >
+             <div
+               {...conversationArea}
+               className="relative flex min-h-0 flex-1 flex-col bg-background"
+@@ -4115,6 +4123,7 @@ export default function ChatView(props: ChatViewProps) {
+                 </div>
+               </div>
+             </div>
++            </LeaderWorkCardsProvider>
+ 
+             {canOperatePreview && activeThreadRef && activeEnvironmentServerBrowser && !embedded ? (
+               <PreviewSessionSync threadRef={activeThreadRef} />
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 59cc8ed2..c639fe0b 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -122,6 +122,7 @@ import { ComposerStashMenu } from "./ComposerStashMenu";
+ import { useComposerTriggerState } from "./useComposerTriggerState";
+ import { useComposerMenuItems } from "./useComposerMenuItems";
+ import { LeaderComposerBanner } from "../leader/LeaderComposerBanner";
++import { LeaderReplyQuoteBar } from "../leader/LeaderReplyQuoteBar";
+ import { isStartOfComposerMentionTrigger } from "../leader/leaderMentionParser";
+ import { useComposerMultilinePrompt } from "./useComposerMultilinePrompt";
+ import {
+@@ -3599,6 +3600,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           onToggleMenu={toggleStashMenuStable}
+         />
+       </ComposerBanner.Dock>
++      <LeaderReplyQuoteBar activeThreadId={activeThreadId} />
+       <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} />
+       <div className="relative">
+         <ComposerSurface.Main
+diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
+index 43c072f1..9f157b74 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.tsx
+@@ -75,6 +75,7 @@ import {
+   resolveDisclosureRevealScrollDelta,
+ } from "./timelineScrollAnchoring";
+ import { AssistantSelectionToolbar } from "./AssistantSelectionToolbar";
++import { LeaderInlineWorkCards } from "../leader/LeaderInlineWorkCards";
+ import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
+ import { type AssistantCitationRequest } from "./AssistantCitationSource";
+ import { useAssistantCitationTarget } from "./useAssistantCitationTarget";
+@@ -1699,6 +1700,9 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
+       {row.kind === "message" && row.message.role === "assistant" ? (
+         <AssistantTimelineRow row={row} />
+       ) : null}
++      {row.kind === "message" && row.message.role !== "system" ? (
++        <LeaderInlineWorkCards messageId={row.message.id} />
++      ) : null}
+       {row.kind === "assistant-meta" ? <AssistantMetaTimelineRow row={row} /> : null}
+       {row.kind === "proposed-plan" ? <ProposedPlanTimelineRow row={row} /> : null}
+       {row.kind === "html-render" ? <HtmlRenderTimelineRow row={row} /> : null}
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index 01d654ee..e8d76972 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -58,7 +58,11 @@ import {
+ import { createModelSelection } from "@t3tools/shared/model";
+ import { type SetStateAction, useLayoutEffect, useRef } from "react";
+ import { useNavigate } from "@tanstack/react-router";
+-import { interceptLeaderComposerSend } from "../leader/useLeaderComposerIntercept";
++import {
++  interceptLeaderComposerSend,
++  interceptWorkCardReplyQuoteSend,
++} from "../leader/useLeaderComposerIntercept";
++import { getActiveReplyQuote } from "../leader/leaderWorkCardsStore";
+ import { useNavigatorLang } from "../leader/leaderTypes";
+ import {
+   isAtomCommandInterrupted,
+@@ -433,6 +437,31 @@ export function useComposerSend(input: ComposerSendInput) {
+     // What the user pressed send on; uploads below can take a while, and a redirect must not
+     // decline approvals for a draft that changed meanwhile.
+     const promptAtSend = promptRef.current;
++    const replyQuoteAtSend = getActiveReplyQuote(activeThread?.id ?? null);
++    if (replyQuoteAtSend !== null && !directAnnotation && !queuedRunEdit.isEditing) {
++      const replySendCtx = composerRef.current?.getSendContext();
++      const answeringForReplyQuote =
++        Boolean(activePendingUserInput) && replySendCtx?.answeringPendingUserInput !== false;
++      if (!answeringForReplyQuote) {
++        const replyQuoteIntercepted = await interceptWorkCardReplyQuoteSend({
++          prompt: promptAtSend,
++          activeThreadId: activeThread?.id ?? null,
++          environmentId,
++          hasAttachments:
++            composerImagesRef.current.length > 0 || draftHasNonPromptContent(composerDraftTarget),
++          isServerThread,
++          isEn: navigatorLang === "en",
++        });
++        if (replyQuoteIntercepted.handled) {
++          if (replyQuoteIntercepted.clearComposer && promptRef.current === promptAtSend) {
++            promptRef.current = "";
++            setComposerDraftPrompt(composerDraftTarget, "");
++            composerRef.current?.resetCursorState();
++          }
++          return;
++        }
++      }
++    }
+     if (
+       usageLimitsOffered &&
+       usageLimitsKey !== null &&

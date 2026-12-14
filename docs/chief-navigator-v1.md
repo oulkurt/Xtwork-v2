@@ -1,8 +1,8 @@
-# Chief Navigator V1 后端架构（Slices 1–6）
+# Chief Navigator V1 架构与实现（后端 Slices 1–6 & 前端 Phase A）
 
-本文档记录 `xtwork_v2` 总主管（Chief Navigator）V1 完整后端 6 个切片的架构设计与实现规范：总主管身份与安全迁移、真实工作线程派单与受控 MCP 工具、基于工作目录写锁的并发调度与 Pi 真只读模式、事件驱动投影与事务型汇报 outbox、双向继续工作与 WorkCard HTTP/SSE 协议，以及无项目工作线程原地保存为项目与完整权限矩阵。
+本文档记录 `xtwork_v2` 总主管（Chief Navigator）V1 完整后端 6 个切片与前端 Phase A 的架构设计与实现规范：总主管身份与安全迁移、真实工作线程派单与受控 MCP 工具、基于工作目录写锁的并发调度与 Pi 真只读模式、事件驱动投影与事务型汇报 outbox、双向继续工作与 WorkCard HTTP/SSE 协议、无项目工作线程原地保存为项目与完整权限矩阵，以及桌面端首次引导、内联工作卡片、引用回复与侧栏工作线程交互。
 
-所有新增业务逻辑均落在 `overlay/files/apps/server/src/im/`，上游接入通过最小补丁 `overlay/patches/067-chief-navigator-orchestration.patch` 完成，保持 `packages/contracts/src/rpc.ts`、`Orchestrator.ts` 与 `EventSink.ts` 零修改。
+所有新增业务逻辑均落在 `overlay/files/apps/server/src/im/` 与 `overlay/files/apps/web/src/components/leader/`，上游接入通过最小补丁 `overlay/patches/067-chief-navigator-orchestration.patch` 完成，保持 `packages/contracts/src/rpc.ts`、`Orchestrator.ts` 与 `EventSink.ts` 零修改。
 
 ## 1. Slice 1：总主管身份与安全迁移
 
@@ -146,12 +146,54 @@
 - 原地保留 `threadId`、对话历史与独立 scratch 目录文件；重复调用幂等返回同一 `{ projectId, threadId }`。
 - 事务更新 `xtwork_leader_tasks.project_id` 并递增 `revision`，提交后推送 SSE `upsert`（`isNoProject: false`、解析后的 `projectTitle`），并与原生 `thread.metadata-updated` 事件投影完全一致。
 
-## 7. 验证命令
+## 7. 前端 Phase A：WorkCard Store、首次引导门禁、内联卡片与引用回复
+
+所有前端业务逻辑与 UI 组件位于 `overlay/files/apps/web/src/components/leader/`，仅在 `overlay/patches/067-chief-navigator-orchestration.patch` 中为 7 个上游 Web 文件添加薄挂载点（`routes/__root.tsx`、`Sidebar.tsx`、`SidebarThreadRow.tsx`、`ChatView.tsx`、`MessagesTimeline.tsx`、`ChatComposer.tsx`、`useComposerSend.ts`）。
+
+### 7.1 WorkCard SSE Store 与目录状态
+- `leaderTypes.ts`：扩展 `LeaderProfile.defaultProjectId`、`NavigatorThreadCardsResponse.tasks`，新增 `WorkCard`、`WorkCardSseEvent`、`PrimaryLeaderResponse`、`CreatePrimaryLeaderResponse`、`ContinueWorkTaskResponse`、`PromoteWorkThreadResponse`、`StopWorkTaskResponse`、`DispatchedWorkThreadSummary` 及保留 `status`/`code` 的 `leaderApiRequest`。
+- `leaderDirectoryStore.ts`：追踪 `primaryLeaderId`、`onboardingRequired` 与 `workTaskByThreadId`（提供 `fetchPrimaryLeaderState`、`setPrimaryLeaderState`、`fetchDispatchedWorkThreads`、`upsertWorkThreadMeta`、`removeWorkThreadMeta`、`getWorkThreadMeta`、`isDispatchedWorkThread`、`useDispatchedWorkThreadMeta`），由 SSE 与 `/tasks` 同步更新，驱动侧栏工作线程标识与折叠。
+- `leaderWorkCardsStore.ts`：
+  - 按 `(environmentId, originThreadId)` 管理连接与卡片状态，使用带 `desktop-bootstrap` bearer 的 `fetch` + `AbortController` 订阅 `GET /api/xtwork/im/threads/:originThreadId/navigator-cards/events`，断线后按指数退避自动重连并接收完整 `snapshot` 同步。
+  - 严格执行 `revision` 单调性（低版本 `upsert`/`remove` 被拒绝；同版本 `remove` 优先于 `upsert`，不会复活已删除卡片）。
+  - 按 `originMessageId` 建立稳定引用索引及细粒度消息监听器（`useMessageWorkCards`），两阶段锚点迁移时仅通知受影响的消息行，无关消息零重渲染。
+  - 管理每对话独立的引用回复状态（`ActiveReplyQuote`、`setReplyQuote`、`clearReplyQuote`、`useActiveReplyQuote`、`setReplyQuoteError`）并封装 `continueWorkTask`、`stopWorkTask`、`promoteWorkThread` 变更调用。
+
+### 7.2 首次总主管引导门禁与侧栏交互
+- `ChiefNavigatorOnboardingGate.tsx`：挂载于 `routes/__root.tsx` 的桌面端认证后壳层内，调用 `GET /api/xtwork/im/leaders/primary`：
+  - 老用户（`onboardingRequired === false`）零闪烁直接放行。
+  - 全新安装（`onboardingRequired === true`）展示居中创建页：头像预览与随机（`NavigatorBotAvatar`）、可编辑名称与随机按钮、职责预设、默认项目选择器（默认“无项目”，排除内部 scratch 项目）。
+  - 使用表单级持久化 `clientRequestId` 调用 `POST /api/xtwork/im/leaders/primary`，瞬态建线程失败重试严格幂等不重复创建领航员；成功后更新目录状态、派发 `xtwork:leaders-changed` 并直接跳转至总主管专属对话。
+- `LeaderSidebarSlot.tsx` & `LeaderSupervisoryBar.tsx`：
+  - 总主管始终置顶（index 0）并展示“总主管 / Chief”徽标。
+  - 非总主管活跃领航员支持“设为总主管”（`PATCH /leaders/primary`），领航员创建表单与行内/设置面板均支持配置 `defaultProjectId`（`PATCH /leaders/:id`）；当尚未存在领航员时侧栏新建表单走幂等 `POST /leaders/primary`。
+- `leaderSidebarWorkThreads.tsx` + `Sidebar.tsx` + `SidebarThreadRow.tsx`：
+  - 派发工作线程仅在所属项目或“无项目”下出现一次，不重复出现在领航员区。
+  - 侧栏行渲染柔和的派发来源图标及悬停提示（展示派发总主管与执行领航员名称、只读标识）。
+  - 单项目下超过 3 条派发工作线程时自动折叠并显示 `+N 更多派发对话` / `+N more dispatched threads` 切换按钮（当前激活路由线程始终保留可见）。
+  - 派发工作线程禁用右键/线程菜单中的“转为领航员”（`!isDispatchedWorkThread(thread.id)`）。
+
+### 7.3 内联工作卡片与引用回复拦截规则
+- `LeaderWorkCardsContext.tsx`（挂载于 `ChatView.tsx`）：仅在桌面端领航员/总主管服务端对话激活 SSE 订阅，并在切换对话或卸载时自动释放流与清空当前引用回复。
+- `LeaderInlineWorkCards.tsx`（挂载于 `MessagesTimeline.tsx` 已测量的消息行内部，而非 `assistant-meta`）：
+  - 普通消息无卡片时返回 `null`（零布局偏移），卡片严格以 `card.taskId` 为 React key。
+  - 完整呈现状态/等待原因（`进行中`、`等待同目录写入`、`等待并发名额`、`领航员已暂停`、`准备中`、`等待审批`、`需要你`、`正在停止`、`已完成`、`已停止`、`执行失败`）、执行领航员、项目/无项目标签、只读标识、摘要/阻塞原因、交付物与汇报状态。
+  - 接入全部真实动作：`打开`、`回复`（设置引用条并聚焦输入框）、`停止`（活跃/等待态）与 `保存为项目`（非运行中无项目工作线程）。
+- `LeaderReplyQuoteBar.tsx`（挂载于 `ChatComposer.tsx` 输入框上方）与 `useLeaderComposerIntercept.ts`（接入 `useComposerSend.ts` 常规斜杠/提及解析之前）：
+  - 展示 `↩ 回复「任务标题」 · 执行者`、快捷打开、关闭按钮 `×` 及内联错误提示；`Escape` 仅在引用条激活时清除引用，不影响正常 Esc 行为；切换对话自动清除引用。
+  - V1 引用回复仅路由纯文本：原生待回答输入（`answeringQuestion`）、排队消息编辑（`queuedRunEdit.isEditing`）与直接批注（`directAnnotation`）保持原生链路不被误拦截；携带附件时拦截并弹出纯文本提示，完整保留附件、草稿与引用条。
+  - 纯文本发送使用按 `(originThreadId, taskId, text)` 持久化的 `clientRequestId` 调用 `POST /threads/:id/tasks/:taskId/continue`：成功后清除引用条，并仅在草稿未发生中途修改（`promptRef.current === promptAtSend`）时清空输入框；失败保留引用条与草稿，遇到 `409 WORK_THREAD_APPROVAL_REQUIRED` 明确提示打开工作线程处理原生审批。
+
+## 8. 验证命令
 
 ```sh
 export PATH="/Users/mizu/Downloads/02-Projects/xtwork_v2/.build/node-host-26.13.1/bin:$PATH"
 node scripts/prepare.mjs
-cd .build/t3code/apps/server
+cd .build/t3code/apps/web
+pnpm exec vp run typecheck
+pnpm exec vp test run --project unit src/components/leader
+pnpm exec vp test run --project browser src/components/leader
+cd ../server
 pnpm run typecheck
 pnpm exec vp test run \
   src/im/XtworkLeaderSlice1.test.ts \
@@ -165,8 +207,6 @@ pnpm exec vp test run \
   src/im/XtworkImSecurity.test.ts \
   src/im/XtworkPhase3Guardrails.test.ts \
   src/im/XtworkNavigatorBotUpgrade.test.ts
-pnpm exec vp test run src/im/XtworkLeaderTaskProjection.test.ts
-pnpm exec vp test run src/im/XtworkCheckoutScheduler.test.ts
 pnpm exec vp test run \
   src/orchestration-v2/EffectWorker.test.ts \
   src/orchestration-v2/ThreadLaunchService.test.ts \
@@ -176,10 +216,10 @@ cd ../../packages/provider-pi
 pnpm exec vp test run src/server/xtworkReadOnly.test.ts src/server/mcpExtensionSource.test.ts
 cd ../../../..
 node scripts/check-all.mjs
-node scripts/check-repo-invariants.mjs --diff 1dba247
+node scripts/check-repo-invariants.mjs --diff a4c0b74
 ```
 
-## 8. 关联文档
+## 9. 关联文档
 
 - 旧版领航员后台任务队列（Phase 2）：[navigator-task-queue.md](./navigator-task-queue.md)
 - 领航员记忆与跨对话提及（Phase 1）：[navigator-memory-and-mentions.md](./navigator-memory-and-mentions.md)
