@@ -27,14 +27,14 @@
 
 ### 任务增量字段与缓存边界
 - 服务端模块：`overlay/files/apps/server/src/im/XtworkLeaderTaskQueue.ts`、`overlay/files/apps/server/src/im/XtworkLeaderWorkThreads.ts`
-- `xtwork_leader_tasks` 事务内增量补齐 14 列：`origin_leader_id`、`origin_thread_id`、`origin_run_id`、`origin_request_message_id`、`origin_message_id`、`dispatch_group_id`、`dispatch_hash`、`workspace_mode`、`outcome_kind`、`waiting_reason`、`deliverables_json`、`last_synced_run_id`、`last_projected_seq`、`revision`，以及唯一/查询索引 `ux_leader_work_thread`、`ix_leader_work_origin`、`ix_leader_work_group`。
+- `xtwork_leader_tasks` 事务内增量补齐 14 列：`origin_leader_id`、`origin_thread_id`、`origin_run_id`、`origin_request_message_id`、`origin_message_id`、`dispatch_group_id`、`dispatch_hash`、`workspace_mode`、`outcome_kind`、`waiting_reason`、`deliverables_json`、`last_synced_run_id`、`last_projected_seq`、`revision`，以及唯一/查询索引 `ux_leader_work_thread`、`ix_leader_work_origin`、`ix_leader_work_group`；同时创建按运行隔离的显式结果元数据表 `xtwork_leader_task_run_meta(task_id, run_id, outcome_kind, result_summary, blocked_reason, deliverables_json, updated_at)`，彻底隔离不同运行回合的 `needs_user`、摘要与交付物。
 - 统一列清单与纯行水合函数 `hydrateRow`；`taskBindingByThread` 缓存仅在事务提交后通过 `registerTaskBindings` 更新。
 - 旧版 `drainLeaderQueue` 与 `reconcileStaleTasks` 限定在 `origin_thread_id IS NULL`，新工作线程不再经过 `semaphoreForLeader`。
 
 ### 幂等派单与工作区规则
 - `dispatchGroup` 从认证后的 MCP invocation 提取来源线程、运行和 provider session（`ProviderSessionManager` 在复用本地总主管与工作线程会话的每一回合都会刷新受信任的 MCP `runId` 绑定），强制要求来源为本机当前总主管的专属对话，并由服务端从活跃 run 读取 `originRequestMessageId = run.userMessageId`。
 - 使用 `(origin, clientRequestId)` 确定性派生 `dispatch_group_id`、组内 `task_id`、`thread_id`、`launchCommandId` 与 `initialMessageId`；`dispatch_hash` 基于默认项目展开前的原始归一化输入计算，重放直接返回首次持久化的任务，同键不同内容返回 `DISPATCH_HASH_CONFLICT`。
-- 批内逐项启动前先执行原子条件认领（跳过已取消项），启动前失败（scratch 不可用或 `ThreadLaunchService.launch` 失败）在单事务内原子结算 `blocked + failed` 并写入 `run_id = "launch/" + launchCommandId` 的 outbox 失败汇报（不伪造真实 T3 runId）；启动后按 `revision` 与非停止状态条件更新，发射期间被取消时立即中止新启动 run。
+- 批内逐项启动前先执行原子条件认领（跳过已取消项），启动前失败（scratch 不可用或 `ThreadLaunchService.launch` 失败）按 `run_id IS NULL` 与未停止状态原子结算 `blocked + failed` 并写入 `run_id = "launch/" + launchCommandId` 的 outbox 失败汇报（不因锚点迁移导致的 `revision` 递增而漏结算，也不伪造真实 T3 runId）；启动后按 `run_id` 与非停止状态条件更新，发射期间被取消时立即中止新启动 run。
 - `assigneeLeaderId` 直接写入 `leader_id`，通过 `ThreadLaunchService.launch` 启动真实顶层线程，无额外交接线程。
 - 真实项目校验总主管与执行领航员的 `awarenessScope` 交集，不存在或无权时明确失败；无项目调用 `ensureScratchProject` 与 `folderForThread` 分配独立目录，若返回 `Option.none()` 则立即失败，禁止退回共享 scratch 根目录。
 
@@ -52,7 +52,7 @@
 
 ### 可验证超时与停止
 - 默认 15 分钟执行超时从 `admitted_at` 起算（排队不计入）。
-- 超时或用户停止将租约置为 `stopping` 并标记 `waiting_reason = 'stopping'`，发送 `run.interrupt`；宽限期内未确认停止时携带明确 `runId` 调用 `ThreadManagementService.forceStopThread`；仅在正向确认目标 run 与所有关联 provider turn 均已终态后，才在同一 SQLite 事务内原子结算任务状态、写入 `failed`（超时）或 `stopped`（用户停止）汇报 outbox 并释放租约，事务提交后再触发 SSE 推送、唤醒汇报消费者并执行下一轮调度（释放 `stopLock` 后再调 `schedule()`，严格无锁嵌套）。
+- 超时或用户停止均严格绑定具体 `runId`：将目标租约置为 `stopping` 并标记 `waiting_reason = 'stopping'`，发送 `run.interrupt`；宽限期内未确认停止时携带明确 `runId` 调用 `ThreadManagementService.forceStopThread`；仅在正向确认目标 run 与所有关联 provider turn 均已终态后，才在同一 SQLite 事务内检查 `(task_id, run_id)` 尚未提交其他终态汇报并原子结算任务状态（SQL 条件限定 `run_id = target OR run_id IS NULL`，绝不覆盖后续新 run）、清理未投递的 `needs_user`、写入单份 `failed`（超时）或 `stopped`（用户停止）汇报 outbox 并释放租约。已停止任务通过 `continueTask` 或直接发消息启动的新 run 不再被旧停止状态打断，且启动新 run 时自动清空旧回合展示摘要与交付物。事务提交后再触发 SSE 推送、唤醒汇报消费者并执行下一轮调度（释放 `stopLock` 后再调 `schedule()`，严格无锁嵌套）。
 
 ## 4. Slice 4：事件投影、两阶段锚定与事务型汇报 Outbox
 
@@ -63,11 +63,11 @@
 
 ### 两阶段 `origin_message_id` 锚定
 - 派单时写入 `origin_run_id` 与 `origin_request_message_id = run.userMessageId`，`origin_message_id` 初始为 `NULL`；此时 `WorkCard.originMessageId` 回退锚定到 `origin_request_message_id`。
-- 当总主管线程的 `origin_run_id` 在 `turnItems` 中出现可展示的 `assistant_message`（非空 `messageId`；若存在 `final_answer` 或非 `commentary` 回复优先选取）时，在单事务中将该回合派发的整组任务 `origin_message_id` 一次性迁移并递增 `revision`，提交后向 SSE 推送 `upsert`。
-- 若 `origin_run_id` 到达终态仍无 `assistant_message`，将 `origin_message_id` 固定为 `origin_request_message_id`。
+- 当总主管线程的 `origin_run_id` 在 `turnItems` 中出现已完成且非流式的正式 `assistant_message`（`status === "completed"`、`streaming !== true`，且排除 `commentary` 与 `partial_answer` 草稿，优先 `final_answer`）时，在单事务中将该回合派发的整组任务 `origin_message_id` 一次性迁移并递增 `revision`，提交后向 SSE 推送 `upsert`。流式草稿绝不会提前锁定锚点。
+- 若 `origin_run_id` 到达终态仍无正式 `assistant_message`，回退选用最终候选或将 `origin_message_id` 固定为 `origin_request_message_id`。
 
 ### 工作线程状态机与事件投影规则
-订阅 `OrchestratorV2.streamDomainEvents`（覆盖 `run.created`、`run.updated`、`provider-turn.updated`、`runtime-request.updated`、`message.updated`、`turn-item.updated`、`thread.metadata-updated`、`thread.archived`、`thread.deleted`），按 `threadId` 合并突发事件、同线程串行、跨线程并行，并在事件流重连时自动全量补偿扫描。
+订阅 `OrchestratorV2.streamDomainEvents`（覆盖 `run.created`、`run.updated`、`provider-turn.updated`、`runtime-request.updated`、`message.updated`、`turn-item.updated`、`thread.metadata-updated`、`thread.archived`、`thread.deleted`），按 `threadId` 合并突发事件、同线程串行、跨线程并行；每次启动及重连均严格先订阅新事件流并缓冲期间事件，再全量补偿扫描，最后释放缓冲事件，彻底消除重连漏事件窗口。
 
 | 场景 | status | outcomeKind | waitingReason | Outbox 汇报 |
 | --- | --- | --- | --- | --- |
@@ -84,33 +84,34 @@
 | 用户停止 / 线程归档删除 | `cancelled` | `stopped` | `null` | 原子写入 `stopped` |
 
 核心投影保障：
-- **单调快照序号保护**：读取 `ProjectionStoreV2.getThreadSnapshot(threadId)`，若 `snapshotSequence < last_projected_seq` 则直接忽略过期快照。
-- **活跃优先与多回合扫描**：同时存在执行中与排队中的未来 run 时优先展示执行中 run；新 run 创建后忽略旧 run 的延迟事件；同步/恢复时扫描线程上所有未汇报终态 run，由 `(task_id, run_id, report_kind)` 主键幂等去重。
+- **单调快照序号与单次终态结算保护**：读取 `ProjectionStoreV2.getThreadSnapshot(threadId)`，若 `snapshotSequence < last_projected_seq` 则直接忽略过期快照；每个 `(task_id, run_id)` 严格只允许一份权威终态汇报（`completed`/`failed`/`stopped`），超时或停止与 `completed` 并发竞态时已提交终态不可被翻转，`onTodoSync` 最多触发一次，且任何终态/停止转换都会同步将未投递的 `needs_user` 标为 `superseded_at`。
+- **按运行隔离元数据与多回合扫描**：同时存在执行中与排队中的未来 run 时优先展示执行中 run；显式 `navigator__task_update` 写入 `xtwork_leader_task_run_meta(task_id, run_id)`，每回合严格按自身 `run_id` 取用摘要、问题与交付物，重做不继承旧交付物、未来排队 run 也不丢失旧运行显式交付物；同步/恢复时按 run 顺序扫描所有未汇报终态 run，由 `(task_id, run_id, report_kind)` 与终态唯一性守卫幂等去重。
 - **摘要兜底与项目同步**：正常完成且本回合未通过 `navigator__task_update` 设置 `resultSummary` 时，从本回合最后一条助手消息提取简洁兜底摘要；`thread.metadata-updated` 自动同步 `project_id`（scratch 项目映射为 `null`，保存为项目后更新为真实 `projectId`）。
 
 ### 可靠汇报 Outbox 消费者
-- 独立 `reportConsumerLock`（与 `stopLock`、`scheduleLock`、线程投影锁完全解耦），按 `(taskId, runId, reportKind)` 确定性生成 `commandId` 与 `messageId`。
+- 独立 `reportConsumerLock`（与 `stopLock`、`scheduleLock`、线程投影锁完全解耦），按 `(taskId, runId, reportKind)` 确定性生成 `commandId` 与 `messageId`；每条报告在调用 `orchestrator.dispatch` 前均重新查询 SQLite 确认 `delivered_at IS NULL AND superseded_at IS NULL`，杜绝批内已被覆盖的过期审批继续发送。
 - 向原始 `originThreadId` 发送原生 `message.dispatch`（`createdBy: "agent"`、`creationSource: "server"`、`dispatchMode: { type: "queue_after_active" }`、`notification: { source: { kind: "system" }, outcome, summary, detail }`）。
 - 收到 accepted 或 replayed 回执后在事务内写 `delivered_at` 并递增 `revision`（推送 `reportState: "delivered"`）；ACK 丢失崩溃重启后以同一 `commandId`/`messageId` 幂等重放，总主管只收到一次。
-- 瞬态失败采用指数退避重试；原生永久拒绝（`OrchestratorCommandRejectedError`、`OrchestratorCommandPreviouslyRejectedError`、`OrchestratorCommandIdConflictError` 等）或原始总主管/原始对话已归档删除时停止无限重试、记录 `last_error` 并在卡片呈现 `reportState: "failed"`，严禁改投其他领航员。
+- 瞬态失败（含领航员查询、任务查询或线程查询瞬态异常）采用指数退避重试，绝不误标永久失败；仅在确认领航员/原始对话已归档或删除、或收到原生永久拒绝（`OrchestratorCommandRejectedError`、`OrchestratorCommandPreviouslyRejectedError`、`OrchestratorCommandIdConflictError` 等）时停止重试、记录 `last_error` 并在卡片呈现 `reportState: "failed"`，严禁改投其他领航员。`computeReportState` 优先匹配当前/最近同步 `run_id` 并以 `(created_at DESC, rowid DESC)` 稳定打破同时间戳平局。
 - 原始总主管处于 `paused` 时保留待发报告（不计失败次数），恢复总主管后立即调用 `wakeReportConsumer()` 补发。
 
 ### 启动恢复顺序（Blueprint 5.3）与 Fail-Closed
-`XtworkIm.layer` 初始化 `leaders`、`taskQueue`、`taskProjection`、`checkoutScheduler` 与 `workThreads`；若任一核心组件初始化失败，不吞错，而是注册失败恢复闭包使 `recoverRegisteredCoordinator({ required: true })` 直接 fail-closed 阻断 `startEffectWorker`。正常启动顺序严格执行：
+`XtworkIm.layer` 初始化 `leaders`、`taskQueue`、`taskProjection`、`checkoutScheduler` 与 `workThreads`；若任一核心组件初始化失败，不吞错，而是注册失败恢复闭包使 `recoverRegisteredCoordinator({ required: true })` 直接 fail-closed 阻断 `startEffectWorker`。正常启动顺序在严格恢复围栏（`beginStartupRecovery` 禁止期间一切 `schedule()` 准入）内执行，任一步骤发生快照读取、报告写入或表结构异常均直接失败并回滚关闭门禁：
 1. 数据库迁移与缓存初始化完成（`routesReady`）
 2. 原生运行与委托恢复完成（`serverRuntimeStartup`）
-3. `taskProjection.startEventSubscription()` 安装事件订阅 + `taskProjection.reconcileAllBoundThreads()` 扫描全部已绑定工作线程（含 `done`）与待锚定总主管线程
-4. `checkoutScheduler.recoverOnStartup()` 恢复/清理租约、补录待启动 outbox run 并执行 `schedule()`
-5. 启用 `EffectOutbox` 租约领取门槛并唤醒执行器
-6. `taskProjection.startReportConsumer()` 启动汇报 outbox 消费者与后台循环；作用域释放时统一中断全部光纤并清空 SSE 订阅者。
+3. `checkoutScheduler.beginStartupRecovery()` 开启启动恢复围栏，并先调用 `recoverActiveUserLeases({ strict: true })` 恢复全部活跃用户线程的 `held` 租约
+4. `taskProjection.startEventSubscription({ deferDrain: true })` 先安装实时事件订阅（暂存期间事件）+ `taskProjection.reconcileAllBoundThreads({ strict: true })` 校验报告表结构并严格扫描全部已绑定工作线程（含 `done`）与待锚定总主管线程
+5. `checkoutScheduler.recoverOnStartup({ strict: true, releaseRecoveryFence: true })` 清理陈旧/停止中租约、补录待启动 outbox run、解除围栏后执行唯一一次 `schedule()`，随后启用 `EffectOutbox` 租约领取门槛并唤醒执行器
+6. `taskProjection.enableEventDrain()` 释放启动期间缓冲事件 + `taskProjection.startReportConsumer({ strict: true })` 启动汇报 outbox 消费者与后台循环；作用域释放或恢复失败时统一中断全部光纤并主动结束所有 SSE 连接。
 
 ## 5. Slice 5：统一继续工作、`navigator__task_continue` 与 WorkCard HTTP/SSE
 
 ### 统一继续工作入口 `continueTask`
-- 位于 `XtworkLeaderWorkThreads.ts`：`continueTask({ taskId, text, clientRequestId, caller }) => { taskId, threadId, runId, delivery: "steered" | "queued" | "started" }`。
+- 位于 `XtworkLeaderWorkThreads.ts`：`continueTask({ taskId, text, clientRequestId, caller }) => { taskId, threadId, runId, delivery: "steered" | "queued" | "started", replayed }`。
+- 新增幂等记录表 `xtwork_leader_task_continuations(task_id, client_request_id, text_hash, command_id, message_id, run_id, delivery, created_at)`：相同 `(taskId, clientRequestId)` 且文本哈希一致时直接幂等返回 `replayed: true`，相同 ID 携带不同文本时返回 `409 CONTINUE_HASH_CONFLICT`。
 - 严格校验调用者来源（桌面路径校验 `originThreadId`，`primary_navigator` 校验当前总主管专属线程与任务来源一致）、非空文本与 `clientRequestId`、执行领航员未归档、工作线程未归档/未删除且不处于 `stopping`。
-- **审批硬隔离**：当工作线程存在未处理的原生审批 `runtimeRequest`（`command` / `file-read` / `file-change` / `permission` / `mcp-elicitation`）时，以 `WORK_THREAD_APPROVAL_REQUIRED`（HTTP 409）拒绝普通文本继续，禁止普通文本冒充审批。
-- 使用 `(taskId, clientRequestId)` 确定性派生 `commandId` 与 `messageId` 保证重放幂等；允许对 `done`、`blocked`、`cancelled` 任务重新排队（不受旧版 `maxAttempts` 限制），仅重置当次运行结果与交付物字段，保留历史汇报 outbox。
+- **审批硬隔离（Fail-Closed）**：当工作线程存在未处理的原生审批 `runtimeRequest`（`command` / `file-read` / `file-change` / `permission` / `mcp-elicitation`）时，以 `WORK_THREAD_APPROVAL_REQUIRED`（HTTP 409）拒绝普通文本继续；若快照与记录均读取失败，则 fail-closed 返回 `503 WORK_THREAD_STATE_UNAVAILABLE`，绝不放行普通文本。
+- 使用 `(taskId, clientRequestId)` 确定性派生 `commandId` 与 `messageId` 保证重放幂等；允许对 `done`、`blocked`、`cancelled` 任务重新排队（不受旧版 `maxAttempts` 限制），仅在 `last_projected_seq` 未前进且目标 run 尚未终态结算时才条件写入乐观状态（防止延迟返回覆盖更新的投影），并保留历史汇报 outbox。
 - 复用原生 `message.dispatch`（`deliveryIntent: "auto"`、`dispatchMode: { type: "queue_after_active" }`）与 `CommandPolicy.resolveMessageDispatchIntent` 语义，精确返回 `steered`、`queued` 或 `started`。
 
 ### MCP 工具与完整权限矩阵
@@ -132,7 +133,7 @@
 | 方法与路径 | 行为 |
 | --- | --- |
 | `GET /threads/:id/navigator-cards` | 保留 `mentions` 与 `memoryReceipts`，新增 `tasks: WorkCard[]`（19 字段完整协议） |
-| `GET /threads/:id/navigator-cards/events` | SSE 事件流（`snapshot`、`upsert`、`remove`、`heartbeat`）：先注册订阅再读快照，并发增量先缓冲并在快照后按 `revision` 单调去重合并，断线自动退订 |
+| `GET /threads/:id/navigator-cards/events` | SSE 事件流（`snapshot`、`upsert`、`remove`、`heartbeat`）：先注册按 `taskId` 合并的增量缓冲再读快照，始终确保 `snapshot` 作为首帧发送、无有界滑动队列覆盖丢失，按 `(revision, kind)` 严格去重同 revision `remove`，断线自动退订且 `shutdown()` 时主动关闭全部连接并停止心跳 |
 | `POST /threads/:id/tasks/:taskId/continue` | 校验 `:id === task.originThreadId`，调用 `continueTask`，返回 `{ task, card, continuation }` |
 | `POST /threads/:id/tasks/:taskId/stop` | 校验 `:id === task.originThreadId`，调用 `checkoutScheduler.stopTask` |
 | `POST /threads/:id/tasks/:taskId/promote` | 校验 `:id === task.originThreadId`，调用 `promoteWorkThread`，返回 `{ projectId, threadId, task, card }` |

@@ -85,7 +85,33 @@ type TaskScheduleRow = {
   readonly outcomeKind: string | null;
   readonly waitingReason: string | null;
   readonly runId: string | null;
+  readonly lastSyncedRunId: string | null;
 };
+
+function shouldAutoStopWorkRun(
+  task: {
+    readonly status: string;
+    readonly outcomeKind: string | null;
+    readonly waitingReason: string | null;
+    readonly runId: string | null;
+    readonly lastSyncedRunId: string | null;
+  },
+  runId: string,
+): boolean {
+  const isPreRunCancel =
+    task.runId === null &&
+    task.lastSyncedRunId === null &&
+    (task.status === "cancelled" || task.outcomeKind === "stopped");
+  if (isPreRunCancel) {
+    return true;
+  }
+  return (
+    task.runId === runId &&
+    (task.status === "cancelled" ||
+      task.outcomeKind === "stopped" ||
+      task.waitingReason === "stopping")
+  );
+}
 
 export const UNRESOLVED_CHECKOUT_KEY_PREFIX = "unresolved:";
 
@@ -265,6 +291,7 @@ export interface CheckoutScheduler {
   readonly onRunSettled: (input: {
     readonly threadId: string;
     readonly runId: string;
+    readonly deferSchedule?: boolean;
   }) => Effect.Effect<boolean, ImError>;
   readonly requestStop: (input: {
     readonly threadId: string;
@@ -278,10 +305,18 @@ export interface CheckoutScheduler {
   readonly confirmAndSettleStop: (
     threadId: string,
     runId: string,
+    options?: { readonly deferSchedule?: boolean },
   ) => Effect.Effect<{ readonly released: boolean; readonly escalated: boolean }, ImError>;
   readonly sweep: () => Effect.Effect<void, ImError>;
+  readonly beginStartupRecovery: () => Effect.Effect<void>;
+  readonly finishStartupRecovery: () => Effect.Effect<void>;
+  readonly recoverActiveUserLeases: (options?: {
+    readonly strict?: boolean;
+  }) => Effect.Effect<void, ImError>;
   readonly recoverOnStartup: (options?: {
     readonly startBackgroundLoops?: boolean;
+    readonly strict?: boolean;
+    readonly releaseRecoveryFence?: boolean;
   }) => Effect.Effect<void, ImError>;
   readonly shutdown: () => Effect.Effect<void>;
   readonly listLeases: () => Effect.Effect<readonly RunLeaseRecord[], ImError>;
@@ -305,6 +340,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
   const forceStopAttempted = new Set<string>();
   const backgroundFibers: Array<Fiber.Fiber<unknown, unknown>> = [];
   let loopsStarted = false;
+  let recoveryFenceActive = false;
 
   const nowMs = (): Effect.Effect<number> =>
     deps.now ? Effect.sync(deps.now) : Clock.currentTimeMillis;
@@ -351,22 +387,25 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
     )
     .pipe(Effect.mapError(imError));
 
-  const tableExists = (tableName: string): Effect.Effect<boolean> =>
-    sql<{ readonly name: string }>`
+  const tableExists = (tableName: string, strict = false): Effect.Effect<boolean, ImError> => {
+    const query = sql<{ readonly name: string }>`
       SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${tableName} LIMIT 1
-    `.pipe(
-      Effect.map((rows) => rows.length > 0),
-      Effect.orElseSucceed(() => false),
-    );
+    `.pipe(Effect.map((rows) => rows.length > 0));
+    return strict
+      ? query.pipe(Effect.mapError(imError))
+      : query.pipe(Effect.orElseSucceed(() => false));
+  };
 
   const loadBoundTask = Effect.fnUntraced(function* (
     threadId: string,
+    strict = false,
   ) {
     const cached = deps.taskQueue.getTaskBindingByThreadSync(threadId);
     if (cached) return cached;
-    const dbTask = yield* deps.taskQueue
-      .getTaskByThreadId(threadId)
-      .pipe(Effect.orElseSucceed(() => undefined));
+    const query = deps.taskQueue.getTaskByThreadId(threadId);
+    const dbTask = strict
+      ? yield* query.pipe(Effect.mapError(imError))
+      : yield* query.pipe(Effect.orElseSucceed(() => undefined));
     if (!dbTask) return undefined;
     return {
       taskId: dbTask.id,
@@ -549,19 +588,39 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
 
   const updateTaskWaitingReasonInTxn = Effect.fnUntraced(function* (
     task: TaskScheduleRow,
+    runId: string,
     reason: TaskWaitingReason,
     now: number,
   ) {
-    if (
-      task.status === "cancelled" ||
-      task.status === "done" ||
-      task.outcomeKind === "stopped" ||
-      task.waitingReason === "stopping"
-    ) {
+    if (shouldAutoStopWorkRun(task, runId)) {
       return false;
     }
-    if (task.status === "in_progress" && task.waitingReason === reason) {
+    if (task.runId !== null && task.runId !== runId) {
       return false;
+    }
+    const isNewRun = task.runId !== runId;
+    if (!isNewRun && task.status === "in_progress" && task.waitingReason === reason) {
+      return false;
+    }
+    if (isNewRun) {
+      const updated = yield* sql<{ readonly id: string }>`
+        UPDATE xtwork_leader_tasks
+        SET status = 'in_progress',
+            waiting_reason = ${reason},
+            outcome_kind = NULL,
+            result_summary = NULL,
+            blocked_reason = NULL,
+            deliverables_json = '[]',
+            completed_at = NULL,
+            run_id = ${runId},
+            updated_at = ${now},
+            revision = revision + 1
+        WHERE id = ${task.id}
+          AND (run_id IS NULL OR run_id = ${runId})
+          AND (status != 'cancelled' OR run_id IS NOT NULL OR last_synced_run_id IS NOT NULL)
+        RETURNING id
+      `;
+      return updated.length > 0;
     }
     const updated = yield* sql<{ readonly id: string }>`
       UPDATE xtwork_leader_tasks
@@ -570,8 +629,8 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
           updated_at = ${now},
           revision = revision + 1
       WHERE id = ${task.id}
+        AND run_id = ${runId}
         AND status NOT IN ('cancelled', 'done')
-        AND (outcome_kind IS NULL OR outcome_kind != 'stopped')
         AND (waiting_reason IS NULL OR waiting_reason != 'stopping')
       RETURNING id
     `;
@@ -600,8 +659,18 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
   });
 
   const schedule: () => Effect.Effect<number, ImError> = Effect.fnUntraced(function* () {
+    if (recoveryFenceActive) {
+      return 0;
+    }
     const outcome = yield* scheduleLock.withPermit(
       Effect.gen(function* () {
+        if (recoveryFenceActive) {
+          return {
+            admittedCount: 0,
+            cancelledToStop: [] as Array<{ readonly threadId: string; readonly runId: string }>,
+            mutatedTaskIds: [] as string[],
+          };
+        }
         yield* retryUnresolvedWaitingLeases();
         const result = yield* sql
           .withTransaction(
@@ -641,7 +710,8 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                            status,
                            outcome_kind AS "outcomeKind",
                            waiting_reason AS "waitingReason",
-                           run_id AS "runId"
+                           run_id AS "runId",
+                           last_synced_run_id AS "lastSyncedRunId"
                     FROM xtwork_leader_tasks
                     WHERE id = ${lease.taskId}
                     LIMIT 1
@@ -650,11 +720,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                     yield* sql`DELETE FROM xtwork_leader_run_leases WHERE ticket = ${lease.ticket}`;
                     continue;
                   }
-                  if (
-                    task.status === "cancelled" ||
-                    task.outcomeKind === "stopped" ||
-                    task.waitingReason === "stopping"
-                  ) {
+                  if (shouldAutoStopWorkRun(task, lease.runId)) {
                     yield* sql`
                       UPDATE xtwork_leader_run_leases
                       SET stop_reason = COALESCE(stop_reason, 'user')
@@ -664,7 +730,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                     continue;
                   }
                   if (isUnresolvedCheckoutKey(lease.checkoutKey)) {
-                    if (yield* updateTaskWaitingReasonInTxn(task, "preparing", now)) {
+                    if (yield* updateTaskWaitingReasonInTxn(task, lease.runId, "preparing", now)) {
                       mutatedTaskIds.add(task.id);
                     }
                     continue;
@@ -676,7 +742,9 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                     continue;
                   }
                   if (leader.status === "paused") {
-                    if (yield* updateTaskWaitingReasonInTxn(task, "navigator_paused", now)) {
+                    if (
+                      yield* updateTaskWaitingReasonInTxn(task, lease.runId, "navigator_paused", now)
+                    ) {
                       mutatedTaskIds.add(task.id);
                     }
                     continue;
@@ -686,14 +754,16 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                     (workWriterCheckouts.has(lease.checkoutKey) ||
                       userActiveCheckouts.has(lease.checkoutKey))
                   ) {
-                    if (yield* updateTaskWaitingReasonInTxn(task, "checkout_busy", now)) {
+                    if (
+                      yield* updateTaskWaitingReasonInTxn(task, lease.runId, "checkout_busy", now)
+                    ) {
                       mutatedTaskIds.add(task.id);
                     }
                     continue;
                   }
                   const freeSlot = nextFreeSlot(usedSlots);
                   if (freeSlot === null) {
-                    if (yield* updateTaskWaitingReasonInTxn(task, "capacity", now)) {
+                    if (yield* updateTaskWaitingReasonInTxn(task, lease.runId, "capacity", now)) {
                       mutatedTaskIds.add(task.id);
                     }
                     continue;
@@ -709,19 +779,38 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                   if (lease.workspaceMode === "write") {
                     workWriterCheckouts.add(lease.checkoutKey);
                   }
-                  const admittedTaskRows = yield* sql<{ readonly id: string }>`
-                    UPDATE xtwork_leader_tasks
-                    SET status = 'in_progress',
-                        waiting_reason = NULL,
-                        outcome_kind = NULL,
-                        run_id = ${lease.runId},
-                        updated_at = ${now},
-                        revision = revision + 1
-                    WHERE id = ${lease.taskId}
-                      AND status != 'cancelled'
-                      AND (outcome_kind IS NULL OR outcome_kind != 'stopped')
-                    RETURNING id
-                  `;
+                  const isNewRun = task.runId !== lease.runId;
+                  const admittedTaskRows = isNewRun
+                    ? yield* sql<{ readonly id: string }>`
+                        UPDATE xtwork_leader_tasks
+                        SET status = 'in_progress',
+                            waiting_reason = NULL,
+                            outcome_kind = NULL,
+                            result_summary = NULL,
+                            blocked_reason = NULL,
+                            deliverables_json = '[]',
+                            completed_at = NULL,
+                            run_id = ${lease.runId},
+                            updated_at = ${now},
+                            revision = revision + 1
+                        WHERE id = ${lease.taskId}
+                          AND (status != 'cancelled' OR run_id IS NOT NULL OR last_synced_run_id IS NOT NULL)
+                          AND (run_id IS NULL OR run_id != ${lease.runId} OR waiting_reason IS NULL OR waiting_reason != 'stopping')
+                        RETURNING id
+                      `
+                    : yield* sql<{ readonly id: string }>`
+                        UPDATE xtwork_leader_tasks
+                        SET status = 'in_progress',
+                            waiting_reason = NULL,
+                            outcome_kind = NULL,
+                            run_id = ${lease.runId},
+                            updated_at = ${now},
+                            revision = revision + 1
+                        WHERE id = ${lease.taskId}
+                          AND (status != 'cancelled' OR run_id IS NULL OR run_id != ${lease.runId})
+                          AND (waiting_reason IS NULL OR waiting_reason != 'stopping' OR run_id IS NULL OR run_id != ${lease.runId})
+                        RETURNING id
+                      `;
                   if (admittedTaskRows.length > 0) {
                     mutatedTaskIds.add(lease.taskId);
                   }
@@ -775,6 +864,25 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
   }) {
     const existing = yield* getLease(input.threadId, input.runId);
     if (existing) {
+      if (
+        input.initialState === "held" &&
+        existing.taskId === null &&
+        existing.state === "waiting" &&
+        existing.stopReason === null &&
+        !isUnresolvedCheckoutKey(existing.checkoutKey)
+      ) {
+        const upgradeNow = yield* nowMs();
+        yield* sql`
+          UPDATE xtwork_leader_run_leases
+          SET state = 'held',
+              admitted_at = COALESCE(admitted_at, ${upgradeNow})
+          WHERE ticket = ${existing.ticket}
+            AND task_id IS NULL
+            AND state = 'waiting'
+            AND stop_reason IS NULL
+        `.pipe(Effect.mapError(imError));
+        return yield* getLease(input.threadId, input.runId);
+      }
       if (existing.state === "waiting" && input.deferSchedule !== true) {
         yield* schedule();
         return yield* getLease(input.threadId, input.runId);
@@ -807,7 +915,12 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
               VALUES (
                 ${input.threadId}, ${input.runId}, NULL, ${checkoutKey}, 'write', 'held', NULL, ${now}, NULL
               )
-              ON CONFLICT(thread_id, run_id) DO NOTHING
+              ON CONFLICT(thread_id, run_id) DO UPDATE SET
+                state = 'held',
+                admitted_at = COALESCE(xtwork_leader_run_leases.admitted_at, excluded.admitted_at)
+              WHERE xtwork_leader_run_leases.task_id IS NULL
+                AND xtwork_leader_run_leases.state = 'waiting'
+                AND xtwork_leader_run_leases.stop_reason IS NULL
             `;
             return false;
           }
@@ -817,20 +930,19 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
               readonly status: string;
               readonly outcomeKind: string | null;
               readonly waitingReason: string | null;
+              readonly runId: string | null;
+              readonly lastSyncedRunId: string | null;
             }>`
               SELECT status,
                      outcome_kind AS "outcomeKind",
-                     waiting_reason AS "waitingReason"
+                     waiting_reason AS "waitingReason",
+                     run_id AS "runId",
+                     last_synced_run_id AS "lastSyncedRunId"
               FROM xtwork_leader_tasks
               WHERE id = ${taskId}
               LIMIT 1
             `;
-            if (
-              taskState &&
-              (taskState.status === "cancelled" ||
-                taskState.outcomeKind === "stopped" ||
-                taskState.waitingReason === "stopping")
-            ) {
+            if (taskState && shouldAutoStopWorkRun(taskState, input.runId)) {
               stopReasonForInsert = "user";
             }
           }
@@ -886,6 +998,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
             .resolveProjectTitle(preTask.projectId)
             .pipe(Effect.orElseSucceed(() => undefined))
         : undefined;
+    const hasReportsTable = yield* tableExists("xtwork_leader_task_reports");
     const txnResult = yield* sql
       .withTransaction(
         Effect.gen(function* () {
@@ -903,60 +1016,111 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
           let settledTaskId: string | null = null;
           let reportInserted = false;
           if (lease.taskId !== null && lease.stopReason !== null) {
-            if (lease.stopReason === "timeout") {
-              const [updatedRow] = yield* sql<TaskRow>`
-                UPDATE xtwork_leader_tasks
-                SET status = 'blocked',
-                    outcome_kind = 'failed',
-                    waiting_reason = NULL,
-                    blocked_reason = COALESCE(NULLIF(blocked_reason, ''), '任务执行超时，已停止。'),
-                    last_synced_run_id = ${runId},
-                    run_id = NULL,
-                    updated_at = ${now},
-                    revision = revision + 1
-                WHERE id = ${lease.taskId}
-                RETURNING ${selectTaskColumns}
+            let alreadyTerminallyReported = false;
+            if (hasReportsTable) {
+              const existingTerminal = yield* sql<{ readonly reportKind: string }>`
+                SELECT report_kind AS "reportKind"
+                FROM xtwork_leader_task_reports
+                WHERE task_id = ${lease.taskId}
+                  AND run_id = ${runId}
+                  AND report_kind IN ('completed', 'failed', 'stopped')
+                LIMIT 1
               `;
-              if (updatedRow) {
-                const updatedTask = deps.taskQueue.hydrateRow(updatedRow);
-                settledTaskId = updatedTask.id;
-                if (updatedTask.originThreadId !== null && deps.onStopSettledInTxn) {
-                  yield* deps.onStopSettledInTxn({
-                    task: updatedTask,
-                    runId,
-                    reportKind: "failed",
-                    ...(preProjectTitle !== undefined ? { projectTitle: preProjectTitle } : {}),
-                    now,
-                  });
-                  reportInserted = true;
-                }
+              alreadyTerminallyReported = existingTerminal.length > 0;
+            }
+            if (!alreadyTerminallyReported) {
+              const newerLeases = yield* sql<{ readonly ticket: number }>`
+                SELECT ticket
+                FROM xtwork_leader_run_leases
+                WHERE task_id = ${lease.taskId}
+                  AND ticket > ${lease.ticket}
+                LIMIT 1
+              `;
+              const hasNewerLease = newerLeases.length > 0;
+              const [currentTaskRow] = yield* sql<TaskRow>`
+                SELECT ${selectTaskColumns}
+                FROM xtwork_leader_tasks
+                WHERE id = ${lease.taskId}
+                LIMIT 1
+              `;
+              if (hasReportsTable) {
+                yield* sql`
+                  UPDATE xtwork_leader_task_reports
+                  SET superseded_at = ${now}
+                  WHERE task_id = ${lease.taskId}
+                    AND run_id = ${runId}
+                    AND report_kind = 'needs_user'
+                    AND delivered_at IS NULL
+                    AND superseded_at IS NULL
+                `;
               }
-            } else {
-              const [updatedRow] = yield* sql<TaskRow>`
-                UPDATE xtwork_leader_tasks
-                SET status = 'cancelled',
-                    outcome_kind = 'stopped',
-                    waiting_reason = NULL,
-                    last_synced_run_id = ${runId},
-                    run_id = NULL,
-                    completed_at = COALESCE(completed_at, ${now}),
-                    updated_at = ${now},
-                    revision = revision + 1
-                WHERE id = ${lease.taskId}
-                RETURNING ${selectTaskColumns}
-              `;
-              if (updatedRow) {
-                const updatedTask = deps.taskQueue.hydrateRow(updatedRow);
-                settledTaskId = updatedTask.id;
-                if (updatedTask.originThreadId !== null && deps.onStopSettledInTxn) {
+              if (currentTaskRow) {
+                const currentTask = deps.taskQueue.hydrateRow(currentTaskRow);
+                const canUpdateTaskRow =
+                  currentTask.runId === runId || (currentTask.runId === null && !hasNewerLease);
+                let reportTask = currentTask;
+                if (canUpdateTaskRow) {
+                  if (lease.stopReason === "timeout") {
+                    const [updatedRow] = yield* sql<TaskRow>`
+                      UPDATE xtwork_leader_tasks
+                      SET status = 'blocked',
+                          outcome_kind = 'failed',
+                          waiting_reason = NULL,
+                          blocked_reason = COALESCE(NULLIF(blocked_reason, ''), '任务执行超时，已停止。'),
+                          last_synced_run_id = ${runId},
+                          run_id = NULL,
+                          updated_at = ${now},
+                          revision = revision + 1
+                      WHERE id = ${lease.taskId}
+                        AND (run_id = ${runId} OR run_id IS NULL)
+                      RETURNING ${selectTaskColumns}
+                    `;
+                    if (updatedRow) {
+                      reportTask = deps.taskQueue.hydrateRow(updatedRow);
+                      settledTaskId = reportTask.id;
+                    }
+                  } else {
+                    const [updatedRow] = yield* sql<TaskRow>`
+                      UPDATE xtwork_leader_tasks
+                      SET status = 'cancelled',
+                          outcome_kind = 'stopped',
+                          waiting_reason = NULL,
+                          last_synced_run_id = ${runId},
+                          run_id = NULL,
+                          completed_at = COALESCE(completed_at, ${now}),
+                          updated_at = ${now},
+                          revision = revision + 1
+                      WHERE id = ${lease.taskId}
+                        AND (run_id = ${runId} OR run_id IS NULL)
+                      RETURNING ${selectTaskColumns}
+                    `;
+                    if (updatedRow) {
+                      reportTask = deps.taskQueue.hydrateRow(updatedRow);
+                      settledTaskId = reportTask.id;
+                    }
+                  }
+                }
+                if (reportTask.originThreadId !== null && deps.onStopSettledInTxn) {
+                  const taskForReport = canUpdateTaskRow
+                    ? reportTask
+                    : {
+                        ...reportTask,
+                        resultSummary: null,
+                        deliverables: [],
+                        blockedReason:
+                          lease.stopReason === "timeout" ? "任务执行超时，已停止。" : null,
+                      };
                   yield* deps.onStopSettledInTxn({
-                    task: updatedTask,
+                    task: taskForReport,
                     runId,
-                    reportKind: "stopped",
+                    reportKind: lease.stopReason === "timeout" ? "failed" : "stopped",
                     ...(preProjectTitle !== undefined ? { projectTitle: preProjectTitle } : {}),
                     now,
                   });
                   reportInserted = true;
+                  if (settledTaskId === null) {
+                    settledTaskId = reportTask.id;
+                  }
                 }
               }
             }
@@ -980,8 +1144,13 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
   const confirmAndSettleStop: (
     threadId: string,
     runId: string,
+    options?: { readonly deferSchedule?: boolean },
   ) => Effect.Effect<{ readonly released: boolean; readonly escalated: boolean }, ImError> =
-    Effect.fnUntraced(function* (threadId: string, runId: string) {
+    Effect.fnUntraced(function* (
+      threadId: string,
+      runId: string,
+      options?: { readonly deferSchedule?: boolean },
+    ) {
       const outcome = yield* stopLock.withPermit(
         Effect.gen(function* () {
           const lease = yield* getLease(threadId, runId);
@@ -1051,7 +1220,7 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
           .onTasksChanged([outcome.settledTaskId], { wakeReports: outcome.reportInserted })
           .pipe(Effect.ignore);
       }
-      if (outcome.released) {
+      if (outcome.released && options?.deferSchedule !== true && !recoveryFenceActive) {
         yield* schedule();
       }
       return { released: outcome.released, escalated: outcome.escalated };
@@ -1116,8 +1285,9 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
                   updated_at = ${now},
                   revision = revision + 1
               WHERE id = ${current.taskId}
-                AND status != 'cancelled'
-                AND (outcome_kind IS NULL OR outcome_kind != 'stopped')
+                AND (run_id = ${input.runId} OR run_id IS NULL)
+                AND (status != 'cancelled' OR run_id IS NOT NULL OR last_synced_run_id IS NOT NULL)
+                AND (status != 'cancelled' OR last_synced_run_id IS NULL OR last_synced_run_id != ${input.runId})
               RETURNING id
             `;
             if (updatedRows.length > 0) {
@@ -1258,11 +1428,14 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
   const onRunSettled = Effect.fnUntraced(function* (input: {
     readonly threadId: string;
     readonly runId: string;
+    readonly deferSchedule?: boolean;
   }) {
     const lease = yield* getLease(input.threadId, input.runId);
     if (!lease) return false;
     if (lease.stopReason !== null || lease.state === "stopping") {
-      const result = yield* confirmAndSettleStop(input.threadId, input.runId);
+      const result = yield* confirmAndSettleStop(input.threadId, input.runId, {
+        ...(input.deferSchedule !== undefined ? { deferSchedule: input.deferSchedule } : {}),
+      });
       return result.released;
     }
     const inspection = yield* inspectRunStopState(input.threadId, input.runId);
@@ -1280,12 +1453,14 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
         `,
       )
       .pipe(Effect.mapError(imError));
-    yield* schedule();
+    if (input.deferSchedule !== true && !recoveryFenceActive) {
+      yield* schedule();
+    }
     return true;
   });
 
   const reconcilePendingOutboxRuns = Effect.fnUntraced(function* (strict = false) {
-    const hasOutbox = yield* tableExists("orchestration_v2_effect_outbox");
+    const hasOutbox = yield* tableExists("orchestration_v2_effect_outbox", strict);
     if (!hasOutbox) return;
     const query = sql<{ readonly threadId: string; readonly runId: string }>`
       SELECT DISTINCT
@@ -1451,73 +1626,122 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
     backgroundFibers.push(sweeperFiber);
   });
 
-  const recoverOnStartup = Effect.fnUntraced(function* (options?: {
-    readonly startBackgroundLoops?: boolean;
+  const beginStartupRecovery = (): Effect.Effect<void> =>
+    Effect.sync(() => {
+      recoveryFenceActive = true;
+    });
+
+  const finishStartupRecovery = (): Effect.Effect<void> =>
+    Effect.sync(() => {
+      recoveryFenceActive = false;
+    });
+
+  const recoverActiveUserLeases = Effect.fnUntraced(function* (options?: {
+    readonly strict?: boolean;
   }) {
-    const existingLeases = yield* listLeases();
-    for (const lease of existingLeases) {
-      if (lease.state === "stopping" || lease.stopReason !== null) {
-        yield* requestStop({
-          threadId: lease.threadId,
-          runId: lease.runId,
-          reason: lease.stopReason ?? "user",
-        }).pipe(Effect.ignore);
-        continue;
-      }
-      const inspection = yield* inspectRunStopState(lease.threadId, lease.runId);
-      if (isStopConfirmed(inspection)) {
-        yield* sql`
-          DELETE FROM xtwork_leader_run_leases
-          WHERE thread_id = ${lease.threadId} AND run_id = ${lease.runId}
-        `.pipe(Effect.mapError(imError));
-      }
-    }
-    const hasRunsTable = yield* tableExists("orchestration_v2_projection_runs");
-    if (hasRunsTable) {
-      const activeRuns = yield* sql<{
-        readonly threadId: string;
-        readonly runId: string;
-        readonly status: string;
-      }>`
-        SELECT thread_id AS "threadId", run_id AS "runId", status
-        FROM orchestration_v2_projection_runs
-        WHERE status IN ('starting', 'running', 'waiting')
-      `.pipe(Effect.mapError(imError));
-      const waitingRuns: Array<{ readonly threadId: string; readonly runId: string }> = [];
-      for (const run of activeRuns) {
-        const boundTask = yield* loadBoundTask(run.threadId);
-        if (!boundTask?.isWorkThread && (run.status === "running" || run.status === "waiting")) {
-          yield* enqueueRunLease({
-            threadId: run.threadId,
-            runId: run.runId,
-            initialState: "held",
-            deferSchedule: true,
-          });
-        } else {
-          waitingRuns.push({ threadId: run.threadId, runId: run.runId });
-        }
-      }
-      for (const run of waitingRuns) {
+    const strict = options?.strict === true;
+    const hasRunsTable = yield* tableExists("orchestration_v2_projection_runs", strict);
+    if (!hasRunsTable) return;
+    const activeUserCandidateRuns = yield* sql<{
+      readonly threadId: string;
+      readonly runId: string;
+      readonly status: string;
+    }>`
+      SELECT thread_id AS "threadId", run_id AS "runId", status
+      FROM orchestration_v2_projection_runs
+      WHERE status IN ('running', 'waiting')
+    `.pipe(Effect.mapError(imError));
+    for (const run of activeUserCandidateRuns) {
+      const boundTask = yield* loadBoundTask(run.threadId, strict);
+      if (!boundTask?.isWorkThread) {
         yield* enqueueRunLease({
           threadId: run.threadId,
           runId: run.runId,
-          initialState: "waiting",
+          initialState: "held",
           deferSchedule: true,
         });
       }
     }
-    yield* reconcilePendingOutboxRuns(true);
-    yield* schedule();
-    enableXtworkCheckoutLeaseGate(gateOwner);
-    if (deps.effectOutbox) {
-      yield* deps.effectOutbox.notifyAvailable(MAX_BACKGROUND_SLOTS).pipe(Effect.ignore);
-    }
-    if (options?.startBackgroundLoops !== false) {
-      yield* startBackgroundLoops();
-    }
+  });
+
+  const recoverOnStartup = Effect.fnUntraced(function* (options?: {
+    readonly startBackgroundLoops?: boolean;
+    readonly strict?: boolean;
+    readonly releaseRecoveryFence?: boolean;
+  }) {
+    const strict = options?.strict === true;
+    const wasFenced = recoveryFenceActive;
+    recoveryFenceActive = true;
+    return yield* Effect.gen(function* () {
+      yield* recoverActiveUserLeases({ strict });
+      const existingLeases = yield* listLeases();
+      for (const lease of existingLeases) {
+        if (lease.state === "stopping" || lease.stopReason !== null) {
+          const stopEff = requestStop({
+            threadId: lease.threadId,
+            runId: lease.runId,
+            reason: lease.stopReason ?? "user",
+          });
+          if (strict) {
+            yield* stopEff;
+          } else {
+            yield* stopEff.pipe(Effect.ignore);
+          }
+          continue;
+        }
+        const inspection = yield* inspectRunStopState(lease.threadId, lease.runId);
+        if (isStopConfirmed(inspection)) {
+          yield* sql`
+            DELETE FROM xtwork_leader_run_leases
+            WHERE thread_id = ${lease.threadId} AND run_id = ${lease.runId}
+          `.pipe(Effect.mapError(imError));
+        }
+      }
+      const hasRunsTable = yield* tableExists("orchestration_v2_projection_runs", strict);
+      if (hasRunsTable) {
+        const activeRuns = yield* sql<{
+          readonly threadId: string;
+          readonly runId: string;
+          readonly status: string;
+        }>`
+          SELECT thread_id AS "threadId", run_id AS "runId", status
+          FROM orchestration_v2_projection_runs
+          WHERE status IN ('starting', 'running', 'waiting')
+        `.pipe(Effect.mapError(imError));
+        for (const run of activeRuns) {
+          const boundTask = yield* loadBoundTask(run.threadId, strict);
+          if (!boundTask?.isWorkThread && (run.status === "running" || run.status === "waiting")) {
+            continue;
+          }
+          yield* enqueueRunLease({
+            threadId: run.threadId,
+            runId: run.runId,
+            initialState: "waiting",
+            deferSchedule: true,
+          });
+        }
+      }
+      yield* reconcilePendingOutboxRuns(true);
+      recoveryFenceActive = false;
+      yield* schedule();
+      enableXtworkCheckoutLeaseGate(gateOwner);
+      if (deps.effectOutbox) {
+        yield* deps.effectOutbox.notifyAvailable(MAX_BACKGROUND_SLOTS).pipe(Effect.ignore);
+      }
+      if (options?.startBackgroundLoops !== false) {
+        yield* startBackgroundLoops();
+      }
+    }).pipe(
+      Effect.onError(() =>
+        Effect.sync(() => {
+          recoveryFenceActive = options?.releaseRecoveryFence === true ? false : wasFenced;
+        }),
+      ),
+    );
   });
 
   const shutdown = Effect.fnUntraced(function* () {
+    recoveryFenceActive = false;
     disableXtworkCheckoutLeaseGate(gateOwner);
     const fibers = backgroundFibers.splice(0, backgroundFibers.length);
     loopsStarted = false;
@@ -1534,6 +1758,9 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
     stopTask,
     confirmAndSettleStop,
     sweep,
+    beginStartupRecovery,
+    finishStartupRecovery,
+    recoverActiveUserLeases,
     recoverOnStartup,
     shutdown,
     listLeases,

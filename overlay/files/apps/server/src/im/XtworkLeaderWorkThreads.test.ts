@@ -22,7 +22,9 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -2134,13 +2136,14 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
             expect(historicalReports.length).toBe(1);
             expect(historicalReports[0]!.runId).toBe("run-old-1");
 
+            expect(res1.replayed).toBe(false);
             const replayRes = yield* workThreads.continueTask({
               taskId: "wt-done-s5",
               text: "请再补充性能基准测试",
               clientRequestId: "cont-req-1",
               caller: { kind: "desktop", originThreadId: chiefThreadId },
             });
-            expect(replayRes).toEqual(res1);
+            expect(replayRes).toEqual({ ...res1, replayed: true });
             expect((yield* taskQueue.getTask("wt-done-s5"))?.attemptCount).toBe(6);
 
             activeApprovalPending = true;
@@ -2460,6 +2463,409 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
             unsub();
             yield* scheduler.shutdown();
             yield* taskProjection.shutdown();
+          }).pipe(Effect.provide(dbLayer)),
+        ),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces continueTask fail-closed approval lookup, projection monotonicity guard, continuation hash conflict, and anchor-safe launch pre-failure settlement", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-r1-wt-fixes-"));
+    try {
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const leaders = yield* makeLeaderStore();
+            const chief = yield* leaders.createPrimaryLeader({
+              clientRequestId: "chief-r1-wt",
+              name: "小瞳总主管",
+            });
+            const chiefThreadId = ThreadId.make("thr-chief-r1-wt");
+            yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: chiefThreadId });
+            const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+            const taskProjection = yield* makeLeaderTaskProjection({ leaders, taskQueue });
+            yield* Effect.addFinalizer(() => taskProjection.shutdown());
+
+            const now = yield* Clock.currentTimeMillis;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                thread_id, run_id, origin_leader_id, origin_thread_id, origin_run_id,
+                origin_request_message_id, origin_message_id, dispatch_group_id, dispatch_hash,
+                workspace_mode, outcome_kind, last_synced_run_id, last_projected_seq,
+                created_at, updated_at, revision
+              )
+              VALUES
+                (
+                  'wt-failclosed', ${chief.leader.id}, '审批读失败', 'desc', 'proj-1',
+                  'done', '[]', 'thr-wt-failclosed', NULL, ${chief.leader.id}, ${chiefThreadId},
+                  'run-c-wt', 'msg-c-wt', 'msg-c-wt', 'dg-wt-1', 'hash-wt-1', 'write',
+                  'completed', 'run-prev-fc', 5, ${now}, ${now}, 1
+                ),
+                (
+                  'wt-delayed-proj', ${chief.leader.id}, '延迟投影保护', 'desc', 'proj-1',
+                  'done', '[]', 'thr-wt-delayed', NULL, ${chief.leader.id}, ${chiefThreadId},
+                  'run-c-wt', 'msg-c-wt', 'msg-c-wt', 'dg-wt-2', 'hash-wt-2', 'write',
+                  'completed', 'run-prev-del', 10, ${now}, ${now}, 1
+                ),
+                (
+                  'wt-hash-conflict', ${chief.leader.id}, '同ID不同文本', 'desc', 'proj-1',
+                  'done', '[]', 'thr-wt-hash', NULL, ${chief.leader.id}, ${chiefThreadId},
+                  'run-c-wt', 'msg-c-wt', 'msg-c-wt', 'dg-wt-3', 'hash-wt-3', 'write',
+                  'completed', 'run-prev-hc', 5, ${now}, ${now}, 1
+                )
+            `;
+
+            const failClosedDispatches: unknown[] = [];
+            const failClosedWt = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              projection: {
+                getThreadSnapshot: () => Effect.fail(imError("snapshot unavailable")) as never,
+              },
+              orchestrator: {
+                getThreadShell: (tid: ThreadId) =>
+                  Effect.succeed({
+                    id: tid,
+                    projectId: ProjectId.make("proj-1"),
+                    title: "Work",
+                    worktreePath: null,
+                    deletedAt: null,
+                    archivedAt: null,
+                  }),
+                getThreadRecords: () => Effect.fail(imError("records unavailable")),
+                dispatch: (cmd: unknown) =>
+                  Effect.sync(() => {
+                    failClosedDispatches.push(cmd);
+                    return { sequence: 1, storedEvents: [] };
+                  }),
+              } as never,
+            });
+            const failClosedRes = yield* failClosedWt
+              .continueTask({
+                taskId: "wt-failclosed",
+                text: "继续执行",
+                clientRequestId: "fc-req-1",
+                caller: { kind: "desktop", originThreadId: chiefThreadId },
+              })
+              .pipe(Effect.result);
+            expect(failClosedRes._tag).toBe("Failure");
+            if (failClosedRes._tag === "Failure") {
+              expect(failClosedRes.failure.code).toBe("WORK_THREAD_STATE_UNAVAILABLE");
+            }
+            expect(failClosedDispatches.length).toBe(0);
+
+            const delayedDispatchEntered = yield* Deferred.make<void>();
+            const releaseDelayedDispatch = yield* Deferred.make<void>();
+            const delayedWt = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              orchestrator: {
+                getThreadShell: (tid: ThreadId) =>
+                  Effect.succeed({
+                    id: tid,
+                    projectId: ProjectId.make("proj-1"),
+                    title: "Work",
+                    worktreePath: null,
+                    deletedAt: null,
+                    archivedAt: null,
+                  }),
+                getThreadRecords: () => Effect.succeed({ runs: [], messages: [], runtimeRequests: [] }),
+                dispatch: () =>
+                  Effect.gen(function* () {
+                    yield* Deferred.succeed(delayedDispatchEntered, undefined);
+                    yield* Deferred.await(releaseDelayedDispatch);
+                    return {
+                      sequence: 20,
+                      storedEvents: [
+                        {
+                          sequence: 20,
+                          event: {
+                            type: "run.created",
+                            payload: { id: RunId.make("run-delayed-20"), status: "starting" },
+                          },
+                        },
+                      ],
+                    };
+                  }),
+              } as never,
+            });
+
+            const delayedFiber = yield* Effect.forkChild(
+              delayedWt.continueTask({
+                taskId: "wt-delayed-proj",
+                text: "再跑一次",
+                clientRequestId: "delayed-req-1",
+                caller: { kind: "desktop", originThreadId: chiefThreadId },
+              }),
+            );
+            yield* Deferred.await(delayedDispatchEntered);
+
+            yield* sql`
+              UPDATE xtwork_leader_tasks
+              SET status = 'blocked',
+                  outcome_kind = 'failed',
+                  blocked_reason = 'seq 22 失败已投影',
+                  run_id = NULL,
+                  last_synced_run_id = 'run-delayed-20',
+                  last_projected_seq = 22,
+                  revision = revision + 1
+              WHERE id = 'wt-delayed-proj'
+            `;
+            yield* taskProjection.insertReportInTxn({
+              task: (yield* taskQueue.getTask("wt-delayed-proj"))!,
+              runId: "run-delayed-20",
+              reportKind: "failed",
+              now: now + 50,
+            });
+            yield* Deferred.succeed(releaseDelayedDispatch, undefined);
+            const delayedResult = yield* Fiber.join(delayedFiber);
+            expect(delayedResult.runId).toBe("run-delayed-20");
+            const afterDelayed = (yield* taskQueue.getTask("wt-delayed-proj"))!;
+            expect(afterDelayed.status).toBe("blocked");
+            expect(afterDelayed.outcomeKind).toBe("failed");
+            expect(afterDelayed.lastProjectedSeq).toBe(22);
+
+            let hashDispatches = 0;
+            const hashWt = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              orchestrator: {
+                getThreadShell: (tid: ThreadId) =>
+                  Effect.succeed({
+                    id: tid,
+                    projectId: ProjectId.make("proj-1"),
+                    title: "Work",
+                    worktreePath: null,
+                    deletedAt: null,
+                    archivedAt: null,
+                  }),
+                getThreadRecords: () => Effect.succeed({ runs: [], messages: [], runtimeRequests: [] }),
+                dispatch: () =>
+                  Effect.sync(() => {
+                    hashDispatches += 1;
+                    return {
+                      sequence: 30,
+                      storedEvents: [
+                        {
+                          sequence: 30,
+                          event: {
+                            type: "run.created",
+                            payload: { id: RunId.make("run-blue-1"), status: "starting" },
+                          },
+                        },
+                      ],
+                    };
+                  }),
+              } as never,
+            });
+
+            const blue1 = yield* hashWt.continueTask({
+              taskId: "wt-hash-conflict",
+              text: "blue",
+              clientRequestId: "req-1",
+              caller: { kind: "desktop", originThreadId: chiefThreadId },
+            });
+            expect(blue1.replayed).toBe(false);
+            expect(blue1.runId).toBe("run-blue-1");
+            expect(hashDispatches).toBe(1);
+
+            const blue2 = yield* hashWt.continueTask({
+              taskId: "wt-hash-conflict",
+              text: "blue",
+              clientRequestId: "req-1",
+              caller: { kind: "desktop", originThreadId: chiefThreadId },
+            });
+            expect(blue2.replayed).toBe(true);
+            expect(blue2.runId).toBe("run-blue-1");
+            expect(hashDispatches).toBe(1);
+
+            const redConflict = yield* hashWt
+              .continueTask({
+                taskId: "wt-hash-conflict",
+                text: "red",
+                clientRequestId: "req-1",
+                caller: { kind: "desktop", originThreadId: chiefThreadId },
+              })
+              .pipe(Effect.result);
+            expect(redConflict._tag).toBe("Failure");
+            if (redConflict._tag === "Failure") {
+              expect(redConflict.failure.code).toBe("CONTINUE_HASH_CONFLICT");
+            }
+            expect(hashDispatches).toBe(1);
+
+            const imServiceLayer = Layer.succeed(XtworkIm, {
+              approvals: new ImApprovals(),
+              leaders,
+              taskQueue,
+              workThreads: hashWt,
+              taskProjection,
+              markReplySucceeded: () => {},
+              hasReplySucceeded: () => false,
+              eventsSince: () => [],
+            });
+            const failClosedImLayer = Layer.succeed(XtworkIm, {
+              approvals: new ImApprovals(),
+              leaders,
+              taskQueue,
+              workThreads: failClosedWt,
+              taskProjection,
+              markReplySucceeded: () => {},
+              hasReplySucceeded: () => false,
+              eventsSince: () => [],
+            });
+            const authLayer = Layer.succeed(EnvironmentAuth, {
+              authenticateHttpRequest: () =>
+                Effect.succeed({
+                  sessionId: "s-r1-http",
+                  subject: "desktop-bootstrap",
+                  method: "bearer-access-token",
+                  scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                }),
+            } as never);
+            const conflictApp = Layer.mergeAll(
+              xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+              authLayer,
+            ).pipe(
+              Layer.provide(HttpPlatform.layer),
+              Layer.provide(Etag.layerWeak),
+              Layer.provide(NodeServices.layer),
+            );
+            const conflictWeb = HttpRouter.toWebHandler(conflictApp, { disableLogger: true });
+            try {
+              const conflictHttp = yield* Effect.promise(async () => {
+                const res = await conflictWeb.handler(
+                  new Request(
+                    `http://localhost/api/xtwork/im/threads/${chiefThreadId}/tasks/wt-hash-conflict/continue`,
+                    {
+                      method: "POST",
+                      headers: {
+                        authorization: "Bearer desktop-token",
+                        "content-type": "application/json",
+                      },
+                      body: JSON.stringify({ text: "red", clientRequestId: "req-1" }),
+                    },
+                  ),
+                );
+                return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+              });
+              expect(conflictHttp.status).toBe(409);
+              expect(conflictHttp.json.code).toBe("CONTINUE_HASH_CONFLICT");
+            } finally {
+              yield* Effect.promise(() => conflictWeb.dispose());
+            }
+
+            const fcApp = Layer.mergeAll(
+              xtworkImRoute.pipe(Layer.provide(failClosedImLayer)),
+              authLayer,
+            ).pipe(
+              Layer.provide(HttpPlatform.layer),
+              Layer.provide(Etag.layerWeak),
+              Layer.provide(NodeServices.layer),
+            );
+            const fcWeb = HttpRouter.toWebHandler(fcApp, { disableLogger: true });
+            try {
+              const fcHttp = yield* Effect.promise(async () => {
+                const res = await fcWeb.handler(
+                  new Request(
+                    `http://localhost/api/xtwork/im/threads/${chiefThreadId}/tasks/wt-failclosed/continue`,
+                    {
+                      method: "POST",
+                      headers: {
+                        authorization: "Bearer desktop-token",
+                        "content-type": "application/json",
+                      },
+                      body: JSON.stringify({ text: "继续", clientRequestId: "fc-http-1" }),
+                    },
+                  ),
+                );
+                return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+              });
+              expect(fcHttp.status).toBe(503);
+              expect(fcHttp.json.code).toBe("WORK_THREAD_STATE_UNAVAILABLE");
+            } finally {
+              yield* Effect.promise(() => fcWeb.dispose());
+            }
+
+            const projDir = join(dir, "proj-anchor-fail");
+            yield* Effect.promise(() => mkdir(projDir, { recursive: true }));
+            const rt = makeFakeRuntime({
+              realProjects: [{ id: "proj-af", title: "AnchorFail", workspaceRoot: projDir }],
+              scratchProjectId: "proj-scratch",
+              scratchRoot: join(dir, "scratch-af"),
+            });
+            const chiefRunAf = RunId.make("run-chief-af");
+            rt.registerThread({
+              id: chiefThreadId,
+              projectId: "proj-scratch",
+              title: "Chief",
+              runs: [{ id: chiefRunAf, userMessageId: "msg-user-af", status: "running" }],
+            });
+
+            const anchorFailWt = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              orchestrator: rt.orchestrator as never,
+              projects: rt.projects as never,
+              projectService: rt.projectService as never,
+              threadLaunch: {
+                launch: () =>
+                  Effect.gen(function* () {
+                    yield* sql`
+                      UPDATE xtwork_leader_tasks
+                      SET origin_message_id = 'msg-asst-migrated-during-launch',
+                          revision = revision + 1
+                      WHERE origin_thread_id = ${chiefThreadId}
+                        AND origin_run_id = ${chiefRunAf}
+                        AND origin_message_id IS NULL
+                    `;
+                    return yield* imError("simulated launch failure after anchor migration");
+                  }),
+              } as never,
+              onLaunchPreFailureInTxn: ({ task, launchCommandId, reason, projectTitle, now: ts }) =>
+                taskProjection
+                  .insertReportInTxn({
+                    task,
+                    runId: `launch/${launchCommandId}`,
+                    reportKind: "failed",
+                    ...(projectTitle !== undefined ? { projectTitle } : {}),
+                    now: ts,
+                    blockedReasonOverride: reason,
+                  })
+                  .pipe(Effect.asVoid),
+            });
+
+            const afDispatch = yield* anchorFailWt.dispatchGroup({
+              origin: {
+                leaderId: chief.leader.id,
+                threadId: chiefThreadId,
+                runId: chiefRunAf,
+                providerSessionId: "ps-chief-af",
+              },
+              clientRequestId: "req-anchor-fail-1",
+              items: [
+                {
+                  title: "锚点迁移时启动失败任务",
+                  description: "验证 revision 变化不影响启动失败结算",
+                  projectId: "proj-af",
+                },
+              ],
+            });
+            const afTaskId = afDispatch.tasks[0]!.taskId;
+            const afTask = (yield* taskQueue.getTask(afTaskId))!;
+            expect(afTask.originMessageId).toBe("msg-asst-migrated-during-launch");
+            expect(afTask.status).toBe("blocked");
+            expect(afTask.outcomeKind).toBe("failed");
+            expect(afTask.waitingReason).toBeNull();
+            expect(afTask.runId).toBeNull();
+            const afReports = yield* taskProjection.listReportsForTask(afTaskId);
+            expect(afReports.length).toBe(1);
+            expect(afReports[0]!.runId.startsWith("launch/")).toBe(true);
+            expect(afReports[0]!.reportKind).toBe("failed");
           }).pipe(Effect.provide(dbLayer)),
         ),
       );

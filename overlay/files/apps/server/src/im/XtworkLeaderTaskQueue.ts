@@ -131,7 +131,7 @@ export function mergeTaskTags(
   return sanitizeTaskTags([...existing, ...additions]);
 }
 
-function parseDeliverablesJson(raw: string | null | undefined): readonly Deliverable[] {
+export function parseDeliverablesJson(raw: string | null | undefined): readonly Deliverable[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
@@ -448,6 +448,17 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
         )`;
       yield* sql`CREATE INDEX IF NOT EXISTS ix_leader_work_group
         ON xtwork_leader_tasks(dispatch_group_id, id)`;
+      yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_task_run_meta (
+        task_id TEXT NOT NULL REFERENCES xtwork_leader_tasks(id),
+        run_id TEXT NOT NULL,
+        outcome_kind TEXT CHECK(outcome_kind IN ('completed','needs_user','failed','stopped')),
+        result_summary TEXT,
+        blocked_reason TEXT,
+        deliverables_json TEXT NOT NULL DEFAULT '[]'
+          CHECK(json_valid(deliverables_json) AND json_type(deliverables_json)='array'),
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(task_id, run_id)
+      )`;
     }),
   );
 
@@ -1081,59 +1092,117 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
           code: "TASK_RUN_MISMATCH",
         });
       }
-      const nextOutcome: OutcomeKind | null =
-        input.outcomeKind !== undefined
-          ? input.outcomeKind
-          : input.status === "done"
-            ? "completed"
-            : input.status === "blocked"
-              ? "needs_user"
-              : existing.outcomeKind;
-      const blockedReason =
-        nextOutcome === "needs_user" || input.status === "blocked"
-          ? (input.blockedReason ?? existing.blockedReason ?? "").trim()
-          : input.blockedReason !== undefined
-            ? (input.blockedReason ?? "").trim() || null
-            : nextOutcome === "completed"
-              ? null
-              : existing.blockedReason;
-      if ((nextOutcome === "needs_user" || input.status === "blocked") && !blockedReason) {
-        return yield* new ImError({
-          message: "将任务标记为需要用户确认时必须写明具体问题或原因。",
-          code: "BLOCKED_REASON_REQUIRED",
-        });
-      }
-      const resultSummary =
-        input.resultSummary !== undefined
-          ? (input.resultSummary ?? "").trim() || null
-          : existing.resultSummary;
-      const nextDeliverables = input.deliverables !== undefined ? input.deliverables : existing.deliverables;
-      const nextTags =
-        input.tags !== undefined
-          ? sanitizeTaskTags(input.tags)
-          : input.addTags !== undefined
-            ? mergeTaskTags(existing.tags, input.addTags)
-            : existing.tags;
-      const now = Date.now();
-      const [updatedRow] = yield* sql<TaskRow>`
-        UPDATE xtwork_leader_tasks
-        SET outcome_kind = ${nextOutcome},
-            tags_json = ${JSON.stringify(nextTags)},
-            blocked_reason = ${blockedReason},
-            result_summary = ${resultSummary},
-            deliverables_json = ${JSON.stringify(nextDeliverables)},
-            revision = revision + 1,
-            updated_at = ${now}
-        WHERE id = ${existing.id} AND run_id = ${input.callerRunId}
-        RETURNING ${selectCols}
-      `;
-      if (!updatedRow) {
-        return yield* new ImError({
-          message: "任务运行已变更，无法写入过期的状态更新。",
-          code: "TASK_RUN_MISMATCH",
-        });
-      }
-      const updated = hydrateRow(updatedRow);
+      const callerRunId = input.callerRunId;
+      const updated = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [currentRow] = yield* sql<TaskRow>`
+            SELECT ${selectCols}
+            FROM xtwork_leader_tasks
+            WHERE id = ${existing.id} AND run_id = ${callerRunId}
+            LIMIT 1
+          `;
+          if (!currentRow) {
+            return yield* new ImError({
+              message: "任务运行已变更，无法写入过期的状态更新。",
+              code: "TASK_RUN_MISMATCH",
+            });
+          }
+          const current = hydrateRow(currentRow);
+          const [prevMeta] = yield* sql<{
+            readonly outcomeKind: string | null;
+            readonly resultSummary: string | null;
+            readonly blockedReason: string | null;
+            readonly deliverablesJson: string;
+          }>`
+            SELECT outcome_kind AS "outcomeKind",
+                   result_summary AS "resultSummary",
+                   blocked_reason AS "blockedReason",
+                   deliverables_json AS "deliverablesJson"
+            FROM xtwork_leader_task_run_meta
+            WHERE task_id = ${current.id} AND run_id = ${callerRunId}
+            LIMIT 1
+          `;
+          const baseOutcome = prevMeta
+            ? normalizeOutcomeKind(prevMeta.outcomeKind)
+            : current.outcomeKind;
+          const baseBlockedReason = prevMeta ? prevMeta.blockedReason : current.blockedReason;
+          const baseResultSummary = prevMeta ? prevMeta.resultSummary : current.resultSummary;
+          const baseDeliverables = prevMeta
+            ? parseDeliverablesJson(prevMeta.deliverablesJson)
+            : current.deliverables;
+
+          const nextOutcome: OutcomeKind | null =
+            input.outcomeKind !== undefined
+              ? input.outcomeKind
+              : input.status === "done"
+                ? "completed"
+                : input.status === "blocked"
+                  ? "needs_user"
+                  : baseOutcome;
+          const blockedReason =
+            nextOutcome === "needs_user" || input.status === "blocked"
+              ? (input.blockedReason ?? baseBlockedReason ?? "").trim()
+              : input.blockedReason !== undefined
+                ? (input.blockedReason ?? "").trim() || null
+                : nextOutcome === "completed"
+                  ? null
+                  : baseBlockedReason;
+          if ((nextOutcome === "needs_user" || input.status === "blocked") && !blockedReason) {
+            return yield* new ImError({
+              message: "将任务标记为需要用户确认时必须写明具体问题或原因。",
+              code: "BLOCKED_REASON_REQUIRED",
+            });
+          }
+          const resultSummary =
+            input.resultSummary !== undefined
+              ? (input.resultSummary ?? "").trim() || null
+              : baseResultSummary;
+          const nextDeliverables =
+            input.deliverables !== undefined ? input.deliverables : baseDeliverables;
+          const nextTags =
+            input.tags !== undefined
+              ? sanitizeTaskTags(input.tags)
+              : input.addTags !== undefined
+                ? mergeTaskTags(current.tags, input.addTags)
+                : current.tags;
+          const deliverablesJson = JSON.stringify(nextDeliverables);
+          const now = Date.now();
+          yield* sql`
+            INSERT INTO xtwork_leader_task_run_meta (
+              task_id, run_id, outcome_kind, result_summary, blocked_reason, deliverables_json, updated_at
+            )
+            VALUES (
+              ${current.id}, ${callerRunId}, ${nextOutcome}, ${resultSummary},
+              ${blockedReason}, ${deliverablesJson}, ${now}
+            )
+            ON CONFLICT(task_id, run_id) DO UPDATE SET
+              outcome_kind = excluded.outcome_kind,
+              result_summary = excluded.result_summary,
+              blocked_reason = excluded.blocked_reason,
+              deliverables_json = excluded.deliverables_json,
+              updated_at = excluded.updated_at
+          `;
+          const [updatedRow] = yield* sql<TaskRow>`
+            UPDATE xtwork_leader_tasks
+            SET outcome_kind = ${nextOutcome},
+                tags_json = ${JSON.stringify(nextTags)},
+                blocked_reason = ${blockedReason},
+                result_summary = ${resultSummary},
+                deliverables_json = ${deliverablesJson},
+                revision = revision + 1,
+                updated_at = ${now}
+            WHERE id = ${current.id} AND run_id = ${callerRunId}
+            RETURNING ${selectCols}
+          `;
+          if (!updatedRow) {
+            return yield* new ImError({
+              message: "任务运行已变更，无法写入过期的状态更新。",
+              code: "TASK_RUN_MISMATCH",
+            });
+          }
+          return hydrateRow(updatedRow);
+        }),
+      );
       syncTaskBindingCache(updated);
       if (deps.onTaskMutated) {
         yield* deps.onTaskMutated(updated.id).pipe(Effect.ignore);

@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope, CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -987,11 +988,24 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   if (checkoutScheduler && taskProjection) {
     const recoveryFn = () =>
       Effect.gen(function* () {
-        yield* taskProjection.startEventSubscription();
-        yield* taskProjection.reconcileAllBoundThreads();
-        yield* checkoutScheduler.recoverOnStartup();
-        yield* taskProjection.startReportConsumer();
-      });
+        yield* checkoutScheduler.beginStartupRecovery();
+        yield* checkoutScheduler.recoverActiveUserLeases({ strict: true });
+        yield* taskProjection.startEventSubscription({ deferDrain: true });
+        yield* taskProjection.reconcileAllBoundThreads({ strict: true });
+        yield* checkoutScheduler.recoverOnStartup({
+          strict: true,
+          releaseRecoveryFence: true,
+        });
+        yield* taskProjection.enableEventDrain();
+        yield* taskProjection.startReportConsumer({ strict: true });
+      }).pipe(
+        Effect.onError(() =>
+          Effect.gen(function* () {
+            yield* taskProjection.shutdown();
+            yield* checkoutScheduler.shutdown();
+          }),
+        ),
+      );
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         setRegisteredCoordinatorRecovery(recoveryFn);
@@ -1445,11 +1459,17 @@ const mapContinueErrorStatus = (code: string | undefined): number => {
     code === "WORK_THREAD_APPROVAL_REQUIRED" ||
     code === "WORK_THREAD_STOPPING" ||
     code === "WORK_THREAD_UNAVAILABLE" ||
-    code === "ASSIGNEE_NOT_FOUND"
+    code === "ASSIGNEE_NOT_FOUND" ||
+    code === "CONTINUE_HASH_CONFLICT"
   ) {
     return 409;
   }
-  if (code === "WORK_THREAD_SERVICE_UNAVAILABLE") return 503;
+  if (
+    code === "WORK_THREAD_SERVICE_UNAVAILABLE" ||
+    code === "WORK_THREAD_STATE_UNAVAILABLE"
+  ) {
+    return 503;
+  }
   return 400;
 };
 
@@ -2128,66 +2148,128 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       const taskProjection = service.taskProjection;
       const heartbeatMs =
         service.navigatorCardsHeartbeatMs ?? DEFAULT_NAVIGATOR_CARDS_HEARTBEAT_MS;
-      const eventStream = Stream.callback<string>(
-        (queue) =>
-          Effect.acquireRelease(
-            Effect.gen(function* () {
-              let snapshotSent = false;
-              let closed = false;
-              const buffered: WorkCardSseEvent[] = [];
-              const sentRevisionByTaskId = new Map<string, number>();
+      const eventStream = Stream.unwrap(
+        Effect.gen(function* () {
+          let closed = false;
+          let snapshotEmitted = false;
+          let wakePending = false;
+          const sentStateByTaskId = new Map<
+            string,
+            { readonly revision: number; readonly kind: "snapshot" | "upsert" | "remove" }
+          >();
+          const pendingByTaskId = new Map<
+            string,
+            Extract<WorkCardSseEvent, { readonly type: "upsert" | "remove" }>
+          >();
+          const wakeQueue = yield* Queue.unbounded<void, Cause.Done>();
 
-              const emitDelta = (event: WorkCardSseEvent) => {
-                if (closed) return;
-                if (event.type === "upsert") {
-                  const prev = sentRevisionByTaskId.get(event.task.taskId) ?? -1;
-                  if (event.task.revision <= prev) return;
-                  sentRevisionByTaskId.set(event.task.taskId, event.task.revision);
-                  Queue.offerUnsafe(queue, formatWorkCardSseFrame(event));
-                  return;
-                }
-                if (event.type === "remove") {
-                  const prev = sentRevisionByTaskId.get(event.taskId) ?? -1;
-                  if (event.revision < prev) return;
-                  sentRevisionByTaskId.set(event.taskId, event.revision);
-                  Queue.offerUnsafe(queue, formatWorkCardSseFrame(event));
-                }
-              };
+          const closeStream = () => {
+            if (closed) return;
+            closed = true;
+            wakePending = false;
+            pendingByTaskId.clear();
+            Queue.endUnsafe(wakeQueue);
+          };
 
-              const unsubscribe = taskProjection.subscribeWorkCards(targetThreadId, (event) => {
-                if (closed) return;
-                if (!snapshotSent) {
-                  buffered.push(event);
-                  return;
-                }
-                emitDelta(event);
-              });
+          const notifyWake = () => {
+            if (closed || wakePending) return;
+            wakePending = true;
+            Queue.offerUnsafe(wakeQueue, undefined);
+          };
 
-              const snapshotTasks = yield* taskProjection
-                .listWorkCardsForOriginThread(targetThreadId)
-                .pipe(Effect.orElseSucceed(() => [] as readonly WorkCard[]));
-              if (!closed) {
-                for (const card of snapshotTasks) {
-                  sentRevisionByTaskId.set(card.taskId, card.revision);
-                }
-                Queue.offerUnsafe(
-                  queue,
-                  formatWorkCardSseFrame({ type: "snapshot", tasks: snapshotTasks }),
-                );
-                snapshotSent = true;
-                for (const pending of buffered.splice(0, buffered.length)) {
-                  emitDelta(pending);
-                }
-              }
-              return () => {
-                closed = true;
-                unsubscribe();
-              };
+          const onEvent = (event: WorkCardSseEvent) => {
+            if (closed) return;
+            if (event.type !== "upsert" && event.type !== "remove") return;
+            const taskId = event.type === "upsert" ? event.task.taskId : event.taskId;
+            const revision = event.type === "upsert" ? event.task.revision : event.revision;
+            const existing = pendingByTaskId.get(taskId);
+            if (existing) {
+              const existingRev =
+                existing.type === "upsert" ? existing.task.revision : existing.revision;
+              if (revision < existingRev) return;
+              if (revision === existingRev && existing.type === "remove") return;
+            }
+            pendingByTaskId.set(taskId, event);
+            if (snapshotEmitted) {
+              notifyWake();
+            }
+          };
+
+          const unsubscribe = taskProjection.subscribeWorkCards(
+            targetThreadId,
+            onEvent,
+            closeStream,
+          );
+
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              unsubscribe();
+              closeStream();
             }),
-            (cleanup) => Effect.sync(cleanup),
-          ),
-        { bufferSize: 256, strategy: "sliding" },
-      );
+          );
+
+          const snapshotTasks = yield* taskProjection
+            .listWorkCardsForOriginThread(targetThreadId)
+            .pipe(Effect.orElseSucceed(() => [] as readonly WorkCard[]));
+
+          if (closed) {
+            return Stream.empty;
+          }
+
+          for (const card of snapshotTasks) {
+            sentStateByTaskId.set(card.taskId, {
+              revision: card.revision,
+              kind: "snapshot",
+            });
+          }
+          const snapshotFrame = formatWorkCardSseFrame({
+            type: "snapshot",
+            tasks: snapshotTasks,
+          });
+
+          const drainPending = (bufferedAgainstSnapshot: boolean): readonly string[] => {
+            wakePending = false;
+            const frames: string[] = [];
+            for (const [taskId, event] of [...pendingByTaskId.entries()]) {
+              pendingByTaskId.delete(taskId);
+              const prev = sentStateByTaskId.get(taskId);
+              if (event.type === "upsert") {
+                if (prev && event.task.revision <= prev.revision) continue;
+                sentStateByTaskId.set(taskId, {
+                  revision: event.task.revision,
+                  kind: "upsert",
+                });
+                frames.push(formatWorkCardSseFrame(event));
+                continue;
+              }
+              if (bufferedAgainstSnapshot) {
+                if (prev && event.revision <= prev.revision) continue;
+              } else if (
+                prev &&
+                (event.revision < prev.revision ||
+                  (event.revision === prev.revision && prev.kind === "remove"))
+              ) {
+                continue;
+              }
+              sentStateByTaskId.set(taskId, {
+                revision: event.revision,
+                kind: "remove",
+              });
+              frames.push(formatWorkCardSseFrame(event));
+            }
+            return frames;
+          };
+
+          snapshotEmitted = true;
+          const initialDeltas = drainPending(true);
+          const initialStream = Stream.fromIterable([snapshotFrame, ...initialDeltas]);
+          const liveStream = Stream.fromQueue(wakeQueue).pipe(
+            Stream.map(() => drainPending(false)),
+            Stream.flattenIterable,
+          );
+          return Stream.concat(initialStream, liveStream);
+        }),
+      ).pipe(Stream.scoped);
       const heartbeat = Stream.tick(Duration.millis(heartbeatMs)).pipe(
         Stream.drop(1),
         Stream.map(() => formatWorkCardSseFrame({ type: "heartbeat" })),

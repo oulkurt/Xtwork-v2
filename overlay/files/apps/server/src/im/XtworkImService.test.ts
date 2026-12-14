@@ -15,6 +15,7 @@ import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
@@ -274,9 +275,9 @@ describe("XtworkImService routing", () => {
 
           const wrappedProjection: typeof baseProjection = {
             ...baseProjection,
-            subscribeWorkCards: (originThreadId, listener) => {
+            subscribeWorkCards: (originThreadId, listener, onShutdown) => {
               activeSubscribers += 1;
-              const unsub = baseProjection.subscribeWorkCards(originThreadId, listener);
+              const unsub = baseProjection.subscribeWorkCards(originThreadId, listener, onShutdown);
               return () => {
                 activeSubscribers -= 1;
                 unsub();
@@ -589,6 +590,194 @@ describe("XtworkImService routing", () => {
             yield* Effect.promise(() => dispose());
           }
           yield* baseProjection.shutdown();
+        }).pipe(Effect.provide(sqliteMemoryLayer)),
+      ),
+    );
+  });
+
+  it("preserves snapshot frame #1 under 300 concurrent deltas, deduplicates same-revision removes, and terminates SSE stream on shutdown", async () => {
+    const sqliteMemoryLayer = NodeSqliteClient.layer({ filename: ":memory:" }).pipe(
+      Layer.provide(NodeServices.layer),
+    );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const leaders = yield* makeLeaderStore();
+          const chief = yield* leaders.createPrimaryLeader({
+            clientRequestId: "chief-sse-p2",
+            name: "小瞳",
+          });
+          const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+          const baseProjection = yield* makeLeaderTaskProjection({
+            leaders,
+            taskQueue,
+            projectService: {
+              getById: () => Effect.succeedNone,
+            } as never,
+          });
+
+          const now = yield* Clock.currentTimeMillis;
+          for (let i = 0; i < 300; i += 1) {
+            const taskId = `w${i}`;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                thread_id, origin_leader_id, origin_thread_id, origin_run_id,
+                origin_request_message_id, origin_message_id, dispatch_group_id, dispatch_hash,
+                workspace_mode, created_at, updated_at, revision
+              )
+              VALUES (
+                ${taskId}, ${chief.leader.id}, ${`Task ${i}`}, 'desc', NULL, 'in_progress', '[]',
+                ${`thr-${taskId}`}, ${chief.leader.id}, 'thr-chief-300', 'run-c',
+                'msg-req', 'msg-asst', 'dg-300', 'hash-300', 'write', ${now + i}, ${now + i}, 1
+              )
+            `;
+          }
+
+          const snapshotEntered = yield* Deferred.make<void>();
+          const releaseSnapshot = yield* Deferred.make<void>();
+          let holdSnapshot = true;
+
+          const wrappedProjection: typeof baseProjection = {
+            ...baseProjection,
+            listWorkCardsForOriginThread: (originThreadId) =>
+              Effect.gen(function* () {
+                const cards = yield* baseProjection.listWorkCardsForOriginThread(originThreadId);
+                if (holdSnapshot) {
+                  holdSnapshot = false;
+                  yield* Deferred.succeed(snapshotEntered, undefined).pipe(Effect.ignore);
+                  yield* Deferred.await(releaseSnapshot);
+                }
+                return cards;
+              }),
+          };
+
+          const imServiceLayer = Layer.succeed(XtworkIm, {
+            approvals: new ImApprovals(),
+            leaders,
+            taskQueue,
+            taskProjection: wrappedProjection,
+            navigatorCardsHeartbeatMs: 25,
+            markReplySucceeded: () => {},
+            hasReplySucceeded: () => false,
+            eventsSince: () => [],
+          });
+          const authLayer = Layer.succeed(EnvironmentAuth, {
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: "s-sse-p2",
+                subject: "desktop-bootstrap",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              }),
+          } as never);
+          const appLayer = Layer.mergeAll(
+            xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+            authLayer,
+          ).pipe(
+            Layer.provide(HttpPlatform.layer),
+            Layer.provide(Etag.layerWeak),
+            Layer.provide(NodeServices.layer),
+          );
+
+          const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+          try {
+            const ac = createAbortController();
+            const ssePromise = handler(
+              new Request("http://localhost/api/xtwork/im/threads/thr-chief-300/navigator-cards/events", {
+                method: "GET",
+                headers: { authorization: "Bearer desktop-token" },
+                signal: ac.signal,
+              }),
+            );
+            yield* Deferred.await(snapshotEntered);
+
+            for (let i = 0; i < 300; i += 1) {
+              const taskId = `w${i}`;
+              yield* sql`
+                UPDATE xtwork_leader_tasks
+                SET result_summary = ${`updated-${i}`}, revision = 2
+                WHERE id = ${taskId}
+              `;
+              yield* baseProjection.notifyTaskChanged(taskId);
+            }
+            yield* Deferred.succeed(releaseSnapshot, undefined);
+
+            const res = yield* Effect.promise(() => ssePromise);
+            expect(res.status).toBe(200);
+            const reader = res.body!.getReader();
+            const decoder = new TextDecoder();
+            let rawText = "";
+
+            const readUntil = async (predicate: (text: string) => boolean, maxReads = 500) => {
+              for (let step = 0; step < maxReads && !predicate(rawText); step += 1) {
+                const chunk = await reader.read();
+                if (chunk.done) break;
+                rawText += decoder.decode(chunk.value, { stream: true });
+              }
+            };
+
+            yield* Effect.promise(() =>
+              readUntil((t) => {
+                const matches = t.match(/event: upsert\n/g);
+                return t.includes("event: snapshot\n") && (matches?.length ?? 0) >= 300;
+              }),
+            );
+
+            const firstFrames = rawText
+              .split("\n\n")
+              .filter((chunk) => chunk.trim().length > 0);
+            expect(firstFrames[0]?.startsWith("event: snapshot\n")).toBe(true);
+
+            const receivedUpsertIds = new Set<string>();
+            for (const frame of firstFrames) {
+              if (!frame.startsWith("event: upsert\n")) continue;
+              const dataLine = frame.split("\n").find((l) => l.startsWith("data: "));
+              if (!dataLine) continue;
+              const parsed = JSON.parse(dataLine.slice("data: ".length)) as {
+                readonly task: { readonly taskId: string; readonly revision: number };
+              };
+              if (parsed.task.revision === 2) {
+                receivedUpsertIds.add(parsed.task.taskId);
+              }
+            }
+            expect(receivedUpsertIds.size).toBe(300);
+            expect(receivedUpsertIds.has("w0")).toBe(true);
+            expect(receivedUpsertIds.has("w299")).toBe(true);
+
+            yield* baseProjection.notifyTaskRemoved("thr-chief-300", "w0", 3);
+            yield* baseProjection.notifyTaskRemoved("thr-chief-300", "w0", 3);
+            yield* baseProjection.notifyTaskRemoved("thr-chief-300", "w1", 2);
+            yield* baseProjection.notifyTaskRemoved("thr-chief-300", "w1", 2);
+            yield* sql`
+              UPDATE xtwork_leader_tasks
+              SET result_summary = 'sentinel-after-removes', revision = 3
+              WHERE id = 'w2'
+            `;
+            yield* baseProjection.notifyTaskChanged("w2");
+
+            yield* Effect.promise(() =>
+              readUntil((t) => t.includes("sentinel-after-removes") && t.includes("event: heartbeat")),
+            );
+
+            const removeMatchesW0 = rawText.match(/"taskId":"w0","revision":3/g) ?? [];
+            expect(removeMatchesW0.length).toBe(1);
+            const removeMatchesW1 = rawText.match(/"taskId":"w1","revision":2/g) ?? [];
+            expect(removeMatchesW1.length).toBe(1);
+
+            yield* baseProjection.shutdown();
+            const terminatedOpt = yield* Effect.promise(async () => {
+              while (true) {
+                const chunk = await reader.read();
+                if (chunk.done) return true;
+              }
+            }).pipe(Effect.timeoutOption("1500 millis"));
+            expect(Option.isSome(terminatedOpt) && terminatedOpt.value).toBe(true);
+            ac.abort();
+          } finally {
+            yield* Effect.promise(() => dispose());
+          }
         }).pipe(Effect.provide(sqliteMemoryLayer)),
       ),
     );
