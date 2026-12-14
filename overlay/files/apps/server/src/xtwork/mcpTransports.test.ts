@@ -12,6 +12,7 @@ import {
   connectRemoteMcpServer,
   connectStdioMcpServer,
   parseWwwAuthenticate,
+  resolveStdioSpawnInvocation,
   scrubSecretText,
 } from "./mcpTransports.ts";
 
@@ -1960,4 +1961,88 @@ describe("custom and secret headers", () => {
     ]);
     expect(hangingRejectOutcome).toBe("aborted");
   }, 10_000);
+});
+
+describe("resolveStdioSpawnInvocation Windows command resolution", () => {
+  it("passes commands through unchanged on non-Windows platforms", () => {
+    const result = resolveStdioSpawnInvocation("npx", ["-y", "@modelcontextprotocol/server-memory"], {}, {
+      platform: "darwin",
+    });
+    expect(result).toEqual({
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-memory"],
+    });
+  });
+
+  it("resolves bare npx to npx.cmd ahead of POSIX npx and wraps safely via ComSpec on Windows", () => {
+    const files = new Set([
+      "C:\\Program Files\\nodejs\\npx",
+      "C:\\Program Files\\nodejs\\npx.cmd",
+    ]);
+    const result = resolveStdioSpawnInvocation(
+      "npx",
+      ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\Me\\My Docs", "a&b"],
+      {
+        Path: "C:\\Program Files\\nodejs",
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+      },
+      {
+        platform: "win32",
+        isFile: (candidate) => files.has(candidate),
+      },
+    );
+    expect(result.command).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(result.windowsVerbatimArguments).toBe(true);
+    expect(result.args.slice(0, 3)).toEqual(["/d", "/s", "/c"]);
+    expect(result.args[3]).toContain("C:\\Program^ Files\\nodejs\\npx.cmd");
+    expect(result.args[3]).toContain("C:\\Users\\Me\\My^^^ Docs");
+    expect(result.args[3]).toContain("a^^^&b");
+  });
+
+  it("spawns resolved Windows .exe binaries directly without cmd.exe", () => {
+    const files = new Set(["C:\\Program Files\\nodejs\\node.exe"]);
+    const result = resolveStdioSpawnInvocation(
+      "node",
+      ["C:\\Users\\Me\\server.mjs", "--flag"],
+      { PATH: "C:\\Program Files\\nodejs" },
+      {
+        platform: "win32",
+        isFile: (candidate) => files.has(candidate),
+      },
+    );
+    expect(result).toEqual({
+      command: "C:\\Program Files\\nodejs\\node.exe",
+      args: ["C:\\Users\\Me\\server.mjs", "--flag"],
+    });
+  });
+
+  it("falls back to XTWORK_BUNDLED_NODE_BIN under minimal PATH on Windows", () => {
+    const files = new Set(["C:\\Xtwork\\resources\\node\\bin\\npx.cmd"]);
+    const result = resolveStdioSpawnInvocation(
+      "npx",
+      ["-y", "pkg"],
+      {
+        PATH: "",
+        XTWORK_BUNDLED_NODE_BIN: "C:\\Xtwork\\resources\\node\\bin",
+      },
+      {
+        platform: "win32",
+        isFile: (candidate) => files.has(candidate),
+      },
+    );
+    expect(result.command).toBe("cmd.exe");
+    expect(result.windowsVerbatimArguments).toBe(true);
+    expect(result.args[3]).toContain("C:\\Xtwork\\resources\\node\\bin\\npx.cmd");
+  });
+
+  it("rejects control characters when wrapping Windows batch commands", () => {
+    expect(() =>
+      resolveStdioSpawnInvocation(
+        "npx.cmd",
+        ["-y", "pkg\ncalc"],
+        {},
+        { platform: "win32", isFile: () => false },
+      ),
+    ).toThrow(McpTransportError);
+  });
 });

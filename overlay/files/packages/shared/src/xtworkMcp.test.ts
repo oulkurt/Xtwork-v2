@@ -343,6 +343,21 @@ describe("parseArgsString", () => {
     expect(parseArgsString(`'abc`)).toEqual(["abc"]);
     expect(parseArgsString(`"abc def`)).toEqual(["abc def"]);
   });
+
+  it("preserves Windows drive paths and UNC paths unquoted and quoted", () => {
+    expect(parseArgsString("C:\\Users\\Me\\Docs --root=D:\\work\\repo")).toEqual([
+      "C:\\Users\\Me\\Docs",
+      "--root=D:\\work\\repo",
+    ]);
+    expect(parseArgsString("\\\\server\\share\\docs")).toEqual(["\\\\server\\share\\docs"]);
+    expect(parseArgsString('"C:\\Users\\Me\\My Docs" "\\\\server\\share\\My Docs"')).toEqual([
+      "C:\\Users\\Me\\My Docs",
+      "\\\\server\\share\\My Docs",
+    ]);
+    expect(parseArgsString('"C:\\Users\\Me\\My Docs\\\\"')).toEqual(["C:\\Users\\Me\\My Docs\\"]);
+    const roundTrip = ["C:\\Users\\Me\\Docs", "\\\\server\\share\\My Docs"];
+    expect(parseArgsString(formatArgsString(roundTrip))).toEqual(roundTrip);
+  });
 });
 
 describe("formatArgsString", () => {

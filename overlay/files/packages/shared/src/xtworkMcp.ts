@@ -487,9 +487,24 @@ export function parseArgsString(raw: string): string[] {
         index += 1;
         continue;
       }
-      if (ch === "\\" && index + 1 < raw.length && ['"', "\\", "$", "`"].includes(raw.charAt(index + 1))) {
-        current += raw.charAt(index + 1);
-        index += 2;
+      if (ch === "\\") {
+        let slashCount = 1;
+        while (index + slashCount < raw.length && raw.charAt(index + slashCount) === "\\") {
+          slashCount += 1;
+        }
+        const after = raw.charAt(index + slashCount);
+        if (after === '"') {
+          current += "\\".repeat(Math.floor(slashCount / 2));
+          if (slashCount % 2 === 1) {
+            current += '"';
+            index += slashCount + 1;
+          } else {
+            index += slashCount;
+          }
+          continue;
+        }
+        current += "\\".repeat(slashCount);
+        index += slashCount;
         continue;
       }
       current += ch;
@@ -497,10 +512,13 @@ export function parseArgsString(raw: string): string[] {
       continue;
     }
     if (ch === "\\" && index + 1 < raw.length) {
-      current += raw.charAt(index + 1);
-      tokenStarted = true;
-      index += 2;
-      continue;
+      const next = raw.charAt(index + 1);
+      if (/\s/.test(next) || next === "'" || next === '"') {
+        current += next;
+        tokenStarted = true;
+        index += 2;
+        continue;
+      }
     }
     if (ch === "'") {
       inSingle = true;

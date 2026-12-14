@@ -216,6 +216,14 @@ const RUNTIME_TEMPLATE_ENCODED_PATTERN =
 const hasOwn = (record: Readonly<Record<string, unknown>>, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(record, key);
 
+const expandHomePath = (rawPath: string, homeDir: string): string => {
+  if (rawPath === "~") return homeDir;
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return join(homeDir, rawPath.slice(2));
+  }
+  return rawPath;
+};
+
 const expandRuntimeTemplate = (template: string, values: Readonly<Record<string, string>>): string =>
   template.replace(RUNTIME_TEMPLATE_PATTERN, (match, dollarKey: string | undefined, braceKey: string | undefined) => {
     const key = dollarKey ?? braceKey ?? "";
@@ -887,10 +895,15 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           }
         }
         runtime.secretEnv = stdioSecretValuesMap;
+        const resolvedCommand = expandHomePath(config.transport.command, resolvedHomeDir);
+        const resolvedCwd =
+          config.transport.cwd !== undefined
+            ? expandHomePath(config.transport.cwd, resolvedHomeDir)
+            : undefined;
         client = await connectStdio({
-          command: config.transport.command,
+          command: resolvedCommand,
           args: expandedArgs,
-          ...(config.transport.cwd !== undefined ? { cwd: config.transport.cwd } : {}),
+          ...(resolvedCwd !== undefined ? { cwd: resolvedCwd } : {}),
           env: expandedEnv,
           startupTimeoutSec: config.startupTimeoutSec,
           listTimeoutSec: DEFAULT_MCP_LIST_TIMEOUT_SEC,

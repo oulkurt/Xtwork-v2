@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalErrorInEffectCatch:off extendsNativeError:off globalFetch:off
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { statSync } from "node:fs";
+import { win32 as win32Path } from "node:path";
 import { createInterface } from "node:readline";
 import type {
   XtworkMcpResourceInfo,
@@ -17,6 +19,152 @@ const STDERR_RING_MAX_CHARS = 8_192;
 const MAX_PAGINATION_PAGES = 1_000;
 const JSON_RPC_METHOD_NOT_FOUND = -32_601;
 const CLOSE_GRACE_MS = 1_500;
+const WIN_CMD_META_CHARS = /([()\][%!^"`<>&|;, *?])/g;
+const WIN_DEFAULT_PATHEXT = [".com", ".exe", ".bat", ".cmd"] as const;
+const WIN_BATCH_SHIM_COMMANDS = new Set(["npm", "npx", "pnpm", "yarn", "corepack"]);
+
+export type StdioSpawnInvocation = {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly windowsVerbatimArguments?: boolean;
+};
+
+const defaultIsRegularFile = (filePath: string): boolean => {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+};
+
+const readEnvCaseInsensitive = (
+  env: NodeJS.ProcessEnv,
+  targetKey: string,
+): string | undefined => {
+  const exact = env[targetKey];
+  if (typeof exact === "string" && exact.length > 0) return exact;
+  const lower = targetKey.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === lower && typeof value === "string" && value.length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+};
+
+const parseWindowsPathExt = (env: NodeJS.ProcessEnv): readonly string[] => {
+  const raw = readEnvCaseInsensitive(env, "PATHEXT");
+  if (!raw) return WIN_DEFAULT_PATHEXT;
+  const parsed = raw
+    .split(";")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.startsWith(".") && entry.length > 1);
+  return parsed.length > 0 ? parsed : WIN_DEFAULT_PATHEXT;
+};
+
+const isWindowsBatchPath = (target: string): boolean => /\.(?:cmd|bat)$/i.test(target);
+
+const escapeWinCmdCommand = (command: string): string =>
+  command.replace(WIN_CMD_META_CHARS, "^$1");
+
+const escapeWinCmdArgument = (arg: string): string => {
+  let escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1");
+  escaped = `"${escaped}"`;
+  escaped = escaped.replace(WIN_CMD_META_CHARS, "^$1");
+  escaped = escaped.replace(WIN_CMD_META_CHARS, "^$1");
+  return escaped;
+};
+
+const findWindowsCommand = (
+  command: string,
+  env: NodeJS.ProcessEnv,
+  cwd: string | undefined,
+  isFile: (filePath: string) => boolean,
+): string | null => {
+  const pathExt = parseWindowsPathExt(env);
+  const lower = command.toLowerCase();
+  const hasPathExt = pathExt.some((ext) => lower.endsWith(ext.toLowerCase()));
+  const candidatesFor = (base: string): readonly string[] =>
+    hasPathExt ? [base] : [...pathExt.map((ext) => `${base}${ext}`), base];
+
+  if (command.includes("/") || command.includes("\\")) {
+    const probeBase =
+      !win32Path.isAbsolute(command) && cwd !== undefined
+        ? win32Path.join(cwd, command)
+        : command;
+    for (const candidate of candidatesFor(probeBase)) {
+      if (isFile(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  const rawPath = readEnvCaseInsensitive(env, "PATH") ?? "";
+  const pathDirs = rawPath
+    .split(";")
+    .map((entry) => entry.trim().replace(/^"+|"+$/g, ""))
+    .filter((entry) => entry.length > 0);
+  const bundledNodeBin = readEnvCaseInsensitive(env, "XTWORK_BUNDLED_NODE_BIN")?.trim();
+  const searchDirs =
+    bundledNodeBin && bundledNodeBin.length > 0 ? [...pathDirs, bundledNodeBin] : pathDirs;
+
+  const seen = new Set<string>();
+  for (const dir of searchDirs) {
+    const dedupeKey = dir.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const base = win32Path.join(dir, command);
+    for (const candidate of candidatesFor(base)) {
+      if (isFile(candidate)) return candidate;
+    }
+  }
+  return null;
+};
+
+export function resolveStdioSpawnInvocation(
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  options?: {
+    readonly platform?: NodeJS.Platform;
+    readonly cwd?: string;
+    readonly isFile?: (filePath: string) => boolean;
+  },
+): StdioSpawnInvocation {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32") {
+    return { command, args: [...args] };
+  }
+
+  const isFile = options?.isFile ?? defaultIsRegularFile;
+  const resolved = findWindowsCommand(command, env, options?.cwd, isFile) ?? command;
+  const hasExplicitExt = /\.[A-Za-z0-9]+$/.test(win32Path.basename(resolved));
+  const needsCmdShell =
+    isWindowsBatchPath(resolved) ||
+    (!hasExplicitExt && WIN_BATCH_SHIM_COMMANDS.has(resolved.toLowerCase()));
+
+  if (!needsCmdShell) {
+    return { command: resolved, args: [...args] };
+  }
+
+  for (const token of [resolved, ...args]) {
+    if (/[\0\r\n]/.test(token)) {
+      throw new McpTransportError(
+        `Refused to launch Windows batch MCP command "${command}" with control characters in arguments.`,
+      );
+    }
+  }
+
+  const comspec = readEnvCaseInsensitive(env, "ComSpec") ?? "cmd.exe";
+  const commandLine = [
+    escapeWinCmdCommand(resolved),
+    ...args.map(escapeWinCmdArgument),
+  ].join(" ");
+  return {
+    command: comspec,
+    args: ["/d", "/s", "/c", `"${commandLine}"`],
+    windowsVerbatimArguments: true,
+  };
+}
 
 export type XtworkMcpDiscoveredTool = {
   readonly name: string;
@@ -903,13 +1051,21 @@ export async function connectStdioMcpServer(options: StdioMcpConnectOptions): Pr
     };
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(options.command, [...options.args], {
+      const childEnv: NodeJS.ProcessEnv = { ...process.env, ...options.env };
+      const invocation = resolveStdioSpawnInvocation(options.command, options.args, childEnv, {
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-        env: { ...process.env, ...options.env },
+      });
+      child = spawn(invocation.command, [...invocation.args], {
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        env: childEnv,
         stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
     } catch (error) {
-      throw new McpTransportError(describeSpawnFailure(error, options.command));
+      throw error instanceof McpTransportError
+        ? error
+        : new McpTransportError(describeSpawnFailure(error, options.command));
     }
 
     child.stderr.on("data", (chunk: Buffer) => {

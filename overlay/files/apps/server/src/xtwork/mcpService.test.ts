@@ -1955,4 +1955,53 @@ describe("mcpService legacy migration failure safety", () => {
     );
     expect(snapshot.servers).toEqual([]);
   });
+
+  it("expands tilde cwd and command paths against homeDir before launching stdio servers", async () => {
+    const fakeHome = createTempDir();
+    await runService(
+      async ({ service, stdioCalls }) => {
+        await runFx(
+          service.createServer({
+            name: "Home Cwd Server",
+            transport: {
+              type: "stdio",
+              command: "~/bin/my-mcp",
+              args: ["--flag"],
+              cwd: "~/projects/demo",
+            },
+          }),
+        );
+        expect(stdioCalls[0]?.command).toBe(join(fakeHome, "bin", "my-mcp"));
+        expect(stdioCalls[0]?.cwd).toBe(join(fakeHome, "projects", "demo"));
+
+        await runFx(
+          service.createServer({
+            name: "Bare Tilde Server",
+            transport: {
+              type: "stdio",
+              command: "node",
+              args: ["server.mjs"],
+              cwd: "~",
+            },
+          }),
+        );
+        expect(stdioCalls[1]?.command).toBe("node");
+        expect(stdioCalls[1]?.cwd).toBe(fakeHome);
+
+        await runFx(
+          service.createServer({
+            name: "Backslash Tilde Server",
+            transport: {
+              type: "stdio",
+              command: "node",
+              args: ["server.mjs"],
+              cwd: "~\\projects\\win-demo",
+            },
+          }),
+        );
+        expect(stdioCalls[2]?.cwd).toBe(join(fakeHome, "projects\\win-demo"));
+      },
+      { homeDir: fakeHome },
+    );
+  });
 });
