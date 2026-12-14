@@ -370,7 +370,11 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
         return;
       }
       const records = yield* input.orchestrator
-        .getThreadRecords(input.threadId, ["runs", "messages"])
+        .getThreadRecords(input.threadId, ["runs", "messages"], {
+          runIds: [input.runId],
+          messageRunIds: [input.runId],
+          messageRoles: ["assistant"],
+        })
         .pipe(Effect.orElseSucceed(() => ({ runs: [], messages: [] })));
       const run = records.runs.find((candidate) => candidate.id === input.runId);
       if (run && isTerminal(run.status)) {
@@ -566,8 +570,14 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     )?.event;
     let runId = createdRun?.type === "run.created" ? createdRun.payload.id : undefined;
     if (!runId) {
+      const { messages } = yield* orchestrator
+        .getThreadRecords(targetThreadId, ["messages"], { messageIds: [messageId] })
+        .pipe(Effect.orElseSucceed(() => ({ messages: [] })));
+      const fallbackRunId = messages[0]?.runId;
       const records = yield* orchestrator
-        .getThreadRecords(targetThreadId, ["runs"])
+        .getThreadRecords(targetThreadId, ["runs"], {
+          runIds: fallbackRunId == null ? [] : [fallbackRunId],
+        })
         .pipe(Effect.orElseSucceed(() => ({ runs: [] })));
       runId = records.runs.find((r) => r.userMessageId === messageId)?.id;
     }
@@ -1012,7 +1022,11 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       const task = hydrateRow(row);
       if (deps.orchestrator && task.threadId && task.runId) {
         const records = yield* deps.orchestrator
-          .getThreadRecords(ThreadId.make(task.threadId), ["runs", "messages"])
+          .getThreadRecords(ThreadId.make(task.threadId), ["runs", "messages"], {
+            runIds: [RunId.make(task.runId)],
+            messageRunIds: [RunId.make(task.runId)],
+            messageRoles: ["assistant"],
+          })
           .pipe(Effect.orElseSucceed(() => ({ runs: [], messages: [] })));
         const run = records.runs.find((candidate) => candidate.id === task.runId);
         if (run && isTerminal(run.status)) {

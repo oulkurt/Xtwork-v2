@@ -153,8 +153,10 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
 
       // Verify channels.json permissions (0600) and ZERO secret leakage on disk!
       const rawFile = await readFile(manager.channelsFilePath, "utf8");
-      const fileStat = await stat(manager.channelsFilePath);
-      assert.equal(fileStat.mode & 0o777, 0o600);
+      if (process.platform !== "win32") {
+        const fileStat = await stat(manager.channelsFilePath);
+        assert.equal(fileStat.mode & 0o777, 0o600);
+      }
       assert.equal(rawFile.includes("sk-ant-super-secret-value-999999"), false);
       assert.equal(rawFile.includes("apiKey"), false);
 

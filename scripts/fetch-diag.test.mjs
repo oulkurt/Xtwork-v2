@@ -47,7 +47,7 @@ test("parseFetchDiagArgs parses positional ID, --out, --summary, and rejects inv
   });
 
   const withEquals = parseFetchDiagArgs([id, "--out=/tmp/explicit-dir"], cwd);
-  assert.equal(withEquals.outDir, "/tmp/explicit-dir");
+  assert.equal(withEquals.outDir, resolve(cwd, "/tmp/explicit-dir"));
 
   const helpOnly = parseFetchDiagArgs(["--help"], cwd);
   assert.equal(helpOnly.help, true);

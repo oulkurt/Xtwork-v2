@@ -108,6 +108,7 @@ func superviseBackend(ctx context.Context, cfg config, bootstrap desktopBootstra
 			return
 		}
 		cmd := exec.Command(cfg.node, cfg.serverEntry, "--bootstrap-fd", "0")
+		configureBackendCommand(cmd)
 		cmd.Dir = filepath.Join(cfg.dataDir, "workspace")
 		cmd.Stdin = &data
 		cmd.Stdout, cmd.Stderr = log, log

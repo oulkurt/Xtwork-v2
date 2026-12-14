@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { lineIconMarkup } from "kubai-icons/runtime";
 import { LUCIDE_TO_KUBAI_ALIASES } from "./src/aliasMap.mjs";
@@ -93,7 +93,7 @@ const pureTag = `${String.fromCharCode(47, 42)} @__PURE__ ${String.fromCharCode(
 
 const sortedNames = [...availableNames].sort();
 for (const name of sortedNames) {
-  const iconMod = await import(join(kubaiLineIconsDir, `${name}.js`));
+  const iconMod = await import(pathToFileURL(join(kubaiLineIconsDir, `${name}.js`)).href);
   const iconData = iconMod.default;
   const pascal = toPascal(name);
   writeFileSync(
@@ -118,7 +118,7 @@ writeFileSync(
 
 const todoPluginSvgs = {};
 for (const [key, spec] of Object.entries(TODO_PLUGIN_ICON_MAP)) {
-  const iconMod = await import(join(kubaiLineIconsDir, `${spec.name}.js`));
+  const iconMod = await import(pathToFileURL(join(kubaiLineIconsDir, `${spec.name}.js`)).href);
   const iconData = iconMod.default;
   const inner = lineIconMarkup(iconData, { strokeWidth: 1.75, variant: "solid-tint" }).replace(/__K__/g, `kt_${key}`);
   todoPluginSvgs[key] = `<svg class="${spec.className} kubai-icon kubai-line" viewBox="${iconData.viewBox}" fill="none" overflow="visible" aria-hidden="true">${inner}</svg>`;

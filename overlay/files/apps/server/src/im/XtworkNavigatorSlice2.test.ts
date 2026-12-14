@@ -1279,6 +1279,13 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
     expect(sanitizeLeaderAvatar("  bot:v1:Cat:#F8A01C  ")).toBe("bot:v1:cat:#f8a01c");
     expect(sanitizeLeaderAvatar("bot:v1:rocket:#1F2937:#F8FAFC")).toBe("bot:v1:rocket:#1f2937:#f8fafc");
     expect(sanitizeLeaderAvatar("bot:v1:bot-1:#abc")).toBe("bot:v1:bot-1:#abc");
+    expect(sanitizeLeaderAvatar("  wf:v1:Doodles:Winking  ")).toBe("wf:v1:doodles:winking");
+    expect(sanitizeLeaderAvatar("wf:v1:blocks:bright-eyed:#108DFB")).toBe("wf:v1:blocks:bright-eyed:#108dfb");
+    expect(sanitizeLeaderAvatar("wf:v1:profiles:tabby-cat")).toBe("wf:v1:profiles:tabby-cat");
+    expect(sanitizeLeaderAvatar("wf:v1:bloom:wink:#abc")).toBe("wf:v1:bloom:wink:#abc");
+    expect(sanitizeLeaderAvatar("wf:v1:unknown:wink")).toBe("wf:v1:un");
+    expect(sanitizeLeaderAvatar("wf:v1:doodles:../evil")).toBe("wf:v1:do");
+    expect(sanitizeLeaderAvatar("wf:v1:doodles:winking:nothex")).toBe("wf:v1:do");
     expect(sanitizeLeaderAvatar("bot:v1:cat:notacolor")).toBe("bot:v1:c");
     expect(sanitizeLeaderAvatar("bot:v1:../evil:#ffffff")).toBe("bot:v1:.");
     expect(sanitizeLeaderAvatar("bot:v1:cat:#1234")).toBe("bot:v1:c");
@@ -1382,6 +1389,19 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
           });
           expect(postUpdate.status).toBe(200);
           expect(postUpdate.json.leader.avatar).toBe("bot:v1:cat:#f8a01c");
+
+          const postWinkfold = yield* Effect.promise(async () => {
+            const res = await handler(
+              new Request(`http://localhost/api/xtwork/im/leaders/${postCreate.json.leader.id}/update`, {
+                method: "POST",
+                headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+                body: JSON.stringify({ avatar: "wf:v1:bloom:wink:#108DFB" }),
+              }),
+            );
+            return { status: res.status, json: (await res.json()) as { leader: { avatar: string } } };
+          });
+          expect(postWinkfold.status).toBe(200);
+          expect(postWinkfold.json.leader.avatar).toBe("wf:v1:bloom:wink:#108dfb");
         } finally {
           yield* Effect.promise(() => dispose());
         }

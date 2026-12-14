@@ -12,6 +12,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   stat,
   symlink,
   unlink,
@@ -560,6 +561,25 @@ function buildDesiredActiveEntries(
   return desired;
 }
 
+async function removeLinkOrFileSafely(targetPath: string): Promise<void> {
+  try {
+    await unlink(targetPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") return;
+    if (process.platform === "win32" && (code === "EPERM" || code === "EISDIR")) {
+      try {
+        await rmdir(targetPath);
+        return;
+      } catch (rmdirError) {
+        const rmdirCode = (rmdirError as NodeJS.ErrnoException | null)?.code;
+        if (rmdirCode === "ENOENT") return;
+      }
+    }
+    await rm(targetPath, { force: true });
+  }
+}
+
 async function ensureRealActiveSkillsDir(activeSkillsDir: string): Promise<string> {
   const resolvedActiveDir = resolve(activeSkillsDir);
   let existingStat = null;
@@ -573,14 +593,7 @@ async function ensureRealActiveSkillsDir(activeSkillsDir: string): Promise<strin
   }
 
   if (existingStat !== null && (existingStat.isSymbolicLink() || !existingStat.isDirectory())) {
-    try {
-      await unlink(resolvedActiveDir);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") {
-        await rm(resolvedActiveDir, { force: true });
-      }
-    }
+    await removeLinkOrFileSafely(resolvedActiveDir);
   }
 
   await mkdir(resolvedActiveDir, { recursive: true });
@@ -616,12 +629,7 @@ async function removeActiveEntrySafely(entryPath: string): Promise<void> {
     throw error;
   }
   if (info.isSymbolicLink() || !info.isDirectory()) {
-    await unlink(entryPath).catch(async (error: unknown) => {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") {
-        await rm(entryPath, { force: true });
-      }
-    });
+    await removeLinkOrFileSafely(entryPath);
     return;
   }
   await rm(entryPath, { recursive: true, force: true });
@@ -1260,7 +1268,7 @@ export async function deletePersonalSkill(input: {
   }
 
   if (targetLstat.isSymbolicLink()) {
-    await unlink(resolvedTarget);
+    await removeLinkOrFileSafely(resolvedTarget);
     return;
   }
 

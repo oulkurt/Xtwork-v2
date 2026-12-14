@@ -18,6 +18,7 @@ import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
 import { LeaderSidebarSlot } from "./LeaderSidebarSlot";
 import { LeaderSupervisoryBar } from "./LeaderSupervisoryBar";
 import { NavigatorBotAvatar } from "./NavigatorBotAvatar";
+import { NAVIGATOR_NICKNAMES_ZH } from "./navigatorAvatarModel";
 import {
   DEFAULT_IM_DELEGATION_POLICY,
   type LeaderListItem,
@@ -257,18 +258,35 @@ it("renders the Navigator sidebar section with heading, quick-create form, and o
 
   await page.getByTestId("leader-create-trigger").click();
   await expect.element(page.getByTestId("leader-create-form")).toBeVisible();
+  expect((page.getByTestId("leader-create-name").element() as HTMLInputElement).value).toBe("");
   const initialShape = page.getByTestId("leader-create-avatar-preview").element().getAttribute("data-avatar-shape");
   await page.getByTestId("leader-create-avatar-randomize").click();
   const rolledShape = page.getByTestId("leader-create-avatar-preview").element().getAttribute("data-avatar-shape");
   expect(rolledShape).toBeTruthy();
   expect(rolledShape).not.toBe(initialShape);
+  expect((page.getByTestId("leader-create-name").element() as HTMLInputElement).value).toBe("");
+
+  await page.getByTestId("leader-create-name-randomize").click();
+  const rolledName1 = (page.getByTestId("leader-create-name").element() as HTMLInputElement).value;
+  expect(NAVIGATOR_NICKNAMES_ZH).toContain(rolledName1);
+  expect(rolledName1).not.toBe("小瞳");
+  expect(page.getByTestId("leader-create-avatar-preview").element().getAttribute("data-avatar-shape")).toBe(
+    rolledShape,
+  );
+  await page.getByTestId("leader-create-name-randomize").click();
+  const rolledName2 = (page.getByTestId("leader-create-name").element() as HTMLInputElement).value;
+  expect(NAVIGATOR_NICKNAMES_ZH).toContain(rolledName2);
+  expect(rolledName2).not.toBe(rolledName1);
+
   await page.getByTestId("leader-create-name").fill("研发领航员");
   await page.getByRole("button", { name: "创建", exact: true }).click();
 
   await vi.waitFor(() => {
     expect(createdPayloads).toHaveLength(1);
     expect(createdPayloads[0]).toMatchObject({ name: "研发领航员" });
-    expect(String(createdPayloads[0]?.avatar ?? "")).toMatch(/^bot:v1:[a-z0-9-]+:#[0-9a-f]{6}$/);
+    expect(String(createdPayloads[0]?.avatar ?? "")).toMatch(
+      /^wf:v1:(doodles|blocks|profiles|bloom):[a-z0-9-]+$/,
+    );
     expect(opened).toContainEqual({ envId: "local", threadId: "xtwork-leader-leader-eng-xyz789" });
   });
   await expect.element(page.getByTestId("leader-slot-leader-eng")).toBeVisible();
@@ -783,7 +801,7 @@ it("drives sidebar and header Navigator avatars through thinking, working, done 
       ...secondLeaderItem.leader,
       id: "leader-live",
       name: "小瞳",
-      avatar: "bot:v1:cat:#f8a01c",
+      avatar: "wf:v1:doodles:sparkling",
       pinnedThreadId: "xtwork-leader-live-thread",
     },
     needsYouCount: 0,
@@ -871,8 +889,14 @@ it("drives sidebar and header Navigator avatars through thinking, working, done 
 
   await expect.element(page.getByTestId("leader-avatar-leader-live")).toBeVisible();
   await expect.element(page.getByTestId("leader-header-avatar")).toBeVisible();
-  expect(page.getByTestId("leader-avatar-leader-live").element().getAttribute("data-avatar-shape")).toBe("cat");
+  expect(page.getByTestId("leader-avatar-leader-live").element().getAttribute("data-avatar-shape")).toBe(
+    "doodles/sparkling",
+  );
+  expect(page.getByTestId("leader-avatar-leader-live").element().getAttribute("data-avatar-pack")).toBe(
+    "doodles",
+  );
   expect(page.getByTestId("leader-avatar-leader-live").element().getAttribute("data-avatar-state")).toBe("idle");
+  expect(page.getByTestId("leader-avatar-leader-live").element().getAttribute("data-avatar-motion")).toBe("hover");
   expect(page.getByTestId("leader-header-avatar").element().getAttribute("data-avatar-state")).toBe("idle");
 
   mockThreadShells = [
@@ -885,7 +909,10 @@ it("drives sidebar and header Navigator avatars through thinking, working, done 
   ];
   await screen.rerender(renderPair());
   await vi.waitFor(() => {
-    expect(page.getByTestId("leader-avatar-leader-live").element().getAttribute("data-avatar-state")).toBe("thinking");
+    const liveEl = page.getByTestId("leader-avatar-leader-live").element();
+    expect(liveEl.getAttribute("data-avatar-state")).toBe("thinking");
+    expect(liveEl.getAttribute("data-avatar-motion")).toBe("auto");
+    expect(liveEl.querySelector('[data-avatar-ring="thinking"]')).not.toBeNull();
     expect(page.getByTestId("leader-header-avatar").element().getAttribute("data-avatar-state")).toBe("thinking");
   });
 
@@ -899,7 +926,10 @@ it("drives sidebar and header Navigator avatars through thinking, working, done 
   ];
   await screen.rerender(renderPair());
   await vi.waitFor(() => {
-    expect(page.getByTestId("leader-avatar-leader-live").element().getAttribute("data-avatar-state")).toBe("working");
+    const liveEl = page.getByTestId("leader-avatar-leader-live").element();
+    expect(liveEl.getAttribute("data-avatar-state")).toBe("working");
+    expect(liveEl.getAttribute("data-avatar-motion")).toBe("auto");
+    expect(liveEl.querySelector('[data-avatar-ring="working"]')).not.toBeNull();
     expect(page.getByTestId("leader-header-avatar").element().getAttribute("data-avatar-state")).toBe("working");
   });
 
@@ -914,8 +944,11 @@ it("drives sidebar and header Navigator avatars through thinking, working, done 
   ];
   await screen.rerender(renderPair());
   await vi.waitFor(() => {
-    expect(page.getByTestId("leader-avatar-leader-live").element().getAttribute("data-avatar-state")).toBe("done");
-    expect(page.getByTestId("leader-avatar-leader-live").element().getAttribute("data-avatar-mood")).toBe("happy");
+    const liveEl = page.getByTestId("leader-avatar-leader-live").element();
+    expect(liveEl.getAttribute("data-avatar-state")).toBe("done");
+    expect(liveEl.getAttribute("data-avatar-mood")).toBe("happy");
+    expect(liveEl.getAttribute("data-avatar-motion")).toBe("auto");
+    expect(liveEl.querySelector(".xtwork-avatar-done-pop")).not.toBeNull();
     expect(page.getByTestId("leader-header-avatar").element().getAttribute("data-avatar-state")).toBe("done");
     expect(page.getByTestId("leader-header-avatar").element().getAttribute("data-avatar-mood")).toBe("happy");
   });
@@ -1090,26 +1123,44 @@ it("lets users randomize, choose among 23 bot shapes, and customize color in the
 
   await page.getByRole("button", { name: "管理", exact: true }).click();
   await expect.element(page.getByTestId("leader-avatar-editor")).toBeVisible();
-  expect(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button")).toHaveLength(23);
+  await expect.element(page.getByTestId("leader-avatar-pack-tabs")).toBeVisible();
+  expect(page.getByTestId("leader-avatar-pack-tab-doodles").element().getAttribute("aria-selected")).toBe("true");
+  expect(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button")).toHaveLength(20);
+
+  await page.getByTestId("leader-avatar-pack-tab-blocks").click();
+  expect(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button")).toHaveLength(20);
+  await page.getByTestId("leader-avatar-pack-tab-profiles").click();
+  expect(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button")).toHaveLength(32);
+  await page.getByTestId("leader-avatar-pack-tab-bloom").click();
+  expect(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button")).toHaveLength(8);
 
   const beforeShape = page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-shape");
   await page.getByTestId("leader-avatar-randomize").click();
   const afterRandomShape = page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-shape");
+  const afterRandomPack = page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-pack");
   expect(afterRandomShape).not.toBe(beforeShape);
+  expect(
+    page.getByTestId(`leader-avatar-pack-tab-${afterRandomPack}`).element().getAttribute("aria-selected"),
+  ).toBe("true");
 
-  await page.getByTestId("leader-avatar-shape-rocket").click();
-  await page.getByTestId("leader-avatar-swatch-7").click();
-  expect(page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-shape")).toBe("rocket");
-  expect(page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-color")).toBe("#1f7cf2");
+  await page.getByTestId("leader-avatar-pack-tab-blocks").click();
+  await page.getByTestId("leader-avatar-shape-blocks/bright-eyed").click();
+  await page.getByTestId("leader-avatar-swatch-2").click();
+  expect(page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-shape")).toBe(
+    "blocks/bright-eyed",
+  );
+  expect(page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-color")).toBe(
+    "#108dfb",
+  );
 
   await page.getByRole("button", { name: "保存设置", exact: true }).click();
   await vi.waitFor(() => {
     expect(updatePayloads).toHaveLength(1);
-    expect(updatePayloads[0]).toEqual({ avatar: "bot:v1:rocket:#1f7cf2" });
+    expect(updatePayloads[0]).toEqual({ avatar: "wf:v1:blocks:bright-eyed:#108dfb" });
   });
 });
 
-it("renders 23 bounded static SVGs with unique DOM IDs, zero button overlap, accurate hit-testing, and no horizontal overflow in narrow split-pane", async () => {
+it("renders bounded static Winkfold SVGs with unique DOM IDs, zero button overlap, accurate hit-testing, and no horizontal overflow in narrow split-pane", async () => {
   stubDesktopBridge();
   vi.stubGlobal(
     "fetch",
@@ -1146,7 +1197,7 @@ it("renders 23 bounded static SVGs with unique DOM IDs, zero button overlap, acc
 
   await vi.waitFor(() => {
     const svgs = page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("svg");
-    expect(svgs).toHaveLength(23);
+    expect(svgs).toHaveLength(20);
   });
 
   const panel = page.getByTestId("leader-config-panel").element() as HTMLElement;
@@ -1160,7 +1211,7 @@ it("renders 23 bounded static SVGs with unique DOM IDs, zero button overlap, acc
   }
 
   const buttons = Array.from(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button"));
-  expect(buttons).toHaveLength(23);
+  expect(buttons).toHaveLength(20);
 
   for (const button of buttons) {
     const svg = button.querySelector("svg");
@@ -1169,9 +1220,9 @@ it("renders 23 bounded static SVGs with unique DOM IDs, zero button overlap, acc
     expect(svg?.getAttribute("height")).toBeTruthy();
     const svgRect = svg!.getBoundingClientRect();
     expect(svgRect.width).toBeGreaterThan(0);
-    expect(svgRect.width).toBeLessThanOrEqual(26);
+    expect(svgRect.width).toBeLessThanOrEqual(30);
     expect(svgRect.height).toBeGreaterThan(0);
-    expect(svgRect.height).toBeLessThanOrEqual(26);
+    expect(svgRect.height).toBeLessThanOrEqual(30);
 
     button.scrollIntoView({ block: "center" });
     const btnRect = button.getBoundingClientRect();
@@ -1301,13 +1352,14 @@ it("patches only fields edited since opening Manage without overwriting concurre
   window.dispatchEvent(new CustomEvent("xtwork:leaders-changed"));
   await new Promise((resolve) => setTimeout(resolve, 120));
 
-  await page.getByTestId("leader-avatar-shape-rocket").click();
-  await page.getByTestId("leader-avatar-swatch-7").click();
+  await page.getByTestId("leader-avatar-pack-tab-blocks").click();
+  await page.getByTestId("leader-avatar-shape-blocks/bright-eyed").click();
+  await page.getByTestId("leader-avatar-swatch-2").click();
   await page.getByRole("button", { name: "保存设置", exact: true }).click();
 
   await vi.waitFor(() => {
     expect(updatePayloads).toHaveLength(1);
-    expect(updatePayloads[0]).toEqual({ avatar: "bot:v1:rocket:#1f7cf2" });
+    expect(updatePayloads[0]).toEqual({ avatar: "wf:v1:blocks:bright-eyed:#108dfb" });
   });
 });
 
@@ -1381,7 +1433,7 @@ it("expands Needs You beyond 8 tasks, surfaces offline bound platforms and pairi
   }));
   const richOverview: LeaderOverview = {
     ...sampleOverview,
-    leader: { ...sampleOverview.leader, avatar: "bot:v1:cat:#ffffff" },
+    leader: { ...sampleOverview.leader, avatar: "wf:v1:doodles:sparkling:#ffffff" },
     boundPlatforms: ["feishu"],
     connections: [{ id: "conn-pairing", platform: "wechat", lifecycleState: "pairing", state: "connecting" }],
     approvals: [],
@@ -1414,8 +1466,11 @@ it("expands Needs You beyond 8 tasks, surfaces offline bound platforms and pairi
     await page.viewport(1280, 900);
     await using _screen = await render(
       <div>
-        <NavigatorBotAvatar avatar="bot:v1:cat:#ff6a1a" size={24} still testId="dup-cat-a" />
-        <NavigatorBotAvatar avatar="bot:v1:cat:#1f7cf2" size={24} still testId="dup-cat-b" />
+        <NavigatorBotAvatar avatar="wf:v1:doodles:winking:#ee774d" size={24} still testId="dup-cat-a" />
+        <NavigatorBotAvatar avatar="wf:v1:doodles:winking:#108dfb" size={24} still testId="dup-cat-b" />
+        <NavigatorBotAvatar avatar="wf:v1:blocks:bright-eyed" size={24} state="waiting" testId="badge-waiting" />
+        <NavigatorBotAvatar avatar="wf:v1:profiles:round-frames" size={24} state="blocked" testId="badge-blocked" />
+        <NavigatorBotAvatar avatar="wf:v1:bloom:chuckle" size={15} state="blocked" testId="badge-tiny" />
         <LeaderSupervisoryBar
           threadId="xtwork-leader-leader-default-abc123"
           environmentId={"local" as EnvironmentId}
@@ -1439,6 +1494,12 @@ it("expands Needs You beyond 8 tasks, surfaces offline bound platforms and pairi
     expect(
       page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-light-body"),
     ).toBe("true");
+
+    expect(page.getByTestId("badge-waiting").element().getAttribute("data-avatar-motion")).toBe("hover");
+    expect(page.getByTestId("badge-waiting").element().querySelector('[data-avatar-status-badge="waiting"]')).not.toBeNull();
+    expect(page.getByTestId("badge-blocked").element().getAttribute("data-avatar-motion")).toBe("hover");
+    expect(page.getByTestId("badge-blocked").element().querySelector('[data-avatar-status-badge="blocked"]')).not.toBeNull();
+    expect(page.getByTestId("badge-tiny").element().querySelector("[data-avatar-status-badge]")).toBeNull();
 
     await page.getByRole("button", { name: "复制脱敏诊断", exact: true }).click();
     await expect.element(page.getByTestId("leader-diagnostics-fallback")).toHaveValue('{"diag":"redacted"}');

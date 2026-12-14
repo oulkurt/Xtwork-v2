@@ -1,0 +1,335 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
+import {
+  parseDesktopTargetArg,
+  precompressStaticClient,
+  pruneBundledPiRuntime,
+  pruneServerNodeModules,
+  resolveDesktopTarget,
+  stageWindowsNodeDistribution,
+  stripNpmPackageDocs,
+  verifyExecutableBinaryHeader,
+} from "./desktop-packaging.mjs";
+
+test("stripNpmPackageDocs removes docs, man, changelogs, and markdown while keeping licenses and runtime JS", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-npm-strip-"));
+  try {
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    mkdirSync(join(dir, "man"), { recursive: true });
+    mkdirSync(join(dir, "changelogs"), { recursive: true });
+    mkdirSync(join(dir, "node_modules", "pkg", "docs"), { recursive: true });
+    mkdirSync(join(dir, "bin"), { recursive: true });
+    writeFileSync(join(dir, "docs", "guide.html"), "<p>doc</p>");
+    writeFileSync(join(dir, "man", "npm.1"), "manpage");
+    writeFileSync(join(dir, "changelogs", "v10.md"), "changes");
+    writeFileSync(join(dir, "README.md"), "# npm");
+    writeFileSync(join(dir, "LICENSE"), "Artistic-2.0");
+    writeFileSync(join(dir, "bin", "npm-cli.js"), "console.log('ok');");
+    writeFileSync(join(dir, "node_modules", "pkg", "README.md"), "readme");
+    writeFileSync(join(dir, "node_modules", "pkg", "LICENSE.md"), "MIT");
+    writeFileSync(join(dir, "node_modules", "pkg", "docs", "x.md"), "x");
+    writeFileSync(join(dir, "node_modules", "pkg", "index.js"), "module.exports = 1;");
+
+    stripNpmPackageDocs(dir);
+
+    assert.equal(existsSync(join(dir, "docs")), false);
+    assert.equal(existsSync(join(dir, "man")), false);
+    assert.equal(existsSync(join(dir, "changelogs")), false);
+    assert.equal(existsSync(join(dir, "README.md")), false);
+    assert.equal(existsSync(join(dir, "node_modules", "pkg", "README.md")), false);
+    assert.equal(existsSync(join(dir, "node_modules", "pkg", "docs")), false);
+    assert.equal(existsSync(join(dir, "LICENSE")), true);
+    assert.equal(existsSync(join(dir, "node_modules", "pkg", "LICENSE.md")), true);
+    assert.equal(existsSync(join(dir, "bin", "npm-cli.js")), true);
+    assert.equal(existsSync(join(dir, "node_modules", "pkg", "index.js")), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("precompressStaticClient gzips text assets, brotli-compresses heavy binaries, strips maps, and keeps entrypoints raw", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-precompress-"));
+  try {
+    mkdirSync(join(dir, "assets"), { recursive: true });
+    mkdirSync(join(dir, ".vite"), { recursive: true });
+    const html = "<!doctype html><html><body>" + "x".repeat(2048) + "</body></html>";
+    const manifest = JSON.stringify({ "index.html": { file: "assets/main.js" }, pad: "a".repeat(2048) });
+    const js = 'export const msg = "hello world";\n'.repeat(200);
+    const wasm = Buffer.alloc(4096, 7);
+    const tinyJs = "export const x = 1;\n";
+
+    writeFileSync(join(dir, "index.html"), html);
+    writeFileSync(join(dir, ".vite", "manifest.json"), manifest);
+    writeFileSync(join(dir, "assets", "main.js"), js);
+    writeFileSync(join(dir, "assets", "main.js.map"), '{"version":3}');
+    writeFileSync(join(dir, "assets", "tiny.js"), tinyJs);
+    writeFileSync(join(dir, "assets", "engine.wasm"), wasm);
+
+    const stats = await precompressStaticClient(dir, { brotliQuality: 6, concurrency: 2 });
+
+    assert.equal(existsSync(join(dir, "index.html")), true);
+    assert.equal(existsSync(join(dir, "index.html.gz")), false);
+    assert.equal(existsSync(join(dir, ".vite", "manifest.json")), true);
+    assert.equal(existsSync(join(dir, "assets", "main.js.map")), false);
+    assert.equal(existsSync(join(dir, "assets", "tiny.js")), true);
+    assert.equal(existsSync(join(dir, "assets", "main.js")), false);
+    assert.equal(existsSync(join(dir, "assets", "main.js.gz")), true);
+    assert.equal(gunzipSync(readFileSync(join(dir, "assets", "main.js.gz"))).toString("utf8"), js);
+    assert.equal(existsSync(join(dir, "assets", "engine.wasm")), false);
+    assert.equal(existsSync(join(dir, "assets", "engine.wasm.br")), true);
+    assert.deepEqual(brotliDecompressSync(readFileSync(join(dir, "assets", "engine.wasm.br"))), wasm);
+    assert.equal(stats.compressedFiles, 2);
+    assert.ok(stats.outputBytes < stats.rawBytes);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pruneBundledPiRuntime preserves pi bundle, themes, export-html, and runtime externals while removing unbundled bloat", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-pi-prune-"));
+  try {
+    const nm = join(dir, "node_modules");
+    const piPkg = join(nm, "@earendil-works", "pi-coding-agent");
+    mkdirSync(join(piPkg, "dist", "bundle"), { recursive: true });
+    mkdirSync(join(piPkg, "dist", "core", "export-html"), { recursive: true });
+    mkdirSync(join(piPkg, "dist", "core", "unused"), { recursive: true });
+    mkdirSync(join(piPkg, "dist", "modes", "interactive", "theme"), { recursive: true });
+    mkdirSync(join(piPkg, "dist", "modes", "interactive", "assets"), { recursive: true });
+    mkdirSync(join(piPkg, "dist", "modes", "interactive", "components"), { recursive: true });
+    mkdirSync(join(piPkg, "docs"), { recursive: true });
+    mkdirSync(join(nm, "typebox"), { recursive: true });
+    mkdirSync(join(nm, "undici"), { recursive: true });
+    mkdirSync(join(nm, "aws-sdk-bloat"), { recursive: true });
+    mkdirSync(join(nm, ".bin"), { recursive: true });
+
+    writeFileSync(join(dir, "package-lock.json"), "{}");
+    writeFileSync(join(piPkg, "package.json"), '{"name":"@earendil-works/pi-coding-agent"}');
+    writeFileSync(join(piPkg, "LICENSE"), "MIT");
+    writeFileSync(join(piPkg, "dist", "bundle", "cli.js"), "console.log('ok');");
+    writeFileSync(join(piPkg, "dist", "bundle", "cli.js.map"), "{}");
+    writeFileSync(join(piPkg, "dist", "core", "export-html", "template.html"), "<html></html>");
+    writeFileSync(join(piPkg, "dist", "core", "unused", "x.js"), "unused");
+    writeFileSync(join(piPkg, "dist", "modes", "interactive", "theme", "dark.json"), "{}");
+    writeFileSync(join(piPkg, "dist", "modes", "interactive", "assets", "logo.txt"), "logo");
+    writeFileSync(join(piPkg, "dist", "modes", "interactive", "components", "x.js"), "unused");
+    writeFileSync(join(piPkg, "docs", "manual.md"), "doc");
+    writeFileSync(join(nm, "typebox", "package.json"), '{"name":"typebox"}');
+    writeFileSync(join(nm, "typebox", "index.mjs"), "export const Type = {};");
+    writeFileSync(join(nm, "typebox", "index.d.ts"), "export const Type: unknown;");
+    writeFileSync(join(nm, "undici", "package.json"), '{"name":"undici"}');
+    writeFileSync(join(nm, "undici", "index.js"), "module.exports = {};");
+    writeFileSync(join(nm, "aws-sdk-bloat", "package.json"), '{"name":"aws-sdk-bloat"}');
+    writeFileSync(join(nm, "aws-sdk-bloat", "index.js"), "module.exports = {};");
+
+    pruneBundledPiRuntime(dir);
+
+    assert.equal(existsSync(join(dir, "package-lock.json")), false);
+    assert.equal(existsSync(join(nm, ".bin")), false);
+    assert.equal(existsSync(join(nm, "aws-sdk-bloat")), false);
+    assert.equal(existsSync(join(piPkg, "docs")), false);
+    assert.equal(existsSync(join(piPkg, "dist", "bundle", "cli.js")), true);
+    assert.equal(existsSync(join(piPkg, "dist", "bundle", "cli.js.map")), false);
+    assert.equal(existsSync(join(piPkg, "dist", "core", "export-html", "template.html")), true);
+    assert.equal(existsSync(join(piPkg, "dist", "core", "unused")), false);
+    assert.equal(existsSync(join(piPkg, "dist", "modes", "interactive", "theme", "dark.json")), true);
+    assert.equal(existsSync(join(piPkg, "dist", "modes", "interactive", "assets", "logo.txt")), true);
+    assert.equal(existsSync(join(piPkg, "dist", "modes", "interactive", "components")), false);
+    assert.equal(existsSync(join(nm, "typebox", "index.mjs")), true);
+    assert.equal(existsSync(join(nm, "typebox", "index.d.ts")), false);
+    assert.equal(existsSync(join(nm, "undici", "index.js")), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pruneServerNodeModules keeps runtime externals closure and target platform prebuilds only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-server-prune-"));
+  try {
+    const fakeT3 = join(dir, "t3");
+    const serverDir = join(dir, "server");
+    const nm = join(serverDir, "node_modules");
+    mkdirSync(join(fakeT3, "scripts", "lib"), { recursive: true });
+    writeFileSync(
+      join(fakeT3, "scripts", "lib", "cli-external-packages.ts"),
+      [
+        'const EXTERNALS = new Set(["node-pty", "@cursor/sdk", "playwright-core", "zod"]);',
+        "export function isRuntimeExternalCliDependency(name) { return EXTERNALS.has(name); }",
+        "export function selectCliRuntimeExternalDependencies(deps) {",
+        "  return Object.fromEntries(Object.entries(deps).filter(([k]) => EXTERNALS.has(k)));",
+        "}",
+      ].join("\n"),
+    );
+    mkdirSync(join(nm, "node-pty", "prebuilds", "darwin-arm64"), { recursive: true });
+    mkdirSync(join(nm, "node-pty", "prebuilds", "win32-x64"), { recursive: true });
+    mkdirSync(join(nm, "bufferutil", "prebuilds", "darwin-arm64"), { recursive: true });
+    mkdirSync(join(nm, "bufferutil", "prebuilds", "win32-x64"), { recursive: true });
+    mkdirSync(join(nm, "@yuuang", "ffi-rs-win32-ia32-msvc"), { recursive: true });
+    mkdirSync(join(nm, "@cursor", "sdk", "dist", "cjs"), { recursive: true });
+    mkdirSync(join(nm, "@cursor", "sdk", "dist", "esm"), { recursive: true });
+    mkdirSync(join(nm, "@cursor", "sdk", "dist", "bundled"), { recursive: true });
+    mkdirSync(join(nm, "playwright-core", "lib", "vite"), { recursive: true });
+    mkdirSync(join(nm, "playwright-core", "types"), { recursive: true });
+    mkdirSync(join(nm, "zod", "src"), { recursive: true });
+    mkdirSync(join(nm, "transitive-helper"), { recursive: true });
+    mkdirSync(join(nm, "bundled-only-effect"), { recursive: true });
+    mkdirSync(join(nm, ".pnpm"), { recursive: true });
+
+    writeFileSync(
+      join(serverDir, "package.json"),
+      JSON.stringify({
+        dependencies: {
+          "node-pty": "1.0.0",
+          "@cursor/sdk": "1.0.0",
+          "playwright-core": "1.0.0",
+          zod: "4.0.0",
+          "bundled-only-effect": "1.0.0",
+        },
+      }),
+    );
+    writeFileSync(join(nm, "node-pty", "package.json"), JSON.stringify({ dependencies: { "transitive-helper": "1.0.0", bufferutil: "4.0.0", "@yuuang/ffi-rs-win32-ia32-msvc": "1.0.0" } }));
+    writeFileSync(join(nm, "node-pty", "prebuilds", "darwin-arm64", "pty.node"), "arm64");
+    writeFileSync(join(nm, "node-pty", "prebuilds", "win32-x64", "pty.node"), "win");
+    writeFileSync(join(nm, "bufferutil", "package.json"), "{}");
+    writeFileSync(join(nm, "bufferutil", "prebuilds", "darwin-arm64", "bufferutil.node"), "arm64");
+    writeFileSync(join(nm, "bufferutil", "prebuilds", "win32-x64", "bufferutil.node"), "win");
+    writeFileSync(join(nm, "@yuuang", "ffi-rs-win32-ia32-msvc", "package.json"), "{}");
+    writeFileSync(join(nm, "@cursor", "sdk", "package.json"), "{}");
+    writeFileSync(join(nm, "@cursor", "sdk", "dist", "cjs", "index.js"), "module.exports = {};");
+    writeFileSync(join(nm, "@cursor", "sdk", "dist", "esm", "index.mjs"), "export {};");
+    writeFileSync(join(nm, "@cursor", "sdk", "dist", "bundled", "index.js"), "bundle");
+    writeFileSync(join(nm, "playwright-core", "package.json"), "{}");
+    writeFileSync(join(nm, "playwright-core", "index.js"), "module.exports = {};");
+    writeFileSync(join(nm, "playwright-core", "lib", "vite", "trace.js"), "trace");
+    writeFileSync(join(nm, "playwright-core", "types", "types.d.ts"), "declare const x: 1;");
+    writeFileSync(join(nm, "zod", "package.json"), "{}");
+    writeFileSync(join(nm, "zod", "index.js"), "module.exports = {};");
+    writeFileSync(join(nm, "zod", "src", "index.ts"), "export const z = 1;");
+    writeFileSync(join(nm, "transitive-helper", "package.json"), "{}");
+    writeFileSync(join(nm, "transitive-helper", "index.js"), "module.exports = {};");
+    writeFileSync(join(nm, "transitive-helper", "README.md"), "# helper");
+    writeFileSync(join(nm, "bundled-only-effect", "package.json"), "{}");
+    writeFileSync(join(nm, "bundled-only-effect", "index.js"), "module.exports = {};");
+
+    await pruneServerNodeModules(serverDir, { platform: "darwin", arch: "arm64", t3Root: fakeT3 });
+
+    assert.equal(existsSync(join(nm, ".pnpm")), false);
+    assert.equal(existsSync(join(nm, "bundled-only-effect")), false);
+    assert.equal(existsSync(join(nm, "transitive-helper", "index.js")), true);
+    assert.equal(existsSync(join(nm, "transitive-helper", "README.md")), false);
+    assert.equal(existsSync(join(nm, "node-pty", "prebuilds", "darwin-arm64", "pty.node")), true);
+    assert.equal(existsSync(join(nm, "node-pty", "prebuilds", "win32-x64")), false);
+    assert.equal(existsSync(join(nm, "bufferutil", "prebuilds", "darwin-arm64", "bufferutil.node")), true);
+    assert.equal(existsSync(join(nm, "bufferutil", "prebuilds", "win32-x64")), false);
+    assert.equal(existsSync(join(nm, "@yuuang", "ffi-rs-win32-ia32-msvc")), false);
+    assert.equal(existsSync(join(nm, "@cursor", "sdk", "dist", "cjs", "index.js")), true);
+    assert.equal(existsSync(join(nm, "@cursor", "sdk", "dist", "esm")), false);
+    assert.equal(existsSync(join(nm, "@cursor", "sdk", "dist", "bundled")), false);
+    assert.equal(existsSync(join(nm, "playwright-core", "index.js")), true);
+    assert.equal(existsSync(join(nm, "playwright-core", "lib", "vite")), false);
+    assert.equal(existsSync(join(nm, "playwright-core", "types")), false);
+    assert.equal(existsSync(join(nm, "zod", "index.js")), true);
+    assert.equal(existsSync(join(nm, "zod", "src")), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveDesktopTarget returns expected metadata for macOS, Windows, and Linux and rejects unsupported targets", () => {
+  const mac = resolveDesktopTarget("darwin", "arm64");
+  assert.equal(mac.mygoReleaseDir, "darwin-arm64");
+  assert.equal(mac.sha256Key, "nodeMacArm64Sha256");
+  assert.equal(mac.pluginHostBin, "xtwork-plugin-host");
+
+  const win = resolveDesktopTarget("win32", "x64");
+  assert.equal(win.mygoReleaseDir, "windows-amd64");
+  assert.equal(win.archiveExt, "zip");
+  assert.equal(win.sha256Key, "nodeWinX64Sha256");
+  assert.equal(win.nodeExe, "node.exe");
+  assert.equal(win.piBin, "pi.cmd");
+  assert.equal(win.pluginHostBin, "xtwork-plugin-host.exe");
+
+  const linux = resolveDesktopTarget("linux", "x64");
+  assert.equal(linux.mygoReleaseDir, "linux-amd64");
+  assert.equal(linux.sha256Key, "nodeLinuxX64Sha256");
+
+  const linuxArm = resolveDesktopTarget("linux", "arm64");
+  assert.equal(linuxArm.mygoReleaseDir, "linux-arm64");
+  assert.equal(linuxArm.sha256Key, "nodeLinuxArm64Sha256");
+  assert.equal(linuxArm.goarch, "arm64");
+  assert.equal(linuxArm.nodeArch, "arm64");
+
+  assert.throws(() => resolveDesktopTarget("freebsd", "x64"), /Unsupported desktop build platform/);
+});
+
+test("parseDesktopTargetArg resolves explicit Node and Go target flags or falls back to host", () => {
+  assert.equal(parseDesktopTargetArg([], "linux", "x64").mygoReleaseDir, "linux-amd64");
+  assert.equal(parseDesktopTargetArg(["--target", "linux-arm64"], "linux", "x64").mygoReleaseDir, "linux-arm64");
+  assert.equal(parseDesktopTargetArg(["--target=linux/aarch64"], "darwin", "arm64").mygoReleaseDir, "linux-arm64");
+  assert.equal(parseDesktopTargetArg(["--target", "windows/amd64"], "linux", "x64").mygoReleaseDir, "windows-amd64");
+  assert.equal(parseDesktopTargetArg(["--target=win-x64"], "linux", "x64").mygoReleaseDir, "windows-amd64");
+  assert.throws(() => parseDesktopTargetArg(["--target", "invalid"], "linux", "x64"), /Invalid --target/);
+});
+
+test("verifyExecutableBinaryHeader validates ELF arm64/x64 and PE32+ x64 binary headers", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-bin-hdr-"));
+  try {
+    const elfArm64 = Buffer.alloc(64);
+    elfArm64.set([0x7f, 0x45, 0x4c, 0x46, 2, 1], 0);
+    elfArm64.writeUInt16LE(183, 18);
+    const elfArmPath = join(dir, "app-arm64");
+    writeFileSync(elfArmPath, elfArm64);
+
+    const peX64 = Buffer.alloc(128);
+    peX64.set([0x4d, 0x5a], 0);
+    peX64.writeUInt32LE(64, 60);
+    peX64.set([0x50, 0x45, 0x00, 0x00], 64);
+    peX64.writeUInt16LE(0x8664, 68);
+    const pePath = join(dir, "app.exe");
+    writeFileSync(pePath, peX64);
+
+    verifyExecutableBinaryHeader(elfArmPath, resolveDesktopTarget("linux", "arm64"));
+    assert.throws(
+      () => verifyExecutableBinaryHeader(elfArmPath, resolveDesktopTarget("linux", "x64")),
+      /Expected ELF machine 62/,
+    );
+    verifyExecutableBinaryHeader(pePath, resolveDesktopTarget("win32", "x64"));
+    assert.throws(
+      () => verifyExecutableBinaryHeader(pePath, resolveDesktopTarget("linux", "arm64")),
+      /Expected ELF binary/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stageWindowsNodeDistribution arranges node.exe, cmd wrappers, license, and stripped npm", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-win-node-"));
+  try {
+    const src = join(dir, "node-v26.13.1-win-x64");
+    const dst = join(dir, "out-node");
+    mkdirSync(join(src, "node_modules", "npm", "bin"), { recursive: true });
+    mkdirSync(join(src, "node_modules", "npm", "docs"), { recursive: true });
+    writeFileSync(join(src, "node.exe"), "PE-NODE");
+    writeFileSync(join(src, "LICENSE"), "MIT");
+    writeFileSync(join(src, "node_modules", "npm", "bin", "npm-cli.js"), "console.log('npm');");
+    writeFileSync(join(src, "node_modules", "npm", "bin", "npx-cli.js"), "console.log('npx');");
+    writeFileSync(join(src, "node_modules", "npm", "docs", "readme.html"), "<p>doc</p>");
+    writeFileSync(join(src, "node_modules", "npm", "README.md"), "# npm");
+
+    stageWindowsNodeDistribution(src, dst);
+
+    assert.equal(readFileSync(join(dst, "bin", "node.exe"), "utf8"), "PE-NODE");
+    assert.equal(readFileSync(join(dst, "LICENSE"), "utf8"), "MIT");
+    assert.match(readFileSync(join(dst, "bin", "npm.cmd"), "utf8"), /npm-cli\.js/);
+    assert.match(readFileSync(join(dst, "bin", "npx.cmd"), "utf8"), /npx-cli\.js/);
+    assert.equal(existsSync(join(dst, "lib", "node_modules", "npm", "bin", "npm-cli.js")), true);
+    assert.equal(existsSync(join(dst, "lib", "node_modules", "npm", "docs")), false);
+    assert.equal(existsSync(join(dst, "lib", "node_modules", "npm", "README.md")), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,19 @@
+{
+  "name": "xtwork-brand-assets-kit",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Bundled Winkfold avatars, curated Trazo brand stickers, and Allo wordmark font for Xtwork v2.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@winkfold/avatars": "2.0.0",
+    "allo-font": "1.2.4",
+    "trazo-stickers": "0.8.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

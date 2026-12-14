@@ -1,8 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { join, win32 as win32Path } from "node:path";
 import {
   ThreadId,
   type OrchestrationV2ConversationMessage,
@@ -33,6 +35,7 @@ import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { PI_INHERIT_MODEL, PI_INSTANCE_ID } from "./bundledPiSettings.ts";
+import { resolveStdioSpawnInvocation } from "./mcpTransports.ts";
 import { XtworkSkills, type SkillsService } from "./skillsService.ts";
 
 const RECENT_MESSAGE_COUNT = 8;
@@ -617,6 +620,64 @@ function splitPiModelSlug(slug: string): { readonly provider: string; readonly m
   };
 }
 
+const isExistingRegularFile = (filePath: string): boolean => {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+};
+
+export function resolveSkillExtractionPiInvocation(
+  binaryPath: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  options?: {
+    readonly platform?: NodeJS.Platform;
+    readonly cwd?: string;
+    readonly isFile?: (filePath: string) => boolean;
+    readonly execPath?: string;
+  },
+): {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly windowsVerbatimArguments?: boolean;
+} {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32") {
+    return { command: binaryPath, args: [...args] };
+  }
+  const isFile = options?.isFile ?? isExistingRegularFile;
+  if (/\.(?:cmd|bat)$/i.test(binaryPath)) {
+    const runtimeDir = win32Path.dirname(binaryPath);
+    const launchScript = win32Path.join(runtimeDir, "launch.mjs");
+    if (isFile(launchScript)) {
+      const bundledNodeCandidates = [
+        win32Path.resolve(runtimeDir, "..", "..", "node", "bin", "node.exe"),
+        ...(env.XTWORK_BUNDLED_NODE_BIN?.trim()
+          ? [win32Path.join(env.XTWORK_BUNDLED_NODE_BIN.trim(), "node.exe")]
+          : []),
+        ...((options?.execPath ?? process.execPath).toLowerCase().endsWith("node.exe")
+          ? [options?.execPath ?? process.execPath]
+          : []),
+      ];
+      for (const candidate of bundledNodeCandidates) {
+        if (isFile(candidate)) {
+          return {
+            command: candidate,
+            args: [launchScript, ...args],
+          };
+        }
+      }
+    }
+  }
+  return resolveStdioSpawnInvocation(binaryPath, args, env, {
+    platform,
+    ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+    isFile,
+  });
+}
+
 function runEphemeralPiRpc(input: {
   readonly binaryPath: string;
   readonly env: NodeJS.ProcessEnv;
@@ -627,7 +688,7 @@ function runEphemeralPiRpc(input: {
   readonly timeoutMs?: number;
 }): Promise<string> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const args = [
+    const baseArgs = [
       "--mode",
       "rpc",
       "--no-session",
@@ -637,8 +698,6 @@ function runEphemeralPiRpc(input: {
       "--no-skills",
       "--no-prompt-templates",
       "--no-tools",
-      "--system-prompt",
-      input.systemPrompt,
     ];
 
     const sanitizedEnv: NodeJS.ProcessEnv = { ...input.env };
@@ -646,10 +705,44 @@ function runEphemeralPiRpc(input: {
     delete sanitizedEnv.T3_MCP_BEARER;
     delete sanitizedEnv.T3_PI_MCP_EXTENSION_PATH;
 
-    const child = spawn(input.binaryPath, args, {
+    let tempPromptDir: string | undefined;
+    let invocation: {
+      readonly command: string;
+      readonly args: readonly string[];
+      readonly windowsVerbatimArguments?: boolean;
+    };
+    const inlineArgs = [...baseArgs, "--system-prompt", input.systemPrompt];
+    const probeInvocation = resolveSkillExtractionPiInvocation(
+      input.binaryPath,
+      baseArgs,
+      sanitizedEnv,
+      { ...(input.cwd !== undefined ? { cwd: input.cwd } : {}) },
+    );
+    if (probeInvocation.windowsVerbatimArguments) {
+      tempPromptDir = mkdtempSync(join(tmpdir(), "xtwork-skill-prompt-"));
+      const tempPromptPath = join(tempPromptDir, "system-prompt.md");
+      writeFileSync(tempPromptPath, input.systemPrompt, "utf8");
+      invocation = resolveSkillExtractionPiInvocation(
+        input.binaryPath,
+        [...baseArgs, "--system-prompt", tempPromptPath],
+        sanitizedEnv,
+        { ...(input.cwd !== undefined ? { cwd: input.cwd } : {}) },
+      );
+    } else {
+      invocation = resolveSkillExtractionPiInvocation(
+        input.binaryPath,
+        inlineArgs,
+        sanitizedEnv,
+        { ...(input.cwd !== undefined ? { cwd: input.cwd } : {}) },
+      );
+    }
+
+    const child = spawn(invocation.command, [...invocation.args], {
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
       env: sanitizedEnv,
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
 
     let settled = false;
@@ -659,6 +752,13 @@ function runEphemeralPiRpc(input: {
 
     const cleanup = () => {
       clearTimeout(timer);
+      if (tempPromptDir !== undefined) {
+        const dirToRemove = tempPromptDir;
+        tempPromptDir = undefined;
+        try {
+          rmSync(dirToRemove, { recursive: true, force: true });
+        } catch {}
+      }
       if (!child.killed && child.exitCode === null) {
         try {
           child.kill("SIGTERM");

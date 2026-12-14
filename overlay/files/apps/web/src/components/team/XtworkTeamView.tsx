@@ -50,6 +50,7 @@ import {
   XIcon,
 } from "lucide-react";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -173,6 +174,7 @@ interface LightboxImageState {
   readonly src: string;
   readonly name: string;
   readonly size: number;
+  readonly attachmentUrl?: string;
 }
 
 type ConfirmActionState =
@@ -323,17 +325,49 @@ function TeamAvatar({
   );
 }
 
-function TeamAttachmentImage({
+const TeamAttachmentImage = memo(function TeamAttachmentImage({
   attachment,
+  pinnedForLightbox,
   onOpen,
 }: {
   readonly attachment: TeamAttachment;
+  readonly pinnedForLightbox: boolean;
   readonly onOpen: (image: LightboxImageState, trigger?: HTMLElement | null) => void;
 }) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(
+    () => typeof IntersectionObserver === "undefined",
+  );
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const element = containerRef.current;
+    if (!element) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.some((entry) => entry.isIntersecting);
+        setInView(visible);
+      },
+      { rootMargin: "400px 0px" },
+    );
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
+  const shouldLoad = inView || pinnedForLightbox;
+
+  useEffect(() => {
+    if (!shouldLoad) {
+      setResolvedSrc(null);
+      return;
+    }
     const controller = new AbortController();
     let revokeFn: (() => void) | null = null;
     setFailed(false);
@@ -358,11 +392,14 @@ function TeamAttachmentImage({
       controller.abort();
       revokeFn?.();
     };
-  }, [attachment.url]);
+  }, [attachment.url, shouldLoad]);
 
   if (failed) {
     return (
-      <div className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
+      <div
+        ref={containerRef}
+        className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground"
+      >
         <AlertCircleIcon className="size-3.5 shrink-0" />
         <span className="max-w-44 truncate">{attachment.name}</span>
       </div>
@@ -371,37 +408,142 @@ function TeamAttachmentImage({
 
   if (!resolvedSrc) {
     return (
-      <div className="h-28 w-40 animate-pulse rounded-lg border border-border/60 bg-muted/50" />
+      <div
+        ref={containerRef}
+        className={cn(
+          "h-28 w-40 rounded-lg border border-border/60 bg-muted/50",
+          shouldLoad && "animate-pulse",
+        )}
+      />
     );
   }
 
   return (
-    <button
-      className="xtwork-team-press group relative overflow-hidden rounded-lg border border-border/70 bg-muted/30 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      onClick={(event) =>
-        onOpen(
-          {
-            src: resolvedSrc,
-            name: attachment.name,
-            size: attachment.size,
-          },
-          event.currentTarget,
-        )
-      }
-      type="button"
-    >
-      <img
-        alt={attachment.name}
-        className="max-h-56 max-w-xs object-cover transition-opacity motion-reduce:transition-none group-hover:opacity-95"
-        loading="lazy"
-        src={resolvedSrc}
-      />
-      <span className="xtwork-tabular pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/65 via-black/30 to-transparent px-2 py-1 text-[10.5px] text-white tabular-nums opacity-0 transition-opacity motion-reduce:transition-none group-hover:opacity-100 group-focus-visible:opacity-100">
-        {attachment.name} · {formatCompactBytes(attachment.size)}
-      </span>
-    </button>
+    <div ref={containerRef} className="inline-flex">
+      <button
+        className="xtwork-team-press group relative overflow-hidden rounded-lg border border-border/70 bg-muted/30 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={(event) =>
+          onOpen(
+            {
+              src: resolvedSrc,
+              name: attachment.name,
+              size: attachment.size,
+              attachmentUrl: attachment.url,
+            },
+            event.currentTarget,
+          )
+        }
+        type="button"
+      >
+        <img
+          alt={attachment.name}
+          className="max-h-56 max-w-xs object-cover transition-opacity motion-reduce:transition-none group-hover:opacity-95"
+          loading="lazy"
+          src={resolvedSrc}
+        />
+        <span className="xtwork-tabular pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/65 via-black/30 to-transparent px-2 py-1 text-[10.5px] text-white tabular-nums opacity-0 transition-opacity motion-reduce:transition-none group-hover:opacity-100 group-focus-visible:opacity-100">
+          {attachment.name} · {formatCompactBytes(attachment.size)}
+        </span>
+      </button>
+    </div>
   );
-}
+});
+
+const TeamMessageRow = memo(function TeamMessageRow({
+  message,
+  highlighted,
+  readOnly,
+  activeLightboxAttachmentUrl,
+  onOpenLightbox,
+  onReply,
+}: {
+  readonly message: TeamMessage;
+  readonly highlighted: boolean;
+  readonly readOnly: boolean;
+  readonly activeLightboxAttachmentUrl: string | undefined;
+  readonly onOpenLightbox: (image: LightboxImageState, trigger?: HTMLElement | null) => void;
+  readonly onReply: (message: TeamMessage) => void;
+}) {
+  const isAssistant = message.role === "assistant";
+  const isOrganizer = !isAssistant && message.author.memberId === TEAM_ORGANIZER_ID;
+  return (
+    <article
+      className={cn(
+        "group relative flex items-start gap-3 rounded-xl px-2.5 py-2 transition-colors hover:bg-muted/35",
+        isAssistant && "bg-primary/[0.03] hover:bg-primary/[0.05]",
+        highlighted && "ring-2 ring-primary/45 bg-primary/[0.06]",
+      )}
+      data-team-message-id={message.id}
+    >
+      <TeamAvatar
+        avatarHash={message.author.avatar}
+        isAssistant={isAssistant}
+        name={message.author.name}
+      />
+
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex flex-wrap items-baseline gap-2">
+          <span className="text-[13px] font-semibold text-foreground">
+            {isAssistant ? message.author.name || "团队小瞳" : message.author.name}
+          </span>
+          {isAssistant ? (
+            <span className="rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
+              团队小瞳
+            </span>
+          ) : isOrganizer ? (
+            <span className="rounded bg-muted px-1.5 py-0.25 text-[10px] font-medium text-muted-foreground">
+              托管者
+            </span>
+          ) : null}
+          <span className="xtwork-tabular text-[11px] text-muted-foreground tabular-nums">
+            {formatTeamMessageTime(message.createdAt)}
+          </span>
+        </div>
+
+        {message.quote ? (
+          <div className="rounded-lg border-l-2 border-border bg-muted/45 px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground">
+            {message.quote}
+          </div>
+        ) : null}
+
+        {message.text ? (
+          <div
+            data-xtwork-team-bubble={isAssistant ? "assistant" : "user"}
+            className="xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground"
+          >
+            {message.text}
+          </div>
+        ) : null}
+
+        {message.attachments.length > 0 ? (
+          <div className="flex flex-wrap gap-2 pt-1">
+            {message.attachments.map((attachment) => (
+              <TeamAttachmentImage
+                attachment={attachment}
+                key={attachment.id}
+                onOpen={onOpenLightbox}
+                pinnedForLightbox={activeLightboxAttachmentUrl === attachment.url}
+              />
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {!readOnly ? (
+        <div className="absolute top-1.5 right-2 opacity-0 transition-opacity motion-reduce:transition-none group-focus-within:opacity-100 group-hover:opacity-100">
+          <Button
+            onClick={() => onReply(message)}
+            size="xs"
+            variant="outline"
+          >
+            <CornerUpLeftIcon className="size-3" />
+            引用回复
+          </Button>
+        </div>
+      ) : null}
+    </article>
+  );
+});
 
 function CopyableLine({
   label,
@@ -1132,6 +1274,18 @@ export function XtworkTeamView({
     },
     [],
   );
+
+  const handleReplyToMessage = useCallback((message: TeamMessage) => {
+    const isAssistant = message.role === "assistant";
+    setReplyTarget({
+      messageId: message.id,
+      authorName: isAssistant ? message.author.name || "团队小瞳" : message.author.name,
+      quote: buildQuoteSnippet(
+        message.text || (message.attachments.length > 0 ? "[图片]" : ""),
+      ),
+    });
+    composerRef.current?.focus();
+  }, []);
 
   const handleRefreshWorkspace = useCallback(async () => {
     setRefreshing(true);
@@ -2590,100 +2744,21 @@ export function XtworkTeamView({
                 </div>
               ) : (
                 <div className="space-y-4">
-                  {activeMessages.map((message) => {
-                    const isAssistant = message.role === "assistant";
-                    const isOrganizer = !isAssistant && message.author.memberId === TEAM_ORGANIZER_ID;
-                    const highlighted = highlightedMessageId === message.id;
-                    return (
-                      <article
-                        className={cn(
-                          "group relative flex items-start gap-3 rounded-xl px-2.5 py-2 transition-colors hover:bg-muted/35",
-                          isAssistant && "bg-primary/[0.03] hover:bg-primary/[0.05]",
-                          highlighted && "ring-2 ring-primary/45 bg-primary/[0.06]",
-                        )}
-                        data-team-message-id={message.id}
-                        key={message.id}
-                      >
-                        <TeamAvatar
-                          avatarHash={message.author.avatar}
-                          isAssistant={isAssistant}
-                          name={message.author.name}
-                        />
-
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-baseline gap-2">
-                            <span className="text-[13px] font-semibold text-foreground">
-                              {isAssistant ? message.author.name || "团队小瞳" : message.author.name}
-                            </span>
-                            {isAssistant ? (
-                              <span className="rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
-                                团队小瞳
-                              </span>
-                            ) : isOrganizer ? (
-                              <span className="rounded bg-muted px-1.5 py-0.25 text-[10px] font-medium text-muted-foreground">
-                                托管者
-                              </span>
-                            ) : null}
-                            <span className="xtwork-tabular text-[11px] text-muted-foreground tabular-nums">
-                              {formatTeamMessageTime(message.createdAt)}
-                            </span>
-                          </div>
-
-                          {message.quote ? (
-                            <div className="rounded-lg border-l-2 border-border bg-muted/45 px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground">
-                              {message.quote}
-                            </div>
-                          ) : null}
-
-                          {message.text ? (
-                            <div
-                              data-xtwork-team-bubble={isAssistant ? "assistant" : "user"}
-                              className="xtwork-cjk-prose text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground"
-                            >
-                              {message.text}
-                            </div>
-                          ) : null}
-
-                          {message.attachments.length > 0 ? (
-                            <div className="flex flex-wrap gap-2 pt-1">
-                              {message.attachments.map((attachment) => (
-                                <TeamAttachmentImage
-                                  attachment={attachment}
-                                  key={attachment.id}
-                                  onOpen={handleOpenLightbox}
-                                />
-                              ))}
-                            </div>
-                          ) : null}
-                        </div>
-
-                        {!connectionSummary.readOnly ? (
-                          <div className="absolute top-1.5 right-2 opacity-0 transition-opacity motion-reduce:transition-none group-focus-within:opacity-100 group-hover:opacity-100">
-                            <Button
-                              onClick={() => {
-                                setReplyTarget({
-                                  messageId: message.id,
-                                  authorName: isAssistant
-                                    ? message.author.name || "团队小瞳"
-                                    : message.author.name,
-                                  quote: buildQuoteSnippet(
-                                    message.text ||
-                                      (message.attachments.length > 0 ? "[图片]" : ""),
-                                  ),
-                                });
-                                composerRef.current?.focus();
-                              }}
-                              size="xs"
-                              variant="outline"
-                            >
-                              <CornerUpLeftIcon className="size-3" />
-                              引用回复
-                            </Button>
-                          </div>
-                        ) : null}
-                      </article>
-                    );
-                  })}
+                  {activeMessages.map((message) => (
+                    <TeamMessageRow
+                      activeLightboxAttachmentUrl={
+                        message.attachments.some((a) => a.url === lightboxImage?.attachmentUrl)
+                          ? lightboxImage?.attachmentUrl
+                          : undefined
+                      }
+                      highlighted={highlightedMessageId === message.id}
+                      key={message.id}
+                      message={message}
+                      onOpenLightbox={handleOpenLightbox}
+                      onReply={handleReplyToMessage}
+                      readOnly={connectionSummary.readOnly}
+                    />
+                  ))}
 
                   {activeOptimisticMessages.map((entry) => (
                     <article

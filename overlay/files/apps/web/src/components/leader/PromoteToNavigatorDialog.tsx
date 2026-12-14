@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { Loader2Icon, ShieldAlertIcon, SparklesIcon, XIcon } from "lucide-react";
+import { DicesIcon, Loader2Icon, ShieldAlertIcon, SparklesIcon, XIcon } from "lucide-react";
 import { useProjects } from "../../state/entities";
 import { Button } from "../ui/button";
 import {
@@ -29,7 +29,11 @@ import {
   type LeaderProfile,
 } from "./leaderTypes";
 import { NavigatorAvatarEditor } from "./NavigatorAvatarEditor";
-import { parseNavigatorAvatar, pickRandomNavigatorAvatar } from "./navigatorAvatarModel";
+import {
+  parseNavigatorAvatar,
+  pickRandomNavigatorAvatar,
+  pickRandomNavigatorName,
+} from "./navigatorAvatarModel";
 
 interface PromoteSnapshot {
   readonly name: string;
@@ -235,19 +239,44 @@ export function PromoteToNavigatorDialog() {
               </div>
             ) : null}
 
-            <label className="grid gap-1 text-xs font-medium text-foreground">
-              {isEn ? "Navigator name" : "领航员名字"}
-              <Input
-                data-testid="promote-navigator-name"
-                value={name}
-                onChange={(event) => {
-                  setName(event.target.value);
-                  setConfirmDiscard(false);
-                }}
-                placeholder={isEn ? "Name this Navigator" : "给领航员起个名字"}
-                required
-              />
-            </label>
+            <div className="grid gap-1 text-xs font-medium text-foreground">
+              <label htmlFor="promote-navigator-name-input">
+                {isEn ? "Navigator name" : "领航员名字"}
+              </label>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  id="promote-navigator-name-input"
+                  data-testid="promote-navigator-name"
+                  value={name}
+                  onChange={(event) => {
+                    setName(event.target.value);
+                    setConfirmDiscard(false);
+                  }}
+                  placeholder={isEn ? "Name this Navigator" : "给领航员起个名字"}
+                  required
+                  className="min-w-0 flex-1"
+                />
+                <button
+                  type="button"
+                  data-testid="promote-navigator-name-randomize"
+                  aria-label={isEn ? "Randomize name" : "随机生成名字"}
+                  title={isEn ? "Randomize name" : "随机生成名字"}
+                  onClick={() => {
+                    setName(
+                      pickRandomNavigatorName({
+                        lang,
+                        existingNames: leaders.map((item) => item.name),
+                        currentName: name,
+                      }),
+                    );
+                    setConfirmDiscard(false);
+                  }}
+                  className="xtwork-press inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-input bg-background text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <DicesIcon className="size-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
 
             <NavigatorAvatarEditor
               value={avatar}

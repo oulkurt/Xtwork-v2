@@ -385,8 +385,6 @@ export const route = Layer.unwrap(
     const service = yield* XtworkSkills;
     yield* Effect.serviceOption(XtworkSkillExtraction);
     return Layer.mergeAll(
-      HttpRouter.add("GET", "/api/xtwork/skills", serveSkills(service)),
-      HttpRouter.add("POST", "/api/xtwork/skills", serveSkills(service)),
       HttpRouter.add("GET", "/api/xtwork/skills/*", serveSkills(service)),
       HttpRouter.add("POST", "/api/xtwork/skills/*", serveSkills(service)),
       HttpRouter.add("PUT", "/api/xtwork/skills/*", serveSkills(service)),

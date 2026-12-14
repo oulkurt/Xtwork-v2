@@ -1,0 +1,57 @@
+@font-face {
+  font-family: "Allo";
+  src: url("/fonts/AlloVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+.xtwork-brand-wordmark {
+  font-family: "Allo", var(--font-sans, system-ui, -apple-system, sans-serif);
+  font-variation-settings: "wght" 650, "ROND" 62, "opsz" 18;
+  font-feature-settings: "ss05" 1;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.xtwork-brand-sticker {
+  filter: drop-shadow(0 1px 1.25px rgb(0 0 0 / 0.14));
+  transition: transform 220ms cubic-bezier(0.34, 1.35, 0.64, 1);
+}
+
+.dark .xtwork-brand-sticker {
+  filter:
+    drop-shadow(0 0 0.75px rgb(255 255 255 / 0.28))
+    drop-shadow(0 1px 2px rgb(0 0 0 / 0.36));
+}
+
+.xtwork-sticker-tile-glyph {
+  transition: transform 180ms cubic-bezier(0.34, 1.35, 0.64, 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .xtwork-brand-link:hover .xtwork-brand-sticker {
+    transform: rotate(-6deg) scale(1.08);
+  }
+
+  .xtwork-brand-link:active .xtwork-brand-sticker {
+    transform: rotate(-2deg) scale(0.95);
+  }
+
+  .xtwork-sticker-tile:hover .xtwork-sticker-tile-glyph {
+    transform: scale(1.12) rotate(-4deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xtwork-brand-sticker,
+  .xtwork-sticker-tile-glyph {
+    transition: none;
+  }
+
+  .xtwork-brand-link:hover .xtwork-brand-sticker,
+  .xtwork-brand-link:active .xtwork-brand-sticker,
+  .xtwork-sticker-tile:hover .xtwork-sticker-tile-glyph {
+    transform: none;
+  }
+}

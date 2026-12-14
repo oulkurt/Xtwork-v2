@@ -12,12 +12,18 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import { HttpServerRequest } from "effect/http";
+import { HttpRouter, HttpServerRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import type { ExternalLauncher } from "../process/externalLauncher.ts";
-import { makeSkillsService, serveSkills, type SkillsService } from "./skillsRoutes.ts";
+import {
+  XtworkSkills,
+  makeSkillsService,
+  route as skillsRouteLayer,
+  serveSkills,
+  type SkillsService,
+} from "./skillsRoutes.ts";
 
 const makeFakeAuth = (subject: string, scopes: ReadonlyArray<string>) =>
   Layer.succeed(EnvironmentAuth, {
@@ -422,6 +428,79 @@ it.layer(NodeServices.layer)("skillsRoutes", (it) => {
         });
         expect(missingTargetAccept.status).toBe(409);
         expect(missingTargetAccept.body.code).toBe("TARGET_SKILL_UNAVAILABLE");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("mounts HttpRouter wildcard routes without duplicate declarations and serves base and subpaths", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-router-mount-"));
+      try {
+        const baseDir = join(root, "data");
+        const homeDir = join(root, "home");
+        mkdirSync(baseDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        const service = yield* makeSkillsService({ baseDir, homeDir }).pipe(
+          Effect.provide(NodeServices.layer),
+        );
+        const mounted = Layer.mergeAll(
+          skillsRouteLayer.pipe(Layer.provide(Layer.succeed(XtworkSkills, service))),
+          makeFakeAuth("desktop-bootstrap", [
+            AuthOrchestrationReadScope,
+            AuthOrchestrationOperateScope,
+          ]),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(mounted);
+        try {
+          const listRes = yield* Effect.promise(() =>
+            handler(
+              new Request("http://127.0.0.1/api/xtwork/skills", {
+                method: "GET",
+                headers: { authorization: "Bearer desktop" },
+              }),
+            ),
+          );
+          expect(listRes.status).toBe(200);
+
+          const createRes = yield* Effect.promise(() =>
+            handler(
+              new Request("http://127.0.0.1/api/xtwork/skills", {
+                method: "POST",
+                headers: {
+                  authorization: "Bearer desktop",
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify({
+                  name: "router-mounted-skill",
+                  content: "---\nname: router-mounted-skill\ndescription: Router mount test\n---\n\nSteps.\n",
+                }),
+              }),
+            ),
+          );
+          expect(createRes.status).toBe(200);
+          const created = yield* Effect.promise(
+            () => createRes.json() as Promise<{ skill?: { name?: string } }>,
+          );
+          expect(created.skill?.name).toBe("router-mounted-skill");
+
+          const refreshRes = yield* Effect.promise(() =>
+            handler(
+              new Request("http://127.0.0.1/api/xtwork/skills/refresh", {
+                method: "POST",
+                headers: {
+                  authorization: "Bearer desktop",
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify({}),
+              }),
+            ),
+          );
+          expect(refreshRes.status).toBe(200);
+        } finally {
+          yield* Effect.promise(() => dispose());
+        }
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

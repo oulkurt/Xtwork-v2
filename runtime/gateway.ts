@@ -2,7 +2,20 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import { access, lstat, mkdir, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { createZstdDecompress } from "node:zlib";
@@ -1677,7 +1690,7 @@ export async function startBundledPi(
   options: StartBundledPiOptions = {},
 ) {
   const launcher = resolve(binaryPath);
-  const shellPath = join(dirname(launcher), "pi-shell");
+  const shellPath = join(dirname(launcher), process.platform === "win32" ? "pi-shell.cmd" : "pi-shell");
   if (!options.skipBinaryAccessCheck) {
     await Promise.all([access(launcher, constants.X_OK), access(shellPath, constants.X_OK)]);
   }
@@ -1967,7 +1980,14 @@ async function ensureRealActiveSkillsDir(activeSkillsDir: string) {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
       if (code !== "ENOENT") {
-        await rm(activeSkillsDir, { force: true });
+        if (process.platform === "win32" && (code === "EPERM" || code === "EISDIR")) {
+          await rmdir(activeSkillsDir).catch((rmdirError: unknown) => {
+            const rmdirCode = (rmdirError as NodeJS.ErrnoException | null)?.code;
+            if (rmdirCode !== "ENOENT") throw rmdirError;
+          });
+        } else {
+          await rm(activeSkillsDir, { force: true });
+        }
       }
     }
   }

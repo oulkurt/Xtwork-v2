@@ -152,25 +152,27 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
     }
 
     if (action === "events") {
-      const eventStream = Stream.callback<string>((queue) =>
-        Effect.acquireRelease(
-          Effect.sync(() => {
-            const unsubscribe = service.subscribe((event) => {
-              Queue.offerUnsafe(queue, `event: team\ndata: ${JSON.stringify(event)}\n\n`);
-            });
-            Queue.offerUnsafe(queue, ": connected\n\n");
-            Queue.offerUnsafe(
-              queue,
-              `event: team\ndata: ${JSON.stringify({
-                type: "team_status",
-                data: service.getStatus(),
-                timestamp: new Date().toISOString(),
-              })}\n\n`,
-            );
-            return unsubscribe;
-          }),
-          (unsubscribe) => Effect.sync(unsubscribe),
-        ),
+      const eventStream = Stream.callback<string>(
+        (queue) =>
+          Effect.acquireRelease(
+            Effect.sync(() => {
+              const unsubscribe = service.subscribe((event) => {
+                Queue.offerUnsafe(queue, `event: team\ndata: ${JSON.stringify(event)}\n\n`);
+              });
+              Queue.offerUnsafe(queue, ": connected\n\n");
+              Queue.offerUnsafe(
+                queue,
+                `event: team\ndata: ${JSON.stringify({
+                  type: "team_status",
+                  data: service.getStatus(),
+                  timestamp: new Date().toISOString(),
+                })}\n\n`,
+              );
+              return unsubscribe;
+            }),
+            (unsubscribe) => Effect.sync(unsubscribe),
+          ),
+        { bufferSize: 256, strategy: "sliding" },
       );
       const heartbeat = Stream.tick(HEARTBEAT_DURATION).pipe(Stream.map(() => ": ping\n\n"));
       return HttpServerResponse.stream(

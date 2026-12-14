@@ -1,0 +1,268 @@
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index 688bc13d..4a0b7273 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -97,6 +97,8 @@ import * as XtworkImMcp from "../im/XtworkImMcp.ts";
+ import { isProtectedXtworkThread, isXtworkLeaderPinnedThread, XtworkIm } from "../im/XtworkImService.ts";
+ import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
+ import * as XtworkFeedbackMcp from "../xtwork/feedbackMcp.ts";
++import * as XtworkExternalMcp from "../xtwork/mcpExternalProjection.ts";
++import { isExternalMcpToolName } from "@t3tools/shared/xtworkMcp";
+ import { isPluginToolName } from "./XtworkPluginHost.ts";
+ 
+ const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
+@@ -1405,6 +1407,8 @@ export const layerTools = Layer.mergeAll(
+   layerMessageToolkit,
+   XtworkPluginMcp.layer,
+   XtworkPluginMcp.visibilityLayer,
++  XtworkExternalMcp.layer,
++  XtworkExternalMcp.visibilityLayer,
+   XtworkFeedbackMcp.layer,
+   XtworkFeedbackMcp.visibilityLayer,
+   XtworkImMcp.layer,
+@@ -1448,6 +1452,7 @@ const layerDeferredListing = McpServer.visibility(
+       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+       if (isPluginToolName(target)) return providerSessionId !== undefined;
++      if (isExternalMcpToolName(target)) return providerSessionId !== undefined;
+       if (XtworkImMcp.isNavigatorTool(target)) return providerSessionId !== undefined;
+       if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
+         return target !== McpToolExposure.TOOL_SEARCH;
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 0e24fc27..13106265 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -98,6 +98,7 @@ import * as XtworkFeedbackRoutes from "./xtwork/feedbackRoutes.ts";
+ import * as XtworkFeedbackService from "./xtwork/feedbackService.ts";
+ import * as XtworkTeamRoutes from "./xtwork/teamRoutes.ts";
+ import * as XtworkTeamService from "./xtwork/teamService.ts";
++import * as XtworkMcpRoutes from "./xtwork/mcpRoutes.ts";
+ import * as PeerForwarding from "./peer/PeerForwarding.ts";
+ import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
+ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+@@ -880,6 +881,7 @@ const layerMakeRoutes = Layer.mergeAll(
+     XtworkModelChannels.route,
+     XtworkFeedbackRoutes.route,
+     XtworkTeamRoutes.route,
++    XtworkMcpRoutes.route,
+     GuestHttp.layer,
+     DeviceHubProxy.layer,
+     ServerBrowserStream.routeLayer,
+@@ -940,6 +942,7 @@ const layerMakeRoutes = Layer.mergeAll(
+ ).pipe(
+   Layer.provide(XtworkFeedbackService.layer),
+   Layer.provide(XtworkTeamService.layer),
++  Layer.provide(XtworkMcpRoutes.layer),
+   Layer.provide(XtworkModelChannels.layer),
+ );
+ 
+diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+index 47be0931..dbeb1d3d 100644
+--- a/apps/web/src/components/settings/SettingsScopeSentence.tsx
++++ b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+@@ -56,6 +56,7 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
+   "/settings/snap-shot",
+   "/settings/channels",
+   "/settings/plugins",
++  "/settings/mcp",
+   "/settings/remote-connections",
+   "/settings/connections",
+   // Access picks its environment on the page itself.
+diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+index f5f73cce..c0214861 100644
+--- a/apps/web/src/components/settings/SettingsSidebarNav.tsx
++++ b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+@@ -30,6 +30,7 @@ import {
+   KeyRoundIcon,
+   MicIcon,
+   PaletteIcon,
++  PlugIcon,
+   PuzzleIcon,
+   SearchIcon,
+   ServerIcon,
+@@ -106,6 +107,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
+   "/settings/snap-shot": SnapShotIcon,
+   "/settings/channels": CpuIcon,
+   "/settings/plugins": PuzzleIcon,
++  "/settings/mcp": PlugIcon,
+   "/settings/providers": BotIcon,
+   "/settings/threads": MessagesSquareIcon,
+   "/settings/browser": GlobeIcon,
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index 99e4784c..75661216 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -29,6 +29,7 @@ export type SettingsPath =
+   | "/settings/snap-shot"
+   | "/settings/channels"
+   | "/settings/plugins"
++  | "/settings/mcp"
+   | "/settings/providers"
+   | "/settings/threads"
+   | "/settings/browser"
+@@ -108,6 +109,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
+   "/settings/snap-shot": msg("SnapShots"),
+   "/settings/channels": msg("Model channels"),
+   "/settings/plugins": msg("Plugins"),
++  "/settings/mcp": msg("MCP Servers"),
+   "/settings/providers": msg("Providers"),
+   "/settings/threads": msg("Threads"),
+   "/settings/browser": msg("Browser"),
+@@ -160,6 +162,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
+     paths: [
+       "/settings/channels",
+       "/settings/plugins",
++      "/settings/mcp",
+       "/settings/providers",
+       "/settings/threads",
+       "/settings/browser",
+@@ -1454,6 +1457,12 @@ export const SETTINGS_SEARCH_ITEMS = [
+     to: "/settings/plugins",
+     searchTerms: ["plugins todo calendar obsidian appearance vault 扩展 插件 待办 日程 笔记 主题"],
+   },
++  {
++    id: "mcp",
++    title: msg("MCP Servers"),
++    to: "/settings/mcp",
++    searchTerms: ["mcp model context protocol servers stdio sse streamable http oauth tools resources marketplace 服务器 工具 资源 授权 市场"],
++  },
+   {
+     id: "feedback",
+     title: msg("Feedback"),
+@@ -1486,6 +1495,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
+   "/settings/keybindings": null,
+   "/settings/channels": null,
+   "/settings/plugins": null,
++  "/settings/mcp": null,
+   "/settings/providers": null,
+   "/settings/threads": null,
+   "/settings/browser": null,
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index ee940a0e..5fbe7d0f 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -3,6 +3,7 @@
+   "22b5bc4b64f18ca9": "远程连接",
+   "435c0011b2e8fea7": "模型渠道",
+   "c1b7649ac731ed07": "插件",
++  "8737b1ffcf1a7c95": "MCP 服务器",
+   "81cd4e150d2a29be": "意见箱",
+   "7fd3b8d8de343567": "反馈此问题",
+   "66709ec03236840e": "反馈此对话",
+diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
+index d8a68a3c..41a220c9 100644
+--- a/apps/web/src/routeTree.gen.ts
++++ b/apps/web/src/routeTree.gen.ts
+@@ -38,6 +38,7 @@ import { Route as ChatSettingsProvidersRouteImport } from './routes/_chat.settin
+ import { Route as ChatSettingsProjectsRouteImport } from './routes/_chat.settings.projects'
+ import { Route as ChatSettingsPluginsRouteImport } from './routes/_chat.settings.plugins'
+ import { Route as ChatSettingsOpenSourceLicensesRouteImport } from './routes/_chat.settings.open-source-licenses'
++import { Route as ChatSettingsMcpRouteImport } from './routes/_chat.settings.mcp'
+ import { Route as ChatSettingsMaintenanceRouteImport } from './routes/_chat.settings.maintenance'
+ import { Route as ChatSettingsLabsRouteImport } from './routes/_chat.settings.labs'
+ import { Route as ChatSettingsKeybindingsRouteImport } from './routes/_chat.settings.keybindings'
+@@ -208,6 +209,11 @@ const ChatSettingsOpenSourceLicensesRoute =
+     path: '/open-source-licenses',
+     getParentRoute: () => ChatSettingsRoute,
+   } as any)
++const ChatSettingsMcpRoute = ChatSettingsMcpRouteImport.update({
++  id: '/mcp',
++  path: '/mcp',
++  getParentRoute: () => ChatSettingsRoute,
++} as any)
+ const ChatSettingsMaintenanceRoute = ChatSettingsMaintenanceRouteImport.update({
+   id: '/maintenance',
+   path: '/maintenance',
+@@ -346,6 +352,7 @@ export interface FileRoutesByFullPath {
+   '/settings/keybindings': typeof ChatSettingsKeybindingsRoute
+   '/settings/labs': typeof ChatSettingsLabsRoute
+   '/settings/maintenance': typeof ChatSettingsMaintenanceRoute
++  '/settings/mcp': typeof ChatSettingsMcpRoute
+   '/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
+   '/settings/plugins': typeof ChatSettingsPluginsRoute
+   '/settings/projects': typeof ChatSettingsProjectsRoute
+@@ -396,6 +403,7 @@ export interface FileRoutesByTo {
+   '/settings/keybindings': typeof ChatSettingsKeybindingsRoute
+   '/settings/labs': typeof ChatSettingsLabsRoute
+   '/settings/maintenance': typeof ChatSettingsMaintenanceRoute
++  '/settings/mcp': typeof ChatSettingsMcpRoute
+   '/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
+   '/settings/plugins': typeof ChatSettingsPluginsRoute
+   '/settings/projects': typeof ChatSettingsProjectsRoute
+@@ -448,6 +456,7 @@ export interface FileRoutesById {
+   '/_chat/settings/keybindings': typeof ChatSettingsKeybindingsRoute
+   '/_chat/settings/labs': typeof ChatSettingsLabsRoute
+   '/_chat/settings/maintenance': typeof ChatSettingsMaintenanceRoute
++  '/_chat/settings/mcp': typeof ChatSettingsMcpRoute
+   '/_chat/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
+   '/_chat/settings/plugins': typeof ChatSettingsPluginsRoute
+   '/_chat/settings/projects': typeof ChatSettingsProjectsRoute
+@@ -500,6 +509,7 @@ export interface FileRouteTypes {
+     | '/settings/keybindings'
+     | '/settings/labs'
+     | '/settings/maintenance'
++    | '/settings/mcp'
+     | '/settings/open-source-licenses'
+     | '/settings/plugins'
+     | '/settings/projects'
+@@ -550,6 +560,7 @@ export interface FileRouteTypes {
+     | '/settings/keybindings'
+     | '/settings/labs'
+     | '/settings/maintenance'
++    | '/settings/mcp'
+     | '/settings/open-source-licenses'
+     | '/settings/plugins'
+     | '/settings/projects'
+@@ -601,6 +612,7 @@ export interface FileRouteTypes {
+     | '/_chat/settings/keybindings'
+     | '/_chat/settings/labs'
+     | '/_chat/settings/maintenance'
++    | '/_chat/settings/mcp'
+     | '/_chat/settings/open-source-licenses'
+     | '/_chat/settings/plugins'
+     | '/_chat/settings/projects'
+@@ -834,6 +846,13 @@ declare module '@tanstack/react-router' {
+       preLoaderRoute: typeof ChatSettingsOpenSourceLicensesRouteImport
+       parentRoute: typeof ChatSettingsRoute
+     }
++    '/_chat/settings/mcp': {
++      id: '/_chat/settings/mcp'
++      path: '/mcp'
++      fullPath: '/settings/mcp'
++      preLoaderRoute: typeof ChatSettingsMcpRouteImport
++      parentRoute: typeof ChatSettingsRoute
++    }
+     '/_chat/settings/maintenance': {
+       id: '/_chat/settings/maintenance'
+       path: '/maintenance'
+@@ -996,6 +1015,7 @@ interface ChatSettingsRouteChildren {
+   ChatSettingsKeybindingsRoute: typeof ChatSettingsKeybindingsRoute
+   ChatSettingsLabsRoute: typeof ChatSettingsLabsRoute
+   ChatSettingsMaintenanceRoute: typeof ChatSettingsMaintenanceRoute
++  ChatSettingsMcpRoute: typeof ChatSettingsMcpRoute
+   ChatSettingsOpenSourceLicensesRoute: typeof ChatSettingsOpenSourceLicensesRoute
+   ChatSettingsPluginsRoute: typeof ChatSettingsPluginsRoute
+   ChatSettingsProjectsRoute: typeof ChatSettingsProjectsRoute
+@@ -1030,6 +1050,7 @@ const ChatSettingsRouteChildren: ChatSettingsRouteChildren = {
+   ChatSettingsKeybindingsRoute: ChatSettingsKeybindingsRoute,
+   ChatSettingsLabsRoute: ChatSettingsLabsRoute,
+   ChatSettingsMaintenanceRoute: ChatSettingsMaintenanceRoute,
++  ChatSettingsMcpRoute: ChatSettingsMcpRoute,
+   ChatSettingsOpenSourceLicensesRoute: ChatSettingsOpenSourceLicensesRoute,
+   ChatSettingsPluginsRoute: ChatSettingsPluginsRoute,
+   ChatSettingsProjectsRoute: ChatSettingsProjectsRoute,
+diff --git a/packages/shared/package.json b/packages/shared/package.json
+index 7d310903..a26c212a 100644
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -155,6 +155,10 @@
+       "types": "./src/xtworkFeedback.ts",
+       "import": "./src/xtworkFeedback.ts"
+     },
++    "./xtworkMcp": {
++      "types": "./src/xtworkMcp.ts",
++      "import": "./src/xtworkMcp.ts"
++    },
+     "./xtworkTeam": {
+       "types": "./src/xtworkTeam.ts",
+       "import": "./src/xtworkTeam.ts"

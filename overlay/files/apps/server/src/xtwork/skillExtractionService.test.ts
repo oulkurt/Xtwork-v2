@@ -28,6 +28,7 @@ import {
   buildAnalysisPrompt,
   buildAuthorPrompt,
   buildSkillExtractionTranscript,
+  resolveSkillExtractionPiInvocation,
   makeSkillExtractionService,
   normalizeAppLanguage,
   normalizeGeneratedSkillMarkdown,
@@ -905,4 +906,30 @@ it.layer(NodeServices.layer)("skillExtractionService", (it) => {
       }
     }).pipe(Effect.scoped),
   );
+
+  it("unwraps bundled Windows pi.cmd to bundled node.exe and launch.mjs without cmd.exe", () => {
+    const files = new Set([
+      "C:\\Xtwork\\resources\\runtime\\pi\\launch.mjs",
+      "C:\\Xtwork\\resources\\node\\bin\\node.exe",
+    ]);
+    const result = resolveSkillExtractionPiInvocation(
+      "C:\\Xtwork\\resources\\runtime\\pi\\pi.cmd",
+      ["--mode", "rpc", "--system-prompt", "line1\nline2"],
+      {},
+      {
+        platform: "win32",
+        isFile: (candidate) => files.has(candidate),
+      },
+    );
+    expect(result).toEqual({
+      command: "C:\\Xtwork\\resources\\node\\bin\\node.exe",
+      args: [
+        "C:\\Xtwork\\resources\\runtime\\pi\\launch.mjs",
+        "--mode",
+        "rpc",
+        "--system-prompt",
+        "line1\nline2",
+      ],
+    });
+  });
 });

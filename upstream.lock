@@ -3,6 +3,9 @@
   "commit": "3ce2145864f1e8b822cc8dff9c8cfdf39d9e450b",
   "node": "26.13.1",
   "nodeMacArm64Sha256": "af6202f5370a3a5209e85dc543758dfd9f44c8726626a236730cd603a67a8559",
+  "nodeWinX64Sha256": "e2edda75bfb089654705cf65a13b58933bfd5f57148e8ebda916f58a2474f1f7",
+  "nodeLinuxX64Sha256": "5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864",
+  "nodeLinuxArm64Sha256": "89e1853138db51e8b82d3e98ba9c0d3f2956a28e5e55ea1b7e12d25aae92d5dd",
   "mygo": "v0.10.0",
   "mygoCommit": "ebde9399baf2734b3361856a53f4036859973d1d"
 }

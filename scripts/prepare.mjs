@@ -1,5 +1,5 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { brandTranslationCatalog, buildBrandedMessageKeys } from "./brandCatalog.mjs";
 import { brand, build, gitOutput, lock, overlay, readJson, root, run, source, t3 } from "./project.mjs";
 
@@ -22,12 +22,14 @@ if (!gitOutput(source, "rev-parse", "--verify", `${lock.commit}^{commit}`)) {
   run("git", ["-C", source, "fetch", "--depth=1", "origin", lock.commit]);
 }
 if (!existsSync(t3)) {
-  run("git", ["-C", source, "worktree", "add", "--detach", t3, lock.commit]);
+  run("git", ["-C", source, "-c", "core.autocrlf=false", "worktree", "add", "--detach", t3, lock.commit]);
 } else {
-  if (gitOutput(t3, "rev-parse", "--show-toplevel") !== t3) {
+  const topLevel = gitOutput(t3, "rev-parse", "--show-toplevel");
+  const normalizePath = (value) => (process.platform === "win32" ? resolve(value).toLowerCase() : resolve(value));
+  if (!topLevel || normalizePath(topLevel) !== normalizePath(t3)) {
     throw new Error(`Expected a generated T3 worktree at ${t3}`);
   }
-  run("git", ["-C", t3, "-c", "core.trustctime=false", "reset", "--hard", lock.commit]);
+  run("git", ["-C", t3, "-c", "core.trustctime=false", "-c", "core.autocrlf=false", "reset", "--hard", lock.commit]);
   run("git", ["-C", t3, "clean", "-fd"]);
 }
 
@@ -39,7 +41,7 @@ const patches = existsSync(patchDir)
     })
   : [];
 for (const patch of patches) {
-  run("git", ["-C", t3, "-c", "core.trustctime=false", "apply", "--index", join(patchDir, patch)]);
+  run("git", ["-C", t3, "-c", "core.trustctime=false", "-c", "core.autocrlf=false", "apply", "--index", join(patchDir, patch)]);
 }
 for (const dir of ["files", "packages"]) {
   const from = join(overlay, dir);
@@ -67,6 +69,25 @@ if (existsSync(join(kubaiKitDir, "package.json"))) {
   const kubaiTarget = join(t3, "apps/web/src/vendor/kubai");
   mkdirSync(kubaiTarget, { recursive: true });
   cpSync(join(kubaiKitDir, "dist"), kubaiTarget, { recursive: true });
+}
+
+const brandAssetsKitDir = join(root, "brand-assets-kit");
+if (existsSync(join(brandAssetsKitDir, "package.json"))) {
+  if (!existsSync(join(brandAssetsKitDir, "node_modules", "esbuild"))) {
+    run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: brandAssetsKitDir });
+  }
+  run(process.execPath, [join(brandAssetsKitDir, "build.mjs")], { cwd: brandAssetsKitDir });
+  const brandVendorTarget = join(t3, "apps/web/src/vendor/brand-assets");
+  mkdirSync(brandVendorTarget, { recursive: true });
+  for (const file of ["winkfold.mjs", "winkfold.d.mts", "trazo.mjs", "trazo.d.mts", "package.json"]) {
+    cpSync(join(brandAssetsKitDir, "dist", file), join(brandVendorTarget, file));
+  }
+  const brandFontsTarget = join(t3, "apps/web/public/fonts");
+  mkdirSync(brandFontsTarget, { recursive: true });
+  cpSync(
+    join(brandAssetsKitDir, "dist", "fonts", "AlloVariable.woff2"),
+    join(brandFontsTarget, "AlloVariable.woff2"),
+  );
 }
 
 const runtimeDir = join(root, "runtime");
@@ -143,9 +164,9 @@ const sidebarSource = readFileSync(join(t3, sidebarPath), "utf8");
 const wordmark = sidebarSource.match(/      <T3Wordmark[\s\S]+?\n      <\/span>/)?.[0];
 if (!wordmark) throw new Error(`Brand wordmark anchor missing in ${sidebarPath}`);
 overlayFile(sidebarPath, [
-  ['import { T3Wordmark } from "../T3Wordmark";', 'import { PluginSidebarSlots } from "../plugins/PluginSidebarSlots";\nimport { APP_BASE_NAME } from "../../branding";'],
+  ['import { T3Wordmark } from "../T3Wordmark";', 'import { PluginSidebarSlots } from "../plugins/PluginSidebarSlots";\nimport { XtworkBrandWordmark } from "../xtwork/XtworkBrandWordmark";'],
   ['aria-label={gt("T3 Code home")}', 'aria-label={gt("Home")}'],
-  [wordmark, '      <img src="/favicon-32x32.png" alt="" className="size-4 self-center" />\n      <span className={cn("truncate", onBackdrop && "text-white")}>{APP_BASE_NAME}</span>'],
+  [wordmark, '      <XtworkBrandWordmark onBackdrop={onBackdrop} size="sidebar" />'],
   ['        <>\n          <SidebarUtilityItem\n            icon={<SettingsIcon />}', '        <>\n          {window.desktopBridge ? <PluginSidebarSlots /> : null}\n          <SidebarUtilityItem\n            icon={<SettingsIcon />}'],
 ]);
 const welcomePath = "apps/web/src/components/onboarding/WelcomePage.tsx";
