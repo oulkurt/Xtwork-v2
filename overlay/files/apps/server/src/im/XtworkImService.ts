@@ -1453,6 +1453,13 @@ const mapContinueErrorStatus = (code: string | undefined): number => {
   return 400;
 };
 
+const mapPromoteErrorStatus = (code: string | undefined): number => {
+  if (code === "TASK_NOT_FOUND") return 404;
+  if (code === "WORK_THREAD_ACTIVE" || code === "PROMOTION_NOT_ELIGIBLE") return 409;
+  if (code === "PROMOTION_UNAVAILABLE") return 503;
+  return 400;
+};
+
 const parseOptionalDefaultProjectId = (
   raw: unknown,
 ): { readonly ok: true; readonly present: false } | { readonly ok: true; readonly present: true; readonly value: string | null } | { readonly ok: false; readonly error: string } => {
@@ -2070,6 +2077,41 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         task: latestTask,
         ...(card ? { card } : {}),
         continuation: continued.success,
+      });
+    }
+    if (
+      writing &&
+      request.method === "POST" &&
+      segments.length === 5 &&
+      segments[2] === "tasks" &&
+      segments[4] === "promote"
+    ) {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
+      const targetTaskId = decodeURIComponent(segments[3] ?? "").trim();
+      if (!targetThreadId || !targetTaskId) return failure("缺少对话或任务标识。", 400);
+      if (!service.taskQueue || !service.workThreads) {
+        return failure("工作线程服务暂不可用。", 503, "PROMOTION_UNAVAILABLE");
+      }
+      const promoted = yield* service.workThreads
+        .promoteWorkThread({
+          taskId: targetTaskId,
+          originThreadId: targetThreadId,
+        })
+        .pipe(Effect.result);
+      if (promoted._tag === "Failure") {
+        const code = promoted.failure.code;
+        return failure(promoted.failure.message, mapPromoteErrorStatus(code), code);
+      }
+      const card = service.taskProjection
+        ? yield* service.taskProjection
+            .buildWorkCard(promoted.success.task)
+            .pipe(Effect.orElseSucceed(() => undefined))
+        : undefined;
+      return response({
+        projectId: promoted.success.projectId,
+        threadId: promoted.success.threadId,
+        task: promoted.success.task,
+        ...(card ? { card } : {}),
       });
     }
     if (

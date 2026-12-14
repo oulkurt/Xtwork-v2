@@ -677,8 +677,15 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
             expect(cancelled.status).toBe(200);
             expect((cancelled.json.task as { status: string }).status).toBe("cancelled");
 
-            const invalidWake = yield* callApi(
+            const spoofedWake = yield* callApi(
               `leaders/${engLeader.id}/tasks/${t2.id}/wake`,
+              "POST",
+              { replyText: "跨领航员伪造唤醒" },
+            );
+            expect(spoofedWake.status).toBe(403);
+
+            const invalidWake = yield* callApi(
+              `leaders/${DEFAULT_LEADER_ID}/tasks/${t2.id}/wake`,
               "POST",
               { replyText: "试图唤醒非阻塞任务" },
             );

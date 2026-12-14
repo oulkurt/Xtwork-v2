@@ -72,7 +72,10 @@ import {
   makeLeaderWorkThreads,
   parseRelativeDeliverablePath,
 } from "./XtworkLeaderWorkThreads.ts";
-import { makeLeaderTaskProjection } from "./XtworkLeaderTaskProjection.ts";
+import {
+  makeLeaderTaskProjection,
+  type WorkCardSseEvent,
+} from "./XtworkLeaderTaskProjection.ts";
 
 const nodeFsp = process.getBuiltinModule("node:fs/promises") as {
   readonly mkdir: (path: string, opts?: { readonly recursive?: boolean }) => Promise<string | undefined>;
@@ -2274,6 +2277,189 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
               ).pipe(Effect.result);
               expect(denied._tag).toBe("Failure");
             }
+          }).pipe(Effect.provide(dbLayer)),
+        ),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("promotes a finished no-project work thread in place idempotently, rejects active/leased tasks with 409, emits SSE upsert, and syncs thread.metadata-updated", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-slice6-promote-"));
+    const scratchFolder = join(dir, "scratch-work-1");
+    await mkdir(scratchFolder, { recursive: true });
+    await writeFile(join(scratchFolder, "deliverable.md"), "# Deliverable\n", "utf8");
+    try {
+      const dbLayer = makeTempSqliteLayer(join(dir, "state.db"));
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const leaders = yield* makeLeaderStore();
+            const chief = yield* leaders.createPrimaryLeader({
+              clientRequestId: "chief-s6-1",
+              name: "小瞳总主管",
+            });
+            const chiefThreadId = ThreadId.make("thr-chief-s6");
+            yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: chiefThreadId });
+            const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+
+            const projectTitles = new Map<string, string>();
+            const taskProjection = yield* makeLeaderTaskProjection({
+              leaders,
+              taskQueue,
+              projectService: {
+                getById: (pid) => {
+                  const title = projectTitles.get(pid);
+                  return title
+                    ? Effect.succeedSome({
+                        id: pid,
+                        title,
+                        workspaceRoot: scratchFolder,
+                      } as never)
+                    : Effect.succeedNone;
+                },
+              },
+            });
+            const scheduler = yield* makeCheckoutScheduler({
+              leaders,
+              taskQueue,
+              resolveCheckoutKey: () => Effect.succeed(scratchFolder),
+            });
+
+            const now = yield* Clock.currentTimeMillis;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                thread_id, run_id, origin_leader_id, origin_thread_id, origin_run_id,
+                origin_request_message_id, origin_message_id, dispatch_group_id, dispatch_hash,
+                workspace_mode, outcome_kind, result_summary, created_at, updated_at, revision
+              )
+              VALUES (
+                'wt-promote-done', ${chief.leader.id}, '整理竞品资料', 'desc', NULL,
+                'done', '[]', 'thr-work-promote-1', NULL, ${chief.leader.id}, ${chiefThreadId},
+                'run-chief-s6', 'msg-req-s6', 'msg-asst-s6', 'dg-s6', 'hash-s6',
+                'write', 'completed', '已生成竞品分析.md', ${now}, ${now}, 2
+              )
+            `;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                thread_id, run_id, origin_leader_id, origin_thread_id, origin_run_id,
+                origin_request_message_id, origin_message_id, dispatch_group_id, dispatch_hash,
+                workspace_mode, created_at, updated_at, revision
+              )
+              VALUES (
+                'wt-promote-running', ${chief.leader.id}, '运行中无项目任务', 'desc', NULL,
+                'in_progress', '[]', 'thr-work-promote-run', 'run-active-p', ${chief.leader.id}, ${chiefThreadId},
+                'run-chief-s6', 'msg-req-s6', 'msg-asst-s6', 'dg-s6', 'hash-s6',
+                'write', ${now}, ${now}, 1
+              )
+            `;
+            yield* sql`
+              INSERT INTO xtwork_leader_tasks (
+                id, leader_id, title, description, project_id, status, tags_json,
+                thread_id, run_id, origin_leader_id, origin_thread_id, origin_run_id,
+                origin_request_message_id, origin_message_id, dispatch_group_id, dispatch_hash,
+                workspace_mode, outcome_kind, created_at, updated_at, revision
+              )
+              VALUES (
+                'wt-promote-leased', ${chief.leader.id}, '带活跃租约任务', 'desc', NULL,
+                'done', '[]', 'thr-work-promote-lease', NULL, ${chief.leader.id}, ${chiefThreadId},
+                'run-chief-s6', 'msg-req-s6', 'msg-asst-s6', 'dg-s6', 'hash-s6',
+                'write', 'completed', ${now}, ${now}, 1
+              )
+            `;
+            yield* scheduler.enqueueRunLease({
+              threadId: "thr-work-promote-lease",
+              runId: "run-still-leased",
+            });
+
+            let promoteCalls = 0;
+            let simulateUpstreamUnfinished = false;
+            const promotedProjectId = ProjectId.make("proj-promoted-competitor");
+            const workThreads = yield* makeLeaderWorkThreads({
+              leaders,
+              taskQueue,
+              scratchPromotion: {
+                promote: ({ threadId }) =>
+                  Effect.gen(function* () {
+                    promoteCalls += 1;
+                    if (simulateUpstreamUnfinished) {
+                      return yield* imError('"整理竞品资料" is still working. Finish or stop it first.');
+                    }
+                    expect(threadId).toBe("thr-work-promote-1");
+                    projectTitles.set(promotedProjectId, "整理竞品资料");
+                    return { projectId: promotedProjectId };
+                  }) as never,
+              },
+              onTasksChanged: (ids, opts) => taskProjection.notifyTasksChanged(ids, opts),
+            });
+
+            const runningRejected = yield* workThreads
+              .promoteWorkThread({ taskId: "wt-promote-running", originThreadId: chiefThreadId })
+              .pipe(Effect.result);
+            expect(runningRejected._tag).toBe("Failure");
+            if (runningRejected._tag === "Failure") {
+              expect(runningRejected.failure.code).toBe("WORK_THREAD_ACTIVE");
+            }
+
+            const leasedRejected = yield* workThreads
+              .promoteWorkThread({ taskId: "wt-promote-leased", originThreadId: chiefThreadId })
+              .pipe(Effect.result);
+            expect(leasedRejected._tag).toBe("Failure");
+            if (leasedRejected._tag === "Failure") {
+              expect(leasedRejected.failure.code).toBe("WORK_THREAD_ACTIVE");
+            }
+
+            simulateUpstreamUnfinished = true;
+            const upstreamUnfinished = yield* workThreads
+              .promoteWorkThread({ taskId: "wt-promote-done", originThreadId: chiefThreadId })
+              .pipe(Effect.result);
+            expect(upstreamUnfinished._tag).toBe("Failure");
+            if (upstreamUnfinished._tag === "Failure") {
+              expect(upstreamUnfinished.failure.code).toBe("WORK_THREAD_ACTIVE");
+            }
+            simulateUpstreamUnfinished = false;
+
+            const sseEvents: WorkCardSseEvent[] = [];
+            const unsub = taskProjection.subscribeWorkCards(chiefThreadId, (event) => {
+              sseEvents.push(event);
+            });
+
+            const promoted1 = yield* workThreads.promoteWorkThread({
+              taskId: "wt-promote-done",
+              originThreadId: chiefThreadId,
+            });
+            expect(promoted1.projectId).toBe(promotedProjectId);
+            expect(promoted1.threadId).toBe("thr-work-promote-1");
+            expect(promoted1.task.projectId).toBe(promotedProjectId);
+            expect(promoted1.task.revision).toBe(3);
+
+            expect(sseEvents.length).toBe(1);
+            const firstEvent = sseEvents[0]!;
+            expect(firstEvent.type).toBe("upsert");
+            if (firstEvent.type === "upsert") {
+              expect(firstEvent.task.taskId).toBe("wt-promote-done");
+              expect(firstEvent.task.isNoProject).toBe(false);
+              expect(firstEvent.task.projectId).toBe(promotedProjectId);
+              expect(firstEvent.task.projectTitle).toBe("整理竞品资料");
+              expect(firstEvent.task.revision).toBe(3);
+            }
+
+            const promoted2 = yield* workThreads.promoteWorkThread({
+              taskId: "wt-promote-done",
+              originThreadId: chiefThreadId,
+            });
+            expect(promoted2.projectId).toBe(promotedProjectId);
+            expect(promoted2.threadId).toBe("thr-work-promote-1");
+            expect(promoted2.task.revision).toBe(3);
+            expect(promoteCalls).toBe(3);
+
+            unsub();
+            yield* scheduler.shutdown();
+            yield* taskProjection.shutdown();
           }).pipe(Effect.provide(dbLayer)),
         ),
       );

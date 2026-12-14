@@ -77,6 +77,17 @@ export interface ContinueTaskResult {
   readonly delivery: ContinueDeliveryKind;
 }
 
+export interface PromoteWorkThreadInput {
+  readonly taskId: string;
+  readonly originThreadId?: string;
+}
+
+export interface PromoteWorkThreadResult {
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly task: LeaderTaskRecord;
+}
+
 export function deriveContinueDispatchIds(
   taskId: string,
   clientRequestId: string,
@@ -1418,32 +1429,113 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
     );
   });
 
-  const promoteWorkThread = Effect.fnUntraced(function* (taskId: string) {
+  const promoteWorkThread = Effect.fnUntraced(function* (
+    input: string | PromoteWorkThreadInput,
+  ) {
+    const taskId = typeof input === "string" ? input.trim() : input.taskId.trim();
+    const expectedOriginThreadId =
+      typeof input === "string" ? undefined : input.originThreadId?.trim();
     if (!deps.scratchPromotion) {
       return yield* new ImError({
         message: "保存为项目服务暂不可用。",
         code: "PROMOTION_UNAVAILABLE",
       });
     }
-    const task = yield* deps.taskQueue.getTask(taskId);
-    if (!task || !task.threadId || task.originThreadId === null) {
+    if (!taskId) {
       return yield* new ImError({
         message: "找不到对应的工作线程任务。",
         code: "TASK_NOT_FOUND",
       });
     }
+    const task = yield* deps.taskQueue.getTask(taskId).pipe(Effect.mapError(imError));
+    if (
+      !task ||
+      !task.threadId ||
+      task.originThreadId === null ||
+      (expectedOriginThreadId !== undefined && task.originThreadId !== expectedOriginThreadId)
+    ) {
+      return yield* new ImError({
+        message: "找不到对应的工作线程任务。",
+        code: "TASK_NOT_FOUND",
+      });
+    }
+    if (task.status === "queued" || task.status === "in_progress") {
+      return yield* new ImError({
+        message: "工作线程仍在运行或排队中，请等待完成或停止后再保存为项目。",
+        code: "WORK_THREAD_ACTIVE",
+      });
+    }
+    if (yield* hasLeaseTable()) {
+      const activeLeases = yield* sql<{ readonly runId: string }>`
+        SELECT run_id AS "runId"
+        FROM xtwork_leader_run_leases
+        WHERE task_id = ${task.id} OR thread_id = ${task.threadId}
+        LIMIT 1
+      `.pipe(Effect.mapError(imError));
+      if (activeLeases.length > 0) {
+        return yield* new ImError({
+          message: "工作线程仍有活跃执行租约，请等待完成或停止后再保存为项目。",
+          code: "WORK_THREAD_ACTIVE",
+        });
+      }
+    }
     const promoted = yield* deps.scratchPromotion
       .promote({ threadId: ThreadId.make(task.threadId) })
-      .pipe(Effect.mapError((cause) => imError(cause)));
+      .pipe(
+        Effect.mapError((cause) => {
+          const msg = cause instanceof Error ? cause.message : String(cause);
+          if (msg.includes("still working") || msg.includes("Finish or stop")) {
+            return new ImError({
+              message: "工作线程仍有未完成的执行回合，请等待完成或停止后再保存为项目。",
+              code: "WORK_THREAD_ACTIVE",
+            });
+          }
+          if (msg.includes("Only a No project thread")) {
+            return new ImError({
+              message: "仅拥有独立工作目录的无项目工作线程可保存为项目。",
+              code: "PROMOTION_NOT_ELIGIBLE",
+            });
+          }
+          return imError(cause);
+        }),
+      );
     const promotedAt = yield* Clock.currentTimeMillis;
-    yield* sql`
-      UPDATE xtwork_leader_tasks
-      SET project_id = ${promoted.projectId},
-          revision = revision + 1,
-          updated_at = ${promotedAt}
-      WHERE id = ${task.id}
-    `;
-    return { projectId: promoted.projectId, threadId: task.threadId };
+    const { updatedTask, changed } = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const [currentRow] = yield* sql<TaskRow>`
+            SELECT ${selectCols}
+            FROM xtwork_leader_tasks
+            WHERE id = ${task.id}
+            LIMIT 1
+          `;
+          const current = currentRow ? deps.taskQueue.hydrateRow(currentRow) : task;
+          if (current.projectId === promoted.projectId) {
+            return { updatedTask: current, changed: false };
+          }
+          const [updatedRow] = yield* sql<TaskRow>`
+            UPDATE xtwork_leader_tasks
+            SET project_id = ${promoted.projectId},
+                revision = revision + 1,
+                updated_at = ${promotedAt}
+            WHERE id = ${task.id}
+            RETURNING ${selectCols}
+          `;
+          return {
+            updatedTask: updatedRow ? deps.taskQueue.hydrateRow(updatedRow) : current,
+            changed: true,
+          };
+        }),
+      )
+      .pipe(Effect.mapError(imError));
+    if (changed && deps.onTasksChanged) {
+      yield* deps.onTasksChanged([updatedTask.id], { wakeReports: false }).pipe(Effect.ignore);
+    }
+    return {
+      projectId: promoted.projectId,
+      threadId: task.threadId,
+      task: updatedTask,
+    } satisfies PromoteWorkThreadResult;
   });
 
   return {

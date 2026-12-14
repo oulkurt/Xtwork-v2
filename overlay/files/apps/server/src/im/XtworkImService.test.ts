@@ -167,18 +167,21 @@ describe("XtworkImService routing", () => {
           });
           yield* leaders.updateLeader(chief.leader.id, { pinnedThreadId: "thr-chief-sse" });
           const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+          const projectTitles = new Map<string, string>([["proj-web", "官网项目"]]);
           const baseProjection = yield* makeLeaderTaskProjection({
             leaders,
             taskQueue,
             projectService: {
-              getById: (pid) =>
-                pid === "proj-web"
+              getById: (pid) => {
+                const title = projectTitles.get(pid);
+                return title
                   ? Effect.succeedSome({
-                      id: ProjectId.make("proj-web"),
-                      title: "官网项目",
-                      workspaceRoot: "/tmp/proj-web",
+                      id: pid,
+                      title,
+                      workspaceRoot: `/tmp/${pid}`,
                     } as never)
-                  : Effect.succeedNone,
+                  : Effect.succeedNone;
+              },
             },
           });
 
@@ -197,6 +200,22 @@ describe("XtworkImService routing", () => {
               'run-chief-sse', 'msg-req-sse', 'msg-asst-sse', 'dg-sse', 'hash-sse',
               'write', 'completed', '已完成首屏布局', '[{"path":"index.html","title":"首页"}]',
               ${now}, ${now}, 2
+            )
+          `;
+          yield* sql`
+            INSERT INTO xtwork_leader_tasks (
+              id, leader_id, title, description, project_id, status, tags_json,
+              thread_id, run_id, origin_leader_id, origin_thread_id, origin_run_id,
+              origin_request_message_id, origin_message_id, dispatch_group_id, dispatch_hash,
+              workspace_mode, outcome_kind, result_summary, deliverables_json,
+              created_at, updated_at, revision
+            )
+            VALUES (
+              'wt-scratch-http', ${chief.leader.id}, '竞品资料整理', 'desc', NULL,
+              'done', '[]', 'thr-work-scratch-http', NULL, ${chief.leader.id}, 'thr-chief-sse',
+              'run-chief-sse', 'msg-req-sse', 'msg-asst-sse', 'dg-sse', 'hash-sse',
+              'write', 'completed', '已生成分析文档', '[]',
+              ${now + 1}, ${now + 1}, 1
             )
           `;
 
@@ -238,6 +257,13 @@ describe("XtworkImService routing", () => {
             leaders,
             taskQueue,
             orchestrator: fakeOrch as never,
+            scratchPromotion: {
+              promote: () =>
+                Effect.sync(() => {
+                  projectTitles.set("proj-http-promoted", "竞品资料整理");
+                  return { projectId: ProjectId.make("proj-http-promoted") };
+                }),
+            },
             onTasksChanged: (ids, opts) => baseProjection.notifyTasksChanged(ids, opts),
           });
 
@@ -319,7 +345,7 @@ describe("XtworkImService routing", () => {
             expect(cardsRes.json.mentions).toEqual([]);
             expect(cardsRes.json.memoryReceipts).toEqual([]);
             const tasks = cardsRes.json.tasks as readonly WorkCard[];
-            expect(tasks.length).toBe(1);
+            expect(tasks.length).toBe(2);
             expect(tasks[0]).toEqual({
               taskId: "wt-sse-1",
               threadId: "thr-work-sse-1",
@@ -488,6 +514,77 @@ describe("XtworkImService routing", () => {
             expect(contBody.card.status).toBe("queued");
             expect(contBody.continuation.delivery).toBe("started");
             expect(contBody.continuation.runId).toBe("run-cont-sse-1");
+
+            const promoteWrongOrigin = yield* Effect.promise(async () => {
+              const res = await handler(
+                new Request(
+                  "http://localhost/api/xtwork/im/threads/thr-wrong-origin/tasks/wt-scratch-http/promote",
+                  {
+                    method: "POST",
+                    headers: { authorization: "Bearer desktop-token" },
+                  },
+                ),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+            expect(promoteWrongOrigin.status).toBe(404);
+
+            const promoteRunning = yield* Effect.promise(async () => {
+              const res = await handler(
+                new Request(
+                  "http://localhost/api/xtwork/im/threads/thr-chief-sse/tasks/wt-sse-1/promote",
+                  {
+                    method: "POST",
+                    headers: { authorization: "Bearer desktop-token" },
+                  },
+                ),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+            expect(promoteRunning.status).toBe(409);
+            expect(promoteRunning.json.code).toBe("WORK_THREAD_ACTIVE");
+
+            authScopes = [AuthOrchestrationReadScope];
+            const promoteReadOnly = yield* Effect.promise(async () =>
+              (
+                await handler(
+                  new Request(
+                    "http://localhost/api/xtwork/im/threads/thr-chief-sse/tasks/wt-scratch-http/promote",
+                    {
+                      method: "POST",
+                      headers: { authorization: "Bearer desktop-token" },
+                    },
+                  ),
+                )
+              ).status,
+            );
+            expect(promoteReadOnly).toBe(403);
+            authScopes = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
+
+            const promoteOk = yield* Effect.promise(async () => {
+              const res = await handler(
+                new Request(
+                  "http://localhost/api/xtwork/im/threads/thr-chief-sse/tasks/wt-scratch-http/promote",
+                  {
+                    method: "POST",
+                    headers: { authorization: "Bearer desktop-token" },
+                  },
+                ),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+            expect(promoteOk.status).toBe(200);
+            const promoteBody = promoteOk.json as {
+              readonly projectId: string;
+              readonly threadId: string;
+              readonly task: { readonly projectId: string };
+              readonly card: WorkCard;
+            };
+            expect(promoteBody.projectId).toBe("proj-http-promoted");
+            expect(promoteBody.threadId).toBe("thr-work-scratch-http");
+            expect(promoteBody.task.projectId).toBe("proj-http-promoted");
+            expect(promoteBody.card.isNoProject).toBe(false);
+            expect(promoteBody.card.projectTitle).toBe("竞品资料整理");
           } finally {
             yield* Effect.promise(() => dispose());
           }

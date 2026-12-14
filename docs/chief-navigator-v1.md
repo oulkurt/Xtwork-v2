@@ -1,8 +1,8 @@
-# Chief Navigator V1 后端架构（Slices 1–3）
+# Chief Navigator V1 后端架构（Slices 1–6）
 
-本文档记录 `xtwork_v2` 总主管（Chief Navigator）V1 后端前三个核心切片的设计与实现：总主管身份与安全迁移、真实工作线程派单与受控 MCP 工具、以及基于工作目录写锁的并发调度、Pi 真只读模式与可验证停止机制。
+本文档记录 `xtwork_v2` 总主管（Chief Navigator）V1 完整后端 6 个切片的架构设计与实现规范：总主管身份与安全迁移、真实工作线程派单与受控 MCP 工具、基于工作目录写锁的并发调度与 Pi 真只读模式、事件驱动投影与事务型汇报 outbox、双向继续工作与 WorkCard HTTP/SSE 协议，以及无项目工作线程原地保存为项目与完整权限矩阵。
 
-所有新增业务逻辑均落在 `overlay/files/`，上游接入通过单个最小补丁 `overlay/patches/067-chief-navigator-orchestration.patch` 完成，保持 `packages/contracts/src/rpc.ts`、`Orchestrator.ts` 与 `EventSink.ts` 零修改。
+所有新增业务逻辑均落在 `overlay/files/apps/server/src/im/`，上游接入通过最小补丁 `overlay/patches/067-chief-navigator-orchestration.patch` 完成，保持 `packages/contracts/src/rpc.ts`、`Orchestrator.ts` 与 `EventSink.ts` 零修改。
 
 ## 1. Slice 1：总主管身份与安全迁移
 
@@ -12,7 +12,7 @@
 - **老库无损升级**：若库中已有未归档领航员，优先将 `leader-default`（或最早创建的活跃领航员）回填为 `primary_leader_id`（`ON CONFLICT(id) DO NOTHING`，重复迁移不覆盖用户已选总主管），原有领航员、记忆、线程、IM 绑定 epoch 与暂停版本完全保留。
 - **新库不再隐式建人**：移除启动、列表与概览路径中的隐式 `ensureDefaultLeader()` 调用；未创建总主管时，IM 绑定请求以 `PRIMARY_LEADER_REQUIRED` 拒绝，`GET /api/xtwork/im/connections` 保留未绑定连接并显式返回 `PRIMARY_LEADER_REQUIRED` 引导字段；禁止归档当前总主管（`PRIMARY_LEADER_ARCHIVE_FORBIDDEN`）或仍存在活跃工作线程/租约的领航员（`LEADER_HAS_ACTIVE_WORK_TASKS`）。
 
-### 桌面端 HTTP 接口
+### 总主管桌面端 HTTP 接口
 位于 `/api/xtwork/im/*`（均要求本机 `desktop-bootstrap` bearer）：
 
 | 方法与路径 | 行为 |
@@ -29,54 +29,156 @@
 - 服务端模块：`overlay/files/apps/server/src/im/XtworkLeaderTaskQueue.ts`、`overlay/files/apps/server/src/im/XtworkLeaderWorkThreads.ts`
 - `xtwork_leader_tasks` 事务内增量补齐 14 列：`origin_leader_id`、`origin_thread_id`、`origin_run_id`、`origin_request_message_id`、`origin_message_id`、`dispatch_group_id`、`dispatch_hash`、`workspace_mode`、`outcome_kind`、`waiting_reason`、`deliverables_json`、`last_synced_run_id`、`last_projected_seq`、`revision`，以及唯一/查询索引 `ux_leader_work_thread`、`ix_leader_work_origin`、`ix_leader_work_group`。
 - 统一列清单与纯行水合函数 `hydrateRow`；`taskBindingByThread` 缓存仅在事务提交后通过 `registerTaskBindings` 更新。
-- 旧版 `drainLeaderQueue` 与 `reconcileStaleTasks` 限定在 `origin_thread_id IS NULL`，新工作线程不再经过 `semaphoreForLeader`；旧版任务面板 `cancel`/`DELETE` 对新工作线程统一路由至 `checkoutScheduler.stopTask()`，而旧版 `wake`（`WORK_THREAD_WAKE_FORBIDDEN`）、`handoff`（`WORK_THREAD_HANDOFF_FORBIDDEN`）与 `PATCH` 状态覆写（`WORK_THREAD_UPDATE_FORBIDDEN`）对新工作线程一律明确拒绝。
+- 旧版 `drainLeaderQueue` 与 `reconcileStaleTasks` 限定在 `origin_thread_id IS NULL`，新工作线程不再经过 `semaphoreForLeader`。
 
 ### 幂等派单与工作区规则
 - `dispatchGroup` 从认证后的 MCP invocation 提取来源线程、运行和 provider session（`ProviderSessionManager` 在复用本地总主管与工作线程会话的每一回合都会刷新受信任的 MCP `runId` 绑定），强制要求来源为本机当前总主管的专属对话，并由服务端从活跃 run 读取 `originRequestMessageId = run.userMessageId`。
-- 使用 `(origin, clientRequestId)` 确定性派生 `dispatch_group_id`、组内 `task_id`、`thread_id`、`commandId` 与 `messageId`；`dispatch_hash` 基于默认项目展开前的原始归一化输入计算，重放直接返回首次持久化的任务（不因后续更改 `defaultProjectId` 误报 `DISPATCH_HASH_CONFLICT`），同键不同内容拒绝冲突。
-- 批内逐项启动前先执行原子条件认领（跳过已取消项），启动后按 `revision` 与非停止状态条件更新，既不覆写调度器已写入的等待原因，也会在发射期间被取消时立即中止新启动 run；单个 scratch 分配失败仅将该项记为 `blocked + failed` 而不中断批内后续有效项目项。
+- 使用 `(origin, clientRequestId)` 确定性派生 `dispatch_group_id`、组内 `task_id`、`thread_id`、`launchCommandId` 与 `initialMessageId`；`dispatch_hash` 基于默认项目展开前的原始归一化输入计算，重放直接返回首次持久化的任务，同键不同内容返回 `DISPATCH_HASH_CONFLICT`。
+- 批内逐项启动前先执行原子条件认领（跳过已取消项），启动前失败（scratch 不可用或 `ThreadLaunchService.launch` 失败）在单事务内原子结算 `blocked + failed` 并写入 `run_id = "launch/" + launchCommandId` 的 outbox 失败汇报（不伪造真实 T3 runId）；启动后按 `revision` 与非停止状态条件更新，发射期间被取消时立即中止新启动 run。
 - `assigneeLeaderId` 直接写入 `leader_id`，通过 `ThreadLaunchService.launch` 启动真实顶层线程，无额外交接线程。
-- 真实项目校验总主管与执行领航员的 `awarenessScope` 交集，不存在或无权时明确失败，不静默回退无项目；无项目调用 `ensureScratchProject` 与 `folderForThread` 分配独立目录，若返回 `Option.none()` 则立即失败，禁止退回共享 scratch 根目录。
-
-### MCP 工具与权限矩阵
-- 服务端模块：`overlay/files/apps/server/src/im/XtworkImMcp.ts`、上游补丁 `apps/server/src/mcp/McpHttpServer.ts`
-- 新增 `navigator__workspace_list`、`navigator__task_dispatch`、`navigator__task_status`（将 `taskId` 与 `dispatchGroupId` 过滤下推至 SQL），扩展 `navigator__task_update`（支持 `outcomeKind` 与经 `scopedPath` 校验的相对路径 `deliverables`，且工作线程更新严格校验绑定的当前 `runId`，不提前结束原生 run 或释放租约）。
-- 新增与既有 `navigator__*` / `im__*` 工具均从通用 `tool_search` 候选中移除。
-- 在 `McpHttpServer` 可见性层与工具 handler 双重强制执行 fail-closed 权限矩阵：
-  - **本机当前总主管**：允许项目发现、派单、查看自身派单状态；禁止 `navigator__task_update` 与 `navigator__task_handoff`。
-  - **读写工作线程**：仅允许自身 `navigator__task_status` / `navigator__task_update`，禁止递归派单（`delegate_task`、`create_threads`、`t3_thread_launch`、`schedule_task`、`navigator__task_dispatch` 等）。
-  - **只读工作线程（`read_only_work_thread`）**：仅允许自身 `navigator__task_update` 与 `navigator__task_status`，拒绝所有其他 MCP 与记忆工具。
-  - **IM 私聊/群聊/派生保护线程、普通线程、外部 MCP**：严格拒绝本机工作线程派单与状态工具。
+- 真实项目校验总主管与执行领航员的 `awarenessScope` 交集，不存在或无权时明确失败；无项目调用 `ensureScratchProject` 与 `folderForThread` 分配独立目录，若返回 `Option.none()` 则立即失败，禁止退回共享 scratch 根目录。
 
 ## 3. Slice 3：Checkout 写锁调度、Pi 真只读模式与可验证停止
 
 ### 按 Checkout 写锁调度器
 - 服务端模块：`overlay/files/apps/server/src/im/XtworkCheckoutScheduler.ts`、零依赖门控叶子模块 `overlay/files/apps/server/src/im/XtworkCheckoutLeaseGate.ts`
 - 新增租约表 `xtwork_leader_run_leases` 及唯一索引 `ux_leader_slot`（全局 1..3 后台槽位）、`ux_leader_writer`（同一 checkout 仅允许一个在途工作线程写入）、`ix_leader_checkout`。
-- 目录身份由服务端结合 `ProjectionStoreV2`（生产环境 `runtimeLayer.layerProduction` 提供）与 `orchestrator.getThreadShell()` + `ProjectService` 计算：真实 Git 仓库及子目录经 `realpath` 解析到所属 Git worktree 顶层目录（不同 worktree 独立并行，同 checkout 不同子目录与符号链接共享写锁）；普通目录使用 `realpath`；无项目工作线程以独立 scratch 文件夹为身份，彼此并行；目录解析失败时不静默退回 `threadId`，而是保持 `waiting`（`unresolved:` 键与 `waiting_reason = 'preparing'`）并随调度/扫描自动重试。
-- 调度规则：
-  - 全局最多 3 个工作线程并发槽位（`slot` 1..3）；普通用户线程 `task_id IS NULL, slot IS NULL`，不消耗后台槽位且彼此保持原有并行。
-  - 同一 checkout 下，工作线程写入与工作线程写入互斥（`waiting_reason = 'checkout_busy'`），并与活跃用户线程双向互斥；同一 checkout 的只读工作线程可与写入并行；同一领航员在不同 checkout 下可并行执行；按 `ticket ASC` 扫描跳过被阻塞目录，不造成队头阻塞。
-  - 槽位满时标记 `waiting_reason = 'capacity'`，所属领航员暂停时标记 `waiting_reason = 'navigator_paused'`，并在恢复领航员后立即重调。
+- 目录身份由服务端结合 `ProjectionStoreV2`、`orchestrator.getThreadShell()` 与 `ProjectService` 计算：真实 Git 仓库及子目录经 `realpath` 解析到所属 Git worktree 顶层目录（不同 worktree 独立并行，同 checkout 不同子目录与符号链接共享写锁）；普通目录使用 `realpath`；无项目工作线程以独立 scratch 文件夹为身份，彼此并行；目录解析失败保持 `waiting`（`unresolved:` 键与 `waiting_reason = 'preparing'`）并随调度/扫描自动重试。
+- 全局最多 3 个工作线程并发槽位（`slot` 1..3）；普通用户线程 `task_id IS NULL, slot IS NULL`，不消耗后台槽位且彼此保持原有并行；同一 checkout 下工作线程写入与其他工作线程写入及活跃用户线程双向互斥，只读工作线程可与写入并行；按 `ticket ASC` 扫描跳过被阻塞目录，不造成队头阻塞。
 
-### EffectOutbox 领取门槛与启动恢复顺序
-- 上游最小接入：`EffectOutbox.ts`（仅依赖零依赖叶子模块 `XtworkCheckoutLeaseGate.ts`，无 ESM 循环依赖）、`runtimeLayer.ts`、`serverRuntimeStartup.ts`、`server.ts`
-- `EffectOutbox.claimableCandidatePredicate`（`claimNext` 与 `nextClaimableAt` 共用）在协调器启用后要求 `provider-turn.start` 与 `provider-turn.restart` 必须匹配 `xtwork_leader_run_leases.state = 'held'`；`provider-turn.restart` 复用同一 `(thread_id, run_id)` 已持租约；中断、审批与清理类 effect 不受阻。
-- `runtimeLayer.layerProduction` 复用共享 memoized `EffectOutbox.layer` 与 `ProjectionStore.layer` 实例，调度器事务提交后调用 `effectOutbox.notifyAvailable()` 唤醒执行器。
-- 启动顺序严格满足：`layerRoutes`（数据库迁移、缓存与协调器恢复钩子就绪）→ `providerRuntimeRecovery.recover` → `orchestrator.recoverDelegatedTasks` → `beforeEffectWorker`（在 `Deferred.await(routesReady)` 后通过延迟 thunk 执行 `XtworkIm.recoverRegisteredCoordinator()`，先恢复活跃用户线程 `held` 租约、清理陈旧租约、补录待启动 outbox 租约、执行 `schedule()`、启用领取门槛并启动事件监听与低频兜底扫描；恢复失败将直接阻断 `startEffectWorker` 启动）→ `startEffectWorker`。
-
-### 真只读模式（内置 Pi）
-- 上游最小接入：`ProviderTurnStartService.ts`、`packages/provider-pi/src/server/adapter.ts`、`packages/provider-pi/src/server/mcpExtensionSource.ts`，以及桌面启动器 `runtime/pi/launch.mjs`（环境变量白名单显式保留 `XTWORK_READONLY_WORK_THREAD`）
-- 每次启动回合前，`ProviderTurnStartService` 调用 `verifyXtworkWorkThreadTurnStart` 复核领航员状态、`awarenessScope` 与只读 provider 能力：只读模式仅允许内置 Pi（`PI_INSTANCE_ID` + `driver === "pi"`），切换至其他 provider 时在打开 session 前直接拒绝并结算为 `permission_error`。
-- 只读工作线程通过服务端可信 `xtworkProtectedPolicy.policyDigest`（`"xtwork:work-thread:read"`）传入 Pi 适配器，启动时自动剔除用户 `--extension`/`--tools` 覆盖，追加 `--no-extensions --tools read,grep,find,ls,mcp__t3-code__navigator__task_status,mcp__t3-code__navigator__task_update` 与受信任桥 `--extension`，并注入 `XTWORK_READONLY_WORK_THREAD=1`（非只读会话强制剥离该环境变量），使 Pi 1.5.2 同时激活 4 个只读内置工具与 2 个结构化任务汇报工具，并在工具注册表与 MCP 过滤层硬阻断 `bash`、`edit`、`write`、`tool_search` 及所有其他工具。
-- Pi 扩展在只读模式下仅注册并激活上述 2 个任务汇报桥接工具，且 `tool_call` 钩子优先于 `runtimeMode` 执行硬白名单兜底。
+### EffectOutbox 领取门槛与真只读模式
+- `EffectOutbox.claimableCandidatePredicate`（`claimNext` 与 `nextClaimableAt` 共用）在协调器启用后要求 `provider-turn.start` 与 `provider-turn.restart` 必须匹配 `xtwork_leader_run_leases.state = 'held'`；中断、审批与清理类 effect 不受阻。
+- 只读工作线程在 `ProviderTurnStartService` 启动前复核领航员状态、`awarenessScope` 与只读 provider 能力（仅允许内置 Pi）；Pi 适配器与扩展在 `XTWORK_READONLY_WORK_THREAD=1` 下仅激活 `read,grep,find,ls` 与 `navigator__task_status`、`navigator__task_update`，硬阻断所有写入与递归工具。
 
 ### 可验证超时与停止
-- 默认 15 分钟执行超时从 `admitted_at` 开始计时（排队等待时间不计入）。
-- 超时或用户停止（支持 `POST /api/xtwork/im/threads/:id/tasks/:taskId/stop` 及旧版任务面板 `cancel`/`DELETE`）先将租约置为 `stopping`（保留槽位与 checkout 写锁）并将任务标记 `waiting_reason = 'stopping'`，下发 `run.interrupt`。
-- 状态查询遵循严格 fail-closed：当 `getThreadRecords`/SQL 查询失败、目标 run 缺失或任一关联 provider turn 仍处于非终态（`pending`/`running`）时，绝不提前释放租约；仅在正向确认目标 run 已终态且所有关联 provider turn 均已停止后，才将任务结算为 `blocked + failed`（超时）或 `cancelled + stopped`（用户停止）并释放租约、唤醒下一等待者；若宽限期内未确认停止，则携带明确 `runId` 调用 `ThreadManagementService.forceStopThread({ threadId, runId })` 进行定向强停。
+- 默认 15 分钟执行超时从 `admitted_at` 起算（排队不计入）。
+- 超时或用户停止将租约置为 `stopping` 并标记 `waiting_reason = 'stopping'`，发送 `run.interrupt`；宽限期内未确认停止时携带明确 `runId` 调用 `ThreadManagementService.forceStopThread`；仅在正向确认目标 run 与所有关联 provider turn 均已终态后，才在同一 SQLite 事务内原子结算任务状态、写入 `failed`（超时）或 `stopped`（用户停止）汇报 outbox 并释放租约，事务提交后再触发 SSE 推送、唤醒汇报消费者并执行下一轮调度（释放 `stopLock` 后再调 `schedule()`，严格无锁嵌套）。
 
-## 4. 关联文档
+## 4. Slice 4：事件投影、两阶段锚定与事务型汇报 Outbox
+
+### 事务型汇报 Outbox 表
+- 服务端模块：`overlay/files/apps/server/src/im/XtworkLeaderTaskProjection.ts`
+- 在 `sql.withTransaction` 内创建 `xtwork_leader_task_reports`（主键 `(task_id, run_id, report_kind)`，限制 `report_kind IN ('completed','needs_user','failed','stopped')` 与 `json_valid(payload_json)`）及部分索引 `ix_leader_report_due(next_attempt_at, created_at) WHERE delivered_at IS NULL AND superseded_at IS NULL`。
+- `payload_json` 保存单次运行的不可变结果快照：`title`、`assigneeLeaderId`、`assigneeName`、`summary`、`deliverables`、`blockedReason`、`workThreadId`、`projectId`、`projectTitle`、`outcomeKind`、`runId`。
+
+### 两阶段 `origin_message_id` 锚定
+- 派单时写入 `origin_run_id` 与 `origin_request_message_id = run.userMessageId`，`origin_message_id` 初始为 `NULL`；此时 `WorkCard.originMessageId` 回退锚定到 `origin_request_message_id`。
+- 当总主管线程的 `origin_run_id` 在 `turnItems` 中出现可展示的 `assistant_message`（非空 `messageId`；若存在 `final_answer` 或非 `commentary` 回复优先选取）时，在单事务中将该回合派发的整组任务 `origin_message_id` 一次性迁移并递增 `revision`，提交后向 SSE 推送 `upsert`。
+- 若 `origin_run_id` 到达终态仍无 `assistant_message`，将 `origin_message_id` 固定为 `origin_request_message_id`。
+
+### 工作线程状态机与事件投影规则
+订阅 `OrchestratorV2.streamDomainEvents`（覆盖 `run.created`、`run.updated`、`provider-turn.updated`、`runtime-request.updated`、`message.updated`、`turn-item.updated`、`thread.metadata-updated`、`thread.archived`、`thread.deleted`），按 `threadId` 合并突发事件、同线程串行、跨线程并行，并在事件流重连时自动全量补偿扫描。
+
+| 场景 | status | outcomeKind | waitingReason | Outbox 汇报 |
+| --- | --- | --- | --- | --- |
+| 已接受派单 / 重新排队 | `queued` | `null` | `null` | 无 |
+| 等待目录 / 槽位 / 领航员暂停 / 准备 | `in_progress` | `null` | `checkout_busy` / `capacity` / `navigator_paused` / `preparing` | 无 |
+| 正在执行 / 原生 `waiting` 无待用户请求 | `in_progress` | `null` | `null` | 无 |
+| 原生审批请求挂起 | `in_progress` | `needs_user` | `approval` | 原子写入 `needs_user` |
+| 原生用户输入请求挂起 | `in_progress` | `needs_user` | `user_input` | 原子写入 `needs_user` |
+| 挂起审批/输入已解决 | `in_progress` | `null` | `null` | 未投递 `needs_user` 标 `superseded_at` |
+| 终态 `completed` 且显式 `navigator__task_update(needs_user)` | `blocked` | `needs_user` | `user_input` | 原子写入 `needs_user`（不触发 Todo） |
+| 终态 `completed` 正常完成 | `done` | `completed` | `null` | 原子写入 `completed`（仅此状态触发 Todo 联动） |
+| 终态 `failed` 或超时中断 | `blocked` | `failed` | `null` | 原子写入 `failed` |
+| 正在停止（provider turn 未停） | `in_progress` | `null` | `stopping` | 等待确认后再写入 |
+| 用户停止 / 线程归档删除 | `cancelled` | `stopped` | `null` | 原子写入 `stopped` |
+
+核心投影保障：
+- **单调快照序号保护**：读取 `ProjectionStoreV2.getThreadSnapshot(threadId)`，若 `snapshotSequence < last_projected_seq` 则直接忽略过期快照。
+- **活跃优先与多回合扫描**：同时存在执行中与排队中的未来 run 时优先展示执行中 run；新 run 创建后忽略旧 run 的延迟事件；同步/恢复时扫描线程上所有未汇报终态 run，由 `(task_id, run_id, report_kind)` 主键幂等去重。
+- **摘要兜底与项目同步**：正常完成且本回合未通过 `navigator__task_update` 设置 `resultSummary` 时，从本回合最后一条助手消息提取简洁兜底摘要；`thread.metadata-updated` 自动同步 `project_id`（scratch 项目映射为 `null`，保存为项目后更新为真实 `projectId`）。
+
+### 可靠汇报 Outbox 消费者
+- 独立 `reportConsumerLock`（与 `stopLock`、`scheduleLock`、线程投影锁完全解耦），按 `(taskId, runId, reportKind)` 确定性生成 `commandId` 与 `messageId`。
+- 向原始 `originThreadId` 发送原生 `message.dispatch`（`createdBy: "agent"`、`creationSource: "server"`、`dispatchMode: { type: "queue_after_active" }`、`notification: { source: { kind: "system" }, outcome, summary, detail }`）。
+- 收到 accepted 或 replayed 回执后在事务内写 `delivered_at` 并递增 `revision`（推送 `reportState: "delivered"`）；ACK 丢失崩溃重启后以同一 `commandId`/`messageId` 幂等重放，总主管只收到一次。
+- 瞬态失败采用指数退避重试；原生永久拒绝（`OrchestratorCommandRejectedError`、`OrchestratorCommandPreviouslyRejectedError`、`OrchestratorCommandIdConflictError` 等）或原始总主管/原始对话已归档删除时停止无限重试、记录 `last_error` 并在卡片呈现 `reportState: "failed"`，严禁改投其他领航员。
+- 原始总主管处于 `paused` 时保留待发报告（不计失败次数），恢复总主管后立即调用 `wakeReportConsumer()` 补发。
+
+### 启动恢复顺序（Blueprint 5.3）与 Fail-Closed
+`XtworkIm.layer` 初始化 `leaders`、`taskQueue`、`taskProjection`、`checkoutScheduler` 与 `workThreads`；若任一核心组件初始化失败，不吞错，而是注册失败恢复闭包使 `recoverRegisteredCoordinator({ required: true })` 直接 fail-closed 阻断 `startEffectWorker`。正常启动顺序严格执行：
+1. 数据库迁移与缓存初始化完成（`routesReady`）
+2. 原生运行与委托恢复完成（`serverRuntimeStartup`）
+3. `taskProjection.startEventSubscription()` 安装事件订阅 + `taskProjection.reconcileAllBoundThreads()` 扫描全部已绑定工作线程（含 `done`）与待锚定总主管线程
+4. `checkoutScheduler.recoverOnStartup()` 恢复/清理租约、补录待启动 outbox run 并执行 `schedule()`
+5. 启用 `EffectOutbox` 租约领取门槛并唤醒执行器
+6. `taskProjection.startReportConsumer()` 启动汇报 outbox 消费者与后台循环；作用域释放时统一中断全部光纤并清空 SSE 订阅者。
+
+## 5. Slice 5：统一继续工作、`navigator__task_continue` 与 WorkCard HTTP/SSE
+
+### 统一继续工作入口 `continueTask`
+- 位于 `XtworkLeaderWorkThreads.ts`：`continueTask({ taskId, text, clientRequestId, caller }) => { taskId, threadId, runId, delivery: "steered" | "queued" | "started" }`。
+- 严格校验调用者来源（桌面路径校验 `originThreadId`，`primary_navigator` 校验当前总主管专属线程与任务来源一致）、非空文本与 `clientRequestId`、执行领航员未归档、工作线程未归档/未删除且不处于 `stopping`。
+- **审批硬隔离**：当工作线程存在未处理的原生审批 `runtimeRequest`（`command` / `file-read` / `file-change` / `permission` / `mcp-elicitation`）时，以 `WORK_THREAD_APPROVAL_REQUIRED`（HTTP 409）拒绝普通文本继续，禁止普通文本冒充审批。
+- 使用 `(taskId, clientRequestId)` 确定性派生 `commandId` 与 `messageId` 保证重放幂等；允许对 `done`、`blocked`、`cancelled` 任务重新排队（不受旧版 `maxAttempts` 限制），仅重置当次运行结果与交付物字段，保留历史汇报 outbox。
+- 复用原生 `message.dispatch`（`deliveryIntent: "auto"`、`dispatchMode: { type: "queue_after_active" }`）与 `CommandPolicy.resolveMessageDispatchIntent` 语义，精确返回 `steered`、`queued` 或 `started`。
+
+### MCP 工具与完整权限矩阵
+- 服务端模块：`overlay/files/apps/server/src/im/XtworkImMcp.ts`、`McpHttpServer.ts`
+- 新增 `navigator__task_continue`（严格 schema 拒绝未知字段：`taskId`、`text`、`clientRequestId`），与全部 `navigator__*` / `im__*` 工具一样从通用 `tool_search` 候选中排除，并在 `McpHttpServer` 可见性层（`imToolAllowed`）与 handler 层（`runNavigatorTaskTool`）双重 fail-closed 执行权限矩阵：
+
+| 调用者角色 | `workspace_list` | `task_dispatch` | `task_continue` | `task_status` | `task_update` |
+| --- | --- | --- | --- | --- | --- |
+| `primary_navigator`（本机当前总主管） | 授权交集 | 允许 | 仅原始派单 | 仅原始派单 | 禁止 |
+| `work_thread`（读写工作线程） | 禁止 | 禁止 | 禁止 | 仅自身 | 仅自身当前 run |
+| `read_only_work_thread`（只读工作线程） | 禁止 | 禁止 | 禁止 | 仅自身 | 仅自身当前 run |
+| `specialist_navigator`（专项领航员） | 禁止 | 禁止 | 禁止 | 旧版自身范围 | 旧版规则 |
+| `legacy_task_thread`（旧版任务线程） | 禁止 | 禁止 | 禁止 | 仅自身 | 旧版规则 |
+| `ordinary` / `protected`（IM 私聊/群聊/派生保护线程） / `external` | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 |
+
+### WorkCard 协议、HTTP/SSE 路由与旧版路由归属校验
+所有路径以 `/api/xtwork/im` 开头，强制要求 `desktop-bootstrap` bearer 与对应 read/operate scope：
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| `GET /threads/:id/navigator-cards` | 保留 `mentions` 与 `memoryReceipts`，新增 `tasks: WorkCard[]`（19 字段完整协议） |
+| `GET /threads/:id/navigator-cards/events` | SSE 事件流（`snapshot`、`upsert`、`remove`、`heartbeat`）：先注册订阅再读快照，并发增量先缓冲并在快照后按 `revision` 单调去重合并，断线自动退订 |
+| `POST /threads/:id/tasks/:taskId/continue` | 校验 `:id === task.originThreadId`，调用 `continueTask`，返回 `{ task, card, continuation }` |
+| `POST /threads/:id/tasks/:taskId/stop` | 校验 `:id === task.originThreadId`，调用 `checkoutScheduler.stopTask` |
+| `POST /threads/:id/tasks/:taskId/promote` | 校验 `:id === task.originThreadId`，调用 `promoteWorkThread`，返回 `{ projectId, threadId, task, card }` |
+
+旧版 `/leaders/:id/tasks/:taskId/{wake,handoff,update,cancel}` 与 `PATCH`/`DELETE` 全部强制校验 `task.leaderId === leaderId`（跨领航员伪造返回 `403 TASK_FORBIDDEN`）；其中对工作线程调用 `/wake` 统一路由至 `continueTask`（派生确定性 `clientRequestId`），`/cancel` 与 `DELETE` 路由至 `checkoutScheduler.stopTask()`，`/handoff` 与 `PATCH` 明确以 409 拒绝。
+
+## 6. Slice 6：无项目工作线程保存为项目（`promoteWorkThread`）
+
+- 位于 `XtworkLeaderWorkThreads.ts`：`promoteWorkThread({ taskId, originThreadId })` 校验工作线程归属，拒绝仍在 `queued`/`in_progress` 或仍持有 `xtwork_leader_run_leases` 租约的任务（`409 WORK_THREAD_ACTIVE`），并委派至 `ScratchThreadPromotion.promote({ threadId: task.threadId })`。
+- 原地保留 `threadId`、对话历史与独立 scratch 目录文件；重复调用幂等返回同一 `{ projectId, threadId }`。
+- 事务更新 `xtwork_leader_tasks.project_id` 并递增 `revision`，提交后推送 SSE `upsert`（`isNoProject: false`、解析后的 `projectTitle`），并与原生 `thread.metadata-updated` 事件投影完全一致。
+
+## 7. 验证命令
+
+```sh
+export PATH="/Users/mizu/Downloads/02-Projects/xtwork_v2/.build/node-host-26.13.1/bin:$PATH"
+node scripts/prepare.mjs
+cd .build/t3code/apps/server
+pnpm run typecheck
+pnpm exec vp test run \
+  src/im/XtworkLeaderSlice1.test.ts \
+  src/im/XtworkLeaderWorkThreads.test.ts \
+  src/im/XtworkCheckoutScheduler.test.ts \
+  src/im/XtworkLeaderTaskProjection.test.ts \
+  src/im/XtworkImMcp.test.ts \
+  src/im/XtworkImService.test.ts \
+  src/im/XtworkPiReadOnly.test.ts \
+  src/im/XtworkNavigatorTaskQueue.test.ts \
+  src/im/XtworkImSecurity.test.ts \
+  src/im/XtworkPhase3Guardrails.test.ts \
+  src/im/XtworkNavigatorBotUpgrade.test.ts
+pnpm exec vp test run src/im/XtworkLeaderTaskProjection.test.ts
+pnpm exec vp test run src/im/XtworkCheckoutScheduler.test.ts
+pnpm exec vp test run \
+  src/orchestration-v2/EffectWorker.test.ts \
+  src/orchestration-v2/ThreadLaunchService.test.ts \
+  src/mcp/McpHttpServer.test.ts \
+  src/serverRuntimeStartup.test.ts
+cd ../../packages/provider-pi
+pnpm exec vp test run src/server/xtworkReadOnly.test.ts src/server/mcpExtensionSource.test.ts
+cd ../../../..
+node scripts/check-all.mjs
+node scripts/check-repo-invariants.mjs --diff 1dba247
+```
+
+## 8. 关联文档
 
 - 旧版领航员后台任务队列（Phase 2）：[navigator-task-queue.md](./navigator-task-queue.md)
 - 领航员记忆与跨对话提及（Phase 1）：[navigator-memory-and-mentions.md](./navigator-memory-and-mentions.md)
