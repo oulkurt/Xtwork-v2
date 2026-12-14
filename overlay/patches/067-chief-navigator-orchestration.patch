@@ -763,7 +763,8 @@ index 59cc8ed2..cbdb261b 100644
          />
        </ComposerBanner.Dock>
 +      <LeaderReplyQuoteBar environmentId={environmentId} activeThreadId={activeThreadId} />
-       <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} />
+-      <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} />
++      <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} environmentId={environmentId} />
        <div className="relative">
          <ComposerSurface.Main
 diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
@@ -868,6 +869,16 @@ index 01d654ee..acf7729e 100644
      if (
        usageLimitsOffered &&
        usageLimitsKey !== null &&
+@@ -509,7 +561,9 @@ export function useComposerSend(input: ComposerSendInput) {
+     ) {
+       const intercepted = await interceptLeaderComposerSend({
+         prompt: promptAtSend,
+         activeThreadId: activeThread?.id ?? null,
++        environmentId,
++        primaryEnvironmentId,
+         isServerThread,
+         isEn: navigatorLang === "en",
+       });
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 index 4fd567b5..73c36c33 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx

@@ -22,6 +22,7 @@ import { isLeaderApiError, leaderApiRequest, type WorkCard } from "./leaderTypes
 import {
   applyWorkCardSseEvent,
   clearReplyQuote,
+  clearReplyQuoteForRouteExit,
   configureWorkCardsStoreForTests,
   continueWorkTask,
   getActiveReplyQuote,
@@ -39,6 +40,7 @@ import {
   subscribeWorkCardsForMessage,
 } from "./leaderWorkCardsStore";
 import {
+  interceptLeaderComposerSend,
   interceptWorkCardReplyQuoteSend,
   resetWorkCardReplyAttemptsForTests,
 } from "./useLeaderComposerIntercept";
@@ -1214,5 +1216,126 @@ describe("leaderWorkCardsStore", () => {
       revision: 4,
     });
     expect(getWorkThreadMeta("thr-snap-1")).toBeNull();
+  });
+
+  it("distinguishes route-exit quote cleanup from explicit user cancel or quote replacement", async () => {
+    vi.stubGlobal("window", {
+      desktopBridge: { xtwork: true },
+      dispatchEvent: () => true,
+    });
+    const resolvers: Array<(res: Response) => void> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolvers.push(resolve);
+          }),
+      ),
+    );
+    const okRes = () =>
+      new Response(
+        JSON.stringify({
+          continuation: {
+            taskId: "task-a",
+            threadId: "thr-wa",
+            runId: "run-1",
+            delivery: "started",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-origin",
+      taskId: "task-a",
+      threadId: "thr-wa",
+      title: "任务 A",
+      assigneeName: "研发",
+    });
+    const pRouteExit = interceptWorkCardReplyQuoteSend({
+      prompt: "继续",
+      activeThreadId: "thr-origin",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    await vi.waitFor(() => {
+      expect(resolvers).toHaveLength(1);
+    });
+    clearReplyQuoteForRouteExit("env-local", "thr-origin");
+    expect(getActiveReplyQuote("env-local", "thr-origin")).toBeNull();
+    resolvers[0]!(okRes());
+    expect(await pRouteExit).toEqual({ handled: true, clearComposer: true });
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-origin",
+      taskId: "task-a",
+      threadId: "thr-wa",
+      title: "任务 A",
+      assigneeName: "研发",
+    });
+    const pUserCancelThenExit = interceptWorkCardReplyQuoteSend({
+      prompt: "继续",
+      activeThreadId: "thr-origin",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    await vi.waitFor(() => {
+      expect(resolvers).toHaveLength(2);
+    });
+    clearReplyQuote("env-local", "thr-origin");
+    clearReplyQuoteForRouteExit("env-local", "thr-origin");
+    resolvers[1]!(okRes());
+    expect(await pUserCancelThenExit).toEqual({ handled: true, clearComposer: false });
+
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-origin",
+      taskId: "task-a",
+      threadId: "thr-wa",
+      title: "任务 A",
+      assigneeName: "研发",
+    });
+    const pSwitchThenExit = interceptWorkCardReplyQuoteSend({
+      prompt: "继续",
+      activeThreadId: "thr-origin",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    await vi.waitFor(() => {
+      expect(resolvers).toHaveLength(3);
+    });
+    setReplyQuote({
+      environmentId: "env-local",
+      originThreadId: "thr-origin",
+      taskId: "task-b",
+      threadId: "thr-wb",
+      title: "任务 B",
+      assigneeName: "设计",
+    });
+    clearReplyQuoteForRouteExit("env-local", "thr-origin");
+    resolvers[2]!(okRes());
+    expect(await pSwitchThenExit).toEqual({ handled: true, clearComposer: false });
+
+    const remoteRemember = await interceptLeaderComposerSend({
+      prompt: "记住：不要改远端",
+      activeThreadId: "xtwork-leader-leader-default-1",
+      environmentId: "env-remote",
+      primaryEnvironmentId: "env-local",
+      isServerThread: true,
+      isEn: false,
+    });
+    expect(remoteRemember).toEqual({ handled: false });
   });
 });

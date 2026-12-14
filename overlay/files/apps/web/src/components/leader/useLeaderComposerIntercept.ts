@@ -15,6 +15,7 @@ import {
 } from "./leaderTypes";
 import {
   clearReplyQuote,
+  consumeRouteClearedReplyQuote,
   continueWorkTask,
   createClientRequestId,
   getActiveReplyQuote,
@@ -132,13 +133,20 @@ export async function interceptWorkCardReplyQuoteSend(input: {
       captured.originThreadId,
       matchExpected,
     );
+    const clearedOnRouteExit = clearedSameQuote
+      ? false
+      : consumeRouteClearedReplyQuote(
+          captured.environmentId,
+          captured.originThreadId,
+          matchExpected,
+        );
     toastManager.add({
       type: "success",
       title: input.isEn
         ? `Sent to "${captured.title}"`
         : `已回复工作线程「${captured.title}」`,
     });
-    return { handled: true, clearComposer: clearedSameQuote };
+    return { handled: true, clearComposer: clearedSameQuote || clearedOnRouteExit };
   } catch (cause) {
     if (isLeaderApiError(cause) && cause.code === "WORK_THREAD_APPROVAL_REQUIRED") {
       const description = input.isEn
@@ -175,11 +183,22 @@ export async function interceptWorkCardReplyQuoteSend(input: {
 export async function interceptLeaderComposerSend(input: {
   readonly prompt: string;
   readonly activeThreadId: string | null;
+  readonly environmentId?: string | null;
+  readonly primaryEnvironmentId?: string | null;
   readonly isServerThread: boolean;
   readonly isEn: boolean;
 }): Promise<LeaderComposerInterceptResult> {
   if (typeof window === "undefined" || !window.desktopBridge) {
     return { handled: false };
+  }
+  if (input.environmentId !== undefined) {
+    const resolvedPrimaryEnvironmentId =
+      input.primaryEnvironmentId !== undefined
+        ? input.primaryEnvironmentId
+        : readPrimaryEnvironmentId();
+    if (!isPrimaryDesktopEnvironment(input.environmentId, resolvedPrimaryEnvironmentId)) {
+      return { handled: false };
+    }
   }
   const { leaders, leaderByPinnedThreadId } = readLeaderDirectorySnapshot();
   const activeLeader = input.activeThreadId

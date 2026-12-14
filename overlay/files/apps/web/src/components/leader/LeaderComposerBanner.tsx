@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { AlertTriangleIcon, Loader2Icon, LockIcon, PauseCircleIcon, PlayIcon, SendIcon } from "lucide-react";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import {
   ensureLeaderDirectoryLoaded,
+  isPrimaryDesktopEnvironment,
   readLeaderDirectorySnapshot,
   setLeaderDirectorySnapshot,
   useLeaderDirectory,
@@ -17,24 +19,33 @@ import { NavigatorBotAvatar } from "./NavigatorBotAvatar";
 export interface LeaderComposerBannerProps {
   readonly prompt: string;
   readonly activeThreadId: string | null;
+  readonly environmentId?: string | null;
   readonly onResumeNavigator?: (leaderId: string) => void | Promise<void>;
 }
 
 export function LeaderComposerBanner({
   prompt,
   activeThreadId,
+  environmentId,
   onResumeNavigator,
 }: LeaderComposerBannerProps) {
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const blockedRemote =
+    environmentId !== undefined &&
+    !isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
   const { leaders, leaderByPinnedThreadId, loaded } = useLeaderDirectory();
   const lang = useNavigatorLang();
   const isEn = lang === "en";
   const [resumingId, setResumingId] = useState<string | null>(null);
 
   useEffect(() => {
+    if (blockedRemote) return;
     if (!loaded && (prompt.trimStart().startsWith("@") || Boolean(activeThreadId))) {
       ensureLeaderDirectoryLoaded();
     }
-  }, [loaded, prompt, activeThreadId]);
+  }, [blockedRemote, loaded, prompt, activeThreadId]);
+
+  if (blockedRemote) return null;
 
   const handleResumePaused = async (leaderId: string, leaderName: string) => {
     if (resumingId === leaderId) return;

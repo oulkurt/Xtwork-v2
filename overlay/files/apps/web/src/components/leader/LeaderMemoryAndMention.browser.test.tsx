@@ -23,6 +23,14 @@ vi.mock("../../environments/primary/desktopAuth", () => ({
   readDesktopPrimaryBearerToken: async () => "test-bearer",
 }));
 
+vi.mock("../../state/environments", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/environments")>();
+  return {
+    ...actual,
+    usePrimaryEnvironmentId: () => "local" as EnvironmentId,
+  };
+});
+
 vi.mock("../../state/entities", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../state/entities")>();
   return {

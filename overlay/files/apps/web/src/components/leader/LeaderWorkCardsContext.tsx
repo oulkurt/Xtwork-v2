@@ -6,7 +6,7 @@ import {
   ensureLeaderDirectoryLoaded,
   isPrimaryDesktopEnvironment,
 } from "./leaderDirectoryStore";
-import { clearReplyQuote, retainWorkCardsStream } from "./leaderWorkCardsStore";
+import { clearReplyQuoteForRouteExit, retainWorkCardsStream } from "./leaderWorkCardsStore";
 
 export interface LeaderWorkCardsContextValue {
   readonly environmentId: EnvironmentId;
@@ -48,7 +48,7 @@ export function LeaderWorkCardsProvider({
     });
     return () => {
       release();
-      clearReplyQuote(environmentId, threadId);
+      clearReplyQuoteForRouteExit(environmentId, threadId);
     };
   }, [active, environmentId, primaryEnvironmentId, threadId]);
 

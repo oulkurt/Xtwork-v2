@@ -31,10 +31,12 @@ import { TooltipProvider } from "../ui/tooltip";
 import { buildThreadActionMenuItems, type ThreadActionMenuId } from "../threadActionMenu.logic";
 import { useComposerSend } from "../chat/useComposerSend";
 import { ChiefNavigatorOnboardingGate } from "./ChiefNavigatorOnboardingGate";
+import { LeaderComposerBanner } from "./LeaderComposerBanner";
 import { LeaderInlineWorkCards } from "./LeaderInlineWorkCards";
 import { LeaderReplyQuoteBar } from "./LeaderReplyQuoteBar";
 import { LeaderSidebarSlot } from "./LeaderSidebarSlot";
 import { LeaderSupervisoryBar } from "./LeaderSupervisoryBar";
+import { LeaderThreadCards } from "./LeaderThreadCards";
 import { LeaderWorkCardsProvider } from "./LeaderWorkCardsContext";
 import {
   LeaderDispatchedCollapseToggle,
@@ -63,6 +65,7 @@ import {
   setReplyQuote,
 } from "./leaderWorkCardsStore";
 import {
+  interceptLeaderComposerSend,
   interceptWorkCardReplyQuoteSend,
   resetWorkCardReplyAttemptsForTests,
 } from "./useLeaderComposerIntercept";
@@ -1174,7 +1177,30 @@ it("scopes mid-flight reply-quote draft clearing to the origin thread without cl
     });
     vi.stubGlobal(
       "fetch",
-      vi.fn(() => {
+      vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/navigator-cards/events")) {
+          return Promise.resolve(
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(
+                    new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify({ tasks: [] })}\n\n`),
+                  );
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            ),
+          );
+        }
+        if (url.endsWith("/leaders") || url.endsWith("/tasks")) {
+          return Promise.resolve(jsonResponse({ leaders: [], tasks: [] }));
+        }
+        if (url.endsWith("/leaders/primary")) {
+          return Promise.resolve(
+            jsonResponse({ primaryLeaderId: "leader-chief", leader: null, onboardingRequired: false }),
+          );
+        }
         fetchCalled();
         return new Promise<Response>((resolve) => {
           resolveContinue = resolve;
@@ -1197,8 +1223,11 @@ it("scopes mid-flight reply-quote draft clearing to the origin thread without cl
     const currentRouteThreadKeyRef = { current: keyA as string | null };
     const resetCursorSpy = vi.fn();
     let triggerSend!: () => Promise<void>;
+    let switchProviderToB!: () => void;
 
     function MidSendSwitchHarness() {
+      const [providerThreadId, setProviderThreadId] = useState<string>(threadAId);
+      switchProviderToB = () => setProviderThreadId(threadBId);
       const composerImagesRef = useRef([]);
       const composerFilesRef = useRef([]);
       const composerTerminalContextsRef = useRef([]);
@@ -1316,7 +1345,11 @@ it("scopes mid-flight reply-quote draft clearing to the origin thread without cl
       });
 
       triggerSend = () => onSend();
-      return <div data-testid={`mid-send-${scenario.label}`}>READY</div>;
+      return (
+        <LeaderWorkCardsProvider environmentId={envId} threadId={providerThreadId} enabled>
+          <div data-testid={`mid-send-${scenario.label}`}>READY</div>
+        </LeaderWorkCardsProvider>
+      );
     }
 
     await using _screen = await render(
@@ -1328,8 +1361,12 @@ it("scopes mid-flight reply-quote draft clearing to the origin thread without cl
 
     const sendPromise = triggerSend();
     await fetchStarted;
-    currentRouteThreadKeyRef.current = keyB;
-    promptRef.current = scenario.promptB;
+    await act(() => {
+      currentRouteThreadKeyRef.current = keyB;
+      promptRef.current = scenario.promptB;
+      switchProviderToB();
+    });
+    expect(getActiveReplyQuote(envId, threadAId)).toBeNull();
 
     resolveContinue(
       jsonResponse({
@@ -2334,6 +2371,12 @@ it("blocks LeaderSupervisoryBar on remote environments even when pinnedThreadId 
         renderHeader={(header) => <header data-testid="remote-sup-header">{header}</header>}
         fallbackHeader={<span data-testid="remote-sup-fallback">Remote Thread Header</span>}
       />
+      <LeaderThreadCards threadId={collidingPinnedThreadId} environmentId={remoteEnv} />
+      <LeaderComposerBanner
+        prompt="记住：远端不应写入本机记忆"
+        activeThreadId={collidingPinnedThreadId}
+        environmentId={remoteEnv}
+      />
     </ToastProvider>,
     { router: "/" },
   );
@@ -2342,11 +2385,22 @@ it("blocks LeaderSupervisoryBar on remote environments even when pinnedThreadId 
   window.dispatchEvent(
     new CustomEvent("xtwork:open-navigator-config", { detail: { leaderId: "leader-default" } }),
   );
+  const remoteIntercept = await interceptLeaderComposerSend({
+    prompt: "记住：远端不应写入本机记忆",
+    activeThreadId: collidingPinnedThreadId,
+    environmentId: remoteEnv,
+    primaryEnvironmentId: localEnv,
+    isServerThread: true,
+    isEn: false,
+  });
   await new Promise((resolve) => setTimeout(resolve, 40));
 
+  expect(remoteIntercept).toEqual({ handled: false });
   expect(fetchSpy).toHaveBeenCalledTimes(0);
   expect(page.getByTestId("leader-supervisory-bar").query()).toBeNull();
   expect(page.getByTestId("leader-config-panel").query()).toBeNull();
+  expect(page.getByTestId("leader-thread-cards").query()).toBeNull();
+  expect(page.getByTestId("leader-remember-banner").query()).toBeNull();
 });
 
 it("replays POST /leaders/primary and PATCH on sidebar retry after partial 503 even when background poll populates leaders", async () => {

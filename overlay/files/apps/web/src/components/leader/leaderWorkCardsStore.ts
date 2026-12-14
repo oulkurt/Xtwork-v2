@@ -102,6 +102,10 @@ interface ThreadStoreEntry {
 const entriesByKey = new Map<string, ThreadStoreEntry>();
 const replyQuoteByKey = new Map<string, ActiveReplyQuote>();
 const replyQuoteErrorByKey = new Map<string, string>();
+const routeClearedReplyQuoteByKey = new Map<
+  string,
+  { readonly quoteInstanceId: number; readonly taskId: string }
+>();
 const replyQuoteListenersByKey = new Map<string, Set<() => void>>();
 let nextReplyQuoteInstanceId = 1;
 
@@ -835,6 +839,7 @@ export function emitFocusComposerEvent(originThreadId?: string, environmentId?: 
 
 export function setReplyQuote(quote: SetReplyQuoteInput): ActiveReplyQuote {
   const key = makeStoreKey(quote.environmentId, quote.originThreadId);
+  routeClearedReplyQuoteByKey.delete(key);
   const prev = replyQuoteByKey.get(key);
   const hadError = replyQuoteErrorByKey.has(key);
   replyQuoteErrorByKey.delete(key);
@@ -882,6 +887,7 @@ export function clearReplyQuote(
   if (expected && !replyQuoteMatchesExpected(replyQuoteByKey.get(key), expected)) {
     return false;
   }
+  routeClearedReplyQuoteByKey.delete(key);
   const hadQuote = replyQuoteByKey.delete(key);
   const hadError = replyQuoteErrorByKey.delete(key);
   if (hadQuote || hadError) {
@@ -889,6 +895,45 @@ export function clearReplyQuote(
     return true;
   }
   return false;
+}
+
+export function clearReplyQuoteForRouteExit(
+  environmentId: string,
+  originThreadId: string,
+): boolean {
+  const key = makeStoreKey(environmentId, originThreadId);
+  const current = replyQuoteByKey.get(key);
+  if (current) {
+    routeClearedReplyQuoteByKey.set(key, {
+      quoteInstanceId: current.quoteInstanceId,
+      taskId: current.taskId,
+    });
+  }
+  const hadQuote = replyQuoteByKey.delete(key);
+  const hadError = replyQuoteErrorByKey.delete(key);
+  if (hadQuote || hadError) {
+    notifyReplyQuoteListeners(key);
+    return true;
+  }
+  return false;
+}
+
+export function consumeRouteClearedReplyQuote(
+  environmentId: string,
+  originThreadId: string,
+  expected: ReplyQuoteMatchExpected,
+): boolean {
+  const key = makeStoreKey(environmentId, originThreadId);
+  const cleared = routeClearedReplyQuoteByKey.get(key);
+  if (!cleared) return false;
+  if (expected.quoteInstanceId !== undefined && cleared.quoteInstanceId !== expected.quoteInstanceId) {
+    return false;
+  }
+  if (expected.taskId !== undefined && cleared.taskId !== expected.taskId) {
+    return false;
+  }
+  routeClearedReplyQuoteByKey.delete(key);
+  return true;
 }
 
 export function setReplyQuoteError(
@@ -1112,6 +1157,7 @@ export function resetWorkCardsStoreForTests(): void {
   ]);
   replyQuoteByKey.clear();
   replyQuoteErrorByKey.clear();
+  routeClearedReplyQuoteByKey.clear();
   nextReplyQuoteInstanceId = 1;
   for (const key of keys) {
     notifyReplyQuoteListeners(key);

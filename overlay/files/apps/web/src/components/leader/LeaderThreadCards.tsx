@@ -12,8 +12,10 @@ import {
   RotateCwIcon,
   SparklesIcon,
 } from "lucide-react";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
+import { isPrimaryDesktopEnvironment } from "./leaderDirectoryStore";
 import {
   emitOpenNavigatorConfig,
   leaderRequest,
@@ -31,7 +33,8 @@ export interface LeaderThreadCardsProps {
 }
 
 export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: LeaderThreadCardsProps) {
-  const desktop = typeof window !== "undefined" && Boolean(window.desktopBridge);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
   const lang = useNavigatorLang();
   const isEn = lang === "en";
   const navigate = useNavigate();
@@ -78,9 +81,11 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
   );
 
   useEffect(() => {
+    setMentions([]);
+    setMemoryReceipts([]);
     setShowAll(false);
     setLoadError("");
-    if (!desktop || !threadId) return;
+    if (!isPrimaryDesktop || !threadId) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -115,14 +120,14 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
       controller.abort();
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [desktop, threadId, runLoad]);
+  }, [isPrimaryDesktop, threadId, runLoad]);
 
   useEffect(() => {
     if (!hasActiveMention) return;
     setCollapsed(false);
   }, [hasActiveMention]);
 
-  if (!desktop || (mentions.length === 0 && memoryReceipts.length === 0 && !loadError)) return null;
+  if (!isPrimaryDesktop || (mentions.length === 0 && memoryReceipts.length === 0 && !loadError)) return null;
 
   const openTargetThread = (targetThreadId: string) => {
     if (onOpenThread) {
