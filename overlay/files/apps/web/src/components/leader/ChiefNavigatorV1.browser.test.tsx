@@ -59,6 +59,7 @@ import {
 } from "./leaderTypes";
 import {
   applyWorkCardSseEvent,
+  clearReplyQuote,
   getActiveReplyQuote,
   getReplyQuoteError,
   resetWorkCardsStoreForTests,
@@ -69,6 +70,7 @@ import {
   interceptWorkCardReplyQuoteSend,
   resetWorkCardReplyAttemptsForTests,
 } from "./useLeaderComposerIntercept";
+import { useLeaderMentions } from "./useLeaderMentions";
 
 const testEnvState = vi.hoisted(() => {
   const defaultProjects: Project[] = [
@@ -2669,4 +2671,277 @@ it("keeps Promote to Navigator hidden for >100th xtwork-work- thread and keeps 4
   ).toBe(false);
 
   __setClientSettingsForTests(previousSettings);
+});
+
+it("renders Spatial Tile states, collapses >3 cards with attention summary, survives break-ui at 320px/720px and rapid SSE transitions, and blocks remote @ mentions", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const localEnv = EnvironmentId.make("local");
+  const remoteEnv = EnvironmentId.make("remote-ssh");
+  const originThreadId = "xtwork-leader-spatial-tile-1";
+  testEnvState.primaryEnvironmentId = localEnv;
+
+  const batchCards: WorkCard[] = [
+    makeCard({
+      taskId: "st-run",
+      threadId: "xtwork-work-st-run",
+      originMessageId: "msg-batch",
+      title: "重构多租户 OAuth2.1 PKCE 登录页与错误态交互（兼容旧版移动端 WebView）",
+      assigneeName: "Jo",
+      projectId: "proj-web",
+      projectTitle: "enterprise-multi-region-identity-gateway-v2-production",
+      status: "in_progress",
+      resultSummary:
+        "正在核对回调地址 https://enterprise-multi-region-identity-gateway.example.com/oauth2/pkce/callback?state=very-long-opaque-token-1234567890",
+      revision: 1,
+    }),
+    makeCard({
+      taskId: "st-approval",
+      threadId: "xtwork-work-st-approval",
+      originMessageId: "msg-batch",
+      title: "数据库迁移脚本审批",
+      assigneeName: "阿哲",
+      projectId: "proj-web",
+      projectTitle: "官网项目",
+      status: "in_progress",
+      waitingReason: "approval",
+      blockedReason: "准备执行 ALTER TABLE 迁移，请在工作线程中确认审批。",
+      revision: 1,
+    }),
+    makeCard({
+      taskId: "st-done",
+      threadId: "xtwork-work-st-done",
+      originMessageId: "msg-batch",
+      title: "整理发版说明草稿",
+      assigneeName: "阿木",
+      projectId: null,
+      projectTitle: "",
+      isNoProject: true,
+      status: "done",
+      outcomeKind: "completed",
+      resultSummary: "已归档 18 张历史日志分表并释放 4.2 GB 空间",
+      reportState: "delivered",
+      deliverables: [
+        {
+          title: "",
+          path: "apps/server/src/orchestration-v2/auth/oauth2-pkce-callback-validator-v12.test.ts",
+        },
+      ],
+      revision: 1,
+    }),
+    makeCard({
+      taskId: "st-fail",
+      threadId: "xtwork-work-st-fail",
+      originMessageId: "msg-batch",
+      title: "支付回调幂等测试",
+      assigneeName: "阿哲",
+      projectId: "proj-web",
+      projectTitle: "官网项目",
+      status: "blocked",
+      outcomeKind: "failed",
+      blockedReason: "沙箱 Webhook 验签超时，需重新触发测试",
+      revision: 1,
+    }),
+    makeCard({
+      taskId: "st-needs",
+      threadId: "xtwork-work-st-needs",
+      originMessageId: "msg-batch",
+      title: "OAuth 回调回退策略确认",
+      assigneeName: "小美",
+      projectId: "proj-web",
+      projectTitle: "官网项目",
+      status: "blocked",
+      outcomeKind: "needs_user",
+      blockedReason: "回调丢失 state 时，直接回退登录页还是提示重新授权？",
+      revision: 1,
+    }),
+  ];
+
+  const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/navigator-cards/events")) {
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify({ tasks: batchCards })}\n\n`),
+            );
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    }
+    return jsonResponse({ leaders: [], tasks: [] });
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+
+  function SpatialHarness({ widthPx }: { readonly widthPx: number }) {
+    return (
+      <div style={{ width: `${widthPx}px` }} data-testid="spatial-width-box">
+        <LeaderWorkCardsProvider environmentId={localEnv} threadId={originThreadId} enabled>
+          <LeaderInlineWorkCards messageId="msg-batch" />
+          <LeaderReplyQuoteBar environmentId={localEnv} activeThreadId={originThreadId} />
+        </LeaderWorkCardsProvider>
+      </div>
+    );
+  }
+
+  for (const widthPx of [720, 320] as const) {
+    await using screen = await render(<SpatialHarness widthPx={widthPx} />, { router: "/" });
+
+    await expect.element(page.getByTestId("leader-work-card-st-run")).toBeVisible();
+    await expect.element(page.getByTestId("leader-work-card-st-approval")).toBeVisible();
+    await expect.element(page.getByTestId("leader-work-card-st-done")).toBeVisible();
+
+    const approvalOpen = page.getByTestId("work-card-open-st-approval");
+    await expect.element(approvalOpen).toHaveTextContent("前往审批");
+    await expect.element(page.getByTestId("work-card-decision-st-approval")).toBeVisible();
+
+    const doneCardEl = page.getByTestId("leader-work-card-st-done").element();
+    expect(doneCardEl.getAttribute("data-done-compact")).toBe("true");
+    const doneDeliverables = page.getByTestId("work-card-deliverables-st-done").element();
+    expect(doneDeliverables.textContent ?? "").toContain("…");
+    expect(doneDeliverables.textContent ?? "").toContain(".test.ts");
+
+    const toggle = page.getByTestId("leader-work-cards-batch-toggle-msg-batch");
+    await expect.element(toggle).toBeVisible();
+    expect(toggle.element().getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.element().textContent ?? "").toContain("展开其余 2 项派发任务");
+    expect(toggle.element().textContent ?? "").toContain("2 项需处理");
+
+    await toggle.click();
+    expect(toggle.element().getAttribute("aria-expanded")).toBe("true");
+    await expect.element(page.getByTestId("work-card-decision-st-needs")).toBeVisible();
+
+    for (const cardId of ["st-run", "st-approval", "st-done", "st-fail", "st-needs"]) {
+      const cardEl = page.getByTestId(`leader-work-card-${cardId}`).element() as HTMLElement;
+      expect(cardEl.scrollWidth).toBeLessThanOrEqual(cardEl.clientWidth + 1);
+      const medallion = cardEl.querySelector(".xtwork-spatial-medallion") as HTMLElement | null;
+      expect(medallion).not.toBeNull();
+      const mRect = medallion!.getBoundingClientRect();
+      expect(Math.round(mRect.width)).toBe(26);
+      expect(Math.round(mRect.height)).toBe(26);
+      const cardRect = cardEl.getBoundingClientRect();
+      const buttons = Array.from(cardEl.querySelectorAll("button"));
+      for (const btn of buttons) {
+        const bRect = btn.getBoundingClientRect();
+        if (bRect.width === 0) continue;
+        expect(bRect.right).toBeLessThanOrEqual(cardRect.right + 1);
+      }
+    }
+
+    await toggle.click();
+    expect(toggle.element().getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByTestId("leader-inline-work-cards-msg-batch").element().getAttribute("data-variant")).toBe(
+      "spatial-tile",
+    );
+
+    if (widthPx === 720) {
+      await act(() => {
+        setReplyQuote({
+          environmentId: localEnv,
+          originThreadId,
+          taskId: "st-needs",
+          threadId: "xtwork-work-st-needs",
+          title: "OAuth 回调回退策略确认",
+          assigneeName: "小美",
+        });
+      });
+      expect(toggle.element().getAttribute("aria-expanded")).toBe("true");
+      await toggle.click();
+      expect(toggle.element().getAttribute("aria-expanded")).toBe("false");
+      await act(() => {
+        clearReplyQuote(localEnv, originThreadId);
+      });
+    }
+  }
+
+  await using _interruptScreen = await render(<SpatialHarness widthPx={640} />, { router: "/" });
+  await act(() => {
+    applyWorkCardSseEvent(localEnv, originThreadId, {
+      type: "upsert",
+      task: makeCard({
+        taskId: "st-run",
+        threadId: "xtwork-work-st-run",
+        originMessageId: "msg-batch",
+        status: "blocked",
+        outcomeKind: "needs_user",
+        blockedReason: "快速切换状态 1",
+        revision: 2,
+      }),
+    });
+    applyWorkCardSseEvent(localEnv, originThreadId, {
+      type: "upsert",
+      task: makeCard({
+        taskId: "st-run",
+        threadId: "xtwork-work-st-run",
+        originMessageId: "msg-batch",
+        status: "done",
+        outcomeKind: "completed",
+        resultSummary: "快速切换完成",
+        revision: 3,
+      }),
+    });
+    applyWorkCardSseEvent(localEnv, originThreadId, {
+      type: "upsert",
+      task: makeCard({
+        taskId: "st-run",
+        threadId: "xtwork-work-st-run",
+        originMessageId: "msg-batch",
+        status: "in_progress",
+        outcomeKind: null,
+        resultSummary: "重新返工进行中",
+        revision: 4,
+      }),
+    });
+  });
+
+  const runEl = page.getByTestId("leader-work-card-st-run").element();
+  expect(runEl.getAttribute("data-tone")).toBe("active");
+  expect(runEl.getAttribute("data-done-compact")).toBe("false");
+  expect(runEl.querySelectorAll('[data-testid="work-card-summary-st-run"]')).toHaveLength(1);
+  expect(page.getByTestId("work-card-summary-st-run").element().textContent).toBe("重新返工进行中");
+
+  resetLeaderDirectorySnapshotForTests();
+  const remoteMentionFetchSpy = vi.fn(async () => jsonResponse({ leaders: [] }));
+  vi.stubGlobal("fetch", remoteMentionFetchSpy);
+
+  let unloadedRemoteCount = -1;
+  let unloadedMissingEnvCount = -1;
+  function RemoteMentionUnloadedHarness() {
+    const remoteItems = useLeaderMentions("", "thr-other", true, remoteEnv);
+    const missingEnvItems = useLeaderMentions("", "thr-other", true);
+    unloadedRemoteCount = remoteItems.length;
+    unloadedMissingEnvCount = missingEnvItems.length;
+    return <div data-testid="remote-mention-unloaded">OK</div>;
+  }
+
+  await using _unloadedMentionScreen = await render(<RemoteMentionUnloadedHarness />, { router: "/" });
+  await expect.element(page.getByTestId("remote-mention-unloaded")).toBeVisible();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(unloadedRemoteCount).toBe(0);
+  expect(unloadedMissingEnvCount).toBe(0);
+  expect(remoteMentionFetchSpy).toHaveBeenCalledTimes(0);
+
+  setLeaderDirectorySnapshot([
+    makeLeaderListItem("leader-default", "小瞳", "xtwork-leader-default-1"),
+  ]);
+
+  let remoteMentionCount = -1;
+  let localMentionCount = -1;
+  function RemoteMentionHarness() {
+    const remoteItems = useLeaderMentions("", "thr-other", true, remoteEnv);
+    const localItems = useLeaderMentions("", "thr-other", true, localEnv);
+    remoteMentionCount = remoteItems.length;
+    localMentionCount = localItems.length;
+    return <div data-testid="remote-mention-harness">OK</div>;
+  }
+
+  await using _mentionScreen = await render(<RemoteMentionHarness />, { router: "/" });
+  await expect.element(page.getByTestId("remote-mention-harness")).toBeVisible();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(remoteMentionCount).toBe(0);
+  expect(localMentionCount).toBe(1);
+  expect(remoteMentionFetchSpy).toHaveBeenCalledTimes(0);
 });

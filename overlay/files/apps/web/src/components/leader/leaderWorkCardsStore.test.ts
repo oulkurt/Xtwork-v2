@@ -40,6 +40,10 @@ import {
   subscribeWorkCardsForMessage,
 } from "./leaderWorkCardsStore";
 import {
+  formatDeliverableLabel,
+  resolveWorkCardStatusPresentation,
+} from "./LeaderInlineWorkCards";
+import {
   interceptLeaderComposerSend,
   interceptWorkCardReplyQuoteSend,
   resetWorkCardReplyAttemptsForTests,
@@ -1337,5 +1341,39 @@ describe("leaderWorkCardsStore", () => {
       isEn: false,
     });
     expect(remoteRemember).toEqual({ handled: false });
+  });
+
+  it("formats long deliverable paths with middle truncation and maps all work-card status states", () => {
+    expect(formatDeliverableLabel("竞品分析报告", "/tmp/report.md")).toBe("竞品分析报告");
+    const longPath = "apps/server/src/orchestration-v2/auth/oauth2-pkce-callback-validator-v12.test.ts";
+    const formattedPath = formatDeliverableLabel("", longPath);
+    expect(formattedPath.length).toBeLessThanOrEqual(40);
+    expect(formattedPath).toContain("…");
+    expect(formattedPath.endsWith(".test.ts")).toBe(true);
+
+    expect(
+      resolveWorkCardStatusPresentation(
+        { status: "in_progress", outcomeKind: null, waitingReason: "approval" },
+        "zh",
+      ),
+    ).toEqual({ label: "等待审批", tone: "attention" });
+    expect(
+      resolveWorkCardStatusPresentation(
+        { status: "blocked", outcomeKind: "needs_user", waitingReason: null },
+        "en",
+      ),
+    ).toEqual({ label: "Needs you", tone: "attention" });
+    expect(
+      resolveWorkCardStatusPresentation(
+        { status: "done", outcomeKind: "completed", waitingReason: null },
+        "zh",
+      ),
+    ).toEqual({ label: "已完成", tone: "done" });
+    expect(
+      resolveWorkCardStatusPresentation(
+        { status: "cancelled", outcomeKind: "stopped", waitingReason: null },
+        "zh",
+      ),
+    ).toEqual({ label: "已停止", tone: "stopped" });
   });
 });

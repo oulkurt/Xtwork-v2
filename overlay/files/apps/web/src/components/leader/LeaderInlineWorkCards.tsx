@@ -5,6 +5,8 @@ import {
   AlertCircleIcon,
   ArrowUpRightIcon,
   CheckCircle2Icon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   ClockIcon,
   EyeIcon,
   FileTextIcon,
@@ -16,6 +18,7 @@ import {
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
+import "./leaderSpatialTile.css";
 import { isPrimaryDesktopEnvironment } from "./leaderDirectoryStore";
 import { useLeaderWorkCardsContext } from "./LeaderWorkCardsContext";
 import {
@@ -31,6 +34,8 @@ import {
   useActiveReplyQuote,
   useMessageWorkCards,
 } from "./leaderWorkCardsStore";
+
+export const MAX_INLINE_SPATIAL_CARDS = 3;
 
 export interface WorkCardStatusPresentation {
   readonly label: string;
@@ -92,21 +97,38 @@ function resolveReportStateLabel(
   return null;
 }
 
-function statusBadgeClass(tone: WorkCardStatusPresentation["tone"]): string {
-  switch (tone) {
-    case "active":
-      return "bg-primary/12 text-primary";
-    case "waiting":
-      return "bg-muted text-muted-foreground";
-    case "attention":
-      return "bg-amber-500/14 text-amber-700 dark:text-amber-300";
-    case "done":
-      return "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300";
-    case "failed":
-      return "bg-destructive/12 text-destructive";
-    case "stopped":
-      return "bg-muted text-muted-foreground";
+export function formatDeliverableLabel(title: string, path: string): string {
+  const raw = title.trim() || path.trim();
+  if (raw.length <= 36) return raw;
+  const slashIdx = raw.lastIndexOf("/");
+  if (slashIdx > 0 && raw.length - slashIdx <= 28) {
+    const tail = raw.slice(slashIdx + 1);
+    const headLen = Math.max(6, 34 - tail.length - 2);
+    return `${raw.slice(0, headLen)}…/${tail}`;
   }
+  return `${raw.slice(0, 18)}…${raw.slice(-14)}`;
+}
+
+function StatusGlyph({
+  tone,
+  sizeClass,
+}: {
+  readonly tone: WorkCardStatusPresentation["tone"];
+  readonly sizeClass: string;
+}) {
+  if (tone === "active") {
+    return <Loader2Icon aria-hidden="true" className={`${sizeClass} xtwork-spatial-spin`} />;
+  }
+  if (tone === "waiting") {
+    return <ClockIcon aria-hidden="true" className={sizeClass} />;
+  }
+  if (tone === "done") {
+    return <CheckCircle2Icon aria-hidden="true" className={sizeClass} />;
+  }
+  if (tone === "stopped") {
+    return <SquareIcon aria-hidden="true" className={sizeClass} />;
+  }
+  return <AlertCircleIcon aria-hidden="true" className={sizeClass} />;
 }
 
 interface InlineWorkCardItemProps {
@@ -136,17 +158,33 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
 
   const statusMeta = resolveWorkCardStatusPresentation(card, lang);
   const reportLabel = resolveReportStateLabel(card.reportState, lang);
+  const isDone = statusMeta.tone === "done";
+  const isAttention = statusMeta.tone === "attention";
+  const isApprovalWaiting = card.waitingReason === "approval";
+  const isFailedOrStopped = statusMeta.tone === "failed" || statusMeta.tone === "stopped";
+  const isActiveOrWaiting = statusMeta.tone === "active" || statusMeta.tone === "waiting";
   const canStop =
     (card.status === "in_progress" || card.status === "queued") &&
     card.waitingReason !== "stopping";
   const canPromote =
     card.isNoProject && card.status !== "in_progress" && card.status !== "queued";
+  const assigneeLabel = card.assigneeName.trim() || (isEn ? "Chief Navigator" : "总主管");
   const projectLabel = card.isNoProject
     ? isEn
       ? "No project"
       : "无项目"
-    : card.projectTitle || (isEn ? "Project" : "项目");
-  const primaryText = card.blockedReason ?? card.resultSummary;
+    : card.projectTitle?.trim() || (isEn ? "Project" : "项目");
+  const primaryText = (card.blockedReason ?? card.resultSummary ?? "").trim();
+  const attentionText =
+    primaryText ||
+    (isApprovalWaiting
+      ? isEn
+        ? "This work thread is waiting for a native approval. Open it to approve or deny."
+        : "该工作线程正在等待原生审批，请打开工作线程完成确认。"
+      : isEn
+        ? "Waiting for your decision before continuing."
+        : "等待你确认下一步方向后再继续执行。");
+  const hasDoneExtraRow = isDone && (card.deliverables.length > 0 || Boolean(actionError));
 
   const handleReply = () => {
     if (!isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId)) return;
@@ -157,7 +195,7 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
       taskId: card.taskId,
       threadId: card.threadId,
       title: card.title,
-      assigneeName: card.assigneeName || (isEn ? "Navigator" : "领航员"),
+      assigneeName: assigneeLabel,
     });
     onFocusComposer?.();
   };
@@ -211,181 +249,348 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
   return (
     <article
       data-testid={`leader-work-card-${card.taskId}`}
+      data-variant="spatial-tile"
+      data-tone={statusMeta.tone}
+      data-done-compact={isDone ? "true" : "false"}
+      data-quoted={isQuoted ? "true" : "false"}
       data-status={card.status}
       data-waiting-reason={card.waitingReason ?? ""}
       data-outcome-kind={card.outcomeKind ?? ""}
       data-workspace-mode={card.workspaceMode}
       data-report-state={card.reportState ?? ""}
-      className={`rounded-xl border px-3.5 py-2.5 text-xs transition-colors motion-reduce:transition-none ${
-        isQuoted
-          ? "border-primary/50 bg-primary/[0.04]"
-          : "border-border/80 bg-card/75 hover:border-border"
-      }`}
+      className="xtwork-spatial-card text-xs"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <h4
-              data-testid={`work-card-title-${card.taskId}`}
-              className="min-w-0 truncate text-[13px] font-medium text-foreground"
-            >
-              {card.title}
-            </h4>
-            {card.workspaceMode === "read" ? (
-              <span
-                data-testid={`work-card-readonly-${card.taskId}`}
-                className="inline-flex shrink-0 items-center gap-1 rounded border border-border/80 bg-muted/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+      <div className="xtwork-spatial-head">
+        <div className="xtwork-spatial-head-left">
+          <span className="xtwork-spatial-medallion" aria-hidden="true">
+            <StatusGlyph tone={statusMeta.tone} sizeClass="size-3.5" />
+          </span>
+
+          <div className="xtwork-spatial-identity">
+            <div className="xtwork-spatial-title-row">
+              <h4
+                data-testid={`work-card-title-${card.taskId}`}
+                title={card.title}
+                className="xtwork-spatial-title"
               >
-                <EyeIcon aria-hidden="true" className="size-2.5" />
-                {isEn ? "Read-only" : "只读"}
-              </span>
-            ) : null}
-          </div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground">
-            <span data-testid={`work-card-assignee-${card.taskId}`} className="truncate">
-              {card.assigneeName || (isEn ? "Chief Navigator" : "总主管")}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span data-testid={`work-card-project-${card.taskId}`} className="truncate">
-              {projectLabel}
-            </span>
-            {reportLabel ? (
-              <>
-                <span aria-hidden="true">·</span>
+                {card.title}
+              </h4>
+              {isDone ? (
                 <span
-                  data-testid={`work-card-report-state-${card.taskId}`}
-                  className={
-                    card.reportState === "failed"
-                      ? "font-medium text-destructive"
-                      : "text-muted-foreground"
-                  }
+                  data-testid={`work-card-status-${card.taskId}`}
+                  data-tone={statusMeta.tone}
+                  className="xtwork-spatial-pill"
                 >
-                  {reportLabel}
+                  <span>{statusMeta.label}</span>
                 </span>
-              </>
-            ) : null}
+              ) : null}
+              {card.workspaceMode === "read" ? (
+                <span
+                  data-testid={`work-card-readonly-${card.taskId}`}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border/80 bg-background/75 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                >
+                  <EyeIcon aria-hidden="true" className="size-2.5 shrink-0" />
+                  {isEn ? "Read-only" : "只读"}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="xtwork-spatial-meta">
+              <span
+                data-testid={`work-card-assignee-${card.taskId}`}
+                title={assigneeLabel}
+                className="xtwork-spatial-assignee"
+              >
+                {assigneeLabel}
+              </span>
+              <span aria-hidden="true" className="shrink-0">
+                ·
+              </span>
+              <span
+                data-testid={`work-card-project-${card.taskId}`}
+                title={projectLabel}
+                className="xtwork-spatial-project"
+              >
+                {projectLabel}
+              </span>
+              {reportLabel ? (
+                <>
+                  <span aria-hidden="true" className="shrink-0">
+                    ·
+                  </span>
+                  <span
+                    data-testid={`work-card-report-state-${card.taskId}`}
+                    className={
+                      card.reportState === "failed"
+                        ? "shrink-0 whitespace-nowrap font-medium text-destructive"
+                        : "shrink-0 whitespace-nowrap"
+                    }
+                  >
+                    {reportLabel}
+                  </span>
+                </>
+              ) : null}
+              {isDone && primaryText ? (
+                <>
+                  <span aria-hidden="true" className="shrink-0 xtwork-spatial-done-dot">
+                    ·
+                  </span>
+                  <span
+                    data-testid={`work-card-summary-${card.taskId}`}
+                    title={primaryText}
+                    className="xtwork-spatial-done-summary"
+                  >
+                    {primaryText}
+                  </span>
+                </>
+              ) : null}
+            </div>
           </div>
         </div>
 
-        <span
-          data-testid={`work-card-status-${card.taskId}`}
-          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass(
-            statusMeta.tone,
-          )}`}
-        >
-          {statusMeta.tone === "active" ? (
-            <Loader2Icon aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" />
-          ) : statusMeta.tone === "waiting" ? (
-            <ClockIcon aria-hidden="true" className="size-3" />
-          ) : statusMeta.tone === "done" ? (
-            <CheckCircle2Icon aria-hidden="true" className="size-3" />
-          ) : statusMeta.tone === "attention" || statusMeta.tone === "failed" ? (
-            <AlertCircleIcon aria-hidden="true" className="size-3" />
+        <div className="xtwork-spatial-head-right">
+          {!isDone ? (
+            <span
+              data-testid={`work-card-status-${card.taskId}`}
+              data-tone={statusMeta.tone}
+              className="xtwork-spatial-pill"
+            >
+              <StatusGlyph tone={statusMeta.tone} sizeClass="size-2.5 shrink-0" />
+              <span>{statusMeta.label}</span>
+            </span>
           ) : null}
-          <span>{statusMeta.label}</span>
-        </span>
+
+          {isDone ? (
+            <>
+              {canPromote ? (
+                <button
+                  type="button"
+                  data-testid={`work-card-promote-${card.taskId}`}
+                  disabled={busyAction !== null}
+                  onClick={() => void handlePromote()}
+                  className="xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {busyAction === "promote" ? (
+                    <Loader2Icon aria-hidden="true" className="size-3 shrink-0 xtwork-spatial-spin" />
+                  ) : (
+                    <FolderPlusIcon aria-hidden="true" className="size-3 shrink-0" />
+                  )}
+                  <span>{isEn ? "Save as project" : "保存为项目"}</span>
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                data-testid={`work-card-reply-${card.taskId}`}
+                aria-pressed={isQuoted}
+                onClick={handleReply}
+                className={`xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  isQuoted ? "xtwork-spatial-btn-quoted" : ""
+                }`}
+              >
+                <ReplyIcon aria-hidden="true" className="size-3 shrink-0" />
+                <span>{isEn ? "Reply" : "回复"}</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`work-card-open-${card.taskId}`}
+                onClick={() => onOpenThread(card.threadId)}
+                className="xtwork-spatial-btn xtwork-spatial-btn-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span>{isEn ? "Open" : "打开"}</span>
+                <ArrowUpRightIcon aria-hidden="true" className="size-3 shrink-0" />
+              </button>
+            </>
+          ) : null}
+        </div>
       </div>
 
-      {primaryText ? (
-        <p
-          data-testid={`work-card-summary-${card.taskId}`}
-          className={`xtwork-cjk-prose mt-2 line-clamp-3 whitespace-pre-wrap break-words text-xs leading-relaxed ${
-            card.blockedReason ? "text-amber-800 dark:text-amber-200" : "text-foreground/85"
-          }`}
-        >
-          {primaryText}
-        </p>
-      ) : null}
-
-      {card.deliverables.length > 0 ? (
-        <ul
-          data-testid={`work-card-deliverables-${card.taskId}`}
-          className="mt-2 flex flex-wrap gap-1.5"
-        >
-          {card.deliverables.map((item) => (
-            <li
-              key={`${item.path}:${item.title}`}
-              title={item.path}
-              className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] text-foreground/85"
+      {hasDoneExtraRow ? (
+        <div className="mt-1.5">
+          {card.deliverables.length > 0 ? (
+            <ul
+              data-testid={`work-card-deliverables-${card.taskId}`}
+              className="xtwork-spatial-deliverables"
             >
-              <FileTextIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-              <span className="truncate">{item.title || item.path}</span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-
-      {actionError ? (
-        <p
-          data-testid={`work-card-error-${card.taskId}`}
-          role="alert"
-          className="mt-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive"
-        >
-          {actionError}
-        </p>
-      ) : null}
-
-      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-border/50 pt-2">
-        <div className="flex flex-wrap items-center gap-1">
-          <button
-            type="button"
-            data-testid={`work-card-reply-${card.taskId}`}
-            aria-pressed={isQuoted}
-            onClick={handleReply}
-            className={`xtwork-press inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none ${
-              isQuoted
-                ? "bg-primary/14 text-primary"
-                : "text-foreground/85 hover:bg-accent hover:text-foreground"
-            }`}
-          >
-            <ReplyIcon aria-hidden="true" className="size-3" />
-            <span>{isEn ? "Reply" : "回复"}</span>
-          </button>
-
-          {canStop ? (
-            <button
-              type="button"
-              data-testid={`work-card-stop-${card.taskId}`}
-              disabled={busyAction !== null}
-              onClick={() => void handleStop()}
-              className="xtwork-press inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 motion-reduce:transition-none"
-            >
-              {busyAction === "stop" ? (
-                <Loader2Icon aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" />
-              ) : (
-                <SquareIcon aria-hidden="true" className="size-2.5 fill-current" />
-              )}
-              <span>{isEn ? "Stop" : "停止"}</span>
-            </button>
+              {card.deliverables.map((item) => (
+                <li
+                  key={`${item.path}:${item.title}`}
+                  title={item.path}
+                  className="xtwork-spatial-deliverable"
+                >
+                  <FileTextIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+                  <span className="truncate">{formatDeliverableLabel(item.title, item.path)}</span>
+                </li>
+              ))}
+            </ul>
           ) : null}
 
-          {canPromote ? (
-            <button
-              type="button"
-              data-testid={`work-card-promote-${card.taskId}`}
-              disabled={busyAction !== null}
-              onClick={() => void handlePromote()}
-              className="xtwork-press inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 motion-reduce:transition-none"
+          {actionError ? (
+            <p
+              data-testid={`work-card-error-${card.taskId}`}
+              role="alert"
+              className="mt-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive [overflow-wrap:anywhere]"
             >
-              {busyAction === "promote" ? (
-                <Loader2Icon aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" />
-              ) : (
-                <FolderPlusIcon aria-hidden="true" className="size-3" />
-              )}
-              <span>{isEn ? "Save as project" : "保存为项目"}</span>
-            </button>
+              {actionError}
+            </p>
           ) : null}
         </div>
+      ) : null}
 
-        <button
-          type="button"
-          data-testid={`work-card-open-${card.taskId}`}
-          onClick={() => onOpenThread(card.threadId)}
-          className="xtwork-press inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-        >
-          <span>{isEn ? "Open" : "打开"}</span>
-          <ArrowUpRightIcon aria-hidden="true" className="size-3" />
-        </button>
+      <div
+        className="xtwork-spatial-collapse"
+        data-open={isDone ? "false" : "true"}
+        inert={isDone}
+      >
+        <div className="xtwork-spatial-collapse-inner">
+          {!isDone ? (
+            <>
+              {isAttention ? (
+                <div
+                  data-testid={`work-card-decision-${card.taskId}`}
+                  className="xtwork-spatial-decision"
+                >
+                  <p
+                    data-testid={`work-card-summary-${card.taskId}`}
+                    title={attentionText}
+                    className="xtwork-cjk-prose xtwork-spatial-decision-text"
+                  >
+                    {attentionText}
+                  </p>
+                </div>
+              ) : isFailedOrStopped && primaryText ? (
+                <p
+                  data-testid={`work-card-summary-${card.taskId}`}
+                  data-tone={statusMeta.tone}
+                  title={primaryText}
+                  className="xtwork-cjk-prose xtwork-spatial-callout"
+                >
+                  {primaryText}
+                </p>
+              ) : isActiveOrWaiting && primaryText ? (
+                <p
+                  data-testid={`work-card-summary-${card.taskId}`}
+                  title={primaryText}
+                  className="xtwork-cjk-prose xtwork-spatial-progress"
+                >
+                  {primaryText}
+                </p>
+              ) : null}
+
+              {card.deliverables.length > 0 ? (
+                <ul
+                  data-testid={`work-card-deliverables-${card.taskId}`}
+                  className="xtwork-spatial-deliverables"
+                >
+                  {card.deliverables.map((item) => (
+                    <li
+                      key={`${item.path}:${item.title}`}
+                      title={item.path}
+                      className="xtwork-spatial-deliverable"
+                    >
+                      <FileTextIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+                      <span className="truncate">{formatDeliverableLabel(item.title, item.path)}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+
+              {actionError ? (
+                <p
+                  data-testid={`work-card-error-${card.taskId}`}
+                  role="alert"
+                  className="mt-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive [overflow-wrap:anywhere]"
+                >
+                  {actionError}
+                </p>
+              ) : null}
+
+              <div className="xtwork-spatial-footer">
+                <div className="xtwork-spatial-footer-left">
+                  {card.isNoProject ? (
+                    <span className="xtwork-spatial-no-project">
+                      {isEn ? "No project" : "未归属项目"}
+                    </span>
+                  ) : null}
+
+                  {canPromote ? (
+                    <button
+                      type="button"
+                      data-testid={`work-card-promote-${card.taskId}`}
+                      disabled={busyAction !== null}
+                      onClick={() => void handlePromote()}
+                      className="xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {busyAction === "promote" ? (
+                        <Loader2Icon aria-hidden="true" className="size-3 shrink-0 xtwork-spatial-spin" />
+                      ) : (
+                        <FolderPlusIcon aria-hidden="true" className="size-3 shrink-0" />
+                      )}
+                      <span>{isEn ? "Save as project" : "保存为项目"}</span>
+                    </button>
+                  ) : null}
+
+                  {canStop ? (
+                    <button
+                      type="button"
+                      data-testid={`work-card-stop-${card.taskId}`}
+                      disabled={busyAction !== null}
+                      onClick={() => void handleStop()}
+                      className="xtwork-spatial-btn xtwork-spatial-btn-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {busyAction === "stop" ? (
+                        <Loader2Icon aria-hidden="true" className="size-3 shrink-0 xtwork-spatial-spin" />
+                      ) : (
+                        <SquareIcon aria-hidden="true" className="size-2.5 shrink-0 fill-current" />
+                      )}
+                      <span>{isEn ? "Stop" : "停止"}</span>
+                    </button>
+                  ) : null}
+                </div>
+
+                <div className="xtwork-spatial-footer-actions">
+                  <button
+                    type="button"
+                    data-testid={`work-card-open-${card.taskId}`}
+                    onClick={() => onOpenThread(card.threadId)}
+                    className={`xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      isApprovalWaiting ? "xtwork-spatial-btn-attention" : ""
+                    }`}
+                  >
+                    <span>
+                      {isApprovalWaiting
+                        ? isEn
+                          ? "Review approval"
+                          : "前往审批"
+                        : isEn
+                          ? "Open"
+                          : "打开"}
+                    </span>
+                    <ArrowUpRightIcon aria-hidden="true" className="size-3 shrink-0" />
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={`work-card-reply-${card.taskId}`}
+                    aria-pressed={isQuoted}
+                    onClick={handleReply}
+                    className={`xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      isQuoted
+                        ? "xtwork-spatial-btn-quoted"
+                        : isAttention && !isApprovalWaiting
+                          ? "xtwork-spatial-btn-attention"
+                          : "xtwork-spatial-btn-primary"
+                    }`}
+                  >
+                    <ReplyIcon aria-hidden="true" className="size-3 shrink-0" />
+                    <span>{isEn ? "Reply" : "回复"}</span>
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : null}
+        </div>
       </div>
     </article>
   );
@@ -410,6 +615,10 @@ export const LeaderInlineWorkCards = memo(function LeaderInlineWorkCards({
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const navigate = useNavigate();
   const lang = useNavigatorLang();
+  const isEn = lang === "en";
+  const [batchExpanded, setBatchExpanded] = useState(false);
+  const [autoExpandedQuoteTaskId, setAutoExpandedQuoteTaskId] = useState<string | null>(null);
+
   const environmentId = environmentIdProp ?? ctx?.environmentId ?? null;
   const originThreadId = originThreadIdProp ?? ctx?.originThreadId ?? null;
   const isPrimaryDesktop =
@@ -425,6 +634,21 @@ export const LeaderInlineWorkCards = memo(function LeaderInlineWorkCards({
     isPrimaryDesktop ? environmentId : null,
     isPrimaryDesktop && cards.length > 0 ? originThreadId : null,
   );
+
+  const hasOverflow = cards.length > MAX_INLINE_SPATIAL_CARDS;
+  const primaryCards = hasOverflow ? cards.slice(0, MAX_INLINE_SPATIAL_CARDS) : cards;
+  const overflowCards = hasOverflow ? cards.slice(MAX_INLINE_SPATIAL_CARDS) : [];
+  const quotedOverflowTaskId =
+    activeQuote && overflowCards.some((card) => card.taskId === activeQuote.taskId)
+      ? activeQuote.taskId
+      : null;
+
+  if (quotedOverflowTaskId !== autoExpandedQuoteTaskId) {
+    setAutoExpandedQuoteTaskId(quotedOverflowTaskId);
+    if (quotedOverflowTaskId !== null) {
+      setBatchExpanded(true);
+    }
+  }
 
   if (!isPrimaryDesktop || !environmentId || !originThreadId || cards.length === 0) {
     return null;
@@ -444,25 +668,96 @@ export const LeaderInlineWorkCards = memo(function LeaderInlineWorkCards({
   };
 
   const handleFocusComposer = onFocusComposerProp ?? ctx?.focusComposer;
+  const overflowOpen = batchExpanded;
+  const overflowAttentionCount = overflowCards.filter((card) => {
+    const tone = resolveWorkCardStatusPresentation(card, lang).tone;
+    return tone === "attention" || tone === "failed";
+  }).length;
+
+  const renderCard = (card: WorkCard) => (
+    <InlineWorkCardItem
+      key={card.taskId}
+      card={card}
+      environmentId={environmentId}
+      primaryEnvironmentId={primaryEnvironmentId}
+      originThreadId={originThreadId}
+      isQuoted={activeQuote?.taskId === card.taskId}
+      lang={lang}
+      onOpenThread={handleOpenThread}
+      {...(handleFocusComposer ? { onFocusComposer: handleFocusComposer } : {})}
+    />
+  );
 
   return (
     <div
       data-testid={`leader-inline-work-cards-${messageId}`}
-      className="mt-2.5 flex flex-col gap-2"
+      data-variant="spatial-tile"
+      className="xtwork-spatial-anchor"
     >
-      {cards.map((card) => (
-        <InlineWorkCardItem
-          key={card.taskId}
-          card={card}
-          environmentId={environmentId}
-          primaryEnvironmentId={primaryEnvironmentId}
-          originThreadId={originThreadId}
-          isQuoted={activeQuote?.taskId === card.taskId}
-          lang={lang}
-          onOpenThread={handleOpenThread}
-          {...(handleFocusComposer ? { onFocusComposer: handleFocusComposer } : {})}
-        />
-      ))}
+      {primaryCards.map(renderCard)}
+
+      {hasOverflow ? (
+        <>
+          <div
+            className="xtwork-spatial-collapse"
+            data-open={overflowOpen ? "true" : "false"}
+            inert={!overflowOpen}
+          >
+            <div className="xtwork-spatial-collapse-inner">
+              <div className="xtwork-spatial-batch-rest">
+                {overflowCards.map(renderCard)}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            data-testid={`leader-work-cards-batch-toggle-${messageId}`}
+            aria-expanded={overflowOpen}
+            onClick={() => setBatchExpanded((prev) => !prev)}
+            className="xtwork-spatial-stack-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="min-w-0 truncate">
+              {overflowOpen ? (
+                isEn ? (
+                  <>
+                    Collapse <span className="xtwork-tabular">{overflowCards.length}</span> more{" "}
+                    {overflowCards.length === 1 ? "task" : "tasks"}
+                  </>
+                ) : (
+                  <>
+                    收起其余 <span className="xtwork-tabular">{overflowCards.length}</span> 项任务
+                  </>
+                )
+              ) : isEn ? (
+                <>
+                  Show <span className="xtwork-tabular">{overflowCards.length}</span> more dispatched{" "}
+                  {overflowCards.length === 1 ? "task" : "tasks"}
+                  {overflowAttentionCount > 0 ? (
+                    <span className="ml-1.5 font-semibold text-amber-700 dark:text-amber-300">
+                      · <span className="xtwork-tabular">{overflowAttentionCount}</span> need attention
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  展开其余 <span className="xtwork-tabular">{overflowCards.length}</span> 项派发任务
+                  {overflowAttentionCount > 0 ? (
+                    <span className="ml-1.5 font-semibold text-amber-700 dark:text-amber-300">
+                      · <span className="xtwork-tabular">{overflowAttentionCount}</span> 项需处理
+                    </span>
+                  ) : null}
+                </>
+              )}
+            </span>
+            {overflowOpen ? (
+              <ChevronDownIcon aria-hidden="true" className="size-3.5 shrink-0" />
+            ) : (
+              <ChevronRightIcon aria-hidden="true" className="size-3.5 shrink-0" />
+            )}
+          </button>
+        </>
+      ) : null}
     </div>
   );
 });

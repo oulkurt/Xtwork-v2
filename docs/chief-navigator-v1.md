@@ -152,7 +152,7 @@
 
 ### 7.1 WorkCard SSE Store 与目录状态
 - `leaderTypes.ts`：扩展 `LeaderProfile.defaultProjectId`、`NavigatorThreadCardsResponse.tasks`，新增 `WorkCard`、`WorkCardSseEvent`、`PrimaryLeaderResponse`、`CreatePrimaryLeaderResponse`、`ContinueWorkTaskResponse`、`PromoteWorkThreadResponse`、`StopWorkTaskResponse`、`DispatchedWorkThreadSummary` 及保留 `status`/`code` 的 `leaderApiRequest`；HTTP 200 响应严格校验正文读取与 JSON 解析（不再静默吞掉流中止或截断正文，仅 204/205 或显式空响应放行）。
-- `leaderDirectoryStore.ts`：追踪 `primaryLeaderId`、`onboardingRequired`、`workTasksLoaded` 与 `workTaskByThreadId`（提供 `isPrimaryDesktopEnvironment`、`canPromoteThreadToNavigator`、`fetchPrimaryLeaderState`、`setPrimaryLeaderState`、`fetchDispatchedWorkThreads`、`upsertWorkThreadMeta`、`removeWorkThreadMeta`、`getWorkThreadMeta`、`isDispatchedWorkThread`、`useDispatchedWorkThreadMeta`）；按 `taskId` 维护最高 `revision` 与移除墓碑 `removedRevisionByTaskId`，避免延迟轮询复活已被 SSE `remove` 移除的侧栏工作线程徽标。
+- `leaderDirectoryStore.ts`：追踪 `primaryLeaderId`、`onboardingRequired`、`workTasksLoaded` 与 `workTaskByThreadId`（提供 `WORK_THREAD_ID_PREFIX = "xtwork-work-"`、`isPrimaryDesktopEnvironment`、`canPromoteThreadToNavigator`、`fetchPrimaryLeaderState`、`setPrimaryLeaderState`、`fetchDispatchedWorkThreads`、`upsertWorkThreadMeta`、`removeWorkThreadMeta`、`getWorkThreadMeta`、`isDispatchedWorkThread`、`useDispatchedWorkThreadMeta`）；仅显式 SSE `remove` 写入 `removedRevisionByTaskId` 墓碑（空快照替换不再污染同版本恢复），并结合 `xtwork-work-` 前缀识别超出 100 条窗口的历史派发工作线程。
 - `leaderWorkCardsStore.ts`：
   - 严格按 `(environmentId, originThreadId)` 隔离连接、卡片与引用回复状态，并通过 `isPrimaryDesktopEnvironment` 门控仅在桌面端本机主环境打开 SSE 与调用本机 HTTP 接口（远端环境零本地 SSE/变更调用与零卡片叠加）。
   - 使用单调 `generation` 代际令牌与 `AbortController` 同步取消在途 `fetch` 和重连退避 `sleep`，在退避期间释放并立即重订阅时严格保持单连接、零连接泄漏。
@@ -174,26 +174,41 @@
   - 单项目下超过 3 条派发工作线程时按实际隐藏条数（`totalDispatched - visibleDispatched`）折叠，在平铺模式与文件夹模式下将同一份折叠后可见列表同时用于渲染与 Shift 范围选择/批量删除（并自动清理被折叠线程的幽灵选中），且仅在 `hiddenCount > 0` 或折叠后确实可隐藏线程时显示切换按钮（绝不出现 `+0 更多派发对话`）。
   - 侧栏右键菜单与对话顶部菜单（`useThreadActionMenu.ts`）统一通过 `canPromoteThreadToNavigator` 门控：工作线程目录尚未加载完成前（`!workTasksLoaded`）、已识别派发工作线程或非本机主环境线程均隐藏“转为领航员”。
 
-### 7.3 内联工作卡片与引用回复拦截规则
-- `LeaderWorkCardsContext.tsx`（挂载于 `ChatView.tsx`）：仅在桌面端本机主环境的领航员/总主管服务端对话激活 SSE 订阅，并在切换对话或卸载时自动释放流与清空当前 `(environmentId, originThreadId)` 引用回复。
-- `LeaderInlineWorkCards.tsx`（挂载于 `MessagesTimeline.tsx` 已测量的消息行内部，而非 `assistant-meta`）：
+### 7.3 内联工作卡片（Spatial Tile）、引用回复与远端隔离
+- `LeaderWorkCardsContext.tsx`（挂载于 `ChatView.tsx`）：仅在桌面端本机主环境的领航员/总主管服务端对话激活 SSE 订阅，并在切换对话或卸载时通过 `clearReplyQuoteForRouteExit` 释放流并标记自动路由清理（与用户主动 `×`/Esc 取消及切换新引用严格区分）。
+- `LeaderInlineWorkCards.tsx` + `leaderSpatialTile.css`（采用选定的 **Spatial Tile** 视觉体系，挂载于 `MessagesTimeline.tsx` 已测量的消息行内部）：
   - 普通消息无卡片或非本机主环境时返回 `null`（零布局偏移），卡片严格以 `card.taskId` 为 React key。
-  - 完整呈现状态/等待原因（`进行中`、`等待同目录写入`、`等待并发名额`、`领航员已暂停`、`准备中`、`等待审批`、`需要你`、`正在停止`、`已完成`、`已停止`、`执行失败`）、执行领航员、项目/无项目标签、只读标识、摘要/阻塞原因、交付物与汇报状态。
-  - 接入全部真实动作：`打开`、`回复`（设置引用条并聚焦输入框）、`停止`（活跃/等待态）与 `保存为项目`（非运行中无项目工作线程）。
-- `LeaderReplyQuoteBar.tsx`（挂载于 `ChatComposer.tsx` 输入框上方）与 `useLeaderComposerIntercept.ts`（接入 `useComposerSend.ts` 常规斜杠/提及解析之前）：
-  - 展示 `↩ 回复「任务标题」 · 执行者`、快捷打开、关闭按钮 `×` 及内联错误提示；`Escape` 仅在引用条激活时清除引用，不影响正常 Esc 行为；切换对话自动清除引用。
+  - 基于 `color-mix` 适配小瞳全部明/暗主题色板，按状态映射淡语义底色与边框（`active`、`waiting`、`attention`、`done`、`failed`、`stopped`），左侧采用固定 `26×26` 顶部对齐状态徽章（零 `width`/`height`/`padding` 布局动画）。
+  - 完整呈现状态/等待原因（`进行中`、`等待同目录写入`、`等待并发名额`、`领航员已暂停`、`准备中`、`等待审批`、`需要你`、`正在停止`、`已完成`、`已停止`、`执行失败`）、执行领航员、项目/无项目标签、只读标识、摘要/阻塞原因、中段截断交付物路径（`formatDeliverableLabel`）与汇报状态。
+  - 「需要你 / 等待审批」以 `180ms cubic-bezier(0.23, 1, 0.32, 1)` 可中断 `grid-template-rows` 展开独立决策盒（原生审批态突出「前往审批」）；「已完成」自动收拢为紧凑摘要行并对隐藏正文区加 `inert` 阻断键盘焦点穿透；单条消息超过 3 张卡片时折叠其余卡片，并在折叠按钮上用等宽数字提示未展开区内的「需处理」数量。
+  - 通过 `@container (max-width: 460px)` 适配极窄列（320px 零横向溢出、零按钮裁切、零孤立分隔符），所有悬停态门控在 `@media (hover: hover) and (pointer: fine)` 内，并在 `@media (prefers-reduced-motion: reduce)` 下移除位移与旋转动画。
+  - 接入全部真实动作：`打开` / `前往审批`、`回复`（设置引用条并聚焦输入框）、`停止`（活跃/等待态）与 `保存为项目`（非运行中无项目工作线程）。
+- `LeaderReplyQuoteBar.tsx`（挂载于 `ChatComposer.tsx` 输入框上方）与 `useLeaderComposerIntercept.ts`（接入 `useComposerSend.ts`）：
+  - 展示 `↩ 回复「任务标题」 · 执行者`、快捷打开、关闭按钮 `×` 及内联错误提示；采用 `@starting-style` 可中断入场过渡；`Escape` 仅在引用条激活时清除引用。
   - V1 引用回复仅在本机主环境且不存在已展示原生审批（`shownPendingApprovalIds.length === 0`）、非待回答用户输入（`answeringQuestion`）、非排队消息编辑（`queuedRunEdit.isEditing`）与非直接批注（`directAnnotation`）时拦截纯文本；原生审批反馈/拒绝始终走原生审批链路；携带附件时拦截并弹出纯文本提示，完整保留附件、草稿与引用条。
-  - 按 `(environmentId, originThreadId)` 串行防重入阻断在途双击重复发送，按 `(environmentId, originThreadId, taskId, quoteInstanceId)` 校验请求回执后再清除引用条或写入错误（切换至新引用 B 绝不被旧请求 A 覆盖或污染）；失败重试复用同一 `clientRequestId`，成功或更换文本后清理缓存以分配全新 ID；成功后按原始线程草稿键精准清理未变更的原线程持久化草稿，仅当当前激活路由仍是原线程且实时文本未变时才清空实时输入框与光标，切换对话绝不误清目标对话草稿。
+  - 按 `(environmentId, originThreadId)` 串行防重入阻断在途双击重复发送，按 `(environmentId, originThreadId, taskId, quoteInstanceId)` 校验回执；仅当引用仍匹配或由路由退出自动清理（`consumeRouteClearedReplyQuote`）时才返回 `clearComposer: true`，确保同文切换引用 B 或主动取消均不误清草稿，而发送中切走线程后原线程草稿仍能准确清理。
+- 远端环境全链路隔离：`LeaderSupervisoryBar`、`ChatView`、`LeaderThreadCards`、`LeaderComposerBanner`、`useLeaderMentions`（`useComposerMenuItems.ts`）、`interceptLeaderComposerSend` 与 `Sidebar` 激活路由折叠逻辑均通过 `isPrimaryDesktopEnvironment` 严格门控，远端环境即便发生 `threadId` 碰撞也保持 0 次本地接口请求、0 次本地数据写入。
+
+### 7.4 UI 验收截图
+- 首次创建总主管引导页：[chief-navigator-onboarding.png](./screenshots/chief-navigator-onboarding.png)
+- Spatial Tile 亮色卡片与引用回复栏：[chief-navigator-spatial-tile-light.png](./screenshots/chief-navigator-spatial-tile-light.png)
+- Spatial Tile 暗色五态全展开：[chief-navigator-spatial-tile-dark.png](./screenshots/chief-navigator-spatial-tile-dark.png)
+- 320px 极端文案压测验证：[chief-navigator-spatial-tile-narrow-320.png](./screenshots/chief-navigator-spatial-tile-narrow-320.png)
 
 ## 8. 验证命令
 
 ```sh
-export PATH="/Users/mizu/Downloads/02-Projects/xtwork_v2/.build/node-host-26.13.1/bin:$PATH"
+export PATH="$PWD/.build/node-host-26.13.1/bin:$PATH"
 node scripts/prepare.mjs
 cd .build/t3code/apps/web
 pnpm exec vp run typecheck
-pnpm exec vp test run --project unit src/components/leader
-pnpm exec vp test run --project browser src/components/leader
+pnpm exec vp test run --project unit src/components/leader src/hooks/useThreadActionMenu.test.ts
+pnpm exec vp test run --project browser --maxWorkers=3 \
+  src/components/leader \
+  src/components/Sidebar.browser.test.tsx \
+  src/components/sidebar/SidebarThreadRow.desktop.browser.test.tsx \
+  src/components/ChatView.desktop.browser.test.tsx \
+  src/components/WindowsMyGoTitlebar.browser.test.tsx
 cd ../server
 pnpm run typecheck
 pnpm exec vp test run \
@@ -217,7 +232,10 @@ cd ../../packages/provider-pi
 pnpm exec vp test run src/server/xtworkReadOnly.test.ts src/server/mcpExtensionSource.test.ts
 cd ../../../..
 node scripts/check-all.mjs
-node scripts/check-repo-invariants.mjs --diff a4c0b74
+cd plugin-host && go vet ./... && go test -race ./...
+cd ../shell && go vet ./... && go test ./...
+cd ..
+node scripts/check-repo-invariants.mjs --diff origin/main
 ```
 
 ## 9. 关联文档

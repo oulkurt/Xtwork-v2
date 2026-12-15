@@ -1,0 +1,612 @@
+.xtwork-spatial-anchor {
+  container-type: inline-size;
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.xtwork-spatial-card {
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--primary) 24%, var(--border));
+  background: color-mix(in srgb, var(--primary) 5%, var(--card));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--background) 70%, transparent);
+  padding: 9px 12px;
+  transition:
+    background-color 180ms var(--xtwork-ease-out),
+    border-color 180ms var(--xtwork-ease-out),
+    box-shadow 180ms var(--xtwork-ease-out),
+    opacity 180ms var(--xtwork-ease-out),
+    transform 180ms var(--xtwork-ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translateY(5px) scale(0.985);
+  }
+}
+
+.dark .xtwork-spatial-card {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+}
+
+.xtwork-spatial-card[data-tone="waiting"],
+.xtwork-spatial-card[data-tone="stopped"] {
+  background: color-mix(in srgb, var(--muted) 50%, var(--card));
+  border-color: color-mix(in srgb, var(--border) 95%, transparent);
+}
+
+.xtwork-spatial-card[data-tone="attention"] {
+  background: color-mix(in srgb, #c27b0f 7%, var(--card));
+  border-color: color-mix(in srgb, #c27b0f 34%, var(--border));
+}
+
+.dark .xtwork-spatial-card[data-tone="attention"] {
+  background: color-mix(in srgb, #f0b94e 9%, var(--card));
+  border-color: color-mix(in srgb, #f0b94e 36%, var(--border));
+}
+
+.xtwork-spatial-card[data-tone="done"] {
+  background: color-mix(in srgb, #1f8a52 5.5%, var(--card));
+  border-color: color-mix(in srgb, #1f8a52 24%, var(--border));
+}
+
+.dark .xtwork-spatial-card[data-tone="done"] {
+  background: color-mix(in srgb, #4cc38a 7%, var(--card));
+  border-color: color-mix(in srgb, #4cc38a 26%, var(--border));
+}
+
+.xtwork-spatial-card[data-tone="failed"] {
+  background: color-mix(in srgb, var(--destructive) 6%, var(--card));
+  border-color: color-mix(in srgb, var(--destructive) 32%, var(--border));
+}
+
+.xtwork-spatial-card[data-quoted="true"] {
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--primary) 28%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--background) 70%, transparent);
+}
+
+.dark .xtwork-spatial-card[data-quoted="true"] {
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--primary) 34%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.xtwork-spatial-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.xtwork-spatial-head-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.xtwork-spatial-medallion {
+  width: 26px;
+  height: 26px;
+  margin-top: 1px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--primary) 13%, transparent);
+  color: var(--primary);
+  transition:
+    background-color 180ms ease,
+    color 180ms ease;
+}
+
+.xtwork-spatial-card[data-tone="waiting"] .xtwork-spatial-medallion,
+.xtwork-spatial-card[data-tone="stopped"] .xtwork-spatial-medallion {
+  background: color-mix(in srgb, var(--muted-foreground) 14%, transparent);
+  color: var(--muted-foreground);
+}
+
+.xtwork-spatial-card[data-tone="attention"] .xtwork-spatial-medallion {
+  background: rgba(194, 123, 15, 0.14);
+  color: #b46909;
+}
+
+.dark .xtwork-spatial-card[data-tone="attention"] .xtwork-spatial-medallion {
+  background: rgba(240, 185, 78, 0.16);
+  color: #f0b94e;
+}
+
+.xtwork-spatial-card[data-tone="done"] .xtwork-spatial-medallion {
+  background: rgba(31, 138, 82, 0.13);
+  color: #15633a;
+}
+
+.dark .xtwork-spatial-card[data-tone="done"] .xtwork-spatial-medallion {
+  background: rgba(76, 195, 138, 0.15);
+  color: #4cc38a;
+}
+
+.xtwork-spatial-card[data-tone="failed"] .xtwork-spatial-medallion {
+  background: color-mix(in srgb, var(--destructive) 14%, transparent);
+  color: var(--destructive);
+}
+
+.xtwork-spatial-spin {
+  animation: xtwork-spatial-spin-kf 750ms linear infinite;
+}
+
+@keyframes xtwork-spatial-spin-kf {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.xtwork-spatial-identity {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.xtwork-spatial-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.xtwork-spatial-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.xtwork-spatial-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted-foreground);
+}
+
+.xtwork-spatial-assignee {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xtwork-spatial-project {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xtwork-spatial-done-summary {
+  min-width: 0;
+  flex: 1;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--foreground);
+  opacity: 0.78;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xtwork-spatial-head-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding-top: 1px;
+}
+
+.xtwork-spatial-pill {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--primary);
+  transition:
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+.xtwork-spatial-pill[data-tone="waiting"],
+.xtwork-spatial-pill[data-tone="stopped"] {
+  background: color-mix(in srgb, var(--muted-foreground) 13%, transparent);
+  color: var(--muted-foreground);
+}
+
+.xtwork-spatial-pill[data-tone="attention"] {
+  background: rgba(194, 123, 15, 0.14);
+  color: #714500;
+}
+
+.dark .xtwork-spatial-pill[data-tone="attention"] {
+  background: rgba(240, 185, 78, 0.18);
+  color: #ffdf8f;
+}
+
+.xtwork-spatial-pill[data-tone="done"] {
+  background: rgba(31, 138, 82, 0.12);
+  color: #15633a;
+}
+
+.dark .xtwork-spatial-pill[data-tone="done"] {
+  background: rgba(76, 195, 138, 0.16);
+  color: #9be2be;
+}
+
+.xtwork-spatial-pill[data-tone="failed"] {
+  background: color-mix(in srgb, var(--destructive) 14%, transparent);
+  color: var(--destructive);
+}
+
+.xtwork-spatial-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 180ms var(--xtwork-ease-out),
+    opacity 120ms var(--xtwork-ease-out);
+}
+
+.xtwork-spatial-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows 180ms var(--xtwork-ease-out),
+    opacity 160ms var(--xtwork-ease-out);
+}
+
+.xtwork-spatial-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.xtwork-spatial-progress {
+  margin: 7px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.xtwork-spatial-decision {
+  margin-top: 7px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--background) 88%, var(--card));
+  border: 1px solid color-mix(in srgb, #c27b0f 32%, var(--border));
+}
+
+.dark .xtwork-spatial-decision {
+  border-color: color-mix(in srgb, #f0b94e 34%, var(--border));
+}
+
+.xtwork-spatial-decision-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.xtwork-spatial-callout {
+  margin-top: 7px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.xtwork-spatial-callout[data-tone="failed"] {
+  background: color-mix(in srgb, var(--destructive) 11%, transparent);
+  color: var(--destructive);
+}
+
+.xtwork-spatial-callout[data-tone="stopped"] {
+  background: color-mix(in srgb, var(--muted) 75%, transparent);
+  color: var(--muted-foreground);
+}
+
+.xtwork-spatial-deliverables {
+  margin: 7px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.xtwork-spatial-deliverable {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+  background: color-mix(in srgb, var(--background) 78%, var(--muted));
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--foreground);
+}
+
+.xtwork-spatial-footer {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.xtwork-spatial-footer-left,
+.xtwork-spatial-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.xtwork-spatial-no-project {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted-foreground);
+  background: color-mix(in srgb, var(--background) 80%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--border) 100%, var(--muted-foreground) 25%);
+  padding: 2px 7px;
+  border-radius: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.xtwork-spatial-btn {
+  height: 25px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--border) 95%, transparent);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 140ms var(--xtwork-ease-out);
+}
+
+.xtwork-spatial-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.xtwork-spatial-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.xtwork-spatial-btn-primary {
+  background: color-mix(in srgb, var(--primary) 11%, var(--background));
+  border-color: color-mix(in srgb, var(--primary) 30%, var(--border));
+  color: var(--primary);
+}
+
+.xtwork-spatial-btn-attention {
+  background: rgba(194, 123, 15, 0.13);
+  border-color: rgba(194, 123, 15, 0.36);
+  color: #714500;
+}
+
+.dark .xtwork-spatial-btn-attention {
+  background: rgba(240, 185, 78, 0.16);
+  border-color: rgba(240, 185, 78, 0.38);
+  color: #ffdf8f;
+}
+
+.xtwork-spatial-btn-danger {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted-foreground);
+}
+
+.xtwork-spatial-btn-quoted {
+  background: color-mix(in srgb, var(--primary) 16%, var(--background));
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  color: var(--primary);
+}
+
+.xtwork-spatial-stack-btn {
+  width: 100%;
+  border: 1px solid color-mix(in srgb, var(--border) 95%, transparent);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--muted) 42%, var(--card));
+  padding: 7px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 140ms var(--xtwork-ease-out);
+}
+
+.xtwork-spatial-stack-btn:active {
+  transform: scale(0.99);
+}
+
+.xtwork-spatial-batch-rest {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .xtwork-spatial-btn:hover:not(:disabled) {
+    background: var(--accent);
+    border-color: color-mix(in srgb, var(--border) 60%, var(--foreground) 22%);
+  }
+
+  .xtwork-spatial-btn-primary:hover:not(:disabled),
+  .xtwork-spatial-btn-quoted:hover:not(:disabled) {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--primary-foreground);
+  }
+
+  .xtwork-spatial-btn-attention:hover:not(:disabled) {
+    background: rgba(194, 123, 15, 0.22);
+    border-color: #c27b0f;
+  }
+
+  .dark .xtwork-spatial-btn-attention:hover:not(:disabled) {
+    background: rgba(240, 185, 78, 0.26);
+    border-color: #f0b94e;
+  }
+
+  .xtwork-spatial-btn-danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--destructive) 11%, transparent);
+    border-color: color-mix(in srgb, var(--destructive) 28%, transparent);
+    color: var(--destructive);
+  }
+
+  .xtwork-spatial-stack-btn:hover {
+    background: color-mix(in srgb, var(--muted) 72%, var(--card));
+    color: var(--foreground);
+  }
+}
+
+@container (max-width: 460px) {
+  .xtwork-spatial-head {
+    flex-wrap: wrap;
+    row-gap: 7px;
+  }
+
+  .xtwork-spatial-head-left {
+    flex-basis: 100%;
+  }
+
+  .xtwork-spatial-card[data-done-compact="true"] .xtwork-spatial-meta {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .xtwork-spatial-done-dot {
+    display: none;
+  }
+
+  .xtwork-spatial-done-summary {
+    flex-basis: 100%;
+  }
+
+  .xtwork-spatial-head-right {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    padding-top: 0;
+  }
+}
+
+.xtwork-quote-bar {
+  transition:
+    opacity 150ms var(--xtwork-ease-out),
+    transform 150ms var(--xtwork-ease-out),
+    border-color 150ms ease,
+    background-color 150ms ease;
+  @starting-style {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xtwork-spatial-spin {
+    animation: none;
+  }
+
+  .xtwork-spatial-card,
+  .xtwork-quote-bar {
+    transition:
+      opacity 120ms ease,
+      background-color 120ms ease,
+      border-color 120ms ease;
+    @starting-style {
+      opacity: 0;
+      transform: none;
+    }
+  }
+
+  .xtwork-spatial-collapse,
+  .xtwork-spatial-collapse[data-open="true"] {
+    transition: opacity 120ms ease;
+  }
+
+  .xtwork-spatial-btn,
+  .xtwork-spatial-stack-btn {
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .xtwork-spatial-btn:active:not(:disabled),
+  .xtwork-spatial-stack-btn:active {
+    transform: none;
+  }
+}

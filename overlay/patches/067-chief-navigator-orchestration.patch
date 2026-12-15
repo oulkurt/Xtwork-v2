@@ -977,3 +977,18 @@ index 0ac52a1f..a48cf4c5 100644
          </FirstRunGate>
        )}
        {/* Above both shells and the router, so drafts survive navigation, including to /welcome. */}
+diff --git a/apps/web/src/components/chat/useComposerMenuItems.ts b/apps/web/src/components/chat/useComposerMenuItems.ts
+index 9a211126..1a2b3c4d 100644
+--- a/apps/web/src/components/chat/useComposerMenuItems.ts
++++ b/apps/web/src/components/chat/useComposerMenuItems.ts
+@@ -131,9 +131,10 @@ export function useComposerMenuItems({
+   const isPathTrigger = composerTriggerKind === "path";
+   const leaderMentions = useLeaderMentions(
+     isPathTrigger && questionAttachmentTarget === null ? pathTriggerQuery : null,
+     activeThreadId,
+     atStartOfPrompt === true,
++    environmentId,
+   );
+   const pluginMentions = usePluginMentions(
+     environmentId,
+     isPathTrigger && questionAttachmentTarget === null ? pathTriggerQuery : null,

@@ -3,6 +3,7 @@ import { AlertCircleIcon, ArrowUpRightIcon, CornerDownRightIcon, XIcon } from "l
 import type { EnvironmentId } from "@t3tools/contracts";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import "../xtwork/xtworkMotion.css";
+import "./leaderSpatialTile.css";
 import { isPrimaryDesktopEnvironment } from "./leaderDirectoryStore";
 import { useNavigatorLang } from "./leaderTypes";
 import { useLeaderWorkCardsContext } from "./LeaderWorkCardsContext";
@@ -67,12 +68,16 @@ export function LeaderReplyQuoteBar({
     }
   };
 
+  const quoteLabel = isEn
+    ? `Replying to "${quote.title}" · ${quote.assigneeName}`
+    : `回复「${quote.title}」 · ${quote.assigneeName}`;
+
   return (
     <div
       data-testid="leader-reply-quote-bar"
       data-task-id={quote.taskId}
       data-work-thread-id={quote.threadId}
-      className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col gap-1 rounded-xl border border-primary/30 bg-primary/8 px-3 py-1.5 text-xs text-foreground"
+      className="xtwork-quote-bar mx-3 mb-1.5 flex flex-col gap-1 rounded-[11px] border border-primary/30 bg-primary/[0.06] px-3 py-1.5 text-xs text-foreground"
     >
       <div className="flex min-w-0 items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -82,11 +87,10 @@ export function LeaderReplyQuoteBar({
           />
           <span
             data-testid="leader-reply-quote-label"
+            title={quoteLabel}
             className="min-w-0 truncate font-medium"
           >
-            {isEn
-              ? `Replying to "${quote.title}" · ${quote.assigneeName}`
-              : `回复「${quote.title}」 · ${quote.assigneeName}`}
+            {quoteLabel}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -95,10 +99,10 @@ export function LeaderReplyQuoteBar({
               type="button"
               data-testid="leader-reply-quote-open"
               onClick={handleOpen}
-              className="xtwork-press inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+              className="xtwork-press inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
             >
               <span>{isEn ? "Open" : "打开"}</span>
-              <ArrowUpRightIcon aria-hidden="true" className="size-3" />
+              <ArrowUpRightIcon aria-hidden="true" className="size-3 shrink-0" />
             </button>
           ) : null}
           <button
@@ -107,7 +111,7 @@ export function LeaderReplyQuoteBar({
             aria-label={isEn ? "Cancel reply quote" : "取消引用回复"}
             title={isEn ? "Cancel reply quote (Esc)" : "取消引用回复 (Esc)"}
             onClick={() => clearReplyQuote(quote.environmentId, quote.originThreadId)}
-            className="xtwork-press inline-flex size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+            className="xtwork-press inline-flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
           >
             <XIcon aria-hidden="true" className="size-3.5" />
           </button>
@@ -120,7 +124,7 @@ export function LeaderReplyQuoteBar({
           className="flex items-start gap-1.5 text-[11px] leading-snug text-destructive"
         >
           <AlertCircleIcon aria-hidden="true" className="mt-0.5 size-3 shrink-0" />
-          <span className="min-w-0 flex-1 break-words">{error}</span>
+          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{error}</span>
         </div>
       ) : null}
     </div>
