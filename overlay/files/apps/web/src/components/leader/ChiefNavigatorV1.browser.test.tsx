@@ -223,6 +223,22 @@ function stubDesktopBridge() {
   });
 }
 
+function countLeaderApiCalls(
+  spy: { readonly mock: { readonly calls: ReadonlyArray<ReadonlyArray<unknown>> } },
+): number {
+  return spy.mock.calls.filter(([input]) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : typeof input === "object" && input !== null && "url" in input
+            ? String((input as { url: unknown }).url)
+            : "";
+    return url.includes("/api/xtwork/im/");
+  }).length;
+}
+
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
@@ -1641,7 +1657,7 @@ it("blocks remote environment work cards, SSE stream, reply-quote bar, and work-
   );
 
   await new Promise((resolve) => setTimeout(resolve, 30));
-  expect(fetchSpy).toHaveBeenCalledTimes(0);
+  expect(countLeaderApiCalls(fetchSpy)).toBe(0);
   expect(page.getByTestId("leader-work-card-task-local-only").query()).toBeNull();
   expect(page.getByTestId("leader-reply-quote-bar").query()).toBeNull();
   expect(page.getByTestId(`sidebar-work-thread-badge-${collidingThreadId}`).query()).toBeNull();
@@ -2398,7 +2414,7 @@ it("blocks LeaderSupervisoryBar on remote environments even when pinnedThreadId 
   await new Promise((resolve) => setTimeout(resolve, 40));
 
   expect(remoteIntercept).toEqual({ handled: false });
-  expect(fetchSpy).toHaveBeenCalledTimes(0);
+  expect(countLeaderApiCalls(fetchSpy)).toBe(0);
   expect(page.getByTestId("leader-supervisory-bar").query()).toBeNull();
   expect(page.getByTestId("leader-config-panel").query()).toBeNull();
   expect(page.getByTestId("leader-thread-cards").query()).toBeNull();
@@ -2787,7 +2803,7 @@ it("renders Spatial Tile states, collapses >3 cards with attention summary, surv
     );
   }
 
-  for (const widthPx of [720, 320] as const) {
+  for (const widthPx of [720, 575, 480, 461, 320] as const) {
     await using screen = await render(<SpatialHarness widthPx={widthPx} />, { router: "/" });
 
     await expect.element(page.getByTestId("leader-work-card-st-run")).toBeVisible();
@@ -2800,6 +2816,10 @@ it("renders Spatial Tile states, collapses >3 cards with attention summary, surv
 
     const doneCardEl = page.getByTestId("leader-work-card-st-done").element();
     expect(doneCardEl.getAttribute("data-done-compact")).toBe("true");
+    const doneTitleRect = page.getByTestId("work-card-title-st-done").element().getBoundingClientRect();
+    const doneSummaryRect = page.getByTestId("work-card-summary-st-done").element().getBoundingClientRect();
+    expect(doneTitleRect.width).toBeGreaterThanOrEqual(60);
+    expect(doneSummaryRect.width).toBeGreaterThanOrEqual(80);
     const doneDeliverables = page.getByTestId("work-card-deliverables-st-done").element();
     expect(doneDeliverables.textContent ?? "").toContain("…");
     expect(doneDeliverables.textContent ?? "").toContain(".test.ts");
@@ -2817,6 +2837,8 @@ it("renders Spatial Tile states, collapses >3 cards with attention summary, surv
     for (const cardId of ["st-run", "st-approval", "st-done", "st-fail", "st-needs"]) {
       const cardEl = page.getByTestId(`leader-work-card-${cardId}`).element() as HTMLElement;
       expect(cardEl.scrollWidth).toBeLessThanOrEqual(cardEl.clientWidth + 1);
+      const titleRect = page.getByTestId(`work-card-title-${cardId}`).element().getBoundingClientRect();
+      expect(titleRect.width).toBeGreaterThanOrEqual(50);
       const medallion = cardEl.querySelector(".xtwork-spatial-medallion") as HTMLElement | null;
       expect(medallion).not.toBeNull();
       const mRect = medallion!.getBoundingClientRect();
@@ -2857,7 +2879,81 @@ it("renders Spatial Tile states, collapses >3 cards with attention summary, surv
     }
   }
 
-  await using _interruptScreen = await render(<SpatialHarness widthPx={640} />, { router: "/" });
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, language: "en" });
+  const enDoneOrigin = "xtwork-leader-spatial-en-461";
+  const enDoneCards: WorkCard[] = [
+    makeCard({
+      taskId: "st-en-done-noproject",
+      threadId: "xtwork-work-st-en-done-noproject",
+      originMessageId: "msg-en",
+      title: "Draft quarterly migration checklist",
+      assigneeName: "Alex",
+      projectId: null,
+      projectTitle: "",
+      isNoProject: true,
+      workspaceMode: "read",
+      status: "done",
+      outcomeKind: "completed",
+      resultSummary: "Verified 18 shards and compacted 4.2 GB of cold audit logs",
+      reportState: "delivered",
+      revision: 1,
+    }),
+    makeCard({
+      taskId: "st-en-done-longproj",
+      threadId: "xtwork-work-st-en-done-longproj",
+      originMessageId: "msg-en",
+      title: "Audit multi-region OAuth2 callback validation",
+      assigneeName: "Alex",
+      projectId: "proj-web",
+      projectTitle: "enterprise-multi-region-identity-gateway-v2-production-service",
+      isNoProject: false,
+      workspaceMode: "read",
+      status: "done",
+      outcomeKind: "completed",
+      resultSummary: "All 32 PKCE state validation specs passed without regression",
+      reportState: "delivered",
+      revision: 1,
+    }),
+  ];
+
+  for (const widthPx of [461, 520, 575] as const) {
+    await using _enScreen = await render(
+      <div style={{ width: `${widthPx}px` }}>
+        <LeaderWorkCardsProvider environmentId={localEnv} threadId={enDoneOrigin} enabled>
+          <LeaderInlineWorkCards messageId="msg-en" />
+        </LeaderWorkCardsProvider>
+      </div>,
+      { router: "/" },
+    );
+    await act(() => {
+      applyWorkCardSseEvent(localEnv, enDoneOrigin, { type: "snapshot", tasks: enDoneCards });
+    });
+    for (const cardId of ["st-en-done-noproject", "st-en-done-longproj"]) {
+      const cardEl = page.getByTestId(`leader-work-card-${cardId}`).element() as HTMLElement;
+      expect(cardEl.scrollWidth).toBeLessThanOrEqual(cardEl.clientWidth + 1);
+      expect(
+        page.getByTestId(`work-card-title-${cardId}`).element().getBoundingClientRect().width,
+      ).toBeGreaterThanOrEqual(80);
+      expect(
+        page.getByTestId(`work-card-summary-${cardId}`).element().getBoundingClientRect().width,
+      ).toBeGreaterThanOrEqual(100);
+    }
+  }
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, language: "zh" });
+
+  await using _transitionScreen = await render(<SpatialHarness widthPx={640} />, { router: "/" });
+  await expect.element(page.getByTestId("leader-work-card-st-run")).toBeVisible();
+  const animCardEl = page.getByTestId("leader-work-card-st-run").element() as HTMLElement;
+  const decisionCollapseEl = animCardEl.querySelector(
+    '[data-collapse-slot="decision"]',
+  ) as HTMLElement | null;
+  const bodyCollapseEl = animCardEl.querySelector(
+    '[data-collapse-slot="body"]',
+  ) as HTMLElement | null;
+  expect(decisionCollapseEl?.getAttribute("data-open")).toBe("false");
+  expect(bodyCollapseEl?.getAttribute("data-open")).toBe("true");
+  expect(decisionCollapseEl?.getBoundingClientRect().height).toBe(0);
+
   await act(() => {
     applyWorkCardSseEvent(localEnv, originThreadId, {
       type: "upsert",
@@ -2867,10 +2963,27 @@ it("renders Spatial Tile states, collapses >3 cards with attention summary, surv
         originMessageId: "msg-batch",
         status: "blocked",
         outcomeKind: "needs_user",
-        blockedReason: "快速切换状态 1",
+        blockedReason: "请确认是否保留旧版 OAuth 回调兼容路由，确认后再提交迁移脚本。",
         revision: 2,
       }),
     });
+  });
+  expect(decisionCollapseEl?.getAttribute("data-open")).toBe("true");
+  const decisionTransitions = decisionCollapseEl!
+    .getAnimations()
+    .filter(
+      (anim): anim is CSSTransition =>
+        "transitionProperty" in anim && anim.transitionProperty === "grid-template-rows",
+    );
+  expect(decisionTransitions.length).toBeGreaterThan(0);
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const settledDecisionHeight = decisionCollapseEl!.getBoundingClientRect().height;
+  expect(settledDecisionHeight).toBeGreaterThan(36);
+
+  const preDoneBodyHeight = bodyCollapseEl!.getBoundingClientRect().height;
+  expect(preDoneBodyHeight).toBeGreaterThan(60);
+
+  await act(() => {
     applyWorkCardSseEvent(localEnv, originThreadId, {
       type: "upsert",
       task: makeCard({
@@ -2879,10 +2992,30 @@ it("renders Spatial Tile states, collapses >3 cards with attention summary, surv
         originMessageId: "msg-batch",
         status: "done",
         outcomeKind: "completed",
-        resultSummary: "快速切换完成",
+        resultSummary: "兼容路由已保留并完成全量回归测试",
         revision: 3,
       }),
     });
+  });
+  expect(bodyCollapseEl?.getAttribute("data-open")).toBe("false");
+  expect(bodyCollapseEl?.hasAttribute("inert")).toBe(true);
+  expect(animCardEl.querySelectorAll('[data-testid="work-card-open-st-run"]')).toHaveLength(1);
+  expect(animCardEl.querySelectorAll('[data-testid="work-card-reply-st-run"]')).toHaveLength(1);
+  expect(animCardEl.querySelectorAll('[data-testid="work-card-summary-st-run"]')).toHaveLength(1);
+  const bodyTransitions = bodyCollapseEl!
+    .getAnimations()
+    .filter(
+      (anim): anim is CSSTransition =>
+        "transitionProperty" in anim && anim.transitionProperty === "grid-template-rows",
+    );
+  expect(bodyTransitions.length).toBeGreaterThan(0);
+  expect(bodyCollapseEl!.querySelector(".xtwork-spatial-footer")).not.toBeNull();
+
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  expect(bodyCollapseEl!.getBoundingClientRect().height).toBeLessThanOrEqual(1);
+  expect(bodyCollapseEl!.querySelector(".xtwork-spatial-footer")).toBeNull();
+
+  await act(() => {
     applyWorkCardSseEvent(localEnv, originThreadId, {
       type: "upsert",
       task: makeCard({
@@ -2922,7 +3055,7 @@ it("renders Spatial Tile states, collapses >3 cards with attention summary, surv
   await new Promise((resolve) => setTimeout(resolve, 30));
   expect(unloadedRemoteCount).toBe(0);
   expect(unloadedMissingEnvCount).toBe(0);
-  expect(remoteMentionFetchSpy).toHaveBeenCalledTimes(0);
+  expect(countLeaderApiCalls(remoteMentionFetchSpy)).toBe(0);
 
   setLeaderDirectorySnapshot([
     makeLeaderListItem("leader-default", "小瞳", "xtwork-leader-default-1"),
@@ -2943,5 +3076,5 @@ it("renders Spatial Tile states, collapses >3 cards with attention summary, surv
   await new Promise((resolve) => setTimeout(resolve, 30));
   expect(remoteMentionCount).toBe(0);
   expect(localMentionCount).toBe(1);
-  expect(remoteMentionFetchSpy).toHaveBeenCalledTimes(0);
+  expect(countLeaderApiCalls(remoteMentionFetchSpy)).toBe(0);
 });

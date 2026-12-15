@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useState, type TransitionEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import type { EnvironmentId } from "@t3tools/contracts";
 import {
@@ -131,6 +131,29 @@ function StatusGlyph({
   return <AlertCircleIcon aria-hidden="true" className={sizeClass} />;
 }
 
+interface RetainedDetailSnapshot {
+  readonly kind: "callout" | "progress";
+  readonly tone: WorkCardStatusPresentation["tone"];
+  readonly text: string;
+}
+
+interface RetainedBodySnapshot {
+  readonly showDecision: boolean;
+  readonly decisionText: string | null;
+  readonly showDetail: boolean;
+  readonly detail: RetainedDetailSnapshot | null;
+  readonly deliverables: WorkCard["deliverables"];
+  readonly actionError: string;
+  readonly isNoProject: boolean;
+  readonly canPromote: boolean;
+  readonly canStop: boolean;
+  readonly isApprovalWaiting: boolean;
+  readonly isAttention: boolean;
+  readonly isQuoted: boolean;
+}
+
+const COLLAPSE_CLEANUP_MS = 240;
+
 interface InlineWorkCardItemProps {
   readonly card: WorkCard;
   readonly environmentId: EnvironmentId;
@@ -185,6 +208,148 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
         ? "Waiting for your decision before continuing."
         : "等待你确认下一步方向后再继续执行。");
   const hasDoneExtraRow = isDone && (card.deliverables.length > 0 || Boolean(actionError));
+  const showDecision = isAttention && !isDone;
+  const activeDetail: RetainedDetailSnapshot | null =
+    !isDone && !isAttention && primaryText
+      ? isFailedOrStopped
+        ? { kind: "callout", tone: statusMeta.tone, text: primaryText }
+        : isActiveOrWaiting
+          ? { kind: "progress", tone: statusMeta.tone, text: primaryText }
+          : null
+      : null;
+
+  const [retainedDecisionText, setRetainedDecisionText] = useState<string | null>(() =>
+    showDecision ? attentionText : null,
+  );
+  if (showDecision && retainedDecisionText !== attentionText) {
+    setRetainedDecisionText(attentionText);
+  }
+
+  const [retainedDetail, setRetainedDetail] = useState<RetainedDetailSnapshot | null>(
+    () => activeDetail,
+  );
+  if (
+    activeDetail &&
+    (retainedDetail === null ||
+      retainedDetail.kind !== activeDetail.kind ||
+      retainedDetail.tone !== activeDetail.tone ||
+      retainedDetail.text !== activeDetail.text)
+  ) {
+    setRetainedDetail(activeDetail);
+  }
+
+  const bodySnapshotKey = isDone
+    ? ""
+    : [
+        card.revision,
+        card.status,
+        card.waitingReason ?? "",
+        card.outcomeKind ?? "",
+        statusMeta.tone,
+        showDecision ? "1" : "0",
+        attentionText,
+        activeDetail?.kind ?? "",
+        activeDetail?.text ?? "",
+        card.deliverables.length,
+        actionError,
+        card.isNoProject ? "1" : "0",
+        canPromote ? "1" : "0",
+        canStop ? "1" : "0",
+        isApprovalWaiting ? "1" : "0",
+        isQuoted ? "1" : "0",
+      ].join("|");
+
+  const currentBodySnapshot: RetainedBodySnapshot | null = isDone
+    ? null
+    : {
+        showDecision,
+        decisionText: showDecision ? attentionText : retainedDecisionText,
+        showDetail: activeDetail !== null,
+        detail: activeDetail ?? retainedDetail,
+        deliverables: card.deliverables,
+        actionError,
+        isNoProject: card.isNoProject,
+        canPromote,
+        canStop,
+        isApprovalWaiting,
+        isAttention,
+        isQuoted,
+      };
+
+  const [retainedBody, setRetainedBody] = useState<RetainedBodySnapshot | null>(
+    () => currentBodySnapshot,
+  );
+  const [retainedBodyKey, setRetainedBodyKey] = useState<string>(() => bodySnapshotKey);
+  if (!isDone && currentBodySnapshot && retainedBodyKey !== bodySnapshotKey) {
+    setRetainedBodyKey(bodySnapshotKey);
+    setRetainedBody(currentBodySnapshot);
+  }
+
+  useEffect(() => {
+    if (showDecision || retainedDecisionText === null) return;
+    const timer = window.setTimeout(() => {
+      setRetainedDecisionText(null);
+    }, COLLAPSE_CLEANUP_MS);
+    return () => window.clearTimeout(timer);
+  }, [showDecision, retainedDecisionText]);
+
+  useEffect(() => {
+    if (activeDetail !== null || retainedDetail === null) return;
+    const timer = window.setTimeout(() => {
+      setRetainedDetail(null);
+    }, COLLAPSE_CLEANUP_MS);
+    return () => window.clearTimeout(timer);
+  }, [activeDetail, retainedDetail]);
+
+  useEffect(() => {
+    if (!isDone || retainedBody === null) return;
+    const timer = window.setTimeout(() => {
+      setRetainedBody(null);
+      setRetainedBodyKey("");
+    }, COLLAPSE_CLEANUP_MS);
+    return () => window.clearTimeout(timer);
+  }, [isDone, retainedBody]);
+
+  const handleDecisionTransitionEnd = (event: TransitionEvent<HTMLDivElement>) => {
+    if (
+      event.target === event.currentTarget &&
+      event.propertyName === "grid-template-rows" &&
+      !showDecision
+    ) {
+      setRetainedDecisionText(null);
+    }
+  };
+
+  const handleDetailTransitionEnd = (event: TransitionEvent<HTMLDivElement>) => {
+    if (
+      event.target === event.currentTarget &&
+      event.propertyName === "grid-template-rows" &&
+      activeDetail === null
+    ) {
+      setRetainedDetail(null);
+    }
+  };
+
+  const handleBodyTransitionEnd = (event: TransitionEvent<HTMLDivElement>) => {
+    if (
+      event.target === event.currentTarget &&
+      event.propertyName === "grid-template-rows" &&
+      isDone
+    ) {
+      setRetainedBody(null);
+      setRetainedBodyKey("");
+    }
+  };
+
+  const renderedBody = isDone ? retainedBody : currentBodySnapshot;
+  const renderedDecisionOpen = isDone ? Boolean(renderedBody?.showDecision) : showDecision;
+  const renderedDecisionText = isDone
+    ? (renderedBody?.decisionText ?? null)
+    : showDecision
+      ? attentionText
+      : retainedDecisionText;
+  const renderedDetailOpen = isDone ? Boolean(renderedBody?.showDetail) : activeDetail !== null;
+  const renderedDetail = isDone ? (renderedBody?.detail ?? null) : (activeDetail ?? retainedDetail);
 
   const handleReply = () => {
     if (!isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId)) return;
@@ -330,21 +495,17 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
                   </span>
                 </>
               ) : null}
-              {isDone && primaryText ? (
-                <>
-                  <span aria-hidden="true" className="shrink-0 xtwork-spatial-done-dot">
-                    ·
-                  </span>
-                  <span
-                    data-testid={`work-card-summary-${card.taskId}`}
-                    title={primaryText}
-                    className="xtwork-spatial-done-summary"
-                  >
-                    {primaryText}
-                  </span>
-                </>
-              ) : null}
             </div>
+
+            {isDone && primaryText ? (
+              <p
+                data-testid={`work-card-summary-${card.taskId}`}
+                title={primaryText}
+                className="xtwork-spatial-done-summary"
+              >
+                {primaryText}
+              </p>
+            ) : null}
           </div>
         </div>
 
@@ -440,50 +601,76 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
 
       <div
         className="xtwork-spatial-collapse"
+        data-collapse-slot="body"
         data-open={isDone ? "false" : "true"}
         inert={isDone}
+        onTransitionEnd={handleBodyTransitionEnd}
       >
         <div className="xtwork-spatial-collapse-inner">
-          {!isDone ? (
+          {renderedBody ? (
             <>
-              {isAttention ? (
-                <div
-                  data-testid={`work-card-decision-${card.taskId}`}
-                  className="xtwork-spatial-decision"
-                >
-                  <p
-                    data-testid={`work-card-summary-${card.taskId}`}
-                    title={attentionText}
-                    className="xtwork-cjk-prose xtwork-spatial-decision-text"
-                  >
-                    {attentionText}
-                  </p>
+              <div
+                className="xtwork-spatial-collapse"
+                data-collapse-slot="decision"
+                data-open={renderedDecisionOpen ? "true" : "false"}
+                inert={isDone || !renderedDecisionOpen}
+                onTransitionEnd={handleDecisionTransitionEnd}
+              >
+                <div className="xtwork-spatial-collapse-inner">
+                  {renderedDecisionText ? (
+                    <div
+                      data-testid={!isDone && showDecision ? `work-card-decision-${card.taskId}` : undefined}
+                      className="xtwork-spatial-decision"
+                    >
+                      <p
+                        data-testid={!isDone && showDecision ? `work-card-summary-${card.taskId}` : undefined}
+                        title={renderedDecisionText}
+                        className="xtwork-cjk-prose xtwork-spatial-decision-text"
+                      >
+                        {renderedDecisionText}
+                      </p>
+                    </div>
+                  ) : null}
                 </div>
-              ) : isFailedOrStopped && primaryText ? (
-                <p
-                  data-testid={`work-card-summary-${card.taskId}`}
-                  data-tone={statusMeta.tone}
-                  title={primaryText}
-                  className="xtwork-cjk-prose xtwork-spatial-callout"
-                >
-                  {primaryText}
-                </p>
-              ) : isActiveOrWaiting && primaryText ? (
-                <p
-                  data-testid={`work-card-summary-${card.taskId}`}
-                  title={primaryText}
-                  className="xtwork-cjk-prose xtwork-spatial-progress"
-                >
-                  {primaryText}
-                </p>
-              ) : null}
+              </div>
 
-              {card.deliverables.length > 0 ? (
+              <div
+                className="xtwork-spatial-collapse"
+                data-collapse-slot="detail"
+                data-open={renderedDetailOpen ? "true" : "false"}
+                inert={isDone || !renderedDetailOpen}
+                onTransitionEnd={handleDetailTransitionEnd}
+              >
+                <div className="xtwork-spatial-collapse-inner">
+                  {renderedDetail ? (
+                    renderedDetail.kind === "callout" ? (
+                      <p
+                        data-testid={!isDone && activeDetail !== null ? `work-card-summary-${card.taskId}` : undefined}
+                        data-tone={renderedDetail.tone}
+                        title={renderedDetail.text}
+                        className="xtwork-cjk-prose xtwork-spatial-callout"
+                      >
+                        {renderedDetail.text}
+                      </p>
+                    ) : (
+                      <p
+                        data-testid={!isDone && activeDetail !== null ? `work-card-summary-${card.taskId}` : undefined}
+                        title={renderedDetail.text}
+                        className="xtwork-cjk-prose xtwork-spatial-progress"
+                      >
+                        {renderedDetail.text}
+                      </p>
+                    )
+                  ) : null}
+                </div>
+              </div>
+
+              {renderedBody.deliverables.length > 0 ? (
                 <ul
-                  data-testid={`work-card-deliverables-${card.taskId}`}
+                  data-testid={!isDone ? `work-card-deliverables-${card.taskId}` : undefined}
                   className="xtwork-spatial-deliverables"
                 >
-                  {card.deliverables.map((item) => (
+                  {renderedBody.deliverables.map((item) => (
                     <li
                       key={`${item.path}:${item.title}`}
                       title={item.path}
@@ -496,29 +683,29 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
                 </ul>
               ) : null}
 
-              {actionError ? (
+              {renderedBody.actionError ? (
                 <p
-                  data-testid={`work-card-error-${card.taskId}`}
-                  role="alert"
+                  data-testid={!isDone ? `work-card-error-${card.taskId}` : undefined}
+                  role={!isDone ? "alert" : undefined}
                   className="mt-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive [overflow-wrap:anywhere]"
                 >
-                  {actionError}
+                  {renderedBody.actionError}
                 </p>
               ) : null}
 
               <div className="xtwork-spatial-footer">
                 <div className="xtwork-spatial-footer-left">
-                  {card.isNoProject ? (
+                  {renderedBody.isNoProject ? (
                     <span className="xtwork-spatial-no-project">
                       {isEn ? "No project" : "未归属项目"}
                     </span>
                   ) : null}
 
-                  {canPromote ? (
+                  {renderedBody.canPromote ? (
                     <button
                       type="button"
-                      data-testid={`work-card-promote-${card.taskId}`}
-                      disabled={busyAction !== null}
+                      data-testid={!isDone ? `work-card-promote-${card.taskId}` : undefined}
+                      disabled={isDone || busyAction !== null}
                       onClick={() => void handlePromote()}
                       className="xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
@@ -531,11 +718,11 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
                     </button>
                   ) : null}
 
-                  {canStop ? (
+                  {renderedBody.canStop ? (
                     <button
                       type="button"
-                      data-testid={`work-card-stop-${card.taskId}`}
-                      disabled={busyAction !== null}
+                      data-testid={!isDone ? `work-card-stop-${card.taskId}` : undefined}
+                      disabled={isDone || busyAction !== null}
                       onClick={() => void handleStop()}
                       className="xtwork-spatial-btn xtwork-spatial-btn-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
@@ -552,14 +739,15 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
                 <div className="xtwork-spatial-footer-actions">
                   <button
                     type="button"
-                    data-testid={`work-card-open-${card.taskId}`}
+                    data-testid={!isDone ? `work-card-open-${card.taskId}` : undefined}
+                    disabled={isDone}
                     onClick={() => onOpenThread(card.threadId)}
                     className={`xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                      isApprovalWaiting ? "xtwork-spatial-btn-attention" : ""
+                      renderedBody.isApprovalWaiting ? "xtwork-spatial-btn-attention" : ""
                     }`}
                   >
                     <span>
-                      {isApprovalWaiting
+                      {renderedBody.isApprovalWaiting
                         ? isEn
                           ? "Review approval"
                           : "前往审批"
@@ -572,13 +760,14 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
 
                   <button
                     type="button"
-                    data-testid={`work-card-reply-${card.taskId}`}
-                    aria-pressed={isQuoted}
+                    data-testid={!isDone ? `work-card-reply-${card.taskId}` : undefined}
+                    aria-pressed={!isDone ? renderedBody.isQuoted : undefined}
+                    disabled={isDone}
                     onClick={handleReply}
                     className={`xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                      isQuoted
+                      renderedBody.isQuoted
                         ? "xtwork-spatial-btn-quoted"
-                        : isAttention && !isApprovalWaiting
+                        : renderedBody.isAttention && !renderedBody.isApprovalWaiting
                           ? "xtwork-spatial-btn-attention"
                           : "xtwork-spatial-btn-primary"
                     }`}
