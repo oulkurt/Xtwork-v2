@@ -1,6 +1,11 @@
 import { useEffect, useMemo } from "react";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import type { ComposerCommandItem } from "../chat/ComposerCommandMenu";
-import { ensureLeaderDirectoryLoaded, useLeaderDirectory } from "./leaderDirectoryStore";
+import {
+  ensureLeaderDirectoryLoaded,
+  isPrimaryDesktopEnvironment,
+  useLeaderDirectory,
+} from "./leaderDirectoryStore";
 import { useNavigatorLang } from "./leaderTypes";
 
 type NavigatorMentionItem = Extract<ComposerCommandItem, { type: "navigator" }>;
@@ -9,19 +14,23 @@ export function useLeaderMentions(
   query: string | null,
   activeThreadId: string | null,
   atStartOfPrompt: boolean,
+  environmentId?: string | null,
 ): NavigatorMentionItem[] {
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
   const { leaders, loaded } = useLeaderDirectory();
   const lang = useNavigatorLang();
   const isEn = lang === "en";
 
   useEffect(() => {
+    if (!isPrimaryDesktop) return;
     if (query !== null && atStartOfPrompt && !loaded) {
       ensureLeaderDirectoryLoaded();
     }
-  }, [query, atStartOfPrompt, loaded]);
+  }, [isPrimaryDesktop, query, atStartOfPrompt, loaded]);
 
   return useMemo(() => {
-    if (query === null || !atStartOfPrompt) return [];
+    if (!isPrimaryDesktop || query === null || !atStartOfPrompt) return [];
     const normalized = query.trim().toLowerCase();
     return leaders
       .filter((leader) => {
@@ -52,5 +61,5 @@ export function useLeaderMentions(
           description,
         };
       });
-  }, [query, atStartOfPrompt, leaders, activeThreadId, isEn]);
+  }, [isPrimaryDesktop, query, atStartOfPrompt, leaders, activeThreadId, isEn]);
 }

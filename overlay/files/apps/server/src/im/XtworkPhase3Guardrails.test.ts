@@ -237,6 +237,7 @@ describe("Phase 3: Scheduled task guardrails, circuit breaker, human-only enable
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           const instructions = yield* makeLeaderInstructionService({ leaders });
 
           const defaultLeader = (yield* leaders.getLeader(DEFAULT_LEADER_ID))!;
@@ -290,6 +291,7 @@ describe("Phase 3: Scheduled task guardrails, circuit breaker, human-only enable
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           const scheduledTaskGuard = yield* makeScheduledTaskGuard();
           const leaderInstructions = yield* makeLeaderInstructionService({ leaders });
           const imServiceLayer = Layer.succeed(XtworkIm, {

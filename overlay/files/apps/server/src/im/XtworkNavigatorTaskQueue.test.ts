@@ -222,27 +222,10 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
     const prompt = buildTaskExecutionPrompt({
       task: {
         id: "task-1",
-        leaderId: "leader-default",
-        leaderName: "小瞳",
-        leaderAvatar: "瞳",
-        todoItemId: "todo-1",
         title: "整理 Q4 路线图",
         description: "补充发布里程碑",
-        status: "in_progress",
         tags: ["todo", "q4"],
-        projectId: null,
-        threadId: null,
-        runId: null,
-        blockedReason: null,
-        resultSummary: null,
-        handoffFromLeaderId: "leader-other",
         handoffNote: "初稿已完成，请复核",
-        attemptCount: 1,
-        maxAttempts: 3,
-        createdAt: 1,
-        updatedAt: 1,
-        startedAt: 1,
-        completedAt: null,
       },
       isWakeup: false,
       fromLeaderName: "评审官",
@@ -282,6 +265,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           const queue = yield* makeLeaderTaskQueue({
             leaders,
             orchestrator: fakeOrch.service as never,
@@ -406,6 +390,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           leadersRef = leaders as never;
           const engLeader = yield* leaders.createLeader({
             name: "研发领航员",
@@ -494,6 +479,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           const queue = yield* makeLeaderTaskQueue({
             leaders,
             orchestrator: fakeOrch.service as never,
@@ -573,6 +559,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
+          yield* leaders.ensureDefaultLeader();
           yield* leaders.updateLeader(DEFAULT_LEADER_ID, { status: "paused" });
           const engLeader = yield* leaders.createLeader({ name: "代码评审", role: "评审" });
           yield* leaders.updateLeader(engLeader.id, { status: "paused" });
@@ -690,8 +677,15 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
             expect(cancelled.status).toBe(200);
             expect((cancelled.json.task as { status: string }).status).toBe("cancelled");
 
-            const invalidWake = yield* callApi(
+            const spoofedWake = yield* callApi(
               `leaders/${engLeader.id}/tasks/${t2.id}/wake`,
+              "POST",
+              { replyText: "跨领航员伪造唤醒" },
+            );
+            expect(spoofedWake.status).toBe(403);
+
+            const invalidWake = yield* callApi(
+              `leaders/${DEFAULT_LEADER_ID}/tasks/${t2.id}/wake`,
               "POST",
               { replyText: "试图唤醒非阻塞任务" },
             );

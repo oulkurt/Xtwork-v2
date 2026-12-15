@@ -21,6 +21,30 @@ const TASK_POLL_INTERVAL_MS = 400;
 const TASK_MAX_WAIT_MS = 15 * 60 * 1000;
 
 export type LeaderTaskStatus = "queued" | "in_progress" | "blocked" | "done" | "cancelled";
+export type WorkspaceMode = "read" | "write";
+export type OutcomeKind = "completed" | "needs_user" | "failed" | "stopped";
+export type TaskWaitingReason =
+  | "checkout_busy"
+  | "capacity"
+  | "navigator_paused"
+  | "preparing"
+  | "approval"
+  | "user_input"
+  | "stopping";
+
+export interface Deliverable {
+  readonly path: string;
+  readonly title: string;
+}
+
+export interface TaskThreadBinding {
+  readonly taskId: string;
+  readonly leaderId: string;
+  readonly originLeaderId: string | null;
+  readonly originThreadId: string | null;
+  readonly workspaceMode: WorkspaceMode;
+  readonly isWorkThread: boolean;
+}
 
 export const ALLOWED_TASK_TRANSITIONS: Readonly<Record<LeaderTaskStatus, ReadonlySet<LeaderTaskStatus>>> = {
   queued: new Set(["in_progress", "blocked", "done", "cancelled"]),
@@ -52,6 +76,37 @@ export function normalizeTaskStatus(value: unknown): LeaderTaskStatus {
   return "queued";
 }
 
+export function normalizeWorkspaceMode(value: unknown): WorkspaceMode {
+  return value === "read" ? "read" : "write";
+}
+
+export function normalizeOutcomeKind(value: unknown): OutcomeKind | null {
+  if (
+    value === "completed" ||
+    value === "needs_user" ||
+    value === "failed" ||
+    value === "stopped"
+  ) {
+    return value;
+  }
+  return null;
+}
+
+export function normalizeWaitingReason(value: unknown): TaskWaitingReason | null {
+  if (
+    value === "checkout_busy" ||
+    value === "capacity" ||
+    value === "navigator_paused" ||
+    value === "preparing" ||
+    value === "approval" ||
+    value === "user_input" ||
+    value === "stopping"
+  ) {
+    return value;
+  }
+  return null;
+}
+
 export function sanitizeTaskTags(raw: unknown): readonly string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -74,6 +129,32 @@ export function mergeTaskTags(
   additions: readonly string[],
 ): readonly string[] {
   return sanitizeTaskTags([...existing, ...additions]);
+}
+
+export function parseDeliverablesJson(raw: string | null | undefined): readonly Deliverable[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: Deliverable[] = [];
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as { path?: unknown }).path === "string" &&
+        typeof (item as { title?: unknown }).title === "string"
+      ) {
+        const path = (item as { path: string }).path.trim();
+        const title = (item as { title: string }).title.trim();
+        if (path && title) {
+          out.push({ path, title });
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export interface LeaderTaskRecord {
@@ -99,6 +180,22 @@ export interface LeaderTaskRecord {
   readonly updatedAt: number;
   readonly startedAt: number | null;
   readonly completedAt: number | null;
+  readonly originLeaderId: string | null;
+  readonly originThreadId: string | null;
+  readonly originRunId: string | null;
+  readonly originRequestMessageId: string | null;
+  readonly originMessageId: string | null;
+  readonly dispatchGroupId: string | null;
+  readonly dispatchHash: string | null;
+  readonly workspaceMode: WorkspaceMode;
+  readonly outcomeKind: OutcomeKind | null;
+  readonly waitingReason: TaskWaitingReason | null;
+  readonly deliverables: readonly Deliverable[];
+  readonly lastSyncedRunId: string | null;
+  readonly lastProjectedSeq: number;
+  readonly revision: number;
+  readonly launchMessageId: string | null;
+  readonly launchCancelledAt: number | null;
 }
 
 export interface LeaderTaskSummaryCounts {
@@ -109,7 +206,7 @@ export interface LeaderTaskSummaryCounts {
   readonly totalActiveCount: number;
 }
 
-interface TaskRow {
+export interface TaskRow {
   readonly id: string;
   readonly leaderId: string;
   readonly todoItemId: string | null;
@@ -130,6 +227,63 @@ interface TaskRow {
   readonly updatedAt: number;
   readonly startedAt: number | null;
   readonly completedAt: number | null;
+  readonly originLeaderId?: string | null;
+  readonly originThreadId?: string | null;
+  readonly originRunId?: string | null;
+  readonly originRequestMessageId?: string | null;
+  readonly originMessageId?: string | null;
+  readonly dispatchGroupId?: string | null;
+  readonly dispatchHash?: string | null;
+  readonly workspaceMode?: string | null;
+  readonly outcomeKind?: string | null;
+  readonly waitingReason?: string | null;
+  readonly deliverablesJson?: string | null;
+  readonly lastSyncedRunId?: string | null;
+  readonly lastProjectedSeq?: number | null;
+  readonly revision?: number | null;
+  readonly launchMessageId?: string | null;
+  readonly launchCancelledAt?: number | null;
+}
+
+export const TASK_ROW_COLUMNS_SQL = `id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
+  project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
+  result_summary AS "resultSummary", handoff_note AS "handoffNote",
+  handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
+  attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
+  created_at AS "createdAt", updated_at AS "updatedAt",
+  started_at AS "startedAt", completed_at AS "completedAt",
+  origin_leader_id AS "originLeaderId", origin_thread_id AS "originThreadId",
+  origin_run_id AS "originRunId", origin_request_message_id AS "originRequestMessageId",
+  origin_message_id AS "originMessageId", dispatch_group_id AS "dispatchGroupId",
+  dispatch_hash AS "dispatchHash", workspace_mode AS "workspaceMode",
+  outcome_kind AS "outcomeKind", waiting_reason AS "waitingReason",
+  deliverables_json AS "deliverablesJson", last_synced_run_id AS "lastSyncedRunId",
+  last_projected_seq AS "lastProjectedSeq", revision,
+  launch_message_id AS "launchMessageId", launch_cancelled_at AS "launchCancelledAt"`;
+
+export function isCancelledInitialLaunchRun(
+  task: {
+    readonly launchCancelledAt: number | null;
+    readonly launchMessageId: string | null;
+    readonly lastSyncedRunId: string | null;
+  },
+  run: {
+    readonly id: string;
+    readonly userMessageId?: string | null | undefined;
+  },
+  hasPreLaunchStopReport = false,
+): boolean {
+  if (task.launchCancelledAt === null && !hasPreLaunchStopReport) {
+    return false;
+  }
+  const runUserMessageId = run.userMessageId ?? null;
+  if (runUserMessageId !== null && runUserMessageId.startsWith("work-continue-msg:")) {
+    return false;
+  }
+  if (task.launchMessageId !== null && runUserMessageId !== null) {
+    return runUserMessageId === task.launchMessageId;
+  }
+  return task.lastSyncedRunId === null || task.lastSyncedRunId === run.id;
 }
 
 function parseTagsJson(raw: string): readonly string[] {
@@ -141,7 +295,7 @@ function parseTagsJson(raw: string): readonly string[] {
 }
 
 export function buildTaskExecutionPrompt(input: {
-  readonly task: LeaderTaskRecord;
+  readonly task: Pick<LeaderTaskRecord, "id" | "title" | "description" | "tags" | "handoffNote">;
   readonly isWakeup: boolean;
   readonly fromLeaderName?: string;
 }): string {
@@ -198,6 +352,8 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     readonly status: LeaderTaskStatus;
     readonly summary?: string | null;
   }) => Effect.Effect<void>;
+  readonly onStopWorkThread?: (taskId: string) => Effect.Effect<unknown, ImError>;
+  readonly onTaskMutated?: (taskId: string) => Effect.Effect<void>;
   readonly pollIntervalMs?: number;
   readonly maxWaitMs?: number;
 }) {
@@ -205,7 +361,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
   const pollIntervalMs = deps.pollIntervalMs ?? TASK_POLL_INTERVAL_MS;
   const maxWaitMs = deps.maxWaitMs ?? TASK_MAX_WAIT_MS;
   const leaderSemaphores = new Map<string, Semaphore.Semaphore>();
-  const taskBindingByThread = new Map<string, { readonly taskId: string; readonly leaderId: string }>();
+  const taskBindingByThread = new Map<string, TaskThreadBinding>();
 
   const semaphoreForLeader = (leaderId: string): Semaphore.Semaphore => {
     let sem = leaderSemaphores.get(leaderId);
@@ -216,40 +372,138 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     return sem;
   };
 
-  yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_tasks (
-    id TEXT PRIMARY KEY,
-    leader_id TEXT NOT NULL,
-    todo_item_id TEXT,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    project_id TEXT,
-    status TEXT NOT NULL DEFAULT 'queued',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    blocked_reason TEXT,
-    result_summary TEXT,
-    handoff_note TEXT,
-    handoff_from_leader_id TEXT,
-    thread_id TEXT,
-    run_id TEXT,
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    max_attempts INTEGER NOT NULL DEFAULT 5,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    started_at INTEGER,
-    completed_at INTEGER
-  )`;
-  yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_tasks_leader_status
-    ON xtwork_leader_tasks(leader_id, status, created_at ASC)`;
-  yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_tasks_todo
-    ON xtwork_leader_tasks(todo_item_id, updated_at DESC)`;
-  yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_tasks_thread
-    ON xtwork_leader_tasks(thread_id)`;
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_tasks (
+        id TEXT PRIMARY KEY,
+        leader_id TEXT NOT NULL,
+        todo_item_id TEXT,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        project_id TEXT,
+        status TEXT NOT NULL DEFAULT 'queued',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        blocked_reason TEXT,
+        result_summary TEXT,
+        handoff_note TEXT,
+        handoff_from_leader_id TEXT,
+        thread_id TEXT,
+        run_id TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        started_at INTEGER,
+        completed_at INTEGER,
+        origin_leader_id TEXT,
+        origin_thread_id TEXT,
+        origin_run_id TEXT,
+        origin_request_message_id TEXT,
+        origin_message_id TEXT,
+        dispatch_group_id TEXT,
+        dispatch_hash TEXT,
+        workspace_mode TEXT NOT NULL DEFAULT 'write' CHECK(workspace_mode IN ('read','write')),
+        outcome_kind TEXT CHECK(outcome_kind IN ('completed','needs_user','failed','stopped')),
+        waiting_reason TEXT CHECK(waiting_reason IN (
+          'checkout_busy','capacity','navigator_paused','preparing',
+          'approval','user_input','stopping'
+        )),
+        deliverables_json TEXT NOT NULL DEFAULT '[]'
+          CHECK(json_valid(deliverables_json) AND json_type(deliverables_json)='array'),
+        last_synced_run_id TEXT,
+        last_projected_seq INTEGER NOT NULL DEFAULT 0 CHECK(last_projected_seq >= 0),
+        revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
+        launch_message_id TEXT,
+        launch_cancelled_at INTEGER
+      )`;
+
+      const taskCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_leader_tasks)`;
+      const hasCol = (name: string) => taskCols.some((c) => c.name === name);
+      if (!hasCol("origin_leader_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN origin_leader_id TEXT`;
+      }
+      if (!hasCol("origin_thread_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN origin_thread_id TEXT`;
+      }
+      if (!hasCol("origin_run_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN origin_run_id TEXT`;
+      }
+      if (!hasCol("origin_request_message_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN origin_request_message_id TEXT`;
+      }
+      if (!hasCol("origin_message_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN origin_message_id TEXT`;
+      }
+      if (!hasCol("dispatch_group_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN dispatch_group_id TEXT`;
+      }
+      if (!hasCol("dispatch_hash")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN dispatch_hash TEXT`;
+      }
+      if (!hasCol("workspace_mode")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN workspace_mode TEXT NOT NULL DEFAULT 'write' CHECK(workspace_mode IN ('read','write'))`;
+      }
+      if (!hasCol("outcome_kind")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN outcome_kind TEXT CHECK(outcome_kind IN ('completed','needs_user','failed','stopped'))`;
+      }
+      if (!hasCol("waiting_reason")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN waiting_reason TEXT CHECK(waiting_reason IN (
+          'checkout_busy','capacity','navigator_paused','preparing',
+          'approval','user_input','stopping'
+        ))`;
+      }
+      if (!hasCol("deliverables_json")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN deliverables_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(deliverables_json) AND json_type(deliverables_json)='array')`;
+      }
+      if (!hasCol("last_synced_run_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN last_synced_run_id TEXT`;
+      }
+      if (!hasCol("last_projected_seq")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN last_projected_seq INTEGER NOT NULL DEFAULT 0 CHECK(last_projected_seq >= 0)`;
+      }
+      if (!hasCol("revision")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0)`;
+      }
+      if (!hasCol("launch_message_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN launch_message_id TEXT`;
+      }
+      if (!hasCol("launch_cancelled_at")) {
+        yield* sql`ALTER TABLE xtwork_leader_tasks ADD COLUMN launch_cancelled_at INTEGER`;
+      }
+
+      yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_tasks_leader_status
+        ON xtwork_leader_tasks(leader_id, status, created_at ASC)`;
+      yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_tasks_todo
+        ON xtwork_leader_tasks(todo_item_id, updated_at DESC)`;
+      yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_tasks_thread
+        ON xtwork_leader_tasks(thread_id)`;
+      yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS ux_leader_work_thread
+        ON xtwork_leader_tasks(thread_id)
+        WHERE thread_id IS NOT NULL AND origin_thread_id IS NOT NULL`;
+      yield* sql`CREATE INDEX IF NOT EXISTS ix_leader_work_origin
+        ON xtwork_leader_tasks(
+          origin_leader_id, origin_thread_id, origin_message_id, created_at, id
+        )`;
+      yield* sql`CREATE INDEX IF NOT EXISTS ix_leader_work_group
+        ON xtwork_leader_tasks(dispatch_group_id, id)`;
+      yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_task_run_meta (
+        task_id TEXT NOT NULL REFERENCES xtwork_leader_tasks(id),
+        run_id TEXT NOT NULL,
+        outcome_kind TEXT CHECK(outcome_kind IN ('completed','needs_user','failed','stopped')),
+        result_summary TEXT,
+        blocked_reason TEXT,
+        deliverables_json TEXT NOT NULL DEFAULT '[]'
+          CHECK(json_valid(deliverables_json) AND json_type(deliverables_json)='array'),
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(task_id, run_id)
+      )`;
+    }),
+  );
+
+  const selectCols = sql.unsafe(TASK_ROW_COLUMNS_SQL);
 
   const hydrateRow = (row: TaskRow): LeaderTaskRecord => {
     const leader = deps.leaders.getLeaderSync(row.leaderId);
-    if (row.threadId) {
-      taskBindingByThread.set(row.threadId, { taskId: row.id, leaderId: row.leaderId });
-    }
     return {
       id: row.id,
       leaderId: row.leaderId,
@@ -273,19 +527,74 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       updatedAt: Number(row.updatedAt),
       startedAt: row.startedAt === null || row.startedAt === undefined ? null : Number(row.startedAt),
       completedAt: row.completedAt === null || row.completedAt === undefined ? null : Number(row.completedAt),
+      originLeaderId: row.originLeaderId ?? null,
+      originThreadId: row.originThreadId ?? null,
+      originRunId: row.originRunId ?? null,
+      originRequestMessageId: row.originRequestMessageId ?? null,
+      originMessageId: row.originMessageId ?? null,
+      dispatchGroupId: row.dispatchGroupId ?? null,
+      dispatchHash: row.dispatchHash ?? null,
+      workspaceMode: normalizeWorkspaceMode(row.workspaceMode),
+      outcomeKind: normalizeOutcomeKind(row.outcomeKind),
+      waitingReason: normalizeWaitingReason(row.waitingReason),
+      deliverables: parseDeliverablesJson(row.deliverablesJson),
+      lastSyncedRunId: row.lastSyncedRunId ?? null,
+      lastProjectedSeq: Number(row.lastProjectedSeq ?? 0),
+      revision: Number(row.revision ?? 0),
+      launchMessageId: row.launchMessageId ?? null,
+      launchCancelledAt:
+        row.launchCancelledAt === null || row.launchCancelledAt === undefined
+          ? null
+          : Number(row.launchCancelledAt),
     };
   };
 
-  const existingBound = yield* sql<{ readonly id: string; readonly leaderId: string; readonly threadId: string }>`
-    SELECT id, leader_id AS "leaderId", thread_id AS "threadId"
+  const syncTaskBindingCache = (task: Pick<LeaderTaskRecord, "id" | "leaderId" | "threadId" | "originLeaderId" | "originThreadId" | "workspaceMode">) => {
+    if (!task.threadId) return;
+    taskBindingByThread.set(task.threadId, {
+      taskId: task.id,
+      leaderId: task.leaderId,
+      originLeaderId: task.originLeaderId,
+      originThreadId: task.originThreadId,
+      workspaceMode: task.workspaceMode,
+      isWorkThread: task.originThreadId !== null,
+    });
+  };
+
+  const registerTaskBindings = (
+    tasks: ReadonlyArray<Pick<LeaderTaskRecord, "id" | "leaderId" | "threadId" | "originLeaderId" | "originThreadId" | "workspaceMode">>,
+  ) => {
+    for (const task of tasks) {
+      syncTaskBindingCache(task);
+    }
+  };
+
+  const existingBound = yield* sql<{
+    readonly id: string;
+    readonly leaderId: string;
+    readonly threadId: string;
+    readonly originLeaderId: string | null;
+    readonly originThreadId: string | null;
+    readonly workspaceMode: string | null;
+  }>`
+    SELECT id, leader_id AS "leaderId", thread_id AS "threadId",
+      origin_leader_id AS "originLeaderId", origin_thread_id AS "originThreadId",
+      workspace_mode AS "workspaceMode"
     FROM xtwork_leader_tasks
     WHERE thread_id IS NOT NULL
   `;
   for (const row of existingBound) {
-    taskBindingByThread.set(row.threadId, { taskId: row.id, leaderId: row.leaderId });
+    taskBindingByThread.set(row.threadId, {
+      taskId: row.id,
+      leaderId: row.leaderId,
+      originLeaderId: row.originLeaderId ?? null,
+      originThreadId: row.originThreadId ?? null,
+      workspaceMode: normalizeWorkspaceMode(row.workspaceMode),
+      isWorkThread: row.originThreadId !== null,
+    });
   }
 
-  const getTaskBindingByThreadSync = (threadId: string | undefined) =>
+  const getTaskBindingByThreadSync = (threadId: string | undefined): TaskThreadBinding | undefined =>
     threadId ? taskBindingByThread.get(threadId) : undefined;
 
   const isLeaderTaskThreadSync = (threadId: string | undefined): boolean =>
@@ -293,37 +602,50 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
 
   const getTask = (taskId: string) =>
     sql<TaskRow>`
-      SELECT id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-        project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-        result_summary AS "resultSummary", handoff_note AS "handoffNote",
-        handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-        attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-        created_at AS "createdAt", updated_at AS "updatedAt",
-        started_at AS "startedAt", completed_at AS "completedAt"
+      SELECT ${selectCols}
       FROM xtwork_leader_tasks
       WHERE id = ${taskId}
       LIMIT 1
     `.pipe(Effect.map(([row]) => (row ? hydrateRow(row) : undefined)));
 
+  const getTaskByThreadId = (threadId: string) =>
+    sql<TaskRow>`
+      SELECT ${selectCols}
+      FROM xtwork_leader_tasks
+      WHERE thread_id = ${threadId}
+      ORDER BY (origin_thread_id IS NOT NULL) DESC, updated_at DESC
+      LIMIT 1
+    `.pipe(Effect.map(([row]) => (row ? hydrateRow(row) : undefined)));
+
+  const getTasksByDispatchGroup = (dispatchGroupId: string) =>
+    sql<TaskRow>`
+      SELECT ${selectCols}
+      FROM xtwork_leader_tasks
+      WHERE dispatch_group_id = ${dispatchGroupId}
+      ORDER BY id ASC
+    `.pipe(Effect.map((rows) => rows.map(hydrateRow)));
+
   const listTasks = Effect.fnUntraced(function* (filter?: {
+    readonly taskId?: string;
     readonly leaderId?: string;
     readonly status?: LeaderTaskStatus;
     readonly todoItemId?: string;
+    readonly originLeaderId?: string;
+    readonly originThreadId?: string;
+    readonly dispatchGroupId?: string;
     readonly limit?: number;
   }) {
     const limit = Math.max(1, Math.min(filter?.limit ?? 100, 200));
     const rows = yield* sql<TaskRow>`
-      SELECT id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-        project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-        result_summary AS "resultSummary", handoff_note AS "handoffNote",
-        handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-        attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-        created_at AS "createdAt", updated_at AS "updatedAt",
-        started_at AS "startedAt", completed_at AS "completedAt"
+      SELECT ${selectCols}
       FROM xtwork_leader_tasks
-      WHERE (${filter?.leaderId ?? null} IS NULL OR leader_id = ${filter?.leaderId ?? null})
+      WHERE (${filter?.taskId ?? null} IS NULL OR id = ${filter?.taskId ?? null})
+        AND (${filter?.leaderId ?? null} IS NULL OR leader_id = ${filter?.leaderId ?? null})
         AND (${filter?.status ?? null} IS NULL OR status = ${filter?.status ?? null})
         AND (${filter?.todoItemId ?? null} IS NULL OR todo_item_id = ${filter?.todoItemId ?? null})
+        AND (${filter?.originLeaderId ?? null} IS NULL OR origin_leader_id = ${filter?.originLeaderId ?? null})
+        AND (${filter?.originThreadId ?? null} IS NULL OR origin_thread_id = ${filter?.originThreadId ?? null})
+        AND (${filter?.dispatchGroupId ?? null} IS NULL OR dispatch_group_id = ${filter?.dispatchGroupId ?? null})
       ORDER BY
         CASE status
           WHEN 'blocked' THEN 0
@@ -333,7 +655,8 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
           ELSE 4
         END ASC,
         updated_at DESC,
-        created_at DESC
+        created_at DESC,
+        id ASC
       LIMIT ${limit}
     `;
     return rows.map(hydrateRow);
@@ -345,10 +668,12 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
   const syncTodoBestEffort = (
     todoItemId: string | null,
     status: LeaderTaskStatus,
+    outcomeKind: OutcomeKind | null,
     summary?: string | null,
   ) => {
     if (!todoItemId || !deps.onTodoSync) return Effect.void;
-    return deps.onTodoSync({ todoItemId, status, summary }).pipe(Effect.ignore);
+    if (status === "done" && outcomeKind !== "completed") return Effect.void;
+    return deps.onTodoSync({ todoItemId, status, ...(summary !== undefined ? { summary } : {}) }).pipe(Effect.ignore);
   };
 
   const waitAndSettleTaskRun = Effect.fnUntraced(function* (input: {
@@ -398,13 +723,16 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
           yield* sql`
             UPDATE xtwork_leader_tasks
             SET status = 'done',
+                outcome_kind = 'completed',
                 result_summary = ${summary},
                 blocked_reason = NULL,
+                waiting_reason = NULL,
+                revision = revision + 1,
                 updated_at = ${now},
                 completed_at = ${now}
             WHERE id = ${input.taskId} AND status = 'in_progress' AND run_id = ${input.runId}
           `;
-          yield* syncTodoBestEffort(refreshed.todoItemId, "done", summary);
+          yield* syncTodoBestEffort(refreshed.todoItemId, "done", "completed", summary);
         } else {
           const reason =
             run.status === "interrupted" || run.status === "cancelled"
@@ -413,12 +741,15 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
           yield* sql`
             UPDATE xtwork_leader_tasks
             SET status = 'blocked',
+                outcome_kind = 'failed',
                 blocked_reason = ${reason},
+                waiting_reason = NULL,
                 result_summary = COALESCE(${assistantReply || null}, result_summary),
+                revision = revision + 1,
                 updated_at = ${now}
             WHERE id = ${input.taskId} AND status = 'in_progress' AND run_id = ${input.runId}
           `;
-          yield* syncTodoBestEffort(refreshed.todoItemId, "blocked", reason);
+          yield* syncTodoBestEffort(refreshed.todoItemId, "blocked", "failed", reason);
         }
         return;
       }
@@ -432,11 +763,14 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       yield* sql`
         UPDATE xtwork_leader_tasks
         SET status = 'blocked',
+            outcome_kind = 'failed',
             blocked_reason = ${reason},
+            waiting_reason = NULL,
+            revision = revision + 1,
             updated_at = ${now}
         WHERE id = ${input.taskId} AND status = 'in_progress' AND run_id = ${input.runId}
       `;
-      yield* syncTodoBestEffort(timedOut.todoItemId, "blocked", reason);
+      yield* syncTodoBestEffort(timedOut.todoItemId, "blocked", "failed", reason);
     }
   });
 
@@ -446,7 +780,9 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       yield* sql`
         UPDATE xtwork_leader_tasks
         SET status = 'blocked',
+            outcome_kind = 'failed',
             blocked_reason = ${"对话编排服务暂不可用，请稍后唤醒重试。"},
+            revision = revision + 1,
             updated_at = ${now}
         WHERE id = ${task.id} AND status = 'in_progress'
       `;
@@ -507,7 +843,9 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
         yield* sql`
           UPDATE xtwork_leader_tasks
           SET status = 'blocked',
+              outcome_kind = 'failed',
               blocked_reason = ${created.failure instanceof Error ? created.failure.message : "无法创建任务执行对话。"},
+              revision = revision + 1,
               updated_at = ${now}
           WHERE id = ${task.id} AND status = 'in_progress'
         `;
@@ -515,12 +853,19 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       }
     }
 
-    taskBindingByThread.set(targetThreadId, { taskId: task.id, leaderId: task.leaderId });
     yield* sql`
       UPDATE xtwork_leader_tasks
-      SET thread_id = ${targetThreadId}, updated_at = ${Date.now()}
+      SET thread_id = ${targetThreadId}, revision = revision + 1, updated_at = ${Date.now()}
       WHERE id = ${task.id}
     `;
+    syncTaskBindingCache({
+      id: task.id,
+      leaderId: task.leaderId,
+      threadId: targetThreadId,
+      originLeaderId: task.originLeaderId,
+      originThreadId: task.originThreadId,
+      workspaceMode: task.workspaceMode,
+    });
 
     const fromLeader = task.handoffFromLeaderId
       ? deps.leaders.getLeaderSync(task.handoffFromLeaderId)
@@ -528,7 +873,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     const promptText = buildTaskExecutionPrompt({
       task,
       isWakeup,
-      fromLeaderName: fromLeader?.name,
+      ...(fromLeader?.name !== undefined ? { fromLeaderName: fromLeader.name } : {}),
     });
     const messageId = MessageId.make(`xtwork-task:${task.id}:${task.attemptCount}`);
     const commandId = CommandId.make(`xtwork-task-run:${task.id}:${task.attemptCount}:${randomUUID().slice(0, 6)}`);
@@ -557,11 +902,13 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       yield* sql`
         UPDATE xtwork_leader_tasks
         SET status = 'blocked',
+            outcome_kind = 'failed',
             blocked_reason = ${reason},
+            revision = revision + 1,
             updated_at = ${now}
         WHERE id = ${task.id} AND status = 'in_progress'
       `;
-      yield* syncTodoBestEffort(task.todoItemId, "blocked", reason);
+      yield* syncTodoBestEffort(task.todoItemId, "blocked", "failed", reason);
       return;
     }
 
@@ -586,7 +933,9 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       yield* sql`
         UPDATE xtwork_leader_tasks
         SET status = 'blocked',
+            outcome_kind = 'failed',
             blocked_reason = ${"未能确认后台任务回合启动，请点击唤醒重试。"},
+            revision = revision + 1,
             updated_at = ${now}
         WHERE id = ${task.id} AND status = 'in_progress'
       `;
@@ -595,7 +944,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
 
     yield* sql`
       UPDATE xtwork_leader_tasks
-      SET run_id = ${runId}, updated_at = ${Date.now()}
+      SET run_id = ${runId}, revision = revision + 1, updated_at = ${Date.now()}
       WHERE id = ${task.id}
     `;
     yield* waitAndSettleTaskRun({
@@ -618,15 +967,9 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
           const claimed = yield* sql.withTransaction(
             Effect.gen(function* () {
               const [nextRow] = yield* sql<TaskRow>`
-                SELECT id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-                  project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-                  result_summary AS "resultSummary", handoff_note AS "handoffNote",
-                  handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-                  attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-                  created_at AS "createdAt", updated_at AS "updatedAt",
-                  started_at AS "startedAt", completed_at AS "completedAt"
+                SELECT ${selectCols}
                 FROM xtwork_leader_tasks
-                WHERE leader_id = ${leaderId} AND status = 'queued'
+                WHERE leader_id = ${leaderId} AND status = 'queued' AND origin_thread_id IS NULL
                 ORDER BY created_at ASC, id ASC
                 LIMIT 1
               `;
@@ -636,7 +979,9 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
                 yield* sql`
                   UPDATE xtwork_leader_tasks
                   SET status = 'blocked',
+                      outcome_kind = 'failed',
                       blocked_reason = ${`已达到最大自动执行次数（${nextRow.maxAttempts} 次），请人工确认后再唤醒。`},
+                      revision = revision + 1,
                       updated_at = ${now}
                   WHERE id = ${nextRow.id}
                 `;
@@ -647,21 +992,17 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
                 SET status = 'in_progress',
                     attempt_count = attempt_count + 1,
                     started_at = COALESCE(started_at, ${now}),
+                    revision = revision + 1,
                     updated_at = ${now}
-                WHERE id = ${nextRow.id} AND status = 'queued'
-                RETURNING id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-                  project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-                  result_summary AS "resultSummary", handoff_note AS "handoffNote",
-                  handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-                  attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-                  created_at AS "createdAt", updated_at AS "updatedAt",
-                  started_at AS "startedAt", completed_at AS "completedAt"
+                WHERE id = ${nextRow.id} AND status = 'queued' AND origin_thread_id IS NULL
+                RETURNING ${selectCols}
               `;
               return updated ? hydrateRow(updated) : undefined;
             }),
           );
           if (claimed === undefined) return;
           if (claimed === null) continue;
+          syncTaskBindingCache(claimed);
           yield* executeSingleTask(claimed);
         }
       }),
@@ -718,13 +1059,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       Effect.gen(function* () {
         if (todoItemId) {
           const [existingActive] = yield* sql<TaskRow>`
-            SELECT id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-              project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-              result_summary AS "resultSummary", handoff_note AS "handoffNote",
-              handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-              attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-              created_at AS "createdAt", updated_at AS "updatedAt",
-              started_at AS "startedAt", completed_at AS "completedAt"
+            SELECT ${selectCols}
             FROM xtwork_leader_tasks
             WHERE todo_item_id = ${todoItemId}
               AND status IN ('queued', 'in_progress', 'blocked')
@@ -747,18 +1082,13 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
             ${JSON.stringify(tags)}, ${null}, ${null}, ${null}, ${null},
             ${null}, ${null}, ${0}, ${maxAttempts}, ${now}, ${now}, ${null}, ${null}
           )
-          RETURNING id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-            project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-            result_summary AS "resultSummary", handoff_note AS "handoffNote",
-            handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-            attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-            created_at AS "createdAt", updated_at AS "updatedAt",
-            started_at AS "startedAt", completed_at AS "completedAt"
+          RETURNING ${selectCols}
         `;
         return { task: hydrateRow(inserted!), deduped: false as const };
       }),
     );
 
+    syncTaskBindingCache(result.task);
     if (!result.deduped && input.executeInline) {
       yield* drainLeaderQueue(leader.id);
       const finalTask = (yield* getTask(result.task.id)) ?? result.task;
@@ -774,9 +1104,12 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     readonly taskId: string;
     readonly actor: "user" | "bot";
     readonly callerLeaderId?: string;
+    readonly callerRunId?: string;
     readonly status?: LeaderTaskStatus;
+    readonly outcomeKind?: OutcomeKind;
     readonly blockedReason?: string | null;
     readonly resultSummary?: string | null;
+    readonly deliverables?: readonly Deliverable[];
     readonly tags?: readonly string[];
     readonly addTags?: readonly string[];
   }) {
@@ -784,9 +1117,142 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     if (!existing) {
       return yield* new ImError({ message: "找不到对应的后台任务。", code: "TASK_NOT_FOUND" });
     }
+    if (existing.originThreadId !== null && input.actor !== "bot") {
+      return yield* new ImError({
+        message: "工作线程状态由真实线程执行同步，不可通过旧版任务面板直接改写。",
+        code: "WORK_THREAD_UPDATE_FORBIDDEN",
+      });
+    }
     if (input.actor === "bot" && input.callerLeaderId && existing.leaderId !== input.callerLeaderId) {
       return yield* new ImError({ message: "无权修改其他领航员的任务。", code: "TASK_FORBIDDEN" });
     }
+
+    const isWorkThreadBotUpdate = input.actor === "bot" && existing.originThreadId !== null;
+    if (isWorkThreadBotUpdate) {
+      if (!input.callerRunId || !existing.runId || input.callerRunId !== existing.runId) {
+        return yield* new ImError({
+          message: "工作线程仅可在当前活跃运行中更新自身绑定任务。",
+          code: "TASK_RUN_MISMATCH",
+        });
+      }
+      const callerRunId = input.callerRunId;
+      const updated = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [currentRow] = yield* sql<TaskRow>`
+            SELECT ${selectCols}
+            FROM xtwork_leader_tasks
+            WHERE id = ${existing.id} AND run_id = ${callerRunId}
+            LIMIT 1
+          `;
+          if (!currentRow) {
+            return yield* new ImError({
+              message: "任务运行已变更，无法写入过期的状态更新。",
+              code: "TASK_RUN_MISMATCH",
+            });
+          }
+          const current = hydrateRow(currentRow);
+          const [prevMeta] = yield* sql<{
+            readonly outcomeKind: string | null;
+            readonly resultSummary: string | null;
+            readonly blockedReason: string | null;
+            readonly deliverablesJson: string;
+          }>`
+            SELECT outcome_kind AS "outcomeKind",
+                   result_summary AS "resultSummary",
+                   blocked_reason AS "blockedReason",
+                   deliverables_json AS "deliverablesJson"
+            FROM xtwork_leader_task_run_meta
+            WHERE task_id = ${current.id} AND run_id = ${callerRunId}
+            LIMIT 1
+          `;
+          const baseOutcome = prevMeta
+            ? normalizeOutcomeKind(prevMeta.outcomeKind)
+            : current.outcomeKind;
+          const baseBlockedReason = prevMeta ? prevMeta.blockedReason : current.blockedReason;
+          const baseResultSummary = prevMeta ? prevMeta.resultSummary : current.resultSummary;
+          const baseDeliverables = prevMeta
+            ? parseDeliverablesJson(prevMeta.deliverablesJson)
+            : current.deliverables;
+
+          const nextOutcome: OutcomeKind | null =
+            input.outcomeKind !== undefined
+              ? input.outcomeKind
+              : input.status === "done"
+                ? "completed"
+                : input.status === "blocked"
+                  ? "needs_user"
+                  : baseOutcome;
+          const blockedReason =
+            nextOutcome === "needs_user" || input.status === "blocked"
+              ? (input.blockedReason ?? baseBlockedReason ?? "").trim()
+              : input.blockedReason !== undefined
+                ? (input.blockedReason ?? "").trim() || null
+                : nextOutcome === "completed"
+                  ? null
+                  : baseBlockedReason;
+          if ((nextOutcome === "needs_user" || input.status === "blocked") && !blockedReason) {
+            return yield* new ImError({
+              message: "将任务标记为需要用户确认时必须写明具体问题或原因。",
+              code: "BLOCKED_REASON_REQUIRED",
+            });
+          }
+          const resultSummary =
+            input.resultSummary !== undefined
+              ? (input.resultSummary ?? "").trim() || null
+              : baseResultSummary;
+          const nextDeliverables =
+            input.deliverables !== undefined ? input.deliverables : baseDeliverables;
+          const nextTags =
+            input.tags !== undefined
+              ? sanitizeTaskTags(input.tags)
+              : input.addTags !== undefined
+                ? mergeTaskTags(current.tags, input.addTags)
+                : current.tags;
+          const deliverablesJson = JSON.stringify(nextDeliverables);
+          const now = Date.now();
+          yield* sql`
+            INSERT INTO xtwork_leader_task_run_meta (
+              task_id, run_id, outcome_kind, result_summary, blocked_reason, deliverables_json, updated_at
+            )
+            VALUES (
+              ${current.id}, ${callerRunId}, ${nextOutcome}, ${resultSummary},
+              ${blockedReason}, ${deliverablesJson}, ${now}
+            )
+            ON CONFLICT(task_id, run_id) DO UPDATE SET
+              outcome_kind = excluded.outcome_kind,
+              result_summary = excluded.result_summary,
+              blocked_reason = excluded.blocked_reason,
+              deliverables_json = excluded.deliverables_json,
+              updated_at = excluded.updated_at
+          `;
+          const [updatedRow] = yield* sql<TaskRow>`
+            UPDATE xtwork_leader_tasks
+            SET outcome_kind = ${nextOutcome},
+                tags_json = ${JSON.stringify(nextTags)},
+                blocked_reason = ${blockedReason},
+                result_summary = ${resultSummary},
+                deliverables_json = ${deliverablesJson},
+                revision = revision + 1,
+                updated_at = ${now}
+            WHERE id = ${current.id} AND run_id = ${callerRunId}
+            RETURNING ${selectCols}
+          `;
+          if (!updatedRow) {
+            return yield* new ImError({
+              message: "任务运行已变更，无法写入过期的状态更新。",
+              code: "TASK_RUN_MISMATCH",
+            });
+          }
+          return hydrateRow(updatedRow);
+        }),
+      );
+      syncTaskBindingCache(updated);
+      if (deps.onTaskMutated) {
+        yield* deps.onTaskMutated(updated.id).pipe(Effect.ignore);
+      }
+      return updated;
+    }
+
     const nextStatus = input.status ?? existing.status;
     if (!canTransitionTaskStatus(existing.status, nextStatus)) {
       return yield* new ImError({
@@ -804,10 +1270,21 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
         code: "BLOCKED_REASON_REQUIRED",
       });
     }
+    const nextOutcome: OutcomeKind | null =
+      input.outcomeKind !== undefined
+        ? input.outcomeKind
+        : nextStatus === "done"
+          ? "completed"
+          : nextStatus === "cancelled"
+            ? "stopped"
+            : nextStatus === "blocked"
+              ? existing.outcomeKind ?? "needs_user"
+              : null;
     const resultSummary =
       input.resultSummary !== undefined
         ? (input.resultSummary ?? "").trim() || null
         : existing.resultSummary;
+    const nextDeliverables = input.deliverables !== undefined ? input.deliverables : existing.deliverables;
     const nextTags =
       input.tags !== undefined
         ? sanitizeTaskTags(input.tags)
@@ -822,25 +1299,24 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     const [updatedRow] = yield* sql<TaskRow>`
       UPDATE xtwork_leader_tasks
       SET status = ${nextStatus},
+          outcome_kind = ${nextOutcome},
           tags_json = ${JSON.stringify(nextTags)},
           blocked_reason = ${blockedReason},
           result_summary = ${resultSummary},
+          deliverables_json = ${JSON.stringify(nextDeliverables)},
+          revision = revision + 1,
           updated_at = ${now},
           completed_at = ${completedAt}
       WHERE id = ${existing.id}
-      RETURNING id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-        project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-        result_summary AS "resultSummary", handoff_note AS "handoffNote",
-        handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-        attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-        created_at AS "createdAt", updated_at AS "updatedAt",
-        started_at AS "startedAt", completed_at AS "completedAt"
+      RETURNING ${selectCols}
     `;
     const updated = hydrateRow(updatedRow!);
+    syncTaskBindingCache(updated);
     if (nextStatus === "done" || nextStatus === "blocked") {
       yield* syncTodoBestEffort(
         updated.todoItemId,
         nextStatus,
+        updated.outcomeKind,
         nextStatus === "done" ? updated.resultSummary : updated.blockedReason,
       );
     }
@@ -860,6 +1336,12 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     const existing = yield* getTask(input.taskId);
     if (!existing) {
       return yield* new ImError({ message: "找不到对应的后台任务。", code: "TASK_NOT_FOUND" });
+    }
+    if (existing.originThreadId !== null) {
+      return yield* new ImError({
+        message: "工作线程不支持旧版转交，请在总主管处重新派单。",
+        code: "WORK_THREAD_HANDOFF_FORBIDDEN",
+      });
     }
     if (input.actor === "bot" && input.callerLeaderId && existing.leaderId !== input.callerLeaderId) {
       return yield* new ImError({ message: "无权转交其他领航员的任务。", code: "TASK_FORBIDDEN" });
@@ -889,18 +1371,16 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
           handoff_note = ${handoffNote},
           thread_id = NULL,
           run_id = NULL,
+          revision = revision + 1,
           updated_at = ${now},
           completed_at = NULL
       WHERE id = ${existing.id}
-      RETURNING id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-        project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-        result_summary AS "resultSummary", handoff_note AS "handoffNote",
-        handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-        attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-        created_at AS "createdAt", updated_at AS "updatedAt",
-        started_at AS "startedAt", completed_at AS "completedAt"
+      RETURNING ${selectCols}
     `;
     const handed = hydrateRow(updatedRow!);
+    if (existing.threadId) {
+      taskBindingByThread.delete(existing.threadId);
+    }
     if (input.executeInline && targetLeader.status === "active") {
       yield* drainLeaderQueue(targetLeader.id);
       return (yield* getTask(handed.id)) ?? handed;
@@ -922,6 +1402,12 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     if (!existing) {
       return yield* new ImError({ message: "找不到对应的后台任务。", code: "TASK_NOT_FOUND" });
     }
+    if (existing.originThreadId !== null) {
+      return yield* new ImError({
+        message: "工作线程不支持旧版唤醒操作，请在总主管对话中继续任务。",
+        code: "WORK_THREAD_WAKE_FORBIDDEN",
+      });
+    }
     if (existing.status !== "blocked") {
       return yield* new ImError({
         message: "仅处于阻塞状态的任务可执行唤醒。",
@@ -939,25 +1425,23 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     const [updatedRow] = yield* sql<TaskRow>`
       UPDATE xtwork_leader_tasks
       SET status = 'queued',
+          outcome_kind = NULL,
+          waiting_reason = NULL,
           tags_json = ${JSON.stringify(nextTags)},
           blocked_reason = NULL,
           handoff_note = ${reply},
           max_attempts = ${nextMaxAttempts},
+          revision = revision + 1,
           updated_at = ${now},
           completed_at = NULL
       WHERE id = ${existing.id} AND status = 'blocked'
-      RETURNING id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-        project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-        result_summary AS "resultSummary", handoff_note AS "handoffNote",
-        handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-        attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-        created_at AS "createdAt", updated_at AS "updatedAt",
-        started_at AS "startedAt", completed_at AS "completedAt"
+      RETURNING ${selectCols}
     `;
     if (!updatedRow) {
       return yield* new ImError({ message: "任务状态已变化，无法唤醒。", code: "TASK_NOT_BLOCKED" });
     }
     const woken = hydrateRow(updatedRow);
+    syncTaskBindingCache(woken);
     if (input.executeInline && leader.status === "active") {
       yield* drainLeaderQueue(leader.id);
       return (yield* getTask(woken.id)) ?? woken;
@@ -976,21 +1460,30 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     if (existing.status === "cancelled" || existing.status === "done") {
       return existing;
     }
+    if (existing.originThreadId !== null) {
+      if (!deps.onStopWorkThread) {
+        return yield* new ImError({
+          message: "工作线程停止必须经过调度器确认，当前调度服务暂不可用。",
+          code: "WORK_THREAD_SCHEDULER_UNAVAILABLE",
+        });
+      }
+      yield* deps.onStopWorkThread(existing.id);
+      const latest = (yield* getTask(existing.id)) ?? existing;
+      syncTaskBindingCache(latest);
+      return latest;
+    }
     const now = Date.now();
     const [updatedRow] = yield* sql<TaskRow>`
       UPDATE xtwork_leader_tasks
       SET status = 'cancelled',
+          outcome_kind = 'stopped',
+          waiting_reason = NULL,
           blocked_reason = NULL,
+          revision = revision + 1,
           updated_at = ${now},
           completed_at = ${now}
       WHERE id = ${existing.id}
-      RETURNING id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-        project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-        result_summary AS "resultSummary", handoff_note AS "handoffNote",
-        handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-        attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-        created_at AS "createdAt", updated_at AS "updatedAt",
-        started_at AS "startedAt", completed_at AS "completedAt"
+      RETURNING ${selectCols}
     `;
     if (deps.orchestrator && existing.threadId && existing.runId) {
       yield* deps.orchestrator
@@ -1003,20 +1496,16 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
         })
         .pipe(Effect.ignore);
     }
-    return hydrateRow(updatedRow!);
+    const cancelled = hydrateRow(updatedRow!);
+    syncTaskBindingCache(cancelled);
+    return cancelled;
   });
 
   const reconcileStaleTasks = Effect.fnUntraced(function* () {
     const stale = yield* sql<TaskRow>`
-      SELECT id, leader_id AS "leaderId", todo_item_id AS "todoItemId", title, description,
-        project_id AS "projectId", status, tags_json AS "tagsJson", blocked_reason AS "blockedReason",
-        result_summary AS "resultSummary", handoff_note AS "handoffNote",
-        handoff_from_leader_id AS "handoffFromLeaderId", thread_id AS "threadId", run_id AS "runId",
-        attempt_count AS "attemptCount", max_attempts AS "maxAttempts",
-        created_at AS "createdAt", updated_at AS "updatedAt",
-        started_at AS "startedAt", completed_at AS "completedAt"
+      SELECT ${selectCols}
       FROM xtwork_leader_tasks
-      WHERE status = 'in_progress'
+      WHERE status = 'in_progress' AND origin_thread_id IS NULL
     `;
     for (const row of stale) {
       const task = hydrateRow(row);
@@ -1040,18 +1529,24 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
             yield* sql`
               UPDATE xtwork_leader_tasks
               SET status = 'done',
+                  outcome_kind = 'completed',
                   result_summary = ${assistantReply || "后台任务已执行完成。"},
                   blocked_reason = NULL,
+                  waiting_reason = NULL,
+                  revision = revision + 1,
                   updated_at = ${now},
                   completed_at = ${now}
               WHERE id = ${task.id} AND status = 'in_progress'
             `;
-            yield* syncTodoBestEffort(task.todoItemId, "done", assistantReply);
+            yield* syncTodoBestEffort(task.todoItemId, "done", "completed", assistantReply);
           } else {
             yield* sql`
               UPDATE xtwork_leader_tasks
               SET status = 'blocked',
+                  outcome_kind = 'failed',
                   blocked_reason = ${"服务重启前任务未能正常完成，请检查后唤醒重试。"},
+                  waiting_reason = NULL,
+                  revision = revision + 1,
                   updated_at = ${now}
               WHERE id = ${task.id} AND status = 'in_progress'
             `;
@@ -1074,7 +1569,10 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       yield* sql`
         UPDATE xtwork_leader_tasks
         SET status = 'blocked',
+            outcome_kind = 'failed',
             blocked_reason = ${"服务重启中断了后台执行，请确认后点击唤醒重试。"},
+            waiting_reason = NULL,
+            revision = revision + 1,
             updated_at = ${Date.now()}
         WHERE id = ${task.id} AND status = 'in_progress'
       `;
@@ -1083,7 +1581,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     const queuedLeaders = yield* sql<{ readonly leaderId: string }>`
       SELECT DISTINCT leader_id AS "leaderId"
       FROM xtwork_leader_tasks
-      WHERE status = 'queued'
+      WHERE status = 'queued' AND origin_thread_id IS NULL
     `;
     for (const row of queuedLeaders) {
       yield* kickLeader(row.leaderId);
@@ -1092,6 +1590,8 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
 
   return {
     getTask,
+    getTaskByThreadId,
+    getTasksByDispatchGroup,
     listTasks,
     summarizeLeaderTasks,
     enqueueTask,
@@ -1104,7 +1604,10 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     reconcileStaleTasks,
     isLeaderTaskThreadSync,
     getTaskBindingByThreadSync,
+    registerTaskBindings,
+    hydrateRow,
   };
 });
 
 export type LeaderTaskQueue = Effect.Success<ReturnType<typeof makeLeaderTaskQueue>>;
+export type LeaderTaskQueueService = LeaderTaskQueue;

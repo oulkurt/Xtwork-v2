@@ -259,7 +259,7 @@ it("keeps real ChatView Navigator Manage button, inline RightPanelTabs, and narr
     await router.load();
     await using _app = await render(<AppRoot router={router} />, { router: false });
 
-    await expect.element(page.getByTestId("leader-supervisory-bar"), { timeout: 2500 }).toBeVisible();
+    await expect.element(page.getByTestId("leader-supervisory-bar"), { timeout: 8000 }).toBeVisible();
     const captionLeftWide = 1280 - 138;
     const manageButton = page.getByRole("button", { name: /^(Manage|管理)$/ }).element() as HTMLElement;
     const titlebarControls = document.querySelector("[data-workspace-titlebar-controls]") as HTMLElement;

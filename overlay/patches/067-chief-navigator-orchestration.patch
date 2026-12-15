@@ -1,0 +1,994 @@
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index 4a0b7273..99980ff3 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -94,7 +94,7 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
+ import { MCP_HTTP_PATH } from "../httpCors.ts";
+ import { requestUrl } from "../requestUrl.ts";
+ import * as XtworkImMcp from "../im/XtworkImMcp.ts";
+-import { isProtectedXtworkThread, isXtworkLeaderPinnedThread, XtworkIm } from "../im/XtworkImService.ts";
++import { isProtectedXtworkThread, resolveXtworkNavigatorCallerRole, XtworkIm } from "../im/XtworkImService.ts";
+ import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
+ import * as XtworkFeedbackMcp from "../xtwork/feedbackMcp.ts";
+ import * as XtworkExternalMcp from "../xtwork/mcpExternalProjection.ts";
+@@ -1418,8 +1418,22 @@ export const layerTools = Layer.mergeAll(
+         const invocation = Option.getOrUndefined(scope);
+         const threadId = invocation?.thread?.threadId;
+         const isProtected = isProtectedXtworkThread(threadId);
+-        const isNavigatorThread = isXtworkLeaderPinnedThread(threadId);
+-        return method.startsWith("tools/") && !XtworkImMcp.imToolAllowed(threadId, target, method === "tools/list", isProtected, isNavigatorThread)
++        const callerRole = resolveXtworkNavigatorCallerRole(invocation);
++        const isNavigatorThread =
++          callerRole === "primary_navigator" ||
++          callerRole === "work_thread" ||
++          callerRole === "read_only_work_thread" ||
++          callerRole === "specialist_navigator" ||
++          callerRole === "legacy_task_thread";
++        return method.startsWith("tools/") &&
++          !XtworkImMcp.imToolAllowed(
++            threadId,
++            target,
++            method === "tools/list",
++            isProtected,
++            isNavigatorThread,
++            callerRole,
++          )
+           ? false
+           : true;
+       }),
+@@ -1432,7 +1446,9 @@ const layerToolExposure = Layer.effect(
+     const server = yield* McpServer.McpServer;
+     return McpToolExposure.make(
+       () =>
+-        server.tools.map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" })),
++        server.tools
++          .filter(({ tool }) => !XtworkImMcp.isNavigatorTool(tool.name) && !tool.name.startsWith("im__"))
++          .map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" })),
+       () => server.notifications["notifications/tools/list_changed"]({}),
+     );
+   }),
+diff --git a/apps/server/src/orchestration-v2/EffectOutbox.ts b/apps/server/src/orchestration-v2/EffectOutbox.ts
+index 69fd6068..1e2928c8 100644
+--- a/apps/server/src/orchestration-v2/EffectOutbox.ts
++++ b/apps/server/src/orchestration-v2/EffectOutbox.ts
+@@ -31,6 +31,7 @@ import * as Schema from "effect/Schema";
+ import * as SqlClient from "effect/sql/SqlClient";
+ 
+ import { forkParked } from "../serverActivation.ts";
++import { isXtworkCheckoutLeaseGateEnabled } from "../im/XtworkCheckoutLeaseGate.ts";
+ 
+ export const OrchestrationEffectRequestV2 = Schema.Union([
+   Schema.Struct({
+@@ -386,6 +387,20 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
+                 ) < ${maxRunningTitleGenerations}
+               )`
+         }
++        AND ${
++          isXtworkCheckoutLeaseGateEnabled()
++            ? sql`(
++                candidate.effect_type NOT IN ('provider-turn.start', 'provider-turn.restart')
++                OR EXISTS (
++                  SELECT 1
++                  FROM xtwork_leader_run_leases AS lease
++                  WHERE lease.thread_id = candidate.thread_id
++                    AND lease.run_id = json_extract(candidate.payload_json, '$.runId')
++                    AND lease.state = 'held'
++                )
++              )`
++            : sql`1 = 1`
++        }
+       `;
+ 
+     const cancellationSignal = (effectId: string) => {
+diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
+index 8e4e6e4d..5b4a0f12 100644
+--- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
++++ b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
+@@ -609,6 +609,13 @@ export const layer: Layer.Layer<
+                     existing.xtworkProtectedPolicy?.policyDigest === xtworkProtectedPolicy.policyDigest &&
+                     existing.xtworkProtectedPolicy?.failClosed === xtworkProtectedPolicy.failClosed
+                   ) {
++                    if (
++                      runId !== undefined &&
++                      resolved.thread.runId !== runId &&
++                      mcpSessionRegistry.bindRun !== undefined
++                    ) {
++                      yield* mcpSessionRegistry.bindRun(threadId, runId);
++                    }
+                     return { mcpCredentialId: existing.providerSessionId, issued: false };
+                   }
+                   dropMcpCredentialReservation(threadId, existing.providerSessionId);
+@@ -2499,7 +2506,7 @@ export const layer: Layer.Layer<
+                   cause: "Execution policy changed; a fresh provider session is required.",
+                 });
+               }
+-              if (currentPolicy.protected && mcpSessionRegistry !== undefined) {
++              if (mcpSessionRegistry !== undefined) {
+                 if (mcpSessionRegistry.bindRun) yield* mcpSessionRegistry.bindRun(input.threadId, input.runId);
+               }
+             }).pipe(
+@@ -3077,7 +3084,7 @@ export const layer: Layer.Layer<
+                   });
+                 }
+                 if (!attached) yield* agentScope.clear(input.threadId);
+-                if (nextPolicy.protected && input.runId !== undefined && mcpSessionRegistry !== undefined) {
++                if (input.runId !== undefined && mcpSessionRegistry !== undefined) {
+                   if (mcpSessionRegistry.bindRun) yield* mcpSessionRegistry.bindRun(input.threadId, input.runId);
+                 }
+                 yield* ensureThreadAttached({
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+index 87ad7e80..69b9003d 100644
+--- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -4,6 +4,7 @@ import {
+   recordXtworkNativeThreadPolicy,
+   resolveXtworkNavigatorTurnContext,
+   resolveXtworkProviderPolicy,
++  verifyXtworkWorkThreadTurnStart,
+ } from "../im/XtworkImService.ts";
+ import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+ import {
+@@ -897,6 +898,34 @@ export const layer: Layer.Layer<
+         run,
+         checkpointScope,
+       });
++      const workThreadStartCheck = yield* verifyXtworkWorkThreadTurnStart({
++        threadId: projection.thread.id,
++        projectId: projection.thread.projectId,
++        providerInstanceId: run.modelSelection.instanceId,
++        providerDriver: providerThread.driver,
++      });
++      if (!workThreadStartCheck.allowed) {
++        yield* settleRunBeforeStart({
++          run,
++          rootNode,
++          attempt,
++          turnItems: projection.turnItems,
++          signal: "xtwork-work-thread-policy-denied",
++          status: "failed",
++          now: yield* DateTime.now,
++          providerInstanceId: run.providerInstanceId,
++          itemProviderThreadId: providerThread.id,
++          item: {
++            type: "error",
++            title: "Work thread execution denied",
++            failure: makeProviderFailure({
++              class: "permission_error",
++              message: workThreadStartCheck.reason ?? "Work thread execution is not permitted.",
++            }),
++          },
++        });
++        return;
++      }
+       const xtworkPolicy = resolveXtworkProviderPolicy(
+         projection.thread.id,
+         run.id,
+@@ -1006,6 +1035,7 @@ export const layer: Layer.Layer<
+       const codingAgentInstructions = yield* Effect.gen(function* () {
+         const turnCodingAgentOverride = providerMessage.context?.codingAgentOverride;
+         if (
++          workThreadStartCheck.workspaceMode === "read" ||
+           run.modelSelection.instanceId !== PI_INSTANCE_ID ||
+           turnCodingAgentOverride === "builtin_once" ||
+           goalCommand ||
+diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
+index da06fd60..b30f7a25 100644
+--- a/apps/server/src/orchestration-v2/runtimeLayer.ts
++++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
+@@ -396,6 +396,8 @@ export const layerProduction = Layer.mergeAll(
+     Layer.provide(Layer.merge(layerThreadManagementProvided, ProjectionStore.layer)),
+   ),
+   layer,
++  ProjectionStore.layer,
++  EffectOutbox.layer,
+   layerManagedProjectFoldersProvided,
+   layerThreadLaunchProvided,
+   layerScheduledTaskProvided,
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index d861e39d..d7377760 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -1366,6 +1366,9 @@ const layerMakeServer = Layer.unwrap(
+     const layerRuntimeServices = ServerRuntimeStartup.layerWithOptions({
+       activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
+       abort: (error) => Deferred.die(activation, error).pipe(Effect.asVoid),
++      beforeEffectWorker: Deferred.await(routesReady).pipe(
++        Effect.andThen(() => XtworkIm.recoverRegisteredCoordinator({ required: true })),
++      ),
+       awaitAuxiliaryParked: Effect.all(
+         [
+           Deferred.await(runtimeStateParked),
+diff --git a/apps/server/src/serverRuntimeStartup.ts b/apps/server/src/serverRuntimeStartup.ts
+index 0d84e991..93623ce7 100644
+--- a/apps/server/src/serverRuntimeStartup.ts
++++ b/apps/server/src/serverRuntimeStartup.ts
+@@ -389,6 +389,7 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
+ interface StartupOptions {
+   readonly activate?: Effect.Effect<void>;
+   readonly awaitAuxiliaryParked?: Effect.Effect<void>;
++  readonly beforeEffectWorker?: Effect.Effect<void, Error>;
+   readonly abort?: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
+ }
+ 
+@@ -425,23 +426,27 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
+     ImportError,
+     RecoveryError,
+     DelegationError,
++    BeforeWorkerError,
+     WorkerError,
+     BootstrapError,
+     ImportContext,
+     RecoveryContext,
+     DelegationContext,
++    BeforeWorkerContext,
+     WorkerContext,
+     BootstrapContext,
+   >(input: {
+     readonly importLegacyShells: Effect.Effect<Import, ImportError, ImportContext>;
+     readonly recover: Effect.Effect<Recovery, RecoveryError, RecoveryContext>;
+     readonly recoverDelegatedTasks: Effect.Effect<void, DelegationError, DelegationContext>;
++    readonly beforeEffectWorker: Effect.Effect<void, BeforeWorkerError, BeforeWorkerContext>;
+     readonly startEffectWorker: Effect.Effect<void, WorkerError, WorkerContext>;
+     readonly autoBootstrap: Effect.Effect<Bootstrap, BootstrapError, BootstrapContext>;
+   }) {
+     yield* input.importLegacyShells;
+     const recovery = yield* input.recover;
+     yield* input.recoverDelegatedTasks;
++    yield* input.beforeEffectWorker;
+     yield* input.startEffectWorker;
+     const bootstrap = yield* input.autoBootstrap;
+     return { recovery, bootstrap } as const;
+@@ -555,6 +560,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
+         "orchestration-v2.delegated-tasks.recover",
+         orchestrator.recoverDelegatedTasks,
+       ),
++      beforeEffectWorker: runStartupPhase(
++        "orchestration-v2.xtwork-coordinator.recover",
++        options?.beforeEffectWorker ?? Effect.void,
++      ),
+       startEffectWorker: runStartupPhase(
+         "orchestration-v2.effect-worker.start",
+         startEffectWorkerWithRelay({
+diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
+index c8839011..361d4f8b 100644
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -475,6 +475,47 @@ interface PiWake {
+   readonly events: Array<PiRpcRecord>;
+ }
+ 
++const XTWORK_READONLY_WORK_THREAD_POLICY_DIGEST = "xtwork:work-thread:read";
++const XTWORK_READONLY_PI_TOOLS =
++  "read,grep,find,ls,mcp__t3-code__navigator__task_status,mcp__t3-code__navigator__task_update";
++
++function stripReadOnlyConflictingPiArgs(args: ReadonlyArray<string>): ReadonlyArray<string> {
++  const out: string[] = [];
++  for (let i = 0; i < args.length; i += 1) {
++    const arg = args[i];
++    if (arg === undefined) continue;
++    if (
++      arg === "--extension" ||
++      arg === "-e" ||
++      arg === "--tools" ||
++      arg === "-t" ||
++      arg === "--exclude-tools" ||
++      arg === "-xt"
++    ) {
++      i += 1;
++      continue;
++    }
++    if (
++      arg === "--no-tools" ||
++      arg === "-nt" ||
++      arg === "--no-builtin-tools" ||
++      arg === "-nbt" ||
++      arg === "--no-extensions" ||
++      arg === "-ne" ||
++      arg.startsWith("--extension=") ||
++      arg.startsWith("-e=") ||
++      arg.startsWith("--tools=") ||
++      arg.startsWith("-t=") ||
++      arg.startsWith("--exclude-tools=") ||
++      arg.startsWith("-xt=")
++    ) {
++      continue;
++    }
++    out.push(arg);
++  }
++  return out;
++}
++
+ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+   options: PiAdapterV2Options,
+ ) {
+@@ -511,6 +552,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+       const mcpSession = yield* mcpSessions.read(input.threadId);
+       const protectedPolicy = mcpSession?.xtworkProtectedPolicy;
+       const imSession = protectedPolicy?.protected === true || input.threadId.startsWith("xtwork-im-");
++      const readOnlyWorkThread =
++        !imSession && protectedPolicy?.policyDigest === XTWORK_READONLY_WORK_THREAD_POLICY_DIGEST;
+       const teamSession = input.threadId.startsWith("xtwork-team-");
+       if (imSession && (protectedPolicy?.failClosed === true || !protectedPolicy?.policyDigest)) {
+         return yield* protocolError("Protected session is missing a verified execution policy.");
+@@ -587,10 +630,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+                 XTWORK_NO_PROJECT_SESSION: "1",
+               }
+             : {};
++          const sanitizedOptionsEnv = { ...options.environment };
++          delete sanitizedOptionsEnv.XTWORK_READONLY_WORK_THREAD;
++          const launchArgs = imSession
++            ? [...resolvedLaunchArgs.args, "--no-context-files"]
++            : readOnlyWorkThread
++              ? [
++                  ...stripReadOnlyConflictingPiArgs(resolvedLaunchArgs.args),
++                  "--no-extensions",
++                  "--tools",
++                  XTWORK_READONLY_PI_TOOLS,
++                ]
++              : resolvedLaunchArgs.args;
+           const launch = buildPiRpcLaunch({
+-            launchArgs: imSession ? [...resolvedLaunchArgs.args, "--no-context-files"] : resolvedLaunchArgs.args,
++            launchArgs,
+             environment: {
+-              ...options.environment,
++              ...sanitizedOptionsEnv,
+               ...noProjectEnv,
+               T3CODE_THREAD_ID: input.threadId,
+               ...(imSession
+@@ -599,6 +654,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+                     XTWORK_POLICY_DIGEST: protectedPolicy?.policyDigest ?? "",
+                   }
+                 : {}),
++              ...(readOnlyWorkThread ? { XTWORK_READONLY_WORK_THREAD: "1" } : {}),
+             },
+             mcpSession,
+             extensionPath,
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 8706d1a4..c3bf4d51 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -496,12 +496,28 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     process.env.XTWORK_PROTECTED_SESSION === "1" ||
+     process.env.T3CODE_THREAD_ID?.startsWith("xtwork-im-") === true;
+   const teamSession = process.env.T3CODE_THREAD_ID?.startsWith("xtwork-team-") === true;
++  const readOnlyWorkThread = !imSession && !teamSession && process.env.XTWORK_READONLY_WORK_THREAD === "1";
++  const READ_ONLY_WORK_THREAD_BRIDGE_TOOLS = new Set(["navigator__task_update", "navigator__task_status"]);
+ 
+   pi.on("tool_call", async (event, ctx) => {
+     if (teamSession) {
+       if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
+       return { block: true, reason: "Team channel sessions cannot run host tools." };
+     }
++    if (readOnlyWorkThread) {
++      if (READ_ONLY_TOOLS.has(event.toolName)) return;
++      const extensionPath = env(EXTENSION_PATH_ENV);
++      const isBridgeTool = extensionPath !== undefined && typeof pi.getAllTools === "function" &&
++        pi.getAllTools().some((tool) => tool.name === event.toolName &&
++          typeof tool.sourceInfo?.path === "string" &&
++          NodePath.resolve(tool.sourceInfo.path) === NodePath.resolve(extensionPath));
++      const toolName = isBridgeTool
++        ? catalog.find((tool) => ["mcp__t3-code__", "mcp__t3_code__"].some(
++          (prefix) => event.toolName === prefix + tool.name))?.name
++        : undefined;
++      if (toolName !== undefined && READ_ONLY_WORK_THREAD_BRIDGE_TOOLS.has(toolName)) return;
++      return { block: true, reason: "Read-only work thread cannot run mutating or unapproved tools." };
++    }
+     if (imSession) {
+       if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
+       const extensionPath = env(EXTENSION_PATH_ENV);
+@@ -578,13 +594,14 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     mcpToolLabels.clear();
+     for (const tool of catalog) {
+       const name = tool.name;
++      if (readOnlyWorkThread && !READ_ONLY_WORK_THREAD_BRIDGE_TOOLS.has(name)) continue;
+       const label = tool.title ?? tool.annotations?.title ?? name.replace(/[_-]+/gu, " ").trim();
+       for (const prefix of prefixes) {
+         const registeredName = \`\${prefix}\${name}\`;
+         if (tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(registeredName);
+         mcpToolLabels.set(registeredName, label);
+         const exposure = prefix === "mcp__t3_code__" ? "hidden" :
+-          !imSession && !teamSession && deferOptionalTools && !directTools.has(name) ? "deferred" : "direct";
++          !imSession && !teamSession && !readOnlyWorkThread && deferOptionalTools && !directTools.has(name) ? "deferred" : "direct";
+         pi.registerTool({
+           name: registeredName,
+           label,
+@@ -647,22 +664,33 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     // restores, while retaining deferred exposure for Pi's allowlist rules.
+     // Pi still applies --tools/--exclude-tools to this active loadout.
+     const required = [
+-      ...(hasToolSearch ? ["tool_search"] : []),
+-      ...(ctx.model?.api === "openai-completions" ? catalog.map((tool) => "mcp__t3-code__" + tool.name) : []),
++      ...(hasToolSearch && !readOnlyWorkThread ? ["tool_search"] : []),
++      ...(readOnlyWorkThread
++        ? catalog
++            .filter((tool) => READ_ONLY_WORK_THREAD_BRIDGE_TOOLS.has(tool.name))
++            .map((tool) => "mcp__t3-code__" + tool.name)
++        : ctx.model?.api === "openai-completions"
++          ? catalog.map((tool) => "mcp__t3-code__" + tool.name)
++          : []),
+     ];
+     const missing = required.filter((name) => !active.includes(name));
+     if (missing.length > 0) pi.setActiveTools([...active, ...missing]);
+   };
++
++  const reconcileAfterStart = (ctx: Pick<ExtensionContext, "model">) => {
++    if (readOnlyWorkThread) reconcileDiscovery(ctx);
++  };
+ 
+   // Tree navigation restores its saved loadout after session_start.
+   pi.on("session_tree", (_event, ctx) => reconcileDiscovery(ctx));
+   pi.on("model_select", (_event, ctx) => reconcileDiscovery(ctx));
+   pi.on("session_start", async (_event, ctx) => {
+     reconcileDiscovery(ctx);
+     try {
+       await ensureStarted();
++      reconcileAfterStart(ctx);
+     } catch (error) {
+       const message = error instanceof Error ? error.message : String(error);
+       ctx.ui.notify(\`Workspace tools unavailable: \${message}\`, "warning");
+     }
+   });
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 3e211144..6e1366a4 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -15,6 +15,7 @@ import { usePluginDockStore } from "./plugins/pluginDockStore";
+ import type { ReactNode } from "react";
+ import { LeaderSupervisoryBar } from "./leader/LeaderSupervisoryBar";
+ import { LeaderThreadCards } from "./leader/LeaderThreadCards";
++import { LeaderWorkCardsProvider } from "./leader/LeaderWorkCardsContext";
+-import { useLeaderDirectory } from "./leader/leaderDirectoryStore";
++import { isPrimaryDesktopEnvironment, useLeaderDirectory } from "./leader/leaderDirectoryStore";
+ import { workspaceAreaProps } from "../lib/workspaceFocus";
+ import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+@@ -3531,7 +3532,11 @@ export default function ChatView(props: ChatViewProps) {
+   });
+ 
+   const isNavigatorThread =
+-    activeThread.id.startsWith("xtwork-leader-") ||
+-    leaderDirectory.pinnedThreadIds.has(activeThread.id);
++    isPrimaryDesktopEnvironment(
++      activeThread.environmentId,
++      primaryEnvironment?.environmentId ?? null,
++    ) &&
++    (activeThread.id.startsWith("xtwork-leader-") ||
++      leaderDirectory.pinnedThreadIds.has(activeThread.id));
+   const chatHeaderClassName = cn(
+     "relative bg-transparent [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
+@@ -3664,6 +3669,13 @@ export default function ChatView(props: ChatViewProps) {
+               setThreadError={setThreadError}
+               setThreadErrorBannerDismissTick={setThreadErrorBannerDismissTick}
+             />
++            <LeaderWorkCardsProvider
++              environmentId={activeThread.environmentId}
++              threadId={activeThread.id}
++              enabled={isServerThread && isNavigatorThread}
++              onOpenThread={onOpenRelatedThreadStable}
++              onFocusComposer={focusComposerStable}
++            >
+             <div
+               {...conversationArea}
+               className="relative flex min-h-0 flex-1 flex-col bg-background"
+@@ -4115,6 +4127,7 @@ export default function ChatView(props: ChatViewProps) {
+                 </div>
+               </div>
+             </div>
++            </LeaderWorkCardsProvider>
+ 
+             {canOperatePreview && activeThreadRef && activeEnvironmentServerBrowser && !embedded ? (
+               <PreviewSessionSync threadRef={activeThreadRef} />
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index e4c96578..35c13b53 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -1,10 +1,21 @@
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { LeaderSidebarSlot } from "./leader/LeaderSidebarSlot";
+ import {
+-  isLeaderPinnedThreadId,
++  canPromoteThreadToNavigator,
++  ensureLeaderDirectoryLoaded,
++  isPrimaryDesktopEnvironment,
+   openPromoteNavigatorDialog,
++  useLeaderDirectory,
+ } from "./leader/leaderDirectoryStore";
+-import { useNavigatorLang } from "./leader/leaderTypes";
++import {
++  LeaderDispatchedCollapseToggle,
++  buildFlatDispatchedCollapsePlan,
++  partitionProjectDispatchedThreads,
++} from "./leader/leaderSidebarWorkThreads";
++import {
++  useNavigatorLang,
++  type DispatchedWorkThreadSummary,
++} from "./leader/leaderTypes";
+ import { PluginSidebarTopSlot } from "./plugins/PluginSidebarSlots";
+ import { msg, T, useGT, useMessages } from "gt-react";
+ import { m } from "../i18n/messages";
+@@ -442,6 +453,10 @@ function useSidebarThreads(input: {
+   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
+   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
+   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
++  readonly workTaskByThreadId: ReadonlyMap<string, DispatchedWorkThreadSummary>;
++  readonly expandedDispatchedProjects: ReadonlySet<string>;
++  readonly activeRouteThreadId: string | null;
++  readonly primaryDesktopEnvironmentId: EnvironmentId | null;
+ }) {
+   const {
+     projectScopeKey,
+@@ -454,6 +469,10 @@ function useSidebarThreads(input: {
+     routeRowThreadKey,
+     folderGroups,
+     keepEmptyFolders: keepEmpty,
++    workTaskByThreadId,
++    expandedDispatchedProjects,
++    activeRouteThreadId,
++    primaryDesktopEnvironmentId,
+   } = input;
+   // Folders already separate the work, so boring mode has no Working shelf.
+   const workingShelfEnabled =
+@@ -547,22 +566,62 @@ function useSidebarThreads(input: {
+             projectExpandedById,
+             sidebarFolderExpansionKeys(folder.group),
+           );
++          const baseThreads = collapsed
++            ? routeThreadOnly(folder.threads, routeRowThreadKey)
++            : folder.threads;
++          const dispatchedExpanded = expandedDispatchedProjects.has(folder.group.projectKey);
++          const dispatchedPartition = collapsed
++            ? null
++            : partitionProjectDispatchedThreads(
++                baseThreads,
++                workTaskByThreadId,
++                dispatchedExpanded,
++                activeRouteThreadId,
++                primaryDesktopEnvironmentId,
++              );
+           return {
+             group: folder.group,
+             collapsed,
+             // A closed folder still shows the open thread, and hints at the rest.
+-            threads: collapsed
+-              ? routeThreadOnly(folder.threads, routeRowThreadKey)
+-              : folder.threads,
++            threads: dispatchedPartition ? dispatchedPartition.visibleThreads : baseThreads,
+             hiddenThreads: collapsed
+               ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
+               : EMPTY_THREADS,
++            hiddenDispatchedThreads: dispatchedPartition
++              ? dispatchedPartition.hiddenThreads
++              : EMPTY_THREADS,
++            dispatchedToggle:
++              dispatchedPartition && dispatchedPartition.showToggle
++                ? {
++                    projectKey: folder.group.projectKey,
++                    hiddenCount: dispatchedPartition.hiddenDispatchedCount,
++                    expanded: dispatchedExpanded,
++                  }
++                : null,
+           };
+         });
++  const flatDispatchedPlan =
++    projectFolders === null
++      ? buildFlatDispatchedCollapsePlan(
++          activeThreads,
++          workTaskByThreadId,
++          expandedDispatchedProjects,
++          activeRouteThreadId,
++          primaryDesktopEnvironmentId,
++        )
++      : null;
++  const visibleActiveThreads =
++    flatDispatchedPlan !== null ? flatDispatchedPlan.visibleThreads : activeThreads;
++  const hiddenDispatchedThreadKeys =
++    projectFolders === null
++      ? (flatDispatchedPlan?.hiddenThreads ?? EMPTY_THREADS).map(threadShellKey)
++      : projectFolders.flatMap((folder) =>
++          folder.hiddenDispatchedThreads.map(threadShellKey),
++        );
+   const orderedThreads = [
+     ...pinnedThreads,
+     ...(projectFolders === null
+-      ? activeThreads
++      ? visibleActiveThreads
+       : projectFolders.flatMap((folder) => folder.threads)),
+     ...visibleWorkingThreads,
+     ...visibleSnoozedThreads,
+@@ -605,6 +664,9 @@ function useSidebarThreads(input: {
+     workingShelfExpanded,
+     toggleWorkingShelf: () => setWorkingShelfExpanded((value) => !value),
+     projectFolders,
++    visibleActiveThreads,
++    flatDispatchedPlan,
++    hiddenDispatchedThreadKeys,
+     toggleProjectFolder: (group: SidebarProjectSnapshot) => {
+       const keys = sidebarFolderExpansionKeys(group);
+       setProjectExpanded(keys, !resolveProjectExpanded(projectExpandedById, keys));
+@@ -936,6 +998,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
+   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
+   const navigatorLang = useNavigatorLang();
++  const leaderDirectory = useLeaderDirectory();
++  useEffect(() => {
++    ensureLeaderDirectoryLoaded();
++  }, []);
++  const [expandedDispatchedProjects, setExpandedDispatchedProjects] = useState<ReadonlySet<string>>(
++    () => new Set(),
++  );
++  const toggleDispatchedProject = (projectKey: string) => {
++    setExpandedDispatchedProjects((prev) => {
++      const next = new Set(prev);
++      if (next.has(projectKey)) {
++        next.delete(projectKey);
++      } else {
++        next.add(projectKey);
++      }
++      return next;
++    });
++  };
+   const timestampFormat = useClientSettings((s) => s.timestampFormat);
+   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
+   const {
+@@ -1347,6 +1427,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     workingShelfExpanded,
+     toggleWorkingShelf,
+     projectFolders,
++    visibleActiveThreads,
++    flatDispatchedPlan,
++    hiddenDispatchedThreadKeys,
+     toggleProjectFolder,
+     renderedSettledThreads,
+     visibleSnoozedThreads,
+@@ -1377,8 +1460,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+       : null,
+     keepEmptyFolders: (group) =>
+       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
++    workTaskByThreadId: leaderDirectory.workTaskByThreadId,
++    expandedDispatchedProjects,
++    activeRouteThreadId:
++      routeThreadRef &&
++      isPrimaryDesktopEnvironment(routeThreadRef.environmentId, primaryEnvironmentId)
++        ? routeThreadRef.threadId
++        : null,
++    primaryDesktopEnvironmentId:
++      typeof window !== "undefined" && Boolean(window.desktopBridge) ? primaryEnvironmentId : null,
+   });
+ 
++  const hiddenDispatchedKeySignature = hiddenDispatchedThreadKeys.join("\0");
++  useEffect(() => {
++    if (hiddenDispatchedThreadKeys.length === 0) return;
++    const selected = useThreadSelectionStore.getState().selectedThreadKeys;
++    if (selected.size === 0) return;
++    if (!hiddenDispatchedThreadKeys.some((key) => selected.has(key))) return;
++    removeFromSelection(hiddenDispatchedThreadKeys);
++  }, [hiddenDispatchedKeySignature, hiddenDispatchedThreadKeys, removeFromSelection]);
++
+   // Ranked across environments as the palette ranks them, so one
+   // environment's list does not sit above another's better matches; rows
+   // already shown keep their places while slower environments answer.
+@@ -1987,7 +2088,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     const pinnedRows = rowsOf(pinnedThreads, "pinned");
+     items.push(...pinnedRows);
+     items.push({ kind: "marker", marker: "pinned-divider" });
+-    const activeRows = rowsOf(activeThreads, "active");
++    const activeRows = rowsOf(visibleActiveThreads, "active");
+     items.push({ kind: "marker", marker: "active-placeholder" });
+     items.push(...activeRows);
+     if (workingThreads.length > 0) {
+@@ -2688,11 +2789,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                 canShareWithGuestAtom(threadRef.environmentId),
+               ),
+               canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+-              canTurnIntoNavigator:
+-                typeof window !== "undefined" &&
+-                Boolean(window.desktopBridge) &&
+-                !isLeaderPinnedThreadId(thread.id) &&
+-                !thread.id.startsWith("xtwork-im-"),
++              canTurnIntoNavigator: canPromoteThreadToNavigator({
++                environmentId: thread.environmentId,
++                primaryEnvironmentId,
++                threadId: thread.id,
++              }),
+               turnIntoNavigatorLabel:
+                 navigatorLang === "en" ? "Promote to Navigator" : "转为领航员",
+               supports: {
+@@ -3580,7 +3681,32 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                         if (item.kind === "thread") {
+                           // Folders draw active rows in their own place below.
+                           if (projectFolders !== null && item.section === "active") continue;
+-                          items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
++                          const resolvedThread = threadByKey.get(item.key)!;
++                          items.push(renderThreadRow(resolvedThread, item.section));
++                          if (
++                            flatDispatchedPlan !== null &&
++                            item.section === "active" &&
++                            isPrimaryDesktopEnvironment(
++                              resolvedThread.environmentId,
++                              primaryEnvironmentId,
++                            )
++                          ) {
++                            const toggle = flatDispatchedPlan.toggleAfterThreadId.get(
++                              resolvedThread.id,
++                            );
++                            if (toggle) {
++                              items.push(
++                                <LeaderDispatchedCollapseToggle
++                                  key={`dispatched-toggle:${toggle.projectKey}`}
++                                  projectKey={toggle.projectKey}
++                                  hiddenCount={toggle.hiddenCount}
++                                  expanded={toggle.expanded}
++                                  inFolder={false}
++                                  onToggle={() => toggleDispatchedProject(toggle.projectKey)}
++                                />,
++                              );
++                            }
++                          }
+                           continue;
+                         }
+                         if (projectFolders !== null && item.marker === "active-placeholder") {
+@@ -3605,6 +3731,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                                 ),
+                               );
+                             }
++                            if (folder.dispatchedToggle) {
++                              const toggle = folder.dispatchedToggle;
++                              items.push(
++                                <LeaderDispatchedCollapseToggle
++                                  key={`dispatched-toggle:${toggle.projectKey}`}
++                                  projectKey={toggle.projectKey}
++                                  hiddenCount={toggle.hiddenCount}
++                                  expanded={toggle.expanded}
++                                  inFolder
++                                  onToggle={() => toggleDispatchedProject(toggle.projectKey)}
++                                />,
++                              );
++                            }
+                           }
+                           continue;
+                         }
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 59cc8ed2..cbdb261b 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -122,6 +122,7 @@ import { ComposerStashMenu } from "./ComposerStashMenu";
+ import { useComposerTriggerState } from "./useComposerTriggerState";
+ import { useComposerMenuItems } from "./useComposerMenuItems";
+ import { LeaderComposerBanner } from "../leader/LeaderComposerBanner";
++import { LeaderReplyQuoteBar } from "../leader/LeaderReplyQuoteBar";
+ import { isStartOfComposerMentionTrigger } from "../leader/leaderMentionParser";
+ import { useComposerMultilinePrompt } from "./useComposerMultilinePrompt";
+ import {
+@@ -3599,6 +3600,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           onToggleMenu={toggleStashMenuStable}
+         />
+       </ComposerBanner.Dock>
++      <LeaderReplyQuoteBar environmentId={environmentId} activeThreadId={activeThreadId} />
+-      <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} />
++      <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} environmentId={environmentId} />
+       <div className="relative">
+         <ComposerSurface.Main
+diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
+index 43c072f1..9f157b74 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.tsx
+@@ -75,6 +75,7 @@ import {
+   resolveDisclosureRevealScrollDelta,
+ } from "./timelineScrollAnchoring";
+ import { AssistantSelectionToolbar } from "./AssistantSelectionToolbar";
++import { LeaderInlineWorkCards } from "../leader/LeaderInlineWorkCards";
+ import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
+ import { type AssistantCitationRequest } from "./AssistantCitationSource";
+ import { useAssistantCitationTarget } from "./useAssistantCitationTarget";
+@@ -1699,6 +1700,9 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
+       {row.kind === "message" && row.message.role === "assistant" ? (
+         <AssistantTimelineRow row={row} />
+       ) : null}
++      {row.kind === "message" && row.message.role !== "system" ? (
++        <LeaderInlineWorkCards messageId={row.message.id} />
++      ) : null}
+       {row.kind === "assistant-meta" ? <AssistantMetaTimelineRow row={row} /> : null}
+       {row.kind === "proposed-plan" ? <ProposedPlanTimelineRow row={row} /> : null}
+       {row.kind === "html-render" ? <HtmlRenderTimelineRow row={row} /> : null}
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index 01d654ee..acf7729e 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -58,8 +58,14 @@ import {
+ import { createModelSelection } from "@t3tools/shared/model";
+ import { type SetStateAction, useLayoutEffect, useRef } from "react";
+ import { useNavigate } from "@tanstack/react-router";
+-import { interceptLeaderComposerSend } from "../leader/useLeaderComposerIntercept";
++import {
++  interceptLeaderComposerSend,
++  interceptWorkCardReplyQuoteSend,
++} from "../leader/useLeaderComposerIntercept";
++import { isPrimaryDesktopEnvironment } from "../leader/leaderDirectoryStore";
++import { getActiveReplyQuote } from "../leader/leaderWorkCardsStore";
+ import { useNavigatorLang } from "../leader/leaderTypes";
++import { usePrimaryEnvironmentId } from "../../state/environments";
+ import {
+   isAtomCommandInterrupted,
+   settlePromise,
+@@ -383,6 +389,7 @@ export function useComposerSend(input: ComposerSendInput) {
+   const handleNewThread = useNewThreadHandler();
+   const navigate = useNavigate();
+   const navigatorLang = useNavigatorLang();
++  const primaryEnvironmentId = usePrimaryEnvironmentId();
+   const clientSettingsHydrated = useClientSettingsHydrated();
+   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
+     reportFailure: false,
+@@ -433,6 +440,51 @@ export function useComposerSend(input: ComposerSendInput) {
+     // What the user pressed send on; uploads below can take a while, and a redirect must not
+     // decline approvals for a draft that changed meanwhile.
+     const promptAtSend = promptRef.current;
++    const originThreadIdAtSend = activeThread?.id ?? null;
++    const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
++    const replyQuoteAtSend = isPrimaryDesktop
++      ? getActiveReplyQuote(environmentId, originThreadIdAtSend)
++      : null;
++    if (replyQuoteAtSend !== null && !directAnnotation && !queuedRunEdit.isEditing) {
++      const replySendCtx = composerRef.current?.getSendContext();
++      const hasShownPendingApproval = replySendCtx
++        ? replySendCtx.shownPendingApprovalIds.length > 0
++        : pendingApprovalsRef.current.length > 0;
++      const answeringForReplyQuote =
++        Boolean(activePendingUserInput) && replySendCtx?.answeringPendingUserInput !== false;
++      if (!hasShownPendingApproval && !answeringForReplyQuote) {
++        const originRouteThreadKey = routeThreadKey;
++        const originDraftTarget = composerDraftTarget;
++        const replyQuoteIntercepted = await interceptWorkCardReplyQuoteSend({
++          prompt: promptAtSend,
++          activeThreadId: originThreadIdAtSend,
++          environmentId,
++          primaryEnvironmentId,
++          hasAttachments:
++            composerImagesRef.current.length > 0 || draftHasNonPromptContent(originDraftTarget),
++          isServerThread,
++          isEn: navigatorLang === "en",
++        });
++        if (replyQuoteIntercepted.handled) {
++          if (replyQuoteIntercepted.clearComposer) {
++            const stillOnOriginThread =
++              currentRouteThreadKeyRef.current === originRouteThreadKey;
++            const originDraftPrompt =
++              useComposerDraftStore.getState().getComposerDraft(originDraftTarget)?.prompt ?? "";
++            if (stillOnOriginThread) {
++              if (promptRef.current === promptAtSend) {
++                promptRef.current = "";
++                setComposerDraftPrompt(originDraftTarget, "");
++                composerRef.current?.resetCursorState();
++              }
++            } else if (originDraftPrompt === promptAtSend) {
++              setComposerDraftPrompt(originDraftTarget, "");
++            }
++          }
++          return;
++        }
++      }
++    }
+     if (
+       usageLimitsOffered &&
+       usageLimitsKey !== null &&
+@@ -509,7 +561,9 @@ export function useComposerSend(input: ComposerSendInput) {
+     ) {
+       const intercepted = await interceptLeaderComposerSend({
+         prompt: promptAtSend,
+         activeThreadId: activeThread?.id ?? null,
++        environmentId,
++        primaryEnvironmentId,
+         isServerThread,
+         isEn: navigatorLang === "en",
+       });
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index 4fd567b5..73c36c33 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -1,6 +1,7 @@
+ import { useAtomMount } from "@effect/atom-react";
+ import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
+ import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
++import { LeaderWorkThreadBadge } from "../leader/leaderSidebarWorkThreads";
+ import { ThreadTerminalStatusButton } from "../ThreadStatusIndicators";
+ import { discardComposerDraft } from "../../lib/discardComposerDraft";
+ import { contextMenuSourceOf } from "../../contextMenuSource";
+@@ -1396,6 +1397,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+                 </span>
+               )}
+               {draftIndicator}
++              <LeaderWorkThreadBadge threadId={thread.id} environmentId={thread.environmentId} />
+               {title}
+               {multiline ? titleLineIcons : null}
+               {pinIndicator}
+@@ -1743,6 +1745,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+               {props.sweepAction !== null ? dragDestination : null}
+             </div>
+             <div className="mt-1 flex min-w-0 items-center gap-1.5">
++              <LeaderWorkThreadBadge threadId={thread.id} environmentId={thread.environmentId} />
+               {title}
+               {isRegeneratingTitle ? (
+                 <span role="status" className="sr-only">
+diff --git a/apps/web/src/hooks/useThreadActionMenu.ts b/apps/web/src/hooks/useThreadActionMenu.ts
+index d8a81305..f97b01d4 100644
+--- a/apps/web/src/hooks/useThreadActionMenu.ts
++++ b/apps/web/src/hooks/useThreadActionMenu.ts
+@@ -3,7 +3,8 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+ import { requestCustomSnooze } from "../components/CustomSnoozeDialog";
+ import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
+ import {
+-  isLeaderPinnedThreadId,
++  canPromoteThreadToNavigator,
++  ensureLeaderDirectoryLoaded,
+   openPromoteNavigatorDialog,
+ } from "../components/leader/leaderDirectoryStore";
+ import { useNavigatorLang } from "../components/leader/leaderTypes";
+@@ -144,6 +145,7 @@ export function useThreadActionMenu(input: {
+       };
+       const isRegeneratingTitle = thread.titleRegeneration != null;
+       const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId);
++      ensureLeaderDirectoryLoaded();
+       const items = buildThreadActionMenuItems({
+         canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
+         canFind: onFind !== undefined,
+@@ -160,11 +162,11 @@ export function useThreadActionMenu(input: {
+         snoozePresets,
+         canShareWithGuest,
+         canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+-        canTurnIntoNavigator:
+-          typeof window !== "undefined" &&
+-          Boolean(window.desktopBridge) &&
+-          !isLeaderPinnedThreadId(thread.id) &&
+-          !thread.id.startsWith("xtwork-im-"),
++        canTurnIntoNavigator: canPromoteThreadToNavigator({
++          environmentId: thread.environmentId,
++          primaryEnvironmentId,
++          threadId: thread.id,
++        }),
+         turnIntoNavigatorLabel: navigatorLang === "en" ? "Promote to Navigator" : "转为领航员",
+       });
+       const clicked = await settlePromise(() => api.contextMenu.show(items, position));
+diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
+index 0ac52a1f..a48cf4c5 100644
+--- a/apps/web/src/routes/__root.tsx
++++ b/apps/web/src/routes/__root.tsx
+@@ -25,6 +25,7 @@ import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachine
+ import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
+ import { DevReplayHost } from "../components/DevReplayHost";
+ import { FirstRunGate } from "../components/onboarding/FirstRunGate";
++import { ChiefNavigatorOnboardingGate } from "../components/leader/ChiefNavigatorOnboardingGate";
+ import { ConnectOnboardingDialog } from "../components/cloud/ConnectOnboardingDialog";
+ import { RelayClientInstallDialog } from "../components/cloud/RelayClientInstallDialog";
+ import { SshPasswordPromptDialog } from "../components/desktop/SshPasswordPromptDialog";
+@@ -236,11 +237,13 @@ function RootRouteBranch() {
+           enabled={primaryEnvironmentAuthenticated && !isElectron}
+           hostedStatic={authGateState.status === "hosted-static"}
+         >
+-          {appHosts}
+-          {primaryEnvironmentAuthenticated ? (
+-            <EventRouter skipInitialBootstrapNavigation={returningFromWelcome || isElectron} />
+-          ) : null}
+-          {appShell}
++          <ChiefNavigatorOnboardingGate enabled={primaryEnvironmentAuthenticated}>
++            {appHosts}
++            {primaryEnvironmentAuthenticated ? (
++              <EventRouter skipInitialBootstrapNavigation={returningFromWelcome || isElectron} />
++            ) : null}
++            {appShell}
++          </ChiefNavigatorOnboardingGate>
+         </FirstRunGate>
+       )}
+       {/* Above both shells and the router, so drafts survive navigation, including to /welcome. */}
+diff --git a/apps/web/src/components/chat/useComposerMenuItems.ts b/apps/web/src/components/chat/useComposerMenuItems.ts
+index 9a211126..1a2b3c4d 100644
+--- a/apps/web/src/components/chat/useComposerMenuItems.ts
++++ b/apps/web/src/components/chat/useComposerMenuItems.ts
+@@ -131,9 +131,10 @@ export function useComposerMenuItems({
+   const isPathTrigger = composerTriggerKind === "path";
+   const leaderMentions = useLeaderMentions(
+     isPathTrigger && questionAttachmentTarget === null ? pathTriggerQuery : null,
+     activeThreadId,
+     atStartOfPrompt === true,
++    environmentId,
+   );
+   const pluginMentions = usePluginMentions(
+     environmentId,
+     isPathTrigger && questionAttachmentTarget === null ? pathTriggerQuery : null,

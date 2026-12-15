@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
+import { RunId, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -6,6 +7,7 @@ import * as Option from "effect/Option";
 import { McpSchema, McpServer, Tool } from "effect/ai";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { type BridgePayload, isRecord } from "./XtworkImBridgeHost.ts";
+import { activeStatuses } from "./XtworkImDispatch.ts";
 import { memoryScope } from "./XtworkImMemory.ts";
 import {
   DEFAULT_IM_DELEGATION_POLICY,
@@ -22,7 +24,20 @@ import {
 import { buildScopedAwareness } from "./XtworkLeaderAwareness.ts";
 import { XtworkIm } from "./XtworkImService.ts";
 import type { LeaderMemoryStore } from "./XtworkLeaderMemoryStore.ts";
-import { normalizeTaskStatus, sanitizeTaskTags, type LeaderTaskStatus } from "./XtworkLeaderTaskQueue.ts";
+import {
+  normalizeTaskStatus,
+  sanitizeTaskTags,
+  type Deliverable,
+  type LeaderTaskRecord,
+  type LeaderTaskStatus,
+  type OutcomeKind,
+  type WorkspaceMode,
+} from "./XtworkLeaderTaskQueue.ts";
+import {
+  MAX_DISPATCH_ITEMS,
+  sanitizeDeliverablesInput,
+  type DispatchWorkItemInput,
+} from "./XtworkLeaderWorkThreads.ts";
 
 const field = { type: "string" } as const;
 const inThreadField = { type: "object", properties: { title: field }, required: ["title"], additionalProperties: false } as const;
@@ -66,19 +81,81 @@ const navigatorMemorySchemas = {
   ],
 } as const;
 
+const deliverableItemSchema = {
+  type: "object",
+  properties: {
+    path: field,
+    title: field,
+  },
+  required: ["path", "title"],
+  additionalProperties: false,
+} as const;
+
+const dispatchItemSchema = {
+  type: "object",
+  properties: {
+    title: field,
+    description: field,
+    projectId: { anyOf: [{ type: "string" }, { type: "null" }] },
+    assigneeLeaderId: field,
+    workspaceMode: { type: "string", enum: ["read", "write"] },
+  },
+  required: ["title", "description"],
+  additionalProperties: false,
+} as const;
+
 const navigatorTaskSchemas = {
+  navigator__workspace_list: [
+    "List authorized projects and active Navigators available for dispatching work threads.",
+    {
+      assigneeLeaderId: field,
+    },
+    [],
+  ],
+  navigator__task_dispatch: [
+    "Dispatch one or more real top-level work threads on behalf of the primary Navigator.",
+    {
+      clientRequestId: field,
+      items: {
+        type: "array",
+        minItems: 1,
+        maxItems: MAX_DISPATCH_ITEMS,
+        items: dispatchItemSchema,
+      },
+    },
+    ["clientRequestId", "items"],
+  ],
+  navigator__task_continue: [
+    "Continue an existing work thread dispatched from this primary Navigator conversation with follow-up instructions.",
+    {
+      taskId: field,
+      text: field,
+      clientRequestId: field,
+    },
+    ["taskId", "text", "clientRequestId"],
+  ],
+  navigator__task_status: [
+    "Inspect status of work threads dispatched from this Navigator conversation or this bound work thread.",
+    {
+      taskId: field,
+      dispatchGroupId: field,
+    },
+    [],
+  ],
   navigator__task_list: [
     "List background tasks assigned to this Navigator.",
     { status: field },
     [],
   ],
   navigator__task_update: [
-    "Update status, tags, resultSummary, or blockedReason for an assigned background task.",
+    "Update structured progress, outcomeKind, deliverables, tags, resultSummary, or blockedReason for an assigned task.",
     {
       taskId: field,
-      status: field,
+      status: { type: "string", enum: ["in_progress", "blocked", "done"] },
+      outcomeKind: { type: "string", enum: ["completed", "needs_user"] },
       blockedReason: field,
       resultSummary: field,
+      deliverables: { type: "array", items: deliverableItemSchema },
       addTags: { type: "array", items: field },
     },
     ["taskId"],
@@ -97,6 +174,27 @@ const navigatorTaskSchemas = {
 
 export type NavigatorMemoryToolName = keyof typeof navigatorMemorySchemas;
 export type NavigatorTaskToolName = keyof typeof navigatorTaskSchemas;
+export type NavigatorMcpCallerRole =
+  | "primary_navigator"
+  | "work_thread"
+  | "read_only_work_thread"
+  | "specialist_navigator"
+  | "legacy_task_thread"
+  | "ordinary"
+  | "protected"
+  | "external";
+
+export const WORK_THREAD_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
+  "delegate_task",
+  "create_threads",
+  "t3_thread_launch",
+  "schedule_task",
+  "navigator__task_dispatch",
+  "navigator__task_continue",
+  "navigator__workspace_list",
+  "navigator__task_handoff",
+  "navigator__task_list",
+]);
 
 export function isNavigatorMemoryTool(tool: string): tool is NavigatorMemoryToolName {
   return Object.hasOwn(navigatorMemorySchemas, tool);
@@ -111,11 +209,15 @@ export function isNavigatorTool(tool: string): boolean {
 }
 
 type ToolName = keyof typeof schemas;
-type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "leaders" | "leaderMemories" | "taskQueue" | "projection" | "markReplySucceeded">;
+type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "leaders" | "leaderMemories" | "taskQueue" | "workThreads" | "orchestrator" | "projection" | "markReplySucceeded">;
 type ImExecution = NonNullable<Effect.Success<ReturnType<NonNullable<XtworkIm["Service"]["dispatch"]>["resolveExecution"]>>>;
 const readOnly = new Set<ToolName>(["im__read", "im__search", "im__contact_list", "im__memory_read", "im__workspace_status"]);
 const navigatorMemoryReadOnly = new Set<NavigatorMemoryToolName>(["navigator__memory_list"]);
-const navigatorTaskReadOnly = new Set<NavigatorTaskToolName>(["navigator__task_list"]);
+const navigatorTaskReadOnly = new Set<NavigatorTaskToolName>([
+  "navigator__workspace_list",
+  "navigator__task_status",
+  "navigator__task_list",
+]);
 const rpcMethods = {
   im__reply: "messages.reply",
   im__send: "messages.send",
@@ -133,45 +235,377 @@ const textField = (input: BridgePayload, key: string) => {
   return value;
 };
 
+const nonEmptyTrimmedField = (input: BridgePayload, key: string) => {
+  const trimmed = textField(input, key).trim();
+  if (!trimmed) throw new Error(`Expected non-empty ${key}.`);
+  return trimmed;
+};
+
+const assertAllowedKeys = (input: Record<string, unknown>, allowed: ReadonlySet<string>) => {
+  for (const key of Object.keys(input)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Unknown argument: ${key}`);
+    }
+  }
+};
+
+const WORKSPACE_LIST_KEYS = new Set(["assigneeLeaderId"]);
+const TASK_DISPATCH_KEYS = new Set(["clientRequestId", "items"]);
+const TASK_DISPATCH_ITEM_KEYS = new Set(["title", "description", "projectId", "assigneeLeaderId", "workspaceMode"]);
+const TASK_CONTINUE_KEYS = new Set(["taskId", "text", "clientRequestId"]);
+const TASK_STATUS_KEYS = new Set(["taskId", "dispatchGroupId"]);
+const TASK_UPDATE_KEYS = new Set([
+  "taskId",
+  "status",
+  "outcomeKind",
+  "blockedReason",
+  "resultSummary",
+  "deliverables",
+  "addTags",
+]);
+
+function roleAllowsTool(role: NavigatorMcpCallerRole, tool: string, listing: boolean): boolean {
+  if (role === "protected") {
+    return (
+      (Object.hasOwn(schemas, tool) && (!listing || tool !== "im__native_policy")) ||
+      tool === "app__current_time" ||
+      /^todo__[a-z]+$/u.test(tool) ||
+      isNavigatorMemoryTool(tool)
+    );
+  }
+  if (tool.startsWith("im__")) return false;
+  if (role === "external" || role === "ordinary") {
+    return !isNavigatorTool(tool);
+  }
+  if (role === "primary_navigator") {
+    if (tool === "navigator__task_update" || tool === "navigator__task_handoff") {
+      return false;
+    }
+    return true;
+  }
+  if (role === "read_only_work_thread") {
+    return tool === "navigator__task_update" || tool === "navigator__task_status";
+  }
+  if (role === "work_thread") {
+    if (WORK_THREAD_FORBIDDEN_TOOLS.has(tool)) {
+      return false;
+    }
+    return true;
+  }
+  if (role === "specialist_navigator" || role === "legacy_task_thread") {
+    if (
+      tool === "navigator__workspace_list" ||
+      tool === "navigator__task_dispatch" ||
+      tool === "navigator__task_continue"
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 export const imToolAllowed = (
   threadId: string | undefined,
   tool: string,
   listing: boolean,
   isProtected?: boolean,
   isNavigatorThread?: boolean,
+  callerRole?: NavigatorMcpCallerRole,
 ) =>
-  (isProtected ?? (threadId !== undefined && isImThread(threadId)))
-    ? (Object.hasOwn(schemas, tool) && (!listing || tool !== "im__native_policy")) ||
-      tool === "app__current_time" ||
-      /^todo__[a-z]+$/u.test(tool) ||
-      isNavigatorMemoryTool(tool)
-    : !tool.startsWith("im__") && (!isNavigatorTool(tool) || isNavigatorThread === true);
+  callerRole !== undefined
+    ? roleAllowsTool(callerRole, tool, listing)
+    : (isProtected ?? (threadId !== undefined && isImThread(threadId)))
+      ? (Object.hasOwn(schemas, tool) && (!listing || tool !== "im__native_policy")) ||
+        tool === "app__current_time" ||
+        /^todo__[a-z]+$/u.test(tool) ||
+        isNavigatorMemoryTool(tool)
+      : !tool.startsWith("im__") && (!isNavigatorTool(tool) || isNavigatorThread === true);
+
+function formatTaskStatusView(task: LeaderTaskRecord) {
+  return {
+    taskId: task.id,
+    threadId: task.threadId,
+    dispatchGroupId: task.dispatchGroupId,
+    assigneeLeaderId: task.leaderId,
+    assigneeName: task.leaderName,
+    title: task.title,
+    projectId: task.projectId,
+    isNoProject: task.projectId === null,
+    workspaceMode: task.workspaceMode,
+    status: task.status,
+    outcomeKind: task.outcomeKind,
+    waitingReason: task.waitingReason,
+    resultSummary: task.resultSummary,
+    blockedReason: task.blockedReason,
+    deliverables: task.deliverables,
+    tags: task.tags,
+    revision: task.revision,
+  };
+}
 
 export const runNavigatorTaskTool = Effect.fnUntraced(function* (
-  service: Pick<XtworkIm["Service"], "leaders" | "taskQueue">,
+  service: Pick<XtworkIm["Service"], "leaders" | "taskQueue" | "workThreads" | "orchestrator">,
   caller: {
-    readonly threadId?: string;
-    readonly execution?: ImExecution;
+    readonly threadId?: string | undefined;
+    readonly runId?: string | undefined;
+    readonly providerSessionId?: string | undefined;
+    readonly client?: unknown;
+    readonly execution?: ImExecution | undefined;
+    readonly requireProviderSession?: boolean | undefined;
   },
   name: NavigatorTaskToolName,
   args: BridgePayload,
 ) {
+  if (caller.client !== undefined) {
+    return yield* imError("外部或远程 MCP 客户端不可调用领航员本机任务工具。");
+  }
   if (caller.execution) {
     return yield* imError("远程受保护聊天不可直接操作本地后台任务队列。");
   }
   if (!service.leaders || !service.taskQueue || !caller.threadId) {
     return yield* imError("领航员后台任务服务暂不可用。");
   }
+  if (service.leaders.isProtectedThreadSync(caller.threadId) || isImThread(caller.threadId)) {
+    return yield* imError("受保护的远程对话不可调用本机任务工具。");
+  }
+  const hasSession = typeof caller.providerSessionId === "string" && caller.providerSessionId.trim().length > 0;
+  if (
+    (caller.requireProviderSession === true ||
+      name === "navigator__workspace_list" ||
+      name === "navigator__task_dispatch" ||
+      name === "navigator__task_continue" ||
+      name === "navigator__task_status") &&
+    !hasSession
+  ) {
+    return yield* imError("该工具需要有效的本机对话会话上下文。");
+  }
+
   const boundTask = service.taskQueue.getTaskBindingByThreadSync(caller.threadId);
   const pinnedLeader = boundTask
     ? service.leaders.getLeaderSync(boundTask.leaderId) ?? (yield* service.leaders.getLeader(boundTask.leaderId))
     : service.leaders.getLeaderByPinnedThreadSync(caller.threadId) ??
       (yield* service.leaders.getLeaderByPinnedThread(caller.threadId));
   if (!pinnedLeader || pinnedLeader.status === "archived") {
-    return yield* imError("该工具仅可在领航员专属对话或领航员后台任务对话中使用。");
+    return yield* imError("该工具仅可在领航员专属对话或领航员任务对话中使用。");
+  }
+
+  const primaryLeaderId = yield* service.leaders.getPrimaryLeaderId();
+  const isPrimaryPinned = !boundTask && primaryLeaderId === pinnedLeader.id && pinnedLeader.pinnedThreadId === caller.threadId;
+  const isWorkThread = Boolean(boundTask?.isWorkThread);
+
+  if (name === "navigator__workspace_list") {
+    if (!isPrimaryPinned) {
+      return yield* imError("仅本机当前总主管的专属对话可查询可派单工作区。");
+    }
+    if (!service.workThreads) {
+      return yield* imError("工作线程派单服务暂不可用。");
+    }
+    yield* Effect.try({
+      try: () => assertAllowedKeys(args, WORKSPACE_LIST_KEYS),
+      catch: imError,
+    });
+    let assigneeLeaderId: string | undefined;
+    if (args.assigneeLeaderId !== undefined) {
+      assigneeLeaderId = yield* Effect.try({
+        try: () => nonEmptyTrimmedField(args, "assigneeLeaderId"),
+        catch: imError,
+      });
+    }
+    return yield* service.workThreads.listWorkspaces({
+      chiefLeaderId: pinnedLeader.id,
+      ...(assigneeLeaderId !== undefined ? { assigneeLeaderId } : {}),
+    });
+  }
+
+  if (name === "navigator__task_dispatch") {
+    if (!isPrimaryPinned) {
+      return yield* imError("仅本机当前总主管的专属对话可派发工作线程。");
+    }
+    if (!service.workThreads) {
+      return yield* imError("工作线程派单服务暂不可用。");
+    }
+    if (!caller.runId || !caller.runId.trim()) {
+      return yield* imError("派发工作线程需要已绑定的活跃运行标识。");
+    }
+    yield* Effect.try({
+      try: () => assertAllowedKeys(args, TASK_DISPATCH_KEYS),
+      catch: imError,
+    });
+    const clientRequestId = yield* Effect.try({
+      try: () => nonEmptyTrimmedField(args, "clientRequestId"),
+      catch: imError,
+    });
+    const parsedItems = yield* Effect.try({
+      try: () => {
+        if (!Array.isArray(args.items) || args.items.length === 0 || args.items.length > MAX_DISPATCH_ITEMS) {
+          throw new Error(`items 必须包含 1 到 ${MAX_DISPATCH_ITEMS} 项任务。`);
+        }
+        return args.items.map((raw): DispatchWorkItemInput => {
+          if (!isRecord(raw)) {
+            throw new Error("items 中的每一项都必须是对象。");
+          }
+          assertAllowedKeys(raw, TASK_DISPATCH_ITEM_KEYS);
+          const title = nonEmptyTrimmedField(raw, "title");
+          const description = nonEmptyTrimmedField(raw, "description");
+          let projectId: string | null | undefined;
+          if (raw.projectId !== undefined) {
+            if (raw.projectId === null) {
+              projectId = null;
+            } else if (typeof raw.projectId === "string") {
+              const trimmed = raw.projectId.trim();
+              if (!trimmed) throw new Error("projectId 不可为空字符串。");
+              projectId = trimmed;
+            } else {
+              throw new Error("projectId 必须为非空字符串或 null。");
+            }
+          }
+          let assigneeLeaderId: string | undefined;
+          if (raw.assigneeLeaderId !== undefined) {
+            assigneeLeaderId = nonEmptyTrimmedField(raw, "assigneeLeaderId");
+          }
+          let workspaceMode: WorkspaceMode | undefined;
+          if (raw.workspaceMode !== undefined) {
+            if (raw.workspaceMode !== "read" && raw.workspaceMode !== "write") {
+              throw new Error("workspaceMode 仅支持 read 或 write。");
+            }
+            workspaceMode = raw.workspaceMode;
+          }
+          return {
+            title,
+            description,
+            ...(projectId !== undefined ? { projectId } : {}),
+            ...(assigneeLeaderId !== undefined ? { assigneeLeaderId } : {}),
+            ...(workspaceMode !== undefined ? { workspaceMode } : {}),
+          };
+        });
+      },
+      catch: imError,
+    });
+    const dispatched = yield* service.workThreads.dispatchGroup({
+      origin: {
+        leaderId: pinnedLeader.id,
+        threadId: ThreadId.make(caller.threadId),
+        runId: RunId.make(caller.runId.trim()),
+        providerSessionId: caller.providerSessionId!.trim(),
+      },
+      clientRequestId,
+      items: parsedItems,
+    });
+    return {
+      dispatchGroupId: dispatched.dispatchGroupId,
+      tasks: dispatched.tasks.map((t) => ({
+        taskId: t.taskId,
+        threadId: t.threadId,
+        status: t.status,
+      })),
+    };
+  }
+
+  if (name === "navigator__task_continue") {
+    if (!isPrimaryPinned) {
+      return yield* imError("仅本机当前总主管的专属对话可继续工作线程。");
+    }
+    if (!service.workThreads) {
+      return yield* imError("工作线程服务暂不可用。");
+    }
+    yield* Effect.try({
+      try: () => assertAllowedKeys(args, TASK_CONTINUE_KEYS),
+      catch: imError,
+    });
+    const continueTaskId = yield* Effect.try({
+      try: () => nonEmptyTrimmedField(args, "taskId"),
+      catch: imError,
+    });
+    const text = yield* Effect.try({
+      try: () => nonEmptyTrimmedField(args, "text"),
+      catch: imError,
+    });
+    const clientRequestId = yield* Effect.try({
+      try: () => nonEmptyTrimmedField(args, "clientRequestId"),
+      catch: imError,
+    });
+    return yield* service.workThreads.continueTask({
+      taskId: continueTaskId,
+      text,
+      clientRequestId,
+      caller: {
+        kind: "primary_navigator",
+        leaderId: pinnedLeader.id,
+        threadId: caller.threadId,
+      },
+    });
+  }
+
+  if (name === "navigator__task_status") {
+    yield* Effect.try({
+      try: () => assertAllowedKeys(args, TASK_STATUS_KEYS),
+      catch: imError,
+    });
+    const filterTaskId =
+      args.taskId !== undefined
+        ? yield* Effect.try({ try: () => nonEmptyTrimmedField(args, "taskId"), catch: imError })
+        : undefined;
+    const filterGroupId =
+      args.dispatchGroupId !== undefined
+        ? yield* Effect.try({ try: () => nonEmptyTrimmedField(args, "dispatchGroupId"), catch: imError })
+        : undefined;
+
+    if (isWorkThread && boundTask) {
+      if (filterTaskId !== undefined && filterTaskId !== boundTask.taskId) {
+        return yield* imError("工作线程仅可查询自身绑定的任务状态。");
+      }
+      const ownTask = yield* service.taskQueue.getTask(boundTask.taskId);
+      if (!ownTask) {
+        return yield* imError("找不到当前工作线程绑定的任务。");
+      }
+      if (filterGroupId !== undefined && ownTask.dispatchGroupId !== filterGroupId) {
+        return yield* imError("工作线程仅可查询自身所属派单组的状态。");
+      }
+      return { tasks: [formatTaskStatusView(ownTask)] };
+    }
+
+    if (isPrimaryPinned) {
+      const originTasks = yield* service.taskQueue.listTasks({
+        originLeaderId: pinnedLeader.id,
+        originThreadId: caller.threadId,
+        ...(filterTaskId !== undefined ? { taskId: filterTaskId } : {}),
+        ...(filterGroupId !== undefined ? { dispatchGroupId: filterGroupId } : {}),
+        limit: 100,
+      });
+      if (filterTaskId !== undefined && originTasks.length === 0) {
+        return yield* imError("找不到当前总主管对话派发的指定工作任务。");
+      }
+      return { tasks: originTasks.map(formatTaskStatusView) };
+    }
+
+    if (boundTask && !boundTask.isWorkThread) {
+      if (filterTaskId !== undefined && filterTaskId !== boundTask.taskId) {
+        return yield* imError("当前任务对话仅可查询自身绑定的后台任务。");
+      }
+      const ownTask = yield* service.taskQueue.getTask(boundTask.taskId);
+      return { tasks: ownTask ? [formatTaskStatusView(ownTask)] : [] };
+    }
+
+    const legacyOwnTasks = yield* service.taskQueue.listTasks({
+      leaderId: pinnedLeader.id,
+      ...(filterTaskId !== undefined ? { taskId: filterTaskId } : {}),
+      ...(filterGroupId !== undefined ? { dispatchGroupId: filterGroupId } : {}),
+      limit: 100,
+    });
+    const scoped = legacyOwnTasks.filter(
+      (task) => task.originThreadId === null || task.originThreadId === caller.threadId,
+    );
+    if (filterTaskId !== undefined && scoped.length === 0) {
+      return yield* imError("找不到当前领航员权限范围内的指定任务。");
+    }
+    return { tasks: scoped.map(formatTaskStatusView) };
   }
 
   if (name === "navigator__task_list") {
+    if (isWorkThread) {
+      return yield* imError("工作线程请使用 navigator__task_status 查询自身任务。");
+    }
     const rawStatus = typeof args.status === "string" ? args.status.trim() : "";
     const statusFilter: LeaderTaskStatus | undefined =
       rawStatus === "queued" ||
@@ -200,31 +634,96 @@ export const runNavigatorTaskTool = Effect.fnUntraced(function* (
     };
   }
 
-  const taskId = yield* Effect.try({ try: () => textField(args, "taskId"), catch: imError });
+  const taskId = yield* Effect.try({ try: () => nonEmptyTrimmedField(args, "taskId"), catch: imError });
   if (boundTask && boundTask.taskId !== taskId) {
     return yield* imError("当前任务对话仅可更新自身绑定的后台任务。");
   }
 
   if (name === "navigator__task_update") {
-    const rawStatus = typeof args.status === "string" ? args.status.trim() : "";
-    const status: LeaderTaskStatus | undefined =
-      rawStatus === "in_progress" || rawStatus === "blocked" || rawStatus === "done"
-        ? normalizeTaskStatus(rawStatus)
-        : undefined;
+    if (isPrimaryPinned) {
+      return yield* imError("总主管专属对话不可直接调用 navigator__task_update，工作线程将自行回报结果。");
+    }
+    yield* Effect.try({
+      try: () => assertAllowedKeys(args, TASK_UPDATE_KEYS),
+      catch: imError,
+    });
+    const existingTask = yield* service.taskQueue.getTask(taskId);
+    if (!existingTask) {
+      return yield* imError("找不到对应的后台任务。");
+    }
+    if (existingTask.originThreadId !== null && !isWorkThread) {
+      return yield* imError("工作线程任务仅允许由其自身工作线程更新结果。");
+    }
+    let verifiedRunId: string | undefined;
+    if (isWorkThread) {
+      if (!hasSession) {
+        return yield* imError("工作线程更新结果需要有效的会话上下文。");
+      }
+      if (!caller.runId || !caller.runId.trim()) {
+        return yield* imError("工作线程更新结果需要已绑定的活跃运行标识。");
+      }
+      verifiedRunId = caller.runId.trim();
+      if (service.orchestrator) {
+        const records = yield* service.orchestrator
+          .getThreadRecords(ThreadId.make(caller.threadId), ["runs"], {
+            runIds: [RunId.make(verifiedRunId)],
+          })
+          .pipe(Effect.orElseSucceed(() => ({ runs: [] })));
+        const activeRun = records.runs.find((r) => r.id === verifiedRunId);
+        if (!activeRun || !(activeStatuses as readonly string[]).includes(activeRun.status)) {
+          return yield* imError("工作线程仅可在当前活跃运行中更新任务结果。");
+        }
+      }
+    }
+
+    const rawStatus = args.status === undefined ? undefined : yield* Effect.try({ try: () => textField(args, "status").trim(), catch: imError });
+    let status: LeaderTaskStatus | undefined;
+    if (rawStatus !== undefined) {
+      if (rawStatus !== "in_progress" && rawStatus !== "blocked" && rawStatus !== "done") {
+        return yield* imError("status 仅支持 in_progress、blocked 或 done。");
+      }
+      status = normalizeTaskStatus(rawStatus);
+    }
+
+    let outcomeKind: OutcomeKind | undefined;
+    if (args.outcomeKind !== undefined) {
+      const rawOutcome = yield* Effect.try({ try: () => textField(args, "outcomeKind").trim(), catch: imError });
+      if (rawOutcome !== "completed" && rawOutcome !== "needs_user") {
+        return yield* imError("outcomeKind 仅支持 completed 或 needs_user。");
+      }
+      outcomeKind = rawOutcome;
+    }
+
+    let deliverables: readonly Deliverable[] | undefined;
+    if (args.deliverables !== undefined) {
+      deliverables = service.workThreads
+        ? yield* service.workThreads.validateDeliverablesForTask(taskId, args.deliverables)
+        : yield* Effect.try({
+            try: () => sanitizeDeliverablesInput(args.deliverables),
+            catch: imError,
+          });
+    }
+
     const addTags = Array.isArray(args.addTags) ? sanitizeTaskTags(args.addTags) : undefined;
     const updated = yield* service.taskQueue.updateTask({
       taskId,
       actor: "bot",
       callerLeaderId: pinnedLeader.id,
-      ...(status ? { status } : {}),
+      ...(verifiedRunId !== undefined ? { callerRunId: verifiedRunId } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(outcomeKind !== undefined ? { outcomeKind } : {}),
       ...(typeof args.blockedReason === "string" ? { blockedReason: args.blockedReason } : {}),
       ...(typeof args.resultSummary === "string" ? { resultSummary: args.resultSummary } : {}),
-      ...(addTags ? { addTags } : {}),
+      ...(deliverables !== undefined ? { deliverables } : {}),
+      ...(addTags !== undefined ? { addTags } : {}),
     });
     return { updated: true, task: updated };
   }
 
-  const targetLeaderId = yield* Effect.try({ try: () => textField(args, "targetLeaderId"), catch: imError });
+  if (isWorkThread || isPrimaryPinned) {
+    return yield* imError("当前对话不可调用旧版 navigator__task_handoff。");
+  }
+  const targetLeaderId = yield* Effect.try({ try: () => nonEmptyTrimmedField(args, "targetLeaderId"), catch: imError });
   const addTags = Array.isArray(args.addTags) ? sanitizeTaskTags(args.addTags) : undefined;
   const handed = yield* service.taskQueue.handoffTask({
     taskId,
@@ -238,10 +737,10 @@ export const runNavigatorTaskTool = Effect.fnUntraced(function* (
 });
 
 export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
-  service: Pick<XtworkIm["Service"], "leaders" | "leaderMemories">,
+  service: Pick<XtworkIm["Service"], "leaders" | "leaderMemories" | "taskQueue">,
   caller: {
-    readonly threadId?: string;
-    readonly execution?: ImExecution;
+    readonly threadId?: string | undefined;
+    readonly execution?: ImExecution | undefined;
   },
   name: NavigatorMemoryToolName,
   args: BridgePayload,
@@ -270,7 +769,7 @@ export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
     } else {
       scope = execution.context.companionScope ?? "private";
     }
-    sourceThreadId = execution.threadId;
+    sourceThreadId = execution.threadId ?? null;
     const leader = yield* service.leaders.getLeader(leaderId);
     if (!leader || leader.status === "archived") {
       return yield* imError("领航员不可用。");
@@ -281,6 +780,9 @@ export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
       return yield* imError("该工具仅可在领航员对话中使用。");
     }
     const boundTask = service.taskQueue?.getTaskBindingByThreadSync(threadId);
+    if (boundTask?.isWorkThread && boundTask.workspaceMode === "read") {
+      return yield* imError("只读模式工作线程不可调用领航员记忆工具。");
+    }
     const leader = boundTask
       ? service.leaders.getLeaderSync(boundTask.leaderId) ??
         (yield* service.leaders.getLeader(boundTask.leaderId))
@@ -482,8 +984,6 @@ export async function runImTool(service: ToolService, execution: ImExecution, na
     );
   }
 
-  // ADR-013 §4: Sharing private memory into a group MUST bind an exact content snapshot + hash
-  // and copy that snapshot into the group scope (never granting ongoing live read access to `private/`).
   if (
     name === "im__memory_share" ||
     (name === "im__memory_read" && context.replyAudience === "group" && memoryScope(args.scope ?? context.companionScope) === "private")
@@ -712,7 +1212,11 @@ export const layer = Layer.effectDiscard(Effect.gen(function* () {
             services,
             {
               threadId: scope?.thread?.threadId,
+              runId: scope?.thread?.runId,
+              providerSessionId: scope?.thread?.providerSessionId,
+              client: scope?.client,
               execution: scope?.imExecution,
+              requireProviderSession: true,
             },
             name,
             isRecord(input) ? input : {},

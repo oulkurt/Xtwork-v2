@@ -9,6 +9,7 @@ import { isRecord } from "./XtworkImBridgeHost.ts";
 export const DEFAULT_LEADER_ID = "leader-default";
 export const LEADER_PAUSED_ERROR = "LEADER_PAUSED";
 export const LEADER_ARCHIVED_ERROR = "LEADER_ARCHIVED";
+export const PRIMARY_LEADER_REQUIRED_ERROR = "PRIMARY_LEADER_REQUIRED";
 
 function containsErrorMarker(error: unknown, marker: string): boolean {
   let current: unknown = error;
@@ -34,6 +35,10 @@ export function containsLeaderPausedError(error: unknown): boolean {
 
 export function containsLeaderArchivedError(error: unknown): boolean {
   return containsErrorMarker(error, LEADER_ARCHIVED_ERROR);
+}
+
+export function containsPrimaryLeaderRequiredError(error: unknown): boolean {
+  return containsErrorMarker(error, PRIMARY_LEADER_REQUIRED_ERROR);
 }
 
 export type CompanionScope = "private" | `group:${string}`;

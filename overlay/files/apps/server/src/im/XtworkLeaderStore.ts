@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import * as Effect from "effect/Effect";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { randomUUID } from "node:crypto";
 import {
@@ -8,6 +9,7 @@ import {
   ImError,
   LEADER_ARCHIVED_ERROR,
   LEADER_PAUSED_ERROR,
+  PRIMARY_LEADER_REQUIRED_ERROR,
   imError,
   isImThread,
   normalizeExecutionContext,
@@ -20,6 +22,14 @@ import { validateLeaderId } from "./XtworkImMemory.ts";
 
 export type LeaderStatus = "active" | "paused" | "archived";
 
+export interface LeaderSettings {
+  readonly primaryLeaderId: string | null;
+}
+
+export interface LeaderWorkspace {
+  readonly defaultProjectId: string | null;
+}
+
 export interface LeaderRecord {
   readonly id: string;
   readonly name: string;
@@ -29,6 +39,7 @@ export interface LeaderRecord {
   readonly pauseGeneration: number;
   readonly pauseVersion: number;
   readonly pinnedThreadId: string | null;
+  readonly defaultProjectId: string | null;
   readonly awarenessScope: AwarenessScope;
   readonly ownerDmDesktopGrants: readonly string[];
   readonly imPolicy: ImDelegationPolicy;
@@ -76,6 +87,7 @@ type LeaderRow = {
   readonly pauseGeneration: number;
   readonly pauseVersion: number;
   readonly pinnedThreadId: string | null;
+  readonly defaultProjectId?: string | null;
   readonly awarenessScopeJson: string;
   readonly ownerDmGrantsJson: string;
   readonly imPolicyJson?: string | null;
@@ -188,6 +200,7 @@ function rowToLeader(row: LeaderRow): LeaderRecord {
     pauseGeneration: Number(row.pauseGeneration ?? 0),
     pauseVersion: Number(row.pauseVersion ?? 0),
     pinnedThreadId: row.pinnedThreadId,
+    defaultProjectId: row.defaultProjectId ?? null,
     awarenessScope: parseAwarenessScope(row.awarenessScopeJson),
     ownerDmDesktopGrants: parseGrants(row.ownerDmGrantsJson),
     imPolicy: parseImPolicy(row.imPolicyJson),
@@ -243,131 +256,152 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   const defaultImPolicyJson = JSON.stringify(DEFAULT_IM_DELEGATION_POLICY);
-  yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leaders (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    avatar TEXT NOT NULL DEFAULT '瞳',
-    role TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'active',
-    pause_generation INTEGER NOT NULL DEFAULT 0,
-    pause_version INTEGER NOT NULL DEFAULT 0,
-    pinned_thread_id TEXT,
-    awareness_scope_json TEXT NOT NULL DEFAULT '{"kind":"all_local","projectIds":[]}',
-    owner_dm_grants_json TEXT NOT NULL DEFAULT '[]',
-    im_policy_json TEXT NOT NULL DEFAULT '{"ownerDm":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]},"group":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]}}',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-  )`;
-  const leaderCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_leaders)`;
-  if (!leaderCols.some((c) => c.name === "pause_generation")) {
-    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN pause_generation INTEGER NOT NULL DEFAULT 0`;
-  }
-  if (!leaderCols.some((c) => c.name === "pause_version")) {
-    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN pause_version INTEGER NOT NULL DEFAULT 0`;
-    yield* sql`UPDATE xtwork_leaders
-      SET pause_version = CASE
-        WHEN status = 'paused' THEN pause_generation * 2 + 1
-        ELSE pause_generation * 2
-      END
-      WHERE pause_version = 0 AND (pause_generation > 0 OR status = 'paused')`;
-  }
-  if (!leaderCols.some((c) => c.name === "im_policy_json")) {
-    yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN im_policy_json TEXT NOT NULL DEFAULT '{"ownerDm":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]},"group":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]}}'`;
-  }
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leaders (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        avatar TEXT NOT NULL DEFAULT '瞳',
+        role TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        pause_generation INTEGER NOT NULL DEFAULT 0,
+        pause_version INTEGER NOT NULL DEFAULT 0,
+        pinned_thread_id TEXT,
+        default_project_id TEXT,
+        awareness_scope_json TEXT NOT NULL DEFAULT '{"kind":"all_local","projectIds":[]}',
+        owner_dm_grants_json TEXT NOT NULL DEFAULT '[]',
+        im_policy_json TEXT NOT NULL DEFAULT '{"ownerDm":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]},"group":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]}}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`;
+      const leaderCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_leaders)`;
+      if (!leaderCols.some((c) => c.name === "pause_generation")) {
+        yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN pause_generation INTEGER NOT NULL DEFAULT 0`;
+      }
+      if (!leaderCols.some((c) => c.name === "pause_version")) {
+        yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN pause_version INTEGER NOT NULL DEFAULT 0`;
+        yield* sql`UPDATE xtwork_leaders
+          SET pause_version = CASE
+            WHEN status = 'paused' THEN pause_generation * 2 + 1
+            ELSE pause_generation * 2
+          END
+          WHERE pause_version = 0 AND (pause_generation > 0 OR status = 'paused')`;
+      }
+      if (!leaderCols.some((c) => c.name === "im_policy_json")) {
+        yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN im_policy_json TEXT NOT NULL DEFAULT '{"ownerDm":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]},"group":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]}}'`;
+      }
+      if (!leaderCols.some((c) => c.name === "default_project_id")) {
+        yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN default_project_id TEXT`;
+      }
 
-  yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_bindings (
-    binding_id TEXT PRIMARY KEY,
-    leader_id TEXT NOT NULL,
-    connection_id TEXT NOT NULL,
-    platform TEXT,
-    claimed INTEGER NOT NULL DEFAULT 0,
-    epoch INTEGER NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL,
-    unbound_at INTEGER,
-    disconnected_at INTEGER
-  )`;
-  const bindingCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_leader_bindings)`;
-  if (!bindingCols.some((c) => c.name === "platform")) {
-    yield* sql`ALTER TABLE xtwork_leader_bindings ADD COLUMN platform TEXT`;
-  }
-  if (!bindingCols.some((c) => c.name === "claimed")) {
-    yield* sql`ALTER TABLE xtwork_leader_bindings ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0`;
-  }
-  if (!bindingCols.some((c) => c.name === "disconnected_at")) {
-    yield* sql`ALTER TABLE xtwork_leader_bindings ADD COLUMN disconnected_at INTEGER`;
-  }
-  yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_bindings_conn
-    ON xtwork_leader_bindings(connection_id, active)`;
-  // Ensure at most one active binding and unique (connection_id, epoch) exist before creating unique indexes
-  // (deduplicates any pre-fix race rows so store initialization never fails on upgrade).
-  yield* sql`UPDATE xtwork_leader_bindings
-    SET active = 0, unbound_at = COALESCE(unbound_at, ${Date.now()})
-    WHERE active = 1
-      AND binding_id NOT IN (
-        SELECT b1.binding_id
-        FROM xtwork_leader_bindings b1
-        WHERE b1.active = 1
-          AND NOT EXISTS (
+      yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_settings (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        primary_leader_id TEXT REFERENCES xtwork_leaders(id),
+        primary_request_id TEXT
+      )`;
+      const settingsCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_leader_settings)`;
+      if (!settingsCols.some((c) => c.name === "primary_request_id")) {
+        yield* sql`ALTER TABLE xtwork_leader_settings ADD COLUMN primary_request_id TEXT`;
+      }
+      yield* sql`INSERT INTO xtwork_leader_settings(id, primary_leader_id)
+        SELECT 1, id
+        FROM xtwork_leaders
+        WHERE status != 'archived'
+        ORDER BY (id = ${DEFAULT_LEADER_ID}) DESC, created_at, id
+        LIMIT 1
+        ON CONFLICT(id) DO NOTHING`;
+
+      yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_bindings (
+        binding_id TEXT PRIMARY KEY,
+        leader_id TEXT NOT NULL,
+        connection_id TEXT NOT NULL,
+        platform TEXT,
+        claimed INTEGER NOT NULL DEFAULT 0,
+        epoch INTEGER NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        unbound_at INTEGER,
+        disconnected_at INTEGER
+      )`;
+      const bindingCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_leader_bindings)`;
+      if (!bindingCols.some((c) => c.name === "platform")) {
+        yield* sql`ALTER TABLE xtwork_leader_bindings ADD COLUMN platform TEXT`;
+      }
+      if (!bindingCols.some((c) => c.name === "claimed")) {
+        yield* sql`ALTER TABLE xtwork_leader_bindings ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0`;
+      }
+      if (!bindingCols.some((c) => c.name === "disconnected_at")) {
+        yield* sql`ALTER TABLE xtwork_leader_bindings ADD COLUMN disconnected_at INTEGER`;
+      }
+      yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_leader_bindings_conn
+        ON xtwork_leader_bindings(connection_id, active)`;
+      yield* sql`UPDATE xtwork_leader_bindings
+        SET active = 0, unbound_at = COALESCE(unbound_at, ${Date.now()})
+        WHERE active = 1
+          AND binding_id NOT IN (
+            SELECT b1.binding_id
+            FROM xtwork_leader_bindings b1
+            WHERE b1.active = 1
+              AND NOT EXISTS (
+                SELECT 1 FROM xtwork_leader_bindings b2
+                WHERE b2.connection_id = b1.connection_id
+                  AND b2.active = 1
+                  AND (b2.epoch > b1.epoch OR (b2.epoch = b1.epoch AND b2.rowid > b1.rowid))
+              )
+          )`;
+      yield* sql`DELETE FROM xtwork_leader_bindings
+        WHERE rowid NOT IN (
+          SELECT b1.rowid
+          FROM xtwork_leader_bindings b1
+          WHERE NOT EXISTS (
             SELECT 1 FROM xtwork_leader_bindings b2
             WHERE b2.connection_id = b1.connection_id
-              AND b2.active = 1
-              AND (b2.epoch > b1.epoch OR (b2.epoch = b1.epoch AND b2.rowid > b1.rowid))
+              AND b2.epoch = b1.epoch
+              AND (b2.active > b1.active OR (b2.active = b1.active AND b2.rowid > b1.rowid))
           )
+        )`;
+      yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_leader_bindings_one_active
+        ON xtwork_leader_bindings(connection_id)
+        WHERE active = 1`;
+      yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_leader_bindings_conn_epoch
+        ON xtwork_leader_bindings(connection_id, epoch)`;
+
+      yield* sql`CREATE TABLE IF NOT EXISTS xtwork_run_policies (
+        policy_id TEXT PRIMARY KEY,
+        run_id TEXT UNIQUE,
+        command_id TEXT UNIQUE NOT NULL,
+        thread_id TEXT NOT NULL,
+        policy_digest TEXT NOT NULL,
+        policy_json TEXT NOT NULL,
+        pause_generation INTEGER,
+        created_at INTEGER NOT NULL
       )`;
-  yield* sql`DELETE FROM xtwork_leader_bindings
-    WHERE rowid NOT IN (
-      SELECT b1.rowid
-      FROM xtwork_leader_bindings b1
-      WHERE NOT EXISTS (
-        SELECT 1 FROM xtwork_leader_bindings b2
-        WHERE b2.connection_id = b1.connection_id
-          AND b2.epoch = b1.epoch
-          AND (b2.active > b1.active OR (b2.active = b1.active AND b2.rowid > b1.rowid))
-      )
-    )`;
-  yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_leader_bindings_one_active
-    ON xtwork_leader_bindings(connection_id)
-    WHERE active = 1`;
-  yield* sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_xtwork_leader_bindings_conn_epoch
-    ON xtwork_leader_bindings(connection_id, epoch)`;
+      const policyCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_run_policies)`;
+      if (!policyCols.some((c) => c.name === "pause_generation")) {
+        yield* sql`ALTER TABLE xtwork_run_policies ADD COLUMN pause_generation INTEGER`;
+      }
+      yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_run_policies_thread
+        ON xtwork_run_policies(thread_id, created_at DESC)`;
 
-  yield* sql`CREATE TABLE IF NOT EXISTS xtwork_run_policies (
-    policy_id TEXT PRIMARY KEY,
-    run_id TEXT UNIQUE,
-    command_id TEXT UNIQUE NOT NULL,
-    thread_id TEXT NOT NULL,
-    policy_digest TEXT NOT NULL,
-    policy_json TEXT NOT NULL,
-    pause_generation INTEGER,
-    created_at INTEGER NOT NULL
-  )`;
-  const policyCols = yield* sql<{ readonly name: string }>`PRAGMA table_info(xtwork_run_policies)`;
-  if (!policyCols.some((c) => c.name === "pause_generation")) {
-    yield* sql`ALTER TABLE xtwork_run_policies ADD COLUMN pause_generation INTEGER`;
-  }
-  yield* sql`CREATE INDEX IF NOT EXISTS idx_xtwork_run_policies_thread
-    ON xtwork_run_policies(thread_id, created_at DESC)`;
+      yield* sql`CREATE TABLE IF NOT EXISTS xtwork_protected_threads (
+        thread_id TEXT PRIMARY KEY,
+        leader_id TEXT NOT NULL,
+        binding_id TEXT,
+        binding_epoch INTEGER,
+        policy_digest TEXT NOT NULL,
+        policy_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )`;
 
-  yield* sql`CREATE TABLE IF NOT EXISTS xtwork_protected_threads (
-    thread_id TEXT PRIMARY KEY,
-    leader_id TEXT NOT NULL,
-    binding_id TEXT,
-    binding_epoch INTEGER,
-    policy_digest TEXT NOT NULL,
-    policy_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-  )`;
-
-  // S2: Track the exact policy digest recorded for each native provider conversation
-  // so cancelled/queued intermediate runs can never mask a digest mismatch on resume!
-  yield* sql`CREATE TABLE IF NOT EXISTS xtwork_native_session_policies (
-    thread_id TEXT NOT NULL,
-    native_thread_id TEXT NOT NULL,
-    policy_digest TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (thread_id, native_thread_id)
-  )`;
+      yield* sql`CREATE TABLE IF NOT EXISTS xtwork_native_session_policies (
+        thread_id TEXT NOT NULL,
+        native_thread_id TEXT NOT NULL,
+        policy_digest TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (thread_id, native_thread_id)
+      )`;
+    }),
+  );
 
   // Synchronous mirrors kept in lockstep with SQLite for fail-closed policy hooks.
   const protectedThreads = new Map<string, TurnExecutionContext>();
@@ -379,6 +413,8 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   const imPolicyByLeader = new Map<string, ImDelegationPolicy>();
   const leaderCacheById = new Map<string, LeaderRecord>();
   const leaderByPinnedThread = new Map<string, LeaderRecord>();
+  const primaryCreationLock = Semaphore.makeUnsafe(1);
+  let primaryLeaderIdCache: string | null = null;
   const syncLeaderCache = (record: LeaderRecord) => {
     const prev = leaderCacheById.get(record.id);
     if (prev?.pinnedThreadId && prev.pinnedThreadId !== record.pinnedThreadId) {
@@ -447,6 +483,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       SELECT id, name, avatar, role, status, pause_generation AS "pauseGeneration",
         pause_version AS "pauseVersion",
         pinned_thread_id AS "pinnedThreadId",
+        default_project_id AS "defaultProjectId",
         awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
@@ -455,25 +492,43 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
 
   const ensureDefaultLeader = Effect.fnUntraced(function* () {
     const existing = yield* getLeader(DEFAULT_LEADER_ID);
-    if (existing) return existing;
+    if (existing) {
+      yield* sql`INSERT INTO xtwork_leader_settings(id, primary_leader_id)
+        VALUES (1, ${existing.id})
+        ON CONFLICT(id) DO NOTHING`;
+      if (primaryLeaderIdCache === null && existing.status !== "archived") {
+        primaryLeaderIdCache = existing.id;
+      }
+      return existing;
+    }
     const now = Date.now();
-    yield* sql`INSERT OR IGNORE INTO xtwork_leaders (
-      id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
-    ) VALUES (
-      ${DEFAULT_LEADER_ID}, ${"小瞳"}, ${"瞳"}, ${""}, ${"active"}, ${null},
-      ${JSON.stringify(DEFAULT_AWARENESS_SCOPE)}, ${"[]"}, ${defaultImPolicyJson}, ${now}, ${now}
-    )`;
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql`INSERT OR IGNORE INTO xtwork_leaders (
+          id, name, avatar, role, status, pinned_thread_id, default_project_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+        ) VALUES (
+          ${DEFAULT_LEADER_ID}, ${"小瞳"}, ${"瞳"}, ${""}, ${"active"}, ${null}, ${null},
+          ${JSON.stringify(DEFAULT_AWARENESS_SCOPE)}, ${"[]"}, ${defaultImPolicyJson}, ${now}, ${now}
+        )`;
+        yield* sql`INSERT INTO xtwork_leader_settings(id, primary_leader_id)
+          VALUES (1, ${DEFAULT_LEADER_ID})
+          ON CONFLICT(id) DO NOTHING`;
+      }),
+    );
     const created = (yield* getLeader(DEFAULT_LEADER_ID))!;
     imPolicyByLeader.set(created.id, created.imPolicy);
     syncLeaderCache(created);
+    if (primaryLeaderIdCache === null) {
+      primaryLeaderIdCache = created.id;
+    }
     return created;
   });
 
-  yield* ensureDefaultLeader();
   const initialLeaders = yield* sql<LeaderRow>`
     SELECT id, name, avatar, role, status, pause_generation AS "pauseGeneration",
       pause_version AS "pauseVersion",
       pinned_thread_id AS "pinnedThreadId",
+      default_project_id AS "defaultProjectId",
       awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
       im_policy_json AS "imPolicyJson",
       created_at AS "createdAt", updated_at AS "updatedAt"
@@ -485,6 +540,176 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     imPolicyByLeader.set(parsed.id, parsed.imPolicy);
     syncLeaderCache(parsed);
   }
+  const [initialSettingsRow] = yield* sql<{ readonly primaryLeaderId: string | null }>`
+    SELECT primary_leader_id AS "primaryLeaderId"
+    FROM xtwork_leader_settings
+    WHERE id = 1
+    LIMIT 1
+  `;
+  if (initialSettingsRow?.primaryLeaderId) {
+    const primaryRecord = leaderCacheById.get(initialSettingsRow.primaryLeaderId);
+    primaryLeaderIdCache =
+      primaryRecord && primaryRecord.status !== "archived" ? primaryRecord.id : null;
+  }
+
+  const getPrimaryLeaderId = () =>
+    sql<{ readonly primaryLeaderId: string | null }>`
+      SELECT s.primary_leader_id AS "primaryLeaderId"
+      FROM xtwork_leader_settings s
+      INNER JOIN xtwork_leaders l ON l.id = s.primary_leader_id
+      WHERE s.id = 1 AND l.status != 'archived'
+      LIMIT 1
+    `.pipe(
+      Effect.map(([row]) => {
+        const resolved = row?.primaryLeaderId ?? null;
+        primaryLeaderIdCache = resolved;
+        return resolved;
+      }),
+    );
+
+  const getSettings = (): Effect.Effect<LeaderSettings, unknown> =>
+    getPrimaryLeaderId().pipe(Effect.map((primaryLeaderId) => ({ primaryLeaderId })));
+
+  const getPrimaryLeader = Effect.fnUntraced(function* () {
+    const primaryLeaderId = yield* getPrimaryLeaderId();
+    if (!primaryLeaderId) return undefined;
+    const leader = yield* getLeader(primaryLeaderId);
+    if (!leader || leader.status === "archived") {
+      primaryLeaderIdCache = null;
+      return undefined;
+    }
+    return leader;
+  });
+
+  const getPrimaryLeaderIdSync = (): string | null => primaryLeaderIdCache;
+  const getPrimaryLeaderSync = (): LeaderRecord | undefined => {
+    if (!primaryLeaderIdCache) return undefined;
+    const record = leaderCacheById.get(primaryLeaderIdCache);
+    return record && record.status !== "archived" ? record : undefined;
+  };
+  const isPrimaryLeaderThreadSync = (threadId: string | undefined): boolean => {
+    if (!threadId) return false;
+    const primary = getPrimaryLeaderSync();
+    return Boolean(primary && primary.pinnedThreadId === threadId);
+  };
+
+  const createPrimaryLeader = Effect.fnUntraced(function* (input: {
+    readonly clientRequestId: string;
+    readonly name: string;
+    readonly avatar?: string;
+    readonly role?: string;
+    readonly defaultProjectId?: string | null;
+    readonly awarenessScope?: AwarenessScope;
+    readonly imPolicy?: unknown;
+  }) {
+    const cleanRequestId = input.clientRequestId.trim();
+    if (!cleanRequestId) {
+      return yield* new ImError({ message: "缺少有效的请求标识。", code: "INVALID_PRIMARY_REQUEST" });
+    }
+    const trimmedName = input.name.trim();
+    if (!trimmedName) {
+      return yield* new ImError({ message: "请填写总主管名称。", code: "INVALID_LEADER_NAME" });
+    }
+    const sanitizedAvatar = input.avatar !== undefined ? sanitizeLeaderAvatar(input.avatar) : "";
+    const avatar = sanitizedAvatar || sanitizeLeaderAvatar(Array.from(trimmedName)[0] || "瞳");
+    const role = input.role ?? "";
+    const defaultProjectId =
+      typeof input.defaultProjectId === "string" && input.defaultProjectId.trim().length > 0
+        ? input.defaultProjectId.trim()
+        : null;
+    const scope = input.awarenessScope ?? DEFAULT_AWARENESS_SCOPE;
+    const imPolicy = sanitizeImDelegationPolicy(input.imPolicy);
+
+    const outcome = yield* primaryCreationLock.withPermit(
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const [settingsRow] = yield* sql<{
+            readonly primaryLeaderId: string | null;
+            readonly primaryRequestId: string | null;
+          }>`
+            SELECT primary_leader_id AS "primaryLeaderId", primary_request_id AS "primaryRequestId"
+            FROM xtwork_leader_settings
+            WHERE id = 1
+            LIMIT 1
+          `;
+          if (settingsRow?.primaryLeaderId) {
+            const existingPrimary = yield* getLeader(settingsRow.primaryLeaderId);
+            if (existingPrimary && existingPrimary.status !== "archived") {
+              if (settingsRow.primaryRequestId === cleanRequestId) {
+                return {
+                  primaryLeaderId: existingPrimary.id,
+                  leader: existingPrimary,
+                  created: false as const,
+                  replayed: true as const,
+                };
+              }
+              return yield* new ImError({
+                message: "总主管已存在。",
+                code: "PRIMARY_LEADER_ALREADY_EXISTS",
+              });
+            }
+          }
+          const existingDefault = yield* getLeader(DEFAULT_LEADER_ID);
+          const targetId = existingDefault
+            ? validateLeaderId(`leader-${randomUUID().slice(0, 8)}`)
+            : DEFAULT_LEADER_ID;
+          const now = Date.now();
+          yield* sql`INSERT INTO xtwork_leaders (
+            id, name, avatar, role, status, pinned_thread_id, default_project_id,
+            awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+          ) VALUES (
+            ${targetId}, ${trimmedName}, ${avatar}, ${role}, ${"active"}, ${null}, ${defaultProjectId},
+            ${JSON.stringify(scope)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
+          )`;
+          yield* sql`INSERT INTO xtwork_leader_settings (id, primary_leader_id, primary_request_id)
+            VALUES (1, ${targetId}, ${cleanRequestId})
+            ON CONFLICT(id) DO UPDATE SET
+              primary_leader_id = excluded.primary_leader_id,
+              primary_request_id = excluded.primary_request_id`;
+          const createdLeader = (yield* getLeader(targetId))!;
+          return {
+            primaryLeaderId: createdLeader.id,
+            leader: createdLeader,
+            created: true as const,
+            replayed: false as const,
+          };
+        }),
+      ),
+    );
+    primaryLeaderIdCache = outcome.primaryLeaderId;
+    pauseGenerationByLeader.set(outcome.leader.id, outcome.leader.pauseGeneration);
+    imPolicyByLeader.set(outcome.leader.id, outcome.leader.imPolicy);
+    syncLeaderCache(outcome.leader);
+    return outcome;
+  });
+
+  const setPrimaryLeader = Effect.fnUntraced(function* (nextPrimaryLeaderId: string) {
+    const cleanId = nextPrimaryLeaderId.trim();
+    if (!cleanId) {
+      return yield* new ImError({ message: "请指定有效的总主管标识。", code: "INVALID_PRIMARY_LEADER" });
+    }
+    const leader = yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const target = yield* getLeader(cleanId);
+        if (!target || target.status === "archived") {
+          return yield* new ImError({
+            message: "找不到目标领航员或该领航员已归档。",
+            code: "LEADER_NOT_FOUND",
+          });
+        }
+        yield* sql`INSERT INTO xtwork_leader_settings (id, primary_leader_id, primary_request_id)
+          VALUES (1, ${target.id}, NULL)
+          ON CONFLICT(id) DO UPDATE SET
+            primary_leader_id = excluded.primary_leader_id,
+            primary_request_id = NULL`;
+        return target;
+      }),
+    );
+    primaryLeaderIdCache = leader.id;
+    syncLeaderCache(leader);
+    return { primaryLeaderId: leader.id, leader };
+  });
+
   const getPauseGenerationSync = (leaderId: string): number => pauseGenerationByLeader.get(leaderId) ?? 0;
   const getImPolicySync = (leaderId: string): ImDelegationPolicy =>
     imPolicyByLeader.get(leaderId) ?? DEFAULT_IM_DELEGATION_POLICY;
@@ -496,6 +721,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       SELECT id, name, avatar, role, status, pause_generation AS "pauseGeneration",
         pause_version AS "pauseVersion",
         pinned_thread_id AS "pinnedThreadId",
+        default_project_id AS "defaultProjectId",
         awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
@@ -516,12 +742,20 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       SELECT id, name, avatar, role, status, pause_generation AS "pauseGeneration",
         pause_version AS "pauseVersion",
         pinned_thread_id AS "pinnedThreadId",
+        default_project_id AS "defaultProjectId",
         awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
       FROM xtwork_leaders
       WHERE status != 'archived'
-      ORDER BY CASE WHEN id = ${DEFAULT_LEADER_ID} THEN 0 ELSE 1 END, created_at ASC
+      ORDER BY
+        CASE
+          WHEN id = (SELECT primary_leader_id FROM xtwork_leader_settings WHERE id = 1) THEN 0
+          WHEN id = ${DEFAULT_LEADER_ID} THEN 1
+          ELSE 2
+        END,
+        created_at ASC,
+        id ASC
     `.pipe(Effect.map((rows) => rows.map(rowToLeader)));
 
   const createLeader = Effect.fnUntraced(function* (input: {
@@ -530,6 +764,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     readonly avatar?: string;
     readonly role?: string;
     readonly pinnedThreadId?: string | null;
+    readonly defaultProjectId?: string | null;
     readonly awarenessScope?: AwarenessScope;
     readonly imPolicy?: unknown;
   }) {
@@ -539,6 +774,10 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const avatar = sanitizedAvatar || sanitizeLeaderAvatar(Array.from(name)[0] || "航");
     const role = input.role ?? "";
     const pinnedThreadId = input.pinnedThreadId ?? null;
+    const defaultProjectId =
+      typeof input.defaultProjectId === "string" && input.defaultProjectId.trim().length > 0
+        ? input.defaultProjectId.trim()
+        : null;
     const scope = input.awarenessScope ?? DEFAULT_AWARENESS_SCOPE;
     const imPolicy = sanitizeImDelegationPolicy(input.imPolicy);
     const now = Date.now();
@@ -555,9 +794,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
           }
         }
         yield* sql`INSERT INTO xtwork_leaders (
-          id, name, avatar, role, status, pinned_thread_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+          id, name, avatar, role, status, pinned_thread_id, default_project_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
         ) VALUES (
-          ${id}, ${name}, ${avatar}, ${role}, ${"active"}, ${pinnedThreadId},
+          ${id}, ${name}, ${avatar}, ${role}, ${"active"}, ${pinnedThreadId}, ${defaultProjectId},
           ${JSON.stringify(scope)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
         )`;
       }),
@@ -577,6 +816,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       readonly role: string;
       readonly status: LeaderStatus;
       readonly pinnedThreadId: string | null;
+      readonly defaultProjectId: string | null;
       readonly awarenessScope: AwarenessScope;
       readonly ownerDmDesktopGrants: readonly string[];
       readonly imPolicy: ImDelegationPolicy;
@@ -593,6 +833,11 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const advancePauseGeneration = patch.status === "paused" ? 1 : 0;
     const advancePauseVersion = patch.status === "paused" || patch.status === "active" ? 1 : 0;
     const updatePinned = patch.pinnedThreadId !== undefined ? 1 : 0;
+    const updateDefaultProject = patch.defaultProjectId !== undefined ? 1 : 0;
+    const nextDefaultProjectId =
+      typeof patch.defaultProjectId === "string" && patch.defaultProjectId.trim().length > 0
+        ? patch.defaultProjectId.trim()
+        : null;
     const updateScope = patch.awarenessScope !== undefined ? 1 : 0;
     const updateGrants = patch.ownerDmDesktopGrants !== undefined ? 1 : 0;
     const updateImPolicy = patch.imPolicy !== undefined ? 1 : 0;
@@ -615,6 +860,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         pause_generation = pause_generation + ${advancePauseGeneration},
         pause_version = pause_version + ${advancePauseVersion},
         pinned_thread_id = CASE WHEN ${updatePinned} = 1 THEN ${patch.pinnedThreadId ?? null} ELSE pinned_thread_id END,
+        default_project_id = CASE WHEN ${updateDefaultProject} = 1 THEN ${nextDefaultProjectId} ELSE default_project_id END,
         awareness_scope_json = CASE WHEN ${updateScope} = 1 THEN ${JSON.stringify(patch.awarenessScope ?? DEFAULT_AWARENESS_SCOPE)} ELSE awareness_scope_json END,
         owner_dm_grants_json = CASE WHEN ${updateGrants} = 1 THEN ${JSON.stringify(patch.ownerDmDesktopGrants ?? [])} ELSE owner_dm_grants_json END,
         im_policy_json = CASE WHEN ${updateImPolicy} = 1 THEN ${sanitizedImPolicyJson} ELSE im_policy_json END,
@@ -623,6 +869,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       RETURNING id, name, avatar, role, status, pause_generation AS "pauseGeneration",
         pause_version AS "pauseVersion",
         pinned_thread_id AS "pinnedThreadId",
+        default_project_id AS "defaultProjectId",
         awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
         created_at AS "createdAt", updated_at AS "updatedAt"
@@ -706,7 +953,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
 
   const ensureBinding = Effect.fnUntraced(function* (
     connectionId: string,
-    preferredLeaderId = DEFAULT_LEADER_ID,
+    preferredLeaderId?: string,
     platform?: string,
     claimed = false,
   ) {
@@ -726,7 +973,23 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       }
       return existing;
     }
-    const leader = (yield* getLeader(preferredLeaderId)) ?? (yield* ensureDefaultLeader());
+    let leader: LeaderRecord | undefined;
+    if (preferredLeaderId) {
+      const preferred = yield* getLeader(preferredLeaderId);
+      if (preferred && preferred.status !== "archived") {
+        leader = preferred;
+      } else if (preferredLeaderId === DEFAULT_LEADER_ID) {
+        leader = yield* getPrimaryLeader();
+      }
+    } else {
+      leader = yield* getPrimaryLeader();
+    }
+    if (!leader) {
+      return yield* new ImError({
+        message: "请先创建总主管后再绑定远程连接。",
+        code: PRIMARY_LEADER_REQUIRED_ERROR,
+      });
+    }
     const bindingId = `bind-${randomUUID().slice(0, 12)}`;
     const now = Date.now();
     yield* sql
@@ -870,17 +1133,64 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     );
   });
 
+  const hasActiveWorkTasks = Effect.fnUntraced(function* (leaderId: string) {
+    const [tasksTable] = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'xtwork_leader_tasks' LIMIT 1
+    `;
+    if (!tasksTable) return false;
+    const [activeTask] = yield* sql<{ readonly id: string }>`
+      SELECT id
+      FROM xtwork_leader_tasks
+      WHERE leader_id = ${leaderId}
+        AND origin_thread_id IS NOT NULL
+        AND status IN ('queued', 'in_progress')
+      LIMIT 1
+    `;
+    if (activeTask) return true;
+    const [leasesTable] = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'xtwork_leader_run_leases' LIMIT 1
+    `;
+    if (!leasesTable) return false;
+    const [activeLease] = yield* sql<{ readonly ticket: number }>`
+      SELECT lease.ticket
+      FROM xtwork_leader_run_leases AS lease
+      INNER JOIN xtwork_leader_tasks AS task
+        ON task.id = lease.task_id
+      WHERE task.leader_id = ${leaderId}
+      LIMIT 1
+    `;
+    return activeLease !== undefined;
+  });
+
   const archiveLeader = Effect.fnUntraced(function* (id: string, rebindToLeaderId?: string) {
     if (id === DEFAULT_LEADER_ID) {
       return yield* imError("默认领航员不可归档。");
     }
     const now = Date.now();
-    return yield* sql.withTransaction(
+    const outcome = yield* sql.withTransaction(
       Effect.gen(function* () {
         const current = yield* getLeader(id);
         if (!current) return undefined;
         if (current.status === "archived") {
           return { leader: current, reboundBindings: [] as LeaderBindingRecord[] };
+        }
+        const [primaryRow] = yield* sql<{ readonly primaryLeaderId: string | null }>`
+          SELECT primary_leader_id AS "primaryLeaderId"
+          FROM xtwork_leader_settings
+          WHERE id = 1
+          LIMIT 1
+        `;
+        if (primaryRow?.primaryLeaderId === id) {
+          return yield* new ImError({
+            message: "当前总主管不可直接归档，请先指定新的总主管后再归档。",
+            code: "PRIMARY_LEADER_ARCHIVE_FORBIDDEN",
+          });
+        }
+        if (yield* hasActiveWorkTasks(id)) {
+          return yield* new ImError({
+            message: "该领航员仍有进行中或等待中的工作线程，请先停止或等待完成后再归档。",
+            code: "LEADER_HAS_ACTIVE_WORK_TASKS",
+          });
         }
         const activeBindings = yield* sql<BindingRow>`
           SELECT binding_id AS "bindingId", leader_id AS "leaderId", connection_id AS "connectionId",
@@ -936,17 +1246,19 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
           RETURNING id, name, avatar, role, status, pause_generation AS "pauseGeneration",
             pause_version AS "pauseVersion",
             pinned_thread_id AS "pinnedThreadId",
+            default_project_id AS "defaultProjectId",
             awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
             im_policy_json AS "imPolicyJson",
             created_at AS "createdAt", updated_at AS "updatedAt"
         `;
         const archivedLeader = row ? rowToLeader(row) : undefined;
-        if (archivedLeader) {
-          syncLeaderCache(archivedLeader);
-        }
         return archivedLeader ? { leader: archivedLeader, reboundBindings } : undefined;
       }),
     );
+    if (outcome) {
+      syncLeaderCache(outcome.leader);
+    }
+    return outcome;
   });
 
   const getBindingById = (bindingId: string) =>
@@ -1336,6 +1648,14 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
 
   return {
     ensureDefaultLeader,
+    getSettings,
+    getPrimaryLeaderId,
+    getPrimaryLeader,
+    getPrimaryLeaderIdSync,
+    getPrimaryLeaderSync,
+    isPrimaryLeaderThreadSync,
+    createPrimaryLeader,
+    setPrimaryLeader,
     getLeader,
     getLeaderSync,
     getLeaderByPinnedThread,
@@ -1345,6 +1665,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     listLeaders,
     createLeader,
     updateLeader,
+    hasActiveWorkTasks,
     archiveLeader,
     activeBindingForConnection,
     getBindingById,

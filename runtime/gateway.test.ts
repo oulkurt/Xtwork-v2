@@ -2556,4 +2556,41 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("preserves XTWORK_READONLY_WORK_THREAD through runtime/pi/launch.mjs while stripping disallowed env vars", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const { cpSync } = await import("node:fs");
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-pi-launch-env-"));
+    try {
+      const piDir = join(dir, "pi");
+      const stubCliDir = join(piDir, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle");
+      mkdirSync(stubCliDir, { recursive: true });
+      cpSync(new URL("./pi/launch.mjs", import.meta.url), join(piDir, "launch.mjs"));
+      writeFileSync(
+        join(stubCliDir, "cli.js"),
+        'console.log(JSON.stringify({ ro: process.env.XTWORK_READONLY_WORK_THREAD ?? null, leaked: process.env.OPENAI_API_KEY ?? null, tid: process.env.T3CODE_THREAD_ID ?? null }));\n',
+      );
+      const res = spawnSync(process.execPath, [join(piDir, "launch.mjs")], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: dir,
+          XTWORK_READONLY_WORK_THREAD: "1",
+          T3CODE_THREAD_ID: "xtwork-work-ro-1",
+          OPENAI_API_KEY: "sk-must-not-leak",
+        },
+      });
+      assert.equal(res.status, 0, res.stderr);
+      const parsed = JSON.parse(res.stdout.trim()) as {
+        readonly ro: string | null;
+        readonly leaked: string | null;
+        readonly tid: string | null;
+      };
+      assert.equal(parsed.ro, "1");
+      assert.equal(parsed.tid, "xtwork-work-ro-1");
+      assert.equal(parsed.leaked, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

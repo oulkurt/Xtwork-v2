@@ -12,7 +12,7 @@ import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -29,11 +29,14 @@ import { XtworkImMemory } from "./XtworkImMemory.ts";
 import {
   DEFAULT_LEADER_ID,
   ImApprovals,
+  PRIMARY_LEADER_REQUIRED_ERROR,
   canReuseProviderSession,
   containsLeaderPausedError,
+  containsPrimaryLeaderRequiredError,
   desktopContext,
   evaluateThreadAccess,
   hashArgs,
+  imError,
   narrowDelegatedPolicy,
   normalizeExecutionContext,
   type Execution,
@@ -179,6 +182,7 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
     await Effect.runPromise(
       Effect.gen(function* () {
         const store = yield* makeLeaderStore();
+        yield* store.ensureDefaultLeader();
         const derivedThreadId = "derived-subagent-9821"; // intentionally NO `xtwork-im-` prefix!
         const ctx1 = normalizeExecutionContext({
           source: "im",
@@ -1575,6 +1579,7 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         yield* sql`INSERT INTO xtwork_leader_bindings (binding_id, leader_id, connection_id, epoch, active, created_at, unbound_at)
           VALUES (${"bind-dup-2"}, ${DEFAULT_LEADER_ID}, ${"conn-legacy-dup"}, ${1}, 1, ${1_700_000_000_001}, ${null})`;
         const leaders = yield* makeLeaderStore();
+        yield* leaders.ensureDefaultLeader();
         const [legacyCounts] = yield* sql<{ readonly total: number; readonly activeCount: number }>`
           SELECT COUNT(*) AS "total", SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END) AS "activeCount"
           FROM xtwork_leader_bindings
@@ -1704,5 +1709,624 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         }
       }).pipe(Effect.provide(sqlLayer)),
     );
+  });
+
+  it("keeps fresh DB empty without implicit leader creation and guards IM bindings with PRIMARY_LEADER_REQUIRED", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-chief-fresh-"));
+    const memory = new XtworkImMemory(join(dir, "companion"));
+    const sqlLayer = NodeSqliteClient.layer({ filename: join(dir, "state.db") });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        expect(yield* leaders.listLeaders()).toEqual([]);
+        expect(yield* leaders.getPrimaryLeaderId()).toBeNull();
+        expect(yield* leaders.getPrimaryLeader()).toBeUndefined();
+        expect(leaders.getPrimaryLeaderIdSync()).toBeNull();
+
+        const bindingRes = yield* leaders.ensureBinding("conn-fresh-1").pipe(Effect.result);
+        expect(bindingRes._tag).toBe("Failure");
+        if (bindingRes._tag === "Failure") {
+          expect(imError(bindingRes.failure).code).toBe(PRIMARY_LEADER_REQUIRED_ERROR);
+          expect(containsPrimaryLeaderRequiredError(bindingRes.failure)).toBe(true);
+        }
+        expect(yield* leaders.activeBindingForConnection("conn-fresh-1")).toBeUndefined();
+        expect(yield* leaders.listLeaders()).toEqual([]);
+
+        const fakeOrchestrator = {
+          getThreadShell: () => Effect.succeed(null),
+          getThreadRecords: () => Effect.succeed({ runs: [], messages: [] }),
+          dispatch: () => Effect.succeed({ storedEvents: [] }),
+        };
+        const fakeProjects = {
+          ensureScratchProject: Effect.succeed({ projectId: ProjectId.make("proj-scratch") }),
+        };
+        const fakeSettings = {
+          bundledPi: {},
+          getSettings: Effect.succeed({
+            providerInstances: { [PI_INSTANCE_ID]: { driver: PI_DRIVER, enabled: true } },
+          }),
+        };
+        const dispatcher = yield* makeDispatcher(dir, memory, leaders).pipe(
+          Effect.provideService(OrchestratorV2, fakeOrchestrator as never),
+          Effect.provideService(ManagedProjectFolders, fakeProjects as never),
+          Effect.provideService(ServerSettingsService, fakeSettings as never),
+          Effect.provide(NodeFileSystem.layer),
+        );
+        const dispatchRes = yield* dispatcher
+          .accept({
+            connectionId: "conn-fresh-1",
+            platformMsgId: "pm-fresh-1",
+            chatId: "dm-fresh",
+            chatKind: "dm",
+            senderRole: "owner",
+            body: "hello",
+          })
+          .pipe(Effect.result);
+        expect(dispatchRes._tag).toBe("Failure");
+        if (dispatchRes._tag === "Failure") {
+          expect(containsPrimaryLeaderRequiredError(dispatchRes.failure)).toBe(true);
+        }
+        expect(yield* leaders.listLeaders()).toEqual([]);
+
+        const imServiceLayer = Layer.succeed(XtworkIm, {
+          approvals: new ImApprovals(),
+          leaders,
+          orchestrator: fakeOrchestrator as never,
+          projects: fakeProjects as never,
+          markReplySucceeded: () => {},
+          hasReplySucceeded: () => false,
+          eventsSince: () => [],
+        });
+        const authLayer = Layer.succeed(EnvironmentAuth, {
+          authenticateHttpRequest: (req: { readonly headers: { readonly authorization?: string } }) =>
+            Effect.succeed({
+              sessionId: "s-1",
+              subject: req.headers.authorization === "Bearer desktop-token" ? "desktop-bootstrap" : "remote-client",
+              method: "bearer-access-token",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+        } as never);
+        const appLayer = Layer.mergeAll(
+          xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+          authLayer,
+        ).pipe(
+          Layer.provide(HttpPlatform.layer),
+          Layer.provide(Etag.layerWeak),
+          Layer.provide(NodeServices.layer),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+        try {
+          const callApi = (method: string, path: string, body?: unknown, token = "desktop-token") =>
+            Effect.promise(async () => {
+              const res = await handler(
+                new Request(`http://localhost/api/xtwork/im/${path}`, {
+                  method,
+                  headers: {
+                    authorization: `Bearer ${token}`,
+                    ...(body !== undefined ? { "content-type": "application/json" } : {}),
+                  },
+                  ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+                }),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+
+          const primaryBefore = yield* callApi("GET", "leaders/primary");
+          expect(primaryBefore.status).toBe(200);
+          expect(primaryBefore.json).toEqual({
+            primaryLeaderId: null,
+            leader: null,
+            onboardingRequired: true,
+          });
+
+          const listBefore = yield* callApi("GET", "leaders");
+          expect(listBefore.status).toBe(200);
+          expect(listBefore.json.leaders).toEqual([]);
+
+          const overviewBefore = yield* callApi("GET", `leaders/${DEFAULT_LEADER_ID}/overview`);
+          expect(overviewBefore.status).toBe(404);
+          expect(yield* leaders.listLeaders()).toEqual([]);
+
+          const remoteBlocked = yield* callApi("GET", "leaders/primary", undefined, "remote-token");
+          expect(remoteBlocked.status).toBe(403);
+        } finally {
+          yield* Effect.promise(() => dispose());
+        }
+      }).pipe(Effect.provide(sqlLayer)),
+    );
+  });
+
+  it("migrates legacy DBs without data loss, preserves IM epoch and pause state, and keeps double migration idempotent", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-chief-migrate-"));
+    const dbPath = join(dir, "legacy.db");
+    const sqlLayer = NodeSqliteClient.layer({ filename: dbPath });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE xtwork_leaders (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          avatar TEXT NOT NULL DEFAULT '瞳',
+          role TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          pause_generation INTEGER NOT NULL DEFAULT 0,
+          pause_version INTEGER NOT NULL DEFAULT 0,
+          pinned_thread_id TEXT,
+          awareness_scope_json TEXT NOT NULL DEFAULT '{"kind":"all_local","projectIds":[]}',
+          owner_dm_grants_json TEXT NOT NULL DEFAULT '[]',
+          im_policy_json TEXT NOT NULL DEFAULT '{"ownerDm":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]},"group":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]}}',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`;
+        yield* sql`INSERT INTO xtwork_leaders (
+          id, name, avatar, role, status, pause_generation, pause_version, pinned_thread_id, created_at, updated_at
+        ) VALUES (
+          ${DEFAULT_LEADER_ID}, ${"老小瞳"}, ${"瞳"}, ${"旧版职责"}, ${"paused"}, ${2}, ${5}, ${"xtwork-leader-legacy-1"}, ${1000}, ${2000}
+        )`;
+        yield* sql`INSERT INTO xtwork_leaders (
+          id, name, avatar, role, status, pause_generation, pause_version, pinned_thread_id, created_at, updated_at
+        ) VALUES (
+          ${"leader-design"}, ${"设计领航员"}, ${"设"}, ${"视觉设计"}, ${"active"}, ${0}, ${0}, ${"xtwork-leader-design-1"}, ${1500}, ${2000}
+        )`;
+        yield* sql`CREATE TABLE xtwork_leader_bindings (
+          binding_id TEXT PRIMARY KEY,
+          leader_id TEXT NOT NULL,
+          connection_id TEXT NOT NULL,
+          platform TEXT,
+          claimed INTEGER NOT NULL DEFAULT 0,
+          epoch INTEGER NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          unbound_at INTEGER,
+          disconnected_at INTEGER
+        )`;
+        yield* sql`INSERT INTO xtwork_leader_bindings (
+          binding_id, leader_id, connection_id, platform, claimed, epoch, active, created_at, unbound_at, disconnected_at
+        ) VALUES (
+          ${"bind-legacy-epoch2"}, ${DEFAULT_LEADER_ID}, ${"conn-feishu-legacy"}, ${"feishu"}, ${1}, ${2}, ${1}, ${1800}, ${null}, ${null}
+        )`;
+
+        const store1 = yield* makeLeaderStore();
+        expect(yield* store1.getPrimaryLeaderId()).toBe(DEFAULT_LEADER_ID);
+        const migratedDefault = (yield* store1.getLeader(DEFAULT_LEADER_ID))!;
+        expect(migratedDefault.name).toBe("老小瞳");
+        expect(migratedDefault.role).toBe("旧版职责");
+        expect(migratedDefault.status).toBe("paused");
+        expect(migratedDefault.pauseGeneration).toBe(2);
+        expect(migratedDefault.pauseVersion).toBe(5);
+        expect(migratedDefault.pinnedThreadId).toBe("xtwork-leader-legacy-1");
+        expect(migratedDefault.defaultProjectId).toBeNull();
+
+        const bindingBeforeSwitch = yield* store1.activeBindingForConnection("conn-feishu-legacy");
+        expect(bindingBeforeSwitch?.leaderId).toBe(DEFAULT_LEADER_ID);
+        expect(bindingBeforeSwitch?.epoch).toBe(2);
+
+        yield* store1.setPrimaryLeader("leader-design");
+        expect(yield* store1.getPrimaryLeaderId()).toBe("leader-design");
+
+        const bindingAfterSwitch = yield* store1.activeBindingForConnection("conn-feishu-legacy");
+        expect(bindingAfterSwitch?.leaderId).toBe(DEFAULT_LEADER_ID);
+        expect(bindingAfterSwitch?.epoch).toBe(2);
+
+        const store2 = yield* makeLeaderStore();
+        expect(yield* store2.getPrimaryLeaderId()).toBe("leader-design");
+        expect(store2.getPrimaryLeaderIdSync()).toBe("leader-design");
+        const ordered = yield* store2.listLeaders();
+        expect(ordered.map((item) => item.id)).toEqual(["leader-design", DEFAULT_LEADER_ID]);
+      }).pipe(Effect.provide(sqlLayer)),
+    );
+
+    const noDefaultLayer = NodeSqliteClient.layer({ filename: join(dir, "no-default.db") });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE xtwork_leaders (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          avatar TEXT NOT NULL DEFAULT '瞳',
+          role TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          pinned_thread_id TEXT,
+          awareness_scope_json TEXT NOT NULL DEFAULT '{"kind":"all_local","projectIds":[]}',
+          owner_dm_grants_json TEXT NOT NULL DEFAULT '[]',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`;
+        yield* sql`INSERT INTO xtwork_leaders (id, name, status, created_at, updated_at) VALUES (${"leader-arch"}, ${"已归档"}, ${"archived"}, ${500}, ${500})`;
+        yield* sql`INSERT INTO xtwork_leaders (id, name, status, created_at, updated_at) VALUES (${"leader-early"}, ${"早创建"}, ${"active"}, ${1000}, ${1000})`;
+        yield* sql`INSERT INTO xtwork_leaders (id, name, status, created_at, updated_at) VALUES (${"leader-late"}, ${"晚创建"}, ${"active"}, ${2000}, ${2000})`;
+
+        const migrated = yield* makeLeaderStore();
+        expect(yield* migrated.getPrimaryLeaderId()).toBe("leader-early");
+      }).pipe(Effect.provide(noDefaultLayer)),
+    );
+  });
+
+  it("supports idempotent concurrent first-run primary creation, defaultProjectId updates, and archive-primary guard", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-chief-primary-"));
+    const memory = new XtworkImMemory(join(dir, "companion"));
+    const sqlLayer = NodeSqliteClient.layer({ filename: join(dir, "state.db") });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        let failNextThreadCreate = true;
+        const createdThreads = new Map<string, { readonly id: string; readonly title: string; readonly deletedAt: null; readonly archivedAt: null }>();
+        let threadCreateCalls = 0;
+        const fakeOrchestrator = {
+          getThreadShell: (threadId: ThreadId) => Effect.succeed(createdThreads.get(threadId) ?? null),
+          getThreadRecords: () => Effect.succeed({ runs: [], messages: [] }),
+          dispatch: (cmd: Record<string, unknown>) =>
+            Effect.gen(function* () {
+              if (cmd.type === "thread.create") {
+                threadCreateCalls += 1;
+                if (failNextThreadCreate) {
+                  failNextThreadCreate = false;
+                  return yield* imError("Temporary thread launch failure");
+                }
+                const tid = String(cmd.threadId);
+                createdThreads.set(tid, { id: tid, title: String(cmd.title ?? ""), deletedAt: null, archivedAt: null });
+              }
+              return { storedEvents: [] };
+            }),
+        };
+        const fakeProjects = {
+          ensureScratchProject: Effect.succeed({ projectId: ProjectId.make("proj-scratch") }),
+        };
+        const fakeHost = {
+          available: true,
+          request: async (method: string) => {
+            if (method === "paused.list") return { items: [], heldCount: 0 };
+            if (method === "connections.list") return { connections: [] };
+            return { ok: true };
+          },
+        };
+        const imServiceLayer = Layer.succeed(XtworkIm, {
+          host: fakeHost as never,
+          memory,
+          approvals: new ImApprovals(),
+          leaders,
+          orchestrator: fakeOrchestrator as never,
+          projects: fakeProjects as never,
+          markReplySucceeded: () => {},
+          hasReplySucceeded: () => false,
+          eventsSince: () => [],
+        });
+        const authLayer = Layer.succeed(EnvironmentAuth, {
+          authenticateHttpRequest: () =>
+            Effect.succeed({
+              sessionId: "s-1",
+              subject: "desktop-bootstrap",
+              method: "bearer-access-token",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+        } as never);
+        const appLayer = Layer.mergeAll(
+          xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+          authLayer,
+        ).pipe(
+          Layer.provide(HttpPlatform.layer),
+          Layer.provide(Etag.layerWeak),
+          Layer.provide(NodeServices.layer),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+        try {
+          const callApi = (method: string, path: string, body?: unknown) =>
+            Effect.promise(async () => {
+              const res = await handler(
+                new Request(`http://localhost/api/xtwork/im/${path}`, {
+                  method,
+                  headers: {
+                    authorization: "Bearer desktop-token",
+                    ...(body !== undefined ? { "content-type": "application/json" } : {}),
+                  },
+                  ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+                }),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+
+          const failedFirst = yield* callApi("POST", "leaders/primary", {
+            clientRequestId: "onboard-req-1",
+            name: "小瞳总主管",
+            role: "统筹全局与跟进进度",
+            defaultProjectId: "proj-alpha",
+          });
+          expect(failedFirst.status).toBe(503);
+          expect((yield* leaders.listLeaders()).length).toBe(1);
+          expect((yield* leaders.getLeader(DEFAULT_LEADER_ID))?.pinnedThreadId).toBeNull();
+
+          const concurrentRetries = yield* Effect.all(
+            Array.from({ length: 6 }, () =>
+              callApi("POST", "leaders/primary", {
+                clientRequestId: "onboard-req-1",
+                name: "小瞳总主管",
+                role: "统筹全局与跟进进度",
+                defaultProjectId: "proj-alpha",
+              }),
+            ),
+            { concurrency: "unbounded" },
+          );
+          expect(concurrentRetries.every((r) => r.status === 200)).toBe(true);
+          const returnedThreadIds = new Set(concurrentRetries.map((r) => String(r.json.threadId)));
+          expect(returnedThreadIds.size).toBe(1);
+          expect(concurrentRetries.every((r) => r.json.primaryLeaderId === DEFAULT_LEADER_ID)).toBe(true);
+          expect(threadCreateCalls).toBe(2);
+          expect((yield* leaders.listLeaders()).length).toBe(1);
+          const createdChief = (yield* leaders.getLeader(DEFAULT_LEADER_ID))!;
+          expect(createdChief.defaultProjectId).toBe("proj-alpha");
+          expect(createdChief.pinnedThreadId).toBe([...returnedThreadIds][0]);
+
+          const conflictDifferentReq = yield* callApi("POST", "leaders/primary", {
+            clientRequestId: "onboard-req-2",
+            name: "另一个总主管",
+          });
+          expect(conflictDifferentReq.status).toBe(409);
+          expect(conflictDifferentReq.json.code).toBe("PRIMARY_LEADER_ALREADY_EXISTS");
+
+          const patchedProject = yield* callApi("PATCH", `leaders/${DEFAULT_LEADER_ID}`, {
+            defaultProjectId: "proj-beta",
+          });
+          expect(patchedProject.status).toBe(200);
+          expect((patchedProject.json.leader as { defaultProjectId: string | null }).defaultProjectId).toBe("proj-beta");
+
+          const clearedProject = yield* callApi("PATCH", `leaders/${DEFAULT_LEADER_ID}`, {
+            defaultProjectId: null,
+          });
+          expect(clearedProject.status).toBe(200);
+          expect((clearedProject.json.leader as { defaultProjectId: string | null }).defaultProjectId).toBeNull();
+
+          const badProject = yield* callApi("PATCH", `leaders/${DEFAULT_LEADER_ID}`, {
+            defaultProjectId: "   ",
+          });
+          expect(badProject.status).toBe(400);
+
+          const specialist = yield* leaders.createLeader({ name: "研发领航员", role: "写代码" });
+          const switched = yield* callApi("PATCH", "leaders/primary", {
+            primaryLeaderId: specialist.id,
+          });
+          expect(switched.status).toBe(200);
+          expect(switched.json.primaryLeaderId).toBe(specialist.id);
+
+          const replayOldPrimaryReq = yield* callApi("POST", "leaders/primary", {
+            clientRequestId: "onboard-req-1",
+            name: "小瞳总主管",
+          });
+          expect(replayOldPrimaryReq.status).toBe(409);
+          expect(replayOldPrimaryReq.json.code).toBe("PRIMARY_LEADER_ALREADY_EXISTS");
+
+          const directArchivePrimary = yield* leaders.archiveLeader(specialist.id).pipe(Effect.result);
+          expect(directArchivePrimary._tag).toBe("Failure");
+          if (directArchivePrimary._tag === "Failure") {
+            expect(imError(directArchivePrimary.failure).code).toBe("PRIMARY_LEADER_ARCHIVE_FORBIDDEN");
+          }
+
+          const httpArchivePrimary = yield* callApi("POST", `leaders/${specialist.id}/archive`, {});
+          expect(httpArchivePrimary.status).toBe(409);
+          expect(httpArchivePrimary.json.code).toBe("PRIMARY_LEADER_ARCHIVE_FORBIDDEN");
+
+          const switchedBack = yield* callApi("PATCH", "leaders/primary", {
+            primaryLeaderId: DEFAULT_LEADER_ID,
+          });
+          expect(switchedBack.status).toBe(200);
+
+          const archiveAfterSwitch = yield* callApi("POST", `leaders/${specialist.id}/archive`, {});
+          expect(archiveAfterSwitch.status).toBe(200);
+          expect((archiveAfterSwitch.json.leader as { status: string }).status).toBe("archived");
+        } finally {
+          yield* Effect.promise(() => dispose());
+        }
+      }).pipe(Effect.provide(sqlLayer)),
+    );
+  });
+
+  it("establishes leader-default as primary via POST /leaders on empty DB and keeps unbound IM connections visible with PRIMARY_LEADER_REQUIRED", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-chief-firstrun-im-"));
+    const memory = new XtworkImMemory(join(dir, "companion"));
+    const sqlLayer = NodeSqliteClient.layer({ filename: join(dir, "state.db") });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const fakeHost = {
+          available: true,
+          request: async (method: string) => {
+            if (method === "connections.list") {
+              return {
+                connections: [
+                  {
+                    id: "conn-feishu-unbound",
+                    platform: "feishu",
+                    state: "connected",
+                    lifecycleState: "connected",
+                    claimed: true,
+                  },
+                ],
+              };
+            }
+            if (method === "connections.syncBindings") {
+              return { ok: true, confirmed: [] };
+            }
+            return { ok: true };
+          },
+        };
+        const imServiceLayer = Layer.succeed(XtworkIm, {
+          host: fakeHost as never,
+          memory,
+          approvals: new ImApprovals(),
+          leaders,
+          markReplySucceeded: () => {},
+          hasReplySucceeded: () => false,
+          eventsSince: () => [],
+        });
+        const authLayer = Layer.succeed(EnvironmentAuth, {
+          authenticateHttpRequest: () =>
+            Effect.succeed({
+              sessionId: "s-1",
+              subject: "desktop-bootstrap",
+              method: "bearer-access-token",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+        } as never);
+        const appLayer = Layer.mergeAll(
+          xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+          authLayer,
+        ).pipe(
+          Layer.provide(HttpPlatform.layer),
+          Layer.provide(Etag.layerWeak),
+          Layer.provide(NodeServices.layer),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+        try {
+          const callApi = (method: string, path: string, body?: unknown) =>
+            Effect.promise(async () => {
+              const res = await handler(
+                new Request(`http://localhost/api/xtwork/im/${path}`, {
+                  method,
+                  headers: {
+                    authorization: "Bearer desktop-token",
+                    ...(body !== undefined ? { "content-type": "application/json" } : {}),
+                  },
+                  ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+                }),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+
+          const connsBefore = yield* callApi("GET", "connections");
+          expect(connsBefore.status).toBe(200);
+          expect(connsBefore.json.primaryLeaderRequired).toBe(true);
+          expect(connsBefore.json.code).toBe(PRIMARY_LEADER_REQUIRED_ERROR);
+          const listedConns = connsBefore.json.connections as Array<Record<string, unknown>>;
+          expect(listedConns).toHaveLength(1);
+          expect(listedConns[0]!.id).toBe("conn-feishu-unbound");
+          expect(listedConns[0]!.unbound).toBe(true);
+          expect(listedConns[0]!.bindingErrorCode).toBe(PRIMARY_LEADER_REQUIRED_ERROR);
+          expect(yield* leaders.listLeaders()).toEqual([]);
+
+          const concurrentPosts = yield* Effect.all(
+            [
+              callApi("POST", "leaders", { name: "首任总主管", role: "全局统筹" }),
+              callApi("POST", "leaders", { name: "第二领航员", role: "专项支持" }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(concurrentPosts.every((r) => r.status === 200)).toBe(true);
+          const createdIds = concurrentPosts.map((r) => (r.json.leader as { id: string }).id);
+          expect(createdIds).toContain(DEFAULT_LEADER_ID);
+          expect(yield* leaders.getPrimaryLeaderId()).toBe(DEFAULT_LEADER_ID);
+
+          const primaryAfter = yield* callApi("GET", "leaders/primary");
+          expect(primaryAfter.status).toBe(200);
+          expect(primaryAfter.json.primaryLeaderId).toBe(DEFAULT_LEADER_ID);
+          expect(primaryAfter.json.onboardingRequired).toBe(false);
+
+          const connsAfter = yield* callApi("GET", "connections");
+          expect(connsAfter.status).toBe(200);
+          expect(connsAfter.json.primaryLeaderRequired).toBeUndefined();
+          const boundConns = connsAfter.json.connections as Array<Record<string, unknown>>;
+          expect(boundConns).toHaveLength(1);
+          expect(boundConns[0]!.id).toBe("conn-feishu-unbound");
+          expect(boundConns[0]!.unbound).toBeUndefined();
+          const binding = yield* leaders.activeBindingForConnection("conn-feishu-unbound");
+          expect(binding?.leaderId).toBe(DEFAULT_LEADER_ID);
+        } finally {
+          yield* Effect.promise(() => dispose());
+        }
+      }).pipe(Effect.provide(sqlLayer)),
+    );
+  });
+
+  it("never overwrites the primary leader ROLE.md when two concurrent POST /leaders race on an empty DB", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "xtwork-concurrent-role-"));
+    try {
+      const memory = new XtworkImMemory(dir);
+      const sqlLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const leaders = yield* makeLeaderStore();
+          const fakeHost = {
+            available: true,
+            request: async (method: string) => {
+              if (method === "connections.list") return { connections: [] };
+              if (method === "paused.list") return { items: [], heldCount: 0 };
+              return { ok: true };
+            },
+          };
+          const imServiceLayer = Layer.succeed(XtworkIm, {
+            host: fakeHost as never,
+            memory,
+            approvals: new ImApprovals(),
+            leaders,
+            markReplySucceeded: () => {},
+            hasReplySucceeded: () => false,
+            eventsSince: () => [],
+          });
+          const authLayer = Layer.succeed(EnvironmentAuth, {
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: "s-role-race",
+                subject: "desktop-bootstrap",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              }),
+          } as never);
+          const appLayer = Layer.mergeAll(
+            xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+            authLayer,
+          ).pipe(
+            Layer.provide(HttpPlatform.layer),
+            Layer.provide(Etag.layerWeak),
+            Layer.provide(NodeServices.layer),
+          );
+          const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+          try {
+            const postLeader = (name: string, role: string) =>
+              Effect.promise(async () => {
+                const res = await handler(
+                  new Request("http://localhost/api/xtwork/im/leaders", {
+                    method: "POST",
+                    headers: {
+                      authorization: "Bearer desktop-token",
+                      "content-type": "application/json",
+                    },
+                    body: JSON.stringify({ name, role }),
+                  }),
+                );
+                return { status: res.status, json: (await res.json()) as { leader: { id: string; role: string } } };
+              });
+
+            const results = yield* Effect.all(
+              [
+                postLeader("甲主管", "甲的专属职责"),
+                postLeader("乙成员", "乙的专属职责"),
+              ],
+              { concurrency: "unbounded" },
+            );
+            expect(results.every((r) => r.status === 200)).toBe(true);
+            const primaryRes = results.find((r) => r.json.leader.id === DEFAULT_LEADER_ID)!;
+            const secondRes = results.find((r) => r.json.leader.id !== DEFAULT_LEADER_ID)!;
+            expect(primaryRes).toBeDefined();
+            expect(secondRes).toBeDefined();
+
+            const primaryRoleFile = yield* Effect.promise(() =>
+              memory.read("role", undefined, primaryRes.json.leader.id),
+            );
+            const secondRoleFile = yield* Effect.promise(() =>
+              memory.read("role", undefined, secondRes.json.leader.id),
+            );
+            expect(primaryRoleFile.trim()).toBe(primaryRes.json.leader.role);
+            expect(secondRoleFile.trim()).toBe(secondRes.json.leader.role);
+            expect(primaryRoleFile.trim()).not.toBe(secondRoleFile.trim());
+          } finally {
+            yield* Effect.promise(() => dispose());
+          }
+        }).pipe(Effect.provide(sqlLayer)),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

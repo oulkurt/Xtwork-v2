@@ -1,26 +1,204 @@
+import { readPrimaryEnvironmentId } from "../../state/environments";
 import { toastManager } from "../ui/toast";
-import { readLeaderDirectorySnapshot } from "./leaderDirectoryStore";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import {
+  isPrimaryDesktopEnvironment,
+  readLeaderDirectorySnapshot,
+} from "./leaderDirectoryStore";
 import { parseLeadingNavigatorMention, parseRememberCommand } from "./leaderMentionParser";
 import {
   emitNavigatorCardsChanged,
   emitNavigatorsChanged,
+  isLeaderApiError,
   leaderRequest,
   type LeaderMentionItem,
 } from "./leaderTypes";
+import {
+  clearReplyQuote,
+  consumeRouteClearedReplyQuote,
+  continueWorkTask,
+  createClientRequestId,
+  getActiveReplyQuote,
+  setReplyQuoteError,
+} from "./leaderWorkCardsStore";
 
 export interface LeaderComposerInterceptResult {
   readonly handled: boolean;
   readonly clearComposer?: boolean;
 }
 
+interface PendingReplyContinueRetry {
+  readonly text: string;
+  readonly clientRequestId: string;
+}
+
+const pendingReplyRetryByTaskKey = new Map<string, PendingReplyContinueRetry>();
+const inFlightReplySendByThreadKey = new Set<string>();
+
+export function resetWorkCardReplyAttemptsForTests(): void {
+  pendingReplyRetryByTaskKey.clear();
+  inFlightReplySendByThreadKey.clear();
+}
+
+export async function interceptWorkCardReplyQuoteSend(input: {
+  readonly prompt: string;
+  readonly activeThreadId: string | null;
+  readonly environmentId?: string | null;
+  readonly primaryEnvironmentId?: string | null;
+  readonly hasAttachments: boolean;
+  readonly isServerThread: boolean;
+  readonly isEn: boolean;
+}): Promise<LeaderComposerInterceptResult> {
+  const resolvedPrimaryEnvironmentId =
+    input.primaryEnvironmentId !== undefined
+      ? input.primaryEnvironmentId
+      : readPrimaryEnvironmentId();
+  if (!isPrimaryDesktopEnvironment(input.environmentId, resolvedPrimaryEnvironmentId)) {
+    return { handled: false };
+  }
+  const environmentId = input.environmentId!;
+  const quote = getActiveReplyQuote(environmentId, input.activeThreadId);
+  if (!quote) {
+    return { handled: false };
+  }
+
+  const captured = {
+    environmentId: quote.environmentId,
+    originThreadId: quote.originThreadId,
+    taskId: quote.taskId,
+    title: quote.title,
+    quoteInstanceId: quote.quoteInstanceId,
+  };
+  const matchExpected = {
+    quoteInstanceId: captured.quoteInstanceId,
+    taskId: captured.taskId,
+  };
+
+  if (input.hasAttachments) {
+    const message = input.isEn
+      ? "Reply-quote supports text only in V1. Remove attachments here or open the work thread directly."
+      : "引用回复暂仅支持纯文本，请移除附件后再发送，或直接打开该工作线程发送附件。";
+    setReplyQuoteError(captured.environmentId, captured.originThreadId, message, matchExpected);
+    toastManager.add({
+      type: "warning",
+      title: input.isEn ? "Reply-quote supports text only" : "引用回复暂仅支持纯文本",
+      description: message,
+    });
+    return { handled: true, clearComposer: false };
+  }
+
+  const trimmed = input.prompt.trim();
+  if (!trimmed) {
+    return { handled: true, clearComposer: false };
+  }
+
+  if (!input.isServerThread || !input.activeThreadId) {
+    return { handled: true, clearComposer: false };
+  }
+
+  const threadKey = `${captured.environmentId}\0${captured.originThreadId}`;
+  if (inFlightReplySendByThreadKey.has(threadKey)) {
+    return { handled: true, clearComposer: false };
+  }
+
+  const retryKey = `${captured.environmentId}\0${captured.originThreadId}\0${captured.taskId}`;
+  const existingRetry = pendingReplyRetryByTaskKey.get(retryKey);
+  const clientRequestId =
+    existingRetry && existingRetry.text === trimmed
+      ? existingRetry.clientRequestId
+      : createClientRequestId("reply-continue");
+  pendingReplyRetryByTaskKey.set(retryKey, {
+    text: trimmed,
+    clientRequestId,
+  });
+
+  inFlightReplySendByThreadKey.add(threadKey);
+  setReplyQuoteError(captured.environmentId, captured.originThreadId, null, matchExpected);
+
+  try {
+    await continueWorkTask({
+      originThreadId: captured.originThreadId,
+      taskId: captured.taskId,
+      text: trimmed,
+      clientRequestId,
+      environmentId: captured.environmentId,
+      primaryEnvironmentId: resolvedPrimaryEnvironmentId,
+    });
+    const latestRetry = pendingReplyRetryByTaskKey.get(retryKey);
+    if (latestRetry && latestRetry.clientRequestId === clientRequestId) {
+      pendingReplyRetryByTaskKey.delete(retryKey);
+    }
+    const clearedSameQuote = clearReplyQuote(
+      captured.environmentId,
+      captured.originThreadId,
+      matchExpected,
+    );
+    const clearedOnRouteExit = clearedSameQuote
+      ? false
+      : consumeRouteClearedReplyQuote(
+          captured.environmentId,
+          captured.originThreadId,
+          matchExpected,
+        );
+    toastManager.add({
+      type: "success",
+      title: input.isEn
+        ? `Sent to "${captured.title}"`
+        : `已回复工作线程「${captured.title}」`,
+    });
+    return { handled: true, clearComposer: clearedSameQuote || clearedOnRouteExit };
+  } catch (cause) {
+    if (isLeaderApiError(cause) && cause.code === "WORK_THREAD_APPROVAL_REQUIRED") {
+      const description = input.isEn
+        ? "This work thread is waiting for a native approval. Open the work thread to approve or deny it."
+        : "该工作线程正在等待原生审批，普通文本无法代替审批。请打开工作线程完成审批。";
+      setReplyQuoteError(captured.environmentId, captured.originThreadId, description, matchExpected);
+      toastManager.add({
+        type: "warning",
+        title: input.isEn ? "Approval required in work thread" : "工作线程正在等待审批",
+        description,
+      });
+      return { handled: true, clearComposer: false };
+    }
+
+    const description = formatXtworkError(cause, {
+      lang: input.isEn ? "en" : "zh",
+      draftPreserved: true,
+      fallback: input.isEn
+        ? "Failed to send reply to work thread."
+        : "回复工作线程失败，请重试。",
+    });
+    setReplyQuoteError(captured.environmentId, captured.originThreadId, description, matchExpected);
+    toastManager.add({
+      type: "error",
+      title: input.isEn ? "Failed to send work-thread reply" : "回复工作线程失败",
+      description,
+    });
+    return { handled: true, clearComposer: false };
+  } finally {
+    inFlightReplySendByThreadKey.delete(threadKey);
+  }
+}
+
 export async function interceptLeaderComposerSend(input: {
   readonly prompt: string;
   readonly activeThreadId: string | null;
+  readonly environmentId?: string | null;
+  readonly primaryEnvironmentId?: string | null;
   readonly isServerThread: boolean;
   readonly isEn: boolean;
 }): Promise<LeaderComposerInterceptResult> {
   if (typeof window === "undefined" || !window.desktopBridge) {
     return { handled: false };
+  }
+  if (input.environmentId !== undefined) {
+    const resolvedPrimaryEnvironmentId =
+      input.primaryEnvironmentId !== undefined
+        ? input.primaryEnvironmentId
+        : readPrimaryEnvironmentId();
+    if (!isPrimaryDesktopEnvironment(input.environmentId, resolvedPrimaryEnvironmentId)) {
+      return { handled: false };
+    }
   }
   const { leaders, leaderByPinnedThreadId } = readLeaderDirectorySnapshot();
   const activeLeader = input.activeThreadId
