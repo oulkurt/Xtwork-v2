@@ -86,11 +86,7 @@
   align-items: flex-start;
   gap: 9px;
   min-width: 0;
-  flex: 1 1 260px;
-}
-
-.xtwork-spatial-card[data-done-compact="true"] .xtwork-spatial-head-left {
-  flex: 1 1 280px;
+  flex: 1 1 220px;
 }
 
 .xtwork-spatial-medallion {
@@ -203,9 +199,26 @@
   white-space: nowrap;
 }
 
+.xtwork-spatial-done-pane {
+  padding-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.xtwork-spatial-done-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
 .xtwork-spatial-done-summary {
   margin: 0;
   min-width: 0;
+  flex: 1 1 200px;
   font-size: 11.5px;
   line-height: 1.4;
   color: var(--foreground);
@@ -213,6 +226,21 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.xtwork-spatial-done-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex-shrink: 0;
+  margin-left: auto;
+  max-width: 100%;
+}
+
+.xtwork-spatial-done-pane .xtwork-spatial-deliverables {
+  margin-top: 0;
 }
 
 .xtwork-spatial-head-right {

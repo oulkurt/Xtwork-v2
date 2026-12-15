@@ -137,6 +137,14 @@ interface RetainedDetailSnapshot {
   readonly text: string;
 }
 
+interface RetainedDoneSnapshot {
+  readonly summary: string;
+  readonly deliverables: WorkCard["deliverables"];
+  readonly actionError: string;
+  readonly canPromote: boolean;
+  readonly isQuoted: boolean;
+}
+
 interface RetainedBodySnapshot {
   readonly showDecision: boolean;
   readonly decisionText: string | null;
@@ -207,7 +215,6 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
       : isEn
         ? "Waiting for your decision before continuing."
         : "等待你确认下一步方向后再继续执行。");
-  const hasDoneExtraRow = isDone && (card.deliverables.length > 0 || Boolean(actionError));
   const showDecision = isAttention && !isDone;
   const activeDetail: RetainedDetailSnapshot | null =
     !isDone && !isAttention && primaryText
@@ -238,6 +245,36 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
     setRetainedDetail(activeDetail);
   }
 
+  const doneSnapshotKey = isDone
+    ? [
+        card.revision,
+        primaryText,
+        card.deliverables.map((item) => `${item.path}:${item.title}`).join(","),
+        actionError,
+        canPromote ? "1" : "0",
+        isQuoted ? "1" : "0",
+      ].join("|")
+    : "";
+
+  const currentDoneSnapshot: RetainedDoneSnapshot | null = isDone
+    ? {
+        summary: primaryText,
+        deliverables: card.deliverables,
+        actionError,
+        canPromote,
+        isQuoted,
+      }
+    : null;
+
+  const [retainedDone, setRetainedDone] = useState<RetainedDoneSnapshot | null>(
+    () => currentDoneSnapshot,
+  );
+  const [retainedDoneKey, setRetainedDoneKey] = useState<string>(() => doneSnapshotKey);
+  if (isDone && currentDoneSnapshot && retainedDoneKey !== doneSnapshotKey) {
+    setRetainedDoneKey(doneSnapshotKey);
+    setRetainedDone(currentDoneSnapshot);
+  }
+
   const bodySnapshotKey = isDone
     ? ""
     : [
@@ -250,7 +287,7 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
         attentionText,
         activeDetail?.kind ?? "",
         activeDetail?.text ?? "",
-        card.deliverables.length,
+        card.deliverables.map((item) => `${item.path}:${item.title}`).join(","),
         actionError,
         card.isNoProject ? "1" : "0",
         canPromote ? "1" : "0",
@@ -302,6 +339,15 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
   }, [activeDetail, retainedDetail]);
 
   useEffect(() => {
+    if (isDone || retainedDone === null) return;
+    const timer = window.setTimeout(() => {
+      setRetainedDone(null);
+      setRetainedDoneKey("");
+    }, COLLAPSE_CLEANUP_MS);
+    return () => window.clearTimeout(timer);
+  }, [isDone, retainedDone]);
+
+  useEffect(() => {
     if (!isDone || retainedBody === null) return;
     const timer = window.setTimeout(() => {
       setRetainedBody(null);
@@ -309,6 +355,17 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
     }, COLLAPSE_CLEANUP_MS);
     return () => window.clearTimeout(timer);
   }, [isDone, retainedBody]);
+
+  const handleDoneTransitionEnd = (event: TransitionEvent<HTMLDivElement>) => {
+    if (
+      event.target === event.currentTarget &&
+      event.propertyName === "grid-template-rows" &&
+      !isDone
+    ) {
+      setRetainedDone(null);
+      setRetainedDoneKey("");
+    }
+  };
 
   const handleDecisionTransitionEnd = (event: TransitionEvent<HTMLDivElement>) => {
     if (
@@ -341,6 +398,7 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
     }
   };
 
+  const renderedDone = isDone ? currentDoneSnapshot : retainedDone;
   const renderedBody = isDone ? retainedBody : currentBodySnapshot;
   const renderedDecisionOpen = isDone ? Boolean(renderedBody?.showDecision) : showDecision;
   const renderedDecisionText = isDone
@@ -440,15 +498,6 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
               >
                 {card.title}
               </h4>
-              {isDone ? (
-                <span
-                  data-testid={`work-card-status-${card.taskId}`}
-                  data-tone={statusMeta.tone}
-                  className="xtwork-spatial-pill"
-                >
-                  <span>{statusMeta.label}</span>
-                </span>
-              ) : null}
               {card.workspaceMode === "read" ? (
                 <span
                   data-testid={`work-card-readonly-${card.taskId}`}
@@ -496,108 +545,118 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
                 </>
               ) : null}
             </div>
-
-            {isDone && primaryText ? (
-              <p
-                data-testid={`work-card-summary-${card.taskId}`}
-                title={primaryText}
-                className="xtwork-spatial-done-summary"
-              >
-                {primaryText}
-              </p>
-            ) : null}
           </div>
         </div>
 
         <div className="xtwork-spatial-head-right">
-          {!isDone ? (
-            <span
-              data-testid={`work-card-status-${card.taskId}`}
-              data-tone={statusMeta.tone}
-              className="xtwork-spatial-pill"
-            >
-              <StatusGlyph tone={statusMeta.tone} sizeClass="size-2.5 shrink-0" />
-              <span>{statusMeta.label}</span>
-            </span>
-          ) : null}
-
-          {isDone ? (
-            <>
-              {canPromote ? (
-                <button
-                  type="button"
-                  data-testid={`work-card-promote-${card.taskId}`}
-                  disabled={busyAction !== null}
-                  onClick={() => void handlePromote()}
-                  className="xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  {busyAction === "promote" ? (
-                    <Loader2Icon aria-hidden="true" className="size-3 shrink-0 xtwork-spatial-spin" />
-                  ) : (
-                    <FolderPlusIcon aria-hidden="true" className="size-3 shrink-0" />
-                  )}
-                  <span>{isEn ? "Save as project" : "保存为项目"}</span>
-                </button>
-              ) : null}
-
-              <button
-                type="button"
-                data-testid={`work-card-reply-${card.taskId}`}
-                aria-pressed={isQuoted}
-                onClick={handleReply}
-                className={`xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                  isQuoted ? "xtwork-spatial-btn-quoted" : ""
-                }`}
-              >
-                <ReplyIcon aria-hidden="true" className="size-3 shrink-0" />
-                <span>{isEn ? "Reply" : "回复"}</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid={`work-card-open-${card.taskId}`}
-                onClick={() => onOpenThread(card.threadId)}
-                className="xtwork-spatial-btn xtwork-spatial-btn-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <span>{isEn ? "Open" : "打开"}</span>
-                <ArrowUpRightIcon aria-hidden="true" className="size-3 shrink-0" />
-              </button>
-            </>
-          ) : null}
+          <span
+            data-testid={`work-card-status-${card.taskId}`}
+            data-tone={statusMeta.tone}
+            className="xtwork-spatial-pill"
+          >
+            <StatusGlyph tone={statusMeta.tone} sizeClass="size-2.5 shrink-0" />
+            <span>{statusMeta.label}</span>
+          </span>
         </div>
       </div>
 
-      {hasDoneExtraRow ? (
-        <div className="mt-1.5">
-          {card.deliverables.length > 0 ? (
-            <ul
-              data-testid={`work-card-deliverables-${card.taskId}`}
-              className="xtwork-spatial-deliverables"
-            >
-              {card.deliverables.map((item) => (
-                <li
-                  key={`${item.path}:${item.title}`}
-                  title={item.path}
-                  className="xtwork-spatial-deliverable"
-                >
-                  <FileTextIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-                  <span className="truncate">{formatDeliverableLabel(item.title, item.path)}</span>
-                </li>
-              ))}
-            </ul>
-          ) : null}
+      <div
+        className="xtwork-spatial-collapse"
+        data-collapse-slot="done"
+        data-open={isDone ? "true" : "false"}
+        inert={!isDone}
+        onTransitionEnd={handleDoneTransitionEnd}
+      >
+        <div className="xtwork-spatial-collapse-inner">
+          {renderedDone ? (
+            <div className="xtwork-spatial-done-pane">
+              <div className="xtwork-spatial-done-row">
+                {renderedDone.summary ? (
+                  <p
+                    data-testid={isDone ? `work-card-summary-${card.taskId}` : undefined}
+                    title={renderedDone.summary}
+                    className="xtwork-spatial-done-summary"
+                  >
+                    {renderedDone.summary}
+                  </p>
+                ) : null}
 
-          {actionError ? (
-            <p
-              data-testid={`work-card-error-${card.taskId}`}
-              role="alert"
-              className="mt-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive [overflow-wrap:anywhere]"
-            >
-              {actionError}
-            </p>
+                <div className="xtwork-spatial-done-actions">
+                  {renderedDone.canPromote ? (
+                    <button
+                      type="button"
+                      data-testid={isDone ? `work-card-promote-${card.taskId}` : undefined}
+                      disabled={!isDone || busyAction !== null}
+                      onClick={() => void handlePromote()}
+                      className="xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {busyAction === "promote" ? (
+                        <Loader2Icon aria-hidden="true" className="size-3 shrink-0 xtwork-spatial-spin" />
+                      ) : (
+                        <FolderPlusIcon aria-hidden="true" className="size-3 shrink-0" />
+                      )}
+                      <span>{isEn ? "Save as project" : "保存为项目"}</span>
+                    </button>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    data-testid={isDone ? `work-card-reply-${card.taskId}` : undefined}
+                    aria-pressed={isDone ? renderedDone.isQuoted : undefined}
+                    disabled={!isDone}
+                    onClick={handleReply}
+                    className={`xtwork-spatial-btn focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      renderedDone.isQuoted ? "xtwork-spatial-btn-quoted" : ""
+                    }`}
+                  >
+                    <ReplyIcon aria-hidden="true" className="size-3 shrink-0" />
+                    <span>{isEn ? "Reply" : "回复"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={isDone ? `work-card-open-${card.taskId}` : undefined}
+                    disabled={!isDone}
+                    onClick={() => onOpenThread(card.threadId)}
+                    className="xtwork-spatial-btn xtwork-spatial-btn-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <span>{isEn ? "Open" : "打开"}</span>
+                    <ArrowUpRightIcon aria-hidden="true" className="size-3 shrink-0" />
+                  </button>
+                </div>
+              </div>
+
+              {renderedDone.deliverables.length > 0 ? (
+                <ul
+                  data-testid={isDone ? `work-card-deliverables-${card.taskId}` : undefined}
+                  className="xtwork-spatial-deliverables"
+                >
+                  {renderedDone.deliverables.map((item) => (
+                    <li
+                      key={`${item.path}:${item.title}`}
+                      title={item.path}
+                      className="xtwork-spatial-deliverable"
+                    >
+                      <FileTextIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+                      <span className="truncate">{formatDeliverableLabel(item.title, item.path)}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+
+              {renderedDone.actionError ? (
+                <p
+                  data-testid={isDone ? `work-card-error-${card.taskId}` : undefined}
+                  role={isDone ? "alert" : undefined}
+                  className="rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive [overflow-wrap:anywhere]"
+                >
+                  {renderedDone.actionError}
+                </p>
+              ) : null}
+            </div>
           ) : null}
         </div>
-      ) : null}
+      </div>
 
       <div
         className="xtwork-spatial-collapse"

@@ -3036,6 +3036,141 @@ it("renders Spatial Tile states, collapses >3 cards with attention summary, surv
   expect(runEl.querySelectorAll('[data-testid="work-card-summary-st-run"]')).toHaveLength(1);
   expect(page.getByTestId("work-card-summary-st-run").element().textContent).toBe("重新返工进行中");
 
+  const sampleCardSpan = async (
+    firstEl: HTMLElement,
+    nextEl: HTMLElement,
+    durationMs: number,
+  ): Promise<number[]> => {
+    const samples: number[] = [];
+    const deadline = performance.now() + durationMs;
+    await new Promise<void>((resolve) => {
+      const tick = () => {
+        samples.push(nextEl.getBoundingClientRect().top - firstEl.getBoundingClientRect().top);
+        if (performance.now() >= deadline) {
+          resolve();
+          return;
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+    return samples;
+  };
+
+  for (const widthPx of [480, 461, 720] as const) {
+    const monoOrigin = `xtwork-leader-mono-${widthPx}`;
+    const monoCards: WorkCard[] = [
+      makeCard({
+        taskId: "mono-1",
+        threadId: "xtwork-work-mono-1",
+        originMessageId: "msg-mono",
+        title: "整理发版说明草稿",
+        assigneeName: "阿木",
+        projectId: null,
+        projectTitle: "",
+        isNoProject: true,
+        status: "in_progress",
+        resultSummary: "正在整理本周变更记录与迁移说明",
+        deliverables: [],
+        revision: 1,
+      }),
+      makeCard({
+        taskId: "mono-2",
+        threadId: "xtwork-work-mono-2",
+        originMessageId: "msg-mono",
+        title: "后续观察任务",
+        assigneeName: "小美",
+        projectId: "proj-web",
+        projectTitle: "官网项目",
+        status: "in_progress",
+        resultSummary: "等待前序完成",
+        revision: 1,
+      }),
+    ];
+
+    await using _monoScreen = await render(
+      <div style={{ width: `${widthPx}px` }}>
+        <LeaderWorkCardsProvider environmentId={localEnv} threadId={monoOrigin} enabled>
+          <LeaderInlineWorkCards messageId="msg-mono" />
+        </LeaderWorkCardsProvider>
+      </div>,
+      { router: "/" },
+    );
+    await act(() => {
+      applyWorkCardSseEvent(localEnv, monoOrigin, { type: "snapshot", tasks: monoCards });
+    });
+    await expect.element(page.getByTestId("leader-work-card-mono-2")).toBeVisible();
+    const firstCardEl = page.getByTestId("leader-work-card-mono-1").element() as HTMLElement;
+    const nextCardEl = page.getByTestId("leader-work-card-mono-2").element() as HTMLElement;
+    const beforeDoneSpan = nextCardEl.getBoundingClientRect().top - firstCardEl.getBoundingClientRect().top;
+
+    await act(() => {
+      applyWorkCardSseEvent(localEnv, monoOrigin, {
+        type: "upsert",
+        task: makeCard({
+          taskId: "mono-1",
+          threadId: "xtwork-work-mono-1",
+          originMessageId: "msg-mono",
+          title: "整理发版说明草稿",
+          assigneeName: "阿木",
+          projectId: null,
+          projectTitle: "",
+          isNoProject: true,
+          status: "done",
+          outcomeKind: "completed",
+          resultSummary: "已归档 18 张历史日志分表并释放 4.2 GB 空间",
+          reportState: "delivered",
+          deliverables: [
+            {
+              title: "",
+              path: "apps/server/src/orchestration-v2/auth/oauth2-pkce-callback-validator-v12.test.ts",
+            },
+          ],
+          revision: 2,
+        }),
+      });
+    });
+    const toDoneSamples = await sampleCardSpan(firstCardEl, nextCardEl, 260);
+    const settledDoneSpan =
+      nextCardEl.getBoundingClientRect().top - firstCardEl.getBoundingClientRect().top;
+    const doneLow = Math.min(beforeDoneSpan, settledDoneSpan) - 1;
+    const doneHigh = Math.max(beforeDoneSpan, settledDoneSpan) + 1;
+    for (const span of toDoneSamples) {
+      expect(span).toBeGreaterThanOrEqual(doneLow);
+      expect(span).toBeLessThanOrEqual(doneHigh);
+    }
+
+    await act(() => {
+      applyWorkCardSseEvent(localEnv, monoOrigin, {
+        type: "upsert",
+        task: makeCard({
+          taskId: "mono-1",
+          threadId: "xtwork-work-mono-1",
+          originMessageId: "msg-mono",
+          title: "整理发版说明草稿",
+          assigneeName: "阿木",
+          projectId: null,
+          projectTitle: "",
+          isNoProject: true,
+          status: "in_progress",
+          outcomeKind: null,
+          resultSummary: "补充回归清单并重新校验",
+          deliverables: [],
+          revision: 3,
+        }),
+      });
+    });
+    const toActiveSamples = await sampleCardSpan(firstCardEl, nextCardEl, 260);
+    const settledActiveSpan =
+      nextCardEl.getBoundingClientRect().top - firstCardEl.getBoundingClientRect().top;
+    const activeLow = Math.min(settledDoneSpan, settledActiveSpan) - 1;
+    const activeHigh = Math.max(settledDoneSpan, settledActiveSpan) + 1;
+    for (const span of toActiveSamples) {
+      expect(span).toBeGreaterThanOrEqual(activeLow);
+      expect(span).toBeLessThanOrEqual(activeHigh);
+    }
+  }
+
   resetLeaderDirectorySnapshotForTests();
   const remoteMentionFetchSpy = vi.fn(async () => jsonResponse({ leaders: [] }));
   vi.stubGlobal("fetch", remoteMentionFetchSpy);
