@@ -175,15 +175,26 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
         fakeGateway.updates.flat().find((channel) => channel.id === created.id)?.mixEnabled,
         true,
       );
+      assert.equal(
+        catalogEvents[catalogEvents.length - 1]!.enabledModelSlugs.includes(`${created.id}/mix`),
+        false,
+      );
 
       // Update channel without re-sending apiKey -> keeps existing secret in SecretStore
       const updated = await manager.updateChannel(created.id, {
         name: "My Claude Renamed",
-        models: [{ id: "claude-opus-4-6", name: "Claude Opus 4.6", enabled: true }],
+        models: [
+          { id: "claude-opus-4-6", name: "Claude Opus 4.6", enabled: true },
+          { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", enabled: true },
+        ],
       });
       assert.equal(updated.name, "My Claude Renamed");
       assert.equal(updated.hasCredentials, true);
       assert.equal(updated.mixEnabled, true);
+      assert.equal(
+        catalogEvents[catalogEvents.length - 1]!.enabledModelSlugs.includes(`${created.id}/mix`),
+        true,
+      );
       const mixDisabled = await manager.updateChannel(created.id, { mixEnabled: false });
       assert.equal(mixDisabled.mixEnabled, false);
       await manager.updateChannel(created.id, { mixEnabled: true });

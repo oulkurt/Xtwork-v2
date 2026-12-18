@@ -243,7 +243,6 @@ export function normalizeGeminiThinkingLevel(
   return level && cap.thinkingLevels.includes(level) ? level : cap.defaultThinkingLevel;
 }
 
-/** Static Pi 1.10.0 Codex curated model catalog (verified against `@earendil-works/pi-ai` 1.5.2). */
 export const CODEX_STATIC_MODELS: readonly PresetModelSpec[] = Object.freeze([
   {
     id: "gpt-6.1-sol",

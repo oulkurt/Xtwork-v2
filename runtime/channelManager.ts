@@ -32,6 +32,7 @@ import {
   MIX_MODEL_ID,
   parseZhipuTeamCredentials,
   resolveFallbackModel,
+  selectMixCandidates,
   type GatewayChannelConfig,
 } from "./gateway.ts";
 import {
@@ -987,7 +988,7 @@ export class ChannelManager {
           enabledModelSlugs.push(formatModelSlug(ch.id, m.id));
         }
       }
-      if (ch.mixEnabled === true && ch.models.some((m) => m.enabled)) {
+      if (ch.mixEnabled === true && selectMixCandidates(ch.api, ch.models).length > 1) {
         enabledModelSlugs.push(formatModelSlug(ch.id, MIX_MODEL_ID));
       }
     }

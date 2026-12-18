@@ -638,13 +638,15 @@ function effectiveUpstreamModelId(model: GatewayModelConfig): string {
   return stripLegacyContextSuffix(model.upstreamModelId ?? model.id);
 }
 
+const MIX_TTFB_EWMA_ALPHA = 0.3;
+
 interface MixCandidateStats {
   attempts: number;
   successes: number;
   failures: number;
   consecutiveFailures: number;
   cooldownUntil: number;
-  ttfbMs: number[];
+  ttfbEwmaMs: number | null;
 }
 
 function emptyMixCandidateStats(): MixCandidateStats {
@@ -654,14 +656,8 @@ function emptyMixCandidateStats(): MixCandidateStats {
     failures: 0,
     consecutiveFailures: 0,
     cooldownUntil: 0,
-    ttfbMs: [],
+    ttfbEwmaMs: null,
   };
-}
-
-function medianNumber(values: readonly number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)]!;
 }
 
 function clamp01(value: number): number {
@@ -673,14 +669,36 @@ function mixConnectivityScore(stat: MixCandidateStats): number {
 }
 
 function mixSpeedScore(stat: MixCandidateStats): number {
-  const ttfb = medianNumber(stat.ttfbMs);
-  if (ttfb === null) return 0.5;
-  return 1 - clamp01((ttfb - 800) / 7200);
+  if (stat.ttfbEwmaMs === null) return 0.5;
+  return 1 - clamp01((stat.ttfbEwmaMs - 800) / 7200);
 }
 
 function mixCandidateScore(stat: MixCandidateStats, nowMs: number): number {
   if (stat.cooldownUntil > nowMs) return -1;
   return mixConnectivityScore(stat) * 0.625 + mixSpeedScore(stat) * 0.375;
+}
+
+export function selectMixCandidates(
+  channelApi: GatewayApiKind,
+  models: readonly GatewayModelConfig[],
+): GatewayModelConfig[] {
+  const activeModels = models.filter((model) => model.enabled);
+  const apiCounts = new Map<GatewayApiKind, number>();
+  for (const model of activeModels) {
+    const modelApi = model.api ?? channelApi;
+    apiCounts.set(modelApi, (apiCounts.get(modelApi) ?? 0) + 1);
+  }
+  let mixApi = activeModels[0] ? (activeModels[0].api ?? channelApi) : channelApi;
+  let mixApiCount = 0;
+  for (const model of activeModels) {
+    const modelApi = model.api ?? channelApi;
+    const count = apiCounts.get(modelApi) ?? 0;
+    if (count > mixApiCount || (count === mixApiCount && modelApi === channelApi)) {
+      mixApi = modelApi;
+      mixApiCount = count;
+    }
+  }
+  return activeModels.filter((model) => (model.api ?? channelApi) === mixApi);
 }
 
 function mixStatsKey(channelId: string, baseUrl: string, modelId: string): string {
@@ -727,8 +745,10 @@ function recordMixAttempt(
 ): void {
   stat.attempts += 1;
   if (ttfbMs !== undefined && Number.isFinite(ttfbMs) && ttfbMs >= 0) {
-    stat.ttfbMs.push(ttfbMs);
-    if (stat.ttfbMs.length > 20) stat.ttfbMs.splice(0, stat.ttfbMs.length - 20);
+    stat.ttfbEwmaMs =
+      stat.ttfbEwmaMs === null
+        ? ttfbMs
+        : MIX_TTFB_EWMA_ALPHA * ttfbMs + (1 - MIX_TTFB_EWMA_ALPHA) * stat.ttfbEwmaMs;
   }
   if (success) {
     stat.successes += 1;
@@ -935,23 +955,9 @@ export function buildPiModelsJson(
     };
     const models: Record<string, unknown>[] = activeModels.map(serializeModel);
     if (ch.mixEnabled === true) {
-      const apiCounts = new Map<GatewayApiKind, number>();
-      for (const model of activeModels) {
-        const modelApi = model.api ?? ch.api;
-        apiCounts.set(modelApi, (apiCounts.get(modelApi) ?? 0) + 1);
-      }
-      let mixApi = activeModels[0] ? (activeModels[0].api ?? ch.api) : ch.api;
-      let mixApiCount = 0;
-      for (const model of activeModels) {
-        const modelApi = model.api ?? ch.api;
-        const count = apiCounts.get(modelApi) ?? 0;
-        if (count > mixApiCount || (count === mixApiCount && modelApi === ch.api)) {
-          mixApi = modelApi;
-          mixApiCount = count;
-        }
-      }
-      const mixCandidates = activeModels.filter((m) => (m.api ?? ch.api) === mixApi);
-      if (mixCandidates.length > 0) {
+      const mixCandidates = selectMixCandidates(ch.api, activeModels);
+      const mixApi = mixCandidates[0] ? (mixCandidates[0].api ?? ch.api) : ch.api;
+      if (mixCandidates.length > 1) {
         models.push({
           id: MIX_MODEL_ID,
           name: "混合（自动选择）",
@@ -1559,8 +1565,8 @@ async function handleGatewayRequest(
   let upstreamModelId = "";
 
   if (mixRequested) {
-    const physicalModels = [...compiled.enabledModels.values()];
-    if (physicalModels.length === 0) {
+    mixCandidates = selectMixCandidates(compiled.config.api, [...compiled.enabledModels.values()]);
+    if (mixCandidates.length < 2) {
       rejectRequest(
         response,
         403,
@@ -1569,10 +1575,8 @@ async function handleGatewayRequest(
       );
       return;
     }
-    mixCandidates = physicalModels.filter((model) => (model.api ?? compiled.config.api) === apiKind);
-    if (mixCandidates.length === 0) {
-      const first = physicalModels[0]!;
-      const expected = first.api ?? compiled.config.api;
+    const expected = mixCandidates[0]!.api ?? compiled.config.api;
+    if (expected !== apiKind) {
       rejectRequest(
         response,
         400,

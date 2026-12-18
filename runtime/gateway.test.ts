@@ -439,7 +439,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       baseUrl: "http://127.0.0.1:1/v1",
       models: [
         { id: "alpha", enabled: true },
-        { id: "beta", enabled: true, api: "openai-responses" },
+        { id: "beta", enabled: true },
       ],
     };
     const withoutMix = buildPiModelsJson(4321, [baseChannel], false) as unknown as {
@@ -465,6 +465,36 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     assert.equal(synthetic.api, undefined);
     assert.equal(synthetic.baseUrl, undefined);
     assert.deepEqual(synthetic.input, ["text"]);
+
+    const singleCandidate = buildPiModelsJson(4321, [{
+      ...baseChannel,
+      mixEnabled: true,
+      models: [
+        { id: "alpha", enabled: true },
+        { id: "beta", enabled: false },
+      ],
+    }], false) as unknown as {
+      providers: Record<string, { models: Array<{ id: string }> }>;
+    };
+    assert.deepEqual(
+      singleCandidate.providers["mix-catalog"]!.models.map((model) => model.id),
+      ["alpha"],
+    );
+
+    const splitProtocols = buildPiModelsJson(4321, [{
+      ...baseChannel,
+      mixEnabled: true,
+      models: [
+        { id: "alpha", enabled: true },
+        { id: "beta", enabled: true, api: "openai-responses" },
+      ],
+    }], false) as unknown as {
+      providers: Record<string, { models: Array<{ id: string }> }>;
+    };
+    assert.deepEqual(
+      splitProtocols.providers["mix-catalog"]!.models.map((model) => model.id),
+      ["alpha", "beta"],
+    );
 
     const responseDominant = buildPiModelsJson(4321, [{
       ...baseChannel,
@@ -573,6 +603,26 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         await runtime.updateChannels([{ ...disabledChannel, mixEnabled: false }]);
         const disabledMix = await post("mix-net", "mix");
         assert.equal(disabledMix.status, 403);
+
+        await runtime.updateChannels([{
+          ...disabledChannel,
+          mixEnabled: true,
+          models: [{ id: "alpha", enabled: true }],
+        }]);
+        const singleCandidateMix = await post("mix-net", "mix");
+        assert.equal(singleCandidateMix.status, 403);
+
+        await runtime.updateChannels([{
+          ...disabledChannel,
+          mixEnabled: true,
+          models: [
+            { id: "alpha", enabled: true },
+            { id: "beta", enabled: true, api: "openai-responses" },
+            { id: "gamma", enabled: true, api: "openai-responses" },
+          ],
+        }]);
+        const protocolMismatchMix = await post("mix-net", "mix");
+        assert.equal(protocolMismatchMix.status, 400);
       } finally {
         await runtime.close();
       }
@@ -630,6 +680,72 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         assert.equal(models[0]?.endsWith("alpha"), true);
         assert.equal(models[1]?.endsWith("beta"), true);
         assert.equal(models[2]?.endsWith("alpha"), true);
+      } finally {
+        Date.now = realNow;
+        await runtime.close();
+      }
+    } finally {
+      Date.now = realNow;
+      await stub.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("mix ranks candidates with a single fixed-alpha TTFB EWMA", async () => {
+    let now = 1_000_000;
+    let alphaMeasurements = 0;
+    let betaMeasurements = 0;
+    const stub = await startStubServer((_req, res, body) => {
+      const parsed = JSON.parse(body) as { model?: string };
+      if (parsed.model === "alpha") {
+        alphaMeasurements += 1;
+        now += alphaMeasurements === 1 ? 6_000 : 9_000;
+      } else {
+        betaMeasurements += 1;
+        now += 50;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ served: parsed.model }));
+    });
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-mix-ewma-"));
+    const realNow = Date.now;
+    try {
+      const runtime = await startBundledPi("/bin/true", dir, {}, {
+        channels: [{
+          id: "ewma-a",
+          providerType: "openai",
+          enabled: true,
+          api: "openai-completions",
+          baseUrl: `${stub.baseUrl}/v1`,
+          apiKey: "sk-ewma-a",
+          mixEnabled: true,
+          models: [
+            { id: "alpha", enabled: true },
+            { id: "beta", enabled: true },
+          ],
+        }],
+        skipBinaryAccessCheck: true,
+      });
+      try {
+        Date.now = () => now;
+        const post = () =>
+          fetch(`http://127.0.0.1:${runtime.port}/c/ewma-a/openai-completions/chat/completions`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${runtime.gatewayToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ model: "mix", messages: [] }),
+          });
+
+        assert.equal((await post()).status, 200);
+        assert.equal((await post()).status, 200);
+        assert.equal((await post()).status, 200);
+        assert.deepEqual(
+          stub.recorded.map((entry) => JSON.parse(entry.body).model),
+          ["alpha", "alpha", "alpha"],
+        );
+        assert.equal(betaMeasurements, 0);
       } finally {
         Date.now = realNow;
         await runtime.close();
