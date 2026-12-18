@@ -1,7 +1,7 @@
 {
   "name": "xtwork-bundled-pi",
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.2"
+    "@earendil-works/pi-coding-agent": "1.10.0"
   },
   "private": true
 }

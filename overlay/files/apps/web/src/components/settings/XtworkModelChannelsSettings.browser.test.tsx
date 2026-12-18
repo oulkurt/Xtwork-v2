@@ -221,6 +221,7 @@ it("handles Company WeCom login, port-49160 conflict guidance, team channel lock
                   provider: "company-team",
                   baseUrl: "https://llm-api.sci-it.com/v1",
                   enabled: true,
+                  mixEnabled: false,
                   models: [
                     { id: "deepseek-flash", name: "DeepSeek Flash", enabled: true },
                     { id: "claude-sonnet-4-6", name: "claude-sonnet-4-6", enabled: false },
@@ -337,6 +338,7 @@ it("supports member channel CRUD (write-only key), OAuth device-code UX, and quo
           provider: String(body.provider || "anthropic"),
           baseUrl: String(body.baseUrl || "https://api.anthropic.com"),
           enabled: true,
+          mixEnabled: body.mixEnabled === true,
           models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", enabled: true }],
           hasCredentials: true,
           isTeamChannel: false,
@@ -375,6 +377,7 @@ it("supports member channel CRUD (write-only key), OAuth device-code UX, and quo
             provider: "github-copilot",
             baseUrl: "",
             enabled: true,
+            mixEnabled: false,
             models: [{ id: "gpt-5.4", name: "GPT-5.4", enabled: true }],
             hasCredentials: true,
             isTeamChannel: false,
@@ -443,10 +446,13 @@ it("supports member channel CRUD (write-only key), OAuth device-code UX, and quo
   await page.getByLabelText("API Key").fill("sk-ant-write-only-test");
   await page.getByRole("button", { name: "测试连接" }).click();
   await expect.element(page.getByText("Anthropic (Claude) 连接测试成功")).toBeVisible();
+  await page.getByTestId("mix-mode-switch").click();
   await page.getByRole("button", { name: "保存渠道" }).click();
 
   await expect.element(page.getByTestId("channel-card-anthropic-1")).toBeVisible();
   expect(createdRequests[0]?.apiKey).toBe("sk-ant-write-only-test");
+  expect(createdRequests[0]?.mixEnabled).toBe(true);
+  await expect.element(page.getByTestId("channel-card-anthropic-1").getByText("Mix")).toBeVisible();
 
   // Re-open Edit -> API Key input MUST be blank (write-only!)
   await page.getByRole("button", { name: "编辑渠道 My Claude" }).click();
@@ -528,6 +534,7 @@ it("prevents an older slow loadState response from overwriting newer settings st
     provider: "anthropic",
     baseUrl: "https://api.anthropic.com",
     enabled: true,
+    mixEnabled: false,
     models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", enabled: true }],
     hasCredentials: true,
     isTeamChannel: false,
@@ -694,6 +701,7 @@ it("renders official brand icons on OAuth subscription buttons, dialogs, and mem
         provider: "minimax",
         baseUrl: "https://api.minimaxi.com/anthropic",
         enabled: true,
+        mixEnabled: false,
         models: [{ id: "MiniMax-M3", name: "MiniMax-M3", enabled: true }],
         hasCredentials: true,
         isTeamChannel: false,
@@ -707,6 +715,7 @@ it("renders official brand icons on OAuth subscription buttons, dialogs, and mem
         provider: "xiaomi-token-plan",
         baseUrl: "https://token-plan-cn.xiaomimimo.com/anthropic",
         enabled: true,
+        mixEnabled: false,
         models: [{ id: "mimo-v2.6-pro", name: "MiMo V2.6 Pro", enabled: true }],
         hasCredentials: true,
         isTeamChannel: false,

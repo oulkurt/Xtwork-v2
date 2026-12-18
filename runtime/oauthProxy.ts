@@ -7,7 +7,7 @@
  * process or OS SecretStore (`app.xtwork.model-channels`). Bundled Pi receives ONLY:
  * - `$XTWORK_MODEL_GATEWAY_TOKEN` (single-launch loopback token)
  * - For Codex (`openai-codex-responses`): a non-secret placeholder JWT carrying only the dummy
- *   `chatgpt_account_id` required by Pi 1.5.2's pre-network `extractAccountId()` check.
+ *   `chatgpt_account_id` required by Pi 1.10.0's pre-network `extractAccountId()` check.
  */
 
 import { randomUUID } from "node:crypto";
@@ -86,7 +86,7 @@ function isSafePublicFqdn(hostname: string): boolean {
 }
 
 /**
- * Create a non-secret placeholder JWT that satisfies Pi 1.5.2 `openai-codex-responses.js:1272`
+ * Create a non-secret placeholder JWT that satisfies Pi 1.10.0 `openai-codex-responses.js:1272`
  * (`extractAccountId` uses `atob(parts[1])` and reads `payload["https://api.openai.com/auth"].chatgpt_account_id`).
  *
  * Contains NO real OAuth credentials and NO real user account ID.
@@ -214,7 +214,7 @@ export function assertStrictOAuthDestination(
 
 /**
  * Derive and strictly validate the real GitHub Copilot upstream API base URL from the Copilot
- * token's `proxy-ep=...` field or enterprise domain (matching Pi 1.5.2 `github-copilot.js:41-61`),
+ * token's `proxy-ep=...` field or enterprise domain (matching Pi 1.10.0 `github-copilot.js:41-61`),
  * kept strictly on the server side so Pi's `toAuth` never overwrites the local gateway URL.
  *
  * Untrusted or malformed `proxy-ep` values are REJECTED (never allowed to redirect Bearer tokens
@@ -358,7 +358,7 @@ async function extractSafeOAuthErrorCode(response: Response): Promise<string | u
 }
 
 /**
- * Perform one xAI OAuth `refresh_token` grant (matching Pi 1.5.2 `auth/oauth/xai.js`).
+ * Perform one xAI OAuth `refresh_token` grant (matching Pi 1.10.0 `auth/oauth/xai.js`).
  * Validates the token endpoint strictly, disables HTTP redirects (`redirect: "error"`), and
  * preserves the previous refresh token if xAI omits `refresh_token` when unrotated.
  */

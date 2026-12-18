@@ -92,6 +92,7 @@ export interface RedactedChannelView {
   readonly provider: string;
   readonly baseUrl: string;
   readonly enabled: boolean;
+  readonly mixEnabled: boolean;
   readonly models: ReadonlyArray<ChannelModelView>;
   readonly hasCredentials: boolean;
   readonly isTeamChannel: boolean;
@@ -269,6 +270,7 @@ interface ChannelFormDraft {
   readonly zhipuProject: string;
   readonly enterpriseUrl: string;
   readonly enabled: boolean;
+  readonly mixEnabled: boolean;
   readonly models: ReadonlyArray<ChannelModelView>;
 }
 
@@ -681,6 +683,7 @@ export function XtworkModelChannelsSettings() {
       zhipuProject: "",
       enterpriseUrl: "",
       enabled: true,
+      mixEnabled: false,
       models: (spec?.presetModels ?? []).map((m) => ({
         id: m.id,
         name: m.name,
@@ -711,6 +714,7 @@ export function XtworkModelChannelsSettings() {
       zhipuProject: "",
       enterpriseUrl: channel.enterpriseUrl ?? "",
       enabled: channel.enabled,
+      mixEnabled: channel.mixEnabled,
       models: channel.models.map((m) => ({ ...m })),
     };
     initialDraftSnapshotRef.current = JSON.stringify(nextDraft);
@@ -883,6 +887,7 @@ export function XtworkModelChannelsSettings() {
         provider: draft.provider,
         baseUrl: draft.baseUrl.trim(),
         enabled: draft.enabled,
+        mixEnabled: draft.mixEnabled,
         models: draft.models,
         ...(draft.enterpriseUrl.trim() ? { enterpriseUrl: draft.enterpriseUrl.trim() } : {}),
         ...buildCredentialPayload(draft),
@@ -1296,6 +1301,7 @@ export function XtworkModelChannelsSettings() {
                               : "密钥已加密保存"
                             : "未配置凭据"}
                         </Badge>
+                        {channel.mixEnabled ? <Badge variant="outline">Mix</Badge> : null}
                       </div>
                       <p className="truncate text-xs text-muted-foreground">
                         {channel.baseUrl || (isOAuth ? "通过本机安全代理网关路由" : "使用默认地址")} · 已启用{" "}
@@ -1614,6 +1620,21 @@ export function XtworkModelChannelsSettings() {
                     协议：{formatProtocolBadge(draftSpec.api)} · {draftSpec.verificationNote}
                   </p>
                 ) : null}
+
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <span className="block text-xs font-medium text-foreground">Mix 模式</span>
+                    <span className="block text-xs text-muted-foreground">
+                      启用后提供「混合」模型，按本渠道实测连通性与首字节延迟自动选择同协议模型；网络错误、408、429 或 5xx 会在响应开始前改试其他模型。
+                    </span>
+                  </div>
+                  <Switch
+                    data-testid="mix-mode-switch"
+                    aria-label="启用 Mix 模式"
+                    checked={draft.mixEnabled}
+                    onCheckedChange={(checked) => setDraft({ ...draft, mixEnabled: checked })}
+                  />
+                </div>
 
                 {!draftIsOAuth ? (
                   <>

@@ -23,9 +23,9 @@ import {
   shouldForceAdaptiveThinking,
 } from "./providerCatalog.ts";
 
-describe("Versioned 19-supplier Pi 1.5.2 provider catalog (ADR-012 §3.3)", () => {
+describe("Versioned 19-supplier Pi 1.10.0 provider catalog (ADR-012 §3.3)", () => {
   it("defines Company Team Channel + all 19+ member suppliers with verification tiers and 4 native protocols", () => {
-    assert.equal(PROVIDER_CATALOG_VERSION, "pi-1.5.2-v1");
+    assert.equal(PROVIDER_CATALOG_VERSION, "pi-1.10.0-v1");
     assert.ok(SELECTABLE_MEMBER_PROVIDER_TYPES.length >= 19);
     assert.equal(OAUTH_PROVIDER_TYPES.length, 3);
     assert.equal(PROVIDER_CATALOG["company-team"].selectable, false);
@@ -43,7 +43,7 @@ describe("Versioned 19-supplier Pi 1.5.2 provider catalog (ADR-012 §3.3)", () =
       assert.ok(spec.labelZh.length > 0, `Missing labelZh for ${spec.type}`);
       assert.ok(spec.labelEn.length > 0, `Missing labelEn for ${spec.type}`);
       assert.ok(
-        ["v2-verified", "pi-1.5.2-static", "electron-verified", "pending-live-e2e"].includes(
+        ["v2-verified", "pi-1.10.0-static", "electron-verified", "pending-live-e2e"].includes(
           spec.verificationTier,
         ),
       );

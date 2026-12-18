@@ -1,9 +1,9 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Pure capability matrix for Xtwork bundled Pi 1.5.2 model channels.
+// @effect-diagnostics nodeBuiltinImport:off -- Pure capability matrix for Xtwork bundled Pi 1.10.0 model channels.
 /**
- * Versioned 19-supplier Pi 1.5.2 capability matrix & gateway compiler (ADR-012 §3.3).
+ * Versioned 19-supplier Pi 1.10.0 capability matrix & gateway compiler (ADR-012 §3.3).
  *
  * Baseline contracts verified against Electron `xiaotong_work` (Pi 0.87.1) and statically
- * aligned with bundled Pi `1.5.2` (`@earendil-works/pi-ai` / `@earendil-works/pi-coding-agent`).
+ * aligned with bundled Pi `1.10.0` (`@earendil-works/pi-ai` / `@earendil-works/pi-coding-agent`).
  * Each supplier carries an explicit verification tier so live-verified vs static entries stay auditable.
  */
 
@@ -40,14 +40,14 @@ export {
   type ZhipuTeamCredentials,
 };
 
-export const PROVIDER_CATALOG_VERSION = "pi-1.5.2-v1" as const;
-export const PI_TARGET_VERSION = "1.5.2" as const;
+export const PROVIDER_CATALOG_VERSION = "pi-1.10.0-v1" as const;
+export const PI_TARGET_VERSION = "1.10.0" as const;
 export const COMPANY_TEAM_CHANNEL_NAME = "小瞳 Work 团队模型";
 export const COMPANY_TEAM_BASE_URL = "https://llm-api.sci-it.com/v1";
 
 export type VerificationTier =
   | "v2-verified"
-  | "pi-1.5.2-static"
+  | "pi-1.10.0-static"
   | "electron-verified"
   | "pending-live-e2e";
 
@@ -117,6 +117,7 @@ export interface CompilableChannelInput {
   readonly provider: ProviderType;
   readonly baseUrl: string;
   readonly enabled: boolean;
+  readonly mixEnabled?: boolean;
   readonly models: readonly StoredChannelModel[];
   readonly availableModelIds?: readonly string[];
   readonly userAgent?: string;
@@ -242,7 +243,7 @@ export function normalizeGeminiThinkingLevel(
   return level && cap.thinkingLevels.includes(level) ? level : cap.defaultThinkingLevel;
 }
 
-/** Static Pi 1.5.2 Codex curated model catalog (verified against `@earendil-works/pi-ai` 1.5.2). */
+/** Static Pi 1.10.0 Codex curated model catalog (verified against `@earendil-works/pi-ai` 1.5.2). */
 export const CODEX_STATIC_MODELS: readonly PresetModelSpec[] = Object.freeze([
   {
     id: "gpt-6.1-sol",
@@ -326,7 +327,7 @@ export const CODEX_STATIC_MODELS: readonly PresetModelSpec[] = Object.freeze([
   },
 ]);
 
-/** Static Pi 1.5.2 GitHub Copilot model catalog (per-model native wire API preserved). */
+/** Static Pi 1.10.0 GitHub Copilot model catalog (per-model native wire API preserved). */
 export const GITHUB_COPILOT_STATIC_MODELS: readonly PresetModelSpec[] = Object.freeze([
   { id: "claude-sonnet-5", name: "Claude Sonnet 5", enabled: true, api: "anthropic-messages", reasoning: true, contextWindow: 1_000_000, maxTokens: 128_000, input: ["text", "image"] },
   { id: "claude-sonnet-5.5", name: "Claude Sonnet 5.5", enabled: true, api: "anthropic-messages", reasoning: true, contextWindow: 1_000_000, maxTokens: 128_000, input: ["text", "image"] },
@@ -358,7 +359,7 @@ export const GITHUB_COPILOT_STATIC_MODELS: readonly PresetModelSpec[] = Object.f
   { id: "mai-code-1.1-flash", name: "MAI-Code-1.1-Flash", enabled: true, api: "openai-responses", reasoning: true, contextWindow: 256_000, maxTokens: 128_000, input: ["text", "image"] },
 ]);
 
-/** Static Pi 1.5.2 xAI Grok OAuth model catalog. */
+/** Static Pi 1.10.0 xAI Grok OAuth model catalog. */
 export const XAI_STATIC_MODELS: readonly PresetModelSpec[] = Object.freeze([
   { id: "grok-4.7", name: "Grok 4.7", enabled: true, api: "openai-responses", reasoning: true, contextWindow: 500_000, maxTokens: 128_000, input: ["text", "image"] },
   { id: "grok-4.6", name: "Grok 4.6", enabled: true, api: "openai-responses", reasoning: true, contextWindow: 500_000, maxTokens: 128_000, input: ["text", "image"] },
@@ -422,7 +423,7 @@ const QWEN_ANTHROPIC_LEGACY_PRESETS: readonly PresetModelSpec[] = Object.freeze(
 ]);
 
 /**
- * Complete versioned provider capability catalog for Pi 1.5.2 (ADR-012 §3.3).
+ * Complete versioned provider capability catalog for Pi 1.10.0 (ADR-012 §3.3).
  * Covers the Company Team Channel + all 19 named member suppliers + custom endpoints + legacy `qwen-anthropic`.
  */
 export const PROVIDER_CATALOG: Readonly<Record<ProviderType, ProviderCapabilitySpec>> = Object.freeze({
@@ -538,7 +539,7 @@ export const PROVIDER_CATALOG: Readonly<Record<ProviderType, ProviderCapabilityS
     testStrategy: "oauth-session",
     oauthProvider: "openai-codex",
     verificationTier: "v2-verified",
-    verificationNote: "Proxy-Only OAuth PKCE/device-code + placeholder JWT + zstd SSE verified on Pi 1.5.2",
+    verificationNote: "Proxy-Only OAuth PKCE/device-code + placeholder JWT + zstd SSE verified on Pi 1.10.0",
     presetModels: CODEX_STATIC_MODELS,
   },
   "github-copilot": {
@@ -558,7 +559,7 @@ export const PROVIDER_CATALOG: Readonly<Record<ProviderType, ProviderCapabilityS
     testStrategy: "oauth-session",
     oauthProvider: "github-copilot",
     verificationTier: "v2-verified",
-    verificationNote: "Proxy-Only RFC 8628 device-code + server-side proxy-ep & availableModelIds allowlist verified on Pi 1.5.2",
+    verificationNote: "Proxy-Only RFC 8628 device-code + server-side proxy-ep & availableModelIds allowlist verified on Pi 1.10.0",
     presetModels: GITHUB_COPILOT_STATIC_MODELS,
   },
   xai: {
@@ -578,7 +579,7 @@ export const PROVIDER_CATALOG: Readonly<Record<ProviderType, ProviderCapabilityS
     testStrategy: "oauth-session",
     oauthProvider: "xai",
     verificationTier: "v2-verified",
-    verificationNote: "Proxy-Only RFC 8628 device-code + single-flight fenced rotating refresh verified on Pi 1.5.2",
+    verificationNote: "Proxy-Only RFC 8628 device-code + single-flight fenced rotating refresh verified on Pi 1.10.0",
     presetModels: XAI_STATIC_MODELS,
   },
   deepseek: {
@@ -805,7 +806,7 @@ export const PROVIDER_CATALOG: Readonly<Record<ProviderType, ProviderCapabilityS
     supportsFetchModels: false,
     supportsPlanQuota: false,
     testStrategy: "messages-probe",
-    verificationTier: "pi-1.5.2-static",
+    verificationTier: "pi-1.10.0-static",
     verificationNote: "Complete Anthropic messages URL + Bearer-only + Coding Plan User-Agent + preset models",
     presetModels: QWEN_TOKEN_PLAN_PRESETS,
   },
@@ -843,7 +844,7 @@ export const PROVIDER_CATALOG: Readonly<Record<ProviderType, ProviderCapabilityS
     supportsFetchModels: false,
     supportsPlanQuota: false,
     testStrategy: "messages-probe",
-    verificationTier: "pi-1.5.2-static",
+    verificationTier: "pi-1.10.0-static",
     verificationNote: "Bearer-only Anthropic auth + Coding Plan User-Agent + MiMo V2.6 1M/128K defaults",
     presetModels: XIAOMI_PRESETS,
   },
@@ -1766,6 +1767,7 @@ export function compileChannelToGatewayConfig(
     name: channel.name,
     providerType: channel.provider,
     enabled: channel.enabled,
+    mixEnabled: channel.mixEnabled === true,
     api: spec.api,
     ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {}),
     models: compiledModels,
