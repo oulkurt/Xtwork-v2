@@ -1,0 +1,1429 @@
+diff --git a/apps/web/src/components/settings/KeybindingsSettings.logic.ts b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
+index e90f58d..6eade13 100644
+--- a/apps/web/src/components/settings/KeybindingsSettings.logic.ts
++++ b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
+@@ -280,6 +280,7 @@ export function buildKeybindingRows(
+ ): ReadonlyArray<KeybindingRow> {
+   const rowsById = new Map<string, KeybindingRow>();
+   for (const binding of keybindings) {
++    if (binding.command === "usage.limits") continue;
+     const defaultBinding = defaultBindingForBinding(binding);
+     const key = shortcutToKeybindingInput(binding.shortcut);
+     const when = whenAstToExpression(binding.whenAst);
+@@ -399,6 +400,7 @@ export function buildKeybindingCommandOptions(
+   for (const binding of keybindings) {
+     commands.add(binding.command);
+   }
++  commands.delete("usage.limits");
+   return [...commands].toSorted((left, right) =>
+     compareCommands(left, right, (command) => commandLabel(command, resolve)),
+   );
+@@ -475,7 +477,6 @@ const USAGE_COMMAND_LABELS: Record<
+ > = {
+   "usage.cost": msg("Usage: Cost"),
+   "usage.tokens": msg("Usage: Tokens"),
+-  "usage.limits": msg("Usage: Limits"),
+   "usage.period.day": msg("Usage: Period: Past 24h"),
+   "usage.period.week": msg("Usage: Period: 7 days"),
+   "usage.period.month": msg("Usage: Period: 30 days"),
+diff --git a/apps/web/src/components/usage/UsageModelDialog.tsx b/apps/web/src/components/usage/UsageModelDialog.tsx
+index d2b5dcc..80e6208 100644
+--- a/apps/web/src/components/usage/UsageModelDialog.tsx
++++ b/apps/web/src/components/usage/UsageModelDialog.tsx
+@@ -1,5 +1,5 @@
+-import { T, useGT, useLocale, Var } from "gt-react";
+-import { formatPercent, formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
++import { T, useGT, Var } from "gt-react";
++import { formatPercent } from "@t3tools/shared/usageFormat";
+ import { isModelCostUnknown, type ModelTotals } from "@t3tools/shared/usageMerge";
+ 
+ import { mergeAnsweredUsage, type EnvironmentUsageStatus } from "../../state/usage";
+@@ -23,6 +23,7 @@ import {
+   speedCostSegments,
+   tokenTypeSegments,
+ } from "./usageBreakdown";
++import { useUsageDisplay } from "./usageDisplay";
+ import { PROVIDER_PRESENTATION } from "./usageProviders";
+ 
+ export interface UsageChartWindow {
+@@ -50,7 +51,7 @@ export function UsageModelDialog({
+   readonly onClose: () => void;
+ }) {
+   const gt = useGT();
+-  const locale = useLocale();
++  const { formatCost, formatTokens } = useUsageDisplay();
+   const usage = mergeAnsweredUsage(
+     environments,
+     (bucket) => bucket.provider === model.provider && bucket.model === model.model,
+@@ -58,14 +59,12 @@ export function UsageModelDialog({
+   const providers = [model.provider];
+   const presentation = PROVIDER_PRESENTATION[model.provider];
+   const costUnknown = isModelCostUnknown(model);
+-  const hitRate = cacheHitRate(model);
++  const hitRate = cacheHitRate(model.tokens);
+   const perMillion = costPerMillionTokens(model);
+   const stats = [
+-    { label: gt("Cost"), value: costUnknown ? gt("Unpriced") : formatUsd(model.costUsd, locale) },
++    { label: gt("Cost"), value: costUnknown ? gt("Unpriced") : formatCost(model.costUsd) },
+     { label: gt("Tokens"), value: formatTokens(model.totalTokens) },
+-    perMillion === null
+-      ? null
+-      : { label: gt("Per 1M tokens"), value: formatUsd(perMillion, locale) },
++    perMillion === null ? null : { label: gt("Per 1M tokens"), value: formatCost(perMillion) },
+     hitRate === null ? null : { label: gt("Cache hit"), value: formatPercent(hitRate) },
+   ].filter((stat) => stat !== null);
+ 
+@@ -99,7 +98,9 @@ export function UsageModelDialog({
+               {stats.map((stat) => (
+                 <div key={stat.label} className="flex min-w-0 flex-col gap-0.5">
+                   <dt className="text-xs text-muted-foreground">{stat.label}</dt>
+-                  <dd className="text-2xl font-semibold text-foreground">{stat.value}</dd>
++                  <dd className="text-xl font-semibold text-foreground tabular-nums wrap-anywhere">
++                    {stat.value}
++                  </dd>
+                 </div>
+               ))}
+             </dl>
+@@ -123,7 +124,7 @@ export function UsageModelDialog({
+                 <UsageShareBar
+                   label={gt("Cost by type")}
+                   segments={costTypeSegments(usage.categoryCost)}
+-                  format={(value: number) => formatUsd(value, locale)}
++                  format={formatCost}
+                 />
+               )}
+               <UsageShareBar
+@@ -135,7 +136,7 @@ export function UsageModelDialog({
+                 <UsageShareBar
+                   label={gt("Cost by speed")}
+                   segments={speedCostSegments(usage.speedCost)}
+-                  format={(value: number) => formatUsd(value, locale)}
++                  format={formatCost}
+                   aside={<SpeedPremium premiumUsd={usage.speedCost.premium} />}
+                 />
+               ) : null}
+@@ -160,13 +161,13 @@ export function UsageModelDialog({
+ }
+ 
+ export function SpeedPremium({ premiumUsd }: { readonly premiumUsd: number }) {
+-  const locale = useLocale();
++  const { formatCost } = useUsageDisplay();
+   return (
+     <span className="text-xs text-muted-foreground">
+       <T>
+         Premium{" "}
+         <span className="text-foreground tabular-nums">
+-          <Var>{formatUsd(premiumUsd, locale)}</Var>
++          <Var>{formatCost(premiumUsd)}</Var>
+         </span>
+       </T>
+     </span>
+diff --git a/apps/web/src/components/usage/UsagePage.tsx b/apps/web/src/components/usage/UsagePage.tsx
+index adb05af..7618afc 100644
+--- a/apps/web/src/components/usage/UsagePage.tsx
++++ b/apps/web/src/components/usage/UsagePage.tsx
+@@ -9,13 +9,9 @@ import {
+   type UsageProviderKind,
+   type UsageSummaryInput,
+ } from "@t3tools/contracts";
+-import { CircleAlertIcon, ChevronDownIcon, InfoIcon, SlidersHorizontalIcon } from "lucide-react";
+-import { T, useGT, useLocale, useMessages, Var } from "gt-react";
++import { CircleAlertIcon, ChevronDownIcon, SlidersHorizontalIcon } from "lucide-react";
++import { T, useGT, useLocale, useMessages } from "gt-react";
+ import { useEffect, useEffectEvent, useRef, useState } from "react";
+-import { settlePromise } from "@t3tools/client-runtime/state/runtime";
+-import * as AsyncResult from "effect/reactivity/AsyncResult";
+-import * as Cause from "effect/Cause";
+-import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
+ import {
+   updatingProvidersLabel,
+   usageEnvironmentProgress,
+@@ -35,12 +31,11 @@ import { usePrimarySettings } from "../../hooks/useSettings";
+ import { resolveHour12 } from "../../timestampFormat";
+ import { appAtomRegistry } from "~/rpc/atomRegistry";
+ import { environmentPresentations } from "../../state/presentation";
+-import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/server";
++import { primaryServerKeybindingsAtom } from "../../state/server";
+ import { isCommandPaletteOpen } from "../../commandPaletteBus";
+ import { isModelPickerOpen } from "../../modelPickerVisibility";
+ import { shortcutLabelForCommand } from "../../keybindings";
+ import { useUsage, type EnvironmentUsageStatus } from "../../state/usage";
+-import { useAtomCommand } from "../../state/use-atom-command";
+ import {
+   enumerateDays,
+   enumerateHourStarts,
+@@ -49,8 +44,6 @@ import {
+   formatDayShort,
+   formatHourShort,
+   formatPercent,
+-  formatTokens,
+-  formatUsd,
+   makeWindow,
+ } from "@t3tools/shared/usageFormat";
+ import { formatUsageContractMismatch, usageSourceMessages } from "@t3tools/shared/usageFormatCopy";
+@@ -69,7 +62,6 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
+ import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
+ import { Skeleton } from "../ui/skeleton";
+ import { Toggle, ToggleGroup } from "../ui/toggle-group";
+-import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+ import {
+   WorkspaceBreadcrumb,
+   WorkspaceBreadcrumbItem,
+@@ -77,11 +69,12 @@ import {
+   WorkspaceBreadcrumbText,
+ } from "../WorkspaceBreadcrumb";
+ import { WorkspacePageContainer } from "../WorkspacePageContainer";
+-import { UsageLimitsSection } from "./UsageLimits";
+ import { UsagePriceOverrides } from "./UsagePriceOverrides";
+ import { UsageProviderChart } from "./UsageProviderChart";
+ import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
+ import { UsageShareBar } from "./UsageShareBar";
++import { UsageSummaryCards } from "./UsageSummaryCards";
++import { UsageCnyRate, useUsageDisplay } from "./usageDisplay";
+ import {
+   costTypeSegments,
+   modelShare,
+@@ -102,6 +95,7 @@ import {
+   rankProvidersByMetric,
+ } from "./usageProviders";
+ import {
++  DEFAULT_CNY_PER_USD,
+   readUsagePagePreferences,
+   saveUsagePagePreferences,
+   type UsagePagePreferences,
+@@ -200,9 +194,9 @@ export function UsagePage() {
+     ),
+   }));
+   const metric = preferences.metric;
+-  const showingLimits = metric === "limits";
++  const currency = preferences.currency ?? (locale === "zh" ? "CNY" : "USD");
++  const cnyPerUsd = preferences.cnyPerUsd ?? DEFAULT_CNY_PER_USD;
+   const [isRefreshing, setIsRefreshing] = useState(false);
+-  const [limitsNow, setLimitsNow] = useState(() => Date.now());
+   const refreshingRef = useRef(false);
+   const [priceDialog, setPriceDialog] = useState<{ readonly model?: string } | null>(null);
+   const [selectedEnvironmentIds, setSelectedEnvironmentIds] =
+@@ -221,15 +215,10 @@ export function UsagePage() {
+   const merged = shown?.merged ?? answeredUsage;
+   const shownWindow = shown?.window ?? window;
+   const shownHourly = shownWindow.resolution === "hour";
+-  const refreshingUsage = isRefreshing && !showingLimits;
+   const showingKept = shown !== null && shown.window !== window;
+-  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
+   const presentationsWithProviders = useAtomValue(
+     environmentPresentations.presentationsWithProvidersAtom,
+   );
+-  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
+-    reportFailure: false,
+-  });
+ 
+   const canReadDiagnostics = selectedEnvironments.some(
+     (environment) => environment.canReadDiagnostics,
+@@ -248,29 +237,6 @@ export function UsagePage() {
+       window: makeWindow(days, undefined, days === 1 ? "hour" : "day"),
+     });
+   };
+-  const selectMetric = (nextMetric: UsageMetric) => {
+-    if (nextMetric === "limits") setLimitsNow(Date.now());
+-    updatePreferences({ metric: nextMetric });
+-  };
+-  const refreshLimits = (automatic = false) =>
+-    // Settled so the timestamp still advances when a refresh throws.
+-    settlePromise(() =>
+-      Promise.all(
+-        Array.from(presentations, ([environmentId, presentation]) => {
+-          if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(environmentId)) return;
+-          if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
+-            return refreshUsageLimits(
+-              environmentId,
+-              () => refreshProviders({ environmentId, input: {} }),
+-              automatic,
+-            );
+-          }
+-        }),
+-      ),
+-    ).then((result) => {
+-      setLimitsNow(Date.now());
+-      if (!AsyncResult.isSuccess(result)) throw Cause.squash(result.cause);
+-    });
+   const onUsageKeyDown = useEffectEvent((event: KeyboardEvent) => {
+     if (
+       event.defaultPrevented ||
+@@ -288,8 +254,8 @@ export function UsagePage() {
+ 
+     event.preventDefault();
+     event.stopPropagation();
+-    if (metricOption) selectMetric(metricOption.value);
+-    if (periodOption && !showingLimits) selectWindow(periodOption.days);
++    if (metricOption) updatePreferences({ metric: metricOption.value });
++    if (periodOption) selectWindow(periodOption.days);
+   });
+ 
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window capture keydown listener for usage metric and period shortcuts
+@@ -301,15 +267,6 @@ export function UsagePage() {
+   const refreshWindow = () => {
+     if (refreshingRef.current) return;
+ 
+-    if (showingLimits) {
+-      refreshingRef.current = true;
+-      setIsRefreshing(true);
+-      void refreshLimits().finally(() => {
+-        refreshingRef.current = false;
+-        setIsRefreshing(false);
+-      });
+-      return;
+-    }
+     const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
+     if (
+       nextWindow.sinceDay !== window.sinceDay ||
+@@ -326,23 +283,6 @@ export function UsagePage() {
+       setIsRefreshing(false);
+     });
+   };
+-  const connectedLimitsEnvironments = [...presentations]
+-    .filter(
+-      ([environmentId, presentation]) =>
+-        presentation.connection.phase === "connected" &&
+-        presentation.serverConfig !== null &&
+-        (selectedEnvironmentIds === null || selectedEnvironmentIds.has(environmentId)),
+-    )
+-    .map(([environmentId]) => environmentId)
+-    .sort()
+-    .join(",");
+-  const autoRefreshLimits = useEffectEvent(() => {
+-    void refreshLimits(true);
+-  });
+-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes provider limits from the server when the connected environment set changes
+-  useEffect(() => {
+-    if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
+-  }, [showingLimits, connectedLimitsEnvironments]);
+ 
+   const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
+   const hours =
+@@ -370,8 +310,11 @@ export function UsagePage() {
+   const windowOptionLabel = WINDOW_OPTIONS.find((option) => option.days === windowDays)?.label;
+   const metricOptionLabel = METRIC_OPTIONS.find((option) => option.value === metric)?.label;
+   const topbarContent = (
+-    <div className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 py-2 @4xl/usage-header:flex">
+-      <WorkspaceBreadcrumb ariaLabel={gt("Usage breadcrumb")} className="min-w-0">
++    <div className="flex w-full min-w-0 flex-wrap items-center gap-1 py-2 @xl/usage-header:flex-nowrap @4xl/usage-header:gap-2">
++      <WorkspaceBreadcrumb
++        ariaLabel={gt("Usage breadcrumb")}
++        className="min-w-0 @max-xl/usage-header:w-full"
++      >
+         <WorkspaceBreadcrumbItem>
+           <h1>
+             <T>Usage</T>
+@@ -384,8 +327,7 @@ export function UsagePage() {
+             selectedEnvironments={selectedEnvironments}
+             selectedEnvironmentIds={selectedEnvironmentIds}
+             onSelectionChange={setSelectedEnvironmentIds}
+-            showUsageStatus={!showingLimits}
+-            refreshing={refreshingUsage}
++            refreshing={isRefreshing}
+             isPartial={isPartial}
+             duplicateSources={merged.duplicateSources}
+             contractMismatches={merged.contractMismatches}
+@@ -400,38 +342,32 @@ export function UsagePage() {
+           />
+         </WorkspaceBreadcrumbItem>
+       </WorkspaceBreadcrumb>
+-      {!showingLimits ? (
+-        <span className="hidden min-w-0 truncate text-xs text-muted-foreground @7xl/usage-header:block">
+-          {windowLabel}
+-        </span>
+-      ) : null}
++      <span className="hidden min-w-0 truncate text-xs text-muted-foreground @7xl/usage-header:block">
++        {windowLabel}
++      </span>
+       <div className="ms-auto hidden shrink-0 items-center justify-end gap-2 @4xl/usage-header:flex">
+-        {/* Limits are always current, so they have no period. The period sits before the metric
+-            tabs so dropping it never moves them. */}
+-        {showingLimits ? null : (
+-          <ToggleGroup
+-            aria-label={gt("Usage period")}
+-            variant="segmented"
+-            value={[String(windowDays)]}
+-            onValueChange={(next) => {
+-              const value = next[0];
+-              if (value) selectWindow(Number(value));
+-            }}
+-          >
+-            {WINDOW_OPTIONS.map((option) => (
+-              <Toggle key={option.days} value={String(option.days)} title={shortcutTitle(option)}>
+-                {m(option.label)}
+-              </Toggle>
+-            ))}
+-          </ToggleGroup>
+-        )}
++        <ToggleGroup
++          aria-label={gt("Usage period")}
++          variant="segmented"
++          value={[String(windowDays)]}
++          onValueChange={(next) => {
++            const value = next[0];
++            if (value) selectWindow(Number(value));
++          }}
++        >
++          {WINDOW_OPTIONS.map((option) => (
++            <Toggle key={option.days} value={String(option.days)} title={shortcutTitle(option)}>
++              {m(option.label)}
++            </Toggle>
++          ))}
++        </ToggleGroup>
+         <ToggleGroup
+           aria-label={gt("Usage metric")}
+           variant="segmented"
+           value={[metric]}
+           onValueChange={(next) => {
+             const value = next[0];
+-            if (isUsageMetric(value)) selectMetric(value);
++            if (isUsageMetric(value)) updatePreferences({ metric: value });
+           }}
+         >
+           {METRIC_OPTIONS.map((option) => (
+@@ -440,45 +376,33 @@ export function UsagePage() {
+             </Toggle>
+           ))}
+         </ToggleGroup>
+-        <Button
+-          onClick={refreshWindow}
+-          aria-label={showingLimits ? gt("Refresh limits") : gt("Refresh usage")}
+-          aria-busy={isRefreshing}
+-          disabled={isRefreshing || (!showingLimits && !canReadDiagnostics)}
+-          size="icon-sm"
+-          variant="ghost"
+-        >
+-          <RefreshIcon size="sm" refreshing={isRefreshing} />
+-        </Button>
+       </div>
+-      <div className="ms-auto flex shrink-0 items-center justify-end gap-1 @4xl/usage-header:hidden">
+-        {showingLimits ? null : (
+-          <Select value={String(windowDays)} onValueChange={(value) => selectWindow(Number(value))}>
+-            <SelectTrigger
+-              aria-label={gt("Usage period")}
+-              size="compact"
+-              variant="ghost"
+-              className="w-auto min-w-0"
+-            >
+-              <SelectValue>{windowOptionLabel && m(windowOptionLabel)}</SelectValue>
+-            </SelectTrigger>
+-            <SelectPopup align="end" alignItemWithTrigger={false}>
+-              {WINDOW_OPTIONS.map((option) => (
+-                <SelectItem
+-                  key={option.days}
+-                  value={String(option.days)}
+-                  title={shortcutTitle(option)}
+-                >
+-                  {m(option.label)}
+-                </SelectItem>
+-              ))}
+-            </SelectPopup>
+-          </Select>
+-        )}
++      <div className="flex shrink-0 items-center gap-1 @xl/usage-header:ms-auto @4xl/usage-header:hidden">
++        <Select value={String(windowDays)} onValueChange={(value) => selectWindow(Number(value))}>
++          <SelectTrigger
++            aria-label={gt("Usage period")}
++            size="compact"
++            variant="ghost"
++            className="w-auto min-w-0"
++          >
++            <SelectValue>{windowOptionLabel && m(windowOptionLabel)}</SelectValue>
++          </SelectTrigger>
++          <SelectPopup align="end" alignItemWithTrigger={false}>
++            {WINDOW_OPTIONS.map((option) => (
++              <SelectItem
++                key={option.days}
++                value={String(option.days)}
++                title={shortcutTitle(option)}
++              >
++                {m(option.label)}
++              </SelectItem>
++            ))}
++          </SelectPopup>
++        </Select>
+         <Select
+           value={metric}
+           onValueChange={(value) => {
+-            if (isUsageMetric(value)) selectMetric(value);
++            if (isUsageMetric(value)) updatePreferences({ metric: value });
+           }}
+         >
+           <SelectTrigger
+@@ -497,26 +421,47 @@ export function UsagePage() {
+             ))}
+           </SelectPopup>
+         </Select>
+-        <Button
+-          onClick={refreshWindow}
+-          aria-label={showingLimits ? gt("Refresh limits") : gt("Refresh usage")}
+-          aria-busy={isRefreshing}
+-          disabled={isRefreshing || (!showingLimits && !canReadDiagnostics)}
+-          size="icon-sm"
++      </div>
++      <Select
++        value={currency}
++        onValueChange={(value) => {
++          if (value === "USD" || value === "CNY") updatePreferences({ currency: value });
++        }}
++      >
++        <SelectTrigger
++          aria-label={gt("Currency")}
++          size="compact"
+           variant="ghost"
++          className="w-auto shrink-0"
+         >
+-          <RefreshIcon size="sm" refreshing={isRefreshing} />
+-        </Button>
+-      </div>
++          <SelectValue>{currency === "USD" ? gt("USD") : gt("CNY")}</SelectValue>
++        </SelectTrigger>
++        <SelectPopup align="end" alignItemWithTrigger={false}>
++          <SelectItem value="USD">{gt("USD")}</SelectItem>
++          <SelectItem value="CNY">{gt("CNY")}</SelectItem>
++        </SelectPopup>
++      </Select>
++      <Button
++        onClick={refreshWindow}
++        aria-label={gt("Refresh usage")}
++        aria-busy={isRefreshing}
++        disabled={isRefreshing || !canReadDiagnostics}
++        size="icon-sm"
++        variant="ghost"
++      >
++        <RefreshIcon size="sm" refreshing={isRefreshing} />
++      </Button>
+     </div>
+   );
+ 
+-  return (
++  const page = (
+     <AppRouteModal label={gt("Usage")}>
+       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+         <header className="@container/usage-header flex min-h-12 shrink-0 items-center gap-1 border-b ps-5 pe-2">
+           {topbarContent}
+-          <AppRouteModalClose />
++          <div className="@max-xl/usage-header:mt-1.5 @max-xl/usage-header:self-start">
++            <AppRouteModalClose />
++          </div>
+         </header>
+ 
+         <ScrollArea className="min-h-0 flex-1">
+@@ -524,19 +469,9 @@ export function UsagePage() {
+             {selectedEnvironments.length === 0 ? (
+               <p className="text-sm text-muted-foreground">
+                 {environments.length === 0
+-                  ? showingLimits
+-                    ? gt("Connect an environment to see limits.")
+-                    : gt("Connect an environment to see usage.")
+-                  : showingLimits
+-                    ? gt("Select an environment to see limits.")
+-                    : gt("Select an environment to see usage.")}
++                  ? gt("Connect an environment to see usage.")
++                  : gt("Select an environment to see usage.")}
+               </p>
+-            ) : showingLimits ? (
+-              <UsageLimitsSection
+-                selectedEnvironmentIds={selectedEnvironmentIds}
+-                hiddenProviders={hiddenProviders}
+-                now={limitsNow}
+-              />
+             ) : shown === null ? (
+               <UsageSkeleton />
+             ) : !canReadDiagnostics ? (
+@@ -560,10 +495,12 @@ export function UsagePage() {
+                 days={days}
+                 hours={hours}
+                 showingKept={showingKept}
+-                metric={metric === "tokens" ? "tokens" : "cost"}
++                metric={metric}
+                 selectedEnvironments={selectedEnvironments}
+                 hiddenProviders={hiddenProviders}
+-                refreshingUsage={refreshingUsage}
++                refreshingUsage={isRefreshing}
++                cnyPerUsd={cnyPerUsd}
++                onRateChange={(rate) => updatePreferences({ cnyPerUsd: rate })}
+                 showChatGptSharing={showChatGptSharing}
+                 onSelectModel={selectUsageModel}
+               />
+@@ -571,22 +508,20 @@ export function UsagePage() {
+           </WorkspacePageContainer>
+         </ScrollArea>
+       </div>
+-      {showingLimits ? null : (
+-        <UsageModelDialogHost
+-          models={merged.models}
+-          environments={selectedEnvironments}
+-          metric={metric === "tokens" ? "tokens" : "cost"}
+-          chartWindow={{
+-            days,
+-            hours,
+-            resolution: shownHourly ? "hour" : "day",
+-            timeZone: shownWindow.timeZone,
+-            referenceTime: shownWindow.untilTime,
+-            hour12,
+-          }}
+-          onSetPrice={(model) => setPriceDialog({ model })}
+-        />
+-      )}
++      <UsageModelDialogHost
++        models={merged.models}
++        environments={selectedEnvironments}
++        metric={metric}
++        chartWindow={{
++          days,
++          hours,
++          resolution: shownHourly ? "hour" : "day",
++          timeZone: shownWindow.timeZone,
++          referenceTime: shownWindow.untilTime,
++          hour12,
++        }}
++        onSetPrice={(model) => setPriceDialog({ model })}
++      />
+       {priceDialog ? (
+         <UsagePriceOverrides
+           usage={environments}
+@@ -599,6 +534,7 @@ export function UsagePage() {
+       ) : null}
+     </AppRouteModal>
+   );
++  return <UsageCnyRate value={currency === "CNY" ? cnyPerUsd : null}>{page}</UsageCnyRate>;
+ }
+ 
+ function UsageOverview({
+@@ -613,6 +549,8 @@ function UsageOverview({
+   hiddenProviders,
+   refreshingUsage,
+   showChatGptSharing,
++  cnyPerUsd,
++  onRateChange,
+   onSelectModel,
+ }: {
+   readonly merged: MergedUsage;
+@@ -621,7 +559,9 @@ function UsageOverview({
+   readonly days: readonly string[];
+   readonly hours: readonly string[];
+   readonly showingKept: boolean;
+-  readonly metric: "tokens" | "cost";
++  readonly metric: UsageMetric;
++  readonly cnyPerUsd: number;
++  readonly onRateChange: (rate: number) => void;
+   readonly selectedEnvironments: readonly EnvironmentUsageStatus[];
+   readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
+   readonly refreshingUsage: boolean;
+@@ -629,7 +569,7 @@ function UsageOverview({
+   readonly onSelectModel: (key: string) => void;
+ }) {
+   const gt = useGT();
+-  const locale = useLocale();
++  const { locale, formatTokens, formatCost } = useUsageDisplay();
+   const m = useMessages();
+   const [breakdown, setBreakdown] = useState<"model" | "time">("model");
+   const shownHourly = shownWindow.resolution === "hour";
+@@ -669,6 +609,7 @@ function UsageOverview({
+     (peak, model) => Math.max(peak, metric === "tokens" ? model.totalTokens : model.costUsd),
+     0,
+   );
++  const unpricedLabel = merged.costQuality.unpricedShare === 1 ? gt("Unpriced") : null;
+   const rankedProviders = rankProvidersByMetric(activeProviders, merged.providers, metric);
+ 
+   return (
+@@ -678,49 +619,16 @@ function UsageOverview({
+           {message}
+         </p>
+       ))}
++      <UsageSummaryCards
++        merged={merged}
++        unpricedLabel={unpricedLabel}
++        loading={loadingPartial}
++        cnyPerUsd={cnyPerUsd}
++        onRateChange={onRateChange}
++      />
+       <section className="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+         <div className="flex min-w-0 flex-col gap-5">
+-          <div className="flex flex-col gap-1">
+-            <p
+-              className={cn(
+-                "text-4xl font-semibold text-foreground tabular-nums",
+-                figureClass(loadingPartial),
+-              )}
+-            >
+-              {metric === "cost"
+-                ? formatUsd(merged.costUsd, locale)
+-                : formatTokens(merged.totalTokens)}
+-            </p>
+-            <p className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+-              <span>
+-                <span className={figureClass(loadingPartial)}>
+-                  {gt("{count, plural, one {{formatted} sessions} other {{formatted} sessions}}", {
+-                    count: merged.sessions,
+-                    formatted: formatCount(merged.sessions, locale),
+-                  })}
+-                </span>
+-                {metric === "cost" && ` · ${gt("API estimate")}`}
+-              </span>
+-              {metric === "cost" && merged.costQuality.unpricedShare > 0 && (
+-                <Popover>
+-                  <PopoverTrigger
+-                    openOnHover
+-                    render={<InlineButton tone="muted" />}
+-                    aria-label={gt("Unpriced usage details")}
+-                  >
+-                    <InfoIcon className="size-3" aria-hidden />
+-                  </PopoverTrigger>
+-                  <PopoverPopup side="top" tooltipStyle>
+-                    <T>
+-                      API estimate excludes{" "}
+-                      <Var>{formatPercent(merged.costQuality.unpricedShare)}</Var> unpriced records.
+-                    </T>
+-                  </PopoverPopup>
+-                </Popover>
+-              )}
+-            </p>
+-          </div>
+-
++          <h2 className="text-sm font-medium text-foreground">{gt("Usage by provider")}</h2>
+           {showChatGptSharing ? (
+             <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+               <span>
+@@ -733,6 +641,8 @@ function UsageOverview({
+           {rankedProviders.map((provider) => {
+             const totals = merged.providers.find((entry) => entry.provider === provider);
+             const share = metric === "cost" ? (totals?.costShare ?? 0) : (totals?.tokenShare ?? 0);
++            const providerCost = unpricedLabel ?? formatCost(totals?.costUsd ?? 0);
++            const providerTokens = formatTokens(totals?.totalTokens ?? 0);
+             const providerSessions = totals?.sessions ?? 0;
+             const sessionLabel = gt(
+               "{count, plural, one {{formatted} session} other {{formatted} sessions}}",
+@@ -771,11 +681,7 @@ function UsageOverview({
+                       figureClass(providerLoading),
+                     )}
+                   >
+-                    {awaitingData
+-                      ? "-"
+-                      : metric === "cost"
+-                        ? formatUsd(totals?.costUsd ?? 0, locale)
+-                        : formatTokens(totals?.totalTokens ?? 0)}
++                    {awaitingData ? "-" : metric === "cost" ? providerCost : providerTokens}
+                   </dd>
+                 </dl>
+                 <p
+@@ -786,13 +692,15 @@ function UsageOverview({
+                   )}
+                 >
+                   {metric === "cost"
+-                    ? gt("{share} of cost · {tokens} tokens", {
+-                        share: formatPercent(share),
+-                        tokens: formatTokens(totals?.totalTokens ?? 0),
+-                      })
++                    ? unpricedLabel
++                      ? gt("{used} tokens", { used: providerTokens })
++                      : gt("{share} of cost · {tokens} tokens", {
++                          share: formatPercent(share),
++                          tokens: providerTokens,
++                        })
+                     : gt("{share} of tokens · {cost}", {
+                         share: formatPercent(share),
+-                        cost: formatUsd(totals?.costUsd ?? 0, locale),
++                        cost: providerCost,
+                       })}
+                 </p>
+               </div>
+@@ -810,19 +718,25 @@ function UsageOverview({
+                 ? gt("Daily processed tokens")
+                 : gt("Daily cost")}
+           </h2>
+-          <UsageProviderChart
+-            providers={activeProviders}
+-            loadingProviders={chartLoadingProviders}
+-            days={days}
+-            daily={merged.daily}
+-            hours={hours}
+-            hourly={merged.hourly}
+-            metric={metric}
+-            referenceTime={shownWindow.untilTime}
+-            resolution={shownHourly ? "hour" : "day"}
+-            timeZone={shownWindow.timeZone}
+-            hour12={hour12}
+-          />
++          {unpricedLabel && metric === "cost" ? (
++            <p className="text-sm text-muted-foreground">
++              {gt("Set a model price in the breakdown to see costs.")}
++            </p>
++          ) : (
++            <UsageProviderChart
++              providers={activeProviders}
++              loadingProviders={chartLoadingProviders}
++              days={days}
++              daily={merged.daily}
++              hours={hours}
++              hourly={merged.hourly}
++              metric={metric}
++              referenceTime={shownWindow.untilTime}
++              resolution={shownHourly ? "hour" : "day"}
++              timeZone={shownWindow.timeZone}
++              hour12={hour12}
++            />
++          )}
+         </div>
+       </section>
+ 
+@@ -830,32 +744,27 @@ function UsageOverview({
+         <h2 className="text-sm font-medium text-foreground">
+           <T>Totals</T>
+         </h2>
+-        <dl className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
++        <dl className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-4">
+           <Metric
+             loading={loadingPartial}
+-            label={gt("Processed tokens")}
+-            value={formatTokens(merged.totalTokens)}
++            label={gt("Uncached input")}
++            value={formatTokens(merged.uncachedInputTokens)}
+           />
+           <Metric
+             loading={loadingPartial}
+-            label={gt("Cached input")}
++            label={gt("Cache read")}
+             value={formatTokens(merged.cachedInputTokens)}
+           />
+           <Metric
+             loading={loadingPartial}
+-            label={gt("Uncached input")}
+-            value={formatTokens(merged.uncachedInputTokens)}
++            label={gt("Cache write")}
++            value={formatTokens(merged.cacheCreationTokens)}
+           />
+           <Metric
+             loading={loadingPartial}
+             label={gt("Output", { $context: "output tokens" })}
+             value={formatTokens(merged.outputTokens)}
+           />
+-          <Metric
+-            loading={loadingPartial}
+-            label={gt("Cache savings")}
+-            value={formatUsd(merged.costQuality.cacheSavingsUsd, locale)}
+-          />
+         </dl>
+       </section>
+ 
+@@ -874,13 +783,13 @@ function UsageOverview({
+               <UsageShareBar
+                 label={gt("Cost by type")}
+                 segments={costTypeSegments(merged.categoryCost)}
+-                format={(value: number) => formatUsd(value, locale)}
++                format={formatCost}
+               />
+               {merged.speedCost.fast + merged.speedCost.ultrafast > 0 ? (
+                 <UsageShareBar
+                   label={gt("Cost by speed")}
+                   segments={speedCostSegments(merged.speedCost)}
+-                  format={(value: number) => formatUsd(value, locale)}
++                  format={formatCost}
+                   aside={<SpeedPremium premiumUsd={merged.speedCost.premium} />}
+                 />
+               ) : null}
+@@ -947,7 +856,7 @@ function UsageOverview({
+                   const key = `${model.provider}:${model.model}`;
+                   const value = metric === "tokens" ? model.totalTokens : model.costUsd;
+                   const hasBar = value > 0 && breakdownPeak > 0;
+-                  const share = modelShare(model, metric === "tokens" ? "tokens" : "cost");
++                  const share = modelShare(model, metric);
+                   const rowFigures = figureClass(loadingProviders.has(model.provider));
+                   return (
+                     <tr
+@@ -985,7 +894,7 @@ function UsageOverview({
+                             <T>Unpriced</T>
+                           </span>
+                         ) : (
+-                          formatUsd(model.costUsd, locale)
++                          formatCost(model.costUsd)
+                         )}
+                       </td>
+                       <td className={cn("hidden py-2.5 pl-6 sm:table-cell", rowFigures)}>
+@@ -1056,7 +965,9 @@ function UsageOverview({
+                             figureClass(loadingProviders.has(provider)),
+                           )}
+                         >
+-                          {formatUsd(period.byProvider.get(provider)?.costUsd ?? 0, locale)}
++                          {unpricedLabel && period.byProvider.has(provider)
++                            ? unpricedLabel
++                            : formatCost(period.byProvider.get(provider)?.costUsd ?? 0)}
+                         </td>
+                       ))}
+                       <td
+@@ -1065,7 +976,7 @@ function UsageOverview({
+                           figureClass(loadingPartial),
+                         )}
+                       >
+-                        {formatUsd(period.costUsd, locale)}
++                        {unpricedLabel ?? formatCost(period.costUsd)}
+                       </td>
+                       <td
+                         className={cn(
+@@ -1183,7 +1094,6 @@ function UsageEnvironmentFilter({
+   selectedEnvironments,
+   selectedEnvironmentIds,
+   onSelectionChange,
+-  showUsageStatus,
+   refreshing,
+   isPartial,
+   duplicateSources,
+@@ -1194,7 +1104,6 @@ function UsageEnvironmentFilter({
+   readonly selectedEnvironments: readonly EnvironmentUsageStatus[];
+   readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
+   readonly onSelectionChange: (ids: ReadonlySet<EnvironmentId> | null) => void;
+-  readonly showUsageStatus: boolean;
+   readonly refreshing: boolean;
+   readonly isPartial: boolean;
+   readonly duplicateSources: readonly string[];
+@@ -1220,7 +1129,7 @@ function UsageEnvironmentFilter({
+       <MenuTrigger render={<InlineButton />} className="group/usage-environment min-w-0 max-w-full">
+         <WorkspaceBreadcrumbText>{label}</WorkspaceBreadcrumbText>
+         <span className="flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
+-          {showUsageStatus && hasIssue ? (
++          {hasIssue ? (
+             <CircleAlertIcon
+               className="size-3.5 text-warning-foreground"
+               aria-label={gt("Some environments could not report usage")}
+@@ -1279,16 +1188,14 @@ function UsageEnvironmentFilter({
+             >
+               <span className="flex min-w-0 items-center gap-3">
+                 <span className="min-w-0 flex-1 truncate">{environment.label}</span>
+-                {showUsageStatus ? (
+-                  <span
+-                    className={cn(
+-                      "shrink-0 text-xs text-muted-foreground",
+-                      environment.error !== null && "text-destructive",
+-                    )}
+-                  >
+-                    {status}
+-                  </span>
+-                ) : null}
++                <span
++                  className={cn(
++                    "shrink-0 text-xs text-muted-foreground",
++                    environment.error !== null && "text-destructive",
++                  )}
++                >
++                  {status}
++                </span>
+               </span>
+             </MenuCheckboxItem>
+           );
+@@ -1298,18 +1205,16 @@ function UsageEnvironmentFilter({
+             <T>No environments connected.</T>
+           </p>
+         ) : null}
+-        {showUsageStatus && isPartial ? (
++        {isPartial ? (
+           <p className="px-2 py-2 text-xs text-muted-foreground">
+             <T>Totals are partial while selected environments scan.</T>
+           </p>
+         ) : null}
+-        {showUsageStatus ? (
+-          <UsageCoverageNotice
+-            environments={selectedEnvironments}
+-            duplicateSources={duplicateSources}
+-            contractMismatches={contractMismatches}
+-          />
+-        ) : null}
++        <UsageCoverageNotice
++          environments={selectedEnvironments}
++          duplicateSources={duplicateSources}
++          contractMismatches={contractMismatches}
++        />
+         <MenuSeparator />
+         <MenuItem onClick={onOpenModelPrices}>
+           <SlidersHorizontalIcon aria-hidden />
+@@ -1386,12 +1291,14 @@ function UsageSkeleton() {
+   const gt = useGT();
+   return (
+     <>
++      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
++        {Array.from({ length: 4 }, (_, index) => (
++          <Skeleton key={index} shape="card" className="h-24" />
++        ))}
++      </div>
+       <section className="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+         <div className="flex flex-col gap-5">
+-          <div className="flex flex-col gap-1">
+-            <Skeleton className="h-10 w-36" />
+-            <Skeleton className="h-4 w-32" />
+-          </div>
++          <Skeleton className="h-5 w-24" />
+           {PROVIDER_ORDER.map((provider) => (
+             <div key={provider} className="flex flex-col gap-1">
+               <div className="flex min-h-5 items-center justify-between gap-4">
+@@ -1410,8 +1317,8 @@ function UsageSkeleton() {
+         <div className="flex flex-col gap-3">
+           <Skeleton className="h-5 w-24" />
+           <div className="flex flex-col gap-1">
+-            <Skeleton className="ml-16 h-56" />
+-            <Skeleton className="ml-16 h-4" />
++            <Skeleton className="ml-18 h-56" />
++            <Skeleton className="ml-18 h-4" />
+           </div>
+         </div>
+       </section>
+@@ -1422,11 +1329,10 @@ function UsageSkeleton() {
+         </h2>
+         <MetricSkeletons
+           labels={[
+-            gt("Processed tokens"),
+-            gt("Cached input"),
+             gt("Uncached input"),
++            gt("Cache read"),
++            gt("Cache write"),
+             gt("Output", { $context: "output tokens" }),
+-            gt("Cache savings"),
+           ]}
+         />
+       </section>
+@@ -1454,7 +1360,7 @@ function UsageSkeleton() {
+ 
+ function MetricSkeletons({ labels }: { readonly labels: readonly string[] }) {
+   return (
+-    <div className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
++    <div className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-4">
+       {labels.map((label) => (
+         <div key={label} className="flex flex-col gap-0.5">
+           <span className="text-xs text-muted-foreground">{label}</span>
+diff --git a/apps/web/src/components/usage/UsageProviderChart.test.ts b/apps/web/src/components/usage/UsageProviderChart.test.ts
+index c01a8b9..0f2ffe5 100644
+--- a/apps/web/src/components/usage/UsageProviderChart.test.ts
++++ b/apps/web/src/components/usage/UsageProviderChart.test.ts
+@@ -30,6 +30,11 @@ describe("buildPeriodColumns", () => {
+     ],
+   ]);
+ 
++  it("converts chart costs without changing token counts", () => {
++    expect(buildPeriodColumns(days, byDay, "cost", 7)[0]?.total).toBe(294);
++    expect(buildPeriodColumns(days, byDay, "tokens", 7)[0]?.total).toBe(420);
++  });
++
+   it("keeps band values absolute rather than cumulative", () => {
+     const [first] = buildPeriodColumns(days, byDay, "cost");
+ 
+diff --git a/apps/web/src/components/usage/UsageProviderChart.tsx b/apps/web/src/components/usage/UsageProviderChart.tsx
+index b19c479..b228af9 100644
+--- a/apps/web/src/components/usage/UsageProviderChart.tsx
++++ b/apps/web/src/components/usage/UsageProviderChart.tsx
+@@ -1,17 +1,13 @@
+ import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+ import type { UsageProviderKind } from "@t3tools/contracts";
+-import { T, useGT, useLocale, useMessages } from "gt-react";
++import { T, useGT, useMessages } from "gt-react";
+ import { useLayoutEffect, useRef, useState } from "react";
+ 
+ import type { DailyTotals, HourlyTotals } from "@t3tools/shared/usageMerge";
+-import {
+-  formatDayShort,
+-  formatHourShort,
+-  formatTokens,
+-  formatUsd,
+-} from "@t3tools/shared/usageFormat";
++import { formatDayShort, formatHourShort } from "@t3tools/shared/usageFormat";
+ import { formatRelativeHourShort } from "@t3tools/shared/usageFormatCopy";
+ import { cn } from "~/lib/utils";
++import { useUsageDisplay } from "./usageDisplay";
+ import { PROVIDER_ORDER, PROVIDER_PRESENTATION } from "./usageProviders";
+ import { observeResize } from "~/lib/observeResize";
+ 
+@@ -54,22 +50,24 @@ function valueFor(
+   totals: DailyTotals | HourlyTotals | undefined,
+   provider: UsageProviderKind,
+   metric: UsageChartMetric,
++  costScale: number,
+ ): number {
+   const entry = totals?.byProvider.get(provider);
+   if (entry === undefined) return 0;
+-  return metric === "tokens" ? entry.totalTokens : entry.costUsd;
++  return metric === "tokens" ? entry.totalTokens : entry.costUsd * costScale;
+ }
+ 
+ export function buildPeriodColumns(
+   periods: readonly string[],
+   byPeriod: ReadonlyMap<string, DailyTotals | HourlyTotals>,
+   metric: UsageChartMetric,
++  costScale = 1,
+ ): readonly DayColumn[] {
+   return periods.map((period) => {
+     const entry = byPeriod.get(period);
+     const bands = PROVIDER_ORDER.map((provider) => ({
+       provider,
+-      value: valueFor(entry, provider, metric),
++      value: valueFor(entry, provider, metric, costScale),
+     }));
+     return { bands, total: bands.reduce((sum, band) => sum + band.value, 0) };
+   });
+@@ -196,8 +194,9 @@ function buildChart(
+   metric: UsageChartMetric,
+   providers: readonly UsageProviderKind[],
+   loadingProviders: ReadonlySet<UsageProviderKind>,
++  costScale: number,
+ ) {
+-  const columns = buildPeriodColumns(periods, byPeriod, metric);
++  const columns = buildPeriodColumns(periods, byPeriod, metric, costScale);
+   const scale = chartScale(columns, loadingProviders);
+   const stepX = periods.length < 2 ? 0 : VIEW_WIDTH / (periods.length - 1);
+   const paths = providers.map((provider) => {
+@@ -419,7 +418,7 @@ export function UsageProviderChart({
+   hour12,
+ }: UsageProviderChartProps) {
+   const gt = useGT();
+-  const locale = useLocale();
++  const { locale, formatTokens, formatMoney, costScale } = useUsageDisplay();
+   const m = useMessages();
+   const periods = resolution === "hour" ? hours : days;
+   const totals: readonly (DailyTotals | HourlyTotals)[] = resolution === "hour" ? hourly : daily;
+@@ -432,12 +431,13 @@ export function UsageProviderChart({
+     metric,
+     providers,
+     loadingProviders,
++    costScale,
+   );
+ 
+   const toY = (value: number) => valueToY(value, scale.max);
+   const seriesClassName = (loading: boolean) =>
+     cn("transition-opacity", loading && "opacity-40 delay-150");
+-  const format = metric === "tokens" ? formatTokens : (value: number) => formatUsd(value, locale);
++  const format = metric === "tokens" ? formatTokens : formatMoney;
+   const formatPeriod = (period: string) =>
+     resolution === "hour"
+       ? formatHourShort(period, timeZone, hour12, locale)
+@@ -450,7 +450,7 @@ export function UsageProviderChart({
+   return (
+     <div className="flex flex-col gap-1">
+       <div className="flex gap-2">
+-        <div aria-hidden className="relative h-56 w-14 shrink-0">
++        <div aria-hidden className="relative h-56 w-16 shrink-0">
+           {scale.labeled
+             ? scale.ticks.map((tick) => (
+                 <span
+@@ -515,7 +515,7 @@ export function UsageProviderChart({
+ 
+       <div
+         aria-hidden
+-        className="flex justify-between pl-16 text-3xs text-muted-foreground uppercase"
++        className="flex justify-between pl-18 text-3xs text-muted-foreground uppercase"
+       >
+         <span>{periods[0] === undefined ? "" : formatPeriod(periods[0])}</span>
+         <span>
+diff --git a/apps/web/src/components/usage/usageBreakdown.test.ts b/apps/web/src/components/usage/usageBreakdown.test.ts
+index 14fe700..debb481 100644
+--- a/apps/web/src/components/usage/usageBreakdown.test.ts
++++ b/apps/web/src/components/usage/usageBreakdown.test.ts
+@@ -43,7 +43,8 @@ describe("model rates", () => {
+       unpricedTokens: 1_000_000,
+     });
+ 
+-    expect(cacheHitRate(mixed)).toBe(0.25);
++    expect(cacheHitRate(mixed.tokens)).toBe(0.25);
++    expect(cacheHitRate(model("empty", 0, 0).tokens)).toBeNull();
+     expect(costPerMillionTokens(mixed)).toBe(2);
+     expect(costPerMillionTokens({ ...mixed, unpricedRecords: 4 })).toBeNull();
+   });
+diff --git a/apps/web/src/components/usage/usageBreakdown.ts b/apps/web/src/components/usage/usageBreakdown.ts
+index a99027b..0905451 100644
+--- a/apps/web/src/components/usage/usageBreakdown.ts
++++ b/apps/web/src/components/usage/usageBreakdown.ts
+@@ -23,7 +23,7 @@ export function modelShare(model: ModelTotals, metric: "cost" | "tokens"): numbe
+ }
+ 
+ /** Returns null without input; cache writes count as misses because input was fully processed. */
+-export function cacheHitRate({ tokens }: ModelTotals): number | null {
++export function cacheHitRate(tokens: UsageTokenTotals): number | null {
+   const input = tokens.uncachedInputTokens + tokens.cachedInputTokens + tokens.cacheCreationTokens;
+   return input === 0 ? null : tokens.cachedInputTokens / input;
+ }
+@@ -49,7 +49,7 @@ const TYPE_COLORS = {
+ 
+ export function costTypeSegments(cost: CategoryCost): readonly ShareSegment[] {
+   return [
+-    { label: msg("Input"), value: cost.input, color: TYPE_COLORS.input },
++    { label: msg("Uncached input"), value: cost.input, color: TYPE_COLORS.input },
+     { label: msg("Cache read"), value: cost.cacheRead, color: TYPE_COLORS.cacheRead },
+     { label: msg("Cache write"), value: cost.cacheWrite, color: TYPE_COLORS.cacheWrite },
+     { label: msg("Output"), value: cost.output, color: TYPE_COLORS.output },
+@@ -65,7 +65,7 @@ export function tokenTypeSegments(
+   tokens: Omit<UsageTokenTotals, "reasoningTokens">,
+ ): readonly ShareSegment[] {
+   return [
+-    { label: msg("Input"), value: tokens.uncachedInputTokens, color: TYPE_COLORS.input },
++    { label: msg("Uncached input"), value: tokens.uncachedInputTokens, color: TYPE_COLORS.input },
+     { label: msg("Cache read"), value: tokens.cachedInputTokens, color: TYPE_COLORS.cacheRead },
+     { label: msg("Cache write"), value: tokens.cacheCreationTokens, color: TYPE_COLORS.cacheWrite },
+     { label: msg("Output"), value: tokens.outputTokens, color: TYPE_COLORS.output },
+diff --git a/apps/web/src/components/usage/usagePagePreferences.test.ts b/apps/web/src/components/usage/usagePagePreferences.test.ts
+index 075076a..51bbb89 100644
+--- a/apps/web/src/components/usage/usagePagePreferences.test.ts
++++ b/apps/web/src/components/usage/usagePagePreferences.test.ts
+@@ -32,14 +32,25 @@ describe("Usage page preferences", () => {
+     expect(readUsagePagePreferences()).toEqual({ metric: "tokens", windowDays: 30 });
+   });
+ 
++  it("retains filters and the period when retiring the limits view", () => {
++    values.set(key, '{"metric":"limits","windowDays":90,"hiddenProviders":["claude"]}');
++    expect(readUsagePagePreferences()).toEqual({
++      metric: "cost",
++      windowDays: 90,
++      hiddenProviders: ["claude"],
++    });
++  });
++
+   // regression: #10189 an invalid saved usage selection was never replaced
+   it.each([
+     "not-json",
+     '{"metric":"unknown","windowDays":7}',
+     '{"metric":"cost","windowDays":365}',
++    '{"metric":"cost","windowDays":7,"cnyPerUsd":0}',
++    '{"metric":"cost","windowDays":7,"cnyPerUsd":1e305}',
+   ])("replaces invalid preferences on the next save: %s", (value) => {
+     values.set(key, value);
+-    expect(readUsagePagePreferences()).toEqual({ metric: "limits", windowDays: 30 });
++    expect(readUsagePagePreferences()).toEqual({ metric: "cost", windowDays: 30 });
+     saveUsagePagePreferences({ metric: "tokens", windowDays: 7 });
+     expect(readUsagePagePreferences()).toEqual({ metric: "tokens", windowDays: 7 });
+   });
+diff --git a/apps/web/src/components/usage/usagePagePreferences.ts b/apps/web/src/components/usage/usagePagePreferences.ts
+index 1aeaefc..886266a 100644
+--- a/apps/web/src/components/usage/usagePagePreferences.ts
++++ b/apps/web/src/components/usage/usagePagePreferences.ts
+@@ -1,21 +1,32 @@
+ import { UsageProviderKind } from "@t3tools/contracts";
+ import * as Schema from "effect/Schema";
+ 
++import type { UsageMetric } from "./usageShortcuts";
+ import { getLocalStorageItem, setLocalStorageItem } from "../../hooks/useLocalStorage";
+ 
++export const CNY_RATE_RANGE = { minimum: 0.0001, maximum: Number.MAX_SAFE_INTEGER };
++
+ const STORAGE_KEY = "t3code:usage-page-preferences:v1";
+ const UsagePagePreferencesSchema = Schema.Struct({
+   metric: Schema.Literals(["cost", "tokens", "limits"]),
+   windowDays: Schema.Literals([1, 7, 30, 90]),
++  currency: Schema.optional(Schema.Literals(["USD", "CNY"])),
++  cnyPerUsd: Schema.optional(Schema.Finite.check(Schema.isBetween(CNY_RATE_RANGE))),
+   hiddenProviders: Schema.optional(Schema.Array(UsageProviderKind)),
+ });
+-export type UsagePagePreferences = typeof UsagePagePreferencesSchema.Type;
++export type UsagePagePreferences = typeof UsagePagePreferencesSchema.Type & {
++  readonly metric: UsageMetric;
++};
++
++export const DEFAULT_CNY_PER_USD = 6.6808;
+ 
+-const DEFAULT_PREFERENCES: UsagePagePreferences = { metric: "limits", windowDays: 30 };
++const DEFAULT_PREFERENCES: UsagePagePreferences = { metric: "cost", windowDays: 30 };
+ 
+ export function readUsagePagePreferences(): UsagePagePreferences {
+   try {
+-    return getLocalStorageItem(STORAGE_KEY, UsagePagePreferencesSchema) ?? DEFAULT_PREFERENCES;
++    const saved = getLocalStorageItem(STORAGE_KEY, UsagePagePreferencesSchema);
++    if (!saved) return DEFAULT_PREFERENCES;
++    return { ...saved, metric: saved.metric === "limits" ? "cost" : saved.metric };
+   } catch (error) {
+     console.error("Could not read Usage page preferences.", error);
+     return DEFAULT_PREFERENCES;
+diff --git a/apps/web/src/components/usage/usageShortcuts.ts b/apps/web/src/components/usage/usageShortcuts.ts
+index 64a81e2..79a564b 100644
+--- a/apps/web/src/components/usage/usageShortcuts.ts
++++ b/apps/web/src/components/usage/usageShortcuts.ts
+@@ -3,11 +3,10 @@ import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@t3tools/cont
+ import type { UsageChartMetric } from "./UsageProviderChart";
+ import { resolveShortcutCommand, type ShortcutEventLike } from "../../keybindings";
+ 
+-export type UsageMetric = UsageChartMetric | "limits";
++export type UsageMetric = UsageChartMetric;
+ export const METRIC_OPTIONS = [
+   { value: "cost", label: msg("Cost"), command: "usage.cost" },
+   { value: "tokens", label: msg("Tokens"), command: "usage.tokens" },
+-  { value: "limits", label: msg("Limits"), command: "usage.limits" },
+ ] as const satisfies readonly { value: UsageMetric; label: string; command: KeybindingCommand }[];
+ 
+ export const WINDOW_OPTIONS = [
+diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
+index e511620..85c42de 100644
+--- a/apps/web/src/i18n/translations/en.json
++++ b/apps/web/src/i18n/translations/en.json
+@@ -11834,6 +11834,20 @@
+   "fce17caaa0d1a45b": "Unpriced",
+   "8f01f72ab87d0628": "Tokens",
+   "bad042fdd1b3cb1f": "Per 1M tokens",
++  "43db355f2803f3c9": "USD",
++  "ac32cd33c6883747": "CNY",
++  "6442771211bc2903": "Currency",
++  "6785ba7c14d20760": "Estimated cost (USD)",
++  "fe4fc4636dafb4cc": "1 USD ≈ {rate} CNY",
++  "e74c9320a46c6f18": "{share} of records unpriced",
++  "323d07d7df1957c8": "Estimated cost (CNY)",
++  "104090d7e522b822": "Cache hit rate",
++  "80a751fe52baca2b": "Set a model price in the breakdown to see costs.",
++  "42268fa80e21888c": "Usage by provider",
++  "5014904ddec5a5b0": "Edit exchange rate",
++  "4a3173612dfc9d3b": "Exchange rate",
++  "c1017d24663e08cf": "Used only for estimates on this device. Does not update automatically.",
++  "513b19614881f587": "Restore default",
+   "c9903664b61c8e25": "Cache hit",
+   "04f304a6af503ea2": "{share} of cost",
+   "273c1532c1786aa0": "Cost by type",
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index 5fbe7d0..f7d9f04 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -11868,9 +11868,23 @@
+   "87f5d0c61b335f38": "用已连接的账户在 ChatGPT 中查看用量。",
+   "5b4c71b36b979e80": "费用",
+   "fce17caaa0d1a45b": "未定价",
+-  "8f01f72ab87d0628": "token",
++  "8f01f72ab87d0628": "Token",
+   "bad042fdd1b3cb1f": "每百万 token",
+-  "c9903664b61c8e25": "缓存命中",
++  "43db355f2803f3c9": "美元",
++  "ac32cd33c6883747": "人民币",
++  "6442771211bc2903": "显示币种",
++  "6785ba7c14d20760": "估算费用（美元）",
++  "fe4fc4636dafb4cc": "1 美元 ≈ {rate} 元",
++  "e74c9320a46c6f18": "{share} 的记录未定价",
++  "323d07d7df1957c8": "估算费用（人民币）",
++  "104090d7e522b822": "缓存命中率",
++  "80a751fe52baca2b": "在下方明细中选择模型，设置单价后即可查看费用。",
++  "42268fa80e21888c": "按提供方统计",
++  "5014904ddec5a5b0": "编辑汇率",
++  "4a3173612dfc9d3b": "美元兑人民币汇率",
++  "c1017d24663e08cf": "汇率仅用于本机估算，需手动更新。",
++  "513b19614881f587": "恢复默认值",
++  "c9903664b61c8e25": "缓存命中率",
+   "04f304a6af503ea2": "占费用的 {share}",
+   "273c1532c1786aa0": "按类型统计的费用",
+   "30381966430dcfa2": "按类型统计的 token",
+@@ -11945,7 +11959,7 @@
+   "8a86175b5560c0b4": "明细",
+   "f144193ca84271f5": "费用",
+   "fc41173bcd7495a4": "占比",
+-  "b4ae29a86f8a6ade": "token",
++  "b4ae29a86f8a6ade": "Token",
+   "49c4cd88ca4d260a": "此时间范围内没有活动。",
+   "0a492183a4c7bb3d": "未定价",
+   "7853bd9e23f25bb6": "总计",
+diff --git a/packages/shared/src/keybindings.ts b/packages/shared/src/keybindings.ts
+index 9a67264..cd69c8e 100644
+--- a/packages/shared/src/keybindings.ts
++++ b/packages/shared/src/keybindings.ts
+@@ -143,7 +143,6 @@ export const DEFAULT_KEYBINDINGS: ReadonlyArray<KeybindingRule> = [
+   })),
+   { key: "c", command: "usage.cost", when: "usagePageOpen" },
+   { key: "t", command: "usage.tokens", when: "usagePageOpen" },
+-  { key: "l", command: "usage.limits", when: "usagePageOpen" },
+   { key: "mod+shift+1", command: "usage.period.day", when: "usagePageOpen" },
+   { key: "mod+shift+2", command: "usage.period.week", when: "usagePageOpen" },
+   { key: "mod+shift+3", command: "usage.period.month", when: "usagePageOpen" },
+diff --git a/packages/shared/src/usageFormat.test.ts b/packages/shared/src/usageFormat.test.ts
+index 79477fc..9b38336 100644
+--- a/packages/shared/src/usageFormat.test.ts
++++ b/packages/shared/src/usageFormat.test.ts
+@@ -178,6 +178,14 @@ describe("hourly usage formatting", () => {
+ });
+ 
+ describe("token formatting", () => {
++  it("uses the language's own token units at each scale", () => {
++    expect(formatTokens(4_270_000_000, "zh")).toBe("42.7亿");
++    expect(formatTokens(4_270_000_000, "en")).toBe("4.27B");
++    expect(formatTokens(488_000, "zh-CN")).toBe("48.8万");
++    expect(formatTokens(22_357_000, "zh")).toBe("2235.7万");
++    expect(formatTokens(99_999_999, "zh")).toBe("1亿");
++  });
++
+   it("moves to the next unit when rounding reaches it", () => {
+     expect(formatTokens(999_999)).toBe("1M");
+     expect(formatTokens(999_999_999)).toBe("1B");
+diff --git a/packages/shared/src/usageFormat.ts b/packages/shared/src/usageFormat.ts
+index 45f46ce..72941e5 100644
+--- a/packages/shared/src/usageFormat.ts
++++ b/packages/shared/src/usageFormat.ts
+@@ -6,15 +6,6 @@ import {
+   type UsageSummaryInput,
+ } from "@t3tools/contracts";
+ 
+-const CURRENCY = new Intl.NumberFormat("en-US", {
+-  style: "currency",
+-  currency: "USD",
+-  minimumFractionDigits: 2,
+-  maximumFractionDigits: 2,
+-});
+-
+-const INTEGER = new Intl.NumberFormat("en-US");
+-
+ // Clients pass their UI locale; English (and the server, which passes none) keeps en-US.
+ function formatLocale(locale: string | undefined): string {
+   return locale === undefined || locale === "en" ? "en-US" : locale;
+@@ -22,15 +13,14 @@ function formatLocale(locale: string | undefined): string {
+ 
+ const numberFormatters = new Map<string, Intl.NumberFormat>();
+ 
+-function numberFormatter(locale: string, currency: boolean): Intl.NumberFormat {
+-  if (locale === "en-US") return currency ? CURRENCY : INTEGER;
++function numberFormatter(locale: string, currency?: "USD" | "CNY"): Intl.NumberFormat {
+   const key = `${locale}:${currency}`;
+   let formatter = numberFormatters.get(key);
+   if (formatter === undefined) {
+     formatter = currency
+       ? new Intl.NumberFormat(locale, {
+           style: "currency",
+-          currency: "USD",
++          currency,
+           minimumFractionDigits: 2,
+           maximumFractionDigits: 2,
+         })
+@@ -82,31 +72,30 @@ export function usageSourceMessages(
+ }
+ 
+ export function formatUsd(value: number, locale?: string): string {
+-  return numberFormatter(formatLocale(locale), true).format(value);
++  return numberFormatter(formatLocale(locale), "USD").format(value);
+ }
+ 
+-export function formatCount(value: number, locale?: string): string {
+-  return numberFormatter(formatLocale(locale), false).format(Math.round(value));
++export function formatCny(value: number, locale?: string): string {
++  return numberFormatter(formatLocale(locale), "CNY").format(value);
+ }
+ 
+-const TOKEN_SUFFIXES = ["K", "M", "B", "T"] as const;
+-
+-export function formatTokens(value: number): string {
+-  if (Math.abs(Math.round(value)) < 1e3) return INTEGER.format(Math.round(value));
+-  let scaled = value / 1e3;
+-  let unit = 0;
+-  // Choose the unit after rounding, so 999,999 reads 1M rather than 1000K.
+-  while (Math.abs(Number(trim(scaled))) >= 1e3 && unit < TOKEN_SUFFIXES.length - 1) {
+-    scaled /= 1e3;
+-    unit += 1;
+-  }
+-  return `${trim(scaled)}${TOKEN_SUFFIXES[unit]}`;
++export function formatCount(value: number, locale?: string): string {
++  return numberFormatter(formatLocale(locale)).format(Math.round(value));
+ }
+ 
+-function trim(value: number): string {
+-  const abs = Math.abs(value);
+-  const digits = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
+-  return value.toFixed(digits).replace(/\.0+$/, "");
++const ENGLISH_TOKENS = new Intl.NumberFormat("en-US", {
++  notation: "compact",
++  maximumSignificantDigits: 3,
++});
++const CHINESE_TOKENS = new Intl.NumberFormat("zh-CN", {
++  notation: "compact",
++  maximumFractionDigits: 1,
++});
++
++export function formatTokens(value: number, locale?: string): string {
++  const rounded = Math.round(value);
++  if (locale === "zh" || locale?.startsWith("zh-")) return CHINESE_TOKENS.format(rounded);
++  return Math.abs(rounded) < 1e3 ? formatCount(rounded) : ENGLISH_TOKENS.format(rounded);
+ }
+ 
+ export function formatPercent(share: number, digits = 1): string {
