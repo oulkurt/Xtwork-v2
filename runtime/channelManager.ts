@@ -988,7 +988,10 @@ export class ChannelManager {
           enabledModelSlugs.push(formatModelSlug(ch.id, m.id));
         }
       }
-      if (ch.mixEnabled === true && selectMixCandidates(ch.api, ch.models).length > 1) {
+      if (
+        ch.mixEnabled === true &&
+        selectMixCandidates(ch.api, ch.models, ch.availableModelIds).length > 1
+      ) {
         enabledModelSlugs.push(formatModelSlug(ch.id, MIX_MODEL_ID));
       }
     }

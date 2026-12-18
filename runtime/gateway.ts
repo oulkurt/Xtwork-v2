@@ -681,8 +681,12 @@ function mixCandidateScore(stat: MixCandidateStats, nowMs: number): number {
 export function selectMixCandidates(
   channelApi: GatewayApiKind,
   models: readonly GatewayModelConfig[],
+  availableModelIds?: readonly string[],
 ): GatewayModelConfig[] {
-  const activeModels = models.filter((model) => model.enabled);
+  const activeModels = models.filter(
+    (model) =>
+      model.enabled && isCopilotModelPermitted(effectiveUpstreamModelId(model), availableModelIds),
+  );
   const apiCounts = new Map<GatewayApiKind, number>();
   for (const model of activeModels) {
     const modelApi = model.api ?? channelApi;
@@ -955,7 +959,7 @@ export function buildPiModelsJson(
     };
     const models: Record<string, unknown>[] = activeModels.map(serializeModel);
     if (ch.mixEnabled === true) {
-      const mixCandidates = selectMixCandidates(ch.api, activeModels);
+      const mixCandidates = selectMixCandidates(ch.api, activeModels, ch.availableModelIds);
       const mixApi = mixCandidates[0] ? (mixCandidates[0].api ?? ch.api) : ch.api;
       if (mixCandidates.length > 1) {
         models.push({
@@ -1565,7 +1569,11 @@ async function handleGatewayRequest(
   let upstreamModelId = "";
 
   if (mixRequested) {
-    mixCandidates = selectMixCandidates(compiled.config.api, [...compiled.enabledModels.values()]);
+    mixCandidates = selectMixCandidates(
+      compiled.config.api,
+      [...compiled.enabledModels.values()],
+      compiled.config.availableModelIds,
+    );
     if (mixCandidates.length < 2) {
       rejectRequest(
         response,

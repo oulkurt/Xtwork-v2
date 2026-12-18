@@ -9,6 +9,7 @@ import { ChannelManager, type GatewayCoordinator } from "./channelManager.ts";
 import {
   COMPANY_CHANNEL_ID,
   COMPANY_DEFAULT_MODEL_ID,
+  selectMixCandidates,
   startBundledPi,
   type GatewayChannelConfig,
 } from "./gateway.ts";
@@ -194,6 +195,17 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       assert.equal(
         catalogEvents[catalogEvents.length - 1]!.enabledModelSlugs.includes(`${created.id}/mix`),
         true,
+      );
+      assert.equal(
+        selectMixCandidates(
+          "openai-completions",
+          [
+            { id: "claude-sonnet-4.6", enabled: true },
+            { id: "gpt-4o", enabled: true },
+          ],
+          ["claude-sonnet-4.6"],
+        ).length,
+        1,
       );
       const mixDisabled = await manager.updateChannel(created.id, { mixEnabled: false });
       assert.equal(mixDisabled.mixEnabled, false);
