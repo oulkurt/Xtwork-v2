@@ -164,10 +164,9 @@ const sidebarSource = readFileSync(join(t3, sidebarPath), "utf8");
 const wordmark = sidebarSource.match(/      <T3Wordmark[\s\S]+?\n      <\/span>/)?.[0];
 if (!wordmark) throw new Error(`Brand wordmark anchor missing in ${sidebarPath}`);
 overlayFile(sidebarPath, [
-  ['import { T3Wordmark } from "../T3Wordmark";', 'import { PluginSidebarSlots } from "../plugins/PluginSidebarSlots";\nimport { XtworkBrandWordmark } from "../xtwork/XtworkBrandWordmark";'],
+  ['import { T3Wordmark } from "../T3Wordmark";', 'import { XtworkBrandWordmark } from "../xtwork/XtworkBrandWordmark";'],
   ['aria-label={gt("T3 Code home")}', 'aria-label={gt("Home")}'],
   [wordmark, '      <XtworkBrandWordmark onBackdrop={onBackdrop} size="sidebar" />'],
-  ['        <>\n          <SidebarUtilityItem\n            icon={<SettingsIcon />}', '        <>\n          {window.desktopBridge ? <PluginSidebarSlots /> : null}\n          <SidebarUtilityItem\n            icon={<SettingsIcon />}'],
 ]);
 const welcomePath = "apps/web/src/components/onboarding/WelcomePage.tsx";
 const welcomeSource = readFileSync(join(t3, welcomePath), "utf8");

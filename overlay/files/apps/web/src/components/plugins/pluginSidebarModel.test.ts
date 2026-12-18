@@ -2,11 +2,9 @@ import { describe, expect, it } from "vite-plus/test";
 import type { PluginSnapshot } from "./pluginClient";
 import {
   defaultSurfaceLabel,
-  partitionSidebarPlugins,
+  sidebarPlugins,
+  toolbarLayout,
   primaryInteractiveViewForPlugin,
-  resolveDefaultSurface,
-  resolveSidebarPosition,
-  sidebarPlacementLabel,
 } from "./pluginSidebarModel";
 
 function makePlugin(overrides: Partial<PluginSnapshot> & { readonly pluginId: string; readonly name: string }): PluginSnapshot {
@@ -26,33 +24,18 @@ function makePlugin(overrides: Partial<PluginSnapshot> & { readonly pluginId: st
 }
 
 describe("pluginSidebarModel", () => {
-  it("maps sidebar-top and sidebar to top, and sidebar-bottom and panel to bottom", () => {
-    expect(resolveSidebarPosition("sidebar-top")).toBe("top");
-    expect(resolveSidebarPosition("sidebar")).toBe("top");
-    expect(resolveSidebarPosition("sidebar-bottom")).toBe("bottom");
-    expect(resolveSidebarPosition("panel")).toBe("bottom");
-    expect(resolveSidebarPosition("settings")).toBeNull();
-    expect(resolveSidebarPosition("unknown")).toBeNull();
-
-    expect(sidebarPlacementLabel("sidebar-top")).toBe("边栏顶部");
-    expect(sidebarPlacementLabel("sidebar-bottom")).toBe("边栏底部");
-    expect(sidebarPlacementLabel("panel")).toBe("边栏底部");
-    expect(sidebarPlacementLabel("settings")).toBeNull();
-
-    expect(resolveDefaultSurface("right-panel")).toBe("right-panel");
-    expect(resolveDefaultSurface("modal")).toBe("modal");
-    expect(resolveDefaultSurface(undefined)).toBe("modal");
+  it("labels docked plugins", () => {
     expect(defaultSurfaceLabel("right-panel")).toBe("默认右侧并排");
     expect(defaultSurfaceLabel("modal")).toBeNull();
   });
 
-  it("partitions enabled plugins into top and bottom slots while preserving legacy view fallback", () => {
+  it("unifies old placements, skips disabled and settings views, and reserves room for hidden tools", () => {
     const plugins: ReadonlyArray<PluginSnapshot> = [
       makePlugin({
         pluginId: "custom-top",
         name: "项目看板",
         source: "local",
-        views: [{ id: "board", title: "项目看板", placement: "sidebar-top", entry: "ui/board.html" }],
+        views: [{ id: "board", title: "项目看板", shortTitle: "看板", placement: "sidebar-top", entry: "ui/board.html" }],
       }),
       makePlugin({
         pluginId: "todo",
@@ -89,13 +72,15 @@ describe("pluginSidebarModel", () => {
       }),
     ];
 
-    const partitioned = partitionSidebarPlugins(plugins);
-    expect(partitioned.top.map((entry) => entry.pluginId)).toEqual(["todo", "custom-top"]);
-    expect(partitioned.bottom.map((entry) => entry.pluginId)).toEqual([
-      "calendar",
-      "legacy-v1",
-      "legacy-panel",
-    ]);
+    const entries = sidebarPlugins(plugins);
+    const order = ["todo", "calendar", "custom-top", "legacy-panel", "legacy-v1"];
+    expect(entries).toHaveLength(5);
+    const layout = toolbarLayout(entries, order, [], 240);
+    expect(layout.visible.map((entry) => entry.shortTitle)).toEqual(["待办", "日程", "看板"]);
+    expect(layout.more.map((entry) => entry.pluginId)).toEqual(["legacy-panel", "legacy-v1"]);
+    expect(toolbarLayout(entries, order, [], 304).more).toHaveLength(0);
+    expect(toolbarLayout(entries, order, ["todo"], 304).more.map((entry) => entry.pluginId)).toEqual(["todo"]);
+    expect(toolbarLayout(entries, order, order, 240).more).toHaveLength(5);
     expect(primaryInteractiveViewForPlugin(plugins[6]!)).toBeNull();
   });
 });

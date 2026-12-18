@@ -1,6 +1,6 @@
 ---
 name: plugin-creator
-description: 为小瞳 Work 创建、修改和调试 api: 2 本地插件（功能插件与外观主题插件）。当用户说“帮我生成一个插件”“写一个侧边栏插件”“给小瞳做一个 XX 面板/工具插件”时使用。生成功能插件视图时必须根据使用频次与信息层级评估边栏顶部（sidebar-top）与边栏底部（sidebar-bottom）两种展示形态。
+description: 为小瞳 Work 创建、修改和调试 api: 2 本地插件（功能插件与外观主题插件）。当用户说“帮我生成一个插件”“写一个侧边栏插件”“给小瞳做一个 XX 面板/工具插件”时使用。带界面的插件由宿主统一放入工具栏。
 group: xiaotong
 version: "1.0.0"
 ---
@@ -16,16 +16,10 @@ version: "1.0.0"
 1. **插件类型（`kind`）**：
    - `functional`：具备隔离 `worker.js`（数据存储、智能体工具、定时提醒、上下文引用）与可选交互视图 `ui/*.html`。
    - `appearance`：纯声明式主题色板（仅 `plugin.json` 的 `contributes.theme`，无需 `worker.js`）。
-2. **侧边栏展示形态（`contributes.views[].placement`）**：
-   每个带交互界面的功能插件必须明确决定其在左侧边栏的落位：
-
-| `placement` 值 | 侧边栏展现形态 | 视觉呈现 | 适用场景 |
-| --- | --- | --- | --- |
-| `sidebar-top` | **边栏顶部导航行** | 左侧边栏顶部全宽行按钮（图标 + 完整标题），位于领航员与对话列表上方 | 高频核心工作区入口，用户每天多次打开并停留操作，如待办规划器、项目看板、每日收件箱、核心仪表盘 |
-| `sidebar-bottom` | **边栏底部图标位** | 左侧边栏底部工具栏紧凑图标按钮（悬停提示标题），与设置、用量并排 | 辅助工具、低频查阅面板或轻量抽屉，如日程查阅、Obsidian 笔记库、快捷计算器、词典、剪贴板、统计工具 |
-
-- 默认原则：主工作流中枢放 `sidebar-top`（保持顶部克制，避免堆叠过多行）；辅助/工具型面板放 `sidebar-bottom`。
-- 旧值兼容：`panel` 等价于 `sidebar-bottom`，`sidebar` 等价于 `sidebar-top`；新生成插件一律显式写出 `sidebar-top` 或 `sidebar-bottom`。
+2. **打开方式（`defaultSurface`）**
+   - 在 360px 宽度下可以顺畅使用的工具选 `right-panel`，与对话并排。
+   - 需要宽画布的工具选 `modal`，使用大窗。
+   - 宿主把每个启用插件的首个交互视图放进侧栏顶部工具栏，用户可以拖动或隐藏。旧的 `sidebar-top`、`sidebar-bottom`、`panel` 与 `sidebar` 共用同一入口。
 
 ## 2. 目录结构（功能插件）
 
@@ -53,12 +47,12 @@ my-plugin/
   - 只读查询标 `"readOnly": true`；破坏性或外部写入标 `"confirm": true`；需要对话内回执胶囊标 `"surface": "chip"`。
 - `contributes.views[]`：
   - 最多 4 个视图；`entry` 必须匹配 `^ui/[^\\]+\.html$` 且文件真实存在。
-  - `placement` 明确填写 `"sidebar-top"` 或 `"sidebar-bottom"`。
+  - 工具视图的 `placement` 填 `"sidebar"`。标题较长时提供 `shortTitle`，最多 4 个汉字或 8 个 ASCII 字符。
   - 可选 `defaultSurface`：`"right-panel"`（默认与对话并排停靠在右侧栏，适合边聊边查/边改的伴随工具，如待办、清单、速记、看板）或 `"modal"`（默认居中大弹窗，省略时默认为 `"modal"`）。所有已启用插件视图都支持通过右侧栏 `+` 菜单停靠，以及在右侧停靠与大弹窗之间一键互切。
 - `contributes.contextKinds[]`：
   - 需要声明 `context` 能力；`kind` 必须等于 `id` 或以 `<id>-` 开头，不能与内置类型重名。
 
-### 边栏顶部插件清单示例（核心工作区）
+### 右侧并排示例
 
 ```json
 {
@@ -86,7 +80,8 @@ my-plugin/
       {
         "id": "board",
         "title": "专注看板",
-        "placement": "sidebar-top",
+        "shortTitle": "看板",
+        "placement": "sidebar",
         "defaultSurface": "right-panel",
         "entry": "ui/board.html"
       }
@@ -95,7 +90,7 @@ my-plugin/
 }
 ```
 
-### 边栏底部插件清单示例（辅助工具）
+### 大窗示例
 
 ```json
 {
@@ -113,7 +108,8 @@ my-plugin/
       {
         "id": "scratch",
         "title": "随手记",
-        "placement": "sidebar-bottom",
+        "placement": "sidebar",
+        "defaultSurface": "modal",
         "entry": "ui/scratch.html"
       }
     ]
@@ -214,5 +210,5 @@ parent.postMessage(
 ## 6. 生成后的交付与验收
 
 1. 核对目录名与 `plugin.json` 的 `id` 一致、所有 `tools[].description` 均为纯英文 ASCII、`views[].entry` 路径存在、导出符号与能力声明匹配。
-2. 告诉用户已生成的目录路径，以及为何选择了 `sidebar-top` 或 `sidebar-bottom`（并提示随时可通过修改 `plugin.json` 的 `placement` 并在插件页点击「重载」切换位置）。
+2. 告诉用户插件目录、工具栏名称和默认打开方式。
 3. 引导用户在「设置 → 通用」开启「显示开发者功能」，进入「设置 → 插件 → 本地开发插件」点击「安装本地插件」选中该目录完成安装与授权。

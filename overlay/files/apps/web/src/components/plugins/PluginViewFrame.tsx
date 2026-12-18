@@ -9,11 +9,13 @@ import {
   dispatchPluginsChanged,
   dispatchToggleTodoDock,
   fetchPluginViewHtml,
+  openPluginPanel,
   pluginsChangedEvent,
   pluginViewsNotifyEvent,
   setPluginEnabled,
   setPluginFolder,
 } from "./pluginClient";
+import { usePluginDockStore } from "./pluginDockStore";
 import { registerPluginContextItem, resolveAndCachePluginContext } from "./pluginContext";
 import { openAssignTaskDialog } from "../leader/leaderDirectoryStore";
 import { leaderRequest, type LeaderTaskListResponse } from "../leader/leaderTypes";
@@ -123,6 +125,9 @@ export function PluginViewFrame({
   readonly pointerEventsDisabled?: boolean | undefined;
   readonly onEscape?: (() => void) | undefined;
 }) {
+  const calendarEnabled = usePluginDockStore((state) =>
+    pluginId === "todo" && state.catalog.some((entry) => entry.pluginId === "calendar"),
+  );
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const onEscapeRef = useRef(onEscape);
   onEscapeRef.current = onEscape;
@@ -135,6 +140,10 @@ export function PluginViewFrame({
   const postToFrame = useCallback((payload: Record<string, unknown>) => {
     iframeRef.current?.contentWindow?.postMessage({ channel: CHANNEL, ...payload }, "*");
   }, []);
+
+  useEffect(() => {
+    if (pluginId === "todo") postToFrame({ calendarEnabled });
+  }, [calendarEnabled, pluginId, postToFrame]);
 
   const postThemeSync = useCallback(() => {
     postToFrame({
@@ -189,7 +198,18 @@ export function PluginViewFrame({
         const theme = currentTheme();
         const iconStyle = currentIconStyle();
         const tokens = readHostThemeTokens();
-        reply({ theme, iconStyle, tokens, value: { pluginId, viewId, theme, iconStyle, tokens } });
+        reply({ theme, iconStyle, tokens, calendarEnabled, value: { pluginId, viewId, theme, iconStyle, tokens } });
+        return;
+      }
+
+      if (request.type === "openCalendar" && calendarEnabled) {
+        if (typeof request.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(request.date)) return;
+        const day = Date.parse(request.date + "T00:00:00");
+        if (!Number.isFinite(day)) return;
+        const store = usePluginDockStore.getState();
+        if (store.modalPanel?.pluginId === "todo") store.closeModal();
+        usePluginDockStore.setState({ calendarFocusDay: day });
+        openPluginPanel("calendar");
         return;
       }
 
@@ -362,7 +382,7 @@ export function PluginViewFrame({
       window.removeEventListener(pluginsChangedEvent, onPluginsChanged);
       window.removeEventListener("xtwork:leaders-changed", onLeadersChanged);
     };
-  }, [pluginId, viewId, postToFrame, postThemeSync]);
+  }, [calendarEnabled, pluginId, viewId, postToFrame, postThemeSync]);
 
   if (error !== null) {
     return (

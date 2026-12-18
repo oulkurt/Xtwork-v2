@@ -28,7 +28,9 @@ export interface PluginToolDetail {
 export interface PluginViewDescriptor {
   readonly id: string;
   readonly title: string;
+  readonly shortTitle?: string;
   readonly placement: string;
+  readonly defaultSurface?: "modal" | "right-panel";
   readonly entry: string;
 }
 

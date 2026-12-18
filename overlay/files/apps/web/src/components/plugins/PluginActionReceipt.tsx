@@ -199,7 +199,7 @@ function ObsidianReceipt({
         <div role="status" className="break-words">
           {hasConflict
             ? `笔记写入冲突（文件已变更，未覆盖）：${item.path}`
-            : `已写入 Obsidian 笔记：${item.path}`}
+            : `已写入笔记：${item.path}`}
         </div>
       </div>
       <div className="ms-auto flex items-center gap-1">

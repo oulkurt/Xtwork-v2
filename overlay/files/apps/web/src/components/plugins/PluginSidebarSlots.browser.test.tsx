@@ -2,10 +2,10 @@ import "~/index.css";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
-import { SidebarMenu, SidebarProvider } from "../ui/sidebar";
+import { SidebarProvider } from "../ui/sidebar";
 import { TooltipProvider } from "../ui/tooltip";
 import { PluginRuntimeSync } from "./PluginRuntimeSync";
-import { PluginSidebarBottomSlot, PluginSidebarTopSlot } from "./PluginSidebarSlots";
+import { PluginSidebarTopSlot } from "./PluginSidebarSlots";
 import type { PluginSnapshot } from "./pluginClient";
 
 vi.mock(import("../../environments/primary/desktopAuth"), () => ({
@@ -17,7 +17,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("renders sidebar-top plugins in the top slot, sidebar-bottom and panel plugins in the bottom slot, and opens a single shared modal", async () => {
+it("opens legacy views from a single toolbar and restores hidden built-ins", async () => {
   const plugins: ReadonlyArray<PluginSnapshot> = [
     {
       pluginId: "todo",
@@ -103,13 +103,8 @@ it("renders sidebar-top plugins in the top slot, sidebar-bottom and panel plugin
     <TooltipProvider>
       <SidebarProvider>
         <PluginRuntimeSync />
-        <div data-testid="top-region">
+        <div style={{ width: 240 }}>
           <PluginSidebarTopSlot />
-        </div>
-        <div data-testid="bottom-region">
-          <SidebarMenu className="flex-row items-center">
-            <PluginSidebarBottomSlot />
-          </SidebarMenu>
         </div>
       </SidebarProvider>
     </TooltipProvider>,
@@ -117,9 +112,21 @@ it("renders sidebar-top plugins in the top slot, sidebar-bottom and panel plugin
 
   await expect.element(screen.getByTestId("plugin-sidebar-top-todo")).toBeVisible();
   await expect.element(screen.getByTestId("plugin-sidebar-top-custom-board")).toBeVisible();
-  await expect.element(screen.getByTestId("plugin-sidebar-bottom-calendar")).toBeVisible();
-  expect(document.querySelector('[data-testid="plugin-sidebar-bottom-todo"]')).toBeNull();
-  expect(document.querySelector('[data-testid="plugin-sidebar-top-calendar"]')).toBeNull();
+  const calendar = screen.getByTestId("plugin-sidebar-top-calendar");
+  await expect.element(calendar).toBeVisible();
+  const toolbar = screen.getByRole("toolbar", { name: "插件工具栏" });
+  await calendar.click({ button: "right" });
+  await page.getByRole("button", { name: "左移" }).click();
+  await expect.element(toolbar.getByRole("button").first()).toHaveAttribute("aria-label", "日程");
+  await calendar.click({ button: "right" });
+  await page.getByRole("button", { name: "右移" }).click();
+  await expect.element(toolbar.getByRole("button").first()).toHaveAttribute("aria-label", "待办");
+  await calendar.click({ button: "right" });
+  await page.getByRole("button", { name: "从工具栏隐藏" }).click();
+  await expect.element(calendar).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: /更多工具/ }).click();
+  await page.getByRole("button", { name: "固定日程到工具栏" }).click();
+  await expect.element(calendar).toBeVisible();
 
   await screen.getByTestId("plugin-sidebar-top-todo").click();
   await expect.element(page.getByTitle("待办")).toBeVisible();
@@ -129,7 +136,7 @@ it("renders sidebar-top plugins in the top slot, sidebar-bottom and panel plugin
   await page.getByRole("button", { name: "Close" }).click();
   await expect.element(page.getByTitle("待办")).not.toBeInTheDocument();
 
-  await screen.getByTestId("plugin-sidebar-bottom-calendar").click();
+  await calendar.click();
   await expect.element(page.getByTestId("calendar-workspace")).toBeVisible();
   expect(document.querySelectorAll('[data-app-modal]').length).toBe(1);
 });

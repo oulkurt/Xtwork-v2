@@ -1,122 +1,65 @@
 import type { PluginSnapshot, PluginViewDescriptor } from "./pluginClient";
 
-export type PluginSidebarPosition = "top" | "bottom";
-export type PluginDefaultSurface = "modal" | "right-panel";
-
 export interface SidebarPluginEntry {
   readonly pluginId: string;
   readonly viewId: string;
   readonly title: string;
+  readonly shortTitle: string;
   readonly iconKey: string | undefined;
-  readonly position: PluginSidebarPosition;
-  readonly placement: string;
-  readonly defaultSurface: PluginDefaultSurface;
+  readonly defaultSurface: "modal" | "right-panel";
 }
-
-export interface PartitionedSidebarPlugins {
-  readonly top: ReadonlyArray<SidebarPluginEntry>;
-  readonly bottom: ReadonlyArray<SidebarPluginEntry>;
-  readonly all: ReadonlyArray<SidebarPluginEntry>;
-}
-
-const BUILTIN_ORDER = ["todo", "calendar", "obsidian"];
 
 export const BUILTIN_PLUGIN_TITLES: Readonly<Record<string, string>> = {
   todo: "待办",
   calendar: "日程",
-  obsidian: "Obsidian 笔记",
+  obsidian: "笔记",
 };
 
-function pluginOrder(pluginId: string): number {
-  const index = BUILTIN_ORDER.indexOf(pluginId);
-  return index === -1 ? BUILTIN_ORDER.length : index;
-}
-
-export function resolveSidebarPosition(placement: string): PluginSidebarPosition | null {
-  switch (placement) {
-    case "sidebar-top":
-    case "sidebar":
-      return "top";
-    case "sidebar-bottom":
-    case "panel":
-      return "bottom";
-    default:
-      return null;
-  }
-}
-
-export function sidebarPlacementLabel(placement: string): string | null {
-  const position = resolveSidebarPosition(placement);
-  if (position === "top") return "边栏顶部";
-  if (position === "bottom") return "边栏底部";
-  return null;
-}
-
-export function resolveDefaultSurface(defaultSurface?: string): PluginDefaultSurface {
-  return defaultSurface === "right-panel" ? "right-panel" : "modal";
-}
+const toolbarPlacements = new Set(["sidebar", "sidebar-top", "sidebar-bottom", "panel"]);
 
 export function defaultSurfaceLabel(defaultSurface?: string): string | null {
   return defaultSurface === "right-panel" ? "默认右侧并排" : null;
 }
 
-export function primaryInteractiveViewForPlugin(
-  plugin: PluginSnapshot,
-): (PluginViewDescriptor & { readonly position: PluginSidebarPosition }) | null {
-  if (Array.isArray(plugin.views)) {
-    for (const view of plugin.views) {
-      const position = resolveSidebarPosition(view.placement);
-      if (position !== null) {
-        return { ...view, position };
-      }
-    }
+export function primaryInteractiveViewForPlugin(plugin: PluginSnapshot): PluginViewDescriptor | null {
+  if (plugin.views?.length) {
+    return plugin.views.find((view) => toolbarPlacements.has(view.placement)) ?? null;
   }
-  if (plugin.view && (!plugin.views || plugin.views.length === 0)) {
-    return {
-      id: plugin.pluginId,
-      title: plugin.name,
-      placement: "sidebar-bottom",
-      entry: "",
-      position: "bottom",
-    };
-  }
-  return null;
+  if (!plugin.view) return null;
+  return { id: plugin.pluginId, title: plugin.name, placement: "sidebar", entry: "" };
 }
 
-export function partitionSidebarPlugins(
-  plugins: ReadonlyArray<PluginSnapshot>,
-): PartitionedSidebarPlugins {
-  const sorted = plugins.toSorted((left, right) => {
-    const orderDiff = pluginOrder(left.pluginId) - pluginOrder(right.pluginId);
-    return orderDiff !== 0 ? orderDiff : left.name.localeCompare(right.name);
-  });
-
-  const top: SidebarPluginEntry[] = [];
-  const bottom: SidebarPluginEntry[] = [];
-
-  for (const plugin of sorted) {
+export function sidebarPlugins(plugins: ReadonlyArray<PluginSnapshot>): SidebarPluginEntry[] {
+  const entries: SidebarPluginEntry[] = [];
+  for (const plugin of plugins) {
     if (!plugin.enabled) continue;
     const view = primaryInteractiveViewForPlugin(plugin);
     if (!view) continue;
-    const entry: SidebarPluginEntry = {
+    const title = view.title || plugin.name;
+    entries.push({
       pluginId: plugin.pluginId,
       viewId: view.id,
-      title: view.title || plugin.name,
+      title,
+      shortTitle: view.shortTitle?.trim() || title,
       iconKey: plugin.icon,
-      position: view.position,
-      placement: view.placement,
-      defaultSurface: resolveDefaultSurface(view.defaultSurface),
-    };
-    if (entry.position === "top") {
-      top.push(entry);
-    } else {
-      bottom.push(entry);
-    }
+      defaultSurface: view.defaultSurface ?? "modal",
+    });
   }
+  return entries;
+}
 
-  return {
-    top,
-    bottom,
-    all: [...top, ...bottom],
-  };
+export function toolbarLayout(
+  catalog: ReadonlyArray<SidebarPluginEntry>,
+  order: ReadonlyArray<string>,
+  hidden: ReadonlyArray<string>,
+  width: number,
+) {
+  const capacity = Math.max(1, Math.floor((width + 4) / 52));
+  const byId = new Map(catalog.map((entry) => [entry.pluginId, entry]));
+  const sorted = order.flatMap((id) => byId.get(id) ?? []);
+  const pinned = sorted.filter((entry) => !hidden.includes(entry.pluginId));
+  const showMore = sorted.length > pinned.length || pinned.length > capacity;
+  const visible = pinned.slice(0, showMore ? capacity - 1 : capacity);
+  const more = sorted.filter((entry) => !visible.includes(entry));
+  return { visible, more, pinned };
 }

@@ -14,7 +14,7 @@ import {
 } from "./pluginClient";
 
 const TOOL_ACTION_TITLES: Readonly<Record<string, string>> = {
-  obsidian__write: "Obsidian 笔记请求写入文件",
+  obsidian__write: "笔记请求写入文件",
   todo__delete: "待办插件请求删除条目",
   calendar__delete: "日程插件请求删除事件",
 };

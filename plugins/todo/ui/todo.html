@@ -24,7 +24,6 @@
     --kl-light: color-mix(in oklab, var(--icon-accent, var(--accent)) 54%, currentColor);
     --danger: #d1242f;
     --radius: 10px;
-    --hour-h: 52px;
     --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
     --ease-in: cubic-bezier(0.4, 0, 1, 1);
     --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
@@ -571,7 +570,7 @@
   .entry-card {
     position: relative;
     border-radius: 8px;
-    padding: 7px 9px 7px 13px;
+    padding: 7px 9px;
     cursor: grab;
     transition: opacity 120ms ease, filter 120ms ease, transform var(--dur-fast) var(--ease-out);
     background: color-mix(in srgb, var(--tint, var(--muted)) 13%, var(--bg));
@@ -583,23 +582,11 @@
   .entry-card.classic {
     background: var(--bg);
     border: 1px solid var(--line);
-    padding-left: 10px;
   }
   .entry-card.muted {
     background: var(--surface);
   }
   .entry-card.dragging { opacity: 0.4; }
-  .entry-stripe {
-    position: absolute;
-    left: 4px;
-    top: 5px;
-    bottom: 5px;
-    width: 3px;
-    border-radius: 999px;
-    background: var(--tint, color-mix(in srgb, var(--muted) 55%, transparent));
-  }
-  .entry-card.muted .entry-stripe { background: color-mix(in srgb, var(--muted) 35%, transparent); }
-  .entry-card.classic .entry-stripe { display: none; }
   .entry-title {
     font-size: 12.5px;
     font-weight: 540;
@@ -637,108 +624,6 @@
     pointer-events: auto;
   }
   .entry-hover-actions button { width: 22px; height: 22px; padding: 0; color: var(--ink); }
-  .cal-wrap { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-  .cal-head-row {
-    display: flex;
-    flex-shrink: 0;
-    border-bottom: 1px solid var(--line);
-    background: var(--bg);
-  }
-  .cal-gutter-head { width: 52px; flex-shrink: 0; border-right: 1px solid var(--line); }
-  .cal-head-cols { flex: 1 1 auto; display: flex; min-width: 0; }
-  .cal-head-col { flex: 1 1 0; min-width: 140px; border-right: 1px solid var(--line); display: flex; flex-direction: column; }
-  .cal-head-col:last-child { border-right: 0; }
-  .cal-untimed {
-    padding: 4px 6px;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    max-height: 86px;
-    overflow-y: auto;
-    border-top: 1px solid var(--line-soft);
-    background: color-mix(in srgb, var(--ink) 1.5%, var(--bg));
-  }
-  .cal-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
-  .cal-body { display: flex; position: relative; height: calc(24 * var(--hour-h)); min-width: 100%; }
-  .cal-gutter { width: 52px; flex-shrink: 0; position: relative; border-right: 1px solid var(--line); background: var(--bg); }
-  .cal-hour-label {
-    position: absolute;
-    right: 7px;
-    transform: translateY(-50%);
-    font-size: 10.5px;
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-    user-select: none;
-  }
-  .cal-cols { flex: 1 1 auto; display: flex; position: relative; min-width: 0; }
-  .cal-col {
-    flex: 1 1 0;
-    min-width: 140px;
-    position: relative;
-    border-right: 1px solid var(--line);
-    background: color-mix(in srgb, var(--ink) 1.5%, var(--bg));
-  }
-  .cal-col:last-child { border-right: 0; }
-  .cal-col.is-today { background: var(--bg); }
-  .cal-col.drop-over { background: color-mix(in srgb, var(--accent) 7%, var(--bg)); }
-  .cal-hour-line {
-    position: absolute;
-    left: 0;
-    right: 0;
-    height: var(--hour-h);
-    border-bottom: 1px solid var(--line-soft);
-    pointer-events: none;
-  }
-  .now-line {
-    position: absolute;
-    left: 0;
-    right: 0;
-    height: 1.5px;
-    background: var(--danger);
-    z-index: 25;
-    pointer-events: none;
-  }
-  .now-line::before {
-    content: "";
-    position: absolute;
-    left: -4px;
-    top: -3px;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--danger);
-  }
-  .cal-block {
-    position: absolute;
-    border-radius: 7px;
-    padding: 4px 7px 4px 11px;
-    overflow: hidden;
-    cursor: grab;
-    z-index: 10;
-    background: color-mix(in srgb, var(--tint, var(--muted)) 15%, var(--bg));
-    user-select: none;
-  }
-  :root[data-theme="dark"] .cal-block {
-    background: color-mix(in srgb, var(--tint, var(--muted)) 22%, var(--bg));
-  }
-  .cal-block.classic { background: var(--bg); border: 1px solid var(--line); padding-left: 8px; }
-  .cal-block.muted { background: var(--surface); }
-  .cal-block .entry-title { font-size: 11.5px; }
-  .cal-block.compact .entry-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .cal-block.compact .entry-meta { display: none; }
-  .cal-resize {
-    position: absolute;
-    left: 4px;
-    right: 4px;
-    bottom: 0;
-    height: 7px;
-    cursor: ns-resize;
-    touch-action: none;
-  }
-  .cal-block:hover .entry-hover-actions, .cal-block:focus-within .entry-hover-actions {
-    opacity: 1;
-    pointer-events: auto;
-  }
   @keyframes popover-in {
     from {
       opacity: 0;
@@ -864,7 +749,6 @@
   @media (max-width: 430px) {
     #nav-prev-page, #nav-next-page { display: none; }
     .pane-week .pane-header { padding: 0 6px; gap: 4px; }
-    .pane-week .segmented button { padding: 3px 6.5px; font-size: 11.5px; }
     .week-month { font-size: 12px; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -966,10 +850,7 @@
           <button id="nav-next-day" type="button" title="后一天" aria-label="后一天"></button>
           <button id="nav-next-page" type="button" title="向后翻页" aria-label="向后翻页"></button>
         </div>
-        <div class="segmented" role="group" aria-label="视图模式">
-          <button type="button" data-week-mode="queue" aria-pressed="true">队列</button>
-          <button type="button" data-week-mode="calendar" aria-pressed="false">时间轴</button>
-        </div>
+        <button type="button" id="open-calendar" class="outline" hidden>日程</button>
         <button id="btn-week-options" class="icon-btn outline" type="button" title="规划器视图选项" aria-label="视图选项"></button>
       </header>
       <div id="week-body" class="week-body"></div>
@@ -1061,7 +942,6 @@
 
 <script>
   const CHANNEL = "xtwork:plugin-view";
-  const HOUR_HEIGHT = 52;
   const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
   const GROUP_COLORS = [
     "#10b981",
@@ -1149,13 +1029,13 @@
     markedDate: localDateKey(new Date()),
     items: [],
     entries: [],
+    dueEntries: [],
     groups: [],
     leaderTaskByTodoId: new Map(),
     allLinkedTodoIds: new Set(),
     leaderLinksLoaded: false,
     confirmedDoneById: new Map(),
     preferences: {
-      weekViewMode: "queue",
       dayCount: 2,
       cardStyle: "modern",
       showProgress: true,
@@ -1193,7 +1073,6 @@
     weekCollapsed: false,
     lastNarrowBucket: "",
     dragPayload: null,
-    calScrolledOnce: false,
     busy: false,
     pendingRefresh: false,
   };
@@ -1274,18 +1153,6 @@
       return chars.slice(0, 2).join("").toUpperCase();
     }
     return chars[0];
-  }
-
-  function minutesFromTime(hhmm) {
-    const [h, m] = hhmm.split(":").map(Number);
-    return h * 60 + m;
-  }
-
-  function timeFromMinutes(mins) {
-    const clamped = Math.max(0, Math.min(23 * 60 + 45, mins));
-    const h = Math.floor(clamped / 60);
-    const m = clamped % 60;
-    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
   }
 
   function translateError(error) {
@@ -1743,20 +1610,7 @@
 
   function entriesForDate(dateStr, taskMap) {
     const explicit = state.entries.filter((entry) => entry.date === dateStr && taskMap.has(entry.taskId));
-    const explicitTaskIds = new Set(explicit.map((entry) => entry.taskId));
-    const derived = [];
-    for (const item of state.items) {
-      if (item.archived || item.due !== dateStr || explicitTaskIds.has(item.id)) continue;
-      derived.push({
-        id: `due:${item.id}`,
-        taskId: item.id,
-        date: dateStr,
-        startTime: item.time || "",
-        duration: item.duration || (item.kind === "routine" ? state.preferences.defaultRoutineDuration : state.preferences.defaultTaskDuration),
-        status: item.done ? "done" : "open",
-        derived: true,
-      });
-    }
+    const derived = state.dueEntries.filter((entry) => entry.date === dateStr);
     return [...explicit, ...derived].sort((a, b) => {
       const at = a.startTime ? 0 : 1;
       const bt = b.startTime ? 0 : 1;
@@ -2427,13 +2281,13 @@
     });
   }
 
-  function buildEntryCard(entry, task, extraClass = "") {
+  function buildEntryCard(entry, task) {
     const card = document.createElement("div");
     const isHandled = entry.status !== "open";
     const isTaskDone = Boolean(task.done || task.archived);
     const isClassic = state.preferences.cardStyle === "classic";
     const tint = groupColor(task.group);
-    card.className = `entry-card${isClassic ? " classic" : ""}${isHandled || isTaskDone ? " muted" : ""}${isTaskDone || entry.status === "done" ? " struck" : ""} ${extraClass}`;
+    card.className = `entry-card${isClassic ? " classic" : ""}${isHandled || isTaskDone ? " muted" : ""}${isTaskDone || entry.status === "done" ? " struck" : ""}`;
     if (tint && !isHandled && !isTaskDone) {
       card.style.setProperty("--tint", tint);
     }
@@ -2459,10 +2313,6 @@
       event.preventDefault();
       openEntryContextMenu(entry, task, event.clientX, event.clientY);
     });
-
-    const stripe = document.createElement("span");
-    stripe.className = "entry-stripe";
-    card.append(stripe);
 
     const title = document.createElement("div");
     title.className = "entry-title";
@@ -2548,7 +2398,7 @@
     addBtn.innerHTML = ICONS.plus;
     addBtn.addEventListener("click", (event) => {
       event.stopPropagation();
-      openQuickDayCreatePopover(dateStr, "", addBtn);
+      openQuickDayCreatePopover(dateStr, addBtn);
     });
     const menuBtn = document.createElement("button");
     menuBtn.type = "button";
@@ -2599,11 +2449,11 @@
     return hdr;
   }
 
-  function openQuickDayCreatePopover(dateStr, startTime, anchorOrPoint) {
+  function openQuickDayCreatePopover(dateStr, anchor) {
     const build = (menu) => {
       const label = document.createElement("div");
       label.className = "popover-label";
-      label.textContent = startTime ? `安排到 ${dateStr} ${startTime}` : `添加到 ${dateStr}`;
+      label.textContent = `添加到 ${dateStr}`;
       menu.append(label);
       const form = document.createElement("form");
       form.className = "popover-row";
@@ -2631,7 +2481,6 @@
           await call("entryCreate", {
             taskId: created.id,
             date: dateStr,
-            ...(startTime ? { startTime } : {}),
           });
           await loadSnapshot();
         });
@@ -2639,62 +2488,7 @@
       menu.append(form);
       setTimeout(() => input.focus(), 0);
     };
-    if (anchorOrPoint instanceof HTMLElement) {
-      openPopoverBelow(anchorOrPoint, build);
-    } else {
-      openPopoverAt(anchorOrPoint.x, anchorOrPoint.y, build);
-    }
-  }
-
-  function computeLanes(timedEntries) {
-    const sorted = [...timedEntries].sort((a, b) => {
-      const diff = minutesFromTime(a.startTime) - minutesFromTime(b.startTime);
-      return diff !== 0 ? diff : (b.duration || 30) - (a.duration || 30);
-    });
-    const clusters = [];
-    let currentCluster = [];
-    let clusterEnd = -1;
-    for (const entry of sorted) {
-      const start = minutesFromTime(entry.startTime);
-      const end = start + Math.max(15, entry.duration || 30);
-      if (currentCluster.length === 0 || start < clusterEnd) {
-        currentCluster.push({ entry, start, end });
-        clusterEnd = Math.max(clusterEnd, end);
-      } else {
-        clusters.push(currentCluster);
-        currentCluster = [{ entry, start, end }];
-        clusterEnd = end;
-      }
-    }
-    if (currentCluster.length) clusters.push(currentCluster);
-
-    const positioned = [];
-    for (const cluster of clusters) {
-      const laneEnds = [];
-      const placed = [];
-      for (const item of cluster) {
-        let lane = laneEnds.findIndex((endMin) => endMin <= item.start);
-        if (lane === -1) {
-          lane = laneEnds.length;
-          laneEnds.push(item.end);
-        } else {
-          laneEnds[lane] = item.end;
-        }
-        placed.push({ ...item, lane });
-      }
-      const totalLanes = Math.max(1, laneEnds.length);
-      for (const item of placed) {
-        positioned.push({
-          entry: item.entry,
-          top: (item.start / 60) * HOUR_HEIGHT,
-          height: Math.max(22, ((item.end - item.start) / 60) * HOUR_HEIGHT),
-          leftPct: (item.lane / totalLanes) * 100,
-          widthPct: 100 / totalLanes,
-          lane: item.lane,
-        });
-      }
-    }
-    return positioned;
+    openPopoverBelow(anchor, build);
   }
 
   function clearDropIndicatorsIn(container) {
@@ -2855,196 +2649,10 @@
     });
   }
 
-  function renderCalendarView(dates, taskMap) {
-    const prevScroll = weekBodyEl.querySelector(".cal-scroll");
-    const savedScrollTop = prevScroll ? prevScroll.scrollTop : 0;
-    const savedScrollLeft = prevScroll ? prevScroll.scrollLeft : 0;
-    const wrap = document.createElement("div");
-    wrap.className = "cal-wrap";
-
-    const headRow = document.createElement("div");
-    headRow.className = "cal-head-row";
-    const gutterHead = document.createElement("div");
-    gutterHead.className = "cal-gutter-head";
-    const headCols = document.createElement("div");
-    headCols.className = "cal-head-cols";
-
-    const scroll = document.createElement("div");
-    scroll.className = "cal-scroll";
-    const body = document.createElement("div");
-    body.className = "cal-body";
-    const gutter = document.createElement("div");
-    gutter.className = "cal-gutter";
-    for (let h = 0; h < 24; h += 1) {
-      const lbl = document.createElement("div");
-      lbl.className = "cal-hour-label";
-      lbl.style.top = `${h * HOUR_HEIGHT}px`;
-      lbl.textContent = h === 0 ? "" : `${String(h).padStart(2, "0")}:00`;
-      gutter.append(lbl);
-    }
-
-    const cols = document.createElement("div");
-    cols.className = "cal-cols";
-    const now = new Date();
-    const nowMinutes = now.getHours() * 60 + now.getMinutes();
-
-    for (const dateStr of dates) {
-      const dayEntries = entriesForDate(dateStr, taskMap);
-      const untimed = dayEntries.filter((e) => !e.startTime);
-      const timed = dayEntries.filter((e) => Boolean(e.startTime));
-
-      const headCol = document.createElement("div");
-      headCol.className = "cal-head-col";
-      headCol.append(makeDayHeader(dateStr, dayEntries, taskMap));
-      if (untimed.length) {
-        const tray = document.createElement("div");
-        tray.className = "cal-untimed";
-        for (const entry of untimed) {
-          const task = taskMap.get(entry.taskId);
-          if (!task) continue;
-          tray.append(buildEntryCard(entry, task));
-        }
-        headCol.append(tray);
-      }
-      headCols.append(headCol);
-
-      const col = document.createElement("div");
-      col.className = `cal-col${dateStr === state.today ? " is-today" : ""}`;
-      for (let h = 0; h < 24; h += 1) {
-        const line = document.createElement("div");
-        line.className = "cal-hour-line";
-        line.style.top = `${h * HOUR_HEIGHT}px`;
-        col.append(line);
-      }
-      if (dateStr === state.today) {
-        const nowLine = document.createElement("div");
-        nowLine.className = "now-line";
-        nowLine.style.top = `${(nowMinutes / 60) * HOUR_HEIGHT}px`;
-        col.append(nowLine);
-      }
-
-      col.addEventListener("dragover", (event) => {
-        if (!state.dragPayload) return;
-        event.preventDefault();
-        col.classList.add("drop-over");
-      });
-      col.addEventListener("dragleave", (event) => {
-        if (!col.contains(event.relatedTarget)) col.classList.remove("drop-over");
-      });
-      col.addEventListener("drop", (event) => {
-        event.preventDefault();
-        col.classList.remove("drop-over");
-        const payload = state.dragPayload;
-        state.dragPayload = null;
-        if (!payload) return;
-        const rect = col.getBoundingClientRect();
-        const y = Math.max(0, event.clientY - rect.top);
-        const rawMins = Math.round(((y / HOUR_HEIGHT) * 60) / 15) * 15;
-        const startTime = timeFromMinutes(rawMins);
-        void runAction(async () => {
-          if (payload.type === "task") {
-            await call("entryCreate", { taskId: payload.taskId, date: dateStr, startTime });
-          } else if (payload.type === "entry") {
-            await call("entryUpdate", { id: payload.entryId, date: dateStr, startTime });
-          }
-          await loadSnapshot();
-        });
-      });
-
-      col.addEventListener("dblclick", (event) => {
-        if (event.target !== col) return;
-        const rect = col.getBoundingClientRect();
-        const y = Math.max(0, event.clientY - rect.top);
-        const rawMins = Math.round(((y / HOUR_HEIGHT) * 60) / 15) * 15;
-        openQuickDayCreatePopover(dateStr, timeFromMinutes(rawMins), {
-          x: event.clientX,
-          y: event.clientY,
-        });
-      });
-
-      for (const placed of computeLanes(timed)) {
-        const { entry } = placed;
-        const task = taskMap.get(entry.taskId);
-        if (!task) continue;
-        const block = buildEntryCard(entry, task, `cal-block${placed.height < 34 ? " compact" : ""}`);
-        block.style.top = `${placed.top}px`;
-        block.style.height = `${placed.height}px`;
-        block.style.left = `calc(${placed.leftPct}% + 2px)`;
-        block.style.width = `calc(${placed.widthPct}% - 4px)`;
-        block.style.zIndex = String(10 + placed.lane);
-
-        if (!entry.derived) {
-          const handle = document.createElement("div");
-          handle.className = "cal-resize";
-          handle.title = "拖拽调整时长";
-          handle.addEventListener("click", (e) => e.stopPropagation());
-          handle.addEventListener("pointerdown", (event) => {
-            event.stopPropagation();
-            event.preventDefault();
-            handle.setPointerCapture(event.pointerId);
-            const startY = event.clientY;
-            const initialDur = entry.duration || 30;
-            let nextDur = initialDur;
-            const metaEl = block.querySelector(".entry-meta");
-            const onMove = (moveEvent) => {
-              const deltaMins = Math.round((((moveEvent.clientY - startY) / HOUR_HEIGHT) * 60) / 15) * 15;
-              nextDur = Math.max(15, Math.min(720, initialDur + deltaMins));
-              block.style.height = `${Math.max(22, (nextDur / 60) * HOUR_HEIGHT)}px`;
-              if (metaEl) metaEl.textContent = `${entry.startTime} · ${formatDurationLabel(nextDur)}`;
-            };
-            const onUp = () => {
-              handle.removeEventListener("pointermove", onMove);
-              handle.removeEventListener("pointerup", onUp);
-              handle.removeEventListener("pointercancel", onUp);
-              if (nextDur !== initialDur) {
-                void runAction(async () => {
-                  await call("entryUpdate", { id: entry.id, duration: nextDur });
-                  await loadSnapshot();
-                });
-              }
-            };
-            handle.addEventListener("pointermove", onMove);
-            handle.addEventListener("pointerup", onUp);
-            handle.addEventListener("pointercancel", onUp);
-          });
-          block.append(handle);
-        }
-        col.append(block);
-      }
-
-      cols.append(col);
-    }
-
-    headRow.append(gutterHead, headCols);
-    body.append(gutter, cols);
-    scroll.append(body);
-    wrap.append(headRow, scroll);
-    weekBodyEl.replaceChildren(wrap);
-
-    const restored = savedScrollTop > 0 || savedScrollLeft > 0;
-    if (restored) {
-      scroll.scrollTop = savedScrollTop;
-      scroll.scrollLeft = savedScrollLeft;
-    }
-    if (!restored && !state.calScrolledOnce) {
-      state.calScrolledOnce = true;
-      const targetHour = Math.max(6, Math.min(18, now.getHours() - 1));
-      scroll.scrollTop = targetHour * HOUR_HEIGHT;
-    }
-  }
-
   function renderWeekPane() {
     const dates = visibleDates();
     weekMonthEl.textContent = formatMonthLabel(dates[0]);
-    document.querySelectorAll("[data-week-mode]").forEach((btn) => {
-      btn.setAttribute("aria-pressed", String(btn.dataset.weekMode === state.preferences.weekViewMode));
-    });
-    const taskMap = new Map(state.items.map((item) => [item.id, item]));
-    if (state.preferences.weekViewMode === "calendar") {
-      renderCalendarView(dates, taskMap);
-    } else {
-      renderQueueView(dates, taskMap);
-    }
+    renderQueueView(dates, new Map(state.items.map((item) => [item.id, item])));
   }
 
   function renderAll() {
@@ -3058,11 +2666,13 @@
   }
 
   async function loadSnapshot() {
+    state.pendingRefresh = false;
     const data = await call("plannerSnapshot", {});
     state.today = data.today || localDateKey(new Date());
     state.items = Array.isArray(data.items) ? data.items : [];
     state.confirmedDoneById = new Map(state.items.map((item) => [item.id, Boolean(item.done)]));
     state.entries = Array.isArray(data.entries) ? data.entries : [];
+    state.dueEntries = data.dueEntries;
     state.groups = Array.isArray(data.groups) ? data.groups : [];
     if (data.preferences && typeof data.preferences === "object") {
       state.preferences = { ...state.preferences, ...data.preferences };
@@ -3373,12 +2983,10 @@
     });
   });
 
-  document.querySelectorAll("[data-week-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const mode = btn.dataset.weekMode;
-      if (mode === "calendar") state.calScrolledOnce = false;
-      savePrefs({ weekViewMode: mode });
-    });
+  document.querySelector("#open-calendar").addEventListener("click", () => {
+    const dates = visibleDates();
+    const date = dates.includes(state.markedDate) ? state.markedDate : dates[0];
+    parent.postMessage({ channel: CHANNEL, type: "openCalendar", date }, "*");
   });
 
   toggleOptionsBtn.addEventListener("click", () => {
@@ -3855,7 +3463,6 @@
     });
   }
   bindRovingSegmented("[data-kind]");
-  bindRovingSegmented("[data-week-mode]");
   function trapTabKey(event, container) {
     const focusables = Array.from(
       container.querySelectorAll('button, input, textarea, select, [tabindex]:not([tabindex="-1"])'),
@@ -3927,6 +3534,9 @@
   window.addEventListener("message", (event) => {
     const payload = event.data;
     if (event.source !== parent || payload?.channel !== CHANNEL) return;
+    if (typeof payload.calendarEnabled === "boolean") {
+      document.querySelector("#open-calendar").hidden = !payload.calendarEnabled;
+    }
     if (payload.theme || payload.tokens || payload.iconStyle) {
       applyHostTokens(payload.theme, payload.tokens, payload.iconStyle);
     }

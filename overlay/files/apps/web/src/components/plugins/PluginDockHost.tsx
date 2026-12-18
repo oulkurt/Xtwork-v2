@@ -357,6 +357,8 @@ export function PluginDockHost({
             >
               <PluginSurfaceContent
                 panel={tab}
+                docked
+                active={isActive}
                 pointerEventsDisabled={isResizing}
                 onEscape={closeDock}
               />

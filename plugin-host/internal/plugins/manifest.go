@@ -63,6 +63,7 @@ type Tool struct {
 type View struct {
 	ID             string `json:"id"`
 	Title          string `json:"title"`
+	ShortTitle     string `json:"shortTitle,omitempty"`
 	Placement      string `json:"placement"`
 	DefaultSurface string `json:"defaultSurface,omitempty"`
 	Entry          string `json:"entry"`
@@ -281,6 +282,16 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 	}
 	for i, view := range result.Contributes.Views {
 		base := fmt.Sprintf("/contributes/views/%d", i)
+		width := 0
+		for _, r := range view.ShortTitle {
+			width++
+			if r > 127 {
+				width++
+			}
+		}
+		if width > 8 {
+			problems.add("plugin.json", base+"/shortTitle", "Use up to four full-width or eight ASCII characters.")
+		}
 		if viewIDs[view.ID] {
 			problems.add("plugin.json", base+"/id", "Duplicate view id.")
 		}

@@ -602,8 +602,22 @@ const viewActions = {
       new Set(scopedItems.map((item) => item.group).filter(Boolean)),
     ).sort((a, b) => a.localeCompare(b));
     const preferences = await readPreferences();
+    const scheduled = new Set(scopedEntries.map((entry) => entry.taskId + ":" + entry.date));
+    const dueEntries = scopedItems
+      .filter((item) => item.due && !item.archived && !scheduled.has(item.id + ":" + item.due))
+      .map((item) => ({
+        id: "due:" + item.id,
+        taskId: item.id,
+        date: item.due,
+        startTime: item.time || "",
+        duration: item.duration || (item.kind === "routine" ? preferences.defaultRoutineDuration : preferences.defaultTaskDuration),
+        status: item.done ? "done" : "open",
+        derived: true,
+        updatedAt: item.updatedAt,
+      }));
     return {
       today: dateKey(new Date()),
+      dueEntries,
       items: scopedItems,
       entries: scopedEntries,
       groups,
@@ -772,15 +786,27 @@ const viewActions = {
   },
 };
 
-export const tools = actions;
+function withViewNotifications(handlers) {
+  return Object.fromEntries(Object.entries(handlers).map(([name, handler]) => {
+    if (name === "list" || name === "plannerSnapshot") return [name, handler];
+    return [name, async (input, context) => {
+      const result = await handler(input, context);
+      await xtwork.views.notify();
+      return result;
+    }];
+  }));
+}
+
+export const tools = withViewNotifications(actions);
+const views = withViewNotifications(viewActions);
 
 export function onView(method, input) {
-  if (!(method in viewActions)) throw new Error("Unknown todo action.");
+  if (!Object.hasOwn(views, method)) throw new Error("Unknown todo action.");
   const normalized =
     input && typeof input === "object" && !Array.isArray(input) && input.id === undefined && typeof input.todoId === "string"
       ? { ...input, id: input.todoId }
       : input;
-  return viewActions[method](normalized);
+  return views[method](normalized);
 }
 
 export async function onSchedule(id, payload) {

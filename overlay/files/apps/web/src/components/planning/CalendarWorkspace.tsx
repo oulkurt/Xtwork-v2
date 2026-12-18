@@ -58,13 +58,26 @@ import {
   type PlanningTag,
 } from "./calendarClient";
 import { calendarGroupColor, PlanningGroupTagManager } from "./PlanningGroupTagManager";
+import { usePluginDockStore } from "../plugins/pluginDockStore";
+import { rescheduleTodo, TodoScheduleDialog, useScheduledTodos } from "./TodoSchedule";
 import { PlanningNativeSyncControl } from "./PlanningNativeSyncControl";
 
 const DEFAULT_DURATION_MS = 60 * 60 * 1_000;
 const DRAG_SNAP_MINUTES = 15;
 const HOUR_HEIGHT = 52;
 
-type CalendarMode = "week" | "month";
+const eventClass =
+  "@container/event rounded-lg text-left font-medium hover:brightness-[.97] dark:hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring";
+
+function eventStyle(event: CalendarEvent, isTodo: boolean) {
+  const color = calendarGroupColor(event.group) ?? (isTodo ? "#00a576" : "#008deb");
+  return {
+    backgroundColor: `color-mix(in srgb, ${color} 14%, var(--card))`,
+    color: `color-mix(in srgb, ${color} 35%, var(--foreground))`,
+  };
+}
+
+type CalendarMode = "day" | "week" | "month";
 
 interface EventDraft {
   readonly title: string;
@@ -258,13 +271,19 @@ function buildDayTimedSegments(events: ReadonlyArray<CalendarEvent>, day: number
   return result;
 }
 
-export function CalendarWorkspace() {
+export function CalendarWorkspace({
+  docked = false,
+  active = true,
+}: { docked?: boolean; active?: boolean } = {}) {
+  const todos = useScheduledTodos(active);
+  const todoById = useMemo(() => new Map(todos.map((todo) => [todo.id, todo])), [todos]);
+  const focusDay = usePluginDockStore((state) => state.calendarFocusDay);
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [groups, setGroups] = useState<PlanningGroup[]>([]);
   const [tags, setTags] = useState<PlanningTag[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [mode, setMode] = useState<CalendarMode>("week");
+  const [mode, setMode] = useState<CalendarMode>(docked ? "day" : "week");
   const [cursor, setCursor] = useState(() => Date.now());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -370,10 +389,19 @@ export function CalendarWorkspace() {
     setPendingFocusEventId(null);
   }, [events, pendingFocusEventId]);
 
-  const weekStart = useMemo(() => startOfWeek(cursor), [cursor]);
+  useEffect(() => {
+    if (!active || focusDay === null) return;
+    setCursor(focusDay);
+    setMode("day");
+    setSelectedId(null);
+    usePluginDockStore.setState({ calendarFocusDay: null });
+  }, [active, focusDay]);
+
+  const dayCount = mode === "day" ? 1 : 7;
+  const weekStart = mode === "day" ? startOfDay(cursor) : startOfWeek(cursor);
   const weekDays = useMemo(
-    () => Array.from({ length: 7 }, (_, index) => addDays(weekStart, index)),
-    [weekStart],
+    () => Array.from({ length: dayCount }, (_, index) => addDays(weekStart, index)),
+    [dayCount, weekStart],
   );
   const monthStart = useMemo(() => {
     const d = new Date(cursor);
@@ -381,7 +409,7 @@ export function CalendarWorkspace() {
   }, [cursor]);
 
   useLayoutEffect(() => {
-    if (mode !== "week") {
+    if (mode === "month" || !active) {
       scrolledWeekRef.current = null;
       return;
     }
@@ -392,13 +420,16 @@ export function CalendarWorkspace() {
     const targetTop = Math.max(0, (nowMin / 60 - 2) * HOUR_HEIGHT);
     scroller.scrollTop = targetTop;
     scrolledWeekRef.current = weekStart;
-  }, [mode, today, weekStart]);
+  }, [active, loading, mode, today, weekStart]);
 
   const heading =
-    mode === "week"
+    mode === "day"
+      ? formatDayShort(cursor)
+      : mode === "week"
       ? `${formatDayShort(weekStart)} - ${formatDayShort(addDays(weekStart, 6))}`
       : new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long" }).format(monthStart);
 
+  const selectedTodo = selectedId ? todoById.get(selectedId) : undefined;
   const selectedEvent = useMemo(
     () => events.find((item) => item.id === selectedId) ?? null,
     [events, selectedId],
@@ -793,6 +824,21 @@ export function CalendarWorkspace() {
         return;
       }
       const originalEvent = active.event;
+      const todo = todoById.get(originalEvent.id);
+      if (todo) {
+        setEventDragPreview(null);
+        try {
+          await rescheduleTodo(
+            todo.entry,
+            toDateLocalValue(nextStartAt),
+            toDatetimeLocalValue(nextStartAt).slice(11),
+            Math.round((nextEndAt - nextStartAt) / 60_000),
+          );
+        } catch (error) {
+          toastManager.add({ type: "error", title: formatXtworkError(error, { fallback: "调整待办排期失败" }) });
+        }
+        return;
+      }
       const optimisticEvent: CalendarEvent = {
         ...originalEvent,
         startAt: nextStartAt,
@@ -893,13 +939,14 @@ export function CalendarWorkspace() {
   };
 
   const displayEvents = useMemo(() => {
-    if (!eventDragPreview) return events;
-    return events.map((ev) =>
+    const combined = [...events, ...todos].sort((a, b) => a.startAt - b.startAt);
+    if (!eventDragPreview) return combined;
+    return combined.map((ev) =>
       ev.id === eventDragPreview.id
         ? { ...ev, startAt: eventDragPreview.startAt, endAt: eventDragPreview.endAt }
         : ev,
     );
-  }, [eventDragPreview, events]);
+  }, [eventDragPreview, events, todos]);
 
   const monthCells = useMemo(() => {
     const d = new Date(monthStart);
@@ -915,9 +962,28 @@ export function CalendarWorkspace() {
 
   const navigate = (delta: number) => {
     setCursor((current) =>
-      mode === "week" ? addDays(current, delta * 7) : addMonths(current, delta),
+      mode === "month" ? addMonths(current, delta) : addDays(current, delta * dayCount),
     );
   };
+
+  function eventTitle(event: CalendarEvent) {
+    const todo = todoById.get(event.id);
+    if (!todo) return <span className="truncate">{event.title}</span>;
+    return (
+      <>
+        <span className="truncate @max-[80px]/event:sr-only">{todo.title}</span>
+        <span
+          aria-hidden="true"
+          className={cn(
+            "hidden truncate @max-[80px]/event:block",
+            todo.entry.status !== "open" && "line-through",
+          )}
+        >
+          {todo.taskTitle}
+        </span>
+      </>
+    );
+  }
 
   const hours = useMemo(() => Array.from({ length: 24 }, (_, hour) => hour), []);
   const currentMinute = minuteOffset(Date.now(), today);
@@ -925,11 +991,20 @@ export function CalendarWorkspace() {
   return (
     <section
       data-testid="calendar-workspace"
-      className="@container/calendar-workspace relative flex h-full min-h-[520px] flex-col overflow-hidden bg-background text-foreground"
+      className="@container/calendar-workspace relative flex h-full min-h-0 flex-col overflow-hidden bg-background text-foreground"
     >
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-0.5 rounded-md border border-border bg-muted/40 p-0.5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5 @max-[400px]/calendar-workspace:px-2 [&_button]:text-xs">
+        <div className={cn("flex flex-wrap items-center gap-2 @max-[400px]/calendar-workspace:gap-1", docked && "w-full")}>
+          <div className="flex items-center gap-0.5 rounded-md border border-border bg-muted/40 p-0.5 [&_button]:min-w-[30px] [&_button]:text-muted-foreground [&_button[aria-pressed=true]]:bg-background [&_button[aria-pressed=true]]:font-semibold [&_button[aria-pressed=true]]:text-foreground [&_button[aria-pressed=true]]:shadow-sm">
+            <Button
+              type="button"
+              variant={mode === "day" ? "secondary" : "ghost"}
+              size="xs"
+              aria-pressed={mode === "day"}
+              onClick={() => setMode("day")}
+            >
+              日
+            </Button>
             <Button
               type="button"
               variant={mode === "week" ? "secondary" : "ghost"}
@@ -965,7 +1040,7 @@ export function CalendarWorkspace() {
           <PlanningNativeSyncControl entity="calendar" onSynced={() => void loadAll()} />
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className={cn("flex items-center gap-1.5", docked && "w-full min-w-0 gap-1")}>
           <Button
             type="button"
             variant="ghost"
@@ -975,7 +1050,10 @@ export function CalendarWorkspace() {
           >
             <ChevronLeftIcon className="size-4" />
           </Button>
-          <h2 className="xtwork-tabular min-w-44 text-center text-sm font-semibold @max-[560px]/calendar-workspace:min-w-28 @max-[560px]/calendar-workspace:text-xs">
+          <h2 className={cn(
+            "xtwork-tabular text-center font-semibold",
+            docked ? "min-w-0 text-[13px] @max-[400px]/calendar-workspace:text-xs" : "min-w-44 text-sm @max-[560px]/calendar-workspace:min-w-28 @max-[560px]/calendar-workspace:text-xs",
+          )}>
             {heading}
           </h2>
           <Button
@@ -990,7 +1068,8 @@ export function CalendarWorkspace() {
           <Button
             type="button"
             size="sm"
-            onClick={() => openCreateModal()}
+            onClick={() => openCreateModal(startOfDay(cursor) === today ? undefined : atLocalMinute(cursor, 9 * 60))}
+            className={docked ? "ml-auto shrink-0 @max-[400px]/calendar-workspace:px-1.5" : undefined}
             data-testid="calendar-new-event-btn"
           >
             <PlusIcon className="mr-1 size-3.5" />
@@ -1028,7 +1107,7 @@ export function CalendarWorkspace() {
             ) : (
               <div className="flex-1" aria-busy="true" />
             )
-          ) : loadError && events.length === 0 ? (
+          ) : loadError && displayEvents.length === 0 ? (
             <div
               data-testid="calendar-load-error"
               className="xtwork-panel-enter-fade flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center"
@@ -1049,7 +1128,7 @@ export function CalendarWorkspace() {
                   </div>
                 ))}
               </div>
-              <div className="grid min-h-0 flex-1 auto-rows-fr grid-cols-7 overflow-y-auto [scrollbar-gutter:stable]">
+              <div className="grid min-h-0 flex-1 auto-rows-[minmax(114px,1fr)] grid-cols-7 overflow-y-auto [scrollbar-gutter:stable]">
                 {monthCells.map((dayTimestamp, idx) => {
                   const dayEvents =
                     dayTimestamp !== null
@@ -1084,7 +1163,8 @@ export function CalendarWorkspace() {
                         }
                       }}
                       className={cn(
-                        "flex min-h-24 flex-col border-r border-b border-border/60 p-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                        "flex min-h-0 min-w-0 flex-col border-r border-b border-border/60 p-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                        docked && "items-center px-0.5",
                         dayTimestamp !== null ? "cursor-pointer hover:bg-muted/25" : "bg-muted/15",
                       )}
                     >
@@ -1092,7 +1172,7 @@ export function CalendarWorkspace() {
                         <>
                           <time
                             className={cn(
-                              "xtwork-tabular inline-flex size-6 items-center justify-center rounded-full text-xs",
+                              "xtwork-tabular inline-flex size-6 shrink-0 items-center justify-center rounded-full text-xs",
                               dayTimestamp === today
                                 ? "bg-primary font-semibold text-primary-foreground"
                                 : "text-foreground",
@@ -1100,31 +1180,28 @@ export function CalendarWorkspace() {
                           >
                             {new Date(dayTimestamp).getDate()}
                           </time>
-                          <div className="mt-1 space-y-1 overflow-y-auto">
-                            {dayEvents.map((ev) => {
-                              const color = calendarGroupColor(ev.group);
-                              return (
-                                <button
-                                  key={ev.id}
-                                  type="button"
-                                  data-calendar-event={ev.id}
-                                  onClick={(click) => {
-                                    click.stopPropagation();
-                                    setSelectedId(ev.id);
-                                  }}
-                                  className={cn(
-                                    "flex w-full items-center gap-1 rounded px-1.5 py-0.5 text-left text-[11px] font-medium transition-opacity hover:opacity-90",
-                                    color
-                                      ? "text-white"
-                                      : "bg-primary/90 text-primary-foreground",
-                                  )}
-                                  style={color ? { backgroundColor: color } : undefined}
-                                >
-                                  <CalendarDaysIcon className="size-3 shrink-0" />
-                                  <span className="truncate">{ev.title}</span>
-                                </button>
-                              );
-                            })}
+                          <div className="mt-1 w-full space-y-1 overflow-y-auto">
+                            {dayEvents.map((ev) => (
+                              <button
+                                key={ev.id}
+                                type="button"
+                                data-calendar-event={ev.id}
+                                title={ev.title}
+                                onClick={(click) => {
+                                  click.stopPropagation();
+                                  setSelectedId(ev.id);
+                                }}
+                                className={cn(
+                                  "flex w-full items-center gap-1 px-1.5 py-0.5 text-[11px]",
+                                  docked && "px-0.5",
+                                  eventClass,
+                                )}
+                                style={eventStyle(ev, todoById.has(ev.id))}
+                              >
+                                {!docked && <CalendarDaysIcon className="size-3 shrink-0" />}
+                                {eventTitle(ev)}
+                              </button>
+                            ))}
                           </div>
                         </>
                       ) : null}
@@ -1135,38 +1212,40 @@ export function CalendarWorkspace() {
             </div>
           ) : (
             <div data-testid="calendar-week-grid" className="flex h-full min-h-0 flex-col">
-              <div className="flex shrink-0 overflow-y-auto border-b border-border [scrollbar-gutter:stable]">
-                <div className="w-14 shrink-0 border-r border-border" />
-                <div className="grid min-w-0 flex-1 grid-cols-7">
-                  {weekDays.map((day) => (
-                    <div
-                      key={day}
-                      className={cn(
-                        "border-r border-border/60 px-2 py-2 text-center text-xs font-medium last:border-r-0",
-                        day === today && "bg-primary/8 text-primary",
-                      )}
-                    >
-                      <span className="block">
-                        {new Intl.DateTimeFormat("zh-CN", { weekday: "short" }).format(day)}
-                      </span>
-                      <span
+              {mode === "week" && (
+                <div className="flex shrink-0 overflow-y-auto border-b border-border [scrollbar-gutter:stable]">
+                  <div className="w-14 shrink-0 border-r border-border @max-[520px]/calendar-workspace:w-11" />
+                  <div className="grid min-w-0 flex-1 grid-cols-7">
+                    {weekDays.map((day) => (
+                      <div
+                        key={day}
                         className={cn(
-                          "xtwork-tabular mt-0.5 inline-flex size-6 items-center justify-center rounded-full",
-                          day === today && "bg-primary text-primary-foreground",
+                          "border-r border-border/60 py-2 text-center text-xs font-medium last:border-r-0",
+                          day === today && "bg-primary/8 text-primary",
                         )}
                       >
-                        {new Date(day).getDate()}
-                      </span>
-                    </div>
-                  ))}
+                        <span className="block">
+                          {new Intl.DateTimeFormat("zh-CN", { weekday: "short" }).format(day)}
+                        </span>
+                        <span
+                          className={cn(
+                            "xtwork-tabular mt-0.5 inline-flex size-6 items-center justify-center rounded-full",
+                            day === today && "bg-primary text-primary-foreground",
+                          )}
+                        >
+                          {new Date(day).getDate()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
 
-              <div className="flex shrink-0 overflow-y-auto border-b border-border [scrollbar-gutter:stable]">
-                <div className="flex w-14 shrink-0 items-center justify-end border-r border-border px-2 py-1.5 text-[11px] text-muted-foreground">
+              <div className="flex max-h-[30%] shrink-0 overflow-y-auto border-b border-border [scrollbar-gutter:stable]">
+                <div className="flex w-14 shrink-0 items-center justify-end border-r border-border px-2 py-1.5 text-[11px] text-muted-foreground @max-[520px]/calendar-workspace:w-11">
                   全天
                 </div>
-                <div className="grid min-w-0 flex-1 grid-cols-7">
+                <div className={cn("grid min-w-0 flex-1", mode === "day" ? "grid-cols-1" : "grid-cols-7")}>
                   {weekDays.map((day) => {
                     const allDayEvents = displayEvents.filter(
                       (ev) => ev.allDay && eventOccursOnDay(ev, day),
@@ -1174,26 +1253,25 @@ export function CalendarWorkspace() {
                     return (
                       <div
                         key={day}
-                        className="min-h-9 border-r border-border/60 p-1 last:border-r-0"
+                        className="min-h-9 space-y-1 border-r border-border/60 p-1 last:border-r-0"
                       >
-                        {allDayEvents.map((ev) => {
-                          const color = calendarGroupColor(ev.group);
-                          return (
-                            <button
-                              key={ev.id}
-                              type="button"
-                              data-calendar-event={ev.id}
-                              onClick={() => setSelectedId(ev.id)}
-                              className={cn(
-                                "mb-1 flex w-full items-center gap-1 rounded px-1.5 py-0.5 text-left text-[11px] font-medium",
-                                color ? "text-white" : "bg-primary/90 text-primary-foreground",
-                              )}
-                              style={color ? { backgroundColor: color } : undefined}
-                            >
-                              <span className="truncate">{ev.title}</span>
-                            </button>
-                          );
-                        })}
+                        {allDayEvents.map((ev) => (
+                          <button
+                            key={ev.id}
+                            type="button"
+                            data-calendar-event={ev.id}
+                            title={ev.title}
+                            onClick={() => setSelectedId(ev.id)}
+                            className={cn(
+                              "flex min-h-[26px] w-full items-center",
+                              mode === "day" ? "px-2 text-xs" : "px-0.5 text-[11px]",
+                              eventClass,
+                            )}
+                            style={eventStyle(ev, todoById.has(ev.id))}
+                          >
+                            {eventTitle(ev)}
+                          </button>
+                        ))}
                       </div>
                     );
                   })}
@@ -1202,7 +1280,7 @@ export function CalendarWorkspace() {
 
               <div ref={weekScrollRef} className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
                 <div className="flex min-w-0" style={{ height: `${HOUR_HEIGHT * 24}px` }}>
-                  <div className="relative w-14 shrink-0 border-r border-border">
+                  <div className="relative w-14 shrink-0 border-r border-border @max-[520px]/calendar-workspace:w-11">
                     {hours.map((hour) => (
                       <div
                         key={hour}
@@ -1215,7 +1293,7 @@ export function CalendarWorkspace() {
                       </div>
                     ))}
                   </div>
-                  <div className="grid min-w-0 flex-1 grid-cols-7">
+                  <div className={cn("grid min-w-0 flex-1", mode === "day" ? "grid-cols-1" : "grid-cols-7")}>
                     {weekDays.map((day) => {
                       const dayEnd = nextDayStart(day);
                       const segments = buildDayTimedSegments(displayEvents, day);
@@ -1272,13 +1350,15 @@ export function CalendarWorkspace() {
                                 HOUR_HEIGHT,
                             );
                             const laneWidth = 100 / seg.laneCount;
-                            const color = calendarGroupColor(seg.event.group);
+                            const startLabel = formatTime(seg.startAt);
+                            const endLabel = formatTime(seg.endAt);
                             const isReadOnly = seg.event.nativeOrigin?.canWrite === false;
                             const isDraggingThis = eventDragPreview?.id === seg.event.id;
                             return (
                               <div
                                 key={seg.event.id}
                                 data-calendar-event={seg.event.id}
+                                title={`${seg.event.title} · ${startLabel}–${endLabel}`}
                                 role="button"
                                 tabIndex={0}
                                 onClick={(click) => {
@@ -1294,13 +1374,13 @@ export function CalendarWorkspace() {
                                 }}
                                 onPointerDown={(pe) => startEventDrag(pe, seg.event, "move", day)}
                                 className={cn(
-                                  "group absolute flex flex-col rounded-md border-l-2 px-1.5 py-0.5 text-left text-[11px] shadow-sm transition-shadow hover:shadow-md",
+                                  "group absolute flex flex-col py-0.5 leading-4",
+                                  mode === "day" ? "px-2 text-xs" : "px-0.5 text-[11px]",
                                   isDraggingThis
                                     ? "z-30 overflow-visible shadow-xl ring-2 ring-primary/70 opacity-95"
                                     : "z-10 overflow-hidden",
-                                  color
-                                    ? "border-white/50 text-white"
-                                    : "border-primary-foreground/50 bg-primary/90 text-primary-foreground",
+                                  eventClass,
+                                  height < 44 ? "justify-center" : "pt-1.5",
                                   selectedId === seg.event.id && !isDraggingThis && "ring-2 ring-ring",
                                   !isReadOnly && (isDraggingThis ? "cursor-grabbing" : "cursor-grab"),
                                 )}
@@ -1309,7 +1389,7 @@ export function CalendarWorkspace() {
                                   height: `${height}px`,
                                   left: `calc(${seg.lane * laneWidth}% + 2px)`,
                                   width: `calc(${laneWidth}% - 4px)`,
-                                  ...(color ? { backgroundColor: color } : {}),
+                                  ...eventStyle(seg.event, todoById.has(seg.event.id)),
                                 }}
                               >
                                 {isDraggingThis && eventDragPreview ? (
@@ -1324,15 +1404,26 @@ export function CalendarWorkspace() {
                                     {formatTime(eventDragPreview.endAt)}
                                   </span>
                                 ) : null}
-                                <span className="flex items-center gap-1 truncate font-medium">
-                                  {isReadOnly ? <LockIcon className="size-2.5 shrink-0" /> : null}
-                                  <span className="truncate">{seg.event.title}</span>
-                                </span>
-                                {height >= 32 ? (
-                                  <span className="xtwork-tabular truncate text-[10px] opacity-80">
-                                    {formatTime(seg.startAt)}-{formatTime(seg.endAt)}
+                                <span
+                                  className={cn(
+                                    "flex min-w-0 items-center gap-1.5",
+                                    height >= 34 && "@max-[104px]/event:flex-col @max-[104px]/event:items-start @max-[104px]/event:gap-0",
+                                  )}
+                                >
+                                  <span className="flex min-w-0 max-w-full items-center gap-1 font-semibold">
+                                    {isReadOnly ? <LockIcon className="size-2.5 shrink-0" /> : null}
+                                    {eventTitle(seg.event)}
                                   </span>
-                                ) : null}
+                                  <span
+                                    className={cn(
+                                      "xtwork-tabular shrink-0 text-[11px] leading-3.5 font-normal opacity-90",
+                                      height < 34 ? "@max-[104px]/event:hidden" : "@max-[30px]/event:hidden",
+                                    )}
+                                  >
+                                    {startLabel}
+                                    <span className="@max-[172px]/event:hidden">–{endLabel}</span>
+                                  </span>
+                                </span>
                                 {!isReadOnly ? (
                                   <div
                                     data-calendar-resize={seg.event.id}
@@ -1364,11 +1455,11 @@ export function CalendarWorkspace() {
 
                           {day === today ? (
                             <div
-                              className="pointer-events-none absolute right-0 left-0 z-30 flex -translate-y-1/2 items-center"
+                              className="pointer-events-none absolute right-0 -left-1 z-[5] flex -translate-y-1/2 items-center"
                               style={{ top: `${(currentMinute / 60) * HOUR_HEIGHT}px` }}
                             >
                               <span className="size-2 shrink-0 rounded-full bg-red-500" />
-                              <span className="h-px flex-1 bg-red-500" />
+                              <span className="h-px flex-1 bg-red-500/80" />
                             </div>
                           ) : null}
                         </div>
@@ -1381,6 +1472,9 @@ export function CalendarWorkspace() {
           )}
         </div>
 
+        {selectedTodo && (
+          <TodoScheduleDialog key={selectedTodo.id} todo={selectedTodo} onClose={() => setSelectedId(null)} />
+        )}
         {selectedEvent ? (
           <CalendarEventInspector
             key={selectedEvent.id}
@@ -1756,7 +1850,7 @@ function CalendarEventInspector({
       if (createOpen) return;
       if (
         document.querySelector(
-          '[data-slot="dialog-popup"]:is([data-open],[data-ending-style]), [data-slot="popover-popup"]:is([data-open],[data-ending-style]), [data-slot="alert-dialog-popup"]:is([data-open],[data-ending-style])',
+          '[data-slot="dialog-popup"][data-open], [data-slot="popover-popup"][data-open], [data-slot="alert-dialog-popup"][data-open]',
         )
       ) {
         return;

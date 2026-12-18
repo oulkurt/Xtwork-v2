@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { resolveStorage } from "../../lib/storage";
 import type { PluginSnapshot } from "./pluginClient";
-import { partitionSidebarPlugins, type SidebarPluginEntry } from "./pluginSidebarModel";
+import { BUILTIN_PLUGIN_TITLES, sidebarPlugins, type SidebarPluginEntry } from "./pluginSidebarModel";
 
 export interface PluginPanelRef {
   readonly pluginId: string;
@@ -45,6 +45,10 @@ export function defaultDockTargetEntry(
 }
 
 interface PluginDockStoreState {
+  toolbarOrder: ReadonlyArray<string>;
+  hiddenPlugins: ReadonlyArray<string>;
+  setPluginHidden: (id: string, hidden: boolean) => void;
+  movePlugin: (id: string, targetId: string, after: boolean) => void;
   catalog: ReadonlyArray<SidebarPluginEntry>;
   dockHostAvailable: boolean;
   dockOpen: boolean;
@@ -53,6 +57,7 @@ interface PluginDockStoreState {
   warmDockKeys: ReadonlyArray<string>;
   modalPanel: PluginPanelRef | null;
   dockActivationTick: number;
+  calendarFocusDay: number | null;
   setDockHostAvailable: (available: boolean) => void;
   syncCatalog: (plugins: ReadonlyArray<PluginSnapshot>) => void;
   openInDock: (panel: PluginPanelRef) => void;
@@ -116,6 +121,26 @@ export const usePluginDockStore = create<PluginDockStoreState>()(
   persist(
     (set, get) => ({
       catalog: [],
+      toolbarOrder: Object.keys(BUILTIN_PLUGIN_TITLES),
+      hiddenPlugins: [],
+      setPluginHidden: (id, hidden) =>
+        set((state) => ({
+          hiddenPlugins: hidden
+            ? appendUniqueKey(state.hiddenPlugins, id)
+            : state.hiddenPlugins.filter((key) => key !== id),
+        })),
+      movePlugin: (id, targetId, after) =>
+        set((state) => {
+          if (!state.toolbarOrder.includes(id)) return state;
+          const toolbarOrder = state.toolbarOrder.filter((key) => key !== id);
+          const targetIndex = toolbarOrder.indexOf(targetId);
+          if (targetIndex < 0) return state;
+          toolbarOrder.splice(targetIndex + Number(after), 0, id);
+          return {
+            toolbarOrder,
+            hiddenPlugins: state.hiddenPlugins.filter((key) => key !== id),
+          };
+        }),
       dockHostAvailable: false,
       dockOpen: false,
       dockTabs: [],
@@ -123,11 +148,17 @@ export const usePluginDockStore = create<PluginDockStoreState>()(
       warmDockKeys: [],
       modalPanel: null,
       dockActivationTick: 0,
+      calendarFocusDay: null,
       setDockHostAvailable: (available) =>
         set((state) => (state.dockHostAvailable === available ? state : { dockHostAvailable: available })),
       syncCatalog: (plugins) =>
         set((state) => {
-          const catalog = partitionSidebarPlugins(plugins).all;
+          const catalog = sidebarPlugins(plugins);
+          const toolbarOrder = Array.from(new Set([
+            ...state.toolbarOrder,
+            ...catalog.map((entry) => entry.pluginId),
+          ]));
+          catalog.sort((a, b) => toolbarOrder.indexOf(a.pluginId) - toolbarOrder.indexOf(b.pluginId));
           const byKey = new Map<string, SidebarPluginEntry>();
           const byPlugin = new Map<string, SidebarPluginEntry>();
           for (const entry of catalog) {
@@ -172,6 +203,7 @@ export const usePluginDockStore = create<PluginDockStoreState>()(
           const modalPanel = state.modalPanel ? resolvePanel(state.modalPanel) : null;
           return {
             catalog,
+            toolbarOrder,
             dockTabs,
             activeDockKey,
             dockOpen,
@@ -289,6 +321,8 @@ export const usePluginDockStore = create<PluginDockStoreState>()(
         resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
       ),
       partialize: (state) => ({
+        toolbarOrder: state.toolbarOrder,
+        hiddenPlugins: state.hiddenPlugins,
         dockOpen: state.dockOpen,
         dockTabs: state.dockTabs,
         activeDockKey: state.activeDockKey,
@@ -298,6 +332,8 @@ export const usePluginDockStore = create<PluginDockStoreState>()(
           typeof persisted === "object" && persisted !== null
             ? (persisted as Record<string, unknown>)
             : {};
+        const ids = (value: unknown): string[] =>
+          Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
         const dockTabs = Array.isArray(record.dockTabs)
           ? record.dockTabs
               .map(sanitizePersistedTab)
@@ -313,6 +349,8 @@ export const usePluginDockStore = create<PluginDockStoreState>()(
         const dockOpen = record.dockOpen === true && activeDockKey !== null;
         return {
           ...current,
+          toolbarOrder: Array.from(new Set([...ids(record.toolbarOrder), ...current.toolbarOrder])),
+          hiddenPlugins: ids(record.hiddenPlugins),
           dockTabs,
           activeDockKey,
           dockOpen,

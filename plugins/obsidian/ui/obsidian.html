@@ -99,7 +99,7 @@
   <section class="vault-bar" aria-label="笔记库连接状态">
     <div class="vault-info">
       <div id="vault-state" class="vault-state">未连接笔记库</div>
-      <div id="vault-path" class="vault-path">请选择本地 Obsidian 笔记库文件夹</div>
+      <div id="vault-path" class="vault-path">请选择本地笔记库文件夹</div>
     </div>
     <button id="connect-btn" class="primary" type="button">连接笔记库</button>
   </section>
@@ -116,7 +116,7 @@
   <p id="status" role="status">正在检查笔记库状态…</p>
 
   <div id="empty-vault" class="empty-box" hidden>
-    尚未连接 Obsidian 笔记库。点击上方“连接笔记库”授权一个本地文件夹后，即可在面板和对话中检索笔记。
+    尚未连接笔记库。点击上方“连接笔记库”授权一个本地文件夹后，即可在面板和对话中检索笔记。
   </div>
 
   <div id="workspace" class="workspace" hidden>
@@ -512,7 +512,7 @@
     selectedPath = "";
     entries = [];
     vaultState.textContent = "未连接笔记库";
-    vaultPath.textContent = "请选择本地 Obsidian 笔记库文件夹";
+    vaultPath.textContent = "请选择本地笔记库文件夹";
     connectBtn.textContent = "连接笔记库";
     noticeProminent.hidden = false;
     privacyFoot.hidden = true;
@@ -521,7 +521,7 @@
     emptyList.hidden = true;
     preview.hidden = true;
     emptyVault.hidden = false;
-    setStatus("等待授权本地 Obsidian 笔记库");
+    setStatus("等待授权本地笔记库");
   }
 
   async function loadVault() {

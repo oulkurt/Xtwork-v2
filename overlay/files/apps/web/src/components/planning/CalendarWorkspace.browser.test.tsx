@@ -2,6 +2,8 @@ import "~/index.css";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
+import { dispatchPluginViewsNotify } from "../plugins/pluginClient";
+import { usePluginDockStore } from "../plugins/pluginDockStore";
 import { ToastProvider } from "../ui/toast";
 import { CalendarWorkspace } from "./CalendarWorkspace";
 import { PlanningReminderRail } from "./PlanningReminderRail";
@@ -150,7 +152,21 @@ describe("CalendarWorkspace & PlanningReminderRail", () => {
     await screen.getByRole("button", { name: "取消", exact: true }).click();
   });
 
-  it("supports Portal popovers with armed delete, optimistic event delete with Undo, optimistic drag with Esc cancel, and native sync error handling", async () => {
+  it("keeps todo completion separate from event editing, drag, deletion, and native sync", async ({ onTestFinished }) => {
+    const { catalog } = usePluginDockStore.getState();
+    onTestFinished(() => {
+      usePluginDockStore.setState({ catalog });
+    });
+    usePluginDockStore.setState({
+      catalog: [{
+        pluginId: "todo",
+        viewId: "todo",
+        title: "待办",
+        shortTitle: "待办",
+        iconKey: "list-todo",
+        defaultSurface: "right-panel",
+      }],
+    });
     const baseDay = new Date();
     baseDay.setHours(10, 0, 0, 0);
     const startAt = baseDay.getTime();
@@ -173,6 +189,19 @@ describe("CalendarWorkspace & PlanningReminderRail", () => {
     const groups: Array<Record<string, unknown>> = [
       { id: "grp-1", scope: "calendar", name: "工作", color: "#2563eb", sortOrder: 0, createdAt: 1, updatedAt: 1 },
     ];
+    const timestamp = baseDay.toISOString();
+    const task = { id: "task-1", title: "提交周报", archived: false, createdAt: timestamp };
+    const dueEntry = {
+      id: "due:task-1",
+      taskId: task.id,
+      date: baseDay.toLocaleDateString("sv-SE"),
+      startTime: "",
+      duration: 30,
+      derived: true,
+      status: "open",
+      updatedAt: timestamp,
+    };
+    const completions: unknown[] = [];
     let patchCount = 0;
     let releasePatch!: () => void;
     const patchGate = new Promise<void>((resolve) => {
@@ -191,6 +220,18 @@ describe("CalendarWorkspace & PlanningReminderRail", () => {
             headers: { "content-type": "application/json" },
           });
 
+        if (url === "/api/xtwork/plugins/todo/view-call" && method === "POST") {
+          const body = JSON.parse(String(init?.body));
+          if (body.method === "plannerSnapshot") {
+            return jsonResp({ items: [task], entries: [], dueEntries: [dueEntry] });
+          }
+          if (body.method === "complete") {
+            completions.push(body.input);
+            dueEntry.status = "done";
+            dispatchPluginViewsNotify("todo");
+            return jsonResp({});
+          }
+        }
         if (url.startsWith("/api/xtwork/calendar/events") && method === "GET") {
           return jsonResp({ events });
         }
@@ -262,6 +303,13 @@ describe("CalendarWorkspace & PlanningReminderRail", () => {
     );
 
     await expect.element(screen.getByTestId("calendar-week-grid")).toBeVisible();
+
+    await expect.element(screen.getByText("拖拽调试日程").first()).toBeVisible();
+    await screen.getByRole("button", { name: "截止 · 提交周报" }).click();
+    await page.getByRole("button", { name: "标记完成" }).click();
+    await expect.element(screen.getByRole("button", { name: "已完成 · 提交周报" })).toBeVisible();
+    expect(completions).toEqual([{ id: task.id, done: true }]);
+    expect(patchCount).toBe(0);
 
     await screen.getByTestId("calendar-group-tag-trigger").click();
     await expect.element(page.getByTestId("calendar-group-tag-popover")).toBeVisible();

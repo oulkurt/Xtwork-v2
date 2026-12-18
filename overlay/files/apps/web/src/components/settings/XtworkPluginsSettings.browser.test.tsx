@@ -46,7 +46,7 @@ function basePlugins(): PluginSnapshot[] {
     },
     {
       pluginId: "obsidian",
-      name: "Obsidian 笔记",
+      name: "笔记",
       version: "1.0.0",
       description: "读写本地笔记库",
       kind: "functional",
@@ -58,7 +58,7 @@ function basePlugins(): PluginSnapshot[] {
       pendingCapabilities: ["fs.folder", "context"],
       tools: [],
       view: true,
-      views: [{ id: "obsidian", title: "Obsidian 笔记", placement: "panel", entry: "ui/obsidian.html" }],
+      views: [{ id: "obsidian", title: "笔记", placement: "panel", entry: "ui/obsidian.html" }],
     },
     {
       pluginId: "theme-one",
@@ -197,8 +197,7 @@ it("manages functional, fs.folder, appearance plugins, and audit logs while hidi
     await using screen = await render(<XtworkPluginsSettings />);
 
     await expect.element(screen.getByText("待办").first()).toBeVisible();
-    await expect.element(screen.getByText("边栏顶部").first()).toBeVisible();
-    await expect.element(screen.getByText("边栏底部").first()).toBeVisible();
+    await expect.element(screen.getByText("在工具栏显示").first()).toBeVisible();
     await expect.element(screen.getByText("在对话中检索与引用上下文 (@)").first()).toBeVisible();
     await expect.element(screen.getByText("云端模型出站隐私说明")).toBeVisible();
     await expect.element(screen.getByText("todo__create")).toBeVisible();
@@ -216,7 +215,7 @@ it("manages functional, fs.folder, appearance plugins, and audit logs while hidi
     });
     await expect.element(screen.getByText("/Users/test/ObsidianVault")).toBeVisible();
 
-    await screen.getByRole("switch", { name: "启用 Obsidian 笔记" }).click();
+    await screen.getByRole("switch", { name: "启用 笔记" }).click();
     await expect.element(screen.getByText("确认授予插件权限")).toBeVisible();
     await screen.getByRole("button", { name: "确认并授予" }).click();
     await vi.waitFor(() => {

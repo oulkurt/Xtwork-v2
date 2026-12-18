@@ -1,10 +1,10 @@
 {
   "id": "obsidian",
-  "name": "Obsidian 笔记",
+  "name": "笔记",
   "version": "1.0.0",
   "api": 2,
   "kind": "functional",
-  "description": "检索、阅读和确认写入本地 Obsidian 笔记库。",
+  "description": "检索、阅读和确认写入本地笔记库。",
   "icon": "book-open",
   "worker": "worker.js",
   "capabilities": [
@@ -112,8 +112,8 @@
     "views": [
       {
         "id": "obsidian",
-        "title": "Obsidian 笔记",
-        "placement": "sidebar-bottom",
+        "title": "笔记",
+        "placement": "sidebar",
         "entry": "ui/obsidian.html"
       }
     ]

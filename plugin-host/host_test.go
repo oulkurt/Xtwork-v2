@@ -699,9 +699,17 @@ func TestTodoPlannerScheduleEntriesRoutinesAndArchive(t *testing.T) {
 		ID   string `json:"id"`
 		Kind string `json:"kind"`
 	}
-	call("tools.invoke", `{"name":"todo__create","input":{"title":"Morning run","kind":"routine","group":"Health","duration":45},"context":{"threadId":"t-plan"}}`, &task)
+	call("tools.invoke", `{"name":"todo__create","input":{"title":"Morning run","kind":"routine","group":"Health","duration":45,"due":"2030-06-10"},"context":{"threadId":"t-plan"}}`, &task)
 	if task.ID == "" || task.Kind != "routine" {
 		t.Fatalf("unexpected routine created: %+v", task)
+	}
+
+	var due struct {
+		DueEntries []struct{ TaskID string } `json:"dueEntries"`
+	}
+	call("views.call", `{"pluginId":"todo","method":"plannerSnapshot","input":{}}`, &due)
+	if len(due.DueEntries) != 1 || due.DueEntries[0].TaskID != task.ID {
+		t.Fatalf("missing unplanned due date: %+v", due)
 	}
 
 	var entry struct {
@@ -715,6 +723,11 @@ func TestTodoPlannerScheduleEntriesRoutinesAndArchive(t *testing.T) {
 	call("tools.invoke", fmt.Sprintf(`{"name":"todo__plan","input":{"taskId":%q,"date":"2030-06-10","startTime":"07:30","duration":45},"context":{"threadId":"t-plan"}}`, task.ID), &entry)
 	if entry.ID == "" || entry.TaskID != task.ID || entry.Date != "2030-06-10" || entry.StartTime != "07:30" || entry.Duration != 45 || entry.Status != "open" {
 		t.Fatalf("unexpected planned entry: %+v", entry)
+	}
+
+	call("views.call", `{"pluginId":"todo","method":"plannerSnapshot","input":{}}`, &due)
+	if len(due.DueEntries) != 0 {
+		t.Fatalf("planned task also appears as a deadline: %+v", due)
 	}
 
 	var copied struct {

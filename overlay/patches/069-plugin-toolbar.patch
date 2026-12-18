@@ -1,0 +1,48 @@
+diff --git a/apps/web/src/components/CommandPalette.tsx b/apps/web/src/components/CommandPalette.tsx
+--- a/apps/web/src/components/CommandPalette.tsx
++++ b/apps/web/src/components/CommandPalette.tsx
+@@ -1,2 +1,5 @@
++import { PluginIcon } from "./plugins/PluginSidebarSlots";
++import { openPluginPanel } from "./plugins/pluginClient";
++import { usePluginDockStore } from "./plugins/pluginDockStore";
+ import { dispatchMenuAction } from "../shortcuts/dispatcher";
+ import { useDesktopDeveloperFeatures } from "../hooks/useDeveloperFeatures";
+@@ -498,4 +501,5 @@
+   const primaryEnvironmentId = usePrimaryEnvironmentId();
+   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
++  const pluginCatalog = usePluginDockStore((state) => state.catalog);
+   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
+     useHandleNewThread();
+@@ -1863,4 +1867,15 @@
+         });
+       },
++    });
++  }
++
++  for (const entry of pluginCatalog) {
++    actionItems.push({
++      kind: "action",
++      value: `plugin:${entry.pluginId}`,
++      title: `打开${entry.title}`,
++      searchTerms: ["插件", "工具", entry.shortTitle, entry.pluginId],
++      icon: <PluginIcon pluginId={entry.pluginId} iconKey={entry.iconKey} className={ITEM_ICON_CLASS} />,
++      run: async () => openPluginPanel(entry.pluginId, entry.viewId),
+     });
+   }
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -1024,5 +1024,5 @@
+       "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label",
+     props.isActive
+-      ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
++      ? "bg-sidebar-foreground/[0.075] text-sidebar-foreground dark:bg-sidebar-foreground/10 light:ring-1 light:ring-inset light:ring-sidebar-border/70"
+       : isSelected || props.sweepAction !== null
+         ? "bg-sidebar-row-selected text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
+@@ -1906,5 +1906,5 @@
+                 "group/sidebar-row group/v2-row flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1 text-left text-sm outline-none",
+                 props.isHighlighted || props.isRouteActive
+-                  ? "bg-sidebar-row-active text-sidebar-foreground"
++                  ? "bg-sidebar-foreground/[0.075] text-sidebar-foreground dark:bg-sidebar-foreground/10"
+                   : "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+                 isFileDragOver && "ring-1 ring-inset ring-primary/70",

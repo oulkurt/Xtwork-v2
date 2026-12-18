@@ -42,8 +42,8 @@ import {
 import {
   defaultSurfaceLabel,
   primaryInteractiveViewForPlugin,
-  sidebarPlacementLabel,
 } from "../plugins/pluginSidebarModel";
+import { usePluginDockStore } from "../plugins/pluginDockStore";
 import "../xtwork/xtworkMotion.css";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import {
@@ -105,11 +105,6 @@ function hasPanelView(plugin: PluginSnapshot): boolean {
 
 function panelViewId(plugin: PluginSnapshot): string {
   return primaryInteractiveViewForPlugin(plugin)?.id ?? plugin.pluginId;
-}
-
-function pluginPlacementBadgeLabel(plugin: PluginSnapshot): string | null {
-  const view = primaryInteractiveViewForPlugin(plugin);
-  return view ? sidebarPlacementLabel(view.placement) : null;
 }
 
 function pluginDefaultSurfaceBadgeLabel(plugin: PluginSnapshot): string | null {
@@ -512,6 +507,8 @@ export function XtworkPluginsSettings() {
     await handleToggleFunctional(plugin, true, true);
   };
 
+  const hiddenPlugins = usePluginDockStore((state) => state.hiddenPlugins);
+  const setPluginHidden = usePluginDockStore((state) => state.setPluginHidden);
   const functionalPlugins = plugins.filter((plugin) => plugin.kind === "functional");
   const appearancePlugins = plugins.filter((plugin) => plugin.kind === "appearance");
   const localPlugins = plugins.filter((plugin) => plugin.source === "local");
@@ -559,7 +556,6 @@ export function XtworkPluginsSettings() {
             const pluginError = pluginErrors[plugin.pluginId];
             const errorMessage = pluginError?.message ?? plugin.error ?? null;
             const usesFolder = plugin.capabilities.includes("fs.folder");
-            const placementLabel = pluginPlacementBadgeLabel(plugin);
             const surfaceLabel = pluginDefaultSurfaceBadgeLabel(plugin);
             const busy = busyPluginId === plugin.pluginId;
             return (
@@ -569,11 +565,6 @@ export function XtworkPluginsSettings() {
                   <span className="flex flex-wrap items-center gap-2">
                     <span>{plugin.name}</span>
                     <span className="text-xs font-normal text-muted-foreground">v{plugin.version}</span>
-                    {placementLabel ? (
-                      <Badge variant="outline" size="sm">
-                        {placementLabel}
-                      </Badge>
-                    ) : null}
                     {surfaceLabel ? (
                       <Badge variant="outline" size="sm">
                         {surfaceLabel}
@@ -690,6 +681,16 @@ export function XtworkPluginsSettings() {
                 }
                 control={
                   <div className="flex items-center gap-2">
+                    {plugin.enabled && hasPanelView(plugin) ? (
+                      <label className="inline-flex items-center gap-1.5 text-xs">
+                        <Checkbox
+                          aria-label={`在工具栏显示 ${plugin.name}`}
+                          checked={!hiddenPlugins.includes(plugin.pluginId)}
+                          onCheckedChange={(checked) => setPluginHidden(plugin.pluginId, !checked)}
+                        />
+                        在工具栏显示
+                      </label>
+                    ) : null}
                     {plugin.enabled && hasPanelView(plugin) ? (
                       <Button
                         size="xs"

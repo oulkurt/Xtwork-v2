@@ -806,7 +806,7 @@ export function VaultView() {
         <div className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-6 text-center shadow-sm">
           <ShieldAlertIcon className="mx-auto size-8 text-destructive" />
           <div className="space-y-1">
-            <h2 className="text-base font-semibold">无法加载 Obsidian 笔记库</h2>
+            <h2 className="text-base font-semibold">无法加载笔记库</h2>
             <p className="text-xs leading-relaxed text-muted-foreground">{loadError}</p>
           </div>
           <Button type="button" size="sm" onClick={() => void refreshBootstrap()}>
@@ -826,9 +826,9 @@ export function VaultView() {
       >
         <div className="w-full max-w-md space-y-5 rounded-xl border border-border bg-card p-6 shadow-sm">
           <div className="space-y-1">
-            <h2 className="text-base font-semibold">连接 Obsidian 笔记库</h2>
+            <h2 className="text-base font-semibold">连接笔记库</h2>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              选择一个已有 Obsidian Vault，或启用小瞳 Work 自建本地笔记库。默认仅允许 Agent 读取，写入权限可随时开关。
+              选择已有的笔记文件夹，或用小瞳 Work 新建本地笔记库。默认仅允许 Agent 读取，写入权限可随时开关。
             </p>
           </div>
 
@@ -849,7 +849,7 @@ export function VaultView() {
                     </p>
                   </div>
                   <span className="ml-2 shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px]">
-                    {candidate.isPromaManaged ? "自建" : candidate.isObsidianVault ? "Obsidian" : "文件夹"}
+                    {candidate.isPromaManaged ? "自建" : "文件夹"}
                   </span>
                 </button>
               ))}

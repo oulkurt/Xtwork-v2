@@ -43,6 +43,7 @@
                 "properties": {
                   "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
                   "title": { "type": "string", "minLength": 1 },
+                  "shortTitle": { "type": "string", "minLength": 1, "maxLength": 8, "pattern": "\\S" },
                   "placement": { "enum": ["panel", "sidebar", "sidebar-top", "sidebar-bottom", "settings"] },
                   "defaultSurface": { "enum": ["modal", "right-panel"] },
                   "entry": { "type": "string", "pattern": "^ui/[^\\\\]+\\.html$", "not": { "pattern": "(^|/)\\.\\.?(/|$)" } }

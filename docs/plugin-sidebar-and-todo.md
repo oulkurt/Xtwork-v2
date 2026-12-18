@@ -1,31 +1,18 @@
-# 侧边栏插件双形态、右侧并排停靠与待办规划器设计
+# 侧栏工具栏、右侧并排与待办排期
 
-本文档记录小瞳 Work 插件系统 `api: 2` 的左侧边栏双位置槽位机制、全局跨对话右侧并排停靠宿主（Right Panel Docking）、新版待办时间块规划器（参考 `krl-gr/upcomputer` 的 Planner UI 改造），以及用户通过 AI 生成插件时的位置与停靠规范。
+## 1. 侧栏入口
 
-## 1. 左侧边栏双形态槽位（`sidebar-top` / `sidebar-bottom`）
+顶部工具栏以图标和短名称单行展示，内置工具默认按待办、日程、笔记排序。新启用的自制插件排在后面。拖动时插入线提示落点，右键可左移、右移或隐藏工具。用户也能从「更多」固定工具，或在「设置 → 插件」调整显隐。顺序和显隐随停靠偏好保存在本机。隐藏的工具还可以通过右侧栏「＋」和命令面板打开。
 
-清单 Schema 定义于 [plugin-manifest.schema.json](../plugin-host/protocol/v2/plugin-manifest.schema.json)，`contributes.views[].placement` 支持：
+[插件清单](../plugin-host/protocol/v2/plugin-manifest.schema.json) 的交互视图使用 `placement: "sidebar"`，兼容 `sidebar-top`、`sidebar-bottom` 和 `panel`。每个插件只取第一个交互视图，跳过 `settings`。`shortTitle` 可选，最多四个汉字或八个 ASCII 字符，悬停显示完整标题。
 
-| `placement` | 归属槽位 | 侧边栏渲染形态 | 兼容说明 |
-| --- | --- | --- | --- |
-| `sidebar-top` | 边栏顶部 | 全宽导航行（图标 + 标题），位于领航员与对话列表上方 | 推荐显式值 |
-| `sidebar` | 边栏顶部 | 同 `sidebar-top` | 历史别名 |
-| `sidebar-bottom` | 边栏底部 | 底部工具栏紧凑图标按钮 + 悬停标题提示，与设置、用量并排 | 推荐显式值 |
-| `panel` | 边栏底部 | 同 `sidebar-bottom` | 向后兼容默认值 |
-| `settings` | 非侧边栏 | 不进入侧边栏入口 | 设置类视图保留 |
-
-### 实现模块
-
-- **纯数据分区模型**：[pluginSidebarModel.ts](../overlay/files/apps/web/src/components/plugins/pluginSidebarModel.ts) 提供 `resolveSidebarPosition`、`primaryInteractiveViewForPlugin`、`partitionSidebarPlugins` 与 `sidebarPlacementLabel`。
-- **侧边栏双槽位组件**：[PluginSidebarSlots.tsx](../overlay/files/apps/web/src/components/plugins/PluginSidebarSlots.tsx) 导出 `PluginSidebarTopSlot`（通过 [052-plugin-sidebar-top-slot.patch](../overlay/patches/052-plugin-sidebar-top-slot.patch) 挂载于 `Sidebar.tsx` `fixedHeader` 顶部）和 `PluginSidebarBottomSlot`（兼容别名 `PluginSidebarSlots`，挂载于 `SidebarChrome.tsx` 底部工具栏）。
-- **单一弹窗宿主**：[PluginRuntimeSync.tsx](../overlay/files/apps/web/src/components/plugins/PluginRuntimeSync.tsx) 统一持有唯一的 `PluginModalHost`，确保从边栏顶部、边栏底部、`/settings/plugins`「打开面板」或对话回执打开视图时不会产生重复弹窗，且在设置页内同样可直接打开面板。
-- **插件设置展示**：[XtworkPluginsSettings.tsx](../overlay/files/apps/web/src/components/settings/XtworkPluginsSettings.tsx) 为带视图的插件显示「边栏顶部」或「边栏底部」标识徽章，并在声明 `defaultSurface: "right-panel"` 时展示「默认右侧并排」徽章。
+[工具栏](../overlay/files/apps/web/src/components/plugins/PluginSidebarSlots.tsx) 每格至少 48px，间距 4px。空间不足时末格显示「更多」。按方向键切换焦点，Home 和 End 跳到首尾。团队与领航员、对话同级，点击团队进入频道。设置、用量和更新提示位于底部。
 
 ## 2. 右侧并排停靠宿主与双向对话闭环
 
 为支持待办规划器及任意已启用的 `api: 2` 插件（含未来用户通过 AI 生成的插件）与对话并排协同，系统新增了一套最小侵入上游补丁的全局停靠层：
 
-- **清单扩展（`defaultSurface`）**：[plugin-manifest.schema.json](../plugin-host/protocol/v2/plugin-manifest.schema.json) 与 [manifest.go](../plugin-host/internal/plugins/manifest.go) 在 `contributes.views[]` 中新增可选字段 `defaultSurface: "modal" | "right-panel"`（默认为 `"modal"`）。`plugins/todo` 声明 `defaultSurface: "right-panel"`，点击左侧边栏顶部的「待办」时默认直接在对话右侧并排打开；其他已启用插件也可从右侧栏 `+` 菜单停靠或在弹窗标题栏点击「停靠到右侧栏」切换。
+- **清单扩展（`defaultSurface`）**：[plugin-manifest.schema.json](../plugin-host/protocol/v2/plugin-manifest.schema.json) 与 [manifest.go](../plugin-host/internal/plugins/manifest.go) 在 `contributes.views[]` 中新增可选字段 `defaultSurface: "modal" | "right-panel"`（默认为 `"modal"`）。`plugins/todo` 与 `plugins/calendar` 声明 `defaultSurface: "right-panel"`，点击左侧边栏顶部的「待办」时默认直接在对话右侧并排打开；其他已启用插件也可从右侧栏 `+` 菜单停靠或在弹窗标题栏点击「停靠到右侧栏」切换。
 - **全局跨对话常驻与 `iframe` 保活**：
   - 状态存储于 [pluginDockStore.ts](../overlay/files/apps/web/src/components/plugins/pluginDockStore.ts)（持久化至 `localStorage` 键 `xtwork:plugin-dock:v1`，记忆打开状态、已停靠标签列表与当前激活标签）。
   - 停靠宿主 [PluginDockHost.tsx](../overlay/files/apps/web/src/components/plugins/PluginDockHost.tsx) 通过 [054-plugin-right-panel-dock.patch](../overlay/patches/054-plugin-right-panel-dock.patch) 挂载在 `_chat.tsx` 的对话路由布局层，与 `ThreadRouteView` 并列；切换普通对话、新建草稿、暂切设置页或临时切换 Diff/浏览器面板时，已打开的插件 `iframe` 保持挂载不重载，滚动位置与草稿不丢失。
@@ -39,7 +26,7 @@
 
 ## 3. 新版待办规划器（`plugins/todo`）
 
-新版待办插件（[plugin.json](../plugins/todo/plugin.json)、[worker.js](../plugins/todo/worker.js)、[todo.html](../plugins/todo/ui/todo.html)）默认以 `placement: "sidebar-top"`、`defaultSurface: "right-panel"` 展示，核心能力与交互设计参考 `krl-gr/upcomputer` 的 Planner：
+新版待办插件（[plugin.json](../plugins/todo/plugin.json)、[worker.js](../plugins/todo/worker.js)、[todo.html](../plugins/todo/ui/todo.html)）默认以 `placement: "sidebar"`、`defaultSurface: "right-panel"` 展示，核心能力与交互设计参考 `krl-gr/upcomputer` 的 Planner：
 
 - **双实体模型**：
   - 任务/习惯条目（`item:<id>`）：支持 `kind: "task" | "routine"`、分组 `group`、截止日期与时间、预计时长 `duration`、优先级、独立归档状态 `archived` 与备注，完整兼容已有 `todo__create`、`todo__list`、`todo__update`、`todo__complete`、`todo__delete` 与 `onContext` 契约。
@@ -48,8 +35,8 @@
   - 宽屏（大弹窗或拉宽至 `>= 760px`）默认左右分栏（左侧待办/习惯列表可拖拽调宽，右侧周规划区可折叠）；并排停靠（`360px`–`540px`）自动进入紧凑上下布局，周排期区默认高度 `38%` 并在 `< 430px` 自动精简导航顶栏、`< 400px` 自动切为单日列，保证 `360px` 最小宽度下零横向溢出。
   - 任务行与上下文菜单均内置「引用到当前对话」入口，一键把待办作为结构化 `todo-item` 上下文插入左侧对话输入框。
   - **队列视图（Queue）**：1/2/3/7 天并排日列，点击列头标定目标日后可在列表行一键排入；支持从列表直接拖入日列或跨天拖拽。
-  - **时间轴视图（Calendar）**：24 小时网格、顶部不限时排期区、红线当前时刻指示、重叠时间块自动分列、双击空槽新建、拖拽落地 15 分钟吸附，以及卡片底边拖拽实时调整时长。
-  - **视觉与主题**：分组确定性配色（字母/首字徽标 + 现代色块左竖条或经典边框切换），完全消费宿主注入的浅色/深色 Design Tokens。
+  - 点击「日程」可在统一时间轴查看待办和日历事件。待办排期继续由待办插件保存并发送提醒。
+  - **视觉与主题**：待办队列提供分组浅色块和经典边框两种样式。日程的分时、全天与月视图使用同一套圆角色块，沿用分组色调，随深浅主题调整底色与文字。
 
 ## 4. 插件宿主生命周期并发约束（`plugin-host`）
 
@@ -61,4 +48,4 @@
 
 ## 5. AI 生成插件规范（`plugin-creator`）
 
-内置技能 [plugin-creator/SKILL.md](../runtime/pi/skills/plugin-creator/SKILL.md) 已接入 [system-prompt.md](../runtime/pi/system-prompt.md) 与 [xiaotong-coach/SKILL.md](../runtime/pi/skills/xiaotong-coach/SKILL.md)。用户让 AI 生成 `api: 2` 插件时，智能体会评估边栏落位（`sidebar-top` / `sidebar-bottom`）与默认打开形态（`defaultSurface: "right-panel" | "modal"`），输出对应清单模板、沙箱 `worker.js`、窄栏自适应的严格 CSP 单文件 `ui/*.html`，以及可选的 `insertContext` 对话引用桥接。
+内置技能 [plugin-creator/SKILL.md](../runtime/pi/skills/plugin-creator/SKILL.md) 已接入 [system-prompt.md](../runtime/pi/system-prompt.md) 与 [xiaotong-coach/SKILL.md](../runtime/pi/skills/xiaotong-coach/SKILL.md)。用户让 AI 生成 `api: 2` 插件时，智能体会选择工具短名称与默认打开形态（`defaultSurface: "right-panel" | "modal"`），输出对应清单模板、沙箱 `worker.js`、窄栏自适应的严格 CSP 单文件 `ui/*.html`，以及可选的 `insertContext` 对话引用桥接。

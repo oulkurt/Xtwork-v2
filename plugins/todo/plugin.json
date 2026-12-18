@@ -228,7 +228,7 @@
       {
         "id": "todo",
         "title": "待办",
-        "placement": "sidebar-top",
+        "placement": "sidebar",
         "defaultSurface": "right-panel",
         "entry": "ui/todo.html"
       }

@@ -5,15 +5,19 @@ import { PluginViewFrame } from "./PluginViewFrame";
 
 export function PluginSurfaceContent({
   panel,
+  docked = false,
+  active = true,
   pointerEventsDisabled = false,
   onEscape,
 }: {
   readonly panel: PluginPanelRef;
+  readonly docked?: boolean;
+  readonly active?: boolean;
   readonly pointerEventsDisabled?: boolean | undefined;
   readonly onEscape?: (() => void) | undefined;
 }) {
   if (panel.pluginId === "calendar") {
-    return <CalendarWorkspace />;
+    return <CalendarWorkspace docked={docked} active={active} />;
   }
   if (panel.pluginId === "obsidian") {
     return <VaultView />;
