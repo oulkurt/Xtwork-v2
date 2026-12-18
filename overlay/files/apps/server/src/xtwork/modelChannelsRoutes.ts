@@ -371,6 +371,7 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
       ...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
       ...(zhipuTeam ? { zhipuTeam } : {}),
       ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+      ...(typeof body.mixEnabled === "boolean" ? { mixEnabled: body.mixEnabled } : {}),
       ...(models ? { models } : {}),
       ...(typeof body.enterpriseUrl === "string" ? { enterpriseUrl: body.enterpriseUrl } : {}),
     };
@@ -396,6 +397,7 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
       ...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
       ...(zhipuTeam ? { zhipuTeam } : {}),
       ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+      ...(typeof body.mixEnabled === "boolean" ? { mixEnabled: body.mixEnabled } : {}),
       ...(models ? { models } : {}),
       ...(typeof body.enterpriseUrl === "string" ? { enterpriseUrl: body.enterpriseUrl } : {}),
     };

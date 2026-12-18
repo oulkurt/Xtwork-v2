@@ -29,8 +29,10 @@ import {
   COMPANY_CHANNEL_ID,
   COMPANY_DEFAULT_MODEL_ID,
   formatModelSlug,
+  MIX_MODEL_ID,
   parseZhipuTeamCredentials,
   resolveFallbackModel,
+  selectMixCandidates,
   type GatewayChannelConfig,
 } from "./gateway.ts";
 import {
@@ -142,6 +144,7 @@ export interface StoredChannelRecord {
   readonly provider: ProviderType;
   readonly baseUrl: string;
   readonly enabled: boolean;
+  readonly mixEnabled: boolean;
   readonly models: readonly StoredChannelModel[];
   readonly secretRef?: string;
   readonly enterpriseUrl?: string;
@@ -163,6 +166,7 @@ export interface RedactedChannel {
   readonly provider: ProviderType;
   readonly baseUrl: string;
   readonly enabled: boolean;
+  readonly mixEnabled: boolean;
   readonly models: readonly StoredChannelModel[];
   readonly hasCredentials: boolean;
   readonly isTeamChannel: boolean;
@@ -199,6 +203,7 @@ export interface CreateChannelInput {
   readonly apiKey?: string;
   readonly zhipuTeam?: ZhipuTeamCredentialInput;
   readonly enabled?: boolean;
+  readonly mixEnabled?: boolean;
   readonly models?: readonly StoredChannelModel[];
   readonly enterpriseUrl?: string;
 }
@@ -210,6 +215,7 @@ export interface UpdateChannelInput {
   readonly apiKey?: string;
   readonly zhipuTeam?: ZhipuTeamCredentialInput;
   readonly enabled?: boolean;
+  readonly mixEnabled?: boolean;
   readonly models?: readonly StoredChannelModel[];
   readonly enterpriseUrl?: string;
 }
@@ -510,6 +516,7 @@ function parsePersistedRecord(raw: unknown): StoredChannelRecord | null {
     provider: raw.provider,
     baseUrl: typeof raw.baseUrl === "string" ? stripUrlCredentialsForLoad(raw.baseUrl) : "",
     enabled: Boolean(raw.enabled),
+    mixEnabled: raw.mixEnabled === true,
     models: sanitizeModels(id, modelsRaw),
     ...(typeof raw.secretRef === "string" && raw.secretRef.trim()
       ? { secretRef: raw.secretRef.trim() }
@@ -710,6 +717,7 @@ export class ChannelManager {
       provider: ch.provider,
       baseUrl: ch.baseUrl,
       enabled: ch.enabled,
+      mixEnabled: ch.mixEnabled,
       models: ch.models.map((m) => ({
         id: m.id,
         name: m.name,
@@ -765,6 +773,7 @@ export class ChannelManager {
       provider: "company-team",
       baseUrl: this.companyAuth.getApiBase() ? `${this.companyAuth.getApiBase()}/v1` : COMPANY_TEAM_BASE_URL,
       enabled: existing ? existing.enabled : true,
+      mixEnabled: existing?.mixEnabled ?? false,
       models: mergedModels,
       secretRef: COMPANY_SECRET_REF,
       ...(memberName ? { accountLabel: memberName } : {}),
@@ -979,6 +988,12 @@ export class ChannelManager {
           enabledModelSlugs.push(formatModelSlug(ch.id, m.id));
         }
       }
+      if (
+        ch.mixEnabled === true &&
+        selectMixCandidates(ch.api, ch.models, ch.availableModelIds).length > 1
+      ) {
+        enabledModelSlugs.push(formatModelSlug(ch.id, MIX_MODEL_ID));
+      }
     }
 
     await this.onCatalogChanged?.({
@@ -1001,6 +1016,7 @@ export class ChannelManager {
         provider: ch.provider,
         baseUrl: ch.baseUrl,
         enabled: ch.enabled,
+        mixEnabled: ch.mixEnabled,
         models: ch.models.map((m) => ({ ...m })),
         hasCredentials: Boolean(this.credentialsPresence.get(ch.id)),
         isTeamChannel: isTeam,
@@ -1175,6 +1191,7 @@ export class ChannelManager {
         provider: input.provider,
         baseUrl,
         enabled: input.enabled ?? !isOAuth,
+        mixEnabled: input.mixEnabled === true,
         models,
         ...(secretRef ? { secretRef } : {}),
         ...(enterpriseUrl ? { enterpriseUrl } : {}),
@@ -1325,6 +1342,7 @@ export class ChannelManager {
         provider: isTeam ? current.provider : nextProvider,
         baseUrl: isTeam ? current.baseUrl : nextBaseUrl,
         enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled,
+        mixEnabled: patch.mixEnabled !== undefined ? patch.mixEnabled === true : current.mixEnabled,
         models: nextModels,
         ...(nextSecretRef ? { secretRef: nextSecretRef } : {}),
         ...(nextEnterpriseUrl ? { enterpriseUrl: nextEnterpriseUrl } : {}),
@@ -1561,6 +1579,7 @@ export class ChannelManager {
         provider: meta.provider,
         baseUrl: existing?.baseUrl ?? spec.defaultBaseUrl,
         enabled: true,
+        mixEnabled: existing?.mixEnabled ?? false,
         models,
         secretRef,
         ...(copilotCreds?.enterpriseUrl || meta.enterpriseUrl
@@ -1615,6 +1634,7 @@ export class ChannelManager {
         provider: target.provider,
         baseUrl: target.baseUrl,
         enabled: false,
+        mixEnabled: target.mixEnabled,
         models: target.models,
         ...(target.enterpriseUrl ? { enterpriseUrl: target.enterpriseUrl } : {}),
         createdAt: target.createdAt,

@@ -1,16 +1,16 @@
 /**
- * End-to-end integration test running REAL bundled Pi 1.5.2 (`@earendil-works/pi-coding-agent`)
+ * End-to-end integration test running REAL bundled Pi 1.10.0 (`@earendil-works/pi-coding-agent`)
  * in `--mode rpc` through `runtime/gateway.ts` against local HTTP upstream stubs.
  *
  * Proves:
- * 1. Zero-channel startup: Pi 1.5.2 starts cleanly without `--provider`/`--model` lock.
+ * 1. Zero-channel startup: Pi 1.10.0 starts cleanly without `--provider`/`--model` lock.
  * 2. Active-session live refresh (`/xtwork-reload-models` from patched T3 `mcpExtensionSource.ts`)
- *    covering ALL 4 ADR-012 §3.4 scenarios on a single long-lived Pi 1.5.2 process:
+ *    covering ALL 4 ADR-012 §3.4 scenarios on a single long-lived Pi 1.10.0 process:
  *      (a) Add new channel & switch live without `Model not found`
  *      (b) Edit metadata (`baseUrl` / `compat`) for the SAME `<channelId>/<modelId>` -> hits new upstream
  *      (c) Delete/disable active model -> clean rejection & fallback
  *      (d) Mutate channels mid-stream -> in-flight stream finishes on original snapshot, next turn uses updated catalog
- * 3. Proxy-Only OAuth narrow auth/transport proof for ALL 3 subscription channels with real Pi 1.5.2 turns:
+ * 3. Proxy-Only OAuth narrow auth/transport proof for ALL 3 subscription channels with real Pi 1.10.0 turns:
  *      - Codex (`openai-codex-responses` SSE + zstd + non-secret placeholder JWT)
  *      - GitHub Copilot (gateway routing without `toAuth` baseUrl override + `availableModelIds` allowlist)
  *      - xAI (`openai-responses` + server-side single-flight fenced refresh)
@@ -61,7 +61,7 @@ function locatePiCli(): string {
     if (existsSync(candidate)) return candidate;
   }
   throw new Error(
-    `Could not locate bundled Pi 1.5.2 cli.js. Checked:\n${candidates.join("\n")}`,
+    `Could not locate bundled Pi 1.10.0 cli.js. Checked:\n${candidates.join("\n")}`,
   );
 }
 
@@ -311,7 +311,7 @@ function spawnPiRpc(
   };
 }
 
-describe("Real Pi 1.5.2 RPC integration: Live Refresh (4 scenarios) + OAuth Proxy-Only (Codex/Copilot/xAI)", () => {
+describe("Real Pi 1.10.0 RPC integration: Live Refresh (4 scenarios) + OAuth Proxy-Only (Codex/Copilot/xAI)", () => {
   const piCli = locatePiCli();
 
   it("boots cleanly in zero-channel state without crashing", async () => {
@@ -340,7 +340,75 @@ describe("Real Pi 1.5.2 RPC integration: Live Refresh (4 scenarios) + OAuth Prox
     }
   });
 
-  it("proves ALL 4 active-session live-refresh scenarios on ONE running Pi 1.5.2 RPC session", async () => {
+  it("proves real Pi accepts the synthetic mix model and the gateway retries before response headers", async () => {
+    const stub = await createUpstreamStub((_req, res, body) => {
+      if (body.model === "alpha") {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "alpha unavailable" }));
+        return;
+      }
+      writeOpenAIChatCompletionSse(res, "mix-beta-ok");
+    });
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-pi-mix-"));
+    try {
+      const channel: GatewayChannelConfig = {
+        id: "mix-live",
+        providerType: "openai",
+        enabled: true,
+        api: "openai-completions",
+        baseUrl: `${stub.baseUrl}/v1`,
+        apiKey: "sk-mix-live-secret",
+        mixEnabled: true,
+        models: [
+          { id: "alpha", enabled: true },
+          { id: "beta", enabled: true },
+        ],
+      };
+      const runtime = await startBundledPi(
+        "/bin/true",
+        dir,
+        {},
+        { channels: [channel], secretStore: memorySecrets(), skipBinaryAccessCheck: true },
+      );
+      const piEnv = Object.fromEntries(runtime.environment.map((e) => [e.name, e.value]));
+      const rpc = spawnPiRpc(piCli, piEnv);
+      try {
+        const avail = await rpc.request({ type: "get_available_models" });
+        assert.equal(avail.success, true);
+        const slugs = (avail.data as { models: Array<{ provider: string; id: string }> }).models.map(
+          (model) => `${model.provider}/${model.id}`,
+        );
+        assert.deepEqual(slugs, ["mix-live/alpha", "mix-live/beta", "mix-live/mix"]);
+
+        const setMix = await rpc.request({
+          type: "set_model",
+          provider: "mix-live",
+          modelId: "mix",
+        });
+        assert.equal(setMix.success, true, `set_model mix failed: ${JSON.stringify(setMix)}`);
+
+        const settled = rpc.waitForEvent((event) => event.type === "agent_end");
+        const prompt = await rpc.request({ type: "prompt", message: "ping mix" });
+        assert.equal(prompt.success, true, `prompt failed: ${JSON.stringify(prompt)}`);
+        assert.equal((prompt.data as { disposition?: string }).disposition, "started");
+        await settled;
+        const last = await rpc.request({ type: "get_last_assistant_text" });
+        assert.equal((last.data as { text: string }).text, "mix-beta-ok");
+        assert.deepEqual(
+          stub.requests.map((request) => request.body.model),
+          ["alpha", "beta"],
+        );
+      } finally {
+        await rpc.close();
+        await runtime.close();
+      }
+    } finally {
+      await stub.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("proves ALL 4 active-session live-refresh scenarios on ONE running Pi 1.10.0 RPC session", async () => {
     let releaseSlowStream!: () => void;
     const slowStreamGate = new Promise<void>((r) => {
       releaseSlowStream = r;
@@ -611,7 +679,7 @@ describe("Real Pi 1.5.2 RPC integration: Live Refresh (4 scenarios) + OAuth Prox
     }
   });
 
-  it("proves Proxy-Only OAuth turns on real Pi 1.5.2 for Codex, GitHub Copilot, and xAI + zero secret leak", async () => {
+  it("proves Proxy-Only OAuth turns on real Pi 1.10.0 for Codex, GitHub Copilot, and xAI + zero secret leak", async () => {
     const realCodexJwt = createCodexPlaceholderJwt("acct-real-codex-777");
     const realCopilotToken = "tid=real-copilot-secret;exp=9999999999;proxy-ep=proxy.stub.local";
     const realXaiExpired = "xai-expired-secret";
@@ -748,7 +816,7 @@ describe("Real Pi 1.5.2 RPC integration: Live Refresh (4 scenarios) + OAuth Prox
       };
 
       try {
-        // 1. Codex real Pi 1.5.2 turn
+        // 1. Codex real Pi 1.10.0 turn
         const codexReply = await runTurn("codex-sub", "gpt-6-sol", "ping codex");
         assert.equal(codexReply, "codex-proxy-only-ok");
         assert.equal(codexStub.requests.length, 1);
@@ -757,7 +825,7 @@ describe("Real Pi 1.5.2 RPC integration: Live Refresh (4 scenarios) + OAuth Prox
         assert.equal(codexStub.requests[0]!.headers["chatgpt-account-id"], "acct-real-codex-777");
         assert.equal(codexStub.requests[0]!.headers[GATEWAY_TOKEN_HEADER], undefined);
 
-        // 2. GitHub Copilot real Pi 1.5.2 turn + availableModelIds enforcement
+        // 2. GitHub Copilot real Pi 1.10.0 turn + availableModelIds enforcement
         const copilotReply = await runTurn("copilot-sub", "gpt-4.1", "ping copilot");
         assert.equal(copilotReply, "copilot-proxy-only-ok");
         assert.equal(copilotStub.requests.length, 1);
@@ -786,7 +854,7 @@ describe("Real Pi 1.5.2 RPC integration: Live Refresh (4 scenarios) + OAuth Prox
         );
         assert.equal(gwBlocked.status, 403);
 
-        // 3. xAI real Pi 1.5.2 turn (triggers server-side refresh before forwarding!)
+        // 3. xAI real Pi 1.10.0 turn (triggers server-side refresh before forwarding!)
         const xaiReply = await runTurn("xai-sub", "grok-4.6", "ping xai");
         assert.equal(xaiReply, "xai-proxy-only-ok");
         const xaiInference = xaiStub.requests.find((r) => r.url === "/v1/responses");

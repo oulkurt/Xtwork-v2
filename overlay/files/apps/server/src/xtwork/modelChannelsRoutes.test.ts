@@ -145,12 +145,14 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
         provider: "deepseek",
         baseUrl: "https://api.deepseek.com/anthropic",
         apiKey: "sk-ds-never-leak-123456",
+        mixEnabled: true,
         models: [{ id: "deepseek-chat", name: "DeepSeek Chat", enabled: true }],
       },
     });
     expect(created.status).toBe(200);
     expect(JSON.stringify(created.body)).not.toContain("sk-ds-never-leak-123456");
     expect(created.body.channel.hasCredentials).toBe(true);
+    expect(created.body.channel.mixEnabled).toBe(true);
     expect(created.body.state.zeroChannelState).toBe(false);
     expect(reconcileCalls).toBe(1);
 
@@ -164,6 +166,15 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
     expect(teamDelete.status).toBe(403);
     expect(teamDelete.body.code).toBe("TEAM_CHANNEL_IMMUTABLE");
 
+    const mixUpdated = await invokeRoute(service, {
+      method: "POST",
+      path: "/api/xtwork/channels/update",
+      token: "desktop-tok",
+      body: { id: created.body.channel.id, mixEnabled: false },
+    });
+    expect(mixUpdated.status).toBe(200);
+    expect(mixUpdated.body.channel.mixEnabled).toBe(false);
+
     // Delete member channel cleanly
     const deleted = await invokeRoute(service, {
       method: "POST",
@@ -174,7 +185,7 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
     expect(deleted.status).toBe(200);
     expect(deleted.body.deleted).toBe(true);
     expect(deleted.body.state.zeroChannelState).toBe(true);
-    expect(reconcileCalls).toBe(2);
+    expect(reconcileCalls).toBe(3);
   });
 
   it("smoothly reconciles defaultModelSelection without clobbering external providers or valid models", () => {
@@ -216,6 +227,18 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
             "xiaotong-work-team/deepseek-flash",
             "my-claude/claude-opus-4-6",
           ],
+        },
+      ),
+    ).toBeUndefined();
+
+    expect(
+      computeReconciledDefaultSelection(
+        { instanceId: PI_INSTANCE_ID, model: "my-claude/mix" },
+        {
+          revision: 3,
+          defaultModelSlug: "xiaotong-work-team/deepseek-flash",
+          zeroChannelState: false,
+          enabledModelSlugs: ["xiaotong-work-team/deepseek-flash", "my-claude/mix"],
         },
       ),
     ).toBeUndefined();

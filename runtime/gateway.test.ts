@@ -112,6 +112,15 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         assert.equal(settingsJson.transport, "sse");
         assert.equal(settingsJson.defaultProvider, undefined);
         assert.equal(settingsJson.defaultModel, undefined);
+        assert.equal(runtime.agentDir, join(dir, "runtime", "pi"));
+        assert.equal(
+          runtime.environment.find((entry) => entry.name === "PI_CODING_AGENT_DIR")?.value,
+          join(dir, "runtime", "pi"),
+        );
+        assert.equal(
+          runtime.environment.find((entry) => entry.name === "PI_CODING_AGENT_SESSION_DIR")?.value,
+          join(dir, "runtime", "pi", "sessions"),
+        );
 
         // Legacy fallback endpoint MUST be rejected when dev fallback is not active
         const res = await fetch(`http://127.0.0.1:${runtime.port}/v1/chat/completions`, {
@@ -416,6 +425,333 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         await runtime.close();
       }
     } finally {
+      await stub.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes the synthetic channel-scoped mix model only when opted in", () => {
+    const baseChannel: GatewayChannelConfig = {
+      id: "mix-catalog",
+      providerType: "openai",
+      enabled: true,
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:1/v1",
+      models: [
+        { id: "alpha", enabled: true },
+        { id: "beta", enabled: true },
+      ],
+    };
+    const withoutMix = buildPiModelsJson(4321, [baseChannel], false) as unknown as {
+      providers: Record<string, { models: Array<{ id: string }> }>;
+    };
+    assert.deepEqual(
+      withoutMix.providers["mix-catalog"]!.models.map((model) => model.id),
+      ["alpha", "beta"],
+    );
+
+    const withMix = buildPiModelsJson(4321, [{ ...baseChannel, mixEnabled: true }], false) as unknown as {
+      providers: Record<
+        string,
+        { models: Array<{ id: string; api?: string; baseUrl?: string; input?: readonly string[] }> }
+      >;
+    };
+    const models = withMix.providers["mix-catalog"]!.models;
+    assert.deepEqual(
+      models.map((model) => model.id),
+      ["alpha", "beta", "mix"],
+    );
+    const synthetic = models.find((model) => model.id === "mix")!;
+    assert.equal(synthetic.api, undefined);
+    assert.equal(synthetic.baseUrl, undefined);
+    assert.deepEqual(synthetic.input, ["text"]);
+
+    const singleCandidate = buildPiModelsJson(4321, [{
+      ...baseChannel,
+      mixEnabled: true,
+      models: [
+        { id: "alpha", enabled: true },
+        { id: "beta", enabled: false },
+      ],
+    }], false) as unknown as {
+      providers: Record<string, { models: Array<{ id: string }> }>;
+    };
+    assert.deepEqual(
+      singleCandidate.providers["mix-catalog"]!.models.map((model) => model.id),
+      ["alpha"],
+    );
+
+    const splitProtocols = buildPiModelsJson(4321, [{
+      ...baseChannel,
+      mixEnabled: true,
+      models: [
+        { id: "alpha", enabled: true },
+        { id: "beta", enabled: true, api: "openai-responses" },
+      ],
+    }], false) as unknown as {
+      providers: Record<string, { models: Array<{ id: string }> }>;
+    };
+    assert.deepEqual(
+      splitProtocols.providers["mix-catalog"]!.models.map((model) => model.id),
+      ["alpha", "beta"],
+    );
+
+    const responseDominant = buildPiModelsJson(4321, [{
+      ...baseChannel,
+      mixEnabled: true,
+      models: [
+        { id: "alpha", enabled: true },
+        { id: "beta", enabled: true, api: "openai-responses" },
+        { id: "gamma", enabled: true, api: "openai-responses" },
+      ],
+    }], false) as unknown as {
+      providers: Record<string, { models: Array<{ id: string; api?: string; baseUrl?: string }> }>;
+    };
+    const dominantSynthetic = responseDominant.providers["mix-catalog"]!.models.find((model) => model.id === "mix")!;
+    assert.equal(dominantSynthetic.api, "openai-responses");
+    assert.equal(
+      dominantSynthetic.baseUrl,
+      "http://127.0.0.1:4321/c/mix-catalog/openai-responses",
+    );
+  });
+
+  it("mix retries only network/408/429/5xx failures before downstream headers and preserves manual selection", async () => {
+    const stub = await startStubServer((req, res, body) => {
+      const parsed = JSON.parse(body) as { model?: string };
+      const path = req.url ?? "";
+      if (parsed.model === "beta") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ served: "beta" }));
+        return;
+      }
+      if (path.startsWith("/net/")) {
+        req.socket.destroy();
+        return;
+      }
+      const status = path.startsWith("/s408/")
+        ? 408
+        : path.startsWith("/s429/")
+          ? 429
+          : path.startsWith("/s400/")
+            ? 400
+            : 500;
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: `alpha-${status}` }));
+    });
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-mix-retry-"));
+    try {
+      const makeChannel = (id: string, path: string): GatewayChannelConfig => ({
+        id,
+        providerType: "openai",
+        enabled: true,
+        api: "openai-completions",
+        baseUrl: `${stub.baseUrl}/${path}/v1`,
+        apiKey: `sk-${id}`,
+        mixEnabled: true,
+        models: [
+          { id: "alpha", enabled: true },
+          { id: "beta", enabled: true },
+        ],
+      });
+      const channels = [
+        makeChannel("mix-net", "net"),
+        makeChannel("mix-408", "s408"),
+        makeChannel("mix-429", "s429"),
+        makeChannel("mix-500", "s500"),
+        makeChannel("mix-400", "s400"),
+      ];
+      const runtime = await startBundledPi("/bin/true", dir, {}, {
+        channels,
+        skipBinaryAccessCheck: true,
+      });
+      try {
+        const post = (channelId: string, model: string) =>
+          fetch(`http://127.0.0.1:${runtime.port}/c/${channelId}/openai-completions/chat/completions`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${runtime.gatewayToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ model, messages: [] }),
+          });
+
+        for (const channelId of ["mix-net", "mix-408", "mix-429", "mix-500"]) {
+          const before = stub.recorded.filter((entry) => entry.url.startsWith(`/${channelId === "mix-net" ? "net" : channelId === "mix-408" ? "s408" : channelId === "mix-429" ? "s429" : "s500"}/`)).length;
+          const res = await post(channelId, "mix");
+          assert.equal(res.status, 200);
+          assert.deepEqual(await res.json(), { served: "beta" });
+          const path = channelId === "mix-net" ? "net" : channelId === "mix-408" ? "s408" : channelId === "mix-429" ? "s429" : "s500";
+          const attempts = stub.recorded.filter((entry) => entry.url.startsWith(`/${path}/`));
+          assert.equal(attempts.length - before, 2);
+          assert.deepEqual(
+            attempts.slice(before).map((entry) => JSON.parse(entry.body).model),
+            ["alpha", "beta"],
+          );
+        }
+
+        const badRequest = await post("mix-400", "mix");
+        assert.equal(badRequest.status, 400);
+        await badRequest.arrayBuffer();
+        assert.equal(stub.recorded.filter((entry) => entry.url.startsWith("/s400/")).length, 1);
+
+        const manualFailure = await post("mix-500", "alpha");
+        assert.equal(manualFailure.status, 500);
+        await manualFailure.arrayBuffer();
+        assert.equal(stub.recorded.filter((entry) => entry.url.startsWith("/s500/")).length, 3);
+
+        const disabledChannel = channels[0]!;
+        await runtime.updateChannels([{ ...disabledChannel, mixEnabled: false }]);
+        const disabledMix = await post("mix-net", "mix");
+        assert.equal(disabledMix.status, 403);
+
+        await runtime.updateChannels([{
+          ...disabledChannel,
+          mixEnabled: true,
+          models: [{ id: "alpha", enabled: true }],
+        }]);
+        const singleCandidateMix = await post("mix-net", "mix");
+        assert.equal(singleCandidateMix.status, 403);
+
+        await runtime.updateChannels([{
+          ...disabledChannel,
+          mixEnabled: true,
+          models: [
+            { id: "alpha", enabled: true },
+            { id: "beta", enabled: true, api: "openai-responses" },
+            { id: "gamma", enabled: true, api: "openai-responses" },
+          ],
+        }]);
+        const protocolMismatchMix = await post("mix-net", "mix");
+        assert.equal(protocolMismatchMix.status, 400);
+      } finally {
+        await runtime.close();
+      }
+    } finally {
+      await stub.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("mix ranks measured TTFB and keeps measurements isolated by channel", async () => {
+    let now = 1_000_000;
+    const stub = await startStubServer((_req, res, body) => {
+      const parsed = JSON.parse(body) as { model?: string };
+      now += parsed.model === "alpha" ? 9_000 : 50;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ served: parsed.model }));
+    });
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-mix-rank-"));
+    const realNow = Date.now;
+    try {
+      const makeChannel = (id: string): GatewayChannelConfig => ({
+        id,
+        providerType: "openai",
+        enabled: true,
+        api: "openai-completions",
+        baseUrl: `${stub.baseUrl}/v1`,
+        apiKey: `sk-${id}`,
+        mixEnabled: true,
+        models: [
+          { id: "alpha", enabled: true },
+          { id: "beta", enabled: true },
+        ],
+      });
+      const runtime = await startBundledPi("/bin/true", dir, {}, {
+        channels: [makeChannel("speed-a"), makeChannel("speed-b")],
+        skipBinaryAccessCheck: true,
+      });
+      try {
+        Date.now = () => now;
+        const post = (channelId: string) =>
+          fetch(`http://127.0.0.1:${runtime.port}/c/${channelId}/openai-completions/chat/completions`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${runtime.gatewayToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ model: "mix", messages: [] }),
+          });
+
+        assert.equal((await post("speed-a")).status, 200);
+        assert.equal((await post("speed-a")).status, 200);
+        assert.equal((await post("speed-b")).status, 200);
+
+        const models = stub.recorded.map((entry) => `${new URL(entry.url, "http://127.0.0.1").pathname}:${JSON.parse(entry.body).model}`);
+        assert.equal(models[0]?.endsWith("alpha"), true);
+        assert.equal(models[1]?.endsWith("beta"), true);
+        assert.equal(models[2]?.endsWith("alpha"), true);
+      } finally {
+        Date.now = realNow;
+        await runtime.close();
+      }
+    } finally {
+      Date.now = realNow;
+      await stub.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("mix ranks candidates with a single fixed-alpha TTFB EWMA", async () => {
+    let now = 1_000_000;
+    let alphaMeasurements = 0;
+    let betaMeasurements = 0;
+    const stub = await startStubServer((_req, res, body) => {
+      const parsed = JSON.parse(body) as { model?: string };
+      if (parsed.model === "alpha") {
+        alphaMeasurements += 1;
+        now += alphaMeasurements === 1 ? 6_000 : 9_000;
+      } else {
+        betaMeasurements += 1;
+        now += 50;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ served: parsed.model }));
+    });
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-mix-ewma-"));
+    const realNow = Date.now;
+    try {
+      const runtime = await startBundledPi("/bin/true", dir, {}, {
+        channels: [{
+          id: "ewma-a",
+          providerType: "openai",
+          enabled: true,
+          api: "openai-completions",
+          baseUrl: `${stub.baseUrl}/v1`,
+          apiKey: "sk-ewma-a",
+          mixEnabled: true,
+          models: [
+            { id: "alpha", enabled: true },
+            { id: "beta", enabled: true },
+          ],
+        }],
+        skipBinaryAccessCheck: true,
+      });
+      try {
+        Date.now = () => now;
+        const post = () =>
+          fetch(`http://127.0.0.1:${runtime.port}/c/ewma-a/openai-completions/chat/completions`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${runtime.gatewayToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ model: "mix", messages: [] }),
+          });
+
+        assert.equal((await post()).status, 200);
+        assert.equal((await post()).status, 200);
+        assert.equal((await post()).status, 200);
+        assert.deepEqual(
+          stub.recorded.map((entry) => JSON.parse(entry.body).model),
+          ["alpha", "alpha", "alpha"],
+        );
+        assert.equal(betaMeasurements, 0);
+      } finally {
+        Date.now = realNow;
+        await runtime.close();
+      }
+    } finally {
+      Date.now = realNow;
       await stub.close();
       rmSync(dir, { recursive: true, force: true });
     }

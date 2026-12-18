@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- The standalone gateway uses Node HTTP streams.
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalDate:off -- The standalone gateway uses Node HTTP streams.
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
@@ -50,6 +50,7 @@ export const MODEL_PROVIDER = "xtwork";
 export const STANDARD_MODEL = "standard";
 export const COMPANY_CHANNEL_ID = "xiaotong-work-team";
 export const COMPANY_DEFAULT_MODEL_ID = "deepseek-flash";
+export const MIX_MODEL_ID = "mix";
 export const CODING_PLAN_USER_AGENT = "Proma/1.0.0 (+https://github.com/ErlichLiu/Proma)";
 
 const MAGPIE_URL = "http://127.0.0.1:3425/v1";
@@ -124,6 +125,7 @@ export interface GatewayChannelConfig {
   readonly upstreamHeaders?: Readonly<Record<string, string>>;
   /** For GitHub Copilot OAuth channels: subscription/organization allowed model IDs. */
   readonly availableModelIds?: readonly string[];
+  readonly mixEnabled?: boolean;
   /** For OAuth subscription channels: OAuth credentials & optional refresher. */
   readonly oauth?: {
     readonly provider: OAuthSubscriptionProvider;
@@ -636,6 +638,145 @@ function effectiveUpstreamModelId(model: GatewayModelConfig): string {
   return stripLegacyContextSuffix(model.upstreamModelId ?? model.id);
 }
 
+const MIX_TTFB_EWMA_ALPHA = 0.3;
+
+interface MixCandidateStats {
+  attempts: number;
+  successes: number;
+  failures: number;
+  consecutiveFailures: number;
+  cooldownUntil: number;
+  ttfbEwmaMs: number | null;
+}
+
+function emptyMixCandidateStats(): MixCandidateStats {
+  return {
+    attempts: 0,
+    successes: 0,
+    failures: 0,
+    consecutiveFailures: 0,
+    cooldownUntil: 0,
+    ttfbEwmaMs: null,
+  };
+}
+
+function clamp01(value: number): number {
+  return Math.min(Math.max(value, 0), 1);
+}
+
+function mixConnectivityScore(stat: MixCandidateStats): number {
+  return (stat.successes + 1) / (stat.attempts + 2);
+}
+
+function mixSpeedScore(stat: MixCandidateStats): number {
+  if (stat.ttfbEwmaMs === null) return 0.5;
+  return 1 - clamp01((stat.ttfbEwmaMs - 800) / 7200);
+}
+
+function mixCandidateScore(stat: MixCandidateStats, nowMs: number): number {
+  if (stat.cooldownUntil > nowMs) return -1;
+  return mixConnectivityScore(stat) * 0.625 + mixSpeedScore(stat) * 0.375;
+}
+
+export function selectMixCandidates(
+  channelApi: GatewayApiKind,
+  models: readonly GatewayModelConfig[],
+  availableModelIds?: readonly string[],
+): GatewayModelConfig[] {
+  const activeModels = models.filter(
+    (model) =>
+      model.enabled && isCopilotModelPermitted(effectiveUpstreamModelId(model), availableModelIds),
+  );
+  const apiCounts = new Map<GatewayApiKind, number>();
+  for (const model of activeModels) {
+    const modelApi = model.api ?? channelApi;
+    apiCounts.set(modelApi, (apiCounts.get(modelApi) ?? 0) + 1);
+  }
+  let mixApi = activeModels[0] ? (activeModels[0].api ?? channelApi) : channelApi;
+  let mixApiCount = 0;
+  for (const model of activeModels) {
+    const modelApi = model.api ?? channelApi;
+    const count = apiCounts.get(modelApi) ?? 0;
+    if (count > mixApiCount || (count === mixApiCount && modelApi === channelApi)) {
+      mixApi = modelApi;
+      mixApiCount = count;
+    }
+  }
+  return activeModels.filter((model) => (model.api ?? channelApi) === mixApi);
+}
+
+function mixStatsKey(channelId: string, baseUrl: string, modelId: string): string {
+  return `${channelId}\n${baseUrl}\n${modelId}`;
+}
+
+function mixStatsFor(
+  stats: Map<string, MixCandidateStats>,
+  channelId: string,
+  baseUrl: string,
+  modelId: string,
+): MixCandidateStats {
+  const key = mixStatsKey(channelId, baseUrl, modelId);
+  let stat = stats.get(key);
+  if (!stat) {
+    stat = emptyMixCandidateStats();
+    stats.set(key, stat);
+  }
+  return stat;
+}
+
+function rankMixCandidates(
+  candidates: readonly GatewayModelConfig[],
+  stats: Map<string, MixCandidateStats>,
+  channelId: string,
+  baseUrl: string,
+  nowMs: number,
+): GatewayModelConfig[] {
+  return candidates
+    .map((model, index) => ({
+      model,
+      index,
+      score: mixCandidateScore(mixStatsFor(stats, channelId, baseUrl, model.id), nowMs),
+    }))
+    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index))
+    .map((entry) => entry.model);
+}
+
+function recordMixAttempt(
+  stat: MixCandidateStats,
+  success: boolean,
+  nowMs: number,
+  ttfbMs?: number,
+): void {
+  stat.attempts += 1;
+  if (ttfbMs !== undefined && Number.isFinite(ttfbMs) && ttfbMs >= 0) {
+    stat.ttfbEwmaMs =
+      stat.ttfbEwmaMs === null
+        ? ttfbMs
+        : MIX_TTFB_EWMA_ALPHA * ttfbMs + (1 - MIX_TTFB_EWMA_ALPHA) * stat.ttfbEwmaMs;
+  }
+  if (success) {
+    stat.successes += 1;
+    stat.consecutiveFailures = 0;
+    stat.cooldownUntil = 0;
+    return;
+  }
+  stat.failures += 1;
+  stat.consecutiveFailures += 1;
+  const exponent = Math.max(stat.consecutiveFailures - 1, 0);
+  stat.cooldownUntil = nowMs + Math.min(60_000 * 2 ** exponent, 30 * 60_000);
+}
+
+function isRetryableMixStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+async function cancelUpstreamBody(upstream: Response): Promise<void> {
+  try {
+    await upstream.body?.cancel();
+  } catch {
+  }
+}
+
 interface CompiledChannelOAuthBinding {
   readonly provider: OAuthSubscriptionProvider;
   readonly secretRef: string;
@@ -773,7 +914,7 @@ export function resolveFallbackModel(
 }
 
 /**
- * Build Pi 1.5.2 `models.json` content strictly with Proxy-Only gateway URLs and non-secret
+ * Build Pi 1.10.0 `models.json` content strictly with Proxy-Only gateway URLs and non-secret
  * auth tokens (`$XTWORK_MODEL_GATEWAY_TOKEN` + non-secret Codex placeholder JWT).
  * Real API keys and real OAuth tokens NEVER appear in the output.
  */
@@ -797,6 +938,45 @@ export function buildPiModelsJson(
     const isCodex = ch.api === "openai-codex-responses" || ch.providerType === "openai-codex";
     const providerBaseUrl = `http://127.0.0.1:${port}/c/${encodeURIComponent(ch.id)}/${ch.api}`;
 
+    const serializeModel = (m: GatewayModelConfig): Record<string, unknown> => {
+      const modelApi = m.api ?? ch.api;
+      const modelBaseUrl =
+        modelApi !== ch.api
+          ? `http://127.0.0.1:${port}/c/${encodeURIComponent(ch.id)}/${modelApi}`
+          : undefined;
+      return {
+        id: m.id,
+        name: m.name ?? m.id,
+        ...(modelApi !== ch.api ? { api: modelApi } : {}),
+        ...(modelBaseUrl ? { baseUrl: modelBaseUrl } : {}),
+        reasoning: m.reasoning ?? false,
+        contextWindow: m.contextWindow ?? 131072,
+        maxTokens: m.maxTokens ?? 16384,
+        input: m.input ? [...m.input] : ["text"],
+        ...(m.compat ? { compat: m.compat } : {}),
+        ...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
+      };
+    };
+    const models: Record<string, unknown>[] = activeModels.map(serializeModel);
+    if (ch.mixEnabled === true) {
+      const mixCandidates = selectMixCandidates(ch.api, activeModels, ch.availableModelIds);
+      const mixApi = mixCandidates[0] ? (mixCandidates[0].api ?? ch.api) : ch.api;
+      if (mixCandidates.length > 1) {
+        models.push({
+          id: MIX_MODEL_ID,
+          name: "混合（自动选择）",
+          ...(mixApi !== ch.api ? { api: mixApi } : {}),
+          ...(mixApi !== ch.api
+            ? { baseUrl: `http://127.0.0.1:${port}/c/${encodeURIComponent(ch.id)}/${mixApi}` }
+            : {}),
+          reasoning: mixCandidates.every((m) => m.reasoning === true),
+          contextWindow: Math.min(...mixCandidates.map((m) => m.contextWindow ?? 131072)),
+          maxTokens: Math.min(...mixCandidates.map((m) => m.maxTokens ?? 16384)),
+          input: mixCandidates.every((m) => m.input?.includes("image")) ? ["text", "image"] : ["text"],
+        });
+      }
+    }
+
     const entry: Record<string, unknown> = {
       name: ch.name ?? ch.id,
       api: ch.api,
@@ -805,25 +985,7 @@ export function buildPiModelsJson(
       ...(isCodex
         ? { headers: { [GATEWAY_TOKEN_HEADER]: `$${GATEWAY_TOKEN_ENV}` } }
         : {}),
-      models: activeModels.map((m) => {
-        const modelApi = m.api ?? ch.api;
-        const modelBaseUrl =
-          modelApi !== ch.api
-            ? `http://127.0.0.1:${port}/c/${encodeURIComponent(ch.id)}/${modelApi}`
-            : undefined;
-        return {
-          id: m.id,
-          name: m.name ?? m.id,
-          ...(modelApi !== ch.api ? { api: modelApi } : {}),
-          ...(modelBaseUrl ? { baseUrl: modelBaseUrl } : {}),
-          reasoning: m.reasoning ?? false,
-          contextWindow: m.contextWindow ?? 131072,
-          maxTokens: m.maxTokens ?? 16384,
-          input: m.input ? [...m.input] : ["text"],
-          ...(m.compat ? { compat: m.compat } : {}),
-          ...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
-        };
-      }),
+      models,
     };
     providers[ch.id] = entry;
   }
@@ -1134,6 +1296,7 @@ interface GatewayRuntimeContext {
   readonly oauthManager: OAuthTokenManager;
   readonly fetchImpl: typeof fetch;
   readonly validateOAuthDestination: OAuthDestinationValidator;
+  readonly mixStats: Map<string, MixCandidateStats>;
 }
 
 async function resolveChannelApiKey(
@@ -1400,50 +1563,82 @@ async function handleGatewayRequest(
   }
   const requestedModelId = stripLegacyContextSuffix(rawRequestedModel);
 
-  const modelEntry = compiled.enabledModels.get(requestedModelId);
-  if (!modelEntry) {
-    const known = compiled.allModels.get(requestedModelId);
-    if (known) {
-      const knownUpstreamId = effectiveUpstreamModelId(known);
-      if (!isCopilotModelPermitted(knownUpstreamId, compiled.config.availableModelIds)) {
-        rejectRequest(
-          response,
-          403,
-          `Model "${requestedModelId}" is not permitted by GitHub Copilot subscription policy.`,
-          "model_not_permitted",
-        );
-        return;
-      }
+  const mixRequested = requestedModelId === MIX_MODEL_ID && compiled.config.mixEnabled === true;
+  let modelEntry: GatewayModelConfig | undefined;
+  let mixCandidates: GatewayModelConfig[] = [];
+  let upstreamModelId = "";
+
+  if (mixRequested) {
+    mixCandidates = selectMixCandidates(
+      compiled.config.api,
+      [...compiled.enabledModels.values()],
+      compiled.config.availableModelIds,
+    );
+    if (mixCandidates.length < 2) {
+      rejectRequest(
+        response,
+        403,
+        `Model "${channelId}/${requestedModelId}" is disabled or not enabled on this channel.`,
+        "model_disabled",
+      );
+      return;
     }
-    rejectRequest(
-      response,
-      403,
-      `Model "${channelId}/${requestedModelId}" is disabled or not enabled on this channel.`,
-      "model_disabled",
-    );
-    return;
-  }
+    const expected = mixCandidates[0]!.api ?? compiled.config.api;
+    if (expected !== apiKind) {
+      rejectRequest(
+        response,
+        400,
+        `Model "${channelId}/${requestedModelId}" uses protocol "${expected}", not "${apiKind}".`,
+        "protocol_mismatch",
+      );
+      return;
+    }
+  } else {
+    modelEntry = compiled.enabledModels.get(requestedModelId);
+    if (!modelEntry) {
+      const known = compiled.allModels.get(requestedModelId);
+      if (known) {
+        const knownUpstreamId = effectiveUpstreamModelId(known);
+        if (!isCopilotModelPermitted(knownUpstreamId, compiled.config.availableModelIds)) {
+          rejectRequest(
+            response,
+            403,
+            `Model "${requestedModelId}" is not permitted by GitHub Copilot subscription policy.`,
+            "model_not_permitted",
+          );
+          return;
+        }
+      }
+      rejectRequest(
+        response,
+        403,
+        `Model "${channelId}/${requestedModelId}" is disabled or not enabled on this channel.`,
+        "model_disabled",
+      );
+      return;
+    }
 
-  const upstreamModelId = effectiveUpstreamModelId(modelEntry);
-  if (!isCopilotModelPermitted(upstreamModelId, compiled.config.availableModelIds)) {
-    rejectRequest(
-      response,
-      403,
-      `Model "${requestedModelId}" is not permitted by GitHub Copilot subscription policy.`,
-      "model_not_permitted",
-    );
-    return;
-  }
+    upstreamModelId = effectiveUpstreamModelId(modelEntry);
+    if (!isCopilotModelPermitted(upstreamModelId, compiled.config.availableModelIds)) {
+      rejectRequest(
+        response,
+        403,
+        `Model "${requestedModelId}" is not permitted by GitHub Copilot subscription policy.`,
+        "model_not_permitted",
+      );
+      return;
+    }
 
-  const expectedApi = modelEntry.api ?? compiled.config.api;
-  if (expectedApi !== apiKind) {
-    rejectRequest(
-      response,
-      400,
-      `Model "${channelId}/${requestedModelId}" uses protocol "${expectedApi}", not "${apiKind}".`,
-      "protocol_mismatch",
-    );
-    return;
+    const expectedApi = modelEntry.api ?? compiled.config.api;
+    if (expectedApi !== apiKind) {
+      rejectRequest(
+        response,
+        400,
+        `Model "${channelId}/${requestedModelId}" uses protocol "${expectedApi}", not "${apiKind}".`,
+        "protocol_mismatch",
+      );
+      return;
+    }
   }
 
   // Strictly allowlist protocol-safe pass-through headers (dropping cookies, proxy auth,
@@ -1498,7 +1693,7 @@ async function handleGatewayRequest(
       } else if (oauthProvider === "github-copilot") {
         const copilotCreds = creds as GithubCopilotOAuthCredentials;
         oauthEnterpriseUrl = copilotCreds.enterpriseUrl;
-        if (!isCopilotModelPermitted(upstreamModelId, copilotCreds.availableModelIds)) {
+        if (!mixRequested && !isCopilotModelPermitted(upstreamModelId, copilotCreds.availableModelIds)) {
           rejectRequest(
             response,
             403,
@@ -1506,6 +1701,20 @@ async function handleGatewayRequest(
             "model_not_permitted",
           );
           return;
+        }
+        if (mixRequested) {
+          mixCandidates = mixCandidates.filter((candidate) =>
+            isCopilotModelPermitted(effectiveUpstreamModelId(candidate), copilotCreds.availableModelIds),
+          );
+          if (mixCandidates.length === 0) {
+            rejectRequest(
+              response,
+              403,
+              `Model "${requestedModelId}" is not permitted by GitHub Copilot subscription policy.`,
+              "model_not_permitted",
+            );
+            return;
+          }
         }
         upstreamHeaders["authorization"] = `Bearer ${copilotCreds.access}`;
         const copilotHeaders = buildCopilotUpstreamHeaders(parsedBody);
@@ -1575,45 +1784,63 @@ async function handleGatewayRequest(
     return;
   }
 
-  // Apply protocol-specific request body & path rewrites (upstream model ID, [1m] stripping, DeepSeek V4 Anthropic).
-  const targetSubpath =
-    apiKind === "google-generative-ai" && allowedEndpoint.googleAction
-      ? `/models/${encodeURIComponent(upstreamModelId)}:${allowedEndpoint.googleAction}`
-      : allowedEndpoint.canonicalSubpath;
-
-  let forwardBody: string | undefined;
   if (parsedBody !== undefined) {
-    let nextBody: Record<string, unknown> = { ...parsedBody };
-    if (apiKind !== "google-generative-ai") {
-      nextBody.model = upstreamModelId;
-    }
-    if (apiKind === "anthropic-messages") {
-      nextBody = rewriteDeepSeekV4AnthropicBody(
-        nextBody,
-        compiled.config.providerType,
-        upstreamModelId,
-      );
-    }
-    forwardBody = JSON.stringify(nextBody);
     upstreamHeaders["content-type"] = "application/json";
   }
 
-  let upstreamUrl: URL;
+  const selectedModels = mixRequested
+    ? rankMixCandidates(mixCandidates, ctx.mixStats, channelId, effectiveBaseUrl, Date.now())
+    : [modelEntry!];
+
+  let preparedTargets: Array<{
+    readonly model: GatewayModelConfig;
+    readonly upstreamUrl: URL;
+    readonly forwardBody?: string;
+  }>;
   try {
-    upstreamUrl = resolveChannelUpstreamUrl(
-      effectiveBaseUrl,
-      apiKind,
-      targetSubpath,
-      parsedUrl.search,
-    );
-    if (compiled.config.oauth) {
-      ctx.validateOAuthDestination(
-        compiled.config.oauth.provider,
-        upstreamUrl,
-        "inference",
-        oauthEnterpriseUrl ? { enterpriseUrl: oauthEnterpriseUrl } : undefined,
+    preparedTargets = selectedModels.map((candidate) => {
+      const candidateUpstreamModelId = effectiveUpstreamModelId(candidate);
+      const targetSubpath =
+        apiKind === "google-generative-ai" && allowedEndpoint.googleAction
+          ? `/models/${encodeURIComponent(candidateUpstreamModelId)}:${allowedEndpoint.googleAction}`
+          : allowedEndpoint.canonicalSubpath;
+
+      let forwardBody: string | undefined;
+      if (parsedBody !== undefined) {
+        let nextBody: Record<string, unknown> = { ...parsedBody };
+        if (apiKind !== "google-generative-ai") {
+          nextBody.model = candidateUpstreamModelId;
+        }
+        if (apiKind === "anthropic-messages") {
+          nextBody = rewriteDeepSeekV4AnthropicBody(
+            nextBody,
+            compiled.config.providerType,
+            candidateUpstreamModelId,
+          );
+        }
+        forwardBody = JSON.stringify(nextBody);
+      }
+
+      const upstreamUrl = resolveChannelUpstreamUrl(
+        effectiveBaseUrl!,
+        apiKind,
+        targetSubpath,
+        parsedUrl.search,
       );
-    }
+      if (compiled.config.oauth) {
+        ctx.validateOAuthDestination(
+          compiled.config.oauth.provider,
+          upstreamUrl,
+          "inference",
+          oauthEnterpriseUrl ? { enterpriseUrl: oauthEnterpriseUrl } : undefined,
+        );
+      }
+      return {
+        model: candidate,
+        upstreamUrl,
+        ...(forwardBody !== undefined ? { forwardBody } : {}),
+      };
+    });
   } catch {
     rejectRequest(
       response,
@@ -1627,17 +1854,80 @@ async function handleGatewayRequest(
   }
 
   const redactionSecrets = normalizeRedactionList(injectedSecretCandidates);
+  let retainedRetryableResponse: Response | null = null;
 
   try {
-    const upstream = await ctx.fetchImpl(upstreamUrl, {
-      method: "POST",
-      headers: upstreamHeaders,
-      ...(forwardBody !== undefined ? { body: forwardBody } : {}),
-      redirect: "error",
-      signal: abort.signal,
-    });
-    await streamUpstreamResponse(upstream, response, abort, redactionSecrets);
+    for (let index = 0; index < preparedTargets.length; index += 1) {
+      const target = preparedTargets[index]!;
+      const startedAt = Date.now();
+      let upstream: Response;
+      try {
+        upstream = await ctx.fetchImpl(target.upstreamUrl, {
+          method: "POST",
+          headers: upstreamHeaders,
+          ...(target.forwardBody !== undefined ? { body: target.forwardBody } : {}),
+          redirect: "error",
+          signal: abort.signal,
+        });
+      } catch (error) {
+        if (abort.signal.aborted) {
+          if (retainedRetryableResponse !== null) {
+            await cancelUpstreamBody(retainedRetryableResponse);
+          }
+          return;
+        }
+        if (!mixRequested) throw error;
+        recordMixAttempt(
+          mixStatsFor(ctx.mixStats, channelId, effectiveBaseUrl!, target.model.id),
+          false,
+          Date.now(),
+        );
+        continue;
+      }
+
+      const ttfbMs = Date.now() - startedAt;
+      if (mixRequested) {
+        recordMixAttempt(
+          mixStatsFor(ctx.mixStats, channelId, effectiveBaseUrl!, target.model.id),
+          upstream.status < 400,
+          Date.now(),
+          ttfbMs,
+        );
+      }
+
+      const isLastCandidate = index === preparedTargets.length - 1;
+      if (!mixRequested || !isRetryableMixStatus(upstream.status) || isLastCandidate) {
+        if (retainedRetryableResponse !== null) {
+          await cancelUpstreamBody(retainedRetryableResponse);
+          retainedRetryableResponse = null;
+        }
+        await streamUpstreamResponse(upstream, response, abort, redactionSecrets);
+        return;
+      }
+
+      if (retainedRetryableResponse !== null) {
+        await cancelUpstreamBody(retainedRetryableResponse);
+      }
+      retainedRetryableResponse = upstream;
+    }
+
+    if (retainedRetryableResponse !== null) {
+      const fallbackResponse = retainedRetryableResponse;
+      retainedRetryableResponse = null;
+      await streamUpstreamResponse(fallbackResponse, response, abort, redactionSecrets);
+      return;
+    }
+
+    rejectRequest(
+      response,
+      502,
+      `Could not reach upstream model service for channel "${channelId}".`,
+      "upstream_unreachable",
+    );
   } catch {
+    if (retainedRetryableResponse !== null) {
+      await cancelUpstreamBody(retainedRetryableResponse);
+    }
     if (abort.signal.aborted) return;
     if (response.headersSent) response.destroy();
     else {
@@ -1757,6 +2047,7 @@ export async function startBundledPi(
     devFallbackRoute,
     initialTx.bindingIdsByChannel,
   );
+  const mixStats = new Map<string, MixCandidateStats>();
 
   const server = createServer((request, response) => {
     void handleGatewayRequest(request, response, {
@@ -1766,6 +2057,7 @@ export async function startBundledPi(
       oauthManager,
       fetchImpl,
       validateOAuthDestination,
+      mixStats,
     }).catch(() => {
       if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) {

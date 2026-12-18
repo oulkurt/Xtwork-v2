@@ -9,6 +9,7 @@ import { ChannelManager, type GatewayCoordinator } from "./channelManager.ts";
 import {
   COMPANY_CHANNEL_ID,
   COMPANY_DEFAULT_MODEL_ID,
+  selectMixCandidates,
   startBundledPi,
   type GatewayChannelConfig,
 } from "./gateway.ts";
@@ -119,14 +120,22 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
         },
       };
       const fakeGateway = createFakeGateway();
-      const catalogEvents: Array<{ revision: number; defaultModelSlug: string | null }> = [];
+      const catalogEvents: Array<{
+        revision: number;
+        defaultModelSlug: string | null;
+        enabledModelSlugs: readonly string[];
+      }> = [];
 
       const manager = new ChannelManager({
         dataDir: dir,
         secretStore,
         gateway: fakeGateway.coordinator,
         onCatalogChanged: (evt) => {
-          catalogEvents.push({ revision: evt.revision, defaultModelSlug: evt.defaultModelSlug });
+          catalogEvents.push({
+            revision: evt.revision,
+            defaultModelSlug: evt.defaultModelSlug,
+            enabledModelSlugs: evt.enabledModelSlugs,
+          });
         },
       });
 
@@ -140,6 +149,7 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
         provider: "anthropic",
         baseUrl: "https://api.anthropic.com",
         apiKey: "sk-ant-super-secret-value-999999",
+        mixEnabled: true,
         models: [
           { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", enabled: true },
           { id: "claude-opus-4-6", name: "Claude Opus 4.6", enabled: false },
@@ -147,6 +157,7 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       });
       assert.equal(created.hasCredentials, true);
       assert.equal(created.isTeamChannel, false);
+      assert.equal(created.mixEnabled, true);
       assert.equal("apiKey" in (created as unknown as Record<string, unknown>), false);
       assert.equal(manager.getState().zeroChannelState, false);
       assert.equal(manager.getState().defaultModelSlug, `${created.id}/claude-sonnet-4-6`);
@@ -159,14 +170,46 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       }
       assert.equal(rawFile.includes("sk-ant-super-secret-value-999999"), false);
       assert.equal(rawFile.includes("apiKey"), false);
+      const persisted = JSON.parse(rawFile) as { channels: Array<{ id: string; mixEnabled?: boolean }> };
+      assert.equal(persisted.channels.find((channel) => channel.id === created.id)?.mixEnabled, true);
+      assert.equal(
+        fakeGateway.updates.flat().find((channel) => channel.id === created.id)?.mixEnabled,
+        true,
+      );
+      assert.equal(
+        catalogEvents[catalogEvents.length - 1]!.enabledModelSlugs.includes(`${created.id}/mix`),
+        false,
+      );
 
       // Update channel without re-sending apiKey -> keeps existing secret in SecretStore
       const updated = await manager.updateChannel(created.id, {
         name: "My Claude Renamed",
-        models: [{ id: "claude-opus-4-6", name: "Claude Opus 4.6", enabled: true }],
+        models: [
+          { id: "claude-opus-4-6", name: "Claude Opus 4.6", enabled: true },
+          { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", enabled: true },
+        ],
       });
       assert.equal(updated.name, "My Claude Renamed");
       assert.equal(updated.hasCredentials, true);
+      assert.equal(updated.mixEnabled, true);
+      assert.equal(
+        catalogEvents[catalogEvents.length - 1]!.enabledModelSlugs.includes(`${created.id}/mix`),
+        true,
+      );
+      assert.equal(
+        selectMixCandidates(
+          "openai-completions",
+          [
+            { id: "claude-sonnet-4.6", enabled: true },
+            { id: "gpt-4o", enabled: true },
+          ],
+          ["claude-sonnet-4.6"],
+        ).length,
+        1,
+      );
+      const mixDisabled = await manager.updateChannel(created.id, { mixEnabled: false });
+      assert.equal(mixDisabled.mixEnabled, false);
+      await manager.updateChannel(created.id, { mixEnabled: true });
       assert.equal(manager.getState().defaultModelSlug, `${created.id}/claude-opus-4-6`);
 
       // Simulate SecretStore.delete failure -> channel MUST be preserved!
@@ -186,6 +229,10 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       const secretCheck = await innerSecrets.get(`channel:${created.id}`);
       assert.equal(secretCheck, undefined);
       assert.ok(catalogEvents.length >= 3);
+      assert.equal(
+        catalogEvents.some((event) => event.enabledModelSlugs.includes(`${created.id}/mix`)),
+        true,
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
