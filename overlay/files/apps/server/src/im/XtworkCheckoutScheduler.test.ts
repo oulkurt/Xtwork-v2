@@ -579,8 +579,7 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
             expect(restartClaim.value.id).toBe("eff-restart-work");
           }
         }).pipe(
-          Effect.provide(EffectOutbox.layer),
-          Effect.provide(sqliteMemoryLayer),
+          Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(sqliteMemoryLayer))),
         ),
       ),
     );
@@ -916,8 +915,7 @@ describe("XtworkCheckoutScheduler (Slice 3)", () => {
                       isScratchProject: () => Effect.succeed(false),
                     } as never),
                     Layer.succeed(ServerSettingsService, {} as never),
-                    Layer.succeed(SqlClient.SqlClient, sql),
-                  ),
+                  ).pipe(Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql))),
                 ),
               ),
             ),

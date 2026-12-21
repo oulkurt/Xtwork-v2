@@ -1,0 +1,121 @@
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -650,6 +650,60 @@
+     title: msg("自定义词典"),
+     to: "/settings/voice",
+     searchTerms: [msg("speech voice transcription vocabulary names glossary alias 自定义词典 专有词")],
++  },
++  {
++    id: "speech-project-dictionary",
++    title: msg("Project dictionary"),
++    to: "/settings/voice",
++    searchTerms: [msg("speech project dictionary custom words")],
++  },
++  {
++    id: "speech-post-processing-model",
++    title: msg("Cleanup model"),
++    to: "/settings/voice",
++    searchTerms: [msg("speech cleanup post processing model")],
++  },
++  {
++    id: "speech-streaming",
++    title: msg("Streaming transcription"),
++    to: "/settings/voice",
++    searchTerms: [msg("speech streaming live transcription")],
++  },
++  {
++    id: "speech-hardware",
++    title: msg("Transcription hardware"),
++    to: "/settings/voice",
++    searchTerms: [msg("speech hardware acceleration gpu")],
++  },
++  {
++    id: "transcription-test",
++    title: msg("Transcription test"),
++    to: "/settings/voice",
++    searchTerms: [msg("speech transcription test")],
++  },
++  {
++    id: "voice-transcription-destination",
++    title: msg("Transcription destination"),
++    to: "/settings/voice",
++    searchTerms: [msg("speech transcription destination")],
++  },
++  {
++    id: "speech-silence-filtering",
++    title: msg("Silence filtering"),
++    to: "/settings/voice",
++    searchTerms: [msg("speech silence filtering noise")],
++  },
++  {
++    id: "remove-filler-words",
++    title: msg("Remove filler words"),
++    to: "/settings/voice",
++    searchTerms: [msg("speech filler words")],
++  },
++  {
++    id: "speech-correction-word",
++    title: msg("Correction cue"),
++    to: "/settings/voice",
++    searchTerms: [msg("speech correction cue")],
+   },
+   {
+     id: "voice-preferences",
+diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
+--- a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
++++ b/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
+@@ -170,6 +170,9 @@
+         label: prepared.label,
+         grantId: "test",
+         prepared,
++        cloudProvider: undefined,
++        cloudModel: undefined,
++        offerFirstRunSetup: false,
+       }),
+       async () => {
+         const previous = getClientSettings();
+@@ -303,7 +306,15 @@
+   const transcript = "Keep this transcript.";
+   using _scope = vi.mocked(useEnvironmentScope).mockReturnValue(true);
+   await vi.mocked(useVoiceTranscriptionDestination).withImplementation(
+-    () => ({ environmentId: target.environmentId, label: target.label, grantId: "test", prepared }),
++    () => ({
++      environmentId: target.environmentId,
++      label: target.label,
++      grantId: "test",
++      prepared,
++      cloudProvider: undefined,
++      cloudModel: undefined,
++      offerFirstRunSetup: false,
++    }),
+     async () => {
+       await vi.mocked(useEnvironmentSpeechInput).withImplementation(
+         (input) => ({
+@@ -486,6 +497,9 @@
+       label: target.label,
+       grantId: "test",
+       prepared,
++      cloudProvider: undefined,
++      cloudModel: undefined,
++      offerFirstRunSetup: false,
+     }));
+     await using screen = await render(
+       <SettingsScopeProvider search={{}} onChange={() => {}}>
+@@ -562,7 +576,15 @@
+   });
+   using notify = vi.spyOn(toastManager, "add").mockReturnValue("test");
+   await vi.mocked(useVoiceTranscriptionDestination).withImplementation(
+-    () => ({ environmentId: target.environmentId, label: target.label, grantId: "test", prepared }),
++    () => ({
++      environmentId: target.environmentId,
++      label: target.label,
++      grantId: "test",
++      prepared,
++      cloudProvider: undefined,
++      cloudModel: undefined,
++      offerFirstRunSetup: false,
++    }),
+     async () => {
+       const panel = (key: string) => (
+         <SettingsScopeProvider search={{}} onChange={() => {}}>

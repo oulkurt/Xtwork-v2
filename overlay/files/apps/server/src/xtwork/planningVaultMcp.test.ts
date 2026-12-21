@@ -94,7 +94,7 @@ it.effect("registers all 27 first-party Calendar and Obsidian MCP tools with all
     const callTool = (
       name: string,
       args: Record<string, unknown>,
-      invocation = desktopInvocation,
+      invocation: McpInvocationContext.McpInvocationScope = desktopInvocation,
     ) =>
       server.callTool({ name, arguments: args }).pipe(
         Effect.provideService(McpSchema.McpServerClient, client),
@@ -149,13 +149,13 @@ it.effect("registers all 27 first-party Calendar and Obsidian MCP tools with all
     const imDenied = yield* callTool("calendar__list", {}, imInvocation);
     expect(imDenied.isError).toBe(true);
 
-    const subagentInvocation: McpInvocationContext.McpInvocationScope = {
+    const subagentInvocation = {
       ...desktopInvocation,
       thread: {
         ...desktopInvocation.thread!,
         subagent: true,
       },
-    };
+    } as unknown as McpInvocationContext.McpInvocationScope;
     const eventId = (createEventRes.structuredContent as { event: { id: string } }).event.id;
     const subagentDeleteDenied = yield* callTool(
       "calendar__delete",

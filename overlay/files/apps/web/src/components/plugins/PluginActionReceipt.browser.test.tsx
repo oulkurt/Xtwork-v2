@@ -288,8 +288,9 @@ it("opens GlobalFeedbackComposerHost in-place from app__prepare_feedback receipt
   await vi.waitFor(() => {
     expect(submittedPayload).not.toBeNull();
   });
-  expect(submittedPayload?.draftId).toBe("draft_inline99");
-  expect(submittedPayload?.attachSession).toBe(false);
+  const feedbackPayload = submittedPayload as unknown as { readonly draftId?: string; readonly attachSession?: boolean };
+  expect(feedbackPayload.draftId).toBe("draft_inline99");
+  expect(feedbackPayload.attachSession).toBe(false);
   expect(screen.router?.state.location.pathname).toBe("/");
 
   await expect.element(screen.getByText("已提交至意见箱 #99：切换模型后列表未刷新")).toBeVisible();

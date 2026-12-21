@@ -1,0 +1,250 @@
+diff --git a/apps/server/src/auth/ReusableDevAuth.ts b/apps/server/src/auth/ReusableDevAuth.ts
+index a9c0b5c3..442d1008 100644
+--- a/apps/server/src/auth/ReusableDevAuth.ts
++++ b/apps/server/src/auth/ReusableDevAuth.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Digest is effectful; this resolves the dev token synchronously at startup.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/auth/dpop.testkit.ts b/apps/server/src/auth/dpop.testkit.ts
+index f0f00c6c..be1d3f3a 100644
+--- a/apps/server/src/auth/dpop.testkit.ts
++++ b/apps/server/src/auth/dpop.testkit.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto has no generateKeyPairSync or sign.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/auth/utils.ts b/apps/server/src/auth/utils.ts
+index 12c27cc1..b9ed787a 100644
+--- a/apps/server/src/auth/utils.ts
++++ b/apps/server/src/auth/utils.ts
+@@ -6,3 +6,2 @@ import type {
+ import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Digest is effectful; the cookie name stays a plain function.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/cli/app.ts b/apps/server/src/cli/app.ts
+index e4182945..f4267d00 100644
+--- a/apps/server/src/cli/app.ts
++++ b/apps/server/src/cli/app.ts
+@@ -1,3 +1,2 @@
+ // @effect-diagnostics globalTimers:off -- The Node socket client owns its response deadline and clears it on every completion path.
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect stat follows symlinks; IPC ownership validation requires lstat.
+ import * as NodeFSP from "node:fs/promises";
+diff --git a/apps/server/src/cli/sshHelper.ts b/apps/server/src/cli/sshHelper.ts
+index 3a47f5b6..997de2c6 100644
+--- a/apps/server/src/cli/sshHelper.ts
++++ b/apps/server/src/cli/sshHelper.ts
+@@ -107,3 +107,2 @@ const runtimePort = Command.make("runtime-port", {
+       try {
+-        // @effect-diagnostics-next-line globalJsonInEffect:off - mirrors the shell snippet's loose parse.
+         const runtime = JSON.parse(NodeFS.readFileSync(runtimeFile, "utf8")) as {
+diff --git a/apps/server/src/cloud/CloudLink.test.ts b/apps/server/src/cloud/CloudLink.test.ts
+index 739f6957..4038a2b9 100644
+--- a/apps/server/src/cloud/CloudLink.test.ts
++++ b/apps/server/src/cloud/CloudLink.test.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto has no generateKeyPairSync.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/cloud/bootService.test.ts b/apps/server/src/cloud/bootService.test.ts
+index 523f495a..52b306bd 100644
+--- a/apps/server/src/cloud/bootService.test.ts
++++ b/apps/server/src/cloud/bootService.test.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Cross-process launcher contention uses real filesystem leases and IPC barriers.
+ import * as NodeChildProcess from "node:child_process";
+diff --git a/apps/server/src/cloud/bootService.ts b/apps/server/src/cloud/bootService.ts
+index d624e02c..e86ca603 100644
+--- a/apps/server/src/cloud/bootService.ts
++++ b/apps/server/src/cloud/bootService.ts
+@@ -1388,3 +1388,2 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+             statePath,
+-            // @effect-diagnostics-next-line globalJsonInEffect:off - fixed launcher-owned document.
+             `${JSON.stringify(
+diff --git a/apps/server/src/mcp/toolkits/project/handlers.ts b/apps/server/src/mcp/toolkits/project/handlers.ts
+index 86e3350b..84e98203 100644
+--- a/apps/server/src/mcp/toolkits/project/handlers.ts
++++ b/apps/server/src/mcp/toolkits/project/handlers.ts
+@@ -157,3 +157,2 @@ const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
+   const crypto = yield* Digest.Digest;
+-  // @effect-diagnostics-next-line globalJsonInEffect:off - a JSON pair keeps the caller apart from the key.
+   const bytes = new TextEncoder().encode(JSON.stringify([namespace, key]));
+diff --git a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
+index 1941620c..4cb225e9 100644
+--- a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
++++ b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
+@@ -71,3 +71,2 @@ import type {
+ } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK takes a Node ChildProcess for the CLI.
+ import * as NodeChildProcess from "node:child_process";
+diff --git a/apps/server/src/orchestration-v2/ShellStream.ts b/apps/server/src/orchestration-v2/ShellStream.ts
+index 5ee1005b..e77a34fb 100644
+--- a/apps/server/src/orchestration-v2/ShellStream.ts
++++ b/apps/server/src/orchestration-v2/ShellStream.ts
+@@ -22,3 +22,2 @@ import { turnItemCanChangeUserWait } from "@t3tools/shared/agentAwareness";
+ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - a synchronous digest of a few project rows.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/os-jank.test.ts b/apps/server/src/os-jank.test.ts
+index 469c2c64..18ab01cb 100644
+--- a/apps/server/src/os-jank.test.ts
++++ b/apps/server/src/os-jank.test.ts
+@@ -5,3 +5,2 @@ import { CommandAvailability, WindowsShellEnvironment } from "@t3tools/shared/sh
+ import * as Effect from "effect/Effect";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Observe the existing synchronous shell probe without launching the user's login shell.
+ import * as NodeChildProcess from "node:child_process";
+diff --git a/apps/server/src/os-jank.ts b/apps/server/src/os-jank.ts
+index 6d864c66..7873c99f 100644
+--- a/apps/server/src/os-jank.ts
++++ b/apps/server/src/os-jank.ts
+@@ -21,6 +21,4 @@ import * as ChildProcess from "effect/process/ChildProcess";
+ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the shared login shell probe runs synchronously through execFileSync.
+ import * as NodeChildProcess from "node:child_process";
+ import * as NodeOS from "node:os";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- normalizes PATH entries synchronously alongside hydratePosixPath.
+ import * as NodePath from "node:path";
+diff --git a/apps/server/src/peer/PeerLinks.test.ts b/apps/server/src/peer/PeerLinks.test.ts
+index 42b77176..0f7dbb96 100644
+--- a/apps/server/src/peer/PeerLinks.test.ts
++++ b/apps/server/src/peer/PeerLinks.test.ts
+@@ -1,4 +1,2 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - The HTTPS test server needs certificate bytes.
+ import * as NodeFS from "node:fs";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - A peer with a certificate this machine does not trust.
+ import * as NodeHttps from "node:https";
+diff --git a/apps/server/src/persistence/DatabaseMaintenance.ts b/apps/server/src/persistence/DatabaseMaintenance.ts
+index bdb1c459..e49b52ca 100644
+--- a/apps/server/src/persistence/DatabaseMaintenance.ts
++++ b/apps/server/src/persistence/DatabaseMaintenance.ts
+@@ -10,3 +10,2 @@ import * as Schedule from "effect/Schedule";
+ import * as Schema from "effect/Schema";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect has no free-space query.
+ import * as NodeFSP from "node:fs/promises";
+diff --git a/apps/server/src/preview/ServerBrowser.test.ts b/apps/server/src/preview/ServerBrowser.test.ts
+index f345bf6f..fd457e14 100644
+--- a/apps/server/src/preview/ServerBrowser.test.ts
++++ b/apps/server/src/preview/ServerBrowser.test.ts
+@@ -2,3 +2,2 @@ import * as NodeEvents from "node:events";
+ import * as NodeVM from "node:vm";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - Playwright download mocks perform real file operations outside the Effect runtime.
+ import * as NodeFSP from "node:fs/promises";
+diff --git a/apps/server/src/provider/ClaudeProvider.ts b/apps/server/src/provider/ClaudeProvider.ts
+index b657a2b8..e0fad817 100644
+--- a/apps/server/src/provider/ClaudeProvider.ts
++++ b/apps/server/src/provider/ClaudeProvider.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK's spawn hook returns a Node child process.
+ import * as NodeChildProcess from "node:child_process";
+diff --git a/apps/server/src/provider/Drivers/antigravityUsageReader.test.ts b/apps/server/src/provider/Drivers/antigravityUsageReader.test.ts
+index 8fd031d4..8eefdda9 100644
+--- a/apps/server/src/provider/Drivers/antigravityUsageReader.test.ts
++++ b/apps/server/src/provider/Drivers/antigravityUsageReader.test.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's File.Info has no ctime or sub-millisecond mtime, which the cache tests compare.
+ import * as NodeFSP from "node:fs/promises";
+diff --git a/apps/server/src/provider/Drivers/antigravityUsageReader.ts b/apps/server/src/provider/Drivers/antigravityUsageReader.ts
+index 532233f7..fbd1dee3 100644
+--- a/apps/server/src/provider/Drivers/antigravityUsageReader.ts
++++ b/apps/server/src/provider/Drivers/antigravityUsageReader.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's File.Info has no ctime, which the cache fingerprint needs.
+ import * as NodeFSP from "node:fs/promises";
+diff --git a/apps/server/src/provider/antigravityAuthSupport.ts b/apps/server/src/provider/antigravityAuthSupport.ts
+index 919d8b61..a7822816 100644
+--- a/apps/server/src/provider/antigravityAuthSupport.ts
++++ b/apps/server/src/provider/antigravityAuthSupport.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
+ import * as NodeFSP from "node:fs/promises";
+diff --git a/apps/server/src/scheduledTasks/ScheduledTaskService.webhook.test.ts b/apps/server/src/scheduledTasks/ScheduledTaskService.webhook.test.ts
+index e06ed817..4733683f 100644
+--- a/apps/server/src/scheduledTasks/ScheduledTaskService.webhook.test.ts
++++ b/apps/server/src/scheduledTasks/ScheduledTaskService.webhook.test.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto has no createHmac.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/scheduledTasks/webhookDedupe.ts b/apps/server/src/scheduledTasks/webhookDedupe.ts
+index 76f04a97..fa2fb608 100644
+--- a/apps/server/src/scheduledTasks/webhookDedupe.ts
++++ b/apps/server/src/scheduledTasks/webhookDedupe.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Keys need a deterministic digest, not random bytes.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/scheduledTasks/webhookRoute.test.ts b/apps/server/src/scheduledTasks/webhookRoute.test.ts
+index ace3d93b..f6d7410c 100644
+--- a/apps/server/src/scheduledTasks/webhookRoute.test.ts
++++ b/apps/server/src/scheduledTasks/webhookRoute.test.ts
+@@ -2,3 +2,2 @@ import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
+ import { describe, expect, it } from "@effect/vitest";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto has no generateKeyPairSync.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/scheduledTasks/webhookVerification.test.ts b/apps/server/src/scheduledTasks/webhookVerification.test.ts
+index 05b7bf35..317dc139 100644
+--- a/apps/server/src/scheduledTasks/webhookVerification.test.ts
++++ b/apps/server/src/scheduledTasks/webhookVerification.test.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Node's HMAC is an independent oracle for the Effect implementation.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/serviceLauncher.test.ts b/apps/server/src/serviceLauncher.test.ts
+index 9252774b..e6060d11 100644
+--- a/apps/server/src/serviceLauncher.test.ts
++++ b/apps/server/src/serviceLauncher.test.ts
+@@ -1,6 +1,3 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - observes the children the launcher spawns with Node built-ins.
+ import type * as NodeChildProcess from "node:child_process";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - the free-space probe is a plain Promise callback.
+ import * as NodeFS from "node:fs";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off - models the service manager reading disk through the launcher's Promise callback.
+ import * as NodeFSP from "node:fs/promises";
+diff --git a/apps/server/src/terminal/Manager.ts b/apps/server/src/terminal/Manager.ts
+index dc7e1921..c7bf9d3f 100644
+--- a/apps/server/src/terminal/Manager.ts
++++ b/apps/server/src/terminal/Manager.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto digest is effectful; a sync hash keeps historyPath a plain function.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/ws.test.ts b/apps/server/src/ws.test.ts
+index 26456c0d..93d0b0d8 100644
+--- a/apps/server/src/ws.test.ts
++++ b/apps/server/src/ws.test.ts
+@@ -3,3 +3,2 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+ import { WebSocket } from "@effect/platform-node/NodeWS";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Bind an isolated WebSocket negotiation fixture.
+ import * as NodeHttp from "node:http";
+diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
+index 518302ca..8a0af0cc 100644
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -1,3 +1,2 @@
+ import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
+ import * as NodeCrypto from "node:crypto";
+diff --git a/apps/server/src/zipArchive.ts b/apps/server/src/zipArchive.ts
+index 6711fbd3..8e4b7667 100644
+--- a/apps/server/src/zipArchive.ts
++++ b/apps/server/src/zipArchive.ts
+@@ -1,3 +1,2 @@
+ import * as Effect from "effect/Effect";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- type-only, to adapt a Node Readable into Effect.
+ import type * as NodeStream from "node:stream";
+diff --git a/apps/server/vite.config.ts b/apps/server/vite.config.ts
+index 09ce3a77..a36d5204 100644
+--- a/apps/server/vite.config.ts
++++ b/apps/server/vite.config.ts
+@@ -1,3 +1,2 @@
+ import "vite-plus/test/config";
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- tsdown needs the asset path when it reads this config.
+ import * as NodePath from "node:path";
+diff --git a/packages/provider-muse/src/server/sdk.ts b/packages/provider-muse/src/server/sdk.ts
+index 6d6b4d5d..54237bdb 100644
+--- a/packages/provider-muse/src/server/sdk.ts
++++ b/packages/provider-muse/src/server/sdk.ts
+@@ -2,3 +2,2 @@
+ // The SDK owns process shutdown; native deadlines cover initialize before an Effect resource exists.
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.realPath is Node's JS realpath; museCanonicalPath needs the native one.
+ import * as NodeFSP from "node:fs/promises";
+diff --git a/scripts/lib/tagged-source-version.ts b/scripts/lib/tagged-source-version.ts
+index 27d3b3a4..3cc884d4 100644
+--- a/scripts/lib/tagged-source-version.ts
++++ b/scripts/lib/tagged-source-version.ts
+@@ -1,2 +1 @@
+-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Build configs resolve the tag before an Effect runtime exists.
+ import * as NodeChildProcess from "node:child_process";

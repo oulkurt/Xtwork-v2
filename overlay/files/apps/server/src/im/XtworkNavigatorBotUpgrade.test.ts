@@ -214,7 +214,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(botEditAttempt._tag).toBe("Failure");
           if (botEditAttempt._tag === "Failure") {
-            expect(botEditAttempt.failure.code).toBe("USER_MEMORY_LOCKED");
+            expect((botEditAttempt.failure as { code: string }).code).toBe("USER_MEMORY_LOCKED");
           }
 
           const botDeleteAttempt = yield* store
@@ -226,7 +226,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(botDeleteAttempt._tag).toBe("Failure");
           if (botDeleteAttempt._tag === "Failure") {
-            expect(botDeleteAttempt.failure.code).toBe("USER_MEMORY_LOCKED");
+            expect((botDeleteAttempt.failure as { code: string }).code).toBe("USER_MEMORY_LOCKED");
           }
 
           const botSaved = yield* store.createMemory({
@@ -356,6 +356,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             senderRole: "member",
             replyAudience: "group",
             isolatedWorkspaceRoot: join(dir, "ws-grp"),
+            companionScope: "group:grp-alpha",
           });
           const groupExec = {
             turnId: RunId.make("run-grp-1"),
@@ -440,15 +441,14 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
           const mentions = yield* makeLeaderMentionService({
             leaders,
             orchestrator: fakeOrch.service as never,
-            ensureLeaderThread: (leaderId) =>
-              Effect.gen(function* () {
+            ensureLeaderThread: (leaderId) => Effect.gen(function* () {
                 const l = (yield* leaders.getLeader(leaderId))!;
                 if (l.pinnedThreadId) return { leader: l, threadId: l.pinnedThreadId };
                 const tid = `xtwork-leader-${l.id}-pinned`;
                 fakeOrch.registerThread({ id: tid, projectId: "proj-scratch", title: l.name });
                 const updated = (yield* leaders.updateLeader(l.id, { pinnedThreadId: tid }))!;
                 return { leader: updated, threadId: tid };
-              }),
+              }) as never,
             pollIntervalMs: 10,
           });
 
@@ -492,7 +492,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(pausedFail._tag).toBe("Failure");
           if (pausedFail._tag === "Failure") {
-            expect(pausedFail.failure.code).toBe("LEADER_PAUSED");
+            expect((pausedFail.failure as { code: string }).code).toBe("LEADER_PAUSED");
           }
 
           const protectedFail = yield* mentions
@@ -504,7 +504,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(protectedFail._tag).toBe("Failure");
           if (protectedFail._tag === "Failure") {
-            expect(protectedFail.failure.code).toBe("PROTECTED_ORIGIN_FORBIDDEN");
+            expect((protectedFail.failure as { code: string }).code).toBe("PROTECTED_ORIGIN_FORBIDDEN");
           }
 
           const selfFail = yield* mentions
@@ -516,7 +516,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(selfFail._tag).toBe("Failure");
           if (selfFail._tag === "Failure") {
-            expect(selfFail.failure.code).toBe("SELF_MENTION");
+            expect((selfFail.failure as { code: string }).code).toBe("SELF_MENTION");
           }
         }).pipe(Effect.provide(makeTempSqliteLayer(join(dir, "state.db")))),
       );
@@ -559,7 +559,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
               Effect.gen(function* () {
                 const l = (yield* leaders.getLeader(leaderId))!;
                 return { leader: l, threadId: l.pinnedThreadId ?? `xtwork-leader-${l.id}-p` };
-              }),
+              }) as never,
           });
           const imServiceLayer = Layer.succeed(XtworkIm, {
             approvals: new ImApprovals(),
@@ -572,7 +572,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             eventsSince: () => [],
           });
           const authLayer = Layer.succeed(EnvironmentAuth, {
-            authenticateHttpRequest: (req) => {
+            authenticateHttpRequest: (req: { headers: { authorization?: string } }) => {
               const auth = req.headers.authorization;
               if (auth === "Bearer desktop-token") {
                 return Effect.succeed({

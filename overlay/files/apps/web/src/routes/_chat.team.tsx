@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { SidebarInset } from "../components/ui/sidebar";
 import { XtworkTeamView } from "../components/team/XtworkTeamView";
 
-interface TeamRouteSearch {
+export interface TeamRouteSearch {
   readonly channel?: string;
   readonly invite?: string;
 }

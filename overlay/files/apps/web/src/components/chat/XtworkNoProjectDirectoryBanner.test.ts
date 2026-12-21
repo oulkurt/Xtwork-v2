@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "@effect/vitest";
 
 import { validateClientScratchDirectory } from "../settings/XtworkScratchDirectoryRow";
 import { shouldShowNoProjectDirectoryBanner } from "./XtworkNoProjectDirectoryBanner";

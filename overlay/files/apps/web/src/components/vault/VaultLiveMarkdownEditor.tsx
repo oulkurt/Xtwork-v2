@@ -45,7 +45,7 @@ import {
   markdownLanguage,
   placeholder,
   type Extension,
-} from "./vendor/cm6.mjs";
+} from "./vendor/cm6";
 import { savePastedVaultImageBlob } from "./vaultClient";
 import {
   VaultMediaCache,

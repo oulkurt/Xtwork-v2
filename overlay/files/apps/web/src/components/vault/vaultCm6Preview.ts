@@ -17,7 +17,7 @@ import {
   type EditorState,
   type Extension,
   type SyntaxNode,
-} from "./vendor/cm6.mjs";
+} from "./vendor/cm6";
 import { fetchVaultMediaBlobUrl } from "./vaultClient";
 import {
   getLeadingFrontmatter,

@@ -653,8 +653,8 @@ export interface PlanningStore {
   readonly completePlanningSyncOutbox: (
     item: PlanningSyncOutboxItem,
     nativeIdentifiers?: {
-      readonly calendarItemIdentifier?: string;
-      readonly calendarItemExternalIdentifier?: string;
+      readonly calendarItemIdentifier?: string | undefined;
+      readonly calendarItemExternalIdentifier?: string | undefined;
     },
     nativeHash?: string,
   ) => void;
@@ -676,7 +676,7 @@ export interface PlanningStore {
   readonly listDuePlanningNativeOutbox: (now?: number, limit?: number) => PlanningNativeOutboxItem[];
   readonly completePlanningNativeOutbox: (
     item: PlanningNativeOutboxItem,
-    nativeIdentifiers?: { readonly calendarItemIdentifier?: string },
+    nativeIdentifiers?: { readonly calendarItemIdentifier?: string | undefined },
   ) => void;
   readonly failPlanningNativeOutbox: (item: PlanningNativeOutboxItem, error: string) => void;
   readonly listPlanningNativeBindingIdentifiers: (connectionId: string) => string[];

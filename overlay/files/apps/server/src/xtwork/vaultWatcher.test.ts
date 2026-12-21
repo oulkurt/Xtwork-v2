@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { EventEmitter } from "node:events";
 import type { FSWatcher } from "node:fs";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import { createVaultWatcher } from "./vaultWatcher.ts";
 
 class FakeWatcher extends EventEmitter {

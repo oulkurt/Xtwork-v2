@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import {
   createPlanningNativeSyncClient,
   type PlanningNativeEventKitTransport,
@@ -425,7 +425,7 @@ describe("planningStore", () => {
       const transport: PlanningNativeEventKitTransport = {
         isSupported: () => true,
         openPrivacySettings: async () => true,
-        command: async <T>(action: string, entity: "calendar" | "reminder", payload = {}) => {
+        command: async <T>(action: string, entity: "calendar" | "reminder", payload: Record<string, unknown> = {}) => {
           if (action === "authorizationStatus") {
             return { entity, status: "full-access" } as T;
           }

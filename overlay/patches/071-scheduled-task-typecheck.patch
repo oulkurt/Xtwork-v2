@@ -1,0 +1,13 @@
+diff --git a/apps/server/src/scheduledTasks/ScheduledTaskService.ts b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
+index 0000000..1111111 100644
+--- a/apps/server/src/scheduledTasks/ScheduledTaskService.ts
++++ b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
+@@ -1340,7 +1340,7 @@
+       );
+       if (updated.length > 0) {
+         yield* taskGuard
+-          .recordRunResult({ taskId, status: "failed", error })
++          .recordRunResult({ taskId: task.id, status: "failed", error: runError ?? null })
+           .pipe(Effect.ignore);
+         yield* notifyChanged;
+       }

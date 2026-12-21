@@ -296,7 +296,8 @@ it("sends messages optimistically without locking the composer and recovers on r
   await expect.element(composer).toHaveValue("继续草拟第二条");
   await expect.element(page.getByText("发送中")).toBeVisible();
 
-  resolveFirstSubmit?.(jsonResponse({ error: "HTTP 500 Internal Server Error" }, 500));
+  const firstSubmitResolver = resolveFirstSubmit as ((value: Response) => void) | null;
+  firstSubmitResolver?.(jsonResponse({ error: "HTTP 500 Internal Server Error" }, 500));
 
   await expect.element(page.getByText("发送失败")).toBeVisible();
   await page.getByRole("button", { name: "重试" }).click();

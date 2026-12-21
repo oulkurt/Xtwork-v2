@@ -304,7 +304,7 @@ describe("Phase 3: Scheduled task guardrails, circuit breaker, human-only enable
             eventsSince: () => [],
           });
           const authLayer = Layer.succeed(EnvironmentAuth, {
-            authenticateHttpRequest: (req) => {
+            authenticateHttpRequest: (req: { headers: { authorization?: string } }) => {
               const auth = req.headers.authorization;
               return Effect.succeed({
                 subject: auth === "Bearer desktop-token" ? "desktop-bootstrap" : "remote-client",
@@ -408,6 +408,7 @@ describe("Phase 3: Scheduled task guardrails, circuit breaker, human-only enable
         }),
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
           isScratchProject: () => Effect.succeed(false),
+          namedProjectsRoot: "/tmp/xtwork-projects",
         }),
         Layer.mock(SecretRequests.SecretRequests)({}),
       ),

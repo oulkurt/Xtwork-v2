@@ -45,16 +45,16 @@ export interface PlanningVaultRuntime {
   readonly isCalendarEnabled: () => boolean;
   readonly isObsidianEnabled: () => boolean;
   readonly setEnabledState: (patch: {
-    readonly calendarEnabled?: boolean;
-    readonly obsidianEnabled?: boolean;
+    readonly calendarEnabled?: boolean | undefined;
+    readonly obsidianEnabled?: boolean | undefined;
   }) => void;
   readonly emitPlanningChanged: (resources: ReadonlyArray<PlanningChangeResource>) => void;
   readonly emitVaultChanged: () => void;
   readonly searchContext: (options: {
-    readonly pluginId?: string;
-    readonly kind?: string;
+    readonly pluginId?: string | undefined;
+    readonly kind?: string | undefined;
     readonly query: string;
-    readonly limit?: number;
+    readonly limit?: number | undefined;
   }) => PluginContextItem[];
   readonly resolveContext: (options: {
     readonly pluginId: string;
@@ -62,9 +62,9 @@ export interface PlanningVaultRuntime {
     readonly id: string;
   }) => PluginContextResolved | null;
   readonly suggestContext: (options: {
-    readonly pluginId?: string;
+    readonly pluginId?: string | undefined;
     readonly text: string;
-    readonly limit?: number;
+    readonly limit?: number | undefined;
   }) => PluginContextItem[];
   readonly start: () => void;
   readonly close: () => void;
@@ -84,10 +84,10 @@ function formatEventTimeRange(startAt: number, endAt: number | undefined, allDay
 export function createPlanningVaultRuntime(options: {
   readonly stateDir: string;
   readonly events: PlanningVaultEventEmitter;
-  readonly nativeClient?: PlanningNativeSyncClient;
-  readonly obsidianConfigPaths?: ReadonlyArray<string>;
-  readonly calendarEnabled?: boolean;
-  readonly obsidianEnabled?: boolean;
+  readonly nativeClient?: PlanningNativeSyncClient | undefined;
+  readonly obsidianConfigPaths?: ReadonlyArray<string> | undefined;
+  readonly calendarEnabled?: boolean | undefined;
+  readonly obsidianEnabled?: boolean | undefined;
 }): PlanningVaultRuntime {
   const xtworkDir = join(options.stateDir, "xtwork");
   const store = createPlanningStore(join(xtworkDir, "planning.db"));
@@ -146,7 +146,9 @@ export function createPlanningVaultRuntime(options: {
   let vaultWatcher: VaultWatcher;
   const vaultService = createVaultService({
     stateDir: xtworkDir,
-    obsidianConfigPaths: options.obsidianConfigPaths,
+    ...(options.obsidianConfigPaths !== undefined
+      ? { obsidianConfigPaths: options.obsidianConfigPaths }
+      : {}),
     onConfigChanged: () => {
       vaultWatcher.sync();
       emitVaultChanged();
@@ -162,8 +164,8 @@ export function createPlanningVaultRuntime(options: {
   });
 
   const setEnabledState = (patch: {
-    readonly calendarEnabled?: boolean;
-    readonly obsidianEnabled?: boolean;
+    readonly calendarEnabled?: boolean | undefined;
+    readonly obsidianEnabled?: boolean | undefined;
   }): void => {
     if (patch.calendarEnabled !== undefined && patch.calendarEnabled !== calendarEnabled) {
       calendarEnabled = patch.calendarEnabled;

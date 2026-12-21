@@ -50,7 +50,7 @@ export interface PlanningNativeSyncClient {
   readonly remove: (
     entity: PlanningNativeSyncEntity,
     item: Pick<PlanningNativeSyncItem, "targetId" | "identity" | "calendarItemIdentifier"> & {
-      readonly startAt?: number;
+      readonly startAt?: number | undefined;
     },
   ) => Promise<void>;
 }

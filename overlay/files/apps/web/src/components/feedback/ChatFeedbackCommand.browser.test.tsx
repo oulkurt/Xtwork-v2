@@ -279,7 +279,7 @@ it("restricts /feedback and /fd slash commands to prompt start", () => {
 it("lists /feedback and /fd without duplicating provider feedback command, opens in-chat modal on /fd with attached screenshot, and submits to the Feedback Board", async () => {
   await page.viewport(1280, 900);
   const thread = threadWithHistory("desktop-chat-feedback-cmd", 1, {
-    instanceId: CODEX_WITH_FEEDBACK_PROVIDER.instanceId,
+    instanceId: ProviderInstanceId.make(CODEX_WITH_FEEDBACK_PROVIDER.instanceId),
     model: "gpt-5.4",
   });
   let submittedPayload: Record<string, unknown> | null = null;
@@ -352,9 +352,8 @@ it("lists /feedback and /fd without duplicating provider feedback command, opens
     title: "切换模型后下拉列表没刷新",
     attachSession: false,
   });
-  expect((submittedPayload?.images as ReadonlyArray<{ filename?: string }> | undefined)?.[0]?.filename).toBe(
-    "chat-shot.png",
-  );
+  const feedbackPayload = submittedPayload as unknown as { readonly images?: ReadonlyArray<{ filename?: string }> };
+  expect(feedbackPayload.images?.[0]?.filename).toBe("chat-shot.png");
 
   await expect.element(page.getByTestId("feedback-composer-dialog")).not.toBeInTheDocument();
   await expect.element(page.getByText("已提交至意见箱 #88")).toBeVisible();

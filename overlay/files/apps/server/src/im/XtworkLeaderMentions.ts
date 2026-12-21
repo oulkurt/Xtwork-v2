@@ -497,6 +497,7 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
         threadId: originThreadId,
         projectId: originShell.projectId,
         isProtected: false,
+        replyAudience: "local_only",
       },
       action: "status_read",
     });
