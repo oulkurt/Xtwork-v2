@@ -18,8 +18,8 @@
 }
 
 .xtwork-team-scroll::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: var(--app-scrollbar-width);
+  height: var(--app-scrollbar-width);
 }
 
 .xtwork-team-scroll::-webkit-scrollbar-track {
@@ -61,7 +61,7 @@
   display: inline-block;
   width: 2px;
   height: 1em;
-  margin-left: 3px;
+  margin-left: var(--spacing);
   vertical-align: -0.14em;
   border-radius: 9999px;
   background-color: currentColor;

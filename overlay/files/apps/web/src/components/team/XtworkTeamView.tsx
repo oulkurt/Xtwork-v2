@@ -250,7 +250,7 @@ function TeamStatusBadge({ pill }: { readonly pill: TeamStatusPill }) {
   return (
     <span
       className={cn(
-        "inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] leading-tight font-medium",
+        "inline-flex max-w-full items-center gap-1 rounded-full border px-2 py-1 text-[11px] leading-none font-medium",
         STATUS_TONE_CLASSES[pill.tone],
       )}
       title={pill.detail ?? pill.label}
@@ -398,7 +398,7 @@ const TeamAttachmentImage = memo(function TeamAttachmentImage({
     return (
       <div
         ref={containerRef}
-        className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground"
+        className="inline-flex items-center gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
       >
         <AlertCircleIcon className="size-3.5 shrink-0" />
         <span className="max-w-44 truncate">{attachment.name}</span>
@@ -469,7 +469,7 @@ const TeamMessageRow = memo(function TeamMessageRow({
   return (
     <article
       className={cn(
-        "group relative flex items-start gap-3 rounded-xl px-2.5 py-2 transition-colors hover:bg-muted/35",
+        "group relative -mx-3 flex items-start gap-3 rounded-xl px-3 py-2 transition-colors hover:bg-muted/35",
         isAssistant && "bg-primary/[0.03] hover:bg-primary/[0.05]",
         highlighted && "ring-2 ring-primary/45 bg-primary/[0.06]",
       )}
@@ -482,16 +482,16 @@ const TeamMessageRow = memo(function TeamMessageRow({
       />
 
       <div className="min-w-0 flex-1 space-y-1">
-        <div className="flex flex-wrap items-baseline gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="text-[13px] font-semibold text-foreground">
             {isAssistant ? message.author.name || "团队小瞳" : message.author.name}
           </span>
           {isAssistant ? (
-            <span className="rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
+            <span className="inline-flex h-4 items-center rounded border border-primary/25 bg-primary/10 px-1 text-[10px] leading-none font-medium text-primary">
               团队小瞳
             </span>
           ) : isOrganizer ? (
-            <span className="rounded bg-muted px-1.5 py-0.25 text-[10px] font-medium text-muted-foreground">
+            <span className="inline-flex h-4 items-center rounded bg-muted px-1 text-[10px] leading-none font-medium text-muted-foreground">
               托管者
             </span>
           ) : null}
@@ -501,7 +501,7 @@ const TeamMessageRow = memo(function TeamMessageRow({
         </div>
 
         {message.quote ? (
-          <div className="rounded-lg border-l-2 border-border bg-muted/45 px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground">
+          <div className="rounded-lg border-l-2 border-border bg-muted/45 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
             {message.quote}
           </div>
         ) : null}
@@ -530,7 +530,7 @@ const TeamMessageRow = memo(function TeamMessageRow({
       </div>
 
       {!readOnly ? (
-        <div className="absolute top-1.5 right-2 opacity-0 transition-opacity motion-reduce:transition-none group-focus-within:opacity-100 group-hover:opacity-100">
+        <div className="absolute top-2 right-2 opacity-0 transition-opacity motion-reduce:transition-none group-focus-within:opacity-100 group-hover:opacity-100">
           <Button
             onClick={() => onReply(message)}
             size="xs"
@@ -564,7 +564,7 @@ function CopyableLine({
       {label ? (
         <div className="text-[11px] font-medium text-muted-foreground">{label}</div>
       ) : null}
-      <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-background px-2.5 py-1.5">
+      <div className="flex items-center gap-2 rounded-lg border border-border/70 bg-background px-3 py-2">
         <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground">
           {value}
         </code>
@@ -602,9 +602,11 @@ function TeamLoadingSkeleton() {
     <div className="xtwork-team-root flex h-full min-h-0 flex-1 flex-col bg-background">
       <TeamLoadingHeader />
       <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-        <div className="w-full max-w-lg space-y-4">
-          <div className="h-7 w-28 animate-skeleton rounded-md bg-muted" />
-          <div className="h-4 w-80 animate-skeleton rounded-md bg-muted/70" />
+        <div className="w-full max-w-lg space-y-6">
+          <div className="space-y-2">
+            <div className="h-7 w-28 animate-skeleton rounded-md bg-muted" />
+            <div className="h-4 w-80 animate-skeleton rounded-md bg-muted/70" />
+          </div>
           <div className="h-64 w-full animate-skeleton rounded-2xl border border-border/60 bg-muted/30" />
         </div>
       </div>
@@ -2023,9 +2025,11 @@ export function XtworkTeamView({
             <span>团队</span>
           </div>
         </WorkspacePageHeader>
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-          <AlertCircleIcon className="size-8 text-muted-foreground" />
-          <p className="max-w-sm text-sm text-muted-foreground">{loadError}</p>
+        <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+          <div className="flex flex-col items-center gap-2">
+            <AlertCircleIcon className="size-8 text-muted-foreground" />
+            <p className="max-w-sm text-sm text-muted-foreground">{loadError}</p>
+          </div>
           <Button
             onClick={() => {
               setLoading(true);
@@ -2055,7 +2059,7 @@ export function XtworkTeamView({
           </div>
         </WorkspacePageHeader>
 
-        <div className="xtwork-team-scroll flex min-h-0 flex-1 items-start justify-center overflow-y-auto px-6 py-10 sm:py-14">
+        <div className="xtwork-team-scroll flex min-h-0 flex-1 items-start justify-center overflow-y-auto px-6 py-8 sm:py-12">
           <div className="w-full max-w-[500px] space-y-6">
             <header className="space-y-2">
               <h1 className="text-2xl font-semibold tracking-tight text-foreground">团队</h1>
@@ -2067,7 +2071,7 @@ export function XtworkTeamView({
             {bannerNotice ? (
               <div
                 className={cn(
-                  "flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed",
+                  "flex items-start gap-2 rounded-xl border px-4 py-3 text-xs leading-relaxed",
                   bannerNotice.tone === "error"
                     ? "border-rose-500/30 bg-rose-500/[0.08] text-rose-700 dark:border-rose-400/30 dark:text-rose-300"
                     : "border-amber-500/30 bg-amber-500/[0.08] text-amber-800 dark:border-amber-400/30 dark:text-amber-200",
@@ -2086,7 +2090,7 @@ export function XtworkTeamView({
               </div>
             ) : null}
 
-            <div className="rounded-2xl border border-border/75 bg-card p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-none">
+            <div className="rounded-2xl border border-border/75 bg-card p-6 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-none">
               <div
                 aria-label="团队配置方式"
                 className="grid grid-cols-2 gap-1 rounded-xl bg-muted/70 p-1"
@@ -2095,7 +2099,7 @@ export function XtworkTeamView({
                 <button
                   aria-selected={onboardingTab === "host"}
                   className={cn(
-                    "cursor-pointer rounded-lg px-3 py-1.5 text-sm font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    "cursor-pointer rounded-lg px-3 py-2 text-sm font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     onboardingTab === "host"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
@@ -2125,7 +2129,7 @@ export function XtworkTeamView({
                 <button
                   aria-selected={onboardingTab === "join"}
                   className={cn(
-                    "cursor-pointer rounded-lg px-3 py-1.5 text-sm font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    "cursor-pointer rounded-lg px-3 py-2 text-sm font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     onboardingTab === "join"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
@@ -2155,8 +2159,8 @@ export function XtworkTeamView({
               </div>
 
               {onboardingTab === "host" ? (
-                <form className="mt-5 space-y-4" onSubmit={handleEnableHost}>
-                  <div className="space-y-1.5">
+                <form className="mt-6 space-y-4" onSubmit={handleEnableHost}>
+                  <div className="space-y-2">
                     <label className="block text-xs font-medium text-foreground" htmlFor="team-host-name">
                       昵称
                     </label>
@@ -2169,7 +2173,7 @@ export function XtworkTeamView({
                     />
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <label className="block text-xs font-medium text-foreground" htmlFor="team-name">
                       团队名称
                     </label>
@@ -2181,7 +2185,7 @@ export function XtworkTeamView({
                     />
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <label className="block text-xs font-medium text-foreground" htmlFor="team-host-email">
                       邮箱（可选）
                     </label>
@@ -2194,10 +2198,10 @@ export function XtworkTeamView({
                     />
                   </div>
 
-                  <div className="rounded-xl border border-border/70 bg-muted/25 p-3.5">
+                  <div className="rounded-xl border border-border/70 bg-muted/25 p-4">
                     <div className="flex items-start justify-between gap-3">
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2 text-xs font-medium text-foreground">
                           <GlobeIcon className="size-3.5 text-muted-foreground" />
                           <span>启用中继连接</span>
                         </div>
@@ -2212,7 +2216,7 @@ export function XtworkTeamView({
                     </div>
 
                     <button
-                      className="mt-2.5 inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-medium text-muted-foreground hover:text-foreground"
+                      className="mt-3 inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-medium text-muted-foreground hover:text-foreground"
                       onClick={() => setHostRelayAdvancedOpen((prev) => !prev)}
                       type="button"
                     >
@@ -2282,7 +2286,7 @@ export function XtworkTeamView({
                     ) : null}
                   </div>
 
-                  <div className="space-y-2 pt-1">
+                  <div className="space-y-2 pt-2">
                     <Button className="w-full" disabled={enablingHost} type="submit">
                       {enablingHost ? (
                         <>
@@ -2297,8 +2301,8 @@ export function XtworkTeamView({
                   </div>
                 </form>
               ) : (
-                <form className="mt-5 space-y-4" onSubmit={handleJoinTeam}>
-                  <div className="space-y-1.5">
+                <form className="mt-6 space-y-4" onSubmit={handleJoinTeam}>
+                  <div className="space-y-2">
                     <label className="block text-xs font-medium text-foreground" htmlFor="team-invite-link">
                       邀请链接
                     </label>
@@ -2323,7 +2327,7 @@ export function XtworkTeamView({
                     ) : null}
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <label className="block text-xs font-medium text-foreground" htmlFor="team-join-name">
                       昵称
                     </label>
@@ -2335,7 +2339,7 @@ export function XtworkTeamView({
                     />
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <label className="block text-xs font-medium text-foreground" htmlFor="team-join-email">
                       邮箱（可选）
                     </label>
@@ -2351,16 +2355,18 @@ export function XtworkTeamView({
                     </p>
                   </div>
 
-                  <Button className="w-full" disabled={joiningTeam} type="submit">
-                    {joiningTeam ? (
-                      <>
-                        <Loader2Icon className="size-4 animate-spin" />
-                        正在连接团队...
-                      </>
-                    ) : (
-                      "加入团队"
-                    )}
-                  </Button>
+                  <div className="pt-2">
+                    <Button className="w-full" disabled={joiningTeam} type="submit">
+                      {joiningTeam ? (
+                        <>
+                          <Loader2Icon className="size-4 animate-spin" />
+                          正在连接团队...
+                        </>
+                      ) : (
+                        "加入团队"
+                      )}
+                    </Button>
+                  </div>
                 </form>
               )}
             </div>
@@ -2379,13 +2385,15 @@ export function XtworkTeamView({
         electron={isElectron}
         className="border-b border-border/60 bg-background"
       >
-        <div className="flex min-w-0 items-center gap-2.5">
-          <UsersIcon className="size-4 shrink-0 text-muted-foreground" />
-          <h1 className="truncate text-sm font-semibold text-foreground">{teamDisplayName}</h1>
-          <div className="hidden min-w-0 items-center gap-1.5 sm:flex">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <UsersIcon className="size-4 shrink-0 text-muted-foreground" />
+            <h1 className="truncate text-sm font-semibold text-foreground">{teamDisplayName}</h1>
+          </div>
+          <div className="hidden min-w-0 items-center gap-2 sm:flex">
             <TeamStatusBadge pill={connectionSummary.primary} />
             {mode === "host" && status?.host?.running ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted/50 px-2 py-0.5 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted/50 px-2 py-1 text-[11px] leading-none font-medium text-muted-foreground">
                 <WifiIcon className="size-3" />
                 局域网直连
               </span>
@@ -2398,10 +2406,10 @@ export function XtworkTeamView({
 
         <div className="min-w-0 flex-1" />
 
-        <div className="flex items-center gap-1.5 [-webkit-app-region:no-drag]">
+        <div className="flex items-center gap-2 [-webkit-app-region:no-drag]">
           {!sseConnected ? (
             <span
-              className="hidden items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/[0.08] px-2 py-0.5 text-[11px] text-amber-700 md:inline-flex dark:text-amber-300"
+              className="hidden items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/[0.08] px-2 py-1 text-[11px] leading-none font-medium text-amber-700 md:inline-flex dark:text-amber-300"
               title="正在重新建立本地实时推送通道"
             >
               <Loader2Icon className="size-3 animate-spin" />
@@ -2431,7 +2439,7 @@ export function XtworkTeamView({
             )}
             <span>{mode === "host" ? "管理与成员" : "团队信息"}</span>
             {totalRosterCount > 0 ? (
-              <span className="xtwork-tabular rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+              <span className="xtwork-tabular inline-flex h-4 items-center rounded bg-muted px-1 font-mono text-[10.5px] leading-none text-muted-foreground tabular-nums">
                 {onlineCount}/{totalRosterCount}
               </span>
             ) : null}
@@ -2441,11 +2449,11 @@ export function XtworkTeamView({
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <aside className="flex w-60 shrink-0 flex-col border-r border-border/60 bg-muted/20">
-          <div className="border-b border-border/50 p-2.5">
-            <div className="relative">
-              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <div className="flex h-12 shrink-0 items-center border-b border-border/60 px-3">
+            <div className="relative w-full">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-3 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
-                className="pl-7"
+                className={cn("pl-8", searchQuery && "pr-8")}
                 onChange={(event) => setSearchQuery(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -2472,8 +2480,8 @@ export function XtworkTeamView({
           </div>
 
           {searchQuery.trim().length > 0 ? (
-            <div className="xtwork-team-scroll flex-1 space-y-1 overflow-y-auto p-2">
-              <div className="flex items-center justify-between px-1.5 py-1 text-[11px] font-medium text-muted-foreground">
+            <div className="xtwork-team-scroll flex-1 overflow-y-auto p-3">
+              <div className="mb-2 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
                 <span>搜索结果</span>
                 {searching ? (
                   <Loader2Icon className="size-3 motion-safe:animate-spin" />
@@ -2482,45 +2490,47 @@ export function XtworkTeamView({
                 )}
               </div>
               {!searching && searchResults.length === 0 ? (
-                <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
                   没有找到匹配的消息。
                 </p>
               ) : null}
-              {searchResults.map((hit) => (
-                <button
-                  className="w-full cursor-pointer rounded-lg border border-transparent px-2.5 py-2 text-left transition-colors hover:border-border/60 hover:bg-background"
-                  key={`${hit.channelId}-${hit.id}`}
-                  onClick={() => {
-                    setActiveChannelId(hit.channelId);
-                    setShowScrollToBottom(false);
-                    setUnseenBottomCount(0);
-                    setHighlightedMessageId(hit.id);
-                    setSearchQuery("");
-                  }}
-                  type="button"
-                >
-                  <div className="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
-                    <span className="truncate font-medium text-foreground/80">#{hit.channelName}</span>
-                    <span className="xtwork-tabular shrink-0 tabular-nums">
-                      {formatTeamRelativeTime(hit.createdAt)}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 truncate text-xs text-foreground">{hit.author.name}</div>
-                  <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-muted-foreground">
-                    {hit.text}
-                  </p>
-                </button>
-              ))}
+              <div className="space-y-2">
+                {searchResults.map((hit) => (
+                  <button
+                    className="w-full cursor-pointer space-y-1 rounded-lg border border-transparent px-3 py-2 text-left transition-colors hover:border-border/60 hover:bg-background"
+                    key={`${hit.channelId}-${hit.id}`}
+                    onClick={() => {
+                      setActiveChannelId(hit.channelId);
+                      setShowScrollToBottom(false);
+                      setUnseenBottomCount(0);
+                      setHighlightedMessageId(hit.id);
+                      setSearchQuery("");
+                    }}
+                    type="button"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                      <span className="truncate font-medium text-foreground/80">#{hit.channelName}</span>
+                      <span className="xtwork-tabular shrink-0 tabular-nums">
+                        {formatTeamRelativeTime(hit.createdAt)}
+                      </span>
+                    </div>
+                    <div className="truncate text-xs text-foreground">{hit.author.name}</div>
+                    <p className="line-clamp-2 text-[11.5px] leading-snug text-muted-foreground">
+                      {hit.text}
+                    </p>
+                  </button>
+                ))}
+              </div>
             </div>
           ) : (
-            <div className="xtwork-team-scroll flex-1 space-y-1 overflow-y-auto p-2">
-              <div className="flex items-center justify-between px-1.5 py-1">
+            <div className="xtwork-team-scroll flex-1 overflow-y-auto p-3">
+              <div className="mb-2 flex items-center justify-between px-2 py-1">
                 <span className="text-[11px] font-medium tracking-wide text-muted-foreground">
                   频道
                 </span>
                 {mode === "host" ? (
                   <button
-                    className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] leading-none font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                     onClick={() => setCreatingChannel((prev) => !prev)}
                     type="button"
                   >
@@ -2531,7 +2541,7 @@ export function XtworkTeamView({
               </div>
 
               {creatingChannel && mode === "host" ? (
-                <form className="space-y-1.5 rounded-lg border border-border/70 bg-background p-2" onSubmit={handleCreateChannel}>
+                <form className="mb-3 space-y-2 rounded-lg border border-border/70 bg-background p-3" onSubmit={handleCreateChannel}>
                   <Input
                     autoFocus
                     onChange={(event) => setNewChannelName(event.target.value)}
@@ -2547,7 +2557,7 @@ export function XtworkTeamView({
                     size="compact"
                     value={newChannelName}
                   />
-                  <div className="flex items-center justify-end gap-1">
+                  <div className="flex items-center justify-end gap-2">
                     <Button
                       onClick={() => {
                         setCreatingChannel(false);
@@ -2573,57 +2583,59 @@ export function XtworkTeamView({
                 </form>
               ) : null}
 
-              {channels.map((channel) => {
-                const selected = channel.id === activeChannelId;
-                const unread = selected
-                  ? 0
-                  : computeChannelUnreadCount(channel, lastReadSeqByChannel[channel.id]);
-                return (
-                  <button
-                    className={cn(
-                      "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors",
-                      selected
-                        ? "bg-accent font-medium text-foreground"
-                        : "text-muted-foreground hover:bg-accent/55 hover:text-foreground",
-                    )}
-                    key={channel.id}
-                    onClick={() => {
-                      stickToBottomRef.current = true;
-                      setShowScrollToBottom(false);
-                      setUnseenBottomCount(0);
-                      setActiveChannelId(channel.id);
-                    }}
-                    type="button"
-                  >
-                    <HashIcon className="size-3.5 shrink-0 opacity-70" />
-                    <span className="min-w-0 flex-1 truncate">{channel.name}</span>
-                    {channel.generating ? (
-                      <span
-                        aria-label="团队小瞳回复中"
-                        className="size-2 shrink-0 rounded-full bg-primary motion-safe:animate-pulse"
-                      />
-                    ) : unread > 0 ? (
-                      <span className="xtwork-tabular shrink-0 rounded-full bg-primary px-1.5 py-0.25 font-mono text-[10px] font-semibold text-primary-foreground tabular-nums">
-                        {unread > 99 ? "99+" : unread}
-                      </span>
-                    ) : channel.messageCount > 0 ? (
-                      <span className="xtwork-tabular shrink-0 font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
-                        {channel.messageCount}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
+              <div className="space-y-1">
+                {channels.map((channel) => {
+                  const selected = channel.id === activeChannelId;
+                  const unread = selected
+                    ? 0
+                    : computeChannelUnreadCount(channel, lastReadSeqByChannel[channel.id]);
+                  return (
+                    <button
+                      className={cn(
+                        "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] transition-colors",
+                        selected
+                          ? "bg-accent font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-accent/55 hover:text-foreground",
+                      )}
+                      key={channel.id}
+                      onClick={() => {
+                        stickToBottomRef.current = true;
+                        setShowScrollToBottom(false);
+                        setUnseenBottomCount(0);
+                        setActiveChannelId(channel.id);
+                      }}
+                      type="button"
+                    >
+                      <HashIcon className="size-3.5 shrink-0 opacity-70" />
+                      <span className="min-w-0 flex-1 truncate">{channel.name}</span>
+                      {channel.generating ? (
+                        <span
+                          aria-label="团队小瞳回复中"
+                          className="size-2 shrink-0 rounded-full bg-primary motion-safe:animate-pulse"
+                        />
+                      ) : unread > 0 ? (
+                        <span className="xtwork-tabular inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-primary px-1 font-mono text-[10px] leading-none font-semibold text-primary-foreground tabular-nums">
+                          {unread > 99 ? "99+" : unread}
+                        </span>
+                      ) : channel.messageCount > 0 ? (
+                        <span className="xtwork-tabular shrink-0 font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
+                          {channel.messageCount}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
 
               {channels.length === 0 ? (
-                <p className="px-2 py-4 text-xs text-muted-foreground">暂无频道。</p>
+                <p className="px-2 py-6 text-xs text-muted-foreground">暂无频道。</p>
               ) : null}
             </div>
           )}
 
-          <div className="border-t border-border/50 p-2.5">
+          <div className="border-t border-border/60 p-3">
             <button
-              className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/60"
+              className="flex w-full cursor-pointer items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent/60"
               onClick={() => {
                 setDrawerOpen(true);
                 if (mode === "host") setHostDrawerTab("settings");
@@ -2644,12 +2656,14 @@ export function XtworkTeamView({
         </aside>
 
         <section className="flex min-w-0 flex-1 flex-col bg-background">
-          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/50 px-5 py-2.5">
-            <div className="flex min-w-0 items-center gap-2">
-              <HashIcon className="size-4 shrink-0 text-muted-foreground" />
-              <h2 className="truncate text-sm font-semibold text-foreground">
-                {activeChannel?.name ?? "请选择频道"}
-              </h2>
+          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-6">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <HashIcon className="size-4 shrink-0 text-muted-foreground" />
+                <h2 className="truncate text-sm font-semibold text-foreground">
+                  {activeChannel?.name ?? "请选择频道"}
+                </h2>
+              </div>
               {activeChannel ? (
                 <span className="xtwork-tabular text-xs text-muted-foreground tabular-nums">
                   {activeMessages.length} 条消息
@@ -2657,7 +2671,7 @@ export function XtworkTeamView({
               ) : null}
             </div>
             {activeChannel?.generating ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/25 bg-primary/[0.08] px-2.5 py-0.5 text-[11.5px] font-medium text-primary">
+              <span className="inline-flex items-center gap-1 rounded-full border border-primary/25 bg-primary/[0.08] px-2 py-1 text-[11px] leading-none font-medium text-primary">
                 <Loader2Icon className="size-3 motion-safe:animate-spin" />
                 团队小瞳回复中
               </span>
@@ -2665,7 +2679,7 @@ export function XtworkTeamView({
           </div>
 
           {connectionSummary.revoked ? (
-            <div className="flex items-center justify-between gap-3 border-b border-rose-500/25 bg-rose-500/[0.07] px-5 py-2 text-xs text-rose-700 dark:text-rose-300">
+            <div className="flex items-center justify-between gap-3 border-b border-rose-500/25 bg-rose-500/[0.07] px-6 py-2 text-xs text-rose-700 dark:text-rose-300">
               <div className="flex items-center gap-2">
                 <WifiOffIcon className="size-3.5 shrink-0" />
                 <span>你的成员资格已被托管者撤销，当前仅可浏览本地缓存消息。</span>
@@ -2679,7 +2693,7 @@ export function XtworkTeamView({
               </Button>
             </div>
           ) : connectionSummary.readOnly || (activeChannelId && offlineCachedByChannel[activeChannelId]) ? (
-            <div className="flex items-center gap-2 border-b border-amber-500/25 bg-amber-500/[0.07] px-5 py-2 text-xs text-amber-800 dark:text-amber-300">
+            <div className="flex items-center gap-2 border-b border-amber-500/25 bg-amber-500/[0.07] px-6 py-2 text-xs text-amber-800 dark:text-amber-300">
               <WifiOffIcon className="size-3.5 shrink-0" />
               <span>宿主当前离线，正在浏览本地缓存内容（只读），恢复连接后即可继续发言。</span>
             </div>
@@ -2688,7 +2702,7 @@ export function XtworkTeamView({
           {bannerNotice ? (
             <div
               className={cn(
-                "flex items-center justify-between gap-2 border-b px-5 py-2 text-xs",
+                "flex items-center justify-between gap-3 border-b px-6 py-2 text-xs",
                 bannerNotice.tone === "error"
                   ? "border-rose-500/25 bg-rose-500/[0.07] text-rose-700 dark:text-rose-300"
                   : "border-amber-500/25 bg-amber-500/[0.07] text-amber-800 dark:text-amber-200",
@@ -2709,13 +2723,13 @@ export function XtworkTeamView({
 
           <div className="relative flex min-h-0 flex-1 flex-col">
             <div
-              className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4"
+              className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto px-6 py-4"
               onScroll={handleMessageScroll}
               ref={messageListRef}
             >
               {loadingMessages && activeMessages.length === 0 ? (
                 showMessagesSkeleton ? (
-                  <div className="space-y-4 py-4">
+                  <div className="space-y-4 py-2">
                     {[1, 2, 3].map((row) => (
                       <div className="flex items-start gap-3" key={row}>
                         <div className="size-8 animate-skeleton rounded-lg bg-muted" />
@@ -2731,19 +2745,21 @@ export function XtworkTeamView({
                 activeOptimisticMessages.length === 0 &&
                 activeDeltas.length === 0 &&
                 !activeChannel?.generating ? (
-                <div className="flex h-full min-h-56 flex-col items-center justify-center gap-2 text-center">
+                <div className="flex h-full min-h-56 flex-col items-center justify-center gap-4 px-6 py-8 text-center">
                   <div className="inline-flex size-12 items-center justify-center rounded-2xl border border-border/70 bg-muted/40">
                     <KubaiHeroIcon name="message-circle" size={34} />
                   </div>
-                  <p className="text-sm font-medium text-foreground">
-                    #{activeChannel?.name ?? "general"} 还没有消息
-                  </p>
-                  <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
-                    直接发消息与团队同步进度，或输入 @小瞳 / 勾选下方开关让团队小瞳参与讨论。
-                  </p>
+                  <div className="space-y-2">
+                    <p className="text-sm font-medium text-foreground">
+                      #{activeChannel?.name ?? "general"} 还没有消息
+                    </p>
+                    <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+                      直接发消息与团队同步进度，或输入 @小瞳 / 勾选下方开关让团队小瞳参与讨论。
+                    </p>
+                  </div>
                 </div>
               ) : (
-                <div className="space-y-4">
+                <div className="space-y-3">
                   {activeMessages.map((message) => (
                     <TeamMessageRow
                       activeLightboxAttachmentUrl={
@@ -2762,13 +2778,13 @@ export function XtworkTeamView({
 
                   {activeOptimisticMessages.map((entry) => (
                     <article
-                      className="flex items-start gap-3 rounded-xl px-2.5 py-2"
+                      className="-mx-3 flex items-start gap-3 rounded-xl px-3 py-2"
                       data-testid={`team-optimistic-message-${entry.localId}`}
                       key={entry.localId}
                     >
                       <TeamAvatar avatarHash={selfAvatarHash} name={selfDisplayName} />
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-baseline gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[13px] font-semibold text-foreground">
                             {selfDisplayName}
                           </span>
@@ -2778,7 +2794,7 @@ export function XtworkTeamView({
                           {entry.status === "sending" ? (
                             <span className="text-[11px] text-muted-foreground">发送中</span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-destructive">
+                            <span className="inline-flex items-center gap-2 text-[11px] text-destructive">
                               <span>发送失败</span>
                               <span aria-hidden="true">·</span>
                               <button
@@ -2790,7 +2806,7 @@ export function XtworkTeamView({
                               </button>
                               <button
                                 aria-label="移除发送失败消息"
-                                className="ml-0.5 inline-flex cursor-pointer items-center text-muted-foreground hover:text-foreground"
+                                className="inline-flex cursor-pointer items-center text-muted-foreground hover:text-foreground"
                                 onClick={() => handleDismissOptimisticMessage(entry.localId)}
                                 type="button"
                               >
@@ -2801,7 +2817,7 @@ export function XtworkTeamView({
                         </div>
 
                         {entry.quote ? (
-                          <div className="rounded-lg border-l-2 border-border bg-muted/45 px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground">
+                          <div className="rounded-lg border-l-2 border-border bg-muted/45 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
                             {entry.quote}
                           </div>
                         ) : null}
@@ -2851,14 +2867,14 @@ export function XtworkTeamView({
 
                   {activeDeltas.map((delta) => (
                     <article
-                      className="flex items-start gap-3 rounded-xl bg-primary/[0.03] px-2.5 py-2"
+                      className="-mx-3 flex items-start gap-3 rounded-xl bg-primary/[0.03] px-3 py-2"
                       key={delta.messageId}
                     >
                       <TeamAvatar isAssistant name="团队小瞳" />
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-baseline gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[13px] font-semibold text-foreground">团队小瞳</span>
-                          <span className="rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
+                          <span className="inline-flex h-4 items-center rounded border border-primary/25 bg-primary/10 px-1 text-[10px] leading-none font-medium text-primary">
                             生成中
                           </span>
                         </div>
@@ -2874,12 +2890,12 @@ export function XtworkTeamView({
                   ))}
 
                   {activeChannel?.generating && activeDeltas.length === 0 ? (
-                    <article className="xtwork-team-panel-enter flex items-start gap-3 rounded-xl bg-primary/[0.03] px-2.5 py-2">
+                    <article className="xtwork-team-panel-enter -mx-3 flex items-start gap-3 rounded-xl bg-primary/[0.03] px-3 py-2">
                       <TeamAvatar isAssistant name="团队小瞳" />
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-baseline gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[13px] font-semibold text-foreground">团队小瞳</span>
-                          <span className="rounded border border-primary/25 bg-primary/10 px-1.5 py-0.25 text-[10px] font-medium text-primary">
+                          <span className="inline-flex h-4 items-center rounded border border-primary/25 bg-primary/10 px-1 text-[10px] leading-none font-medium text-primary">
                             生成中
                           </span>
                         </div>
@@ -2896,7 +2912,7 @@ export function XtworkTeamView({
 
             {showScrollToBottom ? (
               <Button
-                className="xtwork-panel-enter-bottom xtwork-team-press absolute right-5 bottom-4 z-10 shadow-md"
+                className="xtwork-panel-enter-bottom xtwork-team-press absolute right-6 bottom-4 z-10 shadow-md"
                 data-testid="team-scroll-to-bottom"
                 onClick={scrollToBottom}
                 size="xs"
@@ -2910,9 +2926,9 @@ export function XtworkTeamView({
             ) : null}
           </div>
 
-          <div className="shrink-0 border-t border-border/60 bg-background px-4 py-3">
+          <div className="shrink-0 space-y-3 border-t border-border/60 bg-background px-6 py-4">
             {activeDraft ? (
-              <div className="xtwork-team-panel-enter mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/[0.06] px-3 py-2 text-xs">
+              <div className="xtwork-team-panel-enter flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/30 bg-primary/[0.06] px-3 py-2 text-xs">
                 <div className="flex items-center gap-2 text-foreground">
                   <SparklesIcon className="size-3.5 shrink-0 text-primary" />
                   <span className="font-medium">个人小瞳为你起草了回复，请确认后发送</span>
@@ -2933,8 +2949,8 @@ export function XtworkTeamView({
             ) : null}
 
             {replyTarget ? (
-              <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-1.5 text-xs">
-                <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
                   <CornerUpLeftIcon className="size-3.5 shrink-0" />
                   <span className="shrink-0 font-medium text-foreground">
                     回复 {replyTarget.authorName}：
@@ -2953,7 +2969,7 @@ export function XtworkTeamView({
             ) : null}
 
             {pendingImages.length > 0 ? (
-              <div className="mb-2 flex flex-wrap gap-2">
+              <div className="flex flex-wrap gap-2">
                 {pendingImages.map((item) => (
                   <div
                     className="group relative overflow-hidden rounded-lg border border-border/70 bg-muted/30"
@@ -2976,7 +2992,7 @@ export function XtworkTeamView({
                     >
                       <XIcon className="size-3" />
                     </button>
-                    <span className="xtwork-tabular absolute inset-x-0 bottom-0 truncate bg-black/55 px-1 py-0.5 text-[9.5px] text-white tabular-nums">
+                    <span className="xtwork-tabular absolute inset-x-0 bottom-0 truncate bg-black/55 px-1 text-[9.5px] leading-snug text-white tabular-nums">
                       {formatCompactBytes(item.byteSize)}
                     </span>
                   </div>
@@ -3005,7 +3021,7 @@ export function XtworkTeamView({
                 value={composerText}
               />
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-3">
                   <input
                     accept="image/*"
@@ -3023,7 +3039,7 @@ export function XtworkTeamView({
                       pendingImages.length >= TEAM_MAX_IMAGES_PER_POST
                     }
                     onClick={() => fileInputRef.current?.click()}
-                    size="xs"
+                    size="sm"
                     variant="outline"
                   >
                     {processingImages ? (
@@ -3036,7 +3052,7 @@ export function XtworkTeamView({
                     </span>
                   </Button>
 
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none hover:text-foreground">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground select-none hover:text-foreground">
                     <Checkbox
                       checked={askTeamAi}
                       disabled={connectionSummary.readOnly || !activeChannelId}
@@ -3086,7 +3102,7 @@ export function XtworkTeamView({
               onClick={() => setDrawerOpen(false)}
             />
             <aside className="xtwork-panel-enter-right flex w-80 shrink-0 flex-col border-l border-border/60 bg-background lg:bg-muted/15 max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-xl">
-              <div className="flex items-center justify-between border-b border-border/60 px-4 py-2.5">
+              <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4">
                 <span className="text-xs font-semibold text-foreground">
                   {mode === "host" ? "团队管理" : "团队信息"}
                 </span>
@@ -3102,16 +3118,16 @@ export function XtworkTeamView({
 
               {mode === "host" ? (
                 <>
-                  <div className="border-b border-border/60 px-3 py-2">
+                  <div className="border-b border-border/60 px-4 py-2">
                     <div
                       aria-label="团队管理视图"
-                      className="grid grid-cols-2 gap-1 rounded-lg bg-muted/70 p-0.5"
+                      className="grid grid-cols-2 gap-1 rounded-lg bg-muted/70 p-1"
                       role="tablist"
                     >
                       <button
                         aria-selected={hostDrawerTab === "members"}
                         className={cn(
-                          "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          "cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           hostDrawerTab === "members"
                             ? "bg-background text-foreground shadow-xs"
                             : "text-muted-foreground hover:text-foreground",
@@ -3141,7 +3157,7 @@ export function XtworkTeamView({
                       <button
                         aria-selected={hostDrawerTab === "settings"}
                         className={cn(
-                          "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          "cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           hostDrawerTab === "settings"
                             ? "bg-background text-foreground shadow-xs"
                             : "text-muted-foreground hover:text-foreground",
@@ -3171,17 +3187,17 @@ export function XtworkTeamView({
                     </div>
                   </div>
 
-                  <div className="xtwork-team-scroll flex-1 space-y-5 overflow-y-auto p-4">
+                  <div className="xtwork-team-scroll flex-1 space-y-6 overflow-y-auto p-4">
                     {hostDrawerTab === "members" ? (
                       <>
-                        <section className="space-y-3">
-                          <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                        <section className="space-y-2">
+                          <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
                             <UserPlusIcon className="size-3.5 text-muted-foreground" />
                             <span>一次性邀请链接</span>
                           </div>
 
-                          <div className="space-y-2 rounded-xl border border-border/70 bg-card p-3">
-                            <div className="flex gap-1.5">
+                          <div className="space-y-3 rounded-xl border border-border/70 bg-card p-3">
+                            <div className="flex gap-2">
                               <Input
                                 onChange={(event) => setInviteNoteInput(event.target.value)}
                                 placeholder="备注（可选，如成员名）"
@@ -3236,7 +3252,7 @@ export function XtworkTeamView({
                           </Button>
 
                           {latestInvite ? (
-                            <div className="space-y-2 border-t border-border/60 pt-2.5">
+                            <div className="space-y-2 border-t border-border/60 pt-3">
                               <CopyableLine
                                 copiedKey={copiedKey}
                                 itemKey={`invite-${latestInvite.id}`}
@@ -3267,7 +3283,7 @@ export function XtworkTeamView({
                         </div>
 
                         {invites.length > 0 ? (
-                          <div className="space-y-1.5">
+                          <div className="space-y-2 pt-2">
                             <div className="xtwork-tabular text-[11px] font-medium text-muted-foreground tabular-nums">
                               邀请记录 ({invites.length})
                             </div>
@@ -3275,7 +3291,7 @@ export function XtworkTeamView({
                               const isArmed = armedRevokeInviteId === invite.id;
                               return (
                                 <div
-                                  className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background px-2.5 py-2 text-xs"
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background px-3 py-2 text-xs"
                                   key={invite.id}
                                 >
                                   <div className="min-w-0 flex-1">
@@ -3290,7 +3306,7 @@ export function XtworkTeamView({
                                   </div>
                                   {!invite.usedAt ? (
                                     isArmed ? (
-                                      <div className="flex shrink-0 items-center gap-1">
+                                      <div className="flex shrink-0 items-center gap-2">
                                         <Button
                                           onClick={() => setArmedRevokeInviteId(null)}
                                           size="xs"
@@ -3330,8 +3346,8 @@ export function XtworkTeamView({
                         ) : null}
                       </section>
 
-                      <section className="space-y-2.5">
-                        <div className="flex items-center justify-between">
+                      <section className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
                           <span className="xtwork-tabular text-xs font-semibold text-foreground tabular-nums">
                             成员列表 ({totalRosterCount})
                           </span>
@@ -3340,9 +3356,9 @@ export function XtworkTeamView({
                           </span>
                         </div>
 
-                        <div className="space-y-1.5">
+                        <div className="space-y-2">
                           {membersView?.organizer ? (
-                            <div className="flex items-center gap-2.5 rounded-lg border border-border/60 bg-card px-2.5 py-2">
+                            <div className="flex items-center gap-3 rounded-lg border border-border/60 bg-card px-3 py-2">
                               <div className="relative">
                                 <TeamAvatar
                                   avatarHash={membersView.organizer.avatar}
@@ -3362,7 +3378,7 @@ export function XtworkTeamView({
 
                           {activeMembers.map((member) => (
                             <div
-                              className="flex items-center gap-2.5 rounded-lg border border-border/60 bg-card px-2.5 py-2"
+                              className="flex items-center gap-3 rounded-lg border border-border/60 bg-card px-3 py-2"
                               key={member.id}
                             >
                               <div className="relative">
@@ -3407,20 +3423,20 @@ export function XtworkTeamView({
                           ))}
 
                           {activeMembers.length === 0 ? (
-                            <p className="rounded-lg border border-dashed border-border/70 px-3 py-3 text-center text-xs text-muted-foreground">
+                            <p className="rounded-lg border border-dashed border-border/70 p-4 text-center text-xs text-muted-foreground">
                               还没有成员加入，生成上方链接分享给同事即可。
                             </p>
                           ) : null}
                         </div>
 
                         {revokedMembers.length > 0 ? (
-                          <div className="space-y-1 pt-1">
+                          <div className="space-y-2 pt-2">
                             <div className="xtwork-tabular text-[11px] font-medium text-muted-foreground tabular-nums">
                               已移除 ({revokedMembers.length})
                             </div>
                             {revokedMembers.map((member) => (
                               <div
-                                className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground"
+                                className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
                                 key={member.id}
                               >
                                 <span className="truncate line-through">{member.name}</span>
@@ -3433,8 +3449,8 @@ export function XtworkTeamView({
                     </>
                   ) : (
                     <>
-                      <section className="space-y-2.5">
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <section className="space-y-2">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
                           <ShieldIcon className="size-3.5 text-muted-foreground" />
                           <span>团队小瞳响应策略</span>
                         </div>
@@ -3442,11 +3458,11 @@ export function XtworkTeamView({
                           className="space-y-3 rounded-xl border border-border/70 bg-card p-3"
                           onSubmit={handleSavePolicy}
                         >
-                          <div className="space-y-1.5">
+                          <div className="space-y-2">
                             {POLICY_MODE_OPTIONS.map((option) => (
                               <label
                                 className={cn(
-                                  "flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition-colors",
+                                  "flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2 text-xs transition-colors",
                                   policyModeDraft === option.value
                                     ? "border-primary/40 bg-primary/[0.06]"
                                     : "border-border/60 hover:bg-muted/40",
@@ -3461,7 +3477,7 @@ export function XtworkTeamView({
                                   type="radio"
                                   value={option.value}
                                 />
-                                <span className="space-y-0.5">
+                                <span className="space-y-1">
                                   <span className="block font-medium text-foreground">
                                     {option.label}
                                   </span>
@@ -3542,8 +3558,8 @@ export function XtworkTeamView({
                         </form>
                       </section>
 
-                      <section className="space-y-2.5">
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <section className="space-y-2">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
                           <ServerIcon className="size-3.5 text-muted-foreground" />
                           <span>网络与中继</span>
                         </div>
@@ -3571,7 +3587,7 @@ export function XtworkTeamView({
                             />
                           ) : null}
 
-                          <div className="flex items-center justify-between gap-2 pt-1">
+                          <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-medium text-foreground">启用公网中继</span>
                             <Switch
                               aria-label="启用公网中继"
@@ -3583,7 +3599,7 @@ export function XtworkTeamView({
                           </div>
 
                           {status?.host?.relay.lastError ? (
-                            <p className="rounded-lg border border-amber-500/25 bg-amber-500/[0.08] px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                            <p className="rounded-lg border border-amber-500/25 bg-amber-500/[0.08] px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
                               {status.host.relay.lastError}
                             </p>
                           ) : null}
@@ -3602,7 +3618,7 @@ export function XtworkTeamView({
                           </button>
 
                           {drawerRelayAdvancedOpen ? (
-                            <div className="space-y-2 border-t border-border/60 pt-2">
+                            <div className="space-y-2 border-t border-border/60 pt-3">
                               <Input
                                 disabled={!drawerRelayEnabled}
                                 font="mono"
@@ -3624,7 +3640,7 @@ export function XtworkTeamView({
                                 type="password"
                                 value={drawerRelayToken}
                               />
-                              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-muted-foreground">
+                              <label className="inline-flex cursor-pointer items-center gap-2 text-[11.5px] text-muted-foreground">
                                 <Checkbox
                                   checked={drawerRegenerateCode}
                                   disabled={!drawerRelayEnabled}
@@ -3656,10 +3672,10 @@ export function XtworkTeamView({
                         </form>
                       </section>
 
-                      <section className="space-y-2.5">
+                      <section className="space-y-2">
                         <span className="block text-xs font-semibold text-foreground">我的资料</span>
                         <form
-                          className="space-y-2 rounded-xl border border-border/70 bg-card p-3"
+                          className="space-y-3 rounded-xl border border-border/70 bg-card p-3"
                           onSubmit={handleSaveProfile}
                         >
                           <Input
@@ -3675,13 +3691,13 @@ export function XtworkTeamView({
                             type="email"
                             value={profileEmailInput}
                           />
-                          <Button className="w-full" disabled={savingProfile || !isProfileDirty} size="xs" type="submit" variant="outline">
+                          <Button className="w-full" disabled={savingProfile || !isProfileDirty} size="sm" type="submit" variant="outline">
                             {savingProfile ? "保存中..." : "保存资料"}
                           </Button>
                         </form>
                       </section>
 
-                      <section className="border-t border-border/60 pt-3">
+                      <section className="border-t border-border/60 pt-4">
                         <Button
                           className="w-full"
                           onClick={() => setConfirmAction({ kind: "disable_host" })}
@@ -3697,10 +3713,10 @@ export function XtworkTeamView({
                 </div>
               </>
             ) : (
-              <div className="xtwork-team-scroll flex-1 space-y-5 overflow-y-auto p-4">
+              <div className="xtwork-team-scroll flex-1 space-y-6 overflow-y-auto p-4">
                 <section className="space-y-2">
                   <span className="block text-xs font-semibold text-foreground">连接状态</span>
-                  <div className="space-y-2 rounded-xl border border-border/70 bg-card p-3 text-xs">
+                  <div className="space-y-3 rounded-xl border border-border/70 bg-card p-3 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-muted-foreground">当前链路</span>
                       <TeamStatusBadge pill={connectionSummary.primary} />
@@ -3714,12 +3730,12 @@ export function XtworkTeamView({
                         value={status.client.activeUrl}
                       />
                     ) : null}
-                    <div className="flex items-center justify-between text-[11.5px] text-muted-foreground">
+                    <div className="flex items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
                       <span>本地离线缓存</span>
                       <span>{status?.client?.offlineCacheReady ? "已就绪" : "同步中"}</span>
                     </div>
                     {status?.client?.candidateUrls && status.client.candidateUrls.length > 0 ? (
-                      <div className="space-y-1 border-t border-border/50 pt-2">
+                      <div className="space-y-1 border-t border-border/60 pt-3">
                         <div className="text-[11px] text-muted-foreground">
                           候选路由（优先局域网直连）
                         </div>
@@ -3740,7 +3756,7 @@ export function XtworkTeamView({
                 <section className="space-y-2">
                   <span className="block text-xs font-semibold text-foreground">我的资料</span>
                   <form
-                    className="space-y-2 rounded-xl border border-border/70 bg-card p-3"
+                    className="space-y-3 rounded-xl border border-border/70 bg-card p-3"
                     onSubmit={handleSaveProfile}
                   >
                     <Input
@@ -3756,7 +3772,7 @@ export function XtworkTeamView({
                       type="email"
                       value={profileEmailInput}
                     />
-                    <Button className="w-full" disabled={savingProfile || !isProfileDirty} size="xs" type="submit" variant="outline">
+                    <Button className="w-full" disabled={savingProfile || !isProfileDirty} size="sm" type="submit" variant="outline">
                       {savingProfile ? "保存中..." : "更新资料"}
                     </Button>
                   </form>
@@ -3765,8 +3781,8 @@ export function XtworkTeamView({
                 {policy ? (
                   <section className="space-y-2">
                     <span className="block text-xs font-semibold text-foreground">团队 AI 策略</span>
-                    <div className="space-y-1.5 rounded-xl border border-border/70 bg-card p-3 text-xs text-muted-foreground">
-                      <div className="flex items-center justify-between">
+                    <div className="space-y-2 rounded-xl border border-border/70 bg-card p-3 text-xs text-muted-foreground">
+                      <div className="flex items-center justify-between gap-2">
                         <span>触发模式</span>
                         <span className="font-medium text-foreground">
                           {POLICY_MODE_OPTIONS.find((item) => item.value === policy.mode)?.label ??
@@ -3778,7 +3794,7 @@ export function XtworkTeamView({
                           关键词：{formatTopicsText(policy.topics)}
                         </div>
                       ) : null}
-                      <div className="flex items-center justify-between text-[11.5px]">
+                      <div className="flex items-center justify-between gap-2 text-[11.5px]">
                         <span>每小时限流</span>
                         <span className="xtwork-tabular tabular-nums">
                           {policy.ratePerMemberPerHour ?? "不限"} /人 ·{" "}
@@ -3790,7 +3806,7 @@ export function XtworkTeamView({
                 ) : null}
 
                 <section className="space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="xtwork-tabular text-xs font-semibold text-foreground tabular-nums">
                       团队成员 ({totalRosterCount})
                     </span>
@@ -3798,9 +3814,9 @@ export function XtworkTeamView({
                       {onlineCount} 在线
                     </span>
                   </div>
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     {membersView?.organizer ? (
-                      <div className="flex items-center gap-2.5 rounded-lg border border-border/60 bg-card px-2.5 py-2">
+                      <div className="flex items-center gap-3 rounded-lg border border-border/60 bg-card px-3 py-2">
                         <TeamAvatar
                           avatarHash={membersView.organizer.avatar}
                           name={membersView.organizer.name}
@@ -3816,7 +3832,7 @@ export function XtworkTeamView({
                     ) : null}
                     {activeMembers.map((member) => (
                       <div
-                        className="flex items-center gap-2.5 rounded-lg border border-border/60 bg-card px-2.5 py-2"
+                        className="flex items-center gap-3 rounded-lg border border-border/60 bg-card px-3 py-2"
                         key={member.id}
                       >
                         <div className="relative">
@@ -3841,7 +3857,7 @@ export function XtworkTeamView({
                   </div>
                 </section>
 
-                <section className="border-t border-border/60 pt-3">
+                <section className="border-t border-border/60 pt-4">
                   <Button
                     className="w-full"
                     onClick={() => setConfirmAction({ kind: "leave_team" })}
@@ -3871,7 +3887,7 @@ export function XtworkTeamView({
         >
           {lightboxImage ? (
             <>
-              <div className="flex items-center justify-between border-b border-border/60 px-4 py-3 pr-12">
+              <div className="flex items-center justify-between gap-3 border-b border-border/60 px-4 py-3 pr-12">
                 <span className="truncate text-sm font-medium text-foreground">
                   {lightboxImage.name}
                 </span>
