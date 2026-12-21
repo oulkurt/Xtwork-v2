@@ -1,57 +1,60 @@
 # Brand identity and built-in agent icons
 
-## Overview
+## Two sizes, one character
 
-小瞳 Work (`xtwork-v2`) uses a three-tier icon system built on the 小瞳 silhouette. The mark pairs a floating over-ear headphone arch and thick rounded earcups with an outward-flaring bob-hair head, a tilted forehead hair-clip, and pure white `| <` eyes.
+小瞳 Work uses **L2** for the app and Dock. The warm white background reaches all four edges of the 1024 × 1024 canvas with 0 px of transparent padding. Leave the corner mask to macOS so the system does not add a second rim around an inset icon.
 
-1. Desktop and launcher icons (`app.png`, `icon-512x512.png`, `icon-192x192.png`, and `apple-touch-icon.png`) place a floating `Work!` speech pill above the 小瞳 character inside a white Liquid Glass squircle.
-2. Small UI and browser icons (`favicon-32x32.png`, `favicon-16x16.png`, and `favicon.ico`) drop the `Work!` pill so 16px sidebar wordmarks and browser tabs stay legible.
-3. The built-in 小瞳 Agent provider glyph (`packages/provider-pi/src/client.ts`) renders the same headphone-halo and bob-hair geometry as a two-path `24x24` monochrome vector mark.
+The white speech bubble has a 16-unit charcoal outline and a tail pointing toward the red head peeking up from the bottom. The ink-black `Work!` is an inline path outlined from `AlloVar-Bold-ROND100`. The SVG needs no installed fonts, text layout, or filters.
+
+At 16 px, the **R3 × Palette B** badge keeps the headphones, round eye and wink. The full head fills a 24 × 24 viewBox without the bubble. The browser uses the light variant on a transparent background. The built-in 小瞳 Agent adapts to the active theme.
 
 ## Palette
 
-- `#FFFFFF`: White Liquid Glass squircle base, `Work!` pill fill, forehead hair-clip, and `| <` eyes.
-- `#60A8F0`: Sky-blue character body and `小瞳 Agent` usage chart color.
-- `#78C0FF`: Directional inner Liquid Glass bevel highlight on both the headphone arch and the bob-hair head.
-- `#303030`: Charcoal `ui-rounded` text for `Work!` inside the speech pill.
-- `#909090`: Outer Liquid Glass squircle hairline and bottom refraction edge.
+| Color | Use |
+| --- | --- |
+| `#A4232E` | 科学城红, the reference red for the palette |
+| `#DF2036` | Main red for L2, static marks, the light-theme Agent and its usage chart |
+| `#FA4858` | Agent head on dark surfaces |
+| `#FFFFFF` | Speech bubble and eyes in both themes |
+| `#F4F3EE` | Full-bleed L2 background |
+| `#363536` | Charcoal bubble outline |
+| `#111111` | Ink-black `Work!` lettering |
 
 ## Asset inventory
 
-All icon files live in [overlay/brand/icons/](../overlay/brand/icons/). [scripts/prepare.mjs](../scripts/prepare.mjs) copies the web icons into `apps/web/public/`, and [scripts/build-desktop.mjs](../scripts/build-desktop.mjs) copies `app.png` into `resources/icon.png`.
+| File | Size and format | Use |
+| --- | --- | --- |
+| [app.svg](../overlay/brand/icons/app.svg) | 1024 × 1024 SVG | L2 master for all four launcher PNGs |
+| [app.png](../overlay/brand/icons/app.png) | 1024 × 1024 RGBA PNG | Desktop and Dock |
+| [icon-512x512.png](../overlay/brand/icons/icon-512x512.png) | 512 × 512 RGBA PNG | Large web manifest icon |
+| [icon-192x192.png](../overlay/brand/icons/icon-192x192.png) | 192 × 192 RGBA PNG | Standard web manifest icon |
+| [apple-touch-icon.png](../overlay/brand/icons/apple-touch-icon.png) | 180 × 180 opaque RGB PNG | Apple touch icon |
+| [mark.svg](../overlay/brand/icons/mark.svg) | 1024 × 1024 SVG | R3 master for favicons |
+| [favicon-32x32.png](../overlay/brand/icons/favicon-32x32.png) | 32 × 32 RGBA PNG | Browser and classic wordmark |
+| [favicon-16x16.png](../overlay/brand/icons/favicon-16x16.png) | 16 × 16 RGBA PNG | Compact browser tab |
+| [favicon.ico](../overlay/brand/icons/favicon.ico) | 16, 24 and 32 px ICO | Multi-resolution fallback |
+| [agent-mark.svg](../overlay/brand/icons/agent-mark.svg) | 24 × 24 SVG | Light-theme reference for the Agent |
 
-| File | Dimensions and format | Variant | Usage |
-| --- | --- | --- | --- |
-| [app.svg](../overlay/brand/icons/app.svg) | `1024x1024` SVG | `Work!` pill Liquid Glass | Desktop app icon vector source |
-| [app.png](../overlay/brand/icons/app.png) | `1024x1024` RGBA PNG | `824x824` macOS squircle with `Work!` pill | macOS `.app` and Dock icon |
-| [icon-512x512.png](../overlay/brand/icons/icon-512x512.png) | `512x512` RGBA PNG | `Work!` pill Liquid Glass | Web manifest large icon |
-| [icon-192x192.png](../overlay/brand/icons/icon-192x192.png) | `192x192` RGBA PNG | `Work!` pill Liquid Glass | Web manifest standard icon |
-| [apple-touch-icon.png](../overlay/brand/icons/apple-touch-icon.png) | `180x180` opaque PNG | Full-bleed `Work!` pill Liquid Glass | Apple touch icon without transparent corners |
-| [mark.svg](../overlay/brand/icons/mark.svg) | `1024x1024` SVG | Pure graphic Liquid Glass | Standalone full-silhouette color mark |
-| [favicon-32x32.png](../overlay/brand/icons/favicon-32x32.png) | `32x32` RGBA PNG | Pure graphic Liquid Glass | Browser favicon, sidebar wordmark, and standalone page header |
-| [favicon-16x16.png](../overlay/brand/icons/favicon-16x16.png) | `16x16` RGBA PNG | Pure graphic Liquid Glass | Compact browser favicon |
-| [favicon.ico](../overlay/brand/icons/favicon.ico) | `16`, `24`, and `32` ICO | Pure graphic Liquid Glass | Multi-resolution favicon fallback |
-| [agent-mark.svg](../overlay/brand/icons/agent-mark.svg) | `24x24` SVG | Monochrome two-path glyph | Canonical vector matching `packages/provider-pi/src/client.ts` |
+[scripts/build-desktop.mjs](../scripts/build-desktop.mjs) copies `app.png` to `resources/icon.png`. [scripts/prepare.mjs](../scripts/prepare.mjs) copies the six web assets to `apps/web/public/`. Both scripts use the committed rasters as supplied. When changing a master, render each target size from its SVG and keep all launcher pixels opaque.
 
-## Built-in agent patch wiring
+## Built-in Agent
 
-[050-debrand-pi-to-xiaotong.patch](../overlay/patches/050-debrand-pi-to-xiaotong.patch) applies two brand changes to the upstream Pi provider package:
+[Patch 050](../overlay/patches/050-debrand-pi-to-xiaotong.patch) sets `piClient.icon` in `packages/provider-pi/src/client.ts`. The first filled path joins the head and earcups. The second draws both eyes in white. Each subpath is closed. The existing `ProviderPackageIcon` reads the light and dark fills directly. The patch also sets the Agent color in `usageProviders.ts`.
 
-- `packages/provider-pi/src/client.ts` sets `piClient.icon` to the two-path `24x24` 小瞳 silhouette (`fill: { light: "#0F0F0F", dark: "#F5F5F5" }`). The first path draws the bob-hair head with `fillRule: "evenodd"` cutouts for the hair-clip and `| <` eyes, and the second path draws the floating headphone arch.
-- `apps/web/src/components/usage/usageProviders.ts` updates the `pi` (`小瞳 Agent`) accent color from `#4d9f8a` to `#60A8F0`.
-
-Third-party model vendor icons are documented in [model-channel-provider-icons.md](./model-channel-provider-icons.md).
+The classic [wordmark](../overlay/files/apps/web/src/components/xtwork/XtworkBrandWordmark.tsx) loads the 32 px favicon. Selectable Trazo stickers and [model channel provider icons](./model-channel-provider-icons.md) have separate artwork.
 
 ## Visual verification
 
-![Brand assets in light mode](./screenshots/brand-identity/brand-assets-light.png)
+The top row previews the committed PNGs. The bottom row shows the provider paths at the indicated CSS pixel sizes.
 
-![Brand assets in dark mode](./screenshots/brand-identity/brand-assets-dark.png)
+![L2, favicons and the light-theme Agent](./screenshots/brand-identity/brand-assets-light.png)
+
+![L2, favicons and the dark-theme Agent](./screenshots/brand-identity/brand-assets-dark.png)
 
 ## Checks
 
-Run these commands after changing brand icons or `050-debrand-pi-to-xiaotong.patch`:
-
 - `node scripts/prepare.mjs`
-- `node scripts/check-all.mjs --diff HEAD`
-- `node scripts/check-repo-invariants.mjs --diff HEAD`
+- `node scripts/check-all.mjs`
+- `node scripts/check-docs.mjs`
+- `node scripts/check-repo-invariants.mjs --diff origin/main`
+- `git diff --check`
