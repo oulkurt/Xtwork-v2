@@ -5,7 +5,7 @@ import {
   type FeedbackBoardIntent,
 } from "../components/feedback/XtworkFeedbackBoard";
 
-interface FeedbackRouteSearch {
+export interface FeedbackRouteSearch {
   readonly compose?: string;
   readonly threadId?: string;
   readonly fromError?: string;

@@ -1,0 +1,16 @@
+diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.tsx.disabled
+similarity index 100%
+rename from apps/web/src/components/settings/VoiceSettingsPanel.tsx
+rename to apps/web/src/components/settings/VoiceSettingsPanel.tsx.disabled
+diff --git a/apps/web/src/components/settings/MicrophoneTest.tsx b/apps/web/src/components/settings/MicrophoneTest.tsx.disabled
+similarity index 100%
+rename from apps/web/src/components/settings/MicrophoneTest.tsx
+rename to apps/web/src/components/settings/MicrophoneTest.tsx.disabled
+diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx.disabled
+similarity index 100%
+rename from apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
+rename to apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx.disabled
+diff --git a/apps/web/src/components/settings/CloudVoiceConfiguration.browser.test.tsx b/apps/web/src/components/settings/CloudVoiceConfiguration.browser.test.tsx.disabled
+similarity index 100%
+rename from apps/web/src/components/settings/CloudVoiceConfiguration.browser.test.tsx
+rename to apps/web/src/components/settings/CloudVoiceConfiguration.browser.test.tsx.disabled

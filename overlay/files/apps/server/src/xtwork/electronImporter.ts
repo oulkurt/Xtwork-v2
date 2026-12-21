@@ -11,16 +11,16 @@ import type { VaultSummary } from "./vaultTypes.ts";
 export interface ElectronDataSourceInfo {
   readonly sourceDir: string;
   readonly label: string;
-  readonly planningDbPath?: string;
+  readonly planningDbPath?: string | undefined;
   readonly calendarEventCount: number;
   readonly calendarGroupCount: number;
   readonly tagCount: number;
   readonly calendarReminderCount: number;
-  readonly vaultConfigPath?: string;
-  readonly vaultRootPath?: string;
-  readonly vaultDisplayName?: string;
-  readonly vaultInboxPath?: string;
-  readonly vaultAllowAgentWrites?: boolean;
+  readonly vaultConfigPath?: string | undefined;
+  readonly vaultRootPath?: string | undefined;
+  readonly vaultDisplayName?: string | undefined;
+  readonly vaultInboxPath?: string | undefined;
+  readonly vaultAllowAgentWrites?: boolean | undefined;
 }
 
 export interface ElectronCalendarImportResult {
@@ -38,18 +38,18 @@ export interface ElectronVaultImportResult {
 }
 
 interface RawElectronVaultJson {
-  readonly rootPath?: unknown;
-  readonly displayName?: unknown;
-  readonly inboxPath?: unknown;
-  readonly allowAgentWrites?: unknown;
+  readonly rootPath?: unknown | undefined;
+  readonly displayName?: unknown | undefined;
+  readonly inboxPath?: unknown | undefined;
+  readonly allowAgentWrites?: unknown | undefined;
 }
 
 function readElectronVaultMeta(sourceDir: string): {
-  readonly vaultConfigPath?: string;
-  readonly vaultRootPath?: string;
-  readonly vaultDisplayName?: string;
-  readonly vaultInboxPath?: string;
-  readonly vaultAllowAgentWrites?: boolean;
+  readonly vaultConfigPath?: string | undefined;
+  readonly vaultRootPath?: string | undefined;
+  readonly vaultDisplayName?: string | undefined;
+  readonly vaultInboxPath?: string | undefined;
+  readonly vaultAllowAgentWrites?: boolean | undefined;
 } {
   const vaultJsonPath = join(sourceDir, "vault.json");
   if (existsSync(vaultJsonPath)) {
@@ -184,8 +184,8 @@ export function inspectElectronSourceDir(
 }
 
 export function detectElectronSources(options?: {
-  readonly homeDir?: string;
-  readonly customDir?: string;
+  readonly homeDir?: string | undefined;
+  readonly customDir?: string | undefined;
 }): ElectronDataSourceInfo[] {
   const home = options?.homeDir ?? homedir();
   const candidates: Array<{ readonly dir: string; readonly label: string }> = [

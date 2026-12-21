@@ -1067,7 +1067,7 @@ it("guards detail replies against IME composition, error-empty overlap, draft cl
     authorName: "Richard Lin",
   };
   const updatedItem = { ...sampleItem, replyCount: 1, replies: [nextReply] };
-  resolveReply?.(jsonResponse({ item: updatedItem, reply: nextReply }));
+  (resolveReply as ((value: Response) => void) | null)?.(jsonResponse({ item: updatedItem, reply: nextReply }));
 
   await expect.element(page.getByText("回复（1）")).toBeVisible();
   await expect.element(replyBox).toHaveValue("第一段回复（继续补充中）");

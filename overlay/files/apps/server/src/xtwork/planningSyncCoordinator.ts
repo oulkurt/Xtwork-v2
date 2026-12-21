@@ -45,8 +45,10 @@ export function createPlanningSyncCoordinator(options: {
     await options.nativeClient.remove(item.entity, {
       targetId: item.targetId,
       identity: item.promaEntityId,
-      calendarItemIdentifier: item.calendarItemIdentifier,
-      startAt: item.nativeStartAt,
+      ...(item.calendarItemIdentifier !== undefined
+        ? { calendarItemIdentifier: item.calendarItemIdentifier }
+        : {}),
+      ...(item.nativeStartAt !== undefined ? { startAt: item.nativeStartAt } : {}),
     });
     options.store.completePlanningSyncCleanup(item);
   };
@@ -57,7 +59,9 @@ export function createPlanningSyncCoordinator(options: {
         await options.nativeClient.remove(item.connection.entity, {
           targetId: item.connection.targetId,
           identity: item.promaEntityId,
-          calendarItemIdentifier: item.calendarItemIdentifier,
+          ...(item.calendarItemIdentifier !== undefined
+            ? { calendarItemIdentifier: item.calendarItemIdentifier }
+            : {}),
         });
       }
       options.store.completePlanningNativeOutbox(item);
@@ -217,7 +221,9 @@ export function createPlanningSyncCoordinator(options: {
       const identifiers = await options.nativeClient.upsert("calendar", {
         targetId: item.profile.targetId,
         identity: item.promaEntityId,
-        calendarItemIdentifier: item.calendarItemIdentifier,
+        ...(item.calendarItemIdentifier !== undefined
+          ? { calendarItemIdentifier: item.calendarItemIdentifier }
+          : {}),
         title: event.title,
         notes: event.notes,
         startAt: event.startAt,
@@ -236,7 +242,9 @@ export function createPlanningSyncCoordinator(options: {
     const identifiers = await options.nativeClient.upsert("reminder", {
       targetId: item.profile.targetId,
       identity: item.promaEntityId,
-      calendarItemIdentifier: item.calendarItemIdentifier,
+      ...(item.calendarItemIdentifier !== undefined
+        ? { calendarItemIdentifier: item.calendarItemIdentifier }
+        : {}),
       title: todo.title,
       notes: todo.notes,
       dueAt: todo.dueAt,

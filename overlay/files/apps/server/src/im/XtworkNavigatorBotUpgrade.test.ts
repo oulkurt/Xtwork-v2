@@ -10,7 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vite-plus/test";
+import { assert, describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import { imToolAllowed, runNavigatorMemoryTool } from "./XtworkImMcp.ts";
@@ -18,6 +18,7 @@ import { XtworkImMemory } from "./XtworkImMemory.ts";
 import {
   DEFAULT_LEADER_ID,
   ImApprovals,
+  ImError,
   normalizeExecutionContext,
 } from "./XtworkImSecurity.ts";
 import {
@@ -214,6 +215,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(botEditAttempt._tag).toBe("Failure");
           if (botEditAttempt._tag === "Failure") {
+            assert.instanceOf(botEditAttempt.failure, ImError);
             expect(botEditAttempt.failure.code).toBe("USER_MEMORY_LOCKED");
           }
 
@@ -226,6 +228,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(botDeleteAttempt._tag).toBe("Failure");
           if (botDeleteAttempt._tag === "Failure") {
+            assert.instanceOf(botDeleteAttempt.failure, ImError);
             expect(botDeleteAttempt.failure.code).toBe("USER_MEMORY_LOCKED");
           }
 
@@ -356,6 +359,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             senderRole: "member",
             replyAudience: "group",
             isolatedWorkspaceRoot: join(dir, "ws-grp"),
+            companionScope: "group:grp-alpha",
           });
           const groupExec = {
             turnId: RunId.make("run-grp-1"),
@@ -440,15 +444,14 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
           const mentions = yield* makeLeaderMentionService({
             leaders,
             orchestrator: fakeOrch.service as never,
-            ensureLeaderThread: (leaderId) =>
-              Effect.gen(function* () {
+            ensureLeaderThread: (leaderId) => Effect.gen(function* () {
                 const l = (yield* leaders.getLeader(leaderId))!;
                 if (l.pinnedThreadId) return { leader: l, threadId: l.pinnedThreadId };
                 const tid = `xtwork-leader-${l.id}-pinned`;
                 fakeOrch.registerThread({ id: tid, projectId: "proj-scratch", title: l.name });
                 const updated = (yield* leaders.updateLeader(l.id, { pinnedThreadId: tid }))!;
                 return { leader: updated, threadId: tid };
-              }),
+              }) as never,
             pollIntervalMs: 10,
           });
 
@@ -492,6 +495,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(pausedFail._tag).toBe("Failure");
           if (pausedFail._tag === "Failure") {
+            assert.instanceOf(pausedFail.failure, ImError);
             expect(pausedFail.failure.code).toBe("LEADER_PAUSED");
           }
 
@@ -504,6 +508,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(protectedFail._tag).toBe("Failure");
           if (protectedFail._tag === "Failure") {
+            assert.instanceOf(protectedFail.failure, ImError);
             expect(protectedFail.failure.code).toBe("PROTECTED_ORIGIN_FORBIDDEN");
           }
 
@@ -516,6 +521,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(selfFail._tag).toBe("Failure");
           if (selfFail._tag === "Failure") {
+            assert.instanceOf(selfFail.failure, ImError);
             expect(selfFail.failure.code).toBe("SELF_MENTION");
           }
         }).pipe(Effect.provide(makeTempSqliteLayer(join(dir, "state.db")))),
@@ -559,7 +565,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
               Effect.gen(function* () {
                 const l = (yield* leaders.getLeader(leaderId))!;
                 return { leader: l, threadId: l.pinnedThreadId ?? `xtwork-leader-${l.id}-p` };
-              }),
+              }) as never,
           });
           const imServiceLayer = Layer.succeed(XtworkIm, {
             approvals: new ImApprovals(),
@@ -572,7 +578,7 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             eventsSince: () => [],
           });
           const authLayer = Layer.succeed(EnvironmentAuth, {
-            authenticateHttpRequest: (req) => {
+            authenticateHttpRequest: (req: { headers: { authorization?: string } }) => {
               const auth = req.headers.authorization;
               if (auth === "Bearer desktop-token") {
                 return Effect.succeed({

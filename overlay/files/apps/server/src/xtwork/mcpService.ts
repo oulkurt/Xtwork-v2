@@ -40,6 +40,7 @@ import {
 } from "@t3tools/shared/xtworkMcp";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -544,10 +545,9 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           const pendingOriginal = migrationPendingOriginals.get(config.id);
           if (pendingOriginal !== undefined) {
             const redactedMeta = redactMcpServerConfig(config) as unknown as Record<string, unknown>;
-            const clonedOriginal = JSON.parse(JSON.stringify(pendingOriginal)) as Record<string, unknown>;
             return {
               ...redactedMeta,
-              transport: clonedOriginal.transport,
+              transport: pendingOriginal.transport,
             };
           }
           return redactMcpServerConfig(config) as unknown as Record<string, unknown>;
@@ -859,26 +859,27 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
     };
 
     let client: McpClientConnection | undefined;
+    const transport = config.transport;
     try {
-      if (config.transport.type === "stdio") {
-        const vaultEnvKeys = config.transport.secretEnvKeys.filter((key) => !hasOwn(config.transport.env, key));
+      if (transport.type === "stdio") {
+        const vaultEnvKeys = transport.secretEnvKeys.filter((key) => !hasOwn(transport.env, key));
         const secretEnv = await readSecretValues(vaultEnvKeys, (key) =>
           envSecretKey(serverId, key),
         );
         if (runtime.generation !== generation) {
           return;
         }
-        const templateValues: Record<string, string> = { ...secretEnv, ...config.transport.env };
+        const templateValues: Record<string, string> = { ...secretEnv, ...transport.env };
         const expandedEnv: Record<string, string> = {};
         for (const [key, value] of Object.entries(secretEnv)) {
           expandedEnv[key] = expandRuntimeTemplate(value, templateValues);
         }
-        for (const [key, value] of Object.entries(config.transport.env)) {
+        for (const [key, value] of Object.entries(transport.env)) {
           expandedEnv[key] = expandRuntimeTemplate(value, templateValues);
         }
-        const expandedArgs = config.transport.args.map((arg) => expandRuntimeTemplate(arg, expandedEnv));
+        const expandedArgs = transport.args.map((arg) => expandRuntimeTemplate(arg, expandedEnv));
         const stdioSecretValuesMap: Record<string, string> = { ...secretEnv };
-        for (const key of config.transport.secretEnvKeys) {
+        for (const key of transport.secretEnvKeys) {
           const expandedValue = hasOwn(expandedEnv, key) ? expandedEnv[key] : undefined;
           if (typeof expandedValue === "string" && expandedValue.length > 0) {
             stdioSecretValuesMap[`__expanded__:${key}`] = expandedValue;
@@ -895,10 +896,10 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           }
         }
         runtime.secretEnv = stdioSecretValuesMap;
-        const resolvedCommand = expandHomePath(config.transport.command, resolvedHomeDir);
+        const resolvedCommand = expandHomePath(transport.command, resolvedHomeDir);
         const resolvedCwd =
-          config.transport.cwd !== undefined
-            ? expandHomePath(config.transport.cwd, resolvedHomeDir)
+          transport.cwd !== undefined
+            ? expandHomePath(transport.cwd, resolvedHomeDir)
             : undefined;
         client = await connectStdio({
           command: resolvedCommand,
@@ -917,17 +918,17 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
         }
         runtime.secretEnv = stdioSecretValuesMap;
       } else {
-        const vaultHeaderKeys = config.transport.secretHeaderKeys.filter(
-          (key) => !hasOwn(config.transport.headers, key),
+        const vaultHeaderKeys = transport.secretHeaderKeys.filter(
+          (key) => !hasOwn(transport.headers, key),
         );
         const secretHeaders = await readSecretValues(vaultHeaderKeys, (key) =>
           headerSecretKey(serverId, key),
         );
-        const paramKeys = config.transport.secretParamKeys ?? [];
-        const inlineUrlSecrets = extractUrlParamSecrets(config.transport.url, paramKeys, paramKeys).secrets;
+        const paramKeys = transport.secretParamKeys ?? [];
+        const inlineUrlSecrets = extractUrlParamSecrets(transport.url, paramKeys, paramKeys).secrets;
         const vaultParamKeys = paramKeys.filter((key) => !hasOwn(inlineUrlSecrets, key));
         const secretParams = await readSecretValues(vaultParamKeys, (key) => paramSecretKey(serverId, key));
-        const resolvedUrl = expandRuntimeUrlTemplate(config.transport.url, secretParams);
+        const resolvedUrl = expandRuntimeUrlTemplate(transport.url, secretParams);
         const missingParams = paramKeys.filter((key) => urlStillReferencesKey(resolvedUrl, key));
         if (missingParams.length > 0) {
           throw new McpTransportError(
@@ -936,7 +937,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
         }
 
         let accessToken: string | undefined;
-        if (config.transport.requiresOAuth) {
+        if (transport.requiresOAuth) {
           const refreshOutcome = await withMcpTimeout(
             config.startupTimeoutSec,
             `connect-time token refresh for "${serverId}"`,
@@ -966,7 +967,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
 
         const headerTemplateValues: Record<string, string> = {
           ...secretHeaders,
-          ...config.transport.headers,
+          ...transport.headers,
           ...secretParams,
           ...inlineUrlSecrets,
         };
@@ -974,11 +975,11 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
         for (const [key, value] of Object.entries(secretHeaders)) {
           expandedHeaders[key] = expandRuntimeTemplate(value, headerTemplateValues);
         }
-        for (const [key, value] of Object.entries(config.transport.headers)) {
+        for (const [key, value] of Object.entries(transport.headers)) {
           expandedHeaders[key] = expandRuntimeTemplate(value, headerTemplateValues);
         }
         const remoteSecretHeadersMap: Record<string, string> = { ...secretHeaders };
-        for (const key of config.transport.secretHeaderKeys) {
+        for (const key of transport.secretHeaderKeys) {
           const expandedValue = hasOwn(expandedHeaders, key) ? expandedHeaders[key] : undefined;
           if (typeof expandedValue === "string" && expandedValue.length > 0) {
             remoteSecretHeadersMap[`__expanded__:${key}`] = expandedValue;
@@ -1043,7 +1044,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
 
         client = await connectRemote({
           url: resolvedUrl,
-          transport: config.transport.transport,
+          transport: transport.transport,
           headers: expandedHeaders,
           ...(accessToken !== undefined ? { accessToken } : {}),
           getAccessToken: dynamicAccessToken,
@@ -1310,7 +1311,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
             const redactedExisting = redactMcpServerConfig(existing);
             const restoredArgs =
               redactedExisting.transport.type === "stdio" &&
-              JSON.stringify(config.transport.args) === JSON.stringify(redactedExisting.transport.args) &&
+              Equal.equals(config.transport.args, redactedExisting.transport.args) &&
               config.transport.args.some((arg) => arg.includes(MCP_REDACTED_PLACEHOLDER))
                 ? [...existing.transport.args]
                 : config.transport.args;
@@ -1360,7 +1361,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
             Object.keys(reprobe.urlParamSecrets).length > 0);
         configs.set(id, config);
         if (hasPendingPlaintextSecrets) {
-          migrationPendingOriginals.set(id, JSON.parse(JSON.stringify(config)) as Record<string, unknown>);
+          migrationPendingOriginals.set(id, { transport: structuredClone(config.transport) });
         } else {
           migrationPendingOriginals.delete(id);
         }

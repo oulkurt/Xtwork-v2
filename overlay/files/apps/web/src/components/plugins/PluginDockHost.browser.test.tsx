@@ -187,7 +187,7 @@ it("docks todo inline at wide viewport, keeps iframe warm across thread switches
     expect(document.querySelectorAll("[data-app-modal]").length).toBe(0);
 
     const todoFrame = page.frameLocator(page.getByTitle("待办"));
-    await todoFrame.locator("#quote-btn").click();
+    await todoFrame.getByRole("button", { name: "引用到当前对话" }).click();
     await vi.waitFor(() => {
       expect(quotedContexts).toHaveLength(1);
     });

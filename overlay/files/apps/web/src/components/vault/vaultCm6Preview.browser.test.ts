@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { EditorState, EditorView, markdown } from "./vendor/cm6.mjs";
+import { EditorState, EditorView, markdown } from "./vendor/cm6";
 import { fetchVaultMediaBlobUrl } from "./vaultClient";
 import {
   createVaultInteractionExtension,

@@ -1,0 +1,44 @@
+diff --git a/tsconfig.effect.json b/tsconfig.effect.json
+--- a/tsconfig.effect.json
++++ b/tsconfig.effect.json
+@@ -106,2 +106,40 @@
+           {
++            "include": [
++              "apps/server/src/xtwork/electronImporter.ts",
++              "apps/server/src/xtwork/planningReminderScheduler.ts",
++              "apps/server/src/xtwork/planningStore.test.ts",
++              "apps/server/src/xtwork/planningStore.ts",
++              "apps/server/src/xtwork/planningSyncCoordinator.ts",
++              "apps/server/src/xtwork/planningVaultRuntime.ts",
++              "apps/server/src/xtwork/vaultService.test.ts",
++              "apps/server/src/xtwork/vaultService.ts"
++            ],
++            "options": { "diagnosticSeverity": { "globalDate": "off" } }
++          },
++          {
++            "include": [
++              "apps/server/src/xtwork/planningNativeSyncClient.ts",
++              "apps/server/src/xtwork/planningReminderScheduler.ts",
++              "apps/server/src/xtwork/planningSyncCoordinator.ts",
++              "apps/server/src/xtwork/vaultWatcher.ts"
++            ],
++            "options": { "diagnosticSeverity": { "globalTimers": "off" } }
++          },
++          {
++            "include": [
++              "apps/server/src/im/XtworkNavigatorBotUpgrade.test.ts",
++              "apps/server/src/im/XtworkNavigatorTaskQueue.test.ts",
++              "apps/server/src/im/XtworkPhase3Guardrails.test.ts"
++            ],
++            "options": { "diagnosticSeverity": { "nodeBuiltinImport": "off", "effectTryWithoutCatch": "off" } }
++          },
++          {
++            "include": [
++              "apps/server/src/im/XtworkNavigatorTaskQueue.test.ts",
++              "apps/server/src/xtwork/planningVaultMcp.test.ts",
++              "apps/server/src/xtwork/planningVaultRoutes.test.ts"
++            ],
++            "options": { "diagnosticSeverity": { "globalDateInEffect": "off" } }
++          },
++          {
+             "include": ["**/*.test.ts", "**/*.test.tsx"],

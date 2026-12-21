@@ -20,7 +20,7 @@ import {
   normalizeExecutionContext,
 } from "./XtworkImSecurity.ts";
 import { XtworkIm, route as xtworkImRoute } from "./XtworkImService.ts";
-import { makeLeaderStore } from "./XtworkLeaderStore.ts";
+import { makeLeaderStore, type LeaderStore } from "./XtworkLeaderStore.ts";
 import {
   buildTaskExecutionPrompt,
   canTransitionTaskStatus,
@@ -298,7 +298,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
 
           yield* queue.kickLeader(DEFAULT_LEADER_ID);
           yield* waitUntil(() =>
-            queue.getTask(first.task.id).pipe(Effect.map((t) => t?.status === "done")),
+            queue.getTask(first.task.id).pipe(Effect.map((t) => t?.status === "done"), Effect.orElseSucceed(() => false)),
           );
 
           const finished = (yield* queue.getTask(first.task.id))!;
@@ -321,7 +321,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
           yield* leaders.updateLeader(DEFAULT_LEADER_ID, { status: "active" });
           yield* queue.kickLeader(DEFAULT_LEADER_ID);
           yield* waitUntil(() =>
-            queue.getTask(pausedTask.task.id).pipe(Effect.map((t) => t?.status === "done")),
+            queue.getTask(pausedTask.task.id).pipe(Effect.map((t) => t?.status === "done"), Effect.orElseSucceed(() => false)),
           );
           expect((yield* queue.getTask(pausedTask.task.id))!.status).toBe("done");
         }).pipe(Effect.provide(makeTempSqliteLayer(join(dir, "state.db")))),
@@ -335,8 +335,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
     const dir = await mkdtemp(join(tmpdir(), "xtwork-phase2-handoff-"));
     try {
       let queueRef: LeaderTaskQueueService | null = null;
-      let leadersRef: Awaited<ReturnType<typeof Effect.runPromise<Awaited<ReturnType<typeof makeLeaderStore>>>>> | null =
-        null;
+      let leadersRef: LeaderStore | null = null;
       let dispatchTurn = 0;
       const seenPrompts: Array<{ threadId: string; text: string }> = [];
       let secondLeaderId = "";
@@ -384,7 +383,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
               return { status: "completed", replyText: "已交接给研发领航员。" };
             }
             return { status: "completed", replyText: "研发领航员已完成回归验证。" };
-          }),
+          }) as never,
       });
 
       await Effect.runPromise(
@@ -413,7 +412,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
           });
 
           yield* waitUntil(() =>
-            queue.getTask(task.id).pipe(Effect.map((t) => t?.status === "blocked")),
+            queue.getTask(task.id).pipe(Effect.map((t) => t?.status === "blocked"), Effect.orElseSucceed(() => false)),
           );
           const blockedTask = (yield* queue.getTask(task.id))!;
           expect(blockedTask.status).toBe("blocked");
@@ -429,7 +428,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
           yield* waitUntil(() =>
             queue
               .getTask(task.id)
-              .pipe(Effect.map((t) => t?.leaderId === engLeader.id && t?.status === "done")),
+              .pipe(Effect.map((t) => t?.leaderId === engLeader.id && t?.status === "done"), Effect.orElseSucceed(() => false)),
           );
 
           const finalTask = (yield* queue.getTask(task.id))!;
@@ -549,10 +548,15 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
       expect(imToolAllowed("xtwork-task-abc-1", "navigator__task_handoff", true, false, true)).toBe(true);
 
       const groupImCtx = normalizeExecutionContext({
-        threadId: "xtwork-im-grp-1",
-        replyAudience: "group",
-        isProtected: true,
+        source: "im",
         leaderId: DEFAULT_LEADER_ID,
+        connectionId: "conn-1",
+        chatId: "grp-1",
+        chatKind: "group",
+        senderRole: "member",
+        replyAudience: "group",
+        isolatedWorkspaceRoot: null,
+        companionScope: "group:grp-1",
       });
 
       const fakeOrch = makeFakeOrchestrator();
@@ -592,7 +596,14 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
 
           const imExecFail = yield* runNavigatorTaskTool(
             imService,
-            { threadId: "xtwork-im-grp-1", execution: groupImCtx },
+            {
+              threadId: "xtwork-im-grp-1",
+              execution: {
+                turnId: RunId.make("run-group-1"),
+                threadId: ThreadId.make("xtwork-im-grp-1"),
+                context: groupImCtx,
+              },
+            },
             "navigator__task_update",
             { taskId: t1.id, status: "done" },
           ).pipe(Effect.result);
@@ -614,7 +625,7 @@ describe("Phase 2: Navigator background task queue, handoffs, wakeup, and securi
 
           const imServiceLayer = Layer.succeed(XtworkIm, imService);
           const authLayer = Layer.succeed(EnvironmentAuth, {
-            authenticateHttpRequest: (req) => {
+            authenticateHttpRequest: (req: { headers: { authorization?: string } }) => {
               const auth = req.headers.authorization;
               return Effect.succeed({
                 subject: auth === "Bearer desktop-token" ? "desktop-bootstrap" : "remote-client",

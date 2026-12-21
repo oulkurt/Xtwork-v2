@@ -18,7 +18,7 @@ export interface VaultCandidate {
   readonly path: string;
   readonly displayName: string;
   readonly isObsidianVault: boolean;
-  readonly isPromaManaged?: boolean;
+  readonly isPromaManaged?: boolean | undefined;
 }
 
 export type VaultFileKind = "markdown" | "image";
@@ -56,12 +56,12 @@ export interface VaultUserContextSnapshot {
 export interface VaultRenameInput {
   readonly relativePath: string;
   readonly name: string;
-  readonly expectedSha256?: string;
+  readonly expectedSha256?: string | undefined;
 }
 
 export interface VaultDeleteInput {
   readonly relativePath: string;
-  readonly expectedSha256?: string;
+  readonly expectedSha256?: string | undefined;
 }
 
 export interface VaultSavePastedImageInput {
@@ -102,8 +102,8 @@ export interface VaultReadResult {
 export interface VaultWriteInput {
   readonly relativePath: string;
   readonly content: string;
-  readonly expectedSha256?: string;
-  readonly createOnly?: boolean;
+  readonly expectedSha256?: string | undefined;
+  readonly createOnly?: boolean | undefined;
 }
 
 export type VaultWriteResult =
@@ -129,6 +129,6 @@ export interface VaultSearchHit {
 }
 
 export interface VaultConfigureOptions {
-  readonly inboxPath?: string;
-  readonly allowAgentWrites?: boolean;
+  readonly inboxPath?: string | undefined;
+  readonly allowAgentWrites?: boolean | undefined;
 }

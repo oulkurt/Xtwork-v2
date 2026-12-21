@@ -1045,11 +1045,7 @@ export const makeSkillExtractionService = Effect.fnUntraced(function* (
   const isThreadProtected = options?.isThreadProtected ?? defaultProtectedThreadCheck;
   const readAppLanguage =
     options?.readAppLanguage ??
-    (() =>
-      Effect.tryPromise({
-        try: () => readAppLanguageFromDisk(skills.baseDir),
-        catch: () => new Error("failed to read app language"),
-      }).pipe(Effect.orElseSucceed(() => DEFAULT_APP_LANGUAGE)));
+    (() => Effect.promise(() => readAppLanguageFromDisk(skills.baseDir)));
 
   const loadThreadData =
     options?.loadThreadData ??

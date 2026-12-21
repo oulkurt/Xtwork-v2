@@ -121,7 +121,7 @@ export function PromoteToNavigatorDialog() {
     closePromoteNavigatorDialog();
   };
 
-  const selectableProjects = projects.filter((p) => !p.isScratch && !p.archived);
+  const selectableProjects = projects.filter((p) => !p.isScratch && p.archivedAt === null);
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();

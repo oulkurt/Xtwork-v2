@@ -94,7 +94,7 @@ it.effect("registers all 27 first-party Calendar and Obsidian MCP tools with all
     const callTool = (
       name: string,
       args: Record<string, unknown>,
-      invocation = desktopInvocation,
+      invocation: McpInvocationContext.McpInvocationScope = desktopInvocation,
     ) =>
       server.callTool({ name, arguments: args }).pipe(
         Effect.provideService(McpSchema.McpServerClient, client),
@@ -152,7 +152,7 @@ it.effect("registers all 27 first-party Calendar and Obsidian MCP tools with all
     const subagentInvocation: McpInvocationContext.McpInvocationScope = {
       ...desktopInvocation,
       thread: {
-        ...desktopInvocation.thread!,
+        ...desktopInvocation.thread,
         subagent: true,
       },
     };

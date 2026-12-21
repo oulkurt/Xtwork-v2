@@ -272,8 +272,8 @@ export function PluginViewFrame({
         const rawTags = Array.isArray(request.tags) ? request.tags : [];
         const tags = rawTags
           .filter((item: unknown): item is string => typeof item === "string")
-          .map((item) => item.trim())
-          .filter((item) => item.length > 0 && item.length <= 40)
+          .map((item: string) => item.trim())
+          .filter((item: string) => item.length > 0 && item.length <= 40)
           .slice(0, 12);
         if (!title || title.length > 200 || todoItemId.length > 200 || description.length > 4000) {
           reply({ error: "Invalid task payload." });

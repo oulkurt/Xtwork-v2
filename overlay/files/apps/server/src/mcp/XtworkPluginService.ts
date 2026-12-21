@@ -571,14 +571,12 @@ const setFolderHandler = Effect.fn("XtworkPlugins.setFolder")(function* (
   const folderPath = body.value.folderPath;
   if (plugins.planningVault !== undefined && pluginId === "obsidian") {
     if (folderPath.trim()) {
-      try {
-        plugins.planningVault.vaultService.configureVault(folderPath);
-      } catch (error) {
-        return errorResponse(
-          error instanceof Error ? error.message : "无法配置 Vault 目录",
-          400,
-        );
-      }
+      const { vaultService } = plugins.planningVault;
+      const configured = yield* Effect.try({
+        try: () => vaultService.configureVault(folderPath),
+        catch: (error) => error instanceof Error ? error.message : "无法配置 Vault 目录",
+      }).pipe(Effect.result);
+      if (configured._tag === "Failure") return errorResponse(configured.failure, 400);
     } else {
       plugins.planningVault.vaultService.disconnectVault();
     }
