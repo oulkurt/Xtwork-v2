@@ -25,6 +25,7 @@ import { imageMimeTypeForPath } from "./vaultFileKind.ts";
 import type { VaultFocus } from "./vaultTypes.ts";
 
 const decodeJson = Schema.decodeUnknownEffect(Schema.Json);
+const decodeJsonText = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 const MAX_STREAM_MEDIA_BYTES = 25 * 1024 * 1024;
 
 const jsonResponse = (payload: unknown, status = 200) =>
@@ -84,14 +85,8 @@ const readOptionalJsonObject = Effect.fn("XtworkPlanningVault.readOptionalJsonOb
   if (Option.isNone(text)) return Option.none<Record<string, unknown>>();
   const trimmed = text.value.trim();
   if (!trimmed) return Option.some<Record<string, unknown>>({});
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    return isRecord(parsed)
-      ? Option.some<Record<string, unknown>>(parsed)
-      : Option.none<Record<string, unknown>>();
-  } catch {
-    return Option.none<Record<string, unknown>>();
-  }
+  const parsed = yield* decodeJsonText(trimmed).pipe(Effect.option);
+  return Option.filter(parsed, isRecord);
 });
 
 function parseOptionalNumberParam(raw: string | null): number | undefined {
@@ -112,6 +107,10 @@ function handleDomainError(error: unknown) {
     return errorResponse(message, 403);
   }
   return errorResponse(message, 400);
+}
+
+function domainResponse(run: () => HttpServerResponse.HttpServerResponse) {
+  return Effect.try({ try: run, catch: handleDomainError }).pipe(Effect.catch(Effect.succeed));
 }
 
 function optionalString(obj: Record<string, unknown>, key: string): string | undefined {
@@ -158,16 +157,14 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (!auth.ok) return auth.response;
     const url = requestUrl(auth.request);
     if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
-    try {
+    return yield* domainResponse(() => {
       const events = runtime.store.listCalendarEvents({
         from: parseOptionalNumberParam(url.value.searchParams.get("from")),
         to: parseOptionalNumberParam(url.value.searchParams.get("to")),
         limit: parseOptionalNumberParam(url.value.searchParams.get("limit")),
       });
       return jsonResponse({ events });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const createEvent = Effect.fn("XtworkCalendar.createEvent")(function* () {
@@ -186,7 +183,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
           return triggerAt !== undefined ? [{ triggerAt }] : [];
         })
       : undefined;
-    try {
+    return yield* domainResponse(() => {
       const event = runtime.store.createCalendarEvent({
         title,
         notes: optionalString(data, "notes"),
@@ -202,9 +199,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       runtime.emitPlanningChanged(["calendar_events", "reminders"]);
       runtime.syncCoordinator.notifyLocalChanged();
       return jsonResponse({ event }, 201);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const updateEvent = Effect.fn("XtworkCalendar.updateEvent")(function* () {
@@ -216,7 +211,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     const body = yield* readJsonObject(auth.request, 256);
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const data = body.value;
-    try {
+    return yield* domainResponse(() => {
       const event = runtime.store.updateCalendarEvent({
         id,
         title: optionalString(data, "title"),
@@ -234,9 +229,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       runtime.emitPlanningChanged(["calendar_events"]);
       runtime.syncCoordinator.notifyLocalChanged();
       return jsonResponse({ event });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const deleteEvent = Effect.fn("XtworkCalendar.deleteEvent")(function* () {
@@ -245,16 +238,14 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     const params = yield* HttpRouter.params;
     const id = params.id;
     if (!id) return errorResponse("缺少日程 id", 400);
-    try {
+    return yield* domainResponse(() => {
       const deleted = runtime.store.deleteCalendarEvent(id);
       if (deleted) {
         runtime.emitPlanningChanged(["calendar_events", "reminders"]);
         runtime.syncCoordinator.notifyLocalChanged();
       }
       return jsonResponse({ deleted });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const listGroups = Effect.fn("XtworkCalendar.listGroups")(function* () {
@@ -274,7 +265,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     const name = optionalString(body.value, "name");
     if (!name) return errorResponse("缺少分组名称", 400);
     const scope = body.value.scope === "todo" ? "todo" : "calendar";
-    try {
+    return yield* domainResponse(() => {
       const group = runtime.store.createPlanningGroup({
         scope,
         name,
@@ -283,9 +274,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       });
       runtime.emitPlanningChanged([scope === "todo" ? "todo_groups" : "calendar_groups"]);
       return jsonResponse({ group }, 201);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const updateGroup = Effect.fn("XtworkCalendar.updateGroup")(function* () {
@@ -297,7 +286,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     const body = yield* readJsonObject(auth.request, 32);
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const scope = body.value.scope === "todo" ? "todo" : "calendar";
-    try {
+    return yield* domainResponse(() => {
       const group = runtime.store.updatePlanningGroup({
         id,
         scope,
@@ -308,9 +297,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       if (!group) return errorResponse("分组不存在", 404);
       runtime.emitPlanningChanged([scope === "todo" ? "todo_groups" : "calendar_groups"]);
       return jsonResponse({ group });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const deleteGroup = Effect.fn("XtworkCalendar.deleteGroup")(function* () {
@@ -345,16 +332,14 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const name = optionalString(body.value, "name");
     if (!name) return errorResponse("缺少标签名称", 400);
-    try {
+    return yield* domainResponse(() => {
       const tag = runtime.store.createPlanningTag({
         name,
         color: optionalString(body.value, "color"),
       });
       runtime.emitPlanningChanged(["tags"]);
       return jsonResponse({ tag }, 201);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const updateTag = Effect.fn("XtworkCalendar.updateTag")(function* () {
@@ -365,7 +350,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (!id) return errorResponse("缺少标签 id", 400);
     const body = yield* readJsonObject(auth.request, 32);
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
-    try {
+    return yield* domainResponse(() => {
       const tag = runtime.store.updatePlanningTag({
         id,
         name: optionalString(body.value, "name"),
@@ -374,9 +359,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       if (!tag) return errorResponse("标签不存在", 404);
       runtime.emitPlanningChanged(["tags"]);
       return jsonResponse({ tag });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const deleteTag = Effect.fn("XtworkCalendar.deleteTag")(function* () {
@@ -405,13 +388,11 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     const triggerAt = optionalNumber(body.value, "triggerAt");
     if (!targetId || triggerAt === undefined) return errorResponse("缺少 targetId 或 triggerAt", 400);
     const targetType = body.value.targetType === "todo" ? "todo" : "calendar_event";
-    try {
+    return yield* domainResponse(() => {
       const reminder = runtime.store.createPlanningReminder({ targetType, targetId, triggerAt });
       runtime.emitPlanningChanged(["reminders", "calendar_events"]);
       return jsonResponse({ reminder }, 201);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const updateReminder = Effect.fn("XtworkCalendar.updateReminder")(function* () {
@@ -424,14 +405,12 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const triggerAt = optionalNumber(body.value, "triggerAt");
     if (triggerAt === undefined) return errorResponse("缺少 triggerAt", 400);
-    try {
+    return yield* domainResponse(() => {
       const reminder = runtime.store.updatePlanningReminder(id, triggerAt);
       if (!reminder) return errorResponse("提醒不存在或已完成", 404);
       runtime.emitPlanningChanged(["reminders", "calendar_events"]);
       return jsonResponse({ reminder });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const acknowledgeReminder = Effect.fn("XtworkCalendar.acknowledgeReminder")(function* () {
@@ -456,14 +435,12 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const minutes = optionalNumber(body.value, "minutes");
     if (minutes === undefined) return errorResponse("缺少 minutes", 400);
-    try {
+    return yield* domainResponse(() => {
       const reminder = runtime.store.snoozePlanningReminder(id, minutes);
       if (!reminder) return errorResponse("提醒不存在或已处理", 404);
       runtime.emitPlanningChanged(["reminders"]);
       return jsonResponse({ reminder });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const deleteReminder = Effect.fn("XtworkCalendar.deleteReminder")(function* () {
@@ -542,7 +519,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     const title = optionalString(target, "title");
     const sourceTitle = optionalString(target, "sourceTitle") ?? "";
     if (!id || !title) return errorResponse("同步目标缺少 id 或 title", 400);
-    try {
+    return yield* domainResponse(() => {
       const profile = runtime.store.savePlanningSyncProfile({
         entity,
         target: { id, title, sourceTitle },
@@ -550,9 +527,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       });
       runtime.syncCoordinator.notifyLocalChanged();
       return jsonResponse({ profile });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const listNativeConnections = Effect.fn("XtworkCalendar.listNativeConnections")(function* () {
@@ -602,13 +577,11 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       canWrite: rawTarget.canWrite === true,
       isCloudBacked: rawTarget.isCloudBacked === true,
     };
-    try {
+    return yield* domainResponse(() => {
       const connection = runtime.store.connectPlanningNativeConnection({ entity, target });
       void runtime.syncCoordinator.runSync(true);
       return jsonResponse({ connection }, 201);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const disconnectNativeConnection = Effect.fn("XtworkCalendar.disconnectNativeConnection")(
@@ -685,14 +658,12 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const sourceDir = optionalString(body.value, "sourceDir");
     if (!sourceDir) return errorResponse("缺少 sourceDir", 400);
-    try {
+    return yield* domainResponse(() => {
       const result = importElectronCalendar({ store: runtime.store, sourceDir });
       runtime.emitPlanningChanged(["calendar_groups", "tags", "calendar_events", "reminders"]);
       runtime.syncCoordinator.notifyLocalChanged();
       return jsonResponse(result);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const getVaultConfigHandler = Effect.fn("XtworkVault.getConfig")(function* () {
@@ -707,7 +678,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (!auth.ok) return auth.response;
     const body = yield* readJsonObject(auth.request, 16);
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
-    try {
+    return yield* domainResponse(() => {
       const summary = runtime.vaultService.updateConfig({
         inboxPath: optionalString(body.value, "inboxPath"),
         allowAgentWrites:
@@ -716,20 +687,16 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
             : undefined,
       });
       return jsonResponse({ summary });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const selectDefaultVaultHandler = Effect.fn("XtworkVault.selectDefault")(function* () {
     const auth = yield* authorize(true);
     if (!auth.ok) return auth.response;
-    try {
+    return yield* domainResponse(() => {
       const summary = runtime.vaultService.selectDefaultVault();
       return jsonResponse({ summary });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const listVaultCandidatesHandler = Effect.fn("XtworkVault.listCandidates")(function* () {
@@ -745,7 +712,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const rootPath = optionalString(body.value, "rootPath");
     if (!rootPath) return errorResponse("缺少 rootPath", 400);
-    try {
+    return yield* domainResponse(() => {
       const summary = runtime.vaultService.configureVault(rootPath, {
         inboxPath: optionalString(body.value, "inboxPath"),
         allowAgentWrites:
@@ -754,9 +721,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
             : undefined,
       });
       return jsonResponse({ summary });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const authorizeCandidateHandler = Effect.fn("XtworkVault.authorizeCandidate")(function* () {
@@ -766,7 +731,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const rootPath = optionalString(body.value, "rootPath");
     if (!rootPath) return errorResponse("缺少 rootPath", 400);
-    try {
+    return yield* domainResponse(() => {
       const summary = runtime.vaultService.authorizeDiscoveredVault(rootPath, {
         inboxPath: optionalString(body.value, "inboxPath"),
         allowAgentWrites:
@@ -775,20 +740,16 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
             : undefined,
       });
       return jsonResponse({ summary });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const listVaultFilesHandler = Effect.fn("XtworkVault.listFiles")(function* () {
     const auth = yield* authorize(false);
     if (!auth.ok) return auth.response;
-    try {
+    return yield* domainResponse(() => {
       const entries = runtime.vaultService.getFileSystem().listFiles();
       return jsonResponse({ entries });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const searchVaultHandler = Effect.fn("XtworkVault.search")(function* () {
@@ -798,12 +759,10 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
     const query = url.value.searchParams.get("query") ?? "";
     const limit = parseOptionalNumberParam(url.value.searchParams.get("limit")) ?? 30;
-    try {
+    return yield* domainResponse(() => {
       const hits = runtime.vaultService.getFileSystem().searchNotes(query, limit);
       return jsonResponse({ hits });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const readVaultFileHandler = Effect.fn("XtworkVault.readFile")(function* () {
@@ -813,12 +772,10 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
     const path = url.value.searchParams.get("path");
     if (!path) return errorResponse("缺少 path 参数", 400);
-    try {
+    return yield* domainResponse(() => {
       const note = runtime.vaultService.getFileSystem().readFile(path);
       return jsonResponse(note);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const writeVaultFileHandler = Effect.fn("XtworkVault.writeFile")(function* () {
@@ -831,7 +788,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (!relativePath || content === undefined) {
       return errorResponse("缺少 relativePath 或 content", 400);
     }
-    try {
+    return yield* domainResponse(() => {
       const result = runtime.vaultService.getFileSystem().writeFile({
         relativePath,
         content,
@@ -843,9 +800,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       }
       runtime.emitVaultChanged();
       return jsonResponse(result);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const createUntitledHandler = Effect.fn("XtworkVault.createUntitled")(function* () {
@@ -855,16 +810,14 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const folderPath = optionalString(body.value, "folderPath");
     const content = optionalString(body.value, "content") ?? "";
-    try {
+    return yield* domainResponse(() => {
       const result =
         folderPath !== undefined
           ? runtime.vaultService.getFileSystem().createUntitledNoteInFolder(folderPath, content)
           : runtime.vaultService.createUntitledVaultFile();
       runtime.emitVaultChanged();
       return jsonResponse(result, 201);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const createFolderHandler = Effect.fn("XtworkVault.createFolder")(function* () {
@@ -874,13 +827,11 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const relativePath = optionalString(body.value, "relativePath");
     if (!relativePath) return errorResponse("缺少 relativePath", 400);
-    try {
+    return yield* domainResponse(() => {
       runtime.vaultService.createVaultFolder(relativePath);
       runtime.emitVaultChanged();
       return jsonResponse({ created: true, relativePath }, 201);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const renameVaultFileHandler = Effect.fn("XtworkVault.renameFile")(function* () {
@@ -891,7 +842,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     const relativePath = optionalString(body.value, "relativePath");
     const name = optionalString(body.value, "name");
     if (!relativePath || !name) return errorResponse("缺少 relativePath 或 name", 400);
-    try {
+    return yield* domainResponse(() => {
       const note = runtime.vaultService.getFileSystem().renameFile({
         relativePath,
         name,
@@ -899,9 +850,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       });
       runtime.emitVaultChanged();
       return jsonResponse(note);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const deleteVaultFileHandler = Effect.fn("XtworkVault.deleteFile")(function* () {
@@ -916,13 +865,11 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       (Option.isSome(body) ? optionalString(body.value, "expectedSha256") : undefined) ??
       (Option.isSome(url) ? url.value.searchParams.get("expectedSha256") ?? undefined : undefined);
     if (!relativePath) return errorResponse("缺少 relativePath", 400);
-    try {
+    return yield* domainResponse(() => {
       runtime.vaultService.getFileSystem().deleteFile({ relativePath, expectedSha256 });
       runtime.emitVaultChanged();
       return jsonResponse({ deleted: true });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const serveBinaryFile = (absolutePath: string | null) => {
@@ -955,12 +902,10 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     const notePath = url.value.searchParams.get("notePath");
     const src = url.value.searchParams.get("src");
     if (!notePath || !src) return errorResponse("缺少 notePath 或 src", 400);
-    try {
+    return yield* domainResponse(() => {
       const resolved = runtime.vaultService.getFileSystem().resolveMedia(notePath, src);
       return serveBinaryFile(resolved);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const getVaultImageHandler = Effect.fn("XtworkVault.getImage")(function* () {
@@ -970,28 +915,26 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(url)) return errorResponse("Invalid request URL.", 400);
     const path = url.value.searchParams.get("path");
     if (!path) return errorResponse("缺少 path", 400);
-    try {
+    return yield* domainResponse(() => {
       const resolved = runtime.vaultService.getFileSystem().resolveImage(path);
       return serveBinaryFile(resolved);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const pasteVaultImageHandler = Effect.fn("XtworkVault.pasteImage")(function* () {
     const auth = yield* authorize(true);
     if (!auth.ok) return auth.response;
     const contentType = (auth.request.headers["content-type"] ?? "").toLowerCase();
-    try {
-      if (contentType.includes("application/json")) {
-        const body = yield* readJsonObject(auth.request, 15_360);
-        if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
-        const noteRelativePath = optionalString(body.value, "noteRelativePath");
-        const mimeType = optionalString(body.value, "mimeType");
-        const base64 = optionalString(body.value, "base64");
-        if (!noteRelativePath || !mimeType || !base64) {
-          return errorResponse("缺少粘贴图片参数", 400);
-        }
+    if (contentType.includes("application/json")) {
+      const body = yield* readJsonObject(auth.request, 15_360);
+      if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
+      const noteRelativePath = optionalString(body.value, "noteRelativePath");
+      const mimeType = optionalString(body.value, "mimeType");
+      const base64 = optionalString(body.value, "base64");
+      if (!noteRelativePath || !mimeType || !base64) {
+        return errorResponse("缺少粘贴图片参数", 400);
+      }
+      return yield* domainResponse(() => {
         const saved = runtime.vaultService.getFileSystem().savePastedImage({
           noteRelativePath,
           mimeType,
@@ -1000,15 +943,17 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
         if (!saved) return errorResponse("图片格式非法或超过 10 MB 上限", 400);
         runtime.emitVaultChanged();
         return jsonResponse(saved, 201);
-      }
-      const noteRelativePath = decodeHeaderValue(auth.request.headers["x-xtwork-note-path"]);
-      const mimeType = contentType.split(";")[0]?.trim() || "image/png";
-      if (!noteRelativePath) return errorResponse("缺少 x-xtwork-note-path 请求头", 400);
-      const bufferOpt = yield* auth.request.arrayBuffer.pipe(
-        Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(10)),
-        Effect.option,
-      );
-      if (Option.isNone(bufferOpt)) return errorResponse("图片超过 10 MB 上限或读取失败", 413);
+      });
+    }
+    const noteRelativePath = decodeHeaderValue(auth.request.headers["x-xtwork-note-path"]);
+    const mimeType = contentType.split(";")[0]?.trim() || "image/png";
+    if (!noteRelativePath) return errorResponse("缺少 x-xtwork-note-path 请求头", 400);
+    const bufferOpt = yield* auth.request.arrayBuffer.pipe(
+      Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(10)),
+      Effect.option,
+    );
+    if (Option.isNone(bufferOpt)) return errorResponse("图片超过 10 MB 上限或读取失败", 413);
+    return yield* domainResponse(() => {
       const saved = runtime.vaultService.getFileSystem().savePastedImageBytes({
         noteRelativePath,
         mimeType,
@@ -1017,34 +962,34 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       if (!saved) return errorResponse("图片内容校验失败或格式不受支持", 400);
       runtime.emitVaultChanged();
       return jsonResponse(saved, 201);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const importVaultImageHandler = Effect.fn("XtworkVault.importImage")(function* () {
     const auth = yield* authorize(true);
     if (!auth.ok) return auth.response;
     const contentType = (auth.request.headers["content-type"] ?? "").toLowerCase();
-    try {
-      if (contentType.includes("application/json")) {
-        const body = yield* readJsonObject(auth.request, 64);
-        if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
-        const folderPath = optionalString(body.value, "folderPath") ?? "";
-        const sourcePath = optionalString(body.value, "sourcePath");
-        if (!sourcePath) return errorResponse("缺少 sourcePath", 400);
+    if (contentType.includes("application/json")) {
+      const body = yield* readJsonObject(auth.request, 64);
+      if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
+      const folderPath = optionalString(body.value, "folderPath") ?? "";
+      const sourcePath = optionalString(body.value, "sourcePath");
+      if (!sourcePath) return errorResponse("缺少 sourcePath", 400);
+      return yield* domainResponse(() => {
         const result = runtime.vaultService.getFileSystem().importImage({ folderPath, sourcePath });
         runtime.emitVaultChanged();
         return jsonResponse(result, 201);
-      }
-      const folderPath = decodeHeaderValue(auth.request.headers["x-xtwork-folder-path"]);
-      const fileName = decodeHeaderValue(auth.request.headers["x-xtwork-file-name"]);
-      if (!fileName) return errorResponse("缺少 x-xtwork-file-name 请求头", 400);
-      const bufferOpt = yield* auth.request.arrayBuffer.pipe(
-        Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(20)),
-        Effect.option,
-      );
-      if (Option.isNone(bufferOpt)) return errorResponse("图片超过 20 MB 导入上限", 413);
+      });
+    }
+    const folderPath = decodeHeaderValue(auth.request.headers["x-xtwork-folder-path"]);
+    const fileName = decodeHeaderValue(auth.request.headers["x-xtwork-file-name"]);
+    if (!fileName) return errorResponse("缺少 x-xtwork-file-name 请求头", 400);
+    const bufferOpt = yield* auth.request.arrayBuffer.pipe(
+      Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(20)),
+      Effect.option,
+    );
+    if (Option.isNone(bufferOpt)) return errorResponse("图片超过 20 MB 导入上限", 413);
+    return yield* domainResponse(() => {
       const result = runtime.vaultService.getFileSystem().importImageBytes({
         folderPath,
         fileName,
@@ -1052,9 +997,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       });
       runtime.emitVaultChanged();
       return jsonResponse(result, 201);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const setVaultFocusHandler = Effect.fn("XtworkVault.setFocus")(function* () {
@@ -1064,7 +1007,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const sessionId = optionalString(body.value, "sessionId") || "default";
     const focusRaw = body.value.focus;
-    try {
+    return yield* domainResponse(() => {
       if (focusRaw === null || focusRaw === undefined) {
         runtime.vaultService.setUserContext(sessionId, null);
         return jsonResponse({ focus: null });
@@ -1077,9 +1020,7 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
       };
       runtime.vaultService.setUserContext(sessionId, focus);
       return jsonResponse({ context: runtime.vaultService.getUserContext(sessionId) });
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   const getVaultFocusHandler = Effect.fn("XtworkVault.getFocus")(function* () {
@@ -1100,12 +1041,10 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const sourceDir = optionalString(body.value, "sourceDir");
     if (!sourceDir) return errorResponse("缺少 sourceDir", 400);
-    try {
+    return yield* domainResponse(() => {
       const result = importElectronVault({ vaultService: runtime.vaultService, sourceDir });
       return jsonResponse(result);
-    } catch (error) {
-      return handleDomainError(error);
-    }
+    });
   });
 
   return Layer.mergeAll(

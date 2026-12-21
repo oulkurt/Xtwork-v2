@@ -10,7 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vite-plus/test";
+import { assert, describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import { imToolAllowed, runNavigatorMemoryTool } from "./XtworkImMcp.ts";
@@ -18,6 +18,7 @@ import { XtworkImMemory } from "./XtworkImMemory.ts";
 import {
   DEFAULT_LEADER_ID,
   ImApprovals,
+  ImError,
   normalizeExecutionContext,
 } from "./XtworkImSecurity.ts";
 import {
@@ -214,7 +215,8 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(botEditAttempt._tag).toBe("Failure");
           if (botEditAttempt._tag === "Failure") {
-            expect((botEditAttempt.failure as { code: string }).code).toBe("USER_MEMORY_LOCKED");
+            assert.instanceOf(botEditAttempt.failure, ImError);
+            expect(botEditAttempt.failure.code).toBe("USER_MEMORY_LOCKED");
           }
 
           const botDeleteAttempt = yield* store
@@ -226,7 +228,8 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(botDeleteAttempt._tag).toBe("Failure");
           if (botDeleteAttempt._tag === "Failure") {
-            expect((botDeleteAttempt.failure as { code: string }).code).toBe("USER_MEMORY_LOCKED");
+            assert.instanceOf(botDeleteAttempt.failure, ImError);
+            expect(botDeleteAttempt.failure.code).toBe("USER_MEMORY_LOCKED");
           }
 
           const botSaved = yield* store.createMemory({
@@ -492,7 +495,8 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(pausedFail._tag).toBe("Failure");
           if (pausedFail._tag === "Failure") {
-            expect((pausedFail.failure as { code: string }).code).toBe("LEADER_PAUSED");
+            assert.instanceOf(pausedFail.failure, ImError);
+            expect(pausedFail.failure.code).toBe("LEADER_PAUSED");
           }
 
           const protectedFail = yield* mentions
@@ -504,7 +508,8 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(protectedFail._tag).toBe("Failure");
           if (protectedFail._tag === "Failure") {
-            expect((protectedFail.failure as { code: string }).code).toBe("PROTECTED_ORIGIN_FORBIDDEN");
+            assert.instanceOf(protectedFail.failure, ImError);
+            expect(protectedFail.failure.code).toBe("PROTECTED_ORIGIN_FORBIDDEN");
           }
 
           const selfFail = yield* mentions
@@ -516,7 +521,8 @@ describe("Phase 1: Sovereign Navigator memory, cross-thread @mentions, and promo
             .pipe(Effect.result);
           expect(selfFail._tag).toBe("Failure");
           if (selfFail._tag === "Failure") {
-            expect((selfFail.failure as { code: string }).code).toBe("SELF_MENTION");
+            assert.instanceOf(selfFail.failure, ImError);
+            expect(selfFail.failure.code).toBe("SELF_MENTION");
           }
         }).pipe(Effect.provide(makeTempSqliteLayer(join(dir, "state.db")))),
       );

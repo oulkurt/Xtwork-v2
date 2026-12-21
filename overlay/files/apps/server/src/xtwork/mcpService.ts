@@ -40,6 +40,7 @@ import {
 } from "@t3tools/shared/xtworkMcp";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -544,10 +545,9 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
           const pendingOriginal = migrationPendingOriginals.get(config.id);
           if (pendingOriginal !== undefined) {
             const redactedMeta = redactMcpServerConfig(config) as unknown as Record<string, unknown>;
-            const clonedOriginal = JSON.parse(JSON.stringify(pendingOriginal)) as Record<string, unknown>;
             return {
               ...redactedMeta,
-              transport: clonedOriginal.transport,
+              transport: pendingOriginal.transport,
             };
           }
           return redactMcpServerConfig(config) as unknown as Record<string, unknown>;
@@ -1311,7 +1311,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
             const redactedExisting = redactMcpServerConfig(existing);
             const restoredArgs =
               redactedExisting.transport.type === "stdio" &&
-              JSON.stringify(config.transport.args) === JSON.stringify(redactedExisting.transport.args) &&
+              Equal.equals(config.transport.args, redactedExisting.transport.args) &&
               config.transport.args.some((arg) => arg.includes(MCP_REDACTED_PLACEHOLDER))
                 ? [...existing.transport.args]
                 : config.transport.args;
@@ -1361,7 +1361,7 @@ export const makeMcpService = Effect.fnUntraced(function* (options?: MakeMcpServ
             Object.keys(reprobe.urlParamSecrets).length > 0);
         configs.set(id, config);
         if (hasPendingPlaintextSecrets) {
-          migrationPendingOriginals.set(id, JSON.parse(JSON.stringify(config)) as Record<string, unknown>);
+          migrationPendingOriginals.set(id, { transport: structuredClone(config.transport) });
         } else {
           migrationPendingOriginals.delete(id);
         }
