@@ -66,7 +66,8 @@ const server = join(resources, "server");
 rmSync(desktop, { recursive: true, force: true });
 cpSync(join(root, "shell"), desktop, { recursive: true });
 mkdirSync(resources, { recursive: true });
-cpSync(join(overlay, "brand", "icons", "app.png"), join(resources, "icon.png"));
+const icons = join(overlay, "brand", "icons");
+cpSync(join(icons, isMac ? "app-macos.png" : "app-windows.png"), join(resources, "icon.png"));
 writeFileSync(join(resources, "brand.json"), `${JSON.stringify(brand, null, 2)}\n`);
 
 // Use the exact Node distribution instead of copying the build machine's Node executable.
@@ -264,6 +265,11 @@ const config = {
     },
   },
 };
+if (isMac) {
+  cpSync(join(icons, "Assets.car"), join(resources, "Assets.car"));
+  config.resourcesExclude.push("Assets.car");
+  config.macos.icon = "resources/Assets.car";
+}
 if (publicKey) config.updates = { url: brand.updateUrl, publicKey, deltas: 0 };
 writeFileSync(join(desktop, "mygo.json"), `${JSON.stringify(config, null, 2)}\n`);
 

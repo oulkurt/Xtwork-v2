@@ -2,7 +2,7 @@
 
 ## Two sizes, one character
 
-小瞳 Work uses **L2** for the app and Dock. The warm white background reaches all four edges of the 1024 × 1024 canvas with 0 px of transparent padding. Leave the corner mask to macOS so the system does not add a second rim around an inset icon.
+小瞳 Work uses **L2** for the app and Dock. The warm white background reaches all four edges of the 1024 × 1024 master. Each desktop target applies its own frame once.
 
 The white speech bubble has a 16-unit charcoal outline and a tail pointing toward the red head peeking up from the bottom. The ink-black `Work!` is an inline path outlined from `AlloVar-Bold-ROND100`. The SVG needs no installed fonts, text layout, or filters.
 
@@ -25,7 +25,7 @@ At 16 px, the **R3 × Palette B** badge keeps the headphones, round eye and wink
 | File | Size and format | Use |
 | --- | --- | --- |
 | [app.svg](../overlay/brand/icons/app.svg) | 1024 × 1024 SVG | L2 master for all four launcher PNGs |
-| [app.png](../overlay/brand/icons/app.png) | 1024 × 1024 RGBA PNG | Desktop and Dock |
+| [app.png](../overlay/brand/icons/app.png) | 1024 × 1024 opaque RGBA PNG | Full-bleed reference |
 | [icon-512x512.png](../overlay/brand/icons/icon-512x512.png) | 512 × 512 RGBA PNG | Large web manifest icon |
 | [icon-192x192.png](../overlay/brand/icons/icon-192x192.png) | 192 × 192 RGBA PNG | Standard web manifest icon |
 | [apple-touch-icon.png](../overlay/brand/icons/apple-touch-icon.png) | 180 × 180 opaque RGB PNG | Apple touch icon |
@@ -35,7 +35,52 @@ At 16 px, the **R3 × Palette B** badge keeps the headphones, round eye and wink
 | [favicon.ico](../overlay/brand/icons/favicon.ico) | 16, 24 and 32 px ICO | Multi-resolution fallback |
 | [agent-mark.svg](../overlay/brand/icons/agent-mark.svg) | 24 × 24 SVG | Light-theme reference for the Agent |
 
-[scripts/build-desktop.mjs](../scripts/build-desktop.mjs) copies `app.png` to `resources/icon.png`. [scripts/prepare.mjs](../scripts/prepare.mjs) copies the six web assets to `apps/web/public/`. Both scripts use the committed rasters as supplied. When changing a master, render each target size from its SVG and keep all launcher pixels opaque.
+## Platform icons
+
+| Target | Source and frame | Packaged result |
+| --- | --- | --- |
+| macOS 26 / 27 | [AppIcon.icon](../overlay/brand/icons/AppIcon.icon/icon.json) layers the warm fill, [head](../overlay/brand/icons/AppIcon.icon/Assets/Head.svg) and [bubble with lettering](../overlay/brand/icons/AppIcon.icon/Assets/Bubble.svg). The head uses glass highlights. The bubble keeps its single charcoal outline. | [Assets.car](../overlay/brand/icons/Assets.car) with `CFBundleIconName` set to `AppIcon`. The system renders Default, Dark, Tinted and Clear appearances. |
+| macOS 13.5–15 and DMG | [app-macos.png](../overlay/brand/icons/app-macos.png) is Apple's 1024 px RGBA render. The 824 px continuous-corner plate is centered with a 100 px margin for the soft shadow. | mygo writes `AppIcon.icns`, sets `CFBundleIconFile` and copies the same file to `.VolumeIcon.icns` on the disk image. |
+| Windows 10 / 11 | [app-windows.svg](../overlay/brand/icons/app-windows.svg) → [app-windows.png](../overlay/brand/icons/app-windows.png). The 1024 px RGBA canvas holds an 896 px plate with a 64 px inset, 168 px corner radius, 12 px inner stroke and contact shadow. | mygo embeds 16, 24, 32, 48, 64, 128 and 256 px images in the executable's `.rsrc` for the taskbar and Start menu. NSIS uses the same sizes in `installer.ico` for installation and removal. |
+| Linux | Same rounded PNG as Windows | Standalone desktop icon |
+| Web / PWA and iOS | Opaque, full-bleed L2 at 192, 512 and 180 px | Manifest icons use `purpose: any`. Apple Touch uses the 180 px PNG. Favicons keep the separate R3 badge. |
+
+[scripts/build-desktop.mjs](../scripts/build-desktop.mjs) selects `resources/icon.png` by target OS. On macOS it also stages `resources/Assets.car` and passes that path as `macos.icon`. The ordinary resource scan excludes `Assets.car` because mygo reserves that name in `Contents/Resources`. Commit the compiled catalog and both desktop PNGs so CI can package them without Icon Composer. [scripts/prepare.mjs](../scripts/prepare.mjs) copies only the six web assets to `apps/web/public/`.
+
+The Windows plate dimensions are L2 design choices. The seven sizes cover [Microsoft's recommended minimum set](https://learn.microsoft.com/en-us/windows/apps/design/style/iconography/app-icon-construction). See also [Apple's Icon Composer guide](https://developer.apple.com/documentation/xcode/creating-your-app-icon-using-icon-composer) and the [Web App Manifest icon rules](https://www.w3.org/TR/appmanifest/#icon-masks).
+
+## Rebuild desktop assets
+
+Keep the paths from `app.svg` intact when refreshing the two Apple layers and the inner Windows group. Run from the repository root with Xcode 26.1.1. The `all` option includes the full 1024 px image in the standalone ICNS. Without it, the largest standalone image can be 256 px.
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode-26.1.1.app/Contents/Developer
+icons=overlay/brand/icons
+out=$(mktemp -d)
+"$DEVELOPER_DIR/usr/bin/actool" "$icons/AppIcon.icon" \
+  --compile "$out" --output-format human-readable-text \
+  --platform macosx --target-device mac --minimum-deployment-target 13.5 \
+  --standalone-icon-behavior all --app-icon AppIcon \
+  --output-partial-info-plist "$out/partial.plist"
+xcrun assetutil --info "$out/Assets.car" | grep AppIcon
+iconutil -c iconset "$out/AppIcon.icns" -o "$out/AppIcon.iconset"
+cp "$out/AppIcon.iconset/icon_512x512@2x.png" "$icons/app-macos.png"
+cp "$out/Assets.car" "$icons/Assets.car"
+```
+
+Render the Windows SVG at its native size with a temporary copy of resvg.
+
+```sh
+out=$(mktemp -d)
+npm install --prefix "$out" --no-audit --no-fund @resvg/resvg-js@2.6.2
+NODE_PATH="$out/node_modules" node --input-type=commonjs <<'JS'
+const fs = require("node:fs")
+const { Resvg } = require("@resvg/resvg-js")
+const base = "overlay/brand/icons/app-windows"
+const svg = fs.readFileSync(base + ".svg")
+fs.writeFileSync(base + ".png", new Resvg(svg).render().asPng())
+JS
+```
 
 ## Built-in Agent
 
@@ -44,6 +89,12 @@ At 16 px, the **R3 × Palette B** badge keeps the headphones, round eye and wink
 The classic [wordmark](../overlay/files/apps/web/src/components/xtwork/XtworkBrandWordmark.tsx) loads the 32 px favicon. Selectable Trazo stickers and [model channel provider icons](./model-channel-provider-icons.md) have separate artwork.
 
 ## Visual verification
+
+The first row compares a catalog render, the mygo ICNS fallback and the full-bleed master. Icon Composer supplied the six appearance previews. The taskbar simulations use PNGs extracted from the mygo ICO at 1:1 scale. Open the image at 100% to judge the small sizes. At 16 px the red head and wink carry the identity.
+
+![Desktop icons, Apple appearances and Windows taskbar sizes on light and dark surfaces](./screenshots/brand-identity/brand-desktop-platforms.png)
+
+### Web and Agent
 
 The top row previews the committed PNGs. The bottom row shows the provider paths at the indicated CSS pixel sizes.
 
