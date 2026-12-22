@@ -297,7 +297,7 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
 
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/60">
         <div
-          className={`h-full rounded-full transition-[width,background-color] duration-200 ease-out ${
+          className={`h-full rounded-full motion-safe:transition-[width,background-color] motion-reduce:transition-colors duration-200 ease-out ${
             nearBudget ? "bg-amber-500" : "bg-primary/70"
           }`}
           style={{ width: `${Math.round(usageRatio * 100)}%` }}
@@ -334,7 +334,7 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
           onClick={() => void handleAdd()}
         >
           {adding ? (
-            <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+            <Loader2Icon className="mr-1 size-3.5 motion-safe:animate-spin" aria-hidden="true" />
           ) : (
             <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
           )}
@@ -354,7 +354,7 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
 
       {loading ? (
         <div className="flex items-center gap-1.5 py-2 text-[11px] text-muted-foreground">
-          <Loader2Icon className="size-3.5 animate-spin" aria-hidden="true" />
+          <Loader2Icon className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
           {isEn ? "Loading memories..." : "正在加载记忆..."}
         </div>
       ) : entries.length === 0 ? (
@@ -472,7 +472,7 @@ export function LeaderMemoryPanel({ leaderId, leaderName, lang }: LeaderMemoryPa
                           onClick={() => void commitEdit(entry.id)}
                         >
                           {itemBusy ? (
-                            <Loader2Icon className="mr-0.5 size-3 animate-spin" aria-hidden="true" />
+                            <Loader2Icon className="mr-0.5 size-3 motion-safe:animate-spin" aria-hidden="true" />
                           ) : (
                             <CheckIcon className="mr-0.5 size-3" aria-hidden="true" />
                           )}

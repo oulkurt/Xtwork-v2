@@ -1,6 +1,6 @@
 import type { KeyboardEvent } from "react";
 
-export type RovingOrientation = "horizontal" | "vertical";
+export type RovingOrientation = "horizontal" | "vertical" | "both";
 
 export function getNextRovingIndex(
   currentIndex: number,
@@ -9,12 +9,18 @@ export function getNextRovingIndex(
   orientation: RovingOrientation = "horizontal",
 ): number | null {
   if (count <= 0) return null;
-  const prevKey = orientation === "horizontal" ? "ArrowLeft" : "ArrowUp";
-  const nextKey = orientation === "horizontal" ? "ArrowRight" : "ArrowDown";
-  if (key === prevKey) {
+  const isPrev =
+    orientation === "both"
+      ? key === "ArrowLeft" || key === "ArrowUp"
+      : key === (orientation === "horizontal" ? "ArrowLeft" : "ArrowUp");
+  const isNext =
+    orientation === "both"
+      ? key === "ArrowRight" || key === "ArrowDown"
+      : key === (orientation === "horizontal" ? "ArrowRight" : "ArrowDown");
+  if (isPrev) {
     return (currentIndex - 1 + count) % count;
   }
-  if (key === nextKey) {
+  if (isNext) {
     return (currentIndex + 1) % count;
   }
   if (key === "Home") {

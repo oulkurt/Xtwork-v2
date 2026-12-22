@@ -146,7 +146,7 @@ export function LeaderComposerBanner({
           onClick={() => void handleResumePaused(mention.leader.id, mention.leader.name)}
         >
           {resuming ? (
-            <Loader2Icon className="mr-1 size-3 animate-spin" aria-hidden="true" />
+            <Loader2Icon className="mr-1 size-3 motion-safe:animate-spin" aria-hidden="true" />
           ) : (
             <PlayIcon className="mr-1 size-3" aria-hidden="true" />
           )}

@@ -744,7 +744,7 @@ function FeedbackComposerForm({
                   <button
                     aria-checked={selected}
                     className={cn(
-                      "cursor-pointer rounded-[10px] px-3 py-1.5 text-xs outline-none transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "cursor-pointer rounded-[10px] px-3 py-1.5 text-xs outline-none transition-[background-color,color] duration-150 ease-(--xtwork-ease-out) motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
                       selected
                         ? "bg-card font-semibold text-foreground shadow-xs"
                         : "font-medium text-muted-foreground hover:text-foreground",
@@ -788,7 +788,7 @@ function FeedbackComposerForm({
 
           <div
             className={cn(
-              "rounded-xl border bg-background transition-[border-color,box-shadow] duration-150 motion-reduce:transition-none focus-within:border-foreground/50 focus-within:ring-2 focus-within:ring-foreground/10 dark:bg-background/60 dark:focus-within:border-foreground/40",
+              "rounded-xl border bg-background transition-[border-color] duration-150 motion-reduce:transition-none focus-within:border-foreground/50 focus-within:ring-2 focus-within:ring-foreground/10 dark:bg-background/60 dark:focus-within:border-foreground/40",
               draggingImages ? "border-primary ring-2 ring-primary/15" : "border-border",
             )}
           >

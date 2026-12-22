@@ -10,7 +10,6 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
 import { RefreshIcon } from "../ui/refresh-icon";
 import { toastManager } from "../ui/toast";
-import { runWithMinDuration } from "../xtwork/useDelayedBusy";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 
@@ -47,14 +46,10 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
     refreshingRef.current = true;
     setIsRefreshing(true);
     try {
-      await runWithMinDuration(
-        () =>
-          refreshProviders({
-            environmentId,
-            input: { instanceId: status.instanceId, refreshModels: true },
-          }),
-        600,
-      );
+      await refreshProviders({
+        environmentId,
+        input: { instanceId: status.instanceId, refreshModels: true },
+      });
     } catch (cause) {
       toastManager.add({
         type: "error",
@@ -83,7 +78,6 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
             </p>
             <div className="flex flex-wrap items-center justify-end gap-2">
               <Button
-                className="xtwork-press"
                 size="xs"
                 variant="default"
                 onClick={() => void navigate({ to: "/settings/channels" })}
@@ -93,7 +87,7 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
               <Button
                 aria-busy={isRefreshing || undefined}
                 aria-label="刷新模型状态"
-                className="xtwork-press min-w-[4.25rem]"
+                className="min-w-[4.25rem]"
                 disabled={!canRefresh || isRefreshing}
                 onClick={() => void handleRefresh()}
                 size="xs"
@@ -108,7 +102,6 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
         <AlertAction>
           <Button
             aria-label="暂时收起模型渠道提示"
-            className="xtwork-press"
             onClick={onDismiss}
             size="icon-xs"
             variant="ghost-muted"

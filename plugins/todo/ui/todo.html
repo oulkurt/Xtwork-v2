@@ -24,12 +24,16 @@
     --kl-light: color-mix(in oklab, var(--icon-accent, var(--accent)) 54%, currentColor);
     --danger: #d1242f;
     --radius: 10px;
-    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
     --ease-in: cubic-bezier(0.4, 0, 1, 1);
-    --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
-    --dur-fast: 150ms;
-    --dur-panel: 180ms;
-    --dur-exit: 120ms;
+    --ease-in-out: ease-in-out;
+    --dur-hover-in: 120ms;
+    --dur-hover-out: 200ms;
+    --dur-press: 80ms;
+    --dur-release: 150ms;
+    --dur-fast: 160ms;
+    --dur-panel: 200ms;
+    --dur-exit: 130ms;
     color: var(--ink);
     background: var(--bg);
   }
@@ -60,19 +64,39 @@
     align-items: center;
     justify-content: center;
     gap: 5px;
-    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease, transform var(--dur-fast) var(--ease-out);
+    transition:
+      background-color var(--dur-hover-out) var(--ease-out),
+      border-color var(--dur-hover-out) var(--ease-out),
+      color var(--dur-hover-out) var(--ease-out),
+      opacity var(--dur-hover-out) var(--ease-out),
+      scale var(--dur-release) var(--ease-out);
     padding: 4px 8px;
     line-height: 1.2;
   }
-  button:active:not(:disabled), .press:active:not(:disabled):not([aria-disabled="true"]) { transform: scale(0.97); }
-  button:hover:not(:disabled) { background: var(--hover); }
-  button:disabled { opacity: 0.5; cursor: progress; }
+  @media (prefers-reduced-motion: no-preference) {
+    button:active:not(:disabled),
+    .press:active:not(:disabled):not([aria-disabled="true"]) {
+      scale: 0.97;
+      transition-duration:
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-press);
+    }
+    button.icon-btn:active:not(:disabled),
+    button.icon-xs:active:not(:disabled),
+    .check-circle:active:not(:disabled) {
+      scale: 0.95;
+    }
+  }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button[aria-busy="true"] { cursor: progress; }
   button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
     outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
     outline-offset: 1px;
   }
   button.outline { border-color: var(--line); background: var(--bg); }
-  button.outline:hover:not(:disabled) { background: var(--faint); }
   button.primary {
     border-color: var(--accent);
     background: var(--accent);
@@ -81,18 +105,30 @@
     --kl-fill: color-mix(in srgb, currentColor 22%, transparent);
     --kl-light: color-mix(in srgb, currentColor 62%, transparent);
   }
-  button.primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--accent); }
   button.danger {
     color: var(--danger);
     --kl-fill: color-mix(in srgb, currentColor 20%, transparent);
     --kl-light: color-mix(in srgb, currentColor 52%, var(--kl-bg));
   }
-  button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 12%, transparent); }
   button.icon-btn { width: 28px; height: 28px; padding: 0; flex-shrink: 0; color: var(--muted); }
-  button.icon-btn:hover:not(:disabled) { color: var(--ink); }
   button.icon-xs { width: 24px; height: 24px; padding: 0; border-radius: 6px; border-color: var(--line); color: var(--muted); background: var(--bg); }
-  button.icon-xs:hover:not(:disabled) { color: var(--ink); background: var(--faint); }
   button.icon-xs.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
+  @media (hover: hover) and (pointer: fine) {
+    button:hover:not(:disabled) {
+      background: var(--hover);
+      transition-duration:
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-release);
+    }
+    button.outline:hover:not(:disabled) { background: var(--faint); }
+    button.primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--accent); }
+    button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+    button.icon-btn:hover:not(:disabled) { color: var(--ink); }
+    button.icon-xs:hover:not(:disabled) { color: var(--ink); background: var(--faint); }
+  }
   :root[data-icon-style="outline"],
   :root[data-icon-style="outline"] button.primary,
   :root[data-icon-style="outline"] button.danger {
@@ -101,9 +137,11 @@
   svg.ico { width: 14px; height: 14px; fill: none; overflow: visible; flex-shrink: 0; }
   svg.ico-sm { width: 12.5px; height: 12.5px; }
   @media (prefers-reduced-motion: no-preference) {
-    svg.ico { transition: transform 180ms cubic-bezier(.22, 1, .36, 1); }
-    button:not(:disabled):hover > svg.ico { transform: scale(1.08); }
+    svg.ico { transition: transform 180ms var(--ease-out); }
     button:not(:disabled):active > svg.ico { transform: scale(0.95); }
+  }
+  @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+    button:not(:disabled):hover > svg.ico { transform: scale(1.08); }
   }
   input[type="text"], input[type="search"], input[type="date"], input[type="time"], input[type="datetime-local"], input[type="number"], textarea, select {
     min-width: 0;
@@ -152,7 +190,7 @@
     z-index: 15;
     touch-action: none;
   }
-  .v-splitter:hover::after, .v-splitter.dragging::after {
+  .v-splitter.dragging::after {
     content: "";
     position: absolute;
     top: 0;
@@ -161,6 +199,18 @@
     width: 2px;
     background: var(--accent);
     opacity: 0.65;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .v-splitter:hover::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 2px;
+      width: 2px;
+      background: var(--accent);
+      opacity: 0.65;
+    }
   }
   .shell.stacked .v-splitter, .shell.week-hidden .v-splitter { display: none; }
   .h-handle {
@@ -184,7 +234,9 @@
     background: color-mix(in srgb, var(--ink) 18%, transparent);
     transition: background-color 120ms ease, width 120ms ease;
   }
-  .h-handle:hover .h-handle-pill { width: 52px; background: color-mix(in srgb, var(--ink) 32%, transparent); }
+  @media (hover: hover) and (pointer: fine) {
+    .h-handle:hover .h-handle-pill { width: 52px; background: color-mix(in srgb, var(--ink) 32%, transparent); }
+  }
   .pane-header {
     height: 44px;
     flex-shrink: 0;
@@ -278,7 +330,9 @@
     color: var(--accent);
     border-radius: 999px;
   }
-  #status .undo-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  @media (hover: hover) and (pointer: fine) {
+    #status .undo-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  }
   button.armed-danger {
     border-color: var(--danger) !important;
     background: color-mix(in srgb, var(--danger) 14%, transparent) !important;
@@ -306,7 +360,9 @@
     cursor: grab;
     position: relative;
   }
-  .task-row:hover { background: var(--faint); }
+  @media (hover: hover) and (pointer: fine) {
+    .task-row:hover { background: var(--faint); }
+  }
   .task-row.dragging { opacity: 0.45; }
   .task-row.selected { background: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
   .task-head { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
@@ -365,7 +421,9 @@
     color: var(--muted);
     max-width: 130px;
   }
-  .group-chip:hover { color: var(--ink); background: var(--faint); }
+  @media (hover: hover) and (pointer: fine) {
+    .group-chip:hover { color: var(--ink); background: var(--faint); }
+  }
   .group-badge {
     width: 16px;
     height: 16px;
@@ -399,7 +457,6 @@
   .meta-pill.nav-blocked { color: #d97706; border-color: color-mix(in srgb, #d97706 45%, var(--line)); background: color-mix(in srgb, #d97706 12%, var(--bg)); }
   .meta-pill.nav-done { color: #059669; border-color: color-mix(in srgb, #059669 35%, var(--line)); background: color-mix(in srgb, #059669 10%, var(--bg)); }
   .meta-pill.progress-pill { cursor: pointer; }
-  .meta-pill.progress-pill:hover { color: var(--ink); background: var(--faint); }
   .check-circle {
     width: 24px;
     height: 24px;
@@ -409,7 +466,10 @@
     background: var(--bg);
     color: var(--muted);
   }
-  .check-circle:hover { color: var(--ink); background: var(--faint); }
+  @media (hover: hover) and (pointer: fine) {
+    .meta-pill.progress-pill:hover { color: var(--ink); background: var(--faint); }
+    .check-circle:hover { color: var(--ink); background: var(--faint); }
+  }
   .check-circle.done {
     color: var(--accent-fg);
     border-color: var(--accent);
@@ -441,7 +501,9 @@
     color: var(--accent);
     border-radius: 999px;
   }
-  .empty-cta:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  @media (hover: hover) and (pointer: fine) {
+    .empty-cta:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  }
   .skeleton-row {
     margin: 6px 8px;
     padding: 12px 11px;
@@ -500,7 +562,9 @@
     position: relative;
     user-select: none;
   }
-  .day-hdr:hover { background: var(--faint); }
+  @media (hover: hover) and (pointer: fine) {
+    .day-hdr:hover { background: var(--faint); }
+  }
   .day-weekday { font-size: 12px; font-weight: 600; color: var(--ink); }
   .day-num {
     font-size: 12px;
@@ -523,9 +587,21 @@
     pointer-events: none;
     transition: opacity 120ms ease;
   }
-  .day-hdr:hover .day-hdr-actions, .day-hdr:focus-within .day-hdr-actions {
+  .day-hdr:focus-within .day-hdr-actions {
     opacity: 1;
     pointer-events: auto;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .day-hdr:hover .day-hdr-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  }
+  @media (hover: none) {
+    .day-hdr-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
   }
   .day-hdr-actions button { width: 22px; height: 22px; padding: 0; color: var(--muted); }
   .queue-list {
@@ -619,9 +695,21 @@
     pointer-events: none;
     transition: opacity 110ms ease;
   }
-  .entry-card:hover .entry-hover-actions, .entry-card:focus-within .entry-hover-actions {
+  .entry-card:focus-within .entry-hover-actions {
     opacity: 1;
     pointer-events: auto;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .entry-card:hover .entry-hover-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  }
+  @media (hover: none) {
+    .entry-hover-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
   }
   .entry-hover-actions button { width: 22px; height: 22px; padding: 0; color: var(--ink); }
   @keyframes popover-in {
@@ -752,13 +840,10 @@
     .week-month { font-size: 12px; }
   }
   @media (prefers-reduced-motion: reduce) {
-    button, .task-row, .entry-card, .popover-menu, .h-handle-pill {
-      transition-duration: 0.01ms !important;
+    button, .task-row, .entry-card, .h-handle-pill {
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
     }
-    button:active:not(:disabled), .press:active:not(:disabled):not([aria-disabled="true"]) {
-      transform: none;
-    }
-    .popover-menu, .modal-card { animation-name: fade-in-only; animation-duration: 110ms; }
+    .popover-menu, .modal-card { animation-name: fade-in-only; animation-duration: 120ms; }
     .modal-backdrop { animation-duration: 100ms; }
     .drop-yield-up, .drop-yield-down, .entry-card.drop-yield-up, .entry-card.drop-yield-down,
     .task-row.drop-yield-up, .task-row.drop-yield-down { transform: none !important; }

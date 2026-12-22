@@ -11,3 +11,4 @@ Checks:
 Rules:
 - Do not add comments to newly written code.
 - Attach screenshots in the PR description when opening a PR.
+- Follow [UI Choreography and UX Governance](docs/ui-choreography-and-ux-polish.md) for UI design and review.

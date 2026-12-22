@@ -23,6 +23,11 @@
     --warn-line: rgba(217, 119, 6, 0.35);
     --danger: #c43c4b;
     --radius: 10px;
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --dur-hover-in: 120ms;
+    --dur-hover-out: 200ms;
+    --dur-press: 80ms;
+    --dur-release: 150ms;
     color: var(--ink);
     background: var(--bg);
   }
@@ -44,11 +49,48 @@
   input, button { box-sizing: border-box; font: inherit; border-radius: 8px; }
   input { min-width: 0; width: 100%; color: var(--ink); background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; font-size: 13px; }
   input:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
-  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; white-space: nowrap; font-size: 13px; transition: opacity 140ms ease; }
-  button:hover { background: var(--faint); }
-  button:disabled { cursor: progress; opacity: .58; }
+  button {
+    border: 1px solid var(--line);
+    padding: 7px 11px;
+    cursor: pointer;
+    color: var(--ink);
+    background: transparent;
+    white-space: nowrap;
+    font-size: 13px;
+    transition:
+      background-color var(--dur-hover-out) var(--ease-out),
+      border-color var(--dur-hover-out) var(--ease-out),
+      color var(--dur-hover-out) var(--ease-out),
+      opacity var(--dur-hover-out) var(--ease-out),
+      scale var(--dur-release) var(--ease-out);
+  }
+  button:disabled { cursor: not-allowed; opacity: .58; }
+  button[aria-busy="true"] { cursor: progress; }
   .primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); font-weight: 500; }
-  .primary:hover { filter: brightness(0.95); background: var(--accent); }
+  @media (hover: hover) and (pointer: fine) {
+    button:hover:not(:disabled) {
+      background: var(--faint);
+      transition-duration:
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-release);
+    }
+    .primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--accent); }
+    .wikilink:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    button:not(.file-btn):active:not(:disabled) {
+      scale: 0.97;
+      transition-duration:
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-press);
+    }
+  }
   .vault-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
   .vault-info { min-width: 0; flex: 1 1 200px; }
   .vault-state { font-weight: 600; font-size: 13px; }
@@ -64,6 +106,7 @@
   .file-list li + li { border-top: 1px solid var(--line); }
   .file-btn { width: 100%; text-align: left; border: 0; border-radius: 0; padding: 10px 12px; display: grid; gap: 2px; white-space: normal; }
   .file-btn[aria-current="true"] { background: var(--surface); box-shadow: inset 2px 0 0 var(--accent); }
+  .file-btn[data-loading="true"] { opacity: 0.72; }
   .file-title { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
   .file-path { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
   .file-snippet { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-top: 2px; }
@@ -87,8 +130,10 @@
   .markdown-body pre code { background: transparent; padding: 0; }
   .markdown-body a { color: var(--accent); text-underline-offset: 2px; }
   .wikilink { display: inline; border: 0; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-size: inherit; white-space: normal; }
-  .wikilink:hover { background: color-mix(in srgb, var(--accent) 20%, transparent); }
   .empty-box { padding: 30px 14px; text-align: center; border: 1px dashed var(--line); border-radius: var(--radius); color: var(--muted); }
+  @media (prefers-reduced-motion: reduce) {
+    button { transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease; }
+  }
   @media (max-width: 620px) {
     body { padding-inline: 14px; }
     .workspace { grid-template-columns: 1fr; }
@@ -159,9 +204,13 @@
 
   let nextId = 0;
   let busy = false;
-  let pendingRefresh = false;
+  let pendingRefreshMode = null;
   let connected = false;
+  let currentVaultPath = "";
   let selectedPath = "";
+  let loadingPath = "";
+  let readSeq = 0;
+  let statusSummary = "";
   let entries = [];
   let searchTimer = null;
   const pending = new Map();
@@ -207,18 +256,50 @@
     status.classList.toggle("error", error);
   }
 
-  async function perform(action) {
+  function syncFileListState() {
+    for (const btn of fileList.querySelectorAll(".file-btn")) {
+      const p = btn.dataset.path || "";
+      if (p === selectedPath) {
+        btn.setAttribute("aria-current", "true");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
+      if (p === loadingPath) {
+        btn.dataset.loading = "true";
+        btn.setAttribute("aria-busy", "true");
+      } else {
+        delete btn.dataset.loading;
+        btn.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  async function perform(action, options = {}) {
     if (busy) return;
     busy = true;
-    document.querySelectorAll("button, input").forEach((el) => { el.disabled = true; });
+    const lockTargets = options.lockAll
+      ? Array.from(document.querySelectorAll("button, input"))
+      : [connectBtn, refreshBtn];
+    lockTargets.forEach((el) => {
+      el.disabled = true;
+      if (el.tagName === "BUTTON") el.setAttribute("aria-busy", "true");
+    });
     try { await action(); }
     catch (error) { setStatus(error instanceof Error ? error.message : "操作失败", true); }
     finally {
       busy = false;
-      document.querySelectorAll("button, input").forEach((el) => { el.disabled = false; });
-      if (pendingRefresh) {
-        pendingRefresh = false;
-        void perform(() => loadVault());
+      lockTargets.forEach((el) => {
+        el.disabled = false;
+        if (el.tagName === "BUTTON") el.removeAttribute("aria-busy");
+      });
+      if (pendingRefreshMode) {
+        const mode = pendingRefreshMode;
+        pendingRefreshMode = null;
+        if (mode === "notes" && connected) {
+          void perform(() => refreshNotes());
+        } else {
+          void perform(() => loadVault());
+        }
       }
     }
   }
@@ -264,7 +345,7 @@
         btn.type = "button";
         btn.className = "wikilink";
         btn.textContent = (alias || targetPath).trim();
-        btn.addEventListener("click", () => void perform(() => followWikilink(targetPath.trim())));
+        btn.addEventListener("click", () => void followWikilink(targetPath.trim()));
         container.append(btn);
       } else {
         const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
@@ -433,7 +514,12 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "file-btn";
+      btn.dataset.path = entry.path;
       if (entry.path === selectedPath) btn.setAttribute("aria-current", "true");
+      if (entry.path === loadingPath) {
+        btn.dataset.loading = "true";
+        btn.setAttribute("aria-busy", "true");
+      }
       const title = document.createElement("div");
       title.className = "file-title";
       title.textContent = entry.title || entry.name || entry.path;
@@ -447,7 +533,7 @@
         snippet.textContent = entry.snippet;
         btn.append(snippet);
       }
-      btn.addEventListener("click", () => perform(() => openNote(entry.path)));
+      btn.addEventListener("click", () => void openNote(entry.path));
       li.append(btn);
       return li;
     }));
@@ -459,72 +545,114 @@
   }
 
   async function openNote(path) {
-    selectedPath = path;
-    renderFileList();
-    const note = await call("read", { path });
-    previewTitle.textContent = note.title || note.path;
-    const metaParts = [note.path];
-    if (note.updatedAt) metaParts.push(`更新 ${note.updatedAt.slice(0, 16).replace("T", " ")}`);
-    if (note.sha256) metaParts.push(`SHA-256 ${note.sha256.slice(0, 10)}`);
-    previewMeta.textContent = metaParts.join(" · ");
+    const seq = ++readSeq;
+    const vaultAtStart = currentVaultPath;
+    loadingPath = path;
+    syncFileListState();
+    setStatus("正在读取笔记…");
+    try {
+      const note = await call("read", { path });
+      if (seq !== readSeq || !connected || currentVaultPath !== vaultAtStart) return;
+      loadingPath = "";
+      selectedPath = path;
+      syncFileListState();
+      previewTitle.textContent = note.title || note.path;
+      const metaParts = [note.path];
+      if (note.updatedAt) metaParts.push(`更新 ${note.updatedAt.slice(0, 16).replace("T", " ")}`);
+      if (note.sha256) metaParts.push(`SHA-256 ${note.sha256.slice(0, 10)}`);
+      previewMeta.textContent = metaParts.join(" · ");
 
-    const parsed = parseFrontmatter(note.text || "");
-    if (parsed.meta.length > 0) {
-      frontmatterEl.replaceChildren(...parsed.meta.map((entry) => {
-        const pill = document.createElement("span");
-        pill.className = "fm-pill";
-        pill.textContent = `${entry.key}: ${entry.value}`;
-        return pill;
-      }));
-      frontmatterEl.hidden = false;
-    } else {
-      frontmatterEl.replaceChildren();
-      frontmatterEl.hidden = true;
+      const parsed = parseFrontmatter(note.text || "");
+      if (parsed.meta.length > 0) {
+        frontmatterEl.replaceChildren(...parsed.meta.map((entry) => {
+          const pill = document.createElement("span");
+          pill.className = "fm-pill";
+          pill.textContent = `${entry.key}: ${entry.value}`;
+          return pill;
+        }));
+        frontmatterEl.hidden = false;
+      } else {
+        frontmatterEl.replaceChildren();
+        frontmatterEl.hidden = true;
+      }
+
+      renderMarkdown(previewBody, parsed.body);
+      preview.hidden = false;
+      if (statusSummary) setStatus(statusSummary);
+    } catch (error) {
+      if (seq !== readSeq) return;
+      loadingPath = "";
+      syncFileListState();
+      setStatus(error instanceof Error ? error.message : "读取笔记失败", true);
     }
-
-    renderMarkdown(previewBody, parsed.body);
-    preview.hidden = false;
   }
 
-  async function refreshNotes() {
+  function cancelInFlightRead() {
+    readSeq += 1;
+    loadingPath = "";
+    syncFileListState();
+  }
+
+  function resetVaultView() {
+    cancelInFlightRead();
+    selectedPath = "";
+    statusSummary = "";
+    entries = [];
+    fileList.replaceChildren();
+    workspace.hidden = true;
+    emptyList.hidden = true;
+    preview.hidden = true;
+    previewBody.replaceChildren();
+  }
+
+  async function refreshNotes(options = {}) {
+    cancelInFlightRead();
     const query = searchInput.value.trim();
     if (query) {
       const res = await call("search", { query, limit: 30 });
       entries = res.matches || [];
-      setStatus(`找到 ${entries.length} 篇匹配笔记`);
+      statusSummary = `找到 ${entries.length} 篇匹配笔记`;
+      setStatus(statusSummary);
     } else {
       const res = await call("list", { prefix: "", limit: 200 });
       entries = res.entries || [];
-      setStatus(entries.length ? `共 ${entries.length} 篇笔记` : "已连接（0 篇笔记）");
+      statusSummary = entries.length ? `共 ${entries.length} 篇笔记` : "已连接（0 篇笔记）";
+      setStatus(statusSummary);
     }
-    renderFileList();
+    if (loadingPath && !entries.some((e) => e.path === loadingPath)) {
+      cancelInFlightRead();
+    }
     if (selectedPath && !entries.some((e) => e.path === selectedPath)) {
       selectedPath = "";
       preview.hidden = true;
     }
-    if (!selectedPath && entries.length > 0) {
+    renderFileList();
+    if (loadingPath) {
+      return;
+    }
+    if (selectedPath && options.reloadSelected) {
+      await openNote(selectedPath);
+    } else if (!selectedPath && entries.length > 0) {
       await openNote(entries[0].path);
     }
   }
 
   function applyDisconnected() {
     connected = false;
-    selectedPath = "";
-    entries = [];
+    currentVaultPath = "";
+    resetVaultView();
     vaultState.textContent = "未连接笔记库";
     vaultPath.textContent = "请选择本地笔记库文件夹";
     connectBtn.textContent = "连接笔记库";
     noticeProminent.hidden = false;
     privacyFoot.hidden = true;
     searchRow.hidden = true;
-    workspace.hidden = true;
-    emptyList.hidden = true;
-    preview.hidden = true;
     emptyVault.hidden = false;
     setStatus("等待授权本地笔记库");
   }
 
   async function loadVault() {
+    cancelInFlightRead();
     let state;
     try {
       state = await call("status", {});
@@ -540,7 +668,13 @@
       applyDisconnected();
       return;
     }
+    const nextVaultPath = state.path || "";
+    const vaultChanged = nextVaultPath !== currentVaultPath;
+    currentVaultPath = nextVaultPath;
     connected = true;
+    if (vaultChanged) {
+      resetVaultView();
+    }
     vaultState.textContent = "已连接笔记库";
     vaultPath.textContent = state.path || "本地授权目录";
     connectBtn.textContent = "更换笔记库";
@@ -548,8 +682,7 @@
     privacyFoot.hidden = false;
     emptyVault.hidden = true;
     searchRow.hidden = false;
-    workspace.hidden = false;
-    await refreshNotes();
+    await refreshNotes({ reloadSelected: true });
   }
 
   window.addEventListener("message", (event) => {
@@ -560,7 +693,7 @@
     }
     if (payload.type === "notify" || payload.event === "views.notify" || payload.type === "snapshotChanged") {
       if (busy) {
-        pendingRefresh = true;
+        pendingRefreshMode = "vault";
       } else {
         void perform(() => loadVault());
       }
@@ -577,8 +710,9 @@
     void perform(async () => {
       const result = await rpc({ type: "pickFolder" });
       if (result && result.cancelled) return;
+      resetVaultView();
       await loadVault();
-    });
+    }, { lockAll: true });
   });
 
   searchRow.addEventListener("submit", (event) => {
@@ -589,7 +723,13 @@
   searchInput.addEventListener("input", () => {
     if (!connected) return;
     if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => { void perform(() => refreshNotes()); }, 200);
+    searchTimer = setTimeout(() => {
+      if (busy) {
+        if (pendingRefreshMode !== "vault") pendingRefreshMode = "notes";
+      } else {
+        void perform(() => refreshNotes());
+      }
+    }, 200);
   });
 
   refreshBtn.addEventListener("click", () => {

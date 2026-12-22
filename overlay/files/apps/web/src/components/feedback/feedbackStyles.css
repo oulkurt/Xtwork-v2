@@ -4,12 +4,37 @@
   --xtwork-feedback-ease-out: var(--xtwork-ease-out);
 }
 
-.xtwork-feedback-press {
-  transition: transform var(--xtwork-dur-press) var(--xtwork-ease-out);
+.xtwork-feedback-press:not([data-slot="button"]):not([aria-haspopup]) {
+  transition:
+    scale var(--xtwork-dur-release) var(--xtwork-ease-out),
+    background-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    border-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out);
 }
 
-.xtwork-feedback-press:active:not(:disabled):not([aria-disabled="true"]) {
-  transform: scale(0.97);
+@media (hover: hover) and (pointer: fine) {
+  .xtwork-feedback-press:not([data-slot="button"]):not([aria-haspopup]):hover:not(:disabled):not([aria-disabled="true"]) {
+    transition-duration:
+      var(--xtwork-dur-release),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .xtwork-feedback-press:not([data-slot="button"]):not([aria-haspopup]):active:not(:disabled):not([aria-disabled="true"]) {
+    scale: var(--xtwork-scale-press);
+    transition-duration:
+      var(--xtwork-dur-press),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in);
+  }
+
+  .xtwork-feedback-card:active:not(:has(button:active, a:active)) {
+    transform: scale(0.992);
+  }
 }
 
 .xtwork-feedback-card {
@@ -23,10 +48,6 @@
   .xtwork-feedback-card:hover {
     transform: translateY(-1px);
   }
-}
-
-.xtwork-feedback-card:active:not(:has(button:active, a:active)) {
-  transform: scale(0.992);
 }
 
 @keyframes xtwork-feedback-stamp-reveal {
@@ -88,15 +109,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .xtwork-feedback-press,
+  .xtwork-feedback-press:not([data-slot="button"]):not([aria-haspopup]),
   .xtwork-feedback-card {
-    transition: border-color 150ms ease, background-color 150ms ease;
-  }
-
-  .xtwork-feedback-press:active:not(:disabled):not([aria-disabled="true"]),
-  .xtwork-feedback-card:active,
-  .xtwork-feedback-card:active:not(:has(button:active, a:active)) {
-    transform: none;
+    transition: border-color 120ms ease, background-color 120ms ease;
   }
 
   @media (hover: hover) and (pointer: fine) {
@@ -106,10 +121,10 @@
   }
 
   .xtwork-signoff-stamp[data-just-signed="true"] {
-    animation: xtwork-feedback-stamp-fade 200ms ease both;
+    animation: xtwork-feedback-stamp-fade 160ms ease both;
   }
 
   .xtwork-feedback-tray-enter {
-    animation: xtwork-feedback-stamp-fade 150ms ease both;
+    animation: xtwork-feedback-stamp-fade 140ms ease both;
   }
 }

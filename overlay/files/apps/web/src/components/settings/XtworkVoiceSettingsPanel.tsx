@@ -623,7 +623,7 @@ export function XtworkVoiceSettingsPanel() {
                       <div className="space-y-1 pt-1">
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                           <div
-                            className="h-full bg-primary transition-[width] duration-200"
+                            className="h-full bg-primary motion-safe:transition-[width] duration-200"
                             style={{ width: `${state === "verifying" ? 100 : percent}%` }}
                           />
                         </div>
@@ -846,7 +846,7 @@ export function XtworkVoiceSettingsPanel() {
                     disabled={loadingMics}
                     onClick={() => void refreshMicrophones()}
                   >
-                    <RefreshCwIcon className={cn("size-3.5", loadingMics && "animate-spin")} />
+                    <RefreshCwIcon className={cn("size-3.5", loadingMics && "motion-safe:animate-spin")} />
                   </Button>
                 </div>
               </div>

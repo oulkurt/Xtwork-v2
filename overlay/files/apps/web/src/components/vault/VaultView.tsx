@@ -43,7 +43,7 @@ import { Skeleton } from "../ui/skeleton";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { formatMiddleTruncatePath } from "../xtwork/formatMiddleTruncatePath";
-import { runWithMinDuration, useDelayedBusy } from "../xtwork/useDelayedBusy";
+import { useDelayedBusy } from "../xtwork/useDelayedBusy";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import {
@@ -123,6 +123,7 @@ export function VaultView() {
   const renamingRef = useRef(false);
   const skipNextRenameBlurRef = useRef(false);
   const creatingNoteRef = useRef(false);
+  const refreshingTreeRef = useRef(false);
   const controllerRef = useRef<VaultDocumentController | null>(null);
   controllerRef.current = controller;
   const showLoadingSkeleton = useDelayedBusy(loading, { delayMs: 300, minVisibleMs: 500 });
@@ -176,12 +177,12 @@ export function VaultView() {
 
   const refreshTree = useCallback(async (interactive = false) => {
     if (interactive) {
+      if (refreshingTreeRef.current) return;
+      refreshingTreeRef.current = true;
       setRefreshingTree(true);
     }
     try {
-      const nextEntries = interactive
-        ? await runWithMinDuration(() => listVaultFiles(), 450)
-        : await listVaultFiles();
+      const nextEntries = await listVaultFiles();
       setEntries((current) => (hasSameVaultTreeEntries(current, nextEntries) ? current : nextEntries));
     } catch (error) {
       if (interactive) {
@@ -192,6 +193,7 @@ export function VaultView() {
       }
     } finally {
       if (interactive) {
+        refreshingTreeRef.current = false;
         setRefreshingTree(false);
       }
     }
@@ -981,11 +983,12 @@ export function VaultView() {
             type="button"
             variant="ghost"
             size="icon-sm"
+            aria-busy={refreshingTree || undefined}
             disabled={refreshingTree}
             onClick={() => void refreshTree(true)}
             aria-label="刷新文件树"
           >
-            <RefreshCwIcon className={cn("size-3.5", refreshingTree && "animate-spin")} />
+            <RefreshCwIcon className={cn("size-3.5", refreshingTree && "motion-safe:animate-spin")} />
           </Button>
         </div>
       </div>

@@ -1194,7 +1194,7 @@ export function LeaderSupervisoryBar({
         >
           {busyActionKey === "toggle-pause" ? (
             <>
-              <Loader2Icon className="size-3.5 animate-spin @[410px]:mr-1" aria-hidden="true" />
+              <Loader2Icon className="size-3.5 motion-safe:animate-spin @[410px]:mr-1" aria-hidden="true" />
               <span className="hidden @[410px]:inline">
                 {isPaused ? (isEn ? "Resume" : "恢复") : isEn ? "Pause" : "暂停"}
               </span>
@@ -2206,7 +2206,7 @@ export function LeaderSupervisoryBar({
               onClick={() => void handleResetSession()}
             >
               {busyActionKey === "reset-session" ? (
-                <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+                <Loader2Icon className="mr-1 size-3.5 motion-safe:animate-spin" aria-hidden="true" />
               ) : (
                 <RotateCcwIcon className="mr-1 size-3.5" aria-hidden="true" />
               )}
@@ -2221,7 +2221,7 @@ export function LeaderSupervisoryBar({
               onClick={() => void handleCopyDiagnostics()}
             >
               {busyActionKey === "copy-diagnostics" ? (
-                <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+                <Loader2Icon className="mr-1 size-3.5 motion-safe:animate-spin" aria-hidden="true" />
               ) : (
                 <ClipboardCopyIcon className="mr-1 size-3.5" aria-hidden="true" />
               )}
@@ -2235,7 +2235,7 @@ export function LeaderSupervisoryBar({
             disabled={busyActionKey === "save-config" || busyActionKey === "archive" || !draftName.trim()}
           >
             {busyActionKey === "save-config" ? (
-              <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+              <Loader2Icon className="mr-1 size-3.5 motion-safe:animate-spin" aria-hidden="true" />
             ) : null}
             {isEn ? "Save settings" : "保存设置"}
           </Button>
@@ -2320,7 +2320,7 @@ export function LeaderSupervisoryBar({
                     onClick={() => void handleArchiveNavigator()}
                   >
                     {busyActionKey === "archive" ? (
-                      <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" />
+                      <Loader2Icon className="mr-1 size-3.5 motion-safe:animate-spin" aria-hidden="true" />
                     ) : null}
                     {isEn ? "Confirm archive" : "确认归档"}
                   </Button>

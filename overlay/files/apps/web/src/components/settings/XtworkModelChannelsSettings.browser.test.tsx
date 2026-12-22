@@ -280,15 +280,16 @@ it("handles Company WeCom login, port-49160 conflict guidance, team channel lock
 
   // Zero-channel onboarding card is visible initially
   await expect.element(page.getByTestId("zero-channel-onboarding-card")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "添加个人渠道" })).toBeVisible();
 
   // First click hits port 49160 conflict -> actionable guidance displayed
-  await page.getByRole("button", { name: "企业微信扫码登录" }).first().click();
+  await page.getByRole("button", { name: "企业微信扫码登录" }).click();
   await expect.element(page.getByTestId("company-auth-error")).toBeVisible();
   await expect.element(page.getByText("端口 49160 已被占用，请关闭占用程序后重试。")).toBeVisible();
   await expect.element(page.getByText(/关闭旧版 Electron 小瞳 Work/)).toBeVisible();
 
   // Retry succeeds -> opens external browser -> polls -> signs in -> reveals window
-  await page.getByRole("button", { name: "企业微信扫码登录" }).first().click();
+  await page.getByRole("button", { name: "企业微信扫码登录" }).click();
   await vi.waitFor(() => {
     expect(openExternal).toHaveBeenCalledTimes(1);
   });
@@ -831,4 +832,251 @@ it("renders official brand icons in the provider selector dropdown and updates f
   expect(trigger.element().querySelector('svg[data-provider-icon="deepseek"]')).not.toBeNull();
   await expect.element(page.getByLabelText("渠道名称")).toHaveValue("DeepSeek");
   await expect.element(page.getByLabelText("API Key")).toBeVisible();
+});
+
+it("keeps per-channel test pending independently and drops stale form fetch responses", async () => {
+  stubDesktopBridge();
+  const deferredTest: Record<string, (value: Response) => void> = {};
+  const deferredFetch: Array<(value: Response) => void> = [];
+
+  const channelA: RedactedChannelView = {
+    id: "ch-a",
+    name: "DeepSeek A",
+    provider: "deepseek",
+    baseUrl: "https://api.deepseek.com/anthropic",
+    enabled: true,
+    mixEnabled: false,
+    models: [
+      { id: "deepseek-chat", name: "DeepSeek Chat", enabled: true, source: "preset" },
+      { id: "my-manual-model", name: "my-manual-model", enabled: true, source: "manual" },
+    ],
+    hasCredentials: true,
+    isTeamChannel: false,
+    immutableFields: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const channelB: RedactedChannelView = {
+    id: "ch-b",
+    name: "DeepSeek B",
+    provider: "deepseek",
+    baseUrl: "https://api.deepseek.com/anthropic",
+    enabled: true,
+    mixEnabled: false,
+    models: [{ id: "deepseek-reasoner", name: "DeepSeek Reasoner", enabled: true, source: "preset" }],
+    hasCredentials: true,
+    isTeamChannel: false,
+    immutableFields: [],
+    createdAt: 2,
+    updatedAt: 2,
+  };
+  const state = makeBaseState({
+    channels: [channelA, channelB],
+    zeroChannelState: false,
+    enabledModelCount: 3,
+  });
+
+  const json = (data: unknown, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://localhost").pathname.replace(/^\/api\/xtwork\/channels\//, "");
+      if (path === "state") return Promise.resolve(json(state));
+      if (path === "test") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { id?: string };
+        const id = body.id ?? "form";
+        return new Promise<Response>((resolve) => {
+          deferredTest[id] = resolve;
+        });
+      }
+      if (path === "fetch-models") {
+        return new Promise<Response>((resolve) => {
+          deferredFetch.push(resolve);
+        });
+      }
+      return Promise.reject(new Error(`Unexpected request: ${path}`));
+    }),
+  );
+
+  await page.viewport(1280, 900);
+  await using _screen = await render(<XtworkModelChannelsSettings />, {
+    router: "/settings/channels",
+  });
+
+  const cardA = page.getByTestId("channel-card-ch-a");
+  const cardB = page.getByTestId("channel-card-ch-b");
+  const testBtnA = cardA.getByRole("button", { name: "测试", exact: true });
+  const testBtnB = cardB.getByRole("button", { name: "测试", exact: true });
+
+  await testBtnA.click();
+  await expect.element(testBtnA).toBeDisabled();
+  await testBtnB.click();
+  await expect.element(testBtnB).toBeDisabled();
+  await expect.element(testBtnA).toBeDisabled();
+
+  deferredTest["ch-a"]?.(json({ success: true, message: "A 连接正常" }));
+  await expect.element(cardA.getByText("A 连接正常")).toBeVisible();
+  await expect.element(testBtnA).toBeEnabled();
+  await expect.element(testBtnB).toBeDisabled();
+
+  deferredTest["ch-b"]?.(json({ success: false, message: "B 认证失败" }));
+  await expect.element(cardB.getByText("B 认证失败")).toBeVisible();
+  await expect.element(testBtnB).toBeEnabled();
+
+  await page.getByRole("button", { name: "编辑渠道 DeepSeek A", exact: true }).click();
+  await page.getByRole("button", { name: "拉取模型列表", exact: true }).click();
+  await vi.waitFor(() => {
+    expect(deferredFetch.length).toBe(1);
+  });
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+
+  await page.getByRole("button", { name: "编辑渠道 DeepSeek B", exact: true }).click();
+  await expect.element(page.getByLabelText("渠道名称")).toHaveValue("DeepSeek B");
+
+  deferredFetch[0]?.(
+    json({
+      success: true,
+      message: "来自 A 的过期拉取",
+      models: [{ id: "stale-model-a", name: "Stale Model A", enabled: true }],
+    }),
+  );
+  await vi.waitFor(() => {
+    expect(page.getByLabelText("渠道名称").element()).toHaveValue("DeepSeek B");
+  });
+  await expect.element(page.getByText("来自 A 的过期拉取")).not.toBeInTheDocument();
+  await expect.element(page.getByText("Stale Model A")).not.toBeInTheDocument();
+
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+
+  await page.getByRole("button", { name: "编辑渠道 DeepSeek A", exact: true }).click();
+  await page.getByRole("button", { name: "拉取模型列表", exact: true }).click();
+  await vi.waitFor(() => {
+    expect(deferredFetch.length).toBe(2);
+  });
+  await page.getByLabelText("渠道名称").fill("DeepSeek A Renamed");
+  deferredFetch[1]?.(
+    json({
+      success: true,
+      message: "拉取成功",
+      models: [{ id: "deepseek-v3", name: "DeepSeek V3", enabled: true }],
+    }),
+  );
+  await expect.element(page.getByText("拉取成功")).toBeVisible();
+  await expect.element(page.getByLabelText("渠道名称")).toHaveValue("DeepSeek A Renamed");
+  await expect.element(page.getByText("DeepSeek V3")).toBeVisible();
+  await expect.element(page.getByText("my-manual-model")).toBeVisible();
+});
+
+it("keeps signed-in error honest without fake sync success and lets manual sync recover cleanly", async () => {
+  const { revealWindow } = stubDesktopBridge();
+  const member = { subject: "s1", name: "演示成员", userId: 7, username: "example" } as const;
+  const teamChannel: RedactedChannelView = {
+    id: "xiaotong-work-team",
+    name: "小瞳 Work 团队模型",
+    provider: "company-team",
+    baseUrl: "https://llm-api.sci-it.com/v1",
+    enabled: true,
+    mixEnabled: false,
+    models: [{ id: "deepseek-flash", name: "DeepSeek Flash", enabled: true }],
+    hasCredentials: true,
+    isTeamChannel: true,
+    immutableFields: ["name", "provider", "baseUrl", "apiKey", "delete"],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const syncedState = makeBaseState({
+    companyAuth: { revision: 3, phase: "signed-in", member },
+    channels: [teamChannel],
+    defaultModelSlug: "xiaotong-work-team/deepseek-flash",
+    zeroChannelState: false,
+    enabledModelCount: 1,
+  });
+  let state = makeBaseState({ companyAuth: { revision: 1, phase: "connecting" } });
+  let stateCalls = 0;
+  let syncCalls = 0;
+  const pendingSyncs: Array<(res: Response) => void> = [];
+
+  const json = (data: unknown) =>
+    new Response(JSON.stringify(data), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://localhost").pathname.replace(/^\/api\/xtwork\/channels\//, "");
+
+      if (path === "state") {
+        stateCalls += 1;
+        if (stateCalls >= 2 && state.companyAuth.phase === "connecting") {
+          state = makeBaseState({
+            companyAuth: { revision: 2, phase: "signed-in", member, error: "模型列表同步失败，请稍后重试。" },
+          });
+        }
+        return json(state);
+      }
+
+      if (path === "company/sync") {
+        syncCalls += 1;
+        return new Promise<Response>((resolve) => {
+          pendingSyncs.push(resolve);
+        });
+      }
+
+      return Promise.reject(new Error(`Unexpected request: ${path}`));
+    }),
+  );
+
+  await page.viewport(1280, 900);
+  await using _screen = await render(<XtworkModelChannelsSettings />, {
+    router: "/settings/channels",
+  });
+
+  await expect.element(page.getByRole("button", { name: "企业微信扫码登录" })).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("company-auth-error")).toHaveTextContent("模型列表同步失败，请稍后重试。");
+  expect(revealWindow).toHaveBeenCalledTimes(1);
+  await expect.element(page.getByTestId("company-auth-notice")).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "企业微信扫码登录" })).not.toBeInTheDocument();
+  await expect.element(page.getByText("已登录")).toBeVisible();
+
+  const syncButton = page.getByRole("button", { name: "同步模型", exact: true });
+  await syncButton.click();
+  await vi.waitFor(() => {
+    expect(syncCalls).toBe(1);
+  });
+  await expect.element(syncButton).toBeDisabled();
+  await expect.element(page.getByTestId("company-auth-error")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("company-auth-notice")).not.toBeInTheDocument();
+
+  state = syncedState;
+  pendingSyncs[0]?.(json({ state, models: teamChannel.models }));
+  await expect.element(page.getByTestId("company-auth-error")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("company-auth-notice")).toHaveTextContent("已同步 1 个公司团队模型。");
+  await expect.element(page.getByTestId("company-team-channel-card")).toBeVisible();
+
+  await syncButton.click();
+  await vi.waitFor(() => {
+    expect(syncCalls).toBe(2);
+  });
+  await expect.element(syncButton).toBeDisabled();
+  await expect.element(page.getByTestId("company-auth-notice")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("company-auth-error")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("company-team-channel-card")).toBeVisible();
+
+  state = {
+    ...syncedState,
+    companyAuth: { revision: 4, phase: "signed-in", member, error: "上游模型服务暂时不可用。" },
+  };
+  pendingSyncs[1]?.(json({ state, models: [] }));
+  await expect.element(page.getByTestId("company-auth-notice")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("company-auth-error")).toHaveTextContent("上游模型服务暂时不可用。");
+  await expect.element(page.getByTestId("company-team-channel-card")).toBeVisible();
 });

@@ -172,6 +172,10 @@ export interface Rect {
   readonly bottom: number;
 }
 
+export interface StyleSpec {
+  readonly [propOrSelector: string]: string | number | StyleSpec | null;
+}
+
 export declare class EditorView {
   readonly state: EditorState;
   readonly dom: HTMLElement;
@@ -196,8 +200,8 @@ export declare class EditorView {
   coordsAtPos(pos: number): Rect | null;
   static lineWrapping: Extension;
   static editable: { of(value: boolean): Extension };
-  static theme(spec: Record<string, Record<string, string | number>>, options?: { readonly dark?: boolean }): Extension;
-  static baseTheme(spec: Record<string, Record<string, string | number>>): Extension;
+  static theme(spec: Record<string, StyleSpec>, options?: { readonly dark?: boolean }): Extension;
+  static baseTheme(spec: Record<string, StyleSpec>): Extension;
   static updateListener: { of(fn: (update: ViewUpdate) => void): Extension };
   static domEventHandlers(
     handlers: Partial<{

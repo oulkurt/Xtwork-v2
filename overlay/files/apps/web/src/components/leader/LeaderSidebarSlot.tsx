@@ -213,7 +213,7 @@ function LeaderSidebarRow({
 
         {showOpeningSpinner ? (
           <Loader2Icon
-            className="size-3.5 shrink-0 animate-spin text-sidebar-muted-foreground"
+            className="size-3.5 shrink-0 motion-safe:animate-spin text-sidebar-muted-foreground"
             aria-hidden="true"
           />
         ) : null}
@@ -1017,7 +1017,7 @@ export function LeaderSidebarSlot({
                 disabled={submitting || !newName.trim()}
                 className="xtwork-press inline-flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-opacity disabled:opacity-50"
               >
-                {submitting ? <Loader2Icon className="size-3 animate-spin" aria-hidden="true" /> : null}
+                {submitting ? <Loader2Icon className="size-3 motion-safe:animate-spin" aria-hidden="true" /> : null}
                 {isEn ? "Create" : "创建"}
               </button>
             </div>

@@ -160,7 +160,7 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
         >
           <span className="flex items-center gap-2">
             {hasActiveMention ? (
-              <Loader2Icon className="size-3 animate-spin text-primary" aria-hidden="true" />
+              <Loader2Icon className="size-3 motion-safe:animate-spin text-primary" aria-hidden="true" />
             ) : (
               <SparklesIcon className="size-3 text-primary" aria-hidden="true" />
             )}
@@ -308,7 +308,7 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
                             }`}
                           >
                             {isPending ? (
-                              <Loader2Icon className="size-2.5 animate-spin" aria-hidden="true" />
+                              <Loader2Icon className="size-2.5 motion-safe:animate-spin" aria-hidden="true" />
                             ) : isFailed ? (
                               <AlertCircleIcon className="size-2.5" aria-hidden="true" />
                             ) : (

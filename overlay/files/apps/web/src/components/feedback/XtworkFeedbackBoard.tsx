@@ -56,7 +56,7 @@ import { Dialog, DialogClose, DialogPopup } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
-import { runWithMinDuration, useDelayedBusy } from "../xtwork/useDelayedBusy";
+import { useDelayedBusy } from "../xtwork/useDelayedBusy";
 import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
 import { FeedbackCard } from "./FeedbackCard";
 import { FeedbackChangelogDialog } from "./FeedbackChangelogDialog";
@@ -180,25 +180,25 @@ function BoardLoadingSkeleton() {
     >
       <div className="flex items-center justify-between gap-4">
         <div className="space-y-2">
-          <div className="h-6 w-32 animate-skeleton rounded-md bg-muted" />
-          <div className="h-3.5 w-72 animate-skeleton rounded-md bg-muted" />
+          <div className="h-6 w-32 motion-safe:animate-skeleton rounded-md bg-muted" />
+          <div className="h-3.5 w-72 motion-safe:animate-skeleton rounded-md bg-muted" />
         </div>
         <div className="flex items-center gap-2">
-          <div className="h-8 w-24 animate-skeleton rounded-lg bg-muted" />
-          <div className="h-8 w-24 animate-skeleton rounded-lg bg-muted" />
-          <div className="h-8 w-20 animate-skeleton rounded-lg bg-muted" />
+          <div className="h-8 w-24 motion-safe:animate-skeleton rounded-lg bg-muted" />
+          <div className="h-8 w-24 motion-safe:animate-skeleton rounded-lg bg-muted" />
+          <div className="h-8 w-20 motion-safe:animate-skeleton rounded-lg bg-muted" />
         </div>
       </div>
-      <div className="h-12 w-full animate-skeleton rounded-xl bg-muted/70" />
+      <div className="h-12 w-full motion-safe:animate-skeleton rounded-xl bg-muted/70" />
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
         {FEEDBACK_STATUSES.map((status) => (
           <div
             className="flex flex-col gap-2.5 rounded-2xl border border-border/60 bg-muted/40 p-2"
             key={status}
           >
-            <div className="h-5 w-20 animate-skeleton rounded bg-muted" />
-            <div className="h-28 animate-skeleton rounded-lg bg-card/80" />
-            <div className="h-24 animate-skeleton rounded-lg bg-card/80" />
+            <div className="h-5 w-20 motion-safe:animate-skeleton rounded bg-muted" />
+            <div className="h-28 motion-safe:animate-skeleton rounded-lg bg-card/80" />
+            <div className="h-24 motion-safe:animate-skeleton rounded-lg bg-card/80" />
           </div>
         ))}
       </div>
@@ -240,6 +240,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
   const intentAppliedRef = useRef(false);
   const boardVersionRef = useRef(0);
   const bootstrapReloadNonceRef = useRef(0);
+  const refreshingRef = useRef(false);
   const signingOffRef = useRef(new Set<number>());
   const justSignedTimersRef = useRef(new Map<number, number>());
   const lightboxCloseRef = useRef<HTMLButtonElement | null>(null);
@@ -336,21 +337,21 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
   }, [board, identity, initialIntent, loading, openTicketByNumber]);
 
   const handleRefreshBoard = useCallback(async (forceRefresh = true) => {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     const requestVersion = boardVersionRef.current + 1;
     boardVersionRef.current = requestVersion;
     setRefreshing(true);
     setActionBannerError(null);
     try {
-      const freshBoard = await runWithMinDuration(
-        () => fetchFeedbackBoard({ forceRefresh }),
-        600,
-      );
+      const freshBoard = await fetchFeedbackBoard({ forceRefresh });
       if (boardVersionRef.current === requestVersion) {
         setBoard(freshBoard);
       }
     } catch (error: unknown) {
       setActionBannerError(getFeedbackErrorMessage(error, "刷新意见箱失败，请稍后重试。"));
     } finally {
+      refreshingRef.current = false;
       setRefreshing(false);
     }
   }, []);
@@ -546,11 +547,10 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
     filters.category !== "all" ||
     filters.contributorKey !== null;
 
-  if (showLoadingSkeleton) {
-    return <BoardLoadingSkeleton />;
-  }
-
   if (loading && !board) {
+    if (showLoadingSkeleton) {
+      return <BoardLoadingSkeleton />;
+    }
     return <div className="flex h-full min-h-0 flex-1 bg-background" />;
   }
 

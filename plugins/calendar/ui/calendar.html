@@ -21,6 +21,12 @@
     --kl-light: color-mix(in oklab, var(--icon-accent, var(--accent)) 54%, currentColor);
     --danger: #c43c4b;
     --radius: 10px;
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --dur-hover-in: 120ms;
+    --dur-hover-out: 200ms;
+    --dur-press: 80ms;
+    --dur-release: 150ms;
+    --dur-panel: 180ms;
     color: var(--ink);
     background: var(--bg);
   }
@@ -45,11 +51,48 @@
   input[type="checkbox"] { width: auto; }
   input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
   textarea { min-height: 70px; resize: vertical; }
-  button { border: 1px solid var(--line); padding: 7px 11px; cursor: pointer; color: var(--ink); background: transparent; font-size: 13px; transition: opacity 140ms ease; }
-  button:hover { background: var(--faint); }
-  button:disabled { cursor: progress; opacity: .58; }
+  button {
+    border: 1px solid var(--line);
+    padding: 7px 11px;
+    cursor: pointer;
+    color: var(--ink);
+    background: transparent;
+    font-size: 13px;
+    transition:
+      background-color var(--dur-hover-out) var(--ease-out),
+      border-color var(--dur-hover-out) var(--ease-out),
+      color var(--dur-hover-out) var(--ease-out),
+      opacity var(--dur-hover-out) var(--ease-out),
+      scale var(--dur-release) var(--ease-out);
+  }
+  button:disabled { cursor: not-allowed; opacity: .58; }
+  button[aria-busy="true"] { cursor: progress; }
   .primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); font-weight: 500; }
-  .primary:hover { filter: brightness(0.95); background: var(--accent); }
+  @media (hover: hover) and (pointer: fine) {
+    button:hover:not(:disabled) {
+      background: var(--faint);
+      transition-duration:
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-release);
+    }
+    .primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--accent); }
+    ul.day-list li:hover { background: var(--faint); }
+    .actions .delete:hover:not(:disabled) { color: var(--danger); }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    button:active:not(:disabled) {
+      scale: 0.97;
+      transition-duration:
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-hover-in),
+        var(--dur-press);
+    }
+  }
   .toolbar-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 0 8px; }
   .filters { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
   .filters::-webkit-scrollbar { display: none; }
@@ -61,9 +104,8 @@
   .day-group:first-child { margin-top: 4px; }
   .day-header { font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 4px 6px; border-bottom: 1px solid var(--line); }
   ul.day-list { list-style: none; margin: 0; padding: 0; }
-  ul.day-list li { display: grid; grid-template-columns: minmax(96px, auto) minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 11px 6px; border-top: 1px solid var(--line); border-radius: 8px; transition: background-color 120ms ease; }
+  ul.day-list li { display: grid; grid-template-columns: minmax(96px, auto) minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 11px 6px; border-top: 1px solid var(--line); border-radius: 8px; transition: background-color 140ms var(--ease-out); }
   ul.day-list li:first-child { border-top: 0; }
-  ul.day-list li:hover { background: var(--faint); }
   .time-pill { font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--accent); background: color-mix(in srgb, var(--accent) 11%, transparent); padding: 3px 8px; border-radius: 6px; text-align: center; white-space: nowrap; margin-top: 1px; }
   .content { min-width: 0; }
   .title { font-weight: 550; overflow-wrap: anywhere; line-height: 1.45; }
@@ -72,11 +114,22 @@
   .notes { margin: 6px 0 0; color: var(--muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .actions { display: flex; gap: 4px; }
   .actions button { border-color: transparent; color: var(--muted); padding: 4px 8px; font-size: 12px; }
-  .actions .delete:hover { color: var(--danger); }
   #more { display: block; width: 100%; margin-top: 10px; }
   #more[hidden], #editor[hidden], #empty[hidden] { display: none; }
   #empty { padding: 36px 14px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); margin-top: 8px; display: grid; gap: 10px; justify-items: center; }
-  #editor { margin: 10px 0 14px; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+  @keyframes cal-editor-in {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes cal-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  #editor { margin: 10px 0 14px; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); animation: cal-editor-in var(--dur-panel) var(--ease-out) both; }
+  @media (prefers-reduced-motion: reduce) {
+    button, ul.day-list li { transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease; }
+    #editor { animation: cal-fade-in 120ms ease both; }
+  }
   #editor h2 { margin: 0 0 10px; font-size: 13.5px; font-weight: 600; }
   .field { display: grid; gap: 4px; margin-top: 8px; }
   .field:first-of-type { margin-top: 0; }
@@ -166,6 +219,8 @@
   let nextId = 0;
   let activeFilter = "upcoming";
   let editingId = null;
+  let lastEditorTrigger = null;
+  let initialEditorSnapshot = "";
   let deleteId = null;
   let busy = false;
   let pendingRefresh = false;
@@ -210,18 +265,28 @@
     status.classList.toggle("error", error);
   }
 
-  async function perform(action) {
+  async function perform(action, options = {}) {
     if (busy) return;
     busy = true;
-    document.querySelectorAll("button, input, textarea, select").forEach((el) => { el.disabled = true; });
+    const preserveInputFocus = Boolean(options.preserveInputFocus);
+    const controls = Array.from(document.querySelectorAll("button, input, textarea, select")).filter(
+      (el) => !(preserveInputFocus && el === searchInput),
+    );
+    controls.forEach((el) => {
+      el.disabled = true;
+      if (el.tagName === "BUTTON") el.setAttribute("aria-busy", "true");
+    });
     try { await action(); }
     catch (error) { setStatus(error instanceof Error ? error.message : "操作失败", true); }
     finally {
       busy = false;
-      document.querySelectorAll("button, input, textarea, select").forEach((el) => { el.disabled = false; });
+      controls.forEach((el) => {
+        el.disabled = false;
+        if (el.tagName === "BUTTON") el.removeAttribute("aria-busy");
+      });
       if (pendingRefresh) {
         pendingRefresh = false;
-        void perform(() => load());
+        void perform(() => load(), { preserveInputFocus: true });
       }
     }
   }
@@ -307,7 +372,26 @@
     eventStartAt.required = !allDay;
   }
 
-  function openEditor(item = null) {
+  function getEditorSnapshot() {
+    return JSON.stringify([
+      eventTitle.value,
+      eventAllDay.checked,
+      eventStartDate.value,
+      eventStartAt.value,
+      eventEndAt.value,
+      eventLocation.value,
+      eventReminder.value,
+      eventNotes.value,
+    ]);
+  }
+
+  function openEditor(item = null, trigger = null) {
+    lastEditorTrigger =
+      trigger instanceof HTMLElement
+        ? trigger
+        : document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
     editingId = item ? item.id : null;
     editorTitle.textContent = item ? "编辑日程" : "新建日程";
     if (item) {
@@ -331,14 +415,25 @@
       eventEndAt.value = "";
     }
     toggleAllDayInputs();
+    initialEditorSnapshot = getEditorSnapshot();
     editor.hidden = false;
     eventTitle.focus();
   }
 
-  function closeEditor() {
+  function closeEditor(options = {}) {
+    const restoreFocus = Boolean(options.restoreFocus);
+    const returnTarget = lastEditorTrigger;
     editingId = null;
     editor.hidden = true;
     eventForm.reset();
+    if (restoreFocus) {
+      lastEditorTrigger = null;
+      if (returnTarget && returnTarget.isConnected && !returnTarget.disabled) {
+        returnTarget.focus();
+      } else if (!newBtn.disabled) {
+        newBtn.focus();
+      }
+    }
   }
 
   function render() {
@@ -398,8 +493,9 @@
         actions.className = "actions";
         const edit = document.createElement("button");
         edit.type = "button";
+        edit.dataset.editId = item.id;
         edit.textContent = "编辑";
-        edit.addEventListener("click", () => openEditor(item));
+        edit.addEventListener("click", (event) => openEditor(item, event.currentTarget));
         actions.append(edit);
 
         if (deleteId === item.id) {
@@ -486,12 +582,25 @@
 
   searchInput.addEventListener("input", () => {
     if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => { void perform(() => load()); }, 200);
+    searchTimer = setTimeout(() => {
+      if (busy) {
+        pendingRefresh = true;
+      } else {
+        void perform(() => load(), { preserveInputFocus: true });
+      }
+    }, 200);
   });
-  newBtn.addEventListener("click", () => openEditor(null));
-  emptyCreate.addEventListener("click", () => openEditor(null));
+  newBtn.addEventListener("click", (event) => openEditor(null, event.currentTarget));
+  emptyCreate.addEventListener("click", (event) => openEditor(null, event.currentTarget));
   eventAllDay.addEventListener("change", toggleAllDayInputs);
-  document.querySelector("#cancel-edit").addEventListener("click", closeEditor);
+  document.querySelector("#cancel-edit").addEventListener("click", () => closeEditor({ restoreFocus: true }));
+  editor.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !event.isComposing && !editor.hidden) {
+      if (getEditorSnapshot() !== initialEditorSnapshot) return;
+      event.preventDefault();
+      closeEditor({ restoreFocus: true });
+    }
+  });
   more.addEventListener("click", () => { if (nextOffset !== null) void perform(() => load(nextOffset)); });
 
   eventForm.addEventListener("submit", (event) => {
@@ -514,15 +623,25 @@
             ...(eventEndAt.value ? { endAt: toLocalIsoWithOffset(eventEndAt.value) } : (editingId ? { endAt: "" } : {})),
           }),
     };
-    void perform(async () => {
-      if (editingId) {
-        await call("update", { id: editingId, ...payload });
-      } else {
-        await call("create", payload);
-      }
-      closeEditor();
-      await load();
-    });
+    const savedId = editingId;
+    void (async () => {
+      let savedOk = false;
+      await perform(async () => {
+        if (savedId) {
+          await call("update", { id: savedId, ...payload });
+        } else {
+          await call("create", payload);
+        }
+        closeEditor();
+        await load();
+        savedOk = true;
+      });
+      if (!savedOk) return;
+      const focusBack = savedId
+        ? groupsContainer.querySelector(`button[data-edit-id="${CSS.escape(savedId)}"]`)
+        : newBtn;
+      if (focusBack instanceof HTMLElement && !focusBack.disabled) focusBack.focus();
+    })();
   });
 
   parent.postMessage({ channel, id: ++nextId, type: "hello" }, "*");

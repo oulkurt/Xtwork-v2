@@ -637,7 +637,7 @@ export function XtworkSkillsSettings() {
           className="flex items-center gap-2 rounded-xl border border-border/60 bg-card/40 px-4 py-8 text-sm text-muted-foreground"
           data-testid="skills-loading"
         >
-          <Loader2Icon className="size-4 animate-spin" />
+          <Loader2Icon className="size-4 motion-safe:animate-spin" />
           <span>正在加载技能目录...</span>
         </div>
       ) : null}
@@ -1067,7 +1067,7 @@ export function XtworkSkillsSettings() {
                           >
                             <ChevronDownIcon
                               className={cn(
-                                "size-3.5 transition-transform duration-150",
+                                "size-3.5 motion-safe:transition-transform duration-150",
                                 isExpanded && "rotate-180",
                               )}
                             />
@@ -1133,7 +1133,7 @@ export function XtworkSkillsSettings() {
                         >
                           {detailEntry?.status === "loading" || detailEntry === undefined ? (
                             <div className="flex items-center gap-2 py-3 text-xs text-muted-foreground">
-                              <Loader2Icon className="size-3.5 animate-spin" />
+                              <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                               <span>正在加载内容...</span>
                             </div>
                           ) : detailEntry.status === "error" ? (

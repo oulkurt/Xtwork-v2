@@ -589,7 +589,7 @@ function ServerCard({
           </h3>
           <Badge variant={badge.variant} size="sm" data-testid={`mcp-status-${id}`}>
             {connection.status === "connecting" ? (
-              <Loader2Icon className="size-3 animate-spin" />
+              <Loader2Icon className="size-3 motion-safe:animate-spin" />
             ) : null}
             {badge.label}
           </Badge>
@@ -789,7 +789,7 @@ function ServerCard({
           className="xtwork-press inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <ChevronDownIcon
-            className={cn("size-3.5 transition-transform duration-150", toolsExpanded && "rotate-180")}
+            className={cn("size-3.5 motion-safe:transition-transform duration-150", toolsExpanded && "rotate-180")}
           />
           <ZapIcon className="size-3.5" />
           <span>
@@ -849,7 +849,7 @@ function ServerCard({
                         >
                           <ChevronDownIcon
                             className={cn(
-                              "size-3 transition-transform duration-150",
+                              "size-3 motion-safe:transition-transform duration-150",
                               schemaExpanded && "rotate-180",
                             )}
                           />
@@ -891,7 +891,7 @@ function ServerCard({
           >
             <ChevronDownIcon
               className={cn(
-                "size-3.5 transition-transform duration-150",
+                "size-3.5 motion-safe:transition-transform duration-150",
                 resourcesExpanded && "rotate-180",
               )}
             />
@@ -958,7 +958,7 @@ function ServerCard({
                             onClick={() => onReadResource(id, resource.uri)}
                           >
                             {preview?.status === "loading" ? (
-                              <Loader2Icon className="size-3.5 animate-spin" />
+                              <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                             ) : null}
                             {preview?.status === "loaded" ? "重新读取" : "预览"}
                           </Button>
@@ -1428,7 +1428,7 @@ function ServerFormDialog({
             data-testid="mcp-form-save"
             onClick={onSave}
           >
-            {saving ? <Loader2Icon className="size-4 animate-spin" /> : null}
+            {saving ? <Loader2Icon className="size-4 motion-safe:animate-spin" /> : null}
             {saving ? "保存中..." : "保存"}
           </Button>
         </DialogFooter>
@@ -1627,7 +1627,7 @@ function ImportDialog({
                     data-testid="mcp-import-scan-local"
                     onClick={onScanLocal}
                   >
-                    {scanningLocal ? <Loader2Icon className="size-3.5 animate-spin" /> : <SearchIcon className="size-3.5" />}
+                    {scanningLocal ? <Loader2Icon className="size-3.5 motion-safe:animate-spin" /> : <SearchIcon className="size-3.5" />}
                     {scanningLocal ? "扫描中..." : "扫描本机配置"}
                   </Button>
                 </div>
@@ -1724,7 +1724,7 @@ function ImportDialog({
               data-testid="mcp-import-json-submit"
               onClick={onImportJson}
             >
-              {importing ? <Loader2Icon className="size-4 animate-spin" /> : <ImportIcon className="size-4" />}
+              {importing ? <Loader2Icon className="size-4 motion-safe:animate-spin" /> : <ImportIcon className="size-4" />}
               {importing ? "导入中..." : `导入 ${parsedEntries.length} 台服务器`}
             </Button>
           ) : (
@@ -1735,7 +1735,7 @@ function ImportDialog({
               data-testid="mcp-import-local-submit"
               onClick={onImportLocal}
             >
-              {importing ? <Loader2Icon className="size-4 animate-spin" /> : <ImportIcon className="size-4" />}
+              {importing ? <Loader2Icon className="size-4 motion-safe:animate-spin" /> : <ImportIcon className="size-4" />}
               {importing ? "导入中..." : `导入所选 ${selectedCount} 台`}
             </Button>
           )}
@@ -1891,7 +1891,7 @@ function InstallDialog({
             data-testid="mcp-install-submit"
             onClick={onInstall}
           >
-            {installing ? <Loader2Icon className="size-4 animate-spin" /> : <DownloadIcon className="size-4" />}
+            {installing ? <Loader2Icon className="size-4 motion-safe:animate-spin" /> : <DownloadIcon className="size-4" />}
             {installing ? "安装中..." : "安装"}
           </Button>
         </DialogFooter>
@@ -2835,7 +2835,7 @@ export function XtworkMcpSettings() {
           className="flex items-center gap-2 rounded-xl border border-border/60 bg-card/40 px-4 py-8 text-sm text-muted-foreground"
           data-testid="mcp-loading"
         >
-          <Loader2Icon className="size-4 animate-spin" />
+          <Loader2Icon className="size-4 motion-safe:animate-spin" />
           <span>正在加载 MCP 服务器...</span>
         </div>
       ) : null}
@@ -2935,7 +2935,7 @@ export function XtworkMcpSettings() {
                 data-testid="mcp-export"
                 onClick={() => void handleExport()}
               >
-                {exporting ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
+                {exporting ? <Loader2Icon className="size-3.5 motion-safe:animate-spin" /> : <DownloadIcon className="size-3.5" />}
                 <span>导出 JSON</span>
               </Button>
               <Button
@@ -3211,7 +3211,7 @@ export function XtworkMcpSettings() {
                   className="flex items-center gap-2 rounded-xl border border-border/60 bg-card/40 px-4 py-8 text-sm text-muted-foreground"
                   data-testid="mcp-marketplace-loading"
                 >
-                  <Loader2Icon className="size-4 animate-spin" />
+                  <Loader2Icon className="size-4 motion-safe:animate-spin" />
                   <span>正在加载应用市场...</span>
                 </div>
               ) : filteredMarketplace.length === 0 ? (

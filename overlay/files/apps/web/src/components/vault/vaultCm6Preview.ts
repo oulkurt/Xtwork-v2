@@ -2237,10 +2237,11 @@ export function createVaultEditorTheme(): Extension {
       lineHeight: "1",
       padding: "2px 4px",
       borderRadius: "4px",
+      transition: "background-color 150ms ease, color 150ms ease",
     },
-    ".cm-vault-table-del-btn:hover": {
-      color: "var(--foreground)",
-      backgroundColor: "color-mix(in srgb, var(--foreground) 10%, transparent)",
+    ".cm-vault-table-del-btn:focus-visible": {
+      outline: "2px solid var(--ring)",
+      outlineOffset: "1px",
     },
     ".cm-vault-table-raw": {
       fontFamily: "var(--font-mono, ui-monospace, monospace)",
@@ -2255,13 +2256,30 @@ export function createVaultEditorTheme(): Extension {
       fontSize: "11px",
       lineHeight: "1.4",
       cursor: "pointer",
+      transition: "background-color 150ms ease, border-color 150ms ease, scale 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1))",
+    },
+    ".cm-vault-widget-btn:focus-visible": {
+      outline: "2px solid var(--ring)",
+      outlineOffset: "1px",
     },
     ".cm-vault-widget-btn-copy": {
       minWidth: "3.75rem",
       textAlign: "center",
     },
-    ".cm-vault-widget-btn:hover": {
-      backgroundColor: "var(--muted)",
+    "@media (hover: hover) and (pointer: fine)": {
+      ".cm-vault-table-del-btn:hover": {
+        color: "var(--foreground)",
+        backgroundColor: "color-mix(in srgb, var(--foreground) 10%, transparent)",
+      },
+      ".cm-vault-widget-btn:hover": {
+        backgroundColor: "var(--muted)",
+      },
+    },
+    "@media (prefers-reduced-motion: no-preference)": {
+      ".cm-vault-widget-btn:active": {
+        scale: "0.97",
+        transitionDuration: "80ms",
+      },
     },
     ".cm-vault-image-block": {
       margin: "0.75rem 0",
@@ -2279,6 +2297,14 @@ export function createVaultEditorTheme(): Extension {
       fontSize: "12px",
       cursor: "pointer",
       animation: "skeleton 2.4s infinite",
+    },
+    "@media (prefers-reduced-motion: reduce)": {
+      ".cm-vault-image-skeleton": {
+        animation: "none",
+      },
+      ".cm-vault-widget-btn": {
+        transition: "background-color 120ms ease, border-color 120ms ease",
+      },
     },
     ".cm-vault-image-inline": {
       display: "inline-block",

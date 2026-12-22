@@ -36,48 +36,58 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
   const [locallyHidden, setLocallyHidden] = useState(false);
 
   const mountedRef = useRef(true);
+  const [liveRevealId, setLiveRevealId] = useState<string | null>(null);
   const liveVersionRef = useRef(0);
   const currentSuggestionRef = useRef<SkillExtractionSuggestion | null>(null);
   const currentSuggestionIdRef = useRef<string | null>(null);
   currentSuggestionRef.current = suggestion;
   currentSuggestionIdRef.current = suggestion?.id ?? null;
 
-  const applySuggestion = useCallback((next: SkillExtractionSuggestion | null) => {
-    const previous = currentSuggestionRef.current;
-    currentSuggestionRef.current = next;
-    currentSuggestionIdRef.current = next?.id ?? null;
-    setSuggestion(next);
-    if (!next) {
-      setSubmitting(null);
-      return;
-    }
-    const isNewSuggestion = previous === null || previous.id !== next.id;
-    const contentChanged = previous === null || previous.content !== next.content;
-    if (isNewSuggestion) {
-      setLocallyHidden(false);
-      setPreviewOpen(false);
-      setActionError(null);
-      setEditedContent(next.content);
-      setSubmitting((current) => (current?.suggestionId === next.id ? current : null));
-      return;
-    }
-    if (next.status === "pending" && previous.status !== "pending") {
-      setLocallyHidden(false);
-    }
-    if (contentChanged) {
-      setEditedContent(next.content);
-    }
-  }, []);
+  const applySuggestion = useCallback(
+    (next: SkillExtractionSuggestion | null, options?: { readonly live?: boolean }) => {
+      const previous = currentSuggestionRef.current;
+      currentSuggestionRef.current = next;
+      currentSuggestionIdRef.current = next?.id ?? null;
+      setSuggestion(next);
+      if (!next) {
+        setLiveRevealId(null);
+        setSubmitting(null);
+        return;
+      }
+      const isNewSuggestion = previous === null || previous.id !== next.id;
+      const contentChanged = previous === null || previous.content !== next.content;
+      if (options?.live && next.status === "pending" && isNewSuggestion) {
+        setLiveRevealId(next.id);
+      } else if (!options?.live || next.status !== "pending") {
+        setLiveRevealId(null);
+      }
+      if (isNewSuggestion) {
+        setLocallyHidden(false);
+        setPreviewOpen(false);
+        setActionError(null);
+        setEditedContent(next.content);
+        setSubmitting((current) => (current?.suggestionId === next.id ? current : null));
+        return;
+      }
+      if (next.status === "pending" && previous.status !== "pending") {
+        setLocallyHidden(false);
+      }
+      if (contentChanged) {
+        setEditedContent(next.content);
+      }
+    },
+    [],
+  );
 
   const loadSuggestion = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, options?: { readonly live?: boolean }) => {
       const fetchVersion = liveVersionRef.current;
       try {
         const result = await fetchThreadSkillSuggestion(threadId, signal);
         if (!mountedRef.current || signal?.aborted || liveVersionRef.current !== fetchVersion) {
           return;
         }
-        applySuggestion(result.suggestion);
+        applySuggestion(result.suggestion, options);
       } catch {
         return;
       }
@@ -88,7 +98,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
   useEffect(() => {
     mountedRef.current = true;
     const controller = new AbortController();
-    void loadSuggestion(controller.signal);
+    void loadSuggestion(controller.signal, { live: false });
 
     const unsubscribe = subscribeSkillsEvents((event) => {
       if (!mountedRef.current) return;
@@ -107,13 +117,13 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
           }
         }
         liveVersionRef.current += 1;
-        applySuggestion(event.suggestion);
+        applySuggestion(event.suggestion, { live: true });
         if (
           current !== null &&
           current.id === event.suggestion.id &&
           event.suggestion.status === "dismissed"
         ) {
-          void loadSuggestion(controller.signal);
+          void loadSuggestion(controller.signal, { live: false });
         }
         return;
       }
@@ -122,7 +132,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
         if (event.stage === "suggested" || event.stage === "done") {
           const current = currentSuggestionRef.current;
           if (!event.suggestionId || current?.id !== event.suggestionId) {
-            void loadSuggestion(controller.signal);
+            void loadSuggestion(controller.signal, { live: true });
           }
         }
       }
@@ -157,7 +167,6 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
             type="button"
             size="xs"
             variant="ghost"
-            className="xtwork-press"
             onClick={() => void navigate({ to: "/settings/skills" })}
           >
             <span>查看技能</span>
@@ -167,7 +176,6 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
             type="button"
             size="icon-xs"
             variant="ghost-muted"
-            className="xtwork-press"
             aria-label="关闭技能提示"
             onClick={() => setLocallyHidden(true)}
           >
@@ -265,7 +273,11 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
   return (
     <div
       data-testid="xtwork-skill-suggestion-card"
-      className="xtwork-panel-enter-bottom mx-auto my-2 w-full rounded-xl border border-border/70 bg-card/85 p-3.5 shadow-xs backdrop-blur-sm"
+      className={
+        liveRevealId === suggestion.id
+          ? "xtwork-ai-reveal mx-auto my-2 w-full rounded-xl border border-border/70 bg-card/85 p-3.5 shadow-xs backdrop-blur-sm"
+          : "xtwork-panel-enter-bottom mx-auto my-2 w-full rounded-xl border border-border/70 bg-card/85 p-3.5 shadow-xs backdrop-blur-sm"
+      }
     >
       <div className="flex items-start gap-3">
         <div
@@ -312,7 +324,6 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
                     type="button"
                     size="xs"
                     variant="ghost"
-                    className="xtwork-press"
                     disabled={isBusy}
                     onClick={() => setEditedContent(suggestion.content)}
                   >
@@ -343,7 +354,6 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
               type="button"
               size="xs"
               variant="default"
-              className="xtwork-press"
               disabled={isBusy}
               data-testid="skill-suggestion-accept"
               onClick={() => void handleAccept()}
@@ -356,7 +366,6 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
               type="button"
               size="xs"
               variant="ghost"
-              className="xtwork-press"
               disabled={isBusy}
               data-testid="skill-suggestion-preview-toggle"
               onClick={() => setPreviewOpen((open) => !open)}
@@ -369,7 +378,7 @@ function XtworkSkillSuggestionCardInner({ threadId }: { readonly threadId: strin
               type="button"
               size="xs"
               variant="ghost"
-              className="xtwork-press text-muted-foreground"
+              className="text-muted-foreground"
               disabled={isBusy}
               data-testid="skill-suggestion-dismiss"
               onClick={() => void handleDismiss()}

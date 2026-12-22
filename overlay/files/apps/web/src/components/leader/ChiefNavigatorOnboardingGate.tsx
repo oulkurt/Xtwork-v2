@@ -478,7 +478,7 @@ export function ChiefNavigatorOnboardingGate({
             className="xtwork-press inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:opacity-50"
           >
             {submitting ? (
-              <Loader2Icon className="size-4 animate-spin" aria-hidden="true" />
+              <Loader2Icon className="size-4 motion-safe:animate-spin" aria-hidden="true" />
             ) : (
               <SparklesIcon className="size-4" aria-hidden="true" />
             )}

@@ -687,7 +687,7 @@ export function RemoteImSettings() {
             <p className="text-xs leading-relaxed text-muted-foreground">请在桌面端使用远程连接功能。</p>
           ) : available === undefined ? (
             <div className="flex flex-col items-center gap-2">
-              <Loader2Icon className="size-5 animate-spin text-muted-foreground" aria-hidden="true" />
+              <Loader2Icon className="size-5 motion-safe:animate-spin text-muted-foreground" aria-hidden="true" />
               <p className="text-xs text-muted-foreground">正在读取连接状态…</p>
             </div>
           ) : !available ? (
@@ -810,7 +810,7 @@ export function RemoteImSettings() {
               >
                 {session?.state === "connecting" ? (
                   <>
-                    <Loader2Icon className="mr-1.5 size-3.5 animate-spin" aria-hidden="true" />
+                    <Loader2Icon className="mr-1.5 size-3.5 motion-safe:animate-spin" aria-hidden="true" />
                     正在验证…
                   </>
                 ) : (
@@ -861,7 +861,7 @@ export function RemoteImSettings() {
             </div>
           ) : session?.state === "scanned" ? (
             <div className="flex flex-col items-center gap-2">
-              <Loader2Icon className="size-6 animate-spin text-muted-foreground" aria-hidden="true" />
+              <Loader2Icon className="size-6 motion-safe:animate-spin text-muted-foreground" aria-hidden="true" />
               <p className="text-xs font-medium text-foreground">已扫码，请在手机上确认</p>
             </div>
           ) : session?.qr ? (
@@ -884,7 +884,7 @@ export function RemoteImSettings() {
             </div>
           ) : (
             <div className="flex flex-col items-center gap-2">
-              <Loader2Icon className="size-5 animate-spin text-muted-foreground" aria-hidden="true" />
+              <Loader2Icon className="size-5 motion-safe:animate-spin text-muted-foreground" aria-hidden="true" />
               <p className="text-xs text-muted-foreground">正在获取{meta.name}二维码…</p>
             </div>
           )}

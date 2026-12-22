@@ -4,12 +4,21 @@
   --xtwork-team-ease-out: var(--xtwork-ease-out);
 }
 
-.xtwork-team-press {
-  transition: transform var(--xtwork-dur-press) var(--xtwork-ease-out);
+.xtwork-team-press:not([data-slot="button"]):not([aria-haspopup]) {
+  transition:
+    scale var(--xtwork-dur-release) var(--xtwork-ease-out),
+    background-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    border-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out);
 }
 
-.xtwork-team-press:active:not(:disabled):not([aria-disabled="true"]) {
-  transform: scale(0.97);
+@media (prefers-reduced-motion: no-preference) {
+  .xtwork-team-press:not([data-slot="button"]):not([aria-haspopup]):active:not(:disabled):not([aria-disabled="true"]) {
+    scale: var(--xtwork-scale-press);
+    transition-duration:
+      var(--xtwork-dur-press),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in);
+  }
 }
 
 .xtwork-team-scroll {
@@ -69,16 +78,12 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .xtwork-team-press {
-    transition: none;
-  }
-
-  .xtwork-team-press:active:not(:disabled):not([aria-disabled="true"]) {
-    transform: none;
+  .xtwork-team-press:not([data-slot="button"]):not([aria-haspopup]) {
+    transition: background-color 120ms ease, border-color 120ms ease;
   }
 
   .xtwork-team-panel-enter {
-    animation: xtwork-enter-fade 140ms ease both;
+    animation: xtwork-enter-fade 120ms ease both;
   }
 
   .xtwork-team-stream-cursor {

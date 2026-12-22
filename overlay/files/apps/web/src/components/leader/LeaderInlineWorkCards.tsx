@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, type TransitionEvent } from "react";
+import { memo, useEffect, useRef, useState, type TransitionEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import type { EnvironmentId } from "@t3tools/contracts";
 import {
@@ -188,6 +188,20 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
   const [actionError, setActionError] = useState("");
 
   const statusMeta = resolveWorkCardStatusPresentation(card, lang);
+  const prevToneRef = useRef(statusMeta.tone);
+  const [liveCompleted, setLiveCompleted] = useState(false);
+
+  useEffect(() => {
+    const prev = prevToneRef.current;
+    if (prev !== statusMeta.tone) {
+      if ((prev === "active" || prev === "waiting") && statusMeta.tone === "done") {
+        setLiveCompleted(true);
+      } else if (statusMeta.tone !== "done") {
+        setLiveCompleted(false);
+      }
+      prevToneRef.current = statusMeta.tone;
+    }
+  }, [statusMeta.tone]);
   const reportLabel = resolveReportStateLabel(card.reportState, lang);
   const isDone = statusMeta.tone === "done";
   const isAttention = statusMeta.tone === "attention";
@@ -481,7 +495,7 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
       data-outcome-kind={card.outcomeKind ?? ""}
       data-workspace-mode={card.workspaceMode}
       data-report-state={card.reportState ?? ""}
-      className="xtwork-spatial-card text-xs"
+      className={liveCompleted ? "xtwork-spatial-card xtwork-ai-reveal text-xs" : "xtwork-spatial-card text-xs"}
     >
       <div className="xtwork-spatial-head">
         <div className="xtwork-spatial-head-left">

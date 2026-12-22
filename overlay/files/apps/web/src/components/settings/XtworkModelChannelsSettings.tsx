@@ -52,7 +52,6 @@ import { QRCodeSvg } from "../ui/qr-code";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import "../xtwork/xtworkMotion.css";
-import { runWithMinDuration } from "../xtwork/useDelayedBusy";
 import { ModelProviderIcon } from "./XtworkModelProviderIcon";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 
@@ -231,19 +230,21 @@ export function XtworkModelChannelsSettings() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Company login state
   const [companyBusy, setCompanyBusy] = useState(false);
-  const [companyNotice, setCompanyNotice] = useState<string | null>(null);
-  const [companyError, setCompanyError] = useState<string | null>(null);
-  const [companyPortConflict, setCompanyPortConflict] = useState(false);
+  const [companyFeedback, setCompanyFeedback] = useState<
+    | { readonly tone: "success"; readonly message: string }
+    | { readonly tone: "info"; readonly message: string }
+    | { readonly tone: "error"; readonly message: string; readonly portConflict?: boolean }
+    | null
+  >(null);
   const [companyLogoutOpen, setCompanyLogoutOpen] = useState(false);
   const prevCompanyPhaseRef = useRef<string | undefined>(undefined);
 
   // Per-channel transient UI states (test results, quota, busy indicators)
   const [testResults, setTestResults] = useState<Record<string, ChannelTestResultView>>({});
-  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testingIds, setTestingIds] = useState<Readonly<Record<string, true>>>({});
   const [quotas, setQuotas] = useState<Record<string, ChannelPlanQuotaView>>({});
-  const [quotaLoadingId, setQuotaLoadingId] = useState<string | null>(null);
+  const [quotaLoadingIds, setQuotaLoadingIds] = useState<Readonly<Record<string, true>>>({});
   const [channelActionError, setChannelActionError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RedactedChannelView | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -275,6 +276,7 @@ export function XtworkModelChannelsSettings() {
 
   const loadSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const formRequestEpochRef = useRef(0);
 
   const applyAuthoritativeState = useCallback((next: ModelChannelsStateView) => {
     loadSeqRef.current += 1;
@@ -319,18 +321,16 @@ export function XtworkModelChannelsSettings() {
       setLoadError(null);
       const prevPhase = prevCompanyPhaseRef.current;
       prevCompanyPhaseRef.current = next.companyAuth.phase;
-      if (
+      const loginSettled =
         (prevPhase === "waiting" || prevPhase === "connecting") &&
-        next.companyAuth.phase === "signed-in" &&
-        !next.companyAuth.error
-      ) {
+        (next.companyAuth.phase === "signed-in" || next.companyAuth.phase === "signed-out");
+      if (loginSettled && next.companyAuth.phase === "signed-in") {
         revealDesktopWindow();
-        setCompanyNotice("企业微信登录成功，已自动同步公司团队模型。");
-        setCompanyError(null);
-        setCompanyPortConflict(false);
       }
       if (next.companyAuth.error && next.companyAuth.phase !== "waiting") {
-        setCompanyError(next.companyAuth.error);
+        setCompanyFeedback({ tone: "error", message: next.companyAuth.error });
+      } else if (loginSettled) {
+        setCompanyFeedback(null);
       }
     } catch (error) {
       if (seq !== loadSeqRef.current || controller.signal.aborted) {
@@ -358,6 +358,7 @@ export function XtworkModelChannelsSettings() {
   useEffect(() => {
     if (companyPhase !== "waiting" && companyPhase !== "connecting") return;
     const timer = window.setInterval(() => {
+      if (loadAbortRef.current) return;
       void loadState(true);
     }, 1200);
     return () => window.clearInterval(timer);
@@ -421,58 +422,95 @@ export function XtworkModelChannelsSettings() {
   // ============================================================================
 
   const handleStartCompanyLogin = async () => {
+    if (
+      companyBusy ||
+      state?.companyAuth.phase === "waiting" ||
+      state?.companyAuth.phase === "connecting"
+    ) {
+      return;
+    }
     setCompanyBusy(true);
-    setCompanyError(null);
-    setCompanyNotice(null);
-    setCompanyPortConflict(false);
+    setCompanyFeedback(null);
     try {
       const res = await startCompanyLogin();
       applyAuthoritativeCompanyAuth(res.state);
-      if (res.authUrl) openExternalUrl(res.authUrl);
+      const authUrl = typeof res.authUrl === "string" ? res.authUrl.trim() : "";
+      if (authUrl) {
+        void openExternalUrl(authUrl);
+      } else {
+        setCompanyFeedback(res.state.error ? { tone: "error", message: res.state.error } : null);
+        if (res.state.phase === "signed-in") {
+          void loadState(true);
+        }
+      }
     } catch (error) {
-      const isConflict =
-        error instanceof Error && (error.cause === "CALLBACK_PORT_IN_USE" || error.cause === 409);
-      setCompanyPortConflict(isConflict);
-      setCompanyError(error instanceof Error ? error.message : "启动企业微信登录失败");
+      const portConflict =
+        error instanceof Error &&
+        (error.cause === "CALLBACK_PORT_IN_USE" || error.cause === 409);
+      setCompanyFeedback({
+        tone: "error",
+        message: error instanceof Error ? error.message : "启动企业微信登录失败",
+        portConflict,
+      });
+    } finally {
+      setCompanyBusy(false);
     }
-    setCompanyBusy(false);
   };
 
   const handleCancelCompanyLogin = async () => {
+    if (companyBusy) return;
     setCompanyBusy(true);
+    setCompanyFeedback(null);
     try {
       const res = await cancelCompanyLogin();
       applyAuthoritativeCompanyAuth(res.companyAuth);
-      setCompanyError(null);
+      setCompanyFeedback(
+        res.companyAuth.error ? { tone: "error", message: res.companyAuth.error } : null,
+      );
     } catch (error) {
+      setCompanyFeedback({
+        tone: "error",
+        message: error instanceof Error ? error.message : "取消企业微信登录失败，请重试。",
+      });
+    } finally {
       setCompanyBusy(false);
-      throw error;
     }
-    setCompanyBusy(false);
   };
 
   const handleSyncCompanyModels = async () => {
+    if (companyBusy) return;
     setCompanyBusy(true);
-    setCompanyError(null);
-    setCompanyNotice(null);
+    setCompanyFeedback(null);
     try {
       const res = await syncCompanyModels();
       applyAuthoritativeState(res.state);
       if (res.state.companyAuth.error) {
-        setCompanyError(res.state.companyAuth.error);
+        setCompanyFeedback({ tone: "error", message: res.state.companyAuth.error });
+      } else if (res.models.length > 0) {
+        setCompanyFeedback({
+          tone: "success",
+          message: `已同步 ${res.models.length} 个公司团队模型。`,
+        });
       } else {
-        setCompanyNotice(`已同步 ${res.models.length} 个公司团队模型。`);
+        setCompanyFeedback({
+          tone: "info",
+          message: "本次同步未返回公司模型。",
+        });
       }
     } catch (error) {
-      setCompanyError(error instanceof Error ? error.message : "同步公司模型失败");
+      setCompanyFeedback({
+        tone: "error",
+        message: error instanceof Error ? error.message : "同步公司模型失败，请重试。",
+      });
+    } finally {
+      setCompanyBusy(false);
     }
-    setCompanyBusy(false);
   };
 
   const handleConfirmCompanyLogout = async () => {
+    if (companyBusy) return;
     setCompanyBusy(true);
-    setCompanyError(null);
-    setCompanyNotice(null);
+    setCompanyFeedback(null);
     try {
       const res = await channelsApi<{ readonly state: ModelChannelsStateView }>("company/logout", {
         method: "POST",
@@ -480,12 +518,20 @@ export function XtworkModelChannelsSettings() {
       });
       applyAuthoritativeState(res.state);
       setCompanyLogoutOpen(false);
-      setCompanyNotice("已清除本机公司登录凭据并断开公司团队渠道。");
+      setCompanyFeedback(
+        res.state.companyAuth.error
+          ? { tone: "error", message: res.state.companyAuth.error }
+          : { tone: "info", message: "已清除本机公司登录凭据并断开公司团队渠道。" },
+      );
     } catch (error) {
-      setCompanyError(error instanceof Error ? error.message : "退出公司登录失败");
+      setCompanyFeedback({
+        tone: "error",
+        message: error instanceof Error ? error.message : "退出公司登录失败，请重试。",
+      });
       setCompanyLogoutOpen(false);
+    } finally {
+      setCompanyBusy(false);
     }
-    setCompanyBusy(false);
   };
 
   // ============================================================================
@@ -524,17 +570,14 @@ export function XtworkModelChannelsSettings() {
   };
 
   const handleTestChannel = async (channel: RedactedChannelView) => {
-    setTestingId(channel.id);
+    if (testingIds[channel.id]) return;
+    setTestingIds((prev) => ({ ...prev, [channel.id]: true }));
     setChannelActionError(null);
     try {
-      const res = await runWithMinDuration(
-        () =>
-          channelsApi<ChannelTestResultView>("test", {
-            method: "POST",
-            body: { id: channel.id },
-          }),
-        900,
-      );
+      const res = await channelsApi<ChannelTestResultView>("test", {
+        method: "POST",
+        body: { id: channel.id },
+      });
       setTestResults((prev) => ({ ...prev, [channel.id]: res }));
     } catch (error) {
       setTestResults((prev) => ({
@@ -544,21 +587,24 @@ export function XtworkModelChannelsSettings() {
           message: error instanceof Error ? error.message : "连接测试失败",
         },
       }));
+    } finally {
+      setTestingIds((prev) => {
+        if (!prev[channel.id]) return prev;
+        const next = { ...prev };
+        delete next[channel.id];
+        return next;
+      });
     }
-    setTestingId(null);
   };
 
   const handleQueryQuota = async (channel: RedactedChannelView) => {
-    setQuotaLoadingId(channel.id);
+    if (quotaLoadingIds[channel.id]) return;
+    setQuotaLoadingIds((prev) => ({ ...prev, [channel.id]: true }));
     try {
-      const res = await runWithMinDuration(
-        () =>
-          channelsApi<{ readonly quota: ChannelPlanQuotaView }>("quota", {
-            method: "POST",
-            body: { id: channel.id },
-          }),
-        900,
-      );
+      const res = await channelsApi<{ readonly quota: ChannelPlanQuotaView }>("quota", {
+        method: "POST",
+        body: { id: channel.id },
+      });
       setQuotas((prev) => ({ ...prev, [channel.id]: res.quota }));
     } catch (error) {
       setQuotas((prev) => ({
@@ -571,8 +617,14 @@ export function XtworkModelChannelsSettings() {
           error: error instanceof Error ? error.message : "查询额度失败",
         },
       }));
+    } finally {
+      setQuotaLoadingIds((prev) => {
+        if (!prev[channel.id]) return prev;
+        const next = { ...prev };
+        delete next[channel.id];
+        return next;
+      });
     }
-    setQuotaLoadingId(null);
   };
 
   const handleConfirmDeleteChannel = async () => {
@@ -611,6 +663,9 @@ export function XtworkModelChannelsSettings() {
   // ============================================================================
 
   const openCreateDialog = (initialProvider = "anthropic") => {
+    formRequestEpochRef.current += 1;
+    setFormTesting(false);
+    setFormFetching(false);
     const spec = catalogByType.get(initialProvider) ?? selectableProviders[0];
     const providerType = spec?.type ?? initialProvider;
     const nextDraft: ChannelFormDraft = {
@@ -643,6 +698,9 @@ export function XtworkModelChannelsSettings() {
   };
 
   const openEditDialog = (channel: RedactedChannelView) => {
+    formRequestEpochRef.current += 1;
+    setFormTesting(false);
+    setFormFetching(false);
     const nextDraft: ChannelFormDraft = {
       mode: "edit",
       channelId: channel.id,
@@ -674,6 +732,11 @@ export function XtworkModelChannelsSettings() {
     JSON.stringify(draft) !== initialDraftSnapshotRef.current;
 
   const resetFormDialog = () => {
+    formRequestEpochRef.current += 1;
+    setFormTesting(false);
+    setFormFetching(false);
+    setFormTestResult(null);
+    setFormError(null);
     setFormOpen(false);
     setDraft(null);
     setFormDiscardArmed(false);
@@ -691,6 +754,9 @@ export function XtworkModelChannelsSettings() {
 
   const handleDraftProviderChange = (nextProvider: string) => {
     if (!draft) return;
+    formRequestEpochRef.current += 1;
+    setFormTesting(false);
+    setFormFetching(false);
     const spec = catalogByType.get(nextProvider);
     const prevSpec = catalogByType.get(draft.provider);
     const shouldReplaceName = !draft.name.trim() || draft.name === prevSpec?.labelZh;
@@ -725,81 +791,86 @@ export function XtworkModelChannelsSettings() {
   };
 
   const handleFormTestConnection = async () => {
-    if (!draft) return;
+    if (!draft || formTesting) return;
+    const epoch = formRequestEpochRef.current;
     setFormTesting(true);
     setFormTestResult(null);
     setFormError(null);
     try {
-      const res = await runWithMinDuration(
-        () =>
-          channelsApi<ChannelTestResultView>("test", {
-            method: "POST",
-            body: {
-              ...(draft.channelId ? { channelId: draft.channelId } : {}),
-              provider: draft.provider,
-              baseUrl: draft.baseUrl,
-              models: draft.models,
-              ...buildCredentialPayload(draft),
-            },
-          }),
-        900,
-      );
+      const res = await channelsApi<ChannelTestResultView>("test", {
+        method: "POST",
+        body: {
+          ...(draft.channelId ? { channelId: draft.channelId } : {}),
+          provider: draft.provider,
+          baseUrl: draft.baseUrl,
+          models: draft.models,
+          ...buildCredentialPayload(draft),
+        },
+      });
+      if (formRequestEpochRef.current !== epoch) return;
       setFormTestResult(res);
     } catch (error) {
+      if (formRequestEpochRef.current !== epoch) return;
       setFormTestResult({
         success: false,
         message: error instanceof Error ? error.message : "连接测试失败",
       });
+    } finally {
+      if (formRequestEpochRef.current === epoch) {
+        setFormTesting(false);
+      }
     }
-    setFormTesting(false);
   };
 
   const handleFormFetchModels = async () => {
-    if (!draft) return;
+    if (!draft || formFetching) return;
+    const epoch = formRequestEpochRef.current;
     setFormFetching(true);
     setFormError(null);
     try {
-      const res = await runWithMinDuration(
-        () =>
-          channelsApi<{
-            readonly success: boolean;
-            readonly message: string;
-            readonly models: ReadonlyArray<ChannelModelView>;
-          }>("fetch-models", {
-            method: "POST",
-            body: {
-              ...(draft.channelId ? { channelId: draft.channelId } : {}),
-              provider: draft.provider,
-              baseUrl: draft.baseUrl,
-              ...buildCredentialPayload(draft),
-            },
-          }),
-        900,
-      );
+      const res = await channelsApi<{
+        readonly success: boolean;
+        readonly message: string;
+        readonly models: ReadonlyArray<ChannelModelView>;
+      }>("fetch-models", {
+        method: "POST",
+        body: {
+          ...(draft.channelId ? { channelId: draft.channelId } : {}),
+          provider: draft.provider,
+          baseUrl: draft.baseUrl,
+          ...buildCredentialPayload(draft),
+        },
+      });
+      if (formRequestEpochRef.current !== epoch) return;
       if (!res.success) {
         setFormError(res.message);
-        setFormFetching(false);
         return;
       }
-      const existingEnabled = new Map(draft.models.map((m) => [m.id, m.enabled]));
-      const merged: ChannelModelView[] = res.models.map((m, idx) => ({
-        ...m,
-        enabled: existingEnabled.has(m.id)
-          ? Boolean(existingEnabled.get(m.id))
-          : m.enabled || (existingEnabled.size === 0 && idx === 0),
-      }));
-      // Preserve any manual custom models
-      for (const m of draft.models) {
-        if (m.source === "manual" && !merged.some((item) => item.id === m.id)) {
-          merged.push(m);
+      setDraft((current) => {
+        if (!current) return current;
+        const existingEnabled = new Map(current.models.map((m) => [m.id, m.enabled]));
+        const merged: ChannelModelView[] = res.models.map((m, idx) => ({
+          ...m,
+          enabled: existingEnabled.has(m.id)
+            ? Boolean(existingEnabled.get(m.id))
+            : m.enabled || (existingEnabled.size === 0 && idx === 0),
+        }));
+        for (const m of current.models) {
+          if (m.source === "manual" && !merged.some((item) => item.id === m.id)) {
+            merged.push(m);
+          }
         }
-      }
-      setDraft({ ...draft, models: merged });
+        return { ...current, models: merged };
+      });
       setFormTestResult({ success: true, message: res.message });
     } catch (error) {
+      if (formRequestEpochRef.current !== epoch) return;
       setFormError(error instanceof Error ? error.message : "拉取模型列表失败");
+    } finally {
+      if (formRequestEpochRef.current === epoch) {
+        setFormFetching(false);
+      }
     }
-    setFormFetching(false);
   };
 
   const handleAddCustomModel = () => {
@@ -838,10 +909,7 @@ export function XtworkModelChannelsSettings() {
         { method: "POST", body: payload },
       );
       applyAuthoritativeState(res.state);
-      setFormOpen(false);
-      setDraft(null);
-      setFormDiscardArmed(false);
-      initialDraftSnapshotRef.current = null;
+      resetFormDialog();
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "保存渠道失败");
     }
@@ -931,11 +999,48 @@ export function XtworkModelChannelsSettings() {
     );
   }, [draft, modelSearch]);
 
+  const teamTotalModels = teamChannel?.models.length ?? 0;
+  const teamEnabledModels = teamChannel?.models.filter((m) => m.enabled).length ?? 0;
+  const teamChannelDisabled = Boolean(teamChannel && !teamChannel.enabled);
+  const teamModelsAllOff = Boolean(
+    teamChannel && teamChannel.enabled && teamTotalModels > 0 && teamEnabledModels === 0,
+  );
+  const hasActiveTeamModels = Boolean(teamChannel && teamChannel.enabled && teamEnabledModels > 0);
+  const hasMemberChannels = memberChannels.length > 0;
+
+  const zeroChannelDescription =
+    companyPhase === "waiting" || companyPhase === "connecting"
+      ? "正在完成公司账号登录，也可以先添加个人渠道。"
+      : teamChannelDisabled || teamModelsAllOff
+        ? "请打开下方团队渠道或模型开关，也可添加个人渠道。"
+        : companyPhase === "signed-in"
+          ? "可在下方同步公司模型，或添加个人渠道。"
+          : hasMemberChannels
+            ? "请开启下方个人渠道中的模型，也可登录公司团队渠道。"
+            : "可在下方登录公司团队渠道，或添加个人 API / 订阅渠道。";
+
+  const companyAuthDescription =
+    companyPhase === "signed-in"
+      ? hasActiveTeamModels
+        ? `已启用 ${teamEnabledModels} 个公司模型 · 凭据受本机系统钥匙串保护`
+        : teamChannelDisabled
+          ? "公司团队渠道已关闭，可在下方重新开启 · 凭据受本机系统钥匙串保护"
+          : teamModelsAllOff
+            ? "公司团队模型均已关闭，可在下方开启 · 凭据受本机系统钥匙串保护"
+            : "尚未获取到公司模型 · 凭据受本机系统钥匙串保护"
+      : companyPhase === "waiting"
+        ? "已打开浏览器，等待企业微信扫码完成"
+        : companyPhase === "connecting"
+          ? "正在验证企业身份并获取公司模型..."
+          : "通过企业微信扫码登录公司团队渠道 · 凭据仅存于本机系统钥匙串";
+
+  const visibleCompanyFeedback = companyBusy ? null : companyFeedback;
+
   return (
     <SettingsPageContainer>
       {loading && !state ? (
         <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
-          <Loader2Icon className="size-4 animate-spin" />
+          <Loader2Icon className="size-4 motion-safe:animate-spin" />
           <span>正在加载模型渠道配置...</span>
         </div>
       ) : null}
@@ -943,7 +1048,7 @@ export function XtworkModelChannelsSettings() {
       {loadError ? (
         <div
           role="alert"
-          className="mb-4 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive-foreground"
+          className="mb-4 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive-foreground wrap-anywhere"
         >
           {loadError}
         </div>
@@ -952,74 +1057,51 @@ export function XtworkModelChannelsSettings() {
       {state?.zeroChannelState ? (
         <div
           data-testid="zero-channel-onboarding-card"
-          className="mb-5 rounded-xl border border-warning/40 bg-warning/10 p-4"
+          className="mb-5 min-w-0 rounded-xl border border-warning/40 bg-warning/10 p-4"
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <SparklesIcon className="size-4 text-warning-foreground" />
-                <span>开始使用小瞳：请先配置至少一个模型渠道</span>
+            <div className="min-w-0 flex-[1_1_15rem] space-y-1">
+              <div className="flex items-start gap-2 text-sm font-semibold text-foreground">
+                <SparklesIcon className="mt-0.5 size-4 shrink-0 text-warning-foreground" />
+                <span className="min-w-0 wrap-anywhere">还没有启用模型</span>
               </div>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                当前未启用任何模型。你可以立即使用企业微信登录公司团队模型，或添加个人 API 密钥 /
-                订阅账号（支持 19 类供应商，所有凭据仅保存在本机系统钥匙串）。
+              <p className="min-w-0 text-xs leading-relaxed text-muted-foreground wrap-anywhere">
+                {zeroChannelDescription}
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                size="sm"
-                variant="default"
-                disabled={companyBusy}
-                onClick={() => void handleStartCompanyLogin()}
-              >
-                企业微信扫码登录
-              </Button>
-              <Button size="sm" variant="outline" onClick={() => openCreateDialog("anthropic")}>
-                <PlusIcon className="size-3.5" />
-                添加个人渠道
-              </Button>
-            </div>
+            <Button size="sm" variant="outline" onClick={() => openCreateDialog("anthropic")}>
+              <PlusIcon className="size-3.5" />
+              添加个人渠道
+            </Button>
           </div>
         </div>
       ) : null}
 
-      {/* ================================================================== */}
-      {/* Section 1: Company Team Channel (WeCom OIDC + PKCE)                */}
-      {/* ================================================================== */}
-      <SettingsSection id="company-team-channel" title="公司团队渠道">
-        <p className="px-4 pt-3 text-xs leading-relaxed text-muted-foreground">
-          通过企业微信扫码登录，自动同步公司统一提供的团队模型。凭据仅保存在本机系统钥匙串中，绝不写入明文配置文件。
-        </p>
+      <SettingsSection id="company-team-channel" title="公司团队渠道" className="min-w-0">
         <SettingsRow
+          className="min-w-0 [&_h3]:min-w-0 [&_h3]:wrap-anywhere [&_p]:wrap-anywhere"
           title={
-            state?.companyAuth.phase === "signed-in" && state.companyAuth.member
+            companyPhase === "signed-in" && state?.companyAuth.member
               ? `${state.companyAuth.member.name}（${state.companyAuth.member.username}）`
               : "小瞳 Work 团队账号"
           }
-          description={
-            state?.companyAuth.phase === "signed-in"
-              ? "已连接公司团队模型网关 · 凭据受本机系统钥匙串保护"
-              : state?.companyAuth.phase === "waiting"
-                ? "正在等待浏览器中的企业微信扫码登录完成..."
-                : state?.companyAuth.phase === "connecting"
-                  ? "正在验证企业身份并同步公司模型..."
-                  : "使用企业微信扫码登录，自动解锁公司团队模型渠道"
-          }
+          description={companyAuthDescription}
         >
-          <div className="flex flex-wrap items-center gap-2">
-            {state?.companyAuth.phase === "signed-in" ? (
+          <div className="mt-2.5 flex flex-wrap items-center gap-2 pb-2">
+            {companyPhase === "signed-in" ? (
               <>
-                <Badge variant="success">
-                  <ShieldCheckIcon className="size-3" />
+                <Badge role="status" variant="success">
+                  <ShieldCheckIcon className="size-3 shrink-0" />
                   已登录
                 </Badge>
                 <Button
                   size="sm"
-                  variant="outline"
+                  variant={!teamChannel || teamTotalModels === 0 ? "default" : "outline"}
+                  aria-busy={companyBusy}
                   disabled={companyBusy}
                   onClick={() => void handleSyncCompanyModels()}
                 >
-                  <RefreshCwIcon className={companyBusy ? "size-3.5 animate-spin" : "size-3.5"} />
+                  <RefreshCwIcon className={companyBusy ? "size-3.5 motion-safe:animate-spin" : "size-3.5"} />
                   同步模型
                 </Button>
                 <Button
@@ -1032,13 +1114,17 @@ export function XtworkModelChannelsSettings() {
                   退出登录
                 </Button>
               </>
-            ) : state?.companyAuth.phase === "waiting" || state?.companyAuth.phase === "connecting" ? (
+            ) : companyPhase === "waiting" || companyPhase === "connecting" ? (
               <>
-                {state.companyAuth.authUrl ? (
+                <Badge role="status" variant="info">
+                  <Loader2Icon className="size-3 shrink-0 motion-safe:animate-spin" />
+                  {companyPhase === "connecting" ? "连接中" : "等待扫码"}
+                </Badge>
+                {state?.companyAuth.authUrl?.trim() ? (
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => openExternalUrl(state.companyAuth.authUrl!)}
+                    onClick={() => openExternalUrl(state.companyAuth.authUrl!.trim())}
                   >
                     <ExternalLinkIcon className="size-3.5" />
                     重新打开浏览器
@@ -1047,6 +1133,7 @@ export function XtworkModelChannelsSettings() {
                 <Button
                   size="sm"
                   variant="outline"
+                  aria-busy={companyBusy}
                   disabled={companyBusy}
                   onClick={() => void handleCancelCompanyLogin()}
                 >
@@ -1057,6 +1144,7 @@ export function XtworkModelChannelsSettings() {
               <Button
                 size="sm"
                 variant="default"
+                aria-busy={companyBusy}
                 disabled={companyBusy}
                 onClick={() => void handleStartCompanyLogin()}
               >
@@ -1067,22 +1155,35 @@ export function XtworkModelChannelsSettings() {
           </div>
         </SettingsRow>
 
-        {companyNotice ? (
-          <div className="px-4 pb-3 text-xs text-success-foreground">{companyNotice}</div>
-        ) : null}
-
-        {companyError ? (
+        {visibleCompanyFeedback?.tone === "success" ? (
+          <div
+            role="status"
+            data-testid="company-auth-notice"
+            className="mx-4 mb-3 flex min-w-0 items-start gap-2 rounded-lg border border-success/35 bg-success/10 px-3 py-2 text-xs text-success-foreground"
+          >
+            <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0" />
+            <p className="min-w-0 flex-1 wrap-anywhere">{visibleCompanyFeedback.message}</p>
+          </div>
+        ) : visibleCompanyFeedback?.tone === "info" ? (
+          <div
+            role="status"
+            data-testid="company-auth-notice"
+            className="mx-4 mb-3 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground wrap-anywhere"
+          >
+            {visibleCompanyFeedback.message}
+          </div>
+        ) : visibleCompanyFeedback?.tone === "error" ? (
           <div
             role="alert"
             data-testid="company-auth-error"
             className="mx-4 mb-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
           >
-            <div className="flex items-start gap-2">
+            <div className="flex min-w-0 items-start gap-2">
               <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
-              <div className="space-y-1">
-                <p>{companyError}</p>
-                {companyPortConflict ? (
-                  <p className="text-muted-foreground">
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="min-w-0 wrap-anywhere">{visibleCompanyFeedback.message}</p>
+                {visibleCompanyFeedback.portConflict ? (
+                  <p className="min-w-0 wrap-anywhere text-muted-foreground">
                     提示：请先关闭旧版 Electron 小瞳 Work 或其他占用本机 49160 端口的程序后再点击重试。
                   </p>
                 ) : null}
@@ -1094,32 +1195,34 @@ export function XtworkModelChannelsSettings() {
         {teamChannel ? (
           <div
             data-testid="company-team-channel-card"
-            className="mx-4 mb-4 rounded-xl border border-border/70 bg-card/50 p-4"
+            className="mx-4 mb-4 min-w-0 rounded-xl border border-border/70 bg-card/50 p-4"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-semibold">{teamChannel.name}</span>
+            <div className="space-y-1.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                  <span className="min-w-0 max-w-full wrap-anywhere text-sm font-semibold">
+                    {teamChannel.name}
+                  </span>
                   <Badge variant="info">
-                    <LockIcon className="size-3" />
+                    <LockIcon className="size-3 shrink-0" />
                     企业统一管理
                   </Badge>
+                  {!teamChannel.enabled ? <Badge variant="secondary">已关闭</Badge> : null}
                   <Badge variant="secondary">
-                    已启用 {teamChannel.models.filter((m) => m.enabled).length} /{" "}
-                    {teamChannel.models.length} 个模型
+                    已启用 <span className="xtwork-tabular">{teamEnabledModels} / {teamTotalModels}</span> 个模型
                   </Badge>
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  服务地址：{teamChannel.baseUrl}（地址、密钥与删除由企业账号锁定，仅支持开关模型）
-                </p>
+                <div className="shrink-0 pt-0.5">
+                  <Switch
+                    aria-label="启用公司团队渠道"
+                    checked={teamChannel.enabled}
+                    onCheckedChange={(checked) => void handleToggleChannelEnabled(teamChannel, checked)}
+                  />
+                </div>
               </div>
-              <div className="flex items-center gap-2">
-                <Switch
-                  aria-label="启用公司团队渠道"
-                  checked={teamChannel.enabled}
-                  onCheckedChange={(checked) => void handleToggleChannelEnabled(teamChannel, checked)}
-                />
-              </div>
+              <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
+                服务地址：{teamChannel.baseUrl}（地址、密钥与删除由企业账号锁定，仅支持开关模型）
+              </p>
             </div>
 
             {teamChannel.models.length > 0 ? (
@@ -1127,9 +1230,9 @@ export function XtworkModelChannelsSettings() {
                 {teamChannel.models.map((model) => (
                   <div
                     key={model.id}
-                    className="flex items-center justify-between rounded-lg border border-border/50 bg-background/60 px-3 py-2 text-xs"
+                    className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border/50 bg-background/60 px-3 py-2 text-xs"
                   >
-                    <div className="min-w-0 truncate">
+                    <div className="min-w-0 flex-1 wrap-anywhere">
                       <span className="font-medium text-foreground">{model.name}</span>
                       {model.name !== model.id ? (
                         <span className="ml-1.5 text-muted-foreground">{model.id}</span>
@@ -1137,6 +1240,7 @@ export function XtworkModelChannelsSettings() {
                     </div>
                     <Switch
                       size="sm"
+                      className="shrink-0"
                       aria-label={`启用公司模型 ${model.id}`}
                       checked={model.enabled}
                       onCheckedChange={(checked) =>
@@ -1223,50 +1327,67 @@ export function XtworkModelChannelsSettings() {
                 <div
                   key={channel.id}
                   data-testid={`channel-card-${channel.id}`}
-                  className="rounded-xl border border-border/70 bg-card/50 p-4"
+                  className="min-w-0 rounded-xl border border-border/70 bg-card/50 p-4"
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <ModelProviderIcon provider={channel.provider} className="size-4 shrink-0" />
-                        <span className="text-sm font-semibold text-foreground">{channel.name}</span>
-                        <Badge variant="secondary">{spec?.labelZh ?? channel.provider}</Badge>
-                        {spec ? (
-                          <Badge variant="outline">{formatProtocolBadge(spec.api)}</Badge>
-                        ) : null}
-                        <Badge variant={channel.hasCredentials ? "success" : "warning"}>
-                          <KeyRoundIcon className="size-3" />
-                          {channel.hasCredentials
-                            ? isOAuth
-                              ? `已订阅${channel.accountLabel ? ` · ${channel.accountLabel}` : ""}`
-                              : "密钥已加密保存"
-                            : "未配置凭据"}
-                        </Badge>
-                        {channel.mixEnabled ? <Badge variant="outline">Mix</Badge> : null}
+                  <div className="space-y-2.5">
+                    <div className="space-y-1.5">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                          <ModelProviderIcon provider={channel.provider} className="size-4 shrink-0" />
+                          <span className="min-w-0 max-w-full wrap-anywhere text-sm font-semibold text-foreground">
+                            {channel.name}
+                          </span>
+                          <Badge className="max-w-full" variant="secondary">
+                            {spec?.labelZh ?? channel.provider}
+                          </Badge>
+                          {spec ? (
+                            <Badge variant="outline">{formatProtocolBadge(spec.api)}</Badge>
+                          ) : null}
+                          <Badge
+                            className="h-auto max-w-full py-0.5 text-left whitespace-normal wrap-anywhere"
+                            variant={channel.hasCredentials ? "success" : "warning"}
+                          >
+                            <KeyRoundIcon className="size-3 shrink-0" />
+                            <span>
+                              {channel.hasCredentials
+                                ? isOAuth
+                                  ? `已订阅${channel.accountLabel ? ` · ${channel.accountLabel}` : ""}`
+                                  : "密钥已加密保存"
+                                : "未配置凭据"}
+                            </span>
+                          </Badge>
+                          {channel.mixEnabled ? <Badge variant="outline">Mix</Badge> : null}
+                        </div>
+                        <div className="shrink-0 pt-0.5">
+                          <Switch
+                            aria-label={`启用渠道 ${channel.name}`}
+                            checked={channel.enabled}
+                            onCheckedChange={(checked) =>
+                              void handleToggleChannelEnabled(channel, checked)
+                            }
+                          />
+                        </div>
                       </div>
-                      <p className="truncate text-xs text-muted-foreground">
-                        {channel.baseUrl || (isOAuth ? "通过本机安全代理网关路由" : "使用默认地址")} · 已启用{" "}
-                        {enabledCount} / {channel.models.length} 个模型
-                      </p>
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                        <span className="min-w-0 wrap-anywhere">
+                          {channel.baseUrl || (isOAuth ? "通过本机安全代理网关路由" : "使用默认地址")}
+                        </span>
+                        <span className="shrink-0">
+                          已启用 <span className="xtwork-tabular">{enabledCount} / {channel.models.length}</span> 个模型
+                        </span>
+                      </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Switch
-                        aria-label={`启用渠道 ${channel.name}`}
-                        checked={channel.enabled}
-                        onCheckedChange={(checked) =>
-                          void handleToggleChannelEnabled(channel, checked)
-                        }
-                      />
+                    <div className="grid grid-cols-2 gap-1.5 min-[350px]:flex min-[350px]:flex-wrap min-[350px]:items-center min-[350px]:gap-1 sm:gap-1.5 max-sm:[&>button]:px-1.5">
                       <Button
                         size="xs"
                         variant="outline"
-                        disabled={testingId === channel.id}
-                        className="xtwork-press"
+                        aria-busy={Boolean(testingIds[channel.id])}
+                        disabled={Boolean(testingIds[channel.id])}
                         onClick={() => void handleTestChannel(channel)}
                       >
-                        {testingId === channel.id ? (
-                          <Loader2Icon className="size-3 animate-spin" />
+                        {testingIds[channel.id] ? (
+                          <Loader2Icon className="size-3 motion-safe:animate-spin" />
                         ) : (
                           <CheckCircle2Icon className="size-3" />
                         )}
@@ -1276,12 +1397,12 @@ export function XtworkModelChannelsSettings() {
                         <Button
                           size="xs"
                           variant="outline"
-                          disabled={quotaLoadingId === channel.id}
-                          className="xtwork-press"
+                          aria-busy={Boolean(quotaLoadingIds[channel.id])}
+                          disabled={Boolean(quotaLoadingIds[channel.id])}
                           onClick={() => void handleQueryQuota(channel)}
                         >
-                          {quotaLoadingId === channel.id ? (
-                            <Loader2Icon className="size-3 animate-spin" />
+                          {quotaLoadingIds[channel.id] ? (
+                            <Loader2Icon className="size-3 motion-safe:animate-spin" />
                           ) : (
                             <GaugeIcon className="size-3" />
                           )}
@@ -1312,7 +1433,6 @@ export function XtworkModelChannelsSettings() {
                         size="xs"
                         variant="outline"
                         aria-label={`编辑渠道 ${channel.name}`}
-                        className="xtwork-press"
                         onClick={() => openEditDialog(channel)}
                       >
                         <PencilIcon className="size-3" />
@@ -1322,7 +1442,6 @@ export function XtworkModelChannelsSettings() {
                         size="xs"
                         variant="outline"
                         aria-label={`删除渠道 ${channel.name}`}
-                        className="xtwork-press"
                         onClick={() => setDeleteTarget(channel)}
                       >
                         <Trash2Icon className="size-3" />
@@ -1347,10 +1466,11 @@ export function XtworkModelChannelsSettings() {
                     <div className="xtwork-collapse-inner">
                       {testResult ? (
                         <div
-                          className={`mt-2.5 rounded-lg px-3 py-1.5 text-xs ${
+                          role={testResult.success ? "status" : "alert"}
+                          className={`mt-2.5 rounded-lg border px-3 py-1.5 text-xs wrap-anywhere ${
                             testResult.success
-                              ? "bg-success/10 text-success-foreground"
-                              : "bg-destructive/10 text-destructive-foreground"
+                              ? "border-success/30 bg-success/10 text-success-foreground"
+                              : "border-destructive/30 bg-destructive/10 text-destructive-foreground"
                           }`}
                         >
                           {testResult.message}
@@ -1368,17 +1488,17 @@ export function XtworkModelChannelsSettings() {
                         >
                           {quota.supported && quota.windows.length > 0 ? (
                             <div className="space-y-2">
-                              <div className="flex items-center justify-between font-medium">
-                                <span>{quota.planName ?? "订阅额度"}</span>
-                                <span className="xtwork-tabular text-muted-foreground">
+                              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-medium">
+                                <span className="min-w-0 wrap-anywhere">{quota.planName ?? "订阅额度"}</span>
+                                <span className="xtwork-tabular shrink-0 text-muted-foreground">
                                   更新于 {formatResetTime(quota.updatedAt)}
                                 </span>
                               </div>
                               {quota.windows.map((w, idx) => (
                                 <div key={`${w.type}-${idx}`} className="space-y-1">
-                                  <div className="flex items-center justify-between">
-                                    <span>{w.label}</span>
-                                    <span className="xtwork-tabular font-medium">
+                                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                                    <span className="min-w-0 wrap-anywhere">{w.label}</span>
+                                    <span className="xtwork-tabular shrink-0 font-medium">
                                       {w.remainingLabel ?? `剩余 ${w.remainingPercent}%`}
                                       {w.resetAt ? ` · 重置 ${formatResetTime(w.resetAt)}` : ""}
                                     </span>
@@ -1386,7 +1506,7 @@ export function XtworkModelChannelsSettings() {
                                   {w.showProgress !== false ? (
                                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                                       <div
-                                        className="xtwork-tabular h-full rounded-full bg-primary transition-all"
+                                        className="xtwork-tabular h-full rounded-full bg-primary transition-[width] duration-300 ease-(--xtwork-ease-out) motion-reduce:transition-none"
                                         style={{ width: `${Math.max(0, Math.min(100, w.remainingPercent))}%` }}
                                       />
                                     </div>
@@ -1394,9 +1514,16 @@ export function XtworkModelChannelsSettings() {
                                 </div>
                               ))}
                             </div>
+                          ) : quota.error ? (
+                            <p
+                              role="alert"
+                              className="rounded-md border border-destructive/25 bg-destructive/10 px-2.5 py-1.5 text-destructive-foreground wrap-anywhere"
+                            >
+                              {quota.error}
+                            </p>
                           ) : (
                             <p className="text-muted-foreground">
-                              {quota.message ?? quota.error ?? "暂不支持额度查询"}
+                              {quota.message ?? "暂不支持额度查询"}
                             </p>
                           )}
                         </div>
@@ -1497,7 +1624,6 @@ export function XtworkModelChannelsSettings() {
                   type="button"
                   size="xs"
                   variant="outline"
-                  className="xtwork-press"
                   onClick={() => setFormDiscardArmed(false)}
                 >
                   继续编辑
@@ -1506,7 +1632,6 @@ export function XtworkModelChannelsSettings() {
                   type="button"
                   size="xs"
                   variant="destructive"
-                  className="xtwork-press"
                   onClick={() => resetFormDialog()}
                 >
                   放弃修改
@@ -1641,12 +1766,12 @@ export function XtworkModelChannelsSettings() {
                         type="button"
                         size="sm"
                         variant="outline"
+                        aria-busy={formTesting}
                         disabled={formTesting}
-                        className="xtwork-press"
                         onClick={() => void handleFormTestConnection()}
                       >
                         {formTesting ? (
-                          <Loader2Icon className="size-3.5 animate-spin" />
+                          <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                         ) : (
                           <CheckCircle2Icon className="size-3.5" />
                         )}
@@ -1656,12 +1781,12 @@ export function XtworkModelChannelsSettings() {
                         type="button"
                         size="sm"
                         variant="outline"
+                        aria-busy={formFetching}
                         disabled={formFetching}
-                        className="xtwork-press"
                         onClick={() => void handleFormFetchModels()}
                       >
                         {formFetching ? (
-                          <Loader2Icon className="size-3.5 animate-spin" />
+                          <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                         ) : (
                           <RefreshCwIcon className="size-3.5" />
                         )}
@@ -1773,7 +1898,6 @@ export function XtworkModelChannelsSettings() {
             </Button>
             <Button
               disabled={formSaving || !draft}
-              className="xtwork-press"
               onClick={() => void handleSaveForm()}
             >
               {formSaving ? "保存中..." : "保存渠道"}
@@ -1851,7 +1975,7 @@ export function XtworkModelChannelsSettings() {
                     onClick={() => void handleStartOAuthSession()}
                   >
                     {oauthStarting ? (
-                      <Loader2Icon className="size-4 animate-spin" />
+                      <Loader2Icon className="size-4 motion-safe:animate-spin" />
                     ) : (
                       <ModelProviderIcon provider={oauthProvider} className="size-4" />
                     )}
@@ -1956,7 +2080,7 @@ export function XtworkModelChannelsSettings() {
                   ) : null}
 
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <Loader2Icon className="size-3.5 animate-spin" />
+                    <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                     <span>
                       {oauthSession.phase === "exchanging"
                         ? "正在交换并加密保存订阅凭据..."

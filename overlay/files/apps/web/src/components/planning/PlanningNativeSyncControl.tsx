@@ -13,7 +13,7 @@ import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Skeleton } from "../ui/skeleton";
 import { toastManager } from "../ui/toast";
-import { runWithMinDuration, useDelayedBusy } from "../xtwork/useDelayedBusy";
+import { useDelayedBusy } from "../xtwork/useDelayedBusy";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import {
@@ -264,10 +264,8 @@ export function PlanningNativeSyncControl({
     if (busy) return;
     setBusy(true);
     try {
-      await runWithMinDuration(async () => {
-        await triggerPlanningNativeSync();
-        await refresh();
-      }, 600);
+      await triggerPlanningNativeSync();
+      await refresh();
       onSynced?.();
       toastManager.add({ type: "success", title: "已完成系统日历同步" });
     } catch (error) {
@@ -328,12 +326,13 @@ export function PlanningNativeSyncControl({
                 type="button"
                 variant="ghost"
                 size="icon-xs"
+                aria-busy={busy || undefined}
                 disabled={busy}
                 onClick={() => void handleSyncNow()}
                 title="立即同步"
                 aria-label="立即同步"
               >
-                <RefreshCwIcon className={busy ? "size-3.5 animate-spin" : "size-3.5"} />
+                <RefreshCwIcon className={busy ? "size-3.5 motion-safe:animate-spin" : "size-3.5"} />
               </Button>
             ) : null}
           </div>
@@ -342,7 +341,7 @@ export function PlanningNativeSyncControl({
             showDelayedLoading ? (
               <div className="xtwork-panel-enter-fade space-y-2 py-1">
                 <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <Loader2Icon className="size-3.5 animate-spin" />
+                  <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                   正在检查 macOS 授权状态…
                 </div>
                 <Skeleton className="h-8 w-full" />

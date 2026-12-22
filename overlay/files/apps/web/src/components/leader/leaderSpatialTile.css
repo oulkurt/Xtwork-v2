@@ -309,16 +309,13 @@
   grid-template-rows: 0fr;
   opacity: 0;
   transition:
-    grid-template-rows 180ms var(--xtwork-ease-out),
-    opacity 120ms var(--xtwork-ease-out);
+    grid-template-rows var(--xtwork-dur-collapse) var(--xtwork-ease-out),
+    opacity var(--xtwork-dur-collapse) var(--xtwork-ease-out);
 }
 
 .xtwork-spatial-collapse[data-open="true"] {
   grid-template-rows: 1fr;
   opacity: 1;
-  transition:
-    grid-template-rows 180ms var(--xtwork-ease-out),
-    opacity 160ms var(--xtwork-ease-out);
 }
 
 .xtwork-spatial-collapse-inner {
@@ -458,14 +455,36 @@
   white-space: nowrap;
   flex-shrink: 0;
   transition:
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease,
-    transform 140ms var(--xtwork-ease-out);
+    background-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    border-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    scale var(--xtwork-dur-release) var(--xtwork-ease-out);
 }
 
-.xtwork-spatial-btn:active:not(:disabled) {
-  transform: scale(0.97);
+.xtwork-spatial-btn:focus-visible,
+.xtwork-spatial-stack-btn:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .xtwork-spatial-btn:active:not(:disabled) {
+    scale: var(--xtwork-scale-press);
+    transition-duration:
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-press);
+  }
+
+  .xtwork-spatial-stack-btn:active {
+    scale: 0.99;
+    transition-duration:
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-press);
+  }
 }
 
 .xtwork-spatial-btn:disabled {
@@ -517,14 +536,10 @@
   font-weight: 500;
   color: var(--muted-foreground);
   transition:
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease,
-    transform 140ms var(--xtwork-ease-out);
-}
-
-.xtwork-spatial-stack-btn:active {
-  transform: scale(0.99);
+    background-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    border-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    scale var(--xtwork-dur-release) var(--xtwork-ease-out);
 }
 
 .xtwork-spatial-batch-rest {

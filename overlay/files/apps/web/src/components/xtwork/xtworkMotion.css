@@ -1,20 +1,35 @@
 :root {
-  --xtwork-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --xtwork-ease-in: cubic-bezier(0.4, 0, 1, 1);
-  --xtwork-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
-  --xtwork-ease-spring: cubic-bezier(0.34, 1.35, 0.64, 1);
-  --xtwork-dur-press: 140ms;
-  --xtwork-dur-fast: 160ms;
-  --xtwork-dur-panel: 200ms;
-  --xtwork-dur-exit: 120ms;
+  --xtwork-gen-line: color-mix(in oklab, var(--foreground, #292929) 34%, transparent);
+  --xtwork-gen-dot: color-mix(in oklab, var(--foreground, #292929) 14%, transparent);
 }
 
-.xtwork-press {
-  transition: transform var(--xtwork-dur-press) var(--xtwork-ease-out);
+.xtwork-press:not([data-slot="button"]):not([aria-haspopup]) {
+  transition:
+    scale var(--xtwork-dur-release) var(--xtwork-ease-out),
+    background-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    color var(--xtwork-dur-hover-out) var(--xtwork-ease-out),
+    border-color var(--xtwork-dur-hover-out) var(--xtwork-ease-out);
 }
 
-.xtwork-press:active:not(:disabled):not([aria-disabled="true"]) {
-  transform: scale(0.97);
+@media (hover: hover) and (pointer: fine) {
+  .xtwork-press:not([data-slot="button"]):not([aria-haspopup]):hover:not(:disabled):not([aria-disabled="true"]) {
+    transition-duration:
+      var(--xtwork-dur-release),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .xtwork-press:not([data-slot="button"]):not([aria-haspopup]):active:not(:disabled):not([aria-disabled="true"]) {
+    scale: var(--xtwork-scale-press);
+    transition-duration:
+      var(--xtwork-dur-press),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in),
+      var(--xtwork-dur-hover-in);
+  }
 }
 
 @keyframes xtwork-enter-top {
@@ -92,16 +107,13 @@
   grid-template-rows: 0fr;
   opacity: 0;
   transition:
-    grid-template-rows var(--xtwork-dur-panel) var(--xtwork-ease-out),
-    opacity var(--xtwork-dur-exit) var(--xtwork-ease-out);
+    grid-template-rows var(--xtwork-dur-collapse) var(--xtwork-ease-out),
+    opacity var(--xtwork-dur-collapse) var(--xtwork-ease-out);
 }
 
 .xtwork-collapse[data-open="true"] {
   grid-template-rows: 1fr;
   opacity: 1;
-  transition:
-    grid-template-rows var(--xtwork-dur-panel) var(--xtwork-ease-out),
-    opacity var(--xtwork-dur-fast) var(--xtwork-ease-out);
 }
 
 .xtwork-collapse-inner {
@@ -216,7 +228,7 @@
 
 .xtwork-avatar-done-pop {
   transform-origin: center;
-  animation: xtwork-avatar-done-pop 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: xtwork-avatar-done-pop 340ms var(--xtwork-ease-out) both;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -225,13 +237,146 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .xtwork-press {
-    transition: none;
-  }
+.xtwork-chevron {
+  display: inline-flex;
+  transform: scaleY(1);
+  transform-origin: center;
+  transition: transform var(--xtwork-dur-collapse) var(--xtwork-ease-out);
+}
 
-  .xtwork-press:active:not(:disabled):not([aria-disabled="true"]) {
-    transform: none;
+.xtwork-chevron path {
+  vector-effect: non-scaling-stroke;
+}
+
+.xtwork-chevron[data-open="true"] {
+  transform: scaleY(-1);
+}
+
+.xtwork-icon-swap {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+}
+
+.xtwork-icon-swap > .xtwork-icon-a,
+.xtwork-icon-swap > .xtwork-icon-b {
+  grid-area: 1 / 1;
+  transition:
+    opacity var(--xtwork-dur-swap-icon) ease-in-out,
+    filter var(--xtwork-dur-swap-icon) ease-in-out,
+    transform var(--xtwork-dur-swap-icon) ease-in-out;
+}
+
+.xtwork-icon-swap > .xtwork-icon-a,
+.xtwork-icon-swap[data-active="false"] > .xtwork-icon-a,
+.xtwork-icon-swap[data-active="true"] > .xtwork-icon-b {
+  opacity: 1;
+  filter: blur(0);
+  transform: scale(1);
+}
+
+.xtwork-icon-swap > .xtwork-icon-b,
+.xtwork-icon-swap[data-active="false"] > .xtwork-icon-b,
+.xtwork-icon-swap[data-active="true"] > .xtwork-icon-a {
+  opacity: 0;
+  filter: blur(2px);
+  transform: scale(0.35);
+}
+
+.xtwork-shimmer-text {
+  display: inline-block;
+  color: var(--muted-foreground);
+  background-image: linear-gradient(
+    90deg,
+    var(--muted-foreground) 0%,
+    var(--muted-foreground) 38%,
+    var(--foreground) 50%,
+    var(--muted-foreground) 62%,
+    var(--muted-foreground) 100%
+  );
+  background-size: 320% 100%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: xtwork-shimmer-sweep 1900ms linear infinite;
+}
+
+@keyframes xtwork-shimmer-sweep {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: 0% 0;
+  }
+}
+
+.xtwork-error-shake {
+  animation: xtwork-error-shake-kf 280ms linear;
+}
+
+@keyframes xtwork-error-shake-kf {
+  0% {
+    transform: translateX(0);
+    animation-timing-function: var(--xtwork-ease-out);
+  }
+  28.57% {
+    transform: translateX(6px);
+    animation-timing-function: var(--xtwork-ease-out);
+  }
+  57.14% {
+    transform: translateX(-6px);
+    animation-timing-function: var(--xtwork-ease-out);
+  }
+  78.57% {
+    transform: translateX(3px);
+    animation-timing-function: var(--xtwork-ease-out);
+  }
+  100% {
+    transform: translateX(0);
+  }
+}
+
+.xtwork-ai-reveal {
+  position: relative;
+}
+
+.xtwork-ai-reveal::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  border-radius: inherit;
+  border: 1px dashed var(--xtwork-gen-line);
+  background-image: radial-gradient(circle, var(--xtwork-gen-dot) 1px, transparent 1px);
+  background-size: 10px 10px;
+  animation: xtwork-ai-reveal-wireframe 560ms var(--xtwork-ease-out) forwards;
+}
+
+@keyframes xtwork-ai-reveal-wireframe {
+  0% {
+    opacity: 0.92;
+    clip-path: inset(0 0 0 0);
+  }
+  32% {
+    opacity: 0.84;
+    clip-path: inset(0 0 0 0);
+  }
+  100% {
+    opacity: 0;
+    clip-path: inset(0 0 0 100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xtwork-press:not([data-slot="button"]):not([aria-haspopup]),
+  .xtwork-collapse,
+  .xtwork-chevron,
+  .xtwork-icon-swap > .xtwork-icon-a,
+  .xtwork-icon-swap > .xtwork-icon-b {
+    transition-duration: 120ms;
+    transition-property: opacity, background-color, color, border-color;
   }
 
   .xtwork-avatar-swatch:hover {
@@ -257,16 +402,56 @@
 
   .xtwork-panel-enter-top,
   .xtwork-panel-enter-right,
-  .xtwork-panel-enter-bottom {
-    animation: xtwork-enter-fade 140ms ease both;
-  }
-
+  .xtwork-panel-enter-bottom,
   .xtwork-panel-enter-fade {
+    animation-name: xtwork-enter-fade;
     animation-duration: 120ms;
   }
 
-  .xtwork-collapse,
-  .xtwork-collapse[data-open="true"] {
-    transition: opacity 140ms ease;
+  .xtwork-shimmer-text {
+    animation: none;
+    background-image: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    -webkit-text-fill-color: currentColor;
+  }
+
+  .xtwork-error-shake {
+    animation: none;
+  }
+
+  .xtwork-icon-swap > .xtwork-icon-b,
+  .xtwork-icon-swap[data-active="false"] > .xtwork-icon-b,
+  .xtwork-icon-swap[data-active="true"] > .xtwork-icon-a {
+    filter: none;
+    transform: scale(1);
+  }
+
+  .xtwork-ai-reveal::after {
+    background-image: none;
+    animation: xtwork-ai-reveal-wireframe-reduced 380ms ease-out forwards;
+  }
+}
+
+@keyframes xtwork-ai-reveal-wireframe-reduced {
+  0% {
+    opacity: 0.7;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (forced-colors: active) {
+  .xtwork-shimmer-text {
+    animation: none;
+    background-image: none;
+    -webkit-text-fill-color: CanvasText;
+    color: CanvasText;
+  }
+
+  .xtwork-ai-reveal::after {
+    border-color: Highlight;
+    background-image: none;
   }
 }

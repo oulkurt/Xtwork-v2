@@ -81,7 +81,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
-import { runWithMinDuration, useDelayedBusy } from "../xtwork/useDelayedBusy";
+import { useDelayedBusy } from "../xtwork/useDelayedBusy";
 import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
 import {
   clearTeamDraft,
@@ -412,7 +412,7 @@ const TeamAttachmentImage = memo(function TeamAttachmentImage({
         ref={containerRef}
         className={cn(
           "h-28 w-40 rounded-lg border border-border/60 bg-muted/50",
-          shouldLoad && "animate-pulse",
+          shouldLoad && "motion-safe:animate-pulse",
         )}
       />
     );
@@ -575,11 +575,10 @@ function CopyableLine({
           size="icon-xs"
           variant="ghost"
         >
-          {copied ? (
-            <CheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-          ) : (
-            <CopyIcon className="size-3.5" />
-          )}
+          <span className="xtwork-icon-swap" data-active={copied}>
+            <CopyIcon className="xtwork-icon-a size-3.5" />
+            <CheckIcon className="xtwork-icon-b size-3.5 text-emerald-600 dark:text-emerald-400" />
+          </span>
         </Button>
       </div>
     </div>
@@ -604,10 +603,10 @@ function TeamLoadingSkeleton() {
       <div className="flex min-h-0 flex-1 items-center justify-center p-6">
         <div className="w-full max-w-lg space-y-6">
           <div className="space-y-2">
-            <div className="h-7 w-28 animate-skeleton rounded-md bg-muted" />
-            <div className="h-4 w-80 animate-skeleton rounded-md bg-muted/70" />
+            <div className="h-7 w-28 motion-safe:animate-skeleton rounded-md bg-muted" />
+            <div className="h-4 w-80 motion-safe:animate-skeleton rounded-md bg-muted/70" />
           </div>
-          <div className="h-64 w-full animate-skeleton rounded-2xl border border-border/60 bg-muted/30" />
+          <div className="h-64 w-full motion-safe:animate-skeleton rounded-2xl border border-border/60 bg-muted/30" />
         </div>
       </div>
     </div>
@@ -728,16 +727,27 @@ export function XtworkTeamView({
   const [executingConfirm, setExecutingConfirm] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const workspaceRootRef = useRef<HTMLDivElement | null>(null);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const drawerTriggerRef = useRef<HTMLElement | null>(null);
+  const narrowNavToggleRef = useRef<HTMLButtonElement | null>(null);
+  const asideCreateChannelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasOverlayDrawerRef = useRef(false);
+  const [isNarrowDrawerContainer, setIsNarrowDrawerContainer] = useState(false);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const lightboxTriggerRef = useRef<HTMLElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const refreshingRef = useRef(false);
+  const lastDraftIdRef = useRef<string | null>(null);
+  const [liveDraftId, setLiveDraftId] = useState<string | null>(null);
+  const [narrowNavOpen, setNarrowNavOpen] = useState(false);
   const activeChannelIdRef = useRef<string | null>(activeChannelId);
   const policyDirtyRef = useRef(false);
   const appliedDraftKeyRef = useRef<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
-  const showTeamSkeleton = useDelayedBusy(loading, { delayMs: 300, minVisibleMs: 500 });
+  const showTeamSkeleton = useDelayedBusy(loading && !status, { delayMs: 300, minVisibleMs: 500 });
   const activeMessages = useMemo(
     () => (activeChannelId ? (messagesByChannel[activeChannelId] ?? []) : []),
     [activeChannelId, messagesByChannel],
@@ -937,6 +947,10 @@ export function XtworkTeamView({
       try {
         const nextStatus = await fetchTeamStatus(signal);
         if (signal?.aborted) return;
+        lastDraftIdRef.current = nextStatus.draft
+          ? `${nextStatus.draft.channelId}:${nextStatus.draft.createdAt}`
+          : null;
+        setLiveDraftId(null);
         setStatus(nextStatus);
         dispatchTeamStatusChanged(nextStatus);
         syncHostRelayAndProfileFromStatus(nextStatus);
@@ -1133,19 +1147,32 @@ export function XtworkTeamView({
           break;
         case "team_draft": {
           const incomingDraft = event.data;
+          let restoredFromUndo = false;
           if (incomingDraft) {
+            const incomingDraftId = `${incomingDraft.channelId}:${incomingDraft.createdAt}`;
             const matchIdx = pendingUndoDraftsRef.current.findIndex(
               (entry) =>
                 entry.channelId === incomingDraft.channelId &&
                 entry.text === incomingDraft.text,
             );
             if (matchIdx !== -1) {
+              restoredFromUndo = true;
               const [matched] = pendingUndoDraftsRef.current.splice(matchIdx, 1);
               if (matched && draftMutationEpochRef.current !== matched.epoch) {
                 break;
               }
               appliedDraftKeyRef.current = `${incomingDraft.channelId}:${incomingDraft.createdAt}:${incomingDraft.text}`;
+              lastDraftIdRef.current = incomingDraftId;
+            } else if (incomingDraftId !== lastDraftIdRef.current) {
+              lastDraftIdRef.current = incomingDraftId;
+              setLiveDraftId(incomingDraftId);
             }
+          } else {
+            lastDraftIdRef.current = null;
+            setLiveDraftId(null);
+          }
+          if (restoredFromUndo) {
+            setLiveDraftId(null);
           }
           setStatus((prev) => (prev ? { ...prev, draft: incomingDraft } : prev));
           break;
@@ -1213,6 +1240,63 @@ export function XtworkTeamView({
     return () => window.clearTimeout(timer);
   }, [activeMessages, highlightedMessageId]);
 
+  const isOverlayDrawer = drawerOpen && isNarrowDrawerContainer;
+
+  useEffect(() => {
+    const node = workspaceRootRef.current;
+    if (!node) return;
+    const syncWidth = (width: number) => {
+      if (width > 0) setIsNarrowDrawerContainer(width < 960);
+    };
+    syncWidth(node.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        syncWidth(entry.contentRect.width);
+      }
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [loading, mode]);
+
+  useEffect(() => {
+    const prevOverlay = wasOverlayDrawerRef.current;
+    wasOverlayDrawerRef.current = isOverlayDrawer;
+    if (isOverlayDrawer && !prevOverlay) {
+      drawerRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (!drawerOpen && prevOverlay) {
+      const target = drawerTriggerRef.current;
+      drawerTriggerRef.current = null;
+      if (target && target.isConnected && target.offsetParent !== null) {
+        target.focus({ preventScroll: true });
+      } else if (narrowNavToggleRef.current && narrowNavToggleRef.current.offsetParent !== null) {
+        narrowNavToggleRef.current.focus({ preventScroll: true });
+      }
+    }
+  }, [drawerOpen, isOverlayDrawer]);
+
+  const closeNarrowNavAndFocus = useCallback(() => {
+    if (!narrowNavOpen) return;
+    setNarrowNavOpen(false);
+    requestAnimationFrame(() => {
+      if (narrowNavToggleRef.current && narrowNavToggleRef.current.offsetParent !== null) {
+        narrowNavToggleRef.current.focus({ preventScroll: true });
+      }
+    });
+  }, [narrowNavOpen]);
+
+  const cancelCreateChannel = useCallback(() => {
+    setCreatingChannel(false);
+    setNewChannelName("");
+    requestAnimationFrame(() => {
+      if (asideCreateChannelBtnRef.current && asideCreateChannelBtnRef.current.offsetParent !== null) {
+        asideCreateChannelBtnRef.current.focus({ preventScroll: true });
+      }
+    });
+  }, []);
+
   useEffect(() => {
     if (!drawerOpen) return;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -1228,13 +1312,20 @@ export function XtworkTeamView({
 
   useEffect(() => {
     if (!stickToBottomRef.current || highlightedMessageId) return;
+    if (
+      activeMessages.length === 0 &&
+      activeOptimisticMessages.length === 0 &&
+      activeDeltas.length === 0
+    ) {
+      return;
+    }
     const container = messageListRef.current;
     if (!container) return;
     container.scrollTop = container.scrollHeight;
   }, [
     activeChannelId,
     activeDeltas,
-    activeMessages.length,
+    activeMessages,
     activeOptimisticMessages.length,
     highlightedMessageId,
   ]);
@@ -1290,27 +1381,30 @@ export function XtworkTeamView({
   }, []);
 
   const handleRefreshWorkspace = useCallback(async () => {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     setRefreshing(true);
     setBannerNotice(null);
     try {
-      const nextStatus = await runWithMinDuration(async () => {
-        const fetched = await fetchTeamStatus();
-        setStatus(fetched);
-        dispatchTeamStatusChanged(fetched);
-        syncHostRelayAndProfileFromStatus(fetched);
-        await loadWorkspaceData(fetched);
-        if (activeChannelIdRef.current && fetched.mode !== "none") {
-          await loadChannelMessages(activeChannelIdRef.current);
-        }
-        return fetched;
-      }, 600);
-      void nextStatus;
+      const fetched = await fetchTeamStatus();
+      lastDraftIdRef.current = fetched.draft
+        ? `${fetched.draft.channelId}:${fetched.draft.createdAt}`
+        : null;
+      setLiveDraftId(null);
+      setStatus(fetched);
+      dispatchTeamStatusChanged(fetched);
+      syncHostRelayAndProfileFromStatus(fetched);
+      await loadWorkspaceData(fetched);
+      if (activeChannelIdRef.current && fetched.mode !== "none") {
+        await loadChannelMessages(activeChannelIdRef.current);
+      }
     } catch (error: unknown) {
       setBannerNotice({
         tone: "error",
         text: getTeamErrorMessage(error, "刷新团队状态失败。"),
       });
     } finally {
+      refreshingRef.current = false;
       setRefreshing(false);
     }
   }, [loadChannelMessages, loadWorkspaceData, syncHostRelayAndProfileFromStatus]);
@@ -1654,6 +1748,7 @@ export function XtworkTeamView({
     const prevReply = replyTarget;
     const mutationEpoch = ++draftMutationEpochRef.current;
     const editEpochAtDiscard = composerEditEpochRef.current;
+    setLiveDraftId(null);
     setStatus((prev) => (prev ? { ...prev, draft: null } : prev));
     setComposerText("");
     setReplyTarget(null);
@@ -2003,11 +2098,10 @@ export function XtworkTeamView({
 
   const totalRosterCount = activeMembers.length + (membersView?.organizer ? 1 : 0);
 
-  if (showTeamSkeleton) {
-    return <TeamLoadingSkeleton />;
-  }
-
-  if (loading) {
+  if (loading && !status) {
+    if (showTeamSkeleton) {
+      return <TeamLoadingSkeleton />;
+    }
     return (
       <div className="xtwork-team-root flex h-full min-h-0 flex-1 flex-col bg-background text-foreground">
         <TeamLoadingHeader />
@@ -2290,7 +2384,7 @@ export function XtworkTeamView({
                     <Button className="w-full" disabled={enablingHost} type="submit">
                       {enablingHost ? (
                         <>
-                          <Loader2Icon className="size-4 animate-spin" />
+                          <Loader2Icon className="size-4 motion-safe:animate-spin" />
                           正在启动托管...
                         </>
                       ) : (
@@ -2359,7 +2453,7 @@ export function XtworkTeamView({
                     <Button className="w-full" disabled={joiningTeam} type="submit">
                       {joiningTeam ? (
                         <>
-                          <Loader2Icon className="size-4 animate-spin" />
+                          <Loader2Icon className="size-4 motion-safe:animate-spin" />
                           正在连接团队...
                         </>
                       ) : (
@@ -2378,13 +2472,15 @@ export function XtworkTeamView({
 
   return (
     <div
-      className="xtwork-team-root flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
+      className="xtwork-team-root @container flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
       data-testid="xtwork-team-workspace"
+      ref={workspaceRootRef}
     >
-      <WorkspacePageHeader
-        electron={isElectron}
-        className="border-b border-border/60 bg-background"
-      >
+      <div className="shrink-0" inert={isOverlayDrawer}>
+        <WorkspacePageHeader
+          electron={isElectron}
+          className="border-b border-border/60 bg-background"
+        >
         <div className="flex min-w-0 items-center gap-3">
           <div className="flex min-w-0 items-center gap-2">
             <UsersIcon className="size-4 shrink-0 text-muted-foreground" />
@@ -2412,12 +2508,13 @@ export function XtworkTeamView({
               className="hidden items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/[0.08] px-2 py-1 text-[11px] leading-none font-medium text-amber-700 md:inline-flex dark:text-amber-300"
               title="正在重新建立本地实时推送通道"
             >
-              <Loader2Icon className="size-3 animate-spin" />
+              <Loader2Icon className="size-3 motion-safe:animate-spin" />
               同步中
             </span>
           ) : null}
 
           <Button
+            aria-busy={refreshing}
             aria-label="刷新团队状态"
             disabled={refreshing}
             onClick={() => void handleRefreshWorkspace()}
@@ -2428,7 +2525,12 @@ export function XtworkTeamView({
           </Button>
 
           <Button
-            onClick={() => setDrawerOpen((prev) => !prev)}
+            onClick={(event) => {
+              if (!drawerOpen) {
+                drawerTriggerRef.current = event.currentTarget;
+              }
+              setDrawerOpen((prev) => !prev);
+            }}
             size="sm"
             variant={drawerOpen ? "secondary" : "outline"}
           >
@@ -2446,10 +2548,104 @@ export function XtworkTeamView({
           </Button>
         </div>
       </WorkspacePageHeader>
+      </div>
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <aside className="flex w-60 shrink-0 flex-col border-r border-border/60 bg-muted/20">
-          <div className="flex h-12 shrink-0 items-center border-b border-border/60 px-3">
+        <div
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden @[720px]:flex-row"
+          inert={isOverlayDrawer}
+        >
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-border/60 bg-muted/20 px-3 py-1.5 @[720px]:hidden">
+          <Button
+            aria-expanded={narrowNavOpen}
+            aria-label={narrowNavOpen ? "收起频道与搜索" : "展开频道与搜索"}
+            onClick={() => setNarrowNavOpen((prev) => !prev)}
+            ref={narrowNavToggleRef}
+            size="icon-xs"
+            variant={narrowNavOpen || searchQuery.trim().length > 0 ? "secondary" : "ghost"}
+          >
+            {narrowNavOpen ? (
+              <XIcon className="size-3.5" />
+            ) : (
+              <SearchIcon className="size-3.5" />
+            )}
+          </Button>
+          {narrowNavOpen ? (
+            <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+              频道与消息搜索
+            </span>
+          ) : (
+            <>
+              <div
+                aria-label="快速切换频道"
+                className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5"
+              >
+                {channels.map((channel) => {
+                  const selected = channel.id === activeChannelId;
+                  const unread = selected
+                    ? 0
+                    : computeChannelUnreadCount(channel, lastReadSeqByChannel[channel.id]);
+                  return (
+                    <button
+                      aria-current={selected ? "true" : undefined}
+                      className={cn(
+                        "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        selected
+                          ? "bg-accent font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-accent/55 hover:text-foreground",
+                      )}
+                      key={channel.id}
+                      onClick={() => {
+                        stickToBottomRef.current = true;
+                        setShowScrollToBottom(false);
+                        setUnseenBottomCount(0);
+                        setActiveChannelId(channel.id);
+                        setNarrowNavOpen(false);
+                      }}
+                      type="button"
+                    >
+                      <HashIcon className="size-3 shrink-0 opacity-70" />
+                      <span className="max-w-28 truncate">{channel.name}</span>
+                      {channel.generating ? (
+                        <span
+                          aria-label="团队小瞳回复中"
+                          className="size-1.5 shrink-0 rounded-full bg-primary motion-safe:animate-pulse"
+                        />
+                      ) : unread > 0 ? (
+                        <span className="xtwork-tabular inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-primary px-1 font-mono text-[10px] leading-none font-semibold text-primary-foreground tabular-nums">
+                          {unread > 99 ? "99+" : unread}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+              {mode === "host" ? (
+                <Button
+                  aria-label="新建频道"
+                  onClick={() => {
+                    setNarrowNavOpen(true);
+                    setCreatingChannel(true);
+                  }}
+                  size="icon-xs"
+                  variant="ghost"
+                >
+                  <PlusIcon className="size-3.5" />
+                </Button>
+              ) : null}
+            </>
+          )}
+        </div>
+
+        <aside
+          className={cn(
+            "min-h-0 shrink-0 flex-col overflow-hidden border-border/60 bg-muted/20 @[720px]:flex @[720px]:w-60 @[720px]:border-r",
+            narrowNavOpen
+              ? "flex @max-[720px]:max-h-[45%] @max-[720px]:w-full @max-[720px]:border-b"
+              : "hidden",
+          )}
+        >
+          <div className="flex h-10 shrink-0 items-center border-b border-border/60 px-3 @[720px]:h-12">
             <div className="relative w-full">
               <SearchIcon className="pointer-events-none absolute top-1/2 left-3 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
@@ -2480,7 +2676,7 @@ export function XtworkTeamView({
           </div>
 
           {searchQuery.trim().length > 0 ? (
-            <div className="xtwork-team-scroll flex-1 overflow-y-auto p-3">
+            <div className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto p-2 @[720px]:p-3">
               <div className="mb-2 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
                 <span>搜索结果</span>
                 {searching ? (
@@ -2505,6 +2701,7 @@ export function XtworkTeamView({
                       setUnseenBottomCount(0);
                       setHighlightedMessageId(hit.id);
                       setSearchQuery("");
+                      closeNarrowNavAndFocus();
                     }}
                     type="button"
                   >
@@ -2523,15 +2720,16 @@ export function XtworkTeamView({
               </div>
             </div>
           ) : (
-            <div className="xtwork-team-scroll flex-1 overflow-y-auto p-3">
+            <div className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto p-2 @[720px]:p-3">
               <div className="mb-2 flex items-center justify-between px-2 py-1">
                 <span className="text-[11px] font-medium tracking-wide text-muted-foreground">
                   频道
                 </span>
                 {mode === "host" ? (
                   <button
-                    className="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] leading-none font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] leading-none font-medium text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() => setCreatingChannel((prev) => !prev)}
+                    ref={asideCreateChannelBtnRef}
                     type="button"
                   >
                     <PlusIcon className="size-3" />
@@ -2549,8 +2747,7 @@ export function XtworkTeamView({
                       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                       if (event.key === "Escape") {
                         event.preventDefault();
-                        setCreatingChannel(false);
-                        setNewChannelName("");
+                        cancelCreateChannel();
                       }
                     }}
                     placeholder="频道名称，如 release"
@@ -2559,10 +2756,7 @@ export function XtworkTeamView({
                   />
                   <div className="flex items-center justify-end gap-2">
                     <Button
-                      onClick={() => {
-                        setCreatingChannel(false);
-                        setNewChannelName("");
-                      }}
+                      onClick={cancelCreateChannel}
                       size="xs"
                       variant="ghost"
                     >
@@ -2591,8 +2785,9 @@ export function XtworkTeamView({
                     : computeChannelUnreadCount(channel, lastReadSeqByChannel[channel.id]);
                   return (
                     <button
+                      aria-current={selected ? "true" : undefined}
                       className={cn(
-                        "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] transition-colors",
+                        "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         selected
                           ? "bg-accent font-medium text-foreground"
                           : "text-muted-foreground hover:bg-accent/55 hover:text-foreground",
@@ -2603,6 +2798,7 @@ export function XtworkTeamView({
                         setShowScrollToBottom(false);
                         setUnseenBottomCount(0);
                         setActiveChannelId(channel.id);
+                        closeNarrowNavAndFocus();
                       }}
                       type="button"
                     >
@@ -2633,10 +2829,11 @@ export function XtworkTeamView({
             </div>
           )}
 
-          <div className="border-t border-border/60 p-3">
+          <div className="shrink-0 border-t border-border/60 p-2 @[720px]:p-3">
             <button
-              className="flex w-full cursor-pointer items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent/60"
-              onClick={() => {
+              className="flex w-full cursor-pointer items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={(event) => {
+                drawerTriggerRef.current = event.currentTarget;
                 setDrawerOpen(true);
                 if (mode === "host") setHostDrawerTab("settings");
               }}
@@ -2655,8 +2852,8 @@ export function XtworkTeamView({
           </div>
         </aside>
 
-        <section className="flex min-w-0 flex-1 flex-col bg-background">
-          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-6">
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+          <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-3 @[720px]:h-12 @[720px]:px-6">
             <div className="flex min-w-0 items-center gap-3">
               <div className="flex min-w-0 items-center gap-2">
                 <HashIcon className="size-4 shrink-0 text-muted-foreground" />
@@ -2679,7 +2876,7 @@ export function XtworkTeamView({
           </div>
 
           {connectionSummary.revoked ? (
-            <div className="flex items-center justify-between gap-3 border-b border-rose-500/25 bg-rose-500/[0.07] px-6 py-2 text-xs text-rose-700 dark:text-rose-300">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-rose-500/25 bg-rose-500/[0.07] px-3 py-2 text-xs text-rose-700 @[720px]:px-6 dark:text-rose-300">
               <div className="flex items-center gap-2">
                 <WifiOffIcon className="size-3.5 shrink-0" />
                 <span>你的成员资格已被托管者撤销，当前仅可浏览本地缓存消息。</span>
@@ -2693,7 +2890,7 @@ export function XtworkTeamView({
               </Button>
             </div>
           ) : connectionSummary.readOnly || (activeChannelId && offlineCachedByChannel[activeChannelId]) ? (
-            <div className="flex items-center gap-2 border-b border-amber-500/25 bg-amber-500/[0.07] px-6 py-2 text-xs text-amber-800 dark:text-amber-300">
+            <div className="flex shrink-0 items-center gap-2 border-b border-amber-500/25 bg-amber-500/[0.07] px-3 py-2 text-xs text-amber-800 @[720px]:px-6 dark:text-amber-300">
               <WifiOffIcon className="size-3.5 shrink-0" />
               <span>宿主当前离线，正在浏览本地缓存内容（只读），恢复连接后即可继续发言。</span>
             </div>
@@ -2702,7 +2899,7 @@ export function XtworkTeamView({
           {bannerNotice ? (
             <div
               className={cn(
-                "flex items-center justify-between gap-3 border-b px-6 py-2 text-xs",
+                "flex shrink-0 items-center justify-between gap-3 border-b px-3 py-2 text-xs @[720px]:px-6",
                 bannerNotice.tone === "error"
                   ? "border-rose-500/25 bg-rose-500/[0.07] text-rose-700 dark:text-rose-300"
                   : "border-amber-500/25 bg-amber-500/[0.07] text-amber-800 dark:text-amber-200",
@@ -2721,9 +2918,9 @@ export function XtworkTeamView({
             </div>
           ) : null}
 
-          <div className="relative flex min-h-0 flex-1 flex-col">
+          <div className="relative flex min-h-[min(5.5rem,30%)] flex-1 flex-col overflow-hidden">
             <div
-              className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto px-6 py-4"
+              className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto px-3 py-2.5 @[720px]:px-6 @[720px]:py-4"
               onScroll={handleMessageScroll}
               ref={messageListRef}
             >
@@ -2732,10 +2929,10 @@ export function XtworkTeamView({
                   <div className="space-y-4 py-2">
                     {[1, 2, 3].map((row) => (
                       <div className="flex items-start gap-3" key={row}>
-                        <div className="size-8 animate-skeleton rounded-lg bg-muted" />
+                        <div className="size-8 motion-safe:animate-skeleton rounded-lg bg-muted" />
                         <div className="flex-1 space-y-2">
-                          <div className="h-3.5 w-32 animate-skeleton rounded bg-muted" />
-                          <div className="h-4 w-3/4 animate-skeleton rounded bg-muted/70" />
+                          <div className="h-3.5 w-32 motion-safe:animate-skeleton rounded bg-muted" />
+                          <div className="h-4 w-3/4 motion-safe:animate-skeleton rounded bg-muted/70" />
                         </div>
                       </div>
                     ))}
@@ -2900,7 +3097,7 @@ export function XtworkTeamView({
                           </span>
                         </div>
                         <div className="text-[13.5px] leading-relaxed text-muted-foreground">
-                          <span>正在思考回复</span>
+                          <span className="xtwork-shimmer-text">正在思考回复</span>
                           <span aria-hidden="true" className="xtwork-team-stream-cursor" />
                         </div>
                       </div>
@@ -2912,7 +3109,7 @@ export function XtworkTeamView({
 
             {showScrollToBottom ? (
               <Button
-                className="xtwork-panel-enter-bottom xtwork-team-press absolute right-6 bottom-4 z-10 shadow-md"
+                className="xtwork-panel-enter-bottom absolute right-3 bottom-2 z-10 shadow-md @[720px]:right-6 @[720px]:bottom-4"
                 data-testid="team-scroll-to-bottom"
                 onClick={scrollToBottom}
                 size="xs"
@@ -2926,9 +3123,17 @@ export function XtworkTeamView({
             ) : null}
           </div>
 
-          <div className="shrink-0 space-y-3 border-t border-border/60 bg-background px-6 py-4">
+          <div className="xtwork-team-scroll min-h-0 shrink space-y-2.5 overflow-y-auto border-t border-border/60 bg-background px-3 py-2.5 @[720px]:space-y-3 @[720px]:px-6 @[720px]:py-4">
             {activeDraft ? (
-              <div className="xtwork-team-panel-enter flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/30 bg-primary/[0.06] px-3 py-2 text-xs">
+              <div
+                key={liveDraftId ?? "draft-banner"}
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/30 bg-primary/[0.06] px-3 py-2 text-xs",
+                  liveDraftId === `${activeDraft.channelId}:${activeDraft.createdAt}`
+                    ? "xtwork-ai-reveal"
+                    : "xtwork-team-panel-enter",
+                )}
+              >
                 <div className="flex items-center gap-2 text-foreground">
                   <SparklesIcon className="size-3.5 shrink-0 text-primary" />
                   <span className="font-medium">个人小瞳为你起草了回复，请确认后发送</span>
@@ -3002,6 +3207,7 @@ export function XtworkTeamView({
 
             <div className="space-y-2">
               <Textarea
+                className="[&_textarea]:max-h-[min(12rem,28vh)]"
                 disabled={connectionSummary.readOnly || !activeChannelId}
                 onChange={(event) => {
                   composerEditEpochRef.current += 1;
@@ -3093,15 +3299,23 @@ export function XtworkTeamView({
             </div>
           </div>
         </section>
+        </div>
 
         {drawerOpen ? (
           <>
             <div
               aria-hidden="true"
-              className="absolute inset-0 z-20 bg-black/20 lg:hidden"
+              className="absolute inset-0 z-20 bg-black/20 @[960px]:hidden"
               onClick={() => setDrawerOpen(false)}
             />
-            <aside className="xtwork-panel-enter-right flex w-80 shrink-0 flex-col border-l border-border/60 bg-background lg:bg-muted/15 max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-xl">
+            <aside
+              aria-label={mode === "host" ? "团队管理" : "团队信息"}
+              aria-modal={isOverlayDrawer ? true : undefined}
+              className="xtwork-panel-enter-right flex w-[min(20rem,100%)] shrink-0 flex-col border-l border-border/60 bg-background outline-none @[960px]:bg-muted/15 @max-[960px]:absolute @max-[960px]:inset-y-0 @max-[960px]:right-0 @max-[960px]:z-30 @max-[960px]:shadow-xl"
+              ref={drawerRef}
+              role={isOverlayDrawer ? "dialog" : undefined}
+              tabIndex={isOverlayDrawer ? -1 : undefined}
+            >
               <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4">
                 <span className="text-xs font-semibold text-foreground">
                   {mode === "host" ? "团队管理" : "团队信息"}
@@ -3240,7 +3454,7 @@ export function XtworkTeamView({
                           >
                             {creatingInvite ? (
                               <>
-                                <Loader2Icon className="size-3.5 animate-spin" />
+                                <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                                 生成中...
                               </>
                             ) : (
@@ -3941,7 +4155,7 @@ export function XtworkTeamView({
             >
               {executingConfirm ? (
                 <>
-                  <Loader2Icon className="size-3.5 animate-spin" />
+                  <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                   处理中...
                 </>
               ) : confirmAction?.kind === "revoke_member" ? (

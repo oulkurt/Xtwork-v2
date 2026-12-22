@@ -255,7 +255,7 @@ export function AssignTaskDialog() {
               </div>
               {!loaded && activeLeaders.length === 0 ? (
                 <div className="flex items-center gap-2 rounded-xl border border-border/70 bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground">
-                  <Loader2Icon className="size-3.5 animate-spin" aria-hidden="true" />
+                  <Loader2Icon className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
                   {isEn ? "Loading Navigators..." : "正在加载领航员列表..."}
                 </div>
               ) : !hasActiveLeaders ? (
@@ -395,7 +395,7 @@ export function AssignTaskDialog() {
               data-testid="assign-task-confirm"
               disabled={submitting || !title.trim() || !hasActiveLeaders}
             >
-              {submitting ? <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" /> : null}
+              {submitting ? <Loader2Icon className="mr-1 size-3.5 motion-safe:animate-spin" aria-hidden="true" /> : null}
               {isEn ? "Add to background queue" : "加入后台队列"}
             </Button>
           </DialogFooter>

@@ -47,26 +47,3 @@ export function useDelayedBusy(busy: boolean, options: UseDelayedBusyOptions = {
 
   return visible;
 }
-
-export async function runWithMinDuration<T>(task: () => Promise<T>, minMs = 600): Promise<T> {
-  const startedAt = Date.now();
-  let result: T;
-  let caughtError: unknown;
-  let hasError = false;
-  try {
-    result = await task();
-  } catch (error) {
-    caughtError = error;
-    hasError = true;
-  }
-  const remaining = Math.max(0, minMs - (Date.now() - startedAt));
-  if (remaining > 0) {
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, remaining);
-    });
-  }
-  if (hasError) {
-    throw caughtError;
-  }
-  return result!;
-}

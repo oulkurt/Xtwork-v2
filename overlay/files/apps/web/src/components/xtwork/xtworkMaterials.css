@@ -21,7 +21,7 @@ html[data-xtwork-bubble-material]:not([data-xtwork-bubble-material="solid"]) [da
   isolation: isolate;
   overflow: visible;
   transition:
-    border-radius 200ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-radius 200ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
     background-color 150ms ease,
     border-color 150ms ease;
 }
@@ -40,7 +40,7 @@ html[data-xtwork-bubble-material]:not([data-xtwork-bubble-material="solid"]) [da
   padding: 0.5rem 0.875rem;
   border-radius: 1rem;
   transition:
-    border-radius 200ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-radius 200ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
     background-color 150ms ease,
     border-color 150ms ease;
 }
@@ -49,13 +49,13 @@ html[data-xtwork-bubble-material]:not([data-xtwork-bubble-material="solid"]) [da
   position: relative;
   isolation: isolate;
   transition:
-    border-radius 200ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-radius 200ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
     background-color 150ms ease,
     border-color 150ms ease;
 }
 
 [data-xtwork-bubble-preview][data-replay-active="true"] {
-  animation: xtwork-bubble-preview-replay 220ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) both;
+  animation: xtwork-bubble-preview-replay 220ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
 }
 
 [data-xtwork-bubble-preview="user"][data-material="solid"] {

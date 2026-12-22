@@ -124,7 +124,7 @@
   transition:
     background-color 150ms ease,
     border-color 150ms ease,
-    transform var(--xtwork-dur-press, 140ms) var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    transform var(--xtwork-dur-release, 150ms) var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .xtwork-remote-btn-secondary {
@@ -135,7 +135,7 @@
     background-color 150ms ease,
     border-color 150ms ease,
     color 150ms ease,
-    transform var(--xtwork-dur-press, 140ms) var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    transform var(--xtwork-dur-release, 150ms) var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .xtwork-remote-well {
@@ -190,7 +190,7 @@
   display: grid;
   transform-style: preserve-3d;
   transform: rotateY(0deg);
-  transition: transform 320ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  transition: transform 320ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .xtwork-remote-card[data-flipped="true"] .xtwork-remote-card-body {
@@ -203,7 +203,7 @@
   background: var(--remote-edge);
   backface-visibility: hidden;
   opacity: 0;
-  transition: opacity 90ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  transition: opacity 90ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .xtwork-remote-card[data-flipping="true"] .xtwork-remote-edge {
@@ -515,14 +515,14 @@ html.dark[data-xtwork-surface-material="liquid-glass"] .xtwork-remote-card[data-
   .xtwork-remote-face-hidden {
     opacity: 0;
     transition:
-      opacity 160ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 160ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
       visibility 0ms linear 160ms;
   }
 
   .xtwork-remote-face-visible {
     opacity: 1;
     transition:
-      opacity 160ms var(--xtwork-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 160ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
       visibility 0ms linear 0ms;
   }
 }

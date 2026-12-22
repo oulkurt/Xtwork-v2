@@ -420,7 +420,7 @@ export function PromoteToNavigatorDialog() {
               data-testid="promote-navigator-confirm"
               disabled={submitting || !name.trim()}
             >
-              {submitting ? <Loader2Icon className="mr-1 size-3.5 animate-spin" aria-hidden="true" /> : null}
+              {submitting ? <Loader2Icon className="mr-1 size-3.5 motion-safe:animate-spin" aria-hidden="true" /> : null}
               {isEn ? "Promote to Navigator" : "确认转为领航员"}
             </Button>
           </DialogFooter>

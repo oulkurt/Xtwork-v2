@@ -128,7 +128,7 @@ export function UsageSummaryCards({
   return (
     <dl
       className={cn(
-        "grid grid-cols-2 gap-2.5 transition-opacity lg:grid-cols-4",
+        "grid grid-cols-2 gap-2.5 transition-opacity max-[360px]:grid-cols-1 lg:grid-cols-4",
         loading && "opacity-40 delay-150",
       )}
     >
@@ -169,7 +169,7 @@ export function UsageSummaryCards({
               className="ms-auto h-1.5 w-1/3 overflow-hidden rounded-full bg-foreground/10"
             >
               <span
-                className="block h-full rounded-full bg-primary"
+                className="block h-full rounded-full bg-primary transition-[width] duration-300 ease-(--xtwork-ease-out) motion-reduce:transition-none"
                 style={{ width: `${hitRate * 100}%` }}
               />
             </span>

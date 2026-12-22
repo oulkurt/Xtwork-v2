@@ -84,7 +84,7 @@ export function XtworkVisualMaterialsSection() {
                         const target = XTWORK_BUBBLE_MATERIAL_OPTIONS[nextIndex];
                         if (target) setBubbleMaterial(target.id);
                       },
-                      "horizontal",
+                      "both",
                     )
                   }
                   className={cn(
@@ -237,7 +237,7 @@ export function XtworkVisualMaterialsSection() {
                       const target = XTWORK_SURFACE_MATERIAL_OPTIONS[nextIndex];
                       if (target) setSurfaceMaterial(target.id);
                     },
-                    "horizontal",
+                    "both",
                   )
                 }
                 className={cn(

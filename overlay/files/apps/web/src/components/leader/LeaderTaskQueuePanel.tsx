@@ -295,7 +295,7 @@ export function LeaderTaskQueuePanel({
       return {
         label: isEn ? "Running" : "执行中",
         cls: "bg-primary/15 text-primary",
-        icon: <Loader2Icon className="size-3 animate-spin" aria-hidden="true" />,
+        icon: <Loader2Icon className="size-3 motion-safe:animate-spin" aria-hidden="true" />,
       };
     }
     if (status === "queued") {
@@ -417,7 +417,7 @@ export function LeaderTaskQueuePanel({
           data-testid="leader-task-quick-submit"
           disabled={adding || !newTitle.trim()}
         >
-          {adding ? <Loader2Icon className="mr-1 size-3 animate-spin" aria-hidden="true" /> : <PlusIcon className="mr-1 size-3" aria-hidden="true" />}
+          {adding ? <Loader2Icon className="mr-1 size-3 motion-safe:animate-spin" aria-hidden="true" /> : <PlusIcon className="mr-1 size-3" aria-hidden="true" />}
           {isEn ? "Queue" : "派发"}
         </Button>
       </form>
@@ -567,7 +567,7 @@ export function LeaderTaskQueuePanel({
                         onClick={() => void handleWake(task.id)}
                       >
                         {isBusy ? (
-                          <Loader2Icon className="mr-1 size-3 animate-spin" aria-hidden="true" />
+                          <Loader2Icon className="mr-1 size-3 motion-safe:animate-spin" aria-hidden="true" />
                         ) : (
                           <PlayIcon className="mr-1 size-3" aria-hidden="true" />
                         )}

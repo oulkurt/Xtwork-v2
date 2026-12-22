@@ -201,19 +201,17 @@ export function LeaderInstructionUpdateCard({
                 <Button
                   type="button"
                   size="xs"
-                  className="xtwork-press"
                   data-testid="leader-instruction-append-btn"
                   disabled={busy}
                   onClick={() => void apply("append")}
                 >
-                  {busy ? <Loader2Icon className="mr-1 size-3 animate-spin" aria-hidden="true" /> : null}
+                  {busy ? <Loader2Icon className="mr-1 size-3 motion-safe:animate-spin" aria-hidden="true" /> : null}
                   {isEn ? "Append new guidelines (keep custom)" : "追加新版规范（保留原设定）"}
                 </Button>
                 <Button
                   type="button"
                   size="xs"
                   variant="outline"
-                  className="xtwork-press"
                   data-testid="leader-instruction-replace-btn"
                   disabled={busy}
                   onClick={() => void apply("replace")}
@@ -225,12 +223,11 @@ export function LeaderInstructionUpdateCard({
               <Button
                 type="button"
                 size="xs"
-                className="xtwork-press"
                 data-testid="leader-instruction-replace-btn"
                 disabled={busy}
                 onClick={() => void apply("replace")}
               >
-                {busy ? <Loader2Icon className="mr-1 size-3 animate-spin" aria-hidden="true" /> : null}
+                {busy ? <Loader2Icon className="mr-1 size-3 motion-safe:animate-spin" aria-hidden="true" /> : null}
                 {isEn ? `Upgrade to v${update.latestVersion}` : `一键升级到 v${update.latestVersion}`}
               </Button>
             )}
@@ -238,7 +235,6 @@ export function LeaderInstructionUpdateCard({
               type="button"
               size="xs"
               variant="ghost"
-              className="xtwork-press"
               data-testid="leader-instruction-dismiss-btn"
               disabled={busy}
               onClick={() => void dismiss()}

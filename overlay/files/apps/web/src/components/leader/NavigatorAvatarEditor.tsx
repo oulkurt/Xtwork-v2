@@ -250,7 +250,7 @@ export function NavigatorAvatarEditor({
                 title={swatch}
                 onClick={() => onChange(encodeNavigatorAvatar(resolved.avatarId, swatch))}
                 style={{ backgroundColor: swatch }}
-                className={`xtwork-press xtwork-avatar-swatch size-5 rounded-full border border-foreground/20 transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`xtwork-press xtwork-avatar-swatch size-5 rounded-full border border-foreground/20 motion-safe:transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   active ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""
                 }`}
               />

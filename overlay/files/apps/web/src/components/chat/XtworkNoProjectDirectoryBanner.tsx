@@ -45,6 +45,7 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
   const [editingManual, setEditingManual] = useState(false);
   const [manualPath, setManualPath] = useState("");
   const [manualError, setManualError] = useState<string | null>(null);
+  const [errorShakeTick, setErrorShakeTick] = useState(0);
   const [localDismissed, setLocalDismissed] = useState(false);
 
   const environment = environments.find((entry) => entry.environmentId === environmentId);
@@ -192,6 +193,7 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
     const error = validateClientScratchDirectory(trimmed);
     if (trimmed === "" || error !== null) {
       setManualError(error ?? "请填写绝对文件夹路径，例如 D:\\Xtwork 或 ~/Documents/Xtwork。");
+      setErrorShakeTick((n) => n + 1);
       return;
     }
     setManualError(null);
@@ -243,7 +245,6 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
               type="button"
               size="xs"
               variant="outline"
-              className="xtwork-press"
               disabled={saving}
               onClick={() => void handleChooseFolder()}
             >
@@ -253,7 +254,6 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
               type="button"
               size="xs"
               variant="ghost"
-              className="xtwork-press"
               disabled={saving}
               onClick={() =>
                 void persistPatch(
@@ -292,7 +292,6 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
               type="submit"
               size="xs"
               variant="default"
-              className="xtwork-press"
               disabled={saving}
             >
               保存
@@ -301,7 +300,6 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
               type="button"
               size="xs"
               variant="ghost"
-              className="xtwork-press"
               disabled={saving}
               onClick={() => {
                 setEditingManual(false);
@@ -313,9 +311,10 @@ export const XtworkNoProjectDirectoryBanner = memo(function XtworkNoProjectDirec
           </div>
           {manualError ? (
             <p
+              key={errorShakeTick}
               data-testid="xtwork-no-project-dir-error"
               role="alert"
-              className="text-[11px] text-destructive"
+              className="xtwork-error-shake text-[11px] text-destructive"
             >
               {manualError}
             </p>
