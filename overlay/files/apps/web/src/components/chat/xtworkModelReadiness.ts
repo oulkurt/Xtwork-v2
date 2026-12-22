@@ -159,7 +159,10 @@ export function evaluateModelReadiness(
 ): ModelReadinessEvaluation {
   const en = input.lang === "en";
   const isPrimaryDesktop = input.isPrimaryDesktop === true;
-  const { selectedProviderEntry, selectedModel, providerCatalogKnown, channelsState } = input;
+  const { selectedProviderEntry, selectedModel, providerCatalogKnown } = input;
+  const channelsState = isPrimaryDesktop ? input.channelsState : null;
+  const channelsLoaded = isPrimaryDesktop ? input.channelsLoaded === true : false;
+  const lastSyncError = isPrimaryDesktop ? input.lastSyncError : null;
   const activeSourceLabel = formatSelectedModelSourceLabel({
     selectedProviderEntry,
     selectedModel,
@@ -233,16 +236,24 @@ export function evaluateModelReadiness(
   const realModels = snapshot.models.filter((item) => item.slug !== "default");
   const hasDevFallback = realModels.some((item) => item.slug === "xtwork/standard");
   const companyAuth = channelsState?.companyAuth;
-  const syncError = companyAuth?.error?.trim() || input.lastSyncError?.trim() || null;
+  const syncError = companyAuth?.error?.trim() || lastSyncError?.trim() || null;
+  const hasOtherUserChannel =
+    channelsState !== null &&
+    (channelsState.enabledModelCount > 0 ||
+      channelsState.channels.some((channel) => channel.enabled || channel.hasCredentials));
+  const devFallbackActiveInChannels =
+    channelsState === null
+      ? hasDevFallback
+      : hasDevFallback && channelsState.defaultModelSlug === "xtwork/standard" && !hasOtherUserChannel;
   const channelsConfirmEmpty =
-    channelsState !== null && channelsState.enabledModelCount === 0 && !hasDevFallback;
+    channelsState !== null && channelsState.enabledModelCount === 0 && !devFallbackActiveInChannels;
 
   if (
     snapshot.status === "warning" &&
     snapshot.auth.status === "unknown" &&
     realModels.length === 0 &&
     channelsState === null &&
-    input.channelsLoaded !== true
+    !channelsLoaded
   ) {
     return blocked(
       "checking",
@@ -256,7 +267,7 @@ export function evaluateModelReadiness(
     if (companyAuth?.phase === "waiting" || companyAuth?.phase === "connecting") {
       return blocked(
         "company-auth-in-progress",
-        isPrimaryDesktop ? "badge" : "channels",
+        isPrimaryDesktop ? "badge" : "provider-setup",
         en
           ? "WeCom verification is in progress. Finish sign-in before sending."
           : "正在验证企业微信工牌与模型权限，完成后由你手动发送。",
@@ -269,8 +280,8 @@ export function evaluateModelReadiness(
           "company-sync-failed",
           "sync",
           en
-            ? "Company model sync failed. Retry sync or configure a personal channel."
-            : "公司模型同步失败，请重试同步或改配个人渠道。",
+            ? "Verified with WeCom, but model sync failed. Sync again or configure a personal channel."
+            : "已验证企业微信，模型同步失败，请重新同步或改配个人渠道。",
           activeSourceLabel,
           syncError,
         );
@@ -280,16 +291,20 @@ export function evaluateModelReadiness(
         "sync",
         en
           ? "Signed in to WeCom, but no company models are enabled yet."
-          : "已登录企业微信，但账号下暂无可用公司模型。",
+          : "已验证企业微信，但账号下暂无可用公司模型。",
         activeSourceLabel,
       );
     }
     return blocked(
       "no-channel",
-      isPrimaryDesktop ? "connect" : "channels",
-      en
-        ? "No model connected yet. Connect WeCom badge or a personal channel before sending."
-        : "尚未连接模型，请先领取企业微信工牌或配置个人渠道后再发送。",
+      isPrimaryDesktop ? "connect" : "provider-setup",
+      isPrimaryDesktop
+        ? en
+          ? "No model connected yet. Connect WeCom badge or a personal channel before sending."
+          : "尚未连接模型，请先领取企业微信工牌或配置个人渠道后再发送。"
+        : en
+          ? "No model is available on this environment yet. Configure a model there before sending."
+          : "当前远端环境暂无可用模型，请先在对应环境配置模型后再发送。",
       activeSourceLabel,
     );
   }
@@ -310,7 +325,7 @@ export function evaluateModelReadiness(
   }
 
   if (slug === "xtwork/standard") {
-    if (!hasDevFallback || (channelsState !== null && !channelsState.zeroChannelState)) {
+    if (!devFallbackActiveInChannels) {
       return blocked(
         "selected-model-unavailable",
         "pick-model",
@@ -336,8 +351,8 @@ export function evaluateModelReadiness(
           "company-sync-failed",
           "sync",
           en
-            ? "Company model sync failed. Retry sync or switch to another model."
-            : "公司模型同步失败，请重试同步或切换其他可用模型。",
+            ? "Verified with WeCom, but model sync failed. Sync again or switch to another model."
+            : "已验证企业微信，模型同步失败，请重新同步或切换其他可用模型。",
           activeSourceLabel,
           syncError,
         );
@@ -347,14 +362,14 @@ export function evaluateModelReadiness(
           "signed-in-no-model",
           "sync",
           en
-            ? "Signed in to WeCom, but no company models are enabled yet."
-            : "已登录企业微信，但账号下暂无可用公司模型。",
+            ? "Verified with WeCom, but no company models are enabled yet."
+            : "已验证企业微信，但账号下暂无可用公司模型。",
           activeSourceLabel,
         );
       }
       return blocked(
         "selected-model-unavailable",
-        isPrimaryDesktop ? "badge" : "channels",
+        isPrimaryDesktop ? "badge" : "pick-model",
         en
           ? "The selected company model is unavailable. Verify your badge or choose another model below."
           : "当前所选公司模型暂不可用，请核验工牌或在下方改选其他模型后再发送。",

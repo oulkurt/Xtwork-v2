@@ -136,6 +136,7 @@ export function XtworkCompanyBadge(props: {
   modelName: string | undefined;
   canSelect: boolean;
   onSelect: (slug: string) => void;
+  onSynced?: (() => void) | undefined;
   onClose: () => void;
 }) {
   const en = useNavigatorLang() === "en";
@@ -241,8 +242,16 @@ export function XtworkCompanyBadge(props: {
         const auth = next.companyAuth;
         setError((current) => current?.revision === auth.revision ? current : undefined);
         if (auth.phase !== "waiting" && auth.phase !== "connecting") {
-          if (verifying) emitModelChannelsChanged();
-          if (verifying && (signedIn || ownedLogin.current !== undefined) && !auth.error && companyChannel(next)) {
+          if (verifying) {
+            emitModelChannelsChanged();
+            props.onSynced?.();
+          }
+          if (
+            verifying &&
+            (signedIn || ownedLogin.current !== undefined || auth.phase === "signed-in") &&
+            !auth.error &&
+            companyChannel(next)
+          ) {
             complete(next, startedEmpty);
           }
           ownedLogin.current = undefined;
@@ -298,27 +307,34 @@ export function XtworkCompanyBadge(props: {
   useLayoutEffect(() => {
     if (success && !tray.current?.getAnimations().length) close();
   }, [success, close]);
-  const failure = error?.message ?? state?.companyAuth.error;
+  const failure = busy || waiting ? undefined : (error?.message ?? state?.companyAuth.error);
+  const syncingSignedIn = busy && signedIn;
   const disabled = busy || success || waiting;
   const verify = () => {
     if (!disabled) void update(state ? "verify" : "load");
   };
-  const retry = en ? "Try again" : "重试";
+  const retry = signedIn ? (en ? "Sync again" : "重新同步") : (en ? "Try again" : "重试");
   const action = waiting ? ownsLogin ? en ? "Cancel" : "取消验证" : en ? "Close" : "收起"
+    : syncingSignedIn ? en ? "Syncing…" : "同步中…"
     : failure ? retry
-    : signedIn ? en ? "Verify again" : "重新验证"
+    : signedIn ? en ? "Sync again" : "重新同步"
     : en ? "Verify with WeCom" : "用企业微信验证";
   const target = props.modelName || (en ? "Connect a model" : "连接模型");
-  const heading = failure ? en ? "Verification incomplete" : "验证未通过"
+  const heading = syncingSignedIn ? en ? "Syncing company models" : "正在同步公司模型"
+    : failure
+      ? signedIn
+        ? en ? "Verified, model sync failed" : "已验证，模型同步失败"
+        : en ? "Verification incomplete" : "验证未通过"
     : waiting ? en ? "Verify with WeCom" : "企业微信验证"
     : signedIn ? en ? "Xiaotong’s badge" : "小瞳的工牌"
     : en ? "Drag to “" + target + "”" : "拖到「" + target + "」上刷一下";
-  const detail = failure ?? (waiting || (busy && signedIn)
+  const detail = failure ?? (waiting || syncingSignedIn
     ? phase === "waiting" ? en ? "Scan the QR code in your browser." : "请在浏览器中用企业微信扫码，完成后会自动返回。"
+      : syncingSignedIn ? en ? "Syncing available company models…" : "正在同步可用公司模型…"
       : en ? "Checking model access…" : "正在核验公司模型权限…"
     : signedIn
       ? team ? en ? "Connected to company models. Manage your account in Settings." : "已连接公司模型。可以在模型渠道中管理或退出登录。"
-        : en ? "No company models are enabled." : "当前没有启用的公司模型，请前往模型渠道查看。"
+        : en ? "Verified with WeCom, but no company models are enabled yet." : "已验证企业微信，但暂无可用公司模型，可点「重新同步」或前往模型渠道查看。"
       : props.canSelect ? en ? "Or click the badge. This empty chat will use a company model after verification." : "也可以直接点卡身。验证通过后，这段空白对话将用公司模型。"
         : en ? "Or click the badge. Your model and draft will stay as they are." : "也可以直接点卡身。验证后保留当前模型和草稿，由你选择是否切换。");
   return (

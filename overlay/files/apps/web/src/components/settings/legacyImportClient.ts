@@ -1,4 +1,4 @@
-import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
+import * as desktopAuth from "../../environments/primary/desktopAuth";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 
 export type LegacyConversationKind = "chat" | "agent";
@@ -178,22 +178,18 @@ export function isLegacyImportDriftedError(error: unknown): boolean {
   );
 }
 
-async function requestLegacyImportJson<T>(
+async function postLegacyImportRequest(
   url: string,
   body: unknown,
+  token: string,
   signal?: AbortSignal,
-): Promise<T> {
-  const token = await readDesktopPrimaryBearerToken();
-  if (!token) {
-    throw Object.assign(new Error("请先连接本机桌面服务后再执行旧版数据导入。"), { status: 401 });
-  }
+): Promise<Response> {
   const headers = new Headers({
     Authorization: `Bearer ${token}`,
     "Content-Type": "application/json",
   });
-  let response: Response;
   try {
-    response = await fetch(url, {
+    return await fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
@@ -207,6 +203,27 @@ async function requestLegacyImportJson<T>(
       new Error(formatXtworkError(error, { fallback: "无法连接本机导入服务，请稍后重试。" })),
       { status: 0 },
     );
+  }
+}
+
+async function requestLegacyImportJson<T>(
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const token = await desktopAuth.readDesktopPrimaryBearerToken();
+  if (!token) {
+    throw Object.assign(new Error("请先连接本机桌面服务后再执行旧版数据导入。"), { status: 401 });
+  }
+  let response = await postLegacyImportRequest(url, body, token, signal);
+  if (
+    response.status === 401 &&
+    typeof desktopAuth.refreshDesktopPrimaryBearerToken === "function"
+  ) {
+    const refreshedToken = await desktopAuth.refreshDesktopPrimaryBearerToken(token);
+    if (refreshedToken) {
+      response = await postLegacyImportRequest(url, body, refreshedToken, signal);
+    }
   }
   const payload = (await response.json().catch(() => null)) as {
     readonly error?: string;

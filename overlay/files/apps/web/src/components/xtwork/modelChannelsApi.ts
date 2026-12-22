@@ -1,9 +1,29 @@
-import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
+import * as desktopAuth from "../../environments/primary/desktopAuth";
 import type {
   ChannelModelView,
   CompanyAuthStateView,
   ModelChannelsStateView,
 } from "../settings/XtworkModelChannelsSettings";
+
+async function fetchChannelsWithAuth(
+  path: string,
+  options: {
+    readonly method?: "GET" | "POST";
+    readonly body?: unknown;
+    readonly signal?: AbortSignal;
+  },
+  token: string | null,
+): Promise<Response> {
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  return fetch(`/api/xtwork/channels/${path}`, {
+    method: options.method ?? "GET",
+    headers,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+}
 
 export async function channelsApi<T>(
   path: string,
@@ -13,16 +33,14 @@ export async function channelsApi<T>(
     readonly signal?: AbortSignal;
   } = {},
 ): Promise<T> {
-  const token = await readDesktopPrimaryBearerToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  if (options.body !== undefined) headers["Content-Type"] = "application/json";
-  const resp = await fetch(`/api/xtwork/channels/${path}`, {
-    method: options.method ?? "GET",
-    headers,
-    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
+  const token = await desktopAuth.readDesktopPrimaryBearerToken();
+  let resp = await fetchChannelsWithAuth(path, options, token);
+  if (resp.status === 401 && typeof desktopAuth.refreshDesktopPrimaryBearerToken === "function") {
+    const refreshedToken = await desktopAuth.refreshDesktopPrimaryBearerToken(token);
+    if (refreshedToken) {
+      resp = await fetchChannelsWithAuth(path, options, refreshedToken);
+    }
+  }
   const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
   if (!resp.ok) {
     throw new Error(

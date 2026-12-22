@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { AlertCircleIcon, CpuIcon, XIcon } from "lucide-react";
 import { memo, useRef, useState } from "react";
 import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
@@ -44,11 +45,16 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
   });
   const refreshingRef = useRef(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const channelsStore = useModelChannelsState(true, status.checkedAt);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const isPrimaryDesktop = primaryEnvironmentId === null || environmentId === primaryEnvironmentId;
+  const channelsStore = useModelChannelsState(isPrimaryDesktop, status.checkedAt);
   const companyAuth = channelsStore.state?.companyAuth;
+  const syncing = isRefreshing || channelsStore.syncingCompany;
   const isSignedInNoModel =
     companyAuth?.phase === "signed-in" && !companyAuth.error && !channelsStore.lastSyncError;
-  const syncError = companyAuth?.error?.trim() || channelsStore.lastSyncError?.trim() || null;
+  const syncError = syncing
+    ? null
+    : companyAuth?.error?.trim() || channelsStore.lastSyncError?.trim() || null;
   const isSyncFailed = Boolean(syncError);
 
   const handleRefresh = async () => {
@@ -56,7 +62,7 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
     refreshingRef.current = true;
     setIsRefreshing(true);
     try {
-      if (companyAuth?.phase === "signed-in") {
+      if (isPrimaryDesktop && companyAuth?.phase === "signed-in") {
         await syncCompanyModelsFromClient();
       }
       await refreshProviders({
@@ -75,17 +81,25 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
     }
   };
 
-  const titleText = isSyncFailed
-    ? "公司模型列表同步失败"
-    : isSignedInNoModel
-      ? "已登录企业微信，但暂无可用公司模型"
-      : "欢迎使用小瞳，请先配置模型渠道";
+  const titleText = syncing
+    ? "正在同步公司模型…"
+    : isSyncFailed
+      ? "已验证，模型同步失败"
+      : isSignedInNoModel
+        ? "已验证企业微信，暂无可用公司模型"
+        : isPrimaryDesktop
+          ? "欢迎使用小瞳，请先配置模型渠道"
+          : "当前远端环境暂无可用模型";
 
-  const bodyText = isSyncFailed
-    ? `${syncError} 你可以重试同步，或前往「模型渠道」查看并配置个人渠道；草稿与附件已保留，不会自动发送。`
-    : isSignedInNoModel
-      ? "当前账号下还没有已启用的公司模型，暂时不能发送消息。你可以重试同步，或前往「模型渠道」查看与配置个人渠道。"
-      : "小瞳当前尚未配置可用模型渠道。你可以前往「模型渠道」使用企业微信扫码登录公司团队账号，或添加你的个人 API 密钥与订阅账号。";
+  const bodyText = syncing
+    ? "正在更新可用模型列表，草稿与附件已保留，不会自动发送。"
+    : isSyncFailed
+      ? `${syncError} 你可以重新同步，或前往「模型渠道」查看并配置个人渠道；草稿与附件已保留，不会自动发送。`
+      : isSignedInNoModel
+        ? "当前账号下还没有已启用的公司模型，暂时不能发送消息。你可以重新同步，或前往「模型渠道」查看与配置个人渠道。"
+        : isPrimaryDesktop
+          ? "小瞳当前尚未配置可用模型渠道。你可以前往「模型渠道」使用企业微信扫码登录公司团队账号，或添加你的个人 API 密钥与订阅账号。"
+          : "当前连接的远端环境尚未配置可用模型，请先在对应环境中配置模型渠道。";
 
   return (
     <div
@@ -97,26 +111,28 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
         <AlertTitle className="xtwork-cjk-heading">{titleText}</AlertTitle>
         <AlertDescription>
           <div className="flex flex-col gap-2">
-            <p className="xtwork-cjk-prose text-xs leading-relaxed">{bodyText}</p>
+            <p className="xtwork-cjk-prose break-words text-xs leading-relaxed">{bodyText}</p>
             <div className="flex flex-wrap items-center justify-end gap-2">
+              {isPrimaryDesktop ? (
+                <Button
+                  size="xs"
+                  variant="default"
+                  onClick={() => void navigate({ to: "/settings/channels" })}
+                >
+                  前往配置模型渠道
+                </Button>
+              ) : null}
               <Button
-                size="xs"
-                variant="default"
-                onClick={() => void navigate({ to: "/settings/channels" })}
-              >
-                前往配置模型渠道
-              </Button>
-              <Button
-                aria-busy={isRefreshing || channelsStore.syncingCompany || undefined}
+                aria-busy={syncing || undefined}
                 aria-label="刷新模型状态"
                 className="min-w-[4.25rem]"
-                disabled={!canRefresh || isRefreshing || channelsStore.syncingCompany}
+                disabled={!canRefresh || syncing}
                 onClick={() => void handleRefresh()}
                 size="xs"
                 variant="outline"
               >
-                <RefreshIcon refreshing={isRefreshing || channelsStore.syncingCompany} />
-                <span>{isSyncFailed || isSignedInNoModel ? "重试同步" : "刷新"}</span>
+                <RefreshIcon refreshing={syncing} />
+                <span>{syncing ? "同步中…" : isSyncFailed || isSignedInNoModel ? "重新同步" : "刷新"}</span>
               </Button>
             </div>
           </div>

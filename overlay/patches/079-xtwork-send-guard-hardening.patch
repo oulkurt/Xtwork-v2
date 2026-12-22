@@ -1,0 +1,699 @@
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index 2a8c9d5d..2ec3f3a2 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -1591,6 +1591,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+   const fileSystem = yield* FileSystem.FileSystem;
+   const path = yield* Path.Path;
+   const providerAdapters = yield* ProviderAdapterRegistryV2;
++  const validateModelSelectionForAdapter = (modelSelection: ModelSelection) =>
++    providerAdapters.get(modelSelection.instanceId).pipe(
++      Effect.flatMap((adapter) =>
++        adapter.validateModelSelection === undefined
++          ? Effect.succeed<string | null>(null)
++          : adapter.validateModelSelection(modelSelection),
++      ),
++      Effect.orElseSucceed(() => null),
++    );
+   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+   const providerSessions = yield* ProviderSessionManagerV2;
+   const providerSwitchService = yield* ProviderSwitchServiceV2;
+@@ -2566,10 +2575,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         failureClass !== undefined &&
+         failureClass !== "validation_error" &&
+         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
+-      if (worktreeMissing || instanceDisabledForProject || providerFailed) {
+-        // A buffered wake prompts nothing: it replays output the CLI already produced.
++      const queuedModelUnavailableReason = yield* validateModelSelectionForAdapter(
++        queuedRun.modelSelection,
++      );
++      if (
++        worktreeMissing ||
++        instanceDisabledForProject ||
++        providerFailed ||
++        queuedModelUnavailableReason !== null
++      ) {
+         const wakes =
+-          worktreeMissing || instanceDisabledForProject
++          worktreeMissing || instanceDisabledForProject || queuedModelUnavailableReason !== null
+             ? []
+             : queuedRunsInDeliveryOrder(projection).filter((run) => {
+                 const message = projection.messages.find(
+@@ -5376,6 +5392,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       occurredAt: now,
+       payload: updatedThread,
+     });
++    if (
++      (command.type === "thread.model-selection.set" || command.type === "provider.switch") &&
++      (yield* validateModelSelectionForAdapter(command.modelSelection)) === null
++    ) {
++      const queuedProjection = yield* loadProjectionForCommand(command, ["runs", "messages"], {
++        turnItemTypes: [],
++        messageRoles: ["user"],
++      });
++      for (const run of queuedProjection.runs) {
++        if (run.status !== "queued" || run.queueHeld !== true) continue;
++        const message = queuedProjection.messages.find(
++          (candidate) => candidate.id === run.userMessageId,
++        );
++        if (followsCurrentConversation(message)) continue;
++        const unavailableReason = yield* validateModelSelectionForAdapter(run.modelSelection);
++        if (unavailableReason === null) continue;
++        yield* emit(
++          events,
++          command,
++        )({
++          type: "run.updated",
++          threadId: command.threadId,
++          runId: run.id,
++          providerInstanceId: command.modelSelection.instanceId,
++          occurredAt: now,
++          payload: {
++            ...run,
++            providerInstanceId: command.modelSelection.instanceId,
++            modelSelection: command.modelSelection,
++          },
++        });
++      }
++    }
+     // Archiving ends the guest share, so its waiting files go too.
+     yield* releaseGuestAttachments(command, thread.guestShare, updatedThread.guestShare, effects);
+ 
+@@ -5817,6 +5866,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         cause: `Thread ${command.sourceThreadId} has no worktree yet. Start the side chat once its worktree is set up.`,
+       });
+     }
++    if (
++      command.sideChat === true &&
++      sourceProjection.runs.some((run) => run.status === "queued" && run.freshContext === true)
++    ) {
++      return yield* new OrchestratorDispatchError({
++        commandId: command.commandId,
++        commandType: command.type,
++        cause: "A fresh-topic message is queued on the parent thread. Start it before opening a side chat.",
++      });
++    }
+     if ((yield* findThread(command.targetThreadId)) !== null) {
+       return yield* new OrchestratorThreadAlreadyExistsError({
+         commandId: command.commandId,
+@@ -8597,6 +8656,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           undefined);
+     const sideChatFork =
+       pendingForkTransfer !== undefined && projection.thread.lineage.sideChat === true;
++    if (
++      sideChatFork &&
++      sourceProjection !== null &&
++      sourceProjection.runs.some((run) => run.status === "queued" && run.freshContext === true)
++    ) {
++      return yield* new OrchestratorDispatchError({
++        commandId: command.commandId,
++        commandType: command.type,
++        cause: "The parent thread has a queued fresh-topic message. Start it before sending in this side chat.",
++      });
++    }
+     // Opened during the parent's first turn: the digest is the whole context.
+     const sideChatWithoutSource =
+       sideChatFork && pendingForkTransfer.sourcePoint.runId === undefined;
+@@ -15513,6 +15583,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             cause: "Retry worktree setup or choose a workspace before resuming the queue.",
+           });
+         }
++        if (nextRun !== undefined) {
++          const nextSelection = queuedRunModelSelection(projection, nextRun);
++          const unavailableReason = yield* validateModelSelectionForAdapter(nextSelection);
++          if (unavailableReason !== null) {
++            return yield* new OrchestratorDispatchError({
++              commandId: command.commandId,
++              commandType: command.type,
++              cause: unavailableReason,
++            });
++          }
++        }
+         const now = yield* DateTime.now;
+         const queued = projection.runs.filter((run) => run.status === "queued");
+         for (const run of queued) {
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index bfad0a03..b1bcbe1a 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -322,6 +322,7 @@ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
+ import { resolveScrollToEndClearance } from "./composerFooterLayout";
+ import { ChatHeader } from "./chat/ChatHeader";
+ import { useSideChat } from "./chat/useSideChat";
++import { useNavigatorLang } from "./leader/leaderTypes";
+ import { useRemoteOpenState } from "~/remoteOpen";
+ import { shouldShowOpenInPicker } from "./chat/OpenInPicker.logic";
+ import { useOpenFavoriteEditorShortcut } from "./chat/OpenInPickerShortcut";
+@@ -3052,6 +3053,31 @@ export default function ChatView(props: ChatViewProps) {
+     if (activeThreadRef) useRightPanelStore.getState().setMaximized(activeThreadRef, false);
+     runShellCommandStable(command);
+   });
++  const navigatorLang = useNavigatorLang();
++  const sideChatParentFreshArmed = useFreshSessionArmed(
++    sideChatParentRef ? scopedThreadKey(sideChatParentRef) : "",
++  );
++  const sideChatParentProjection = useQuietThreadProjection(
++    activeThread?.lineage.sideChat === true && (serverProjection?.runs.length ?? 0) === 0
++      ? sideChatParentRef
++      : null,
++  )?.projection;
++  const sideChatParentHasPendingFreshQueued =
++    sideChatParentProjection?.runs.some(
++      (run) => run.status === "queued" && run.freshContext === true,
++    ) === true;
++  const emptySideChatFreshBlockReason =
++    activeThread?.lineage.sideChat === true &&
++    (serverProjection?.runs.length ?? 0) === 0 &&
++    (sideChatParentFreshArmed || sideChatParentHasPendingFreshQueued)
++      ? navigatorLang === "en"
++        ? "The main thread has a fresh topic pending. Send in the main thread first or cancel fresh topic so this side chat does not inherit old history."
++        : "主对话已开启「新话题」，此未发送侧边对话仍会继承旧上下文。请回到主对话直接发送，或先取消主对话的「新话题」。"
++      : null;
++  const hasPendingFreshQueuedRun =
++    serverProjection?.runs.some(
++      (run) => run.status === "queued" && run.freshContext === true,
++    ) === true;
+   // Main-thread surfaces show this reason; `/side` sent anyway gets it as a toast.
+   const sideChatDisabledReason =
+     activeThread?.lineage.sideChat === true
+@@ -3064,14 +3090,33 @@ export default function ChatView(props: ChatViewProps) {
+             ? gt("Update this environment's 小瞳 Work server to use side chats.")
+             : sideChatsOffered && !isServerThread
+               ? gt("Side chats start after the first message.")
+-              : sideChat.available &&
+-                  orchestrationV2WorktreePending(
+-                    activeThread?.worktreePath ?? null,
+-                    serverProjection?.runs ?? [],
+-                  )
+-                ? gt("Available once the thread's worktree is set up.")
+-                : null;
+-  const openSideChatStable = useStableCallback(() => void sideChat.open());
++              : freshSessionArmed
++                ? isLegacyFirstContinuation
++                  ? navigatorLang === "en"
++                    ? "Fresh topic is armed and side chats inherit imported history. Send directly in the main composer without /side, or cancel fresh topic first."
++                    : "已开启「新话题」，侧边对话会继承旧版记录。请直接在主输入框发送（去掉 /side），或先取消「新话题」。"
++                  : navigatorLang === "en"
++                    ? "Fresh topic is armed and side chats inherit prior context. Send directly in the main composer without /side, or cancel fresh topic first."
++                    : "已开启「新话题」，侧边对话会继承之前上下文。请直接在主输入框发送（去掉 /side），或先取消「新话题」。"
++                : hasPendingFreshQueuedRun
++                  ? navigatorLang === "en"
++                    ? "A fresh-topic message is queued on this thread. Wait for it to start before opening a side chat."
++                    : "主对话中已有待发送的「新话题」任务，请等它开始后再发起侧边对话。"
++                  : isLegacyFirstContinuation
++                    ? navigatorLang === "en"
++                      ? "Side chats are unavailable before the first reply on an imported chat. Continue or start a fresh topic in the main composer first."
++                      : "旧版导入记录首次续聊前暂不支持发起侧边对话，请先在主输入框继续或点「改开新话题」发送首条消息。"
++                    : sideChat.available &&
++                        orchestrationV2WorktreePending(
++                          activeThread?.worktreePath ?? null,
++                          serverProjection?.runs ?? [],
++                        )
++                      ? gt("Available once the thread's worktree is set up.")
++                      : null;
++  const openSideChatStable = useStableCallback(() => {
++    if (sideChatDisabledReason !== null) return;
++    void sideChat.open();
++  });
+   const sendSideChatStable = useStableCallback(sideChat.open);
+   const { onConfirmRevertStable, onForkFromRunStable, onRevertTimelineTurnStable } =
+     useTimelineRewind({
+@@ -3967,7 +4012,8 @@ export default function ChatView(props: ChatViewProps) {
+                                             ? gt("Messages loading")
+                                             : worktreeSetupBlocksSend
+                                               ? gt("Preparing worktree")
+-                                              : projectCloneSendBlockReason
++                                              : (projectCloneSendBlockReason ??
++                                                emptySideChatFreshBlockReason)
+                                 }
+                                 isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
+                                 bannerItems={
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 83399854..b27b3d27 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -1006,9 +1006,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const legacyFirstContinuationActive = Boolean(
+     props.isLegacyFirstContinuation && activeThreadId && !activePendingProgress,
+   );
+-  const legacyPolicy = useLegacyThreadContinuationPolicy(
++  const { policy: legacyPolicy, retry: retryLegacyPolicy } = useLegacyThreadContinuationPolicy(
+     activeThreadId,
+     legacyFirstContinuationActive && isPrimaryDesktop,
++    {
++      environmentId,
++      connectionOnline: environmentUnavailable === null,
++    },
+   );
+   const legacyBoundaryBlockReason = getLegacyBoundaryBlockReason({
+     enabled: legacyFirstContinuationActive,
+@@ -1021,9 +1025,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     selectedProviderEntry,
+     selectedModel,
+     providerCatalogKnown,
+-    channelsState: modelChannelsStore.state,
+-    channelsLoaded: modelChannelsStore.loaded,
+-    lastSyncError: modelChannelsStore.lastSyncError,
++    channelsState: isPrimaryDesktop ? modelChannelsStore.state : null,
++    channelsLoaded: isPrimaryDesktop ? modelChannelsStore.loaded : false,
++    lastSyncError: isPrimaryDesktop ? modelChannelsStore.lastSyncError : null,
+     companyBlocked: company.blocked,
+     isPrimaryDesktop,
+     lang: badgeLang,
+@@ -1047,6 +1051,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const [badge, setBadge] = useState<{ target: string; empty: boolean } | null>(null);
+   const [modelBlockedAttemptNotice, setModelBlockedAttemptNotice] = useState<{
+     readonly targetKey: string;
++    readonly readinessKind: typeof modelReadiness.kind;
+     readonly message: string;
+   } | null>(null);
+   const badgeEnterHeld = useRef(false);
+@@ -1054,12 +1059,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const rawProviderBlockReason = !modelReadiness.ready
+     ? modelReadiness.shortReason
+     : legacyBoundaryBlockReason;
++  const noticeStale =
++    modelBlockedAttemptNotice !== null &&
++    (badge !== null ||
++      modelReadiness.ready ||
++      modelBlockedAttemptNotice.targetKey !== composerDraftTargetKey ||
++      modelBlockedAttemptNotice.readinessKind !== modelReadiness.kind ||
++      rawProviderBlockReason === null);
++  if (noticeStale) setModelBlockedAttemptNotice(null);
+   const activeBlockedAttemptNotice =
+-    modelBlockedAttemptNotice &&
+-    modelBlockedAttemptNotice.targetKey === composerDraftTargetKey &&
+-    rawProviderBlockReason !== null
+-      ? modelBlockedAttemptNotice.message
+-      : null;
++    !noticeStale && modelBlockedAttemptNotice ? modelBlockedAttemptNotice.message : null;
+   const providerSendBlockReason = localOnlyCommand ? null : rawProviderBlockReason;
+   const sendDisabledReason =
+     externalSendDisabledReason ??
+@@ -2391,8 +2400,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+             : " 当前草稿与附件已保留，未发送。";
+         setModelBlockedAttemptNotice({
+           targetKey: composerDraftTargetKey,
++          readinessKind: modelReadiness.kind,
+           message: `${rawProviderBlockReason}${suffix}`,
+         });
++      } else if (
++        !activePendingProgress &&
++        externalSendDisabledReason &&
++        (composerSendState.hasSendableContent || promptRef.current.trim().length > 0)
++      ) {
++        toastManager.add({
++          type: "warning",
++          title: badgeLang === "en" ? "Message not sent" : "暂不可发送",
++          description: externalSendDisabledReason,
++        });
+       }
+       return false;
+     }
+@@ -2713,6 +2733,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+         : null,
+     );
+   const openBadge = () => {
++    setModelBlockedAttemptNotice(null);
+     setBadge({
+       target: composerDraftTargetKey,
+       empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
+@@ -3782,6 +3803,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+             });
+             if (routeKind === "server") void applyThreadModelPick(composerDraftTarget);
+           }}
++          onSynced={props.onRefreshProviderStatus}
+           onClose={() => setBadge(null)}
+         />
+       ) : null}
+@@ -3807,6 +3829,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           }
+           onOpenModelPicker={showModelPicker ? openModelPickerStable : undefined}
+           onRefreshProvider={props.onRefreshProviderStatus}
++          onRetryPolicy={retryLegacyPolicy}
+         />
+       ) : null}
+       {!activePendingProgress && multipleModelSelections === null ? (
+diff --git a/apps/web/src/components/chat/useComposerResume.ts b/apps/web/src/components/chat/useComposerResume.ts
+index 972e33d1..f20e35de 100644
+--- a/apps/web/src/components/chat/useComposerResume.ts
++++ b/apps/web/src/components/chat/useComposerResume.ts
+@@ -102,7 +102,7 @@ export function useComposerResume(input: ComposerResumeInput) {
+       return;
+     }
+     const threadId = activeThread.id;
+-    if (resumableRunId !== null && !composerRef.current?.getSendContext().providerAvailable) {
++    if (!composerRef.current?.getSendContext().providerAvailable) {
+       setThreadError(
+         threadId,
+         m(msg("Selected model is not ready. Configure or choose an available model before resuming.")),
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index 57c635da..c48a06a6 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -734,6 +734,19 @@ export function useComposerSend(input: ComposerSendInput) {
+       return true;
+     };
+     if (onSideChat && sendCtx && sideChatCommand && sideChatDisabledReason === null) {
++      if (readFreshSessionArm(routeThreadKey) !== undefined) {
++        toastManager.add(
++          stackedThreadToast({
++            type: "warning",
++            title: m(msg("Side chat not started")),
++            description:
++              navigatorLang === "en"
++                ? "Fresh topic is armed and side chats inherit prior context. Send directly in the main composer without /side, or cancel fresh topic first."
++                : "已开启「新话题」，侧边对话会继承之前上下文。请直接在主输入框发送（去掉 /side），或先取消「新话题」。",
++          }),
++        );
++        return;
++      }
+       const replyTo =
+         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
+       const prompt = withReplyReference(sideChatCommand.prompt, replyTo);
+diff --git a/apps/web/src/environments/primary/desktopAuth.ts b/apps/web/src/environments/primary/desktopAuth.ts
+index 325773d9..7dda8a7f 100644
+--- a/apps/web/src/environments/primary/desktopAuth.ts
++++ b/apps/web/src/environments/primary/desktopAuth.ts
+@@ -1,4 +1,5 @@
+ let desktopBearerTokenPromise: Promise<string> | null = null;
++let cachedDesktopBearerToken: string | null = null;
+ 
+ export function readDesktopPrimaryBearerToken(): Promise<string | null> {
+   if (typeof window === "undefined") {
+@@ -9,13 +10,31 @@ export function readDesktopPrimaryBearerToken(): Promise<string | null> {
+     return Promise.resolve(null);
+   }
+ 
+-  desktopBearerTokenPromise ??= bridge.getLocalEnvironmentBearerToken().catch((error) => {
+-    desktopBearerTokenPromise = null;
+-    throw error;
+-  });
++  desktopBearerTokenPromise ??= bridge
++    .getLocalEnvironmentBearerToken()
++    .then((token) => {
++      cachedDesktopBearerToken = token;
++      return token;
++    })
++    .catch((error) => {
++      desktopBearerTokenPromise = null;
++      cachedDesktopBearerToken = null;
++      throw error;
++    });
+   return desktopBearerTokenPromise;
+ }
+ 
++export function refreshDesktopPrimaryBearerToken(
++  staleToken?: string | null,
++): Promise<string | null> {
++  if (staleToken === undefined || cachedDesktopBearerToken === staleToken) {
++    desktopBearerTokenPromise = null;
++    cachedDesktopBearerToken = null;
++  }
++  return readDesktopPrimaryBearerToken();
++}
++
+ export function __resetDesktopPrimaryAuthForTests(): void {
+   desktopBearerTokenPromise = null;
++  cachedDesktopBearerToken = null;
+ }
+diff --git a/packages/provider-core/src/server/ProviderAdapter.ts b/packages/provider-core/src/server/ProviderAdapter.ts
+index 62fe110d..4b1089b4 100644
+--- a/packages/provider-core/src/server/ProviderAdapter.ts
++++ b/packages/provider-core/src/server/ProviderAdapter.ts
+@@ -824,6 +824,9 @@ export class ProviderAdapterV2 extends Context.Service<
+     readonly planSelectionTransition: (
+       input: ProviderSelectionTransitionInput,
+     ) => Effect.Effect<ProviderSelectionTransitionPlan, ProviderAdapterV2Error>;
++    readonly validateModelSelection?: (
++      modelSelection: ModelSelection,
++    ) => Effect.Effect<string | null>;
+     readonly openSession: (
+       input: ProviderAdapterV2OpenSessionInput,
+     ) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderAdapterV2Error, Scope.Scope>;
+diff --git a/packages/provider-pi/src/server/adapter.test.ts b/packages/provider-pi/src/server/adapter.test.ts
+index 6749d2d8..6cd99c37 100644
+--- a/packages/provider-pi/src/server/adapter.test.ts
++++ b/packages/provider-pi/src/server/adapter.test.ts
+@@ -7355,8 +7355,23 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+         fake.failNextAvailableModels();
+         yield* completeTurn(4, "chan-a/model-a");
+ 
+-        // Turn 5 retries reload again, BOTH succeed, and stale explicit `chan-a/model-a` reconciles to `chan-b/model-b`!
+-        yield* completeTurn(5, "chan-a/model-a");
++        const stalePersonal = yield* startTurn(
++          runtime,
++          providerThread,
++          "do not leak to chan-b",
++          [],
++          "turn-5",
++          modelSelection("chan-a/model-a"),
++          5,
++        ).pipe(Effect.result);
++        assert.isTrue(
++          stalePersonal._tag === "Failure" &&
++            isProviderProtocolError(stalePersonal.failure.cause) &&
++            stalePersonal.failure.cause.message.includes("chan-a/model-a"),
++        );
++        assert.equal(fake.promptModels.length, 4);
++
++        yield* completeTurn(6, "xtwork/standard");
+         assert.equal(fake.promptModels[fake.promptModels.length - 1], "chan-b/model-b");
+ 
+         const reloadCalls = fake
+@@ -7374,12 +7389,11 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+           [],
+           "turn-expired",
+           modelSelection("xiaotong-work-team/expired"),
+-          6,
++          7,
+         ).pipe(Effect.result);
+         assert.isTrue(expired._tag === "Failure" && isProviderProtocolError(expired.failure.cause));
+         assert.equal(fake.promptModels.length, 5);
+ 
+-        // 3. Removing all channels (empty models.json & empty discovered models) fails cleanly!
+         yield* fileSystem.writeFileString(modelsPath, JSON.stringify({ providers: {} }));
+         yield* fileSystem.writeFileString(settingsPath, JSON.stringify({ transport: "sse" }));
+         fake.queueModels([]);
+@@ -7390,7 +7404,7 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+           [],
+           "turn-zero",
+           modelSelection("chan-b/model-b"),
+-          7,
++          8,
+         ).pipe(Effect.result);
+         assert.isTrue(
+           zeroResult._tag === "Failure" &&
+diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
+index a08c86c5..940ac32c 100644
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -537,6 +537,107 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+       ...(payload === undefined ? {} : { payload }),
+     });
+ 
++  const agentDir =
++    typeof options.environment.PI_CODING_AGENT_DIR === "string" &&
++    options.environment.PI_CODING_AGENT_DIR.length > 0
++      ? options.environment.PI_CODING_AGENT_DIR
++      : null;
++  const modelsJsonPath = agentDir !== null ? path.join(agentDir, "models.json") : null;
++  const settingsJsonPath = agentDir !== null ? path.join(agentDir, "settings.json") : null;
++  const skillsRevisionPath =
++    agentDir !== null ? path.join(agentDir, "active-skills-revision.json") : null;
++  const readModelsJsonSnapshot = () =>
++    modelsJsonPath === null
++      ? Effect.succeed(null)
++      : fileSystem.readFileString(modelsJsonPath).pipe(Effect.orElseSucceed(() => null));
++  const decodeUnknownJsonOption = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
++  const readPreferredDefaultModel = Effect.fnUntraced(function* () {
++    if (settingsJsonPath === null) return null;
++    const raw = yield* fileSystem
++      .readFileString(settingsJsonPath)
++      .pipe(Effect.orElseSucceed(() => null));
++    if (raw === null) return null;
++    const parsedOption = decodeUnknownJsonOption(raw);
++    if (Option.isNone(parsedOption)) return null;
++    const parsed = parsedOption.value;
++    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
++    const provider = recordString(parsed, "defaultProvider");
++    const modelId = recordString(parsed, "defaultModel");
++    if (provider === undefined || modelId === undefined) return null;
++    return { provider, modelId };
++  });
++
++  const readConfiguredPiModels = Effect.fnUntraced(function* () {
++    const raw = yield* readModelsJsonSnapshot();
++    if (raw === null) return null;
++    const parsedOption = decodeUnknownJsonOption(raw);
++    if (Option.isNone(parsedOption)) return null;
++    const parsed = parsedOption.value;
++    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
++    const providers = recordField(parsed, "providers");
++    if (typeof providers !== "object" || providers === null || Array.isArray(providers)) return null;
++    const listed: Array<{ readonly provider: string; readonly id: string }> = [];
++    for (const [provider, value] of Object.entries(providers as Record<string, unknown>)) {
++      const models = recordField(value, "models");
++      if (!Array.isArray(models)) continue;
++      for (const entry of models) {
++        const id = recordString(entry, "id");
++        if (id !== undefined) {
++          listed.push({ provider, id });
++        }
++      }
++    }
++    return listed;
++  });
++
++  const validateModelSelection = Effect.fn("PiAdapter.validateModelSelection")(function* (
++    modelSelection: ModelSelection,
++  ) {
++    const listed = yield* readConfiguredPiModels();
++    if (listed === null) return null;
++    const slug = modelSelection.model.trim();
++    if (
++      options.settings.customModels.some(
++        (entry) => (typeof entry === "string" ? entry : entry.slug) === slug,
++      )
++    ) {
++      return null;
++    }
++    if (slug === PI_INHERIT_MODEL_SLUG) {
++      if (listed.length === 0) {
++        return "No enabled models are available in 小瞳. Configure a model channel in Settings.";
++      }
++      return null;
++    }
++    if (findReportedPiModel(slug, listed) !== undefined) {
++      return null;
++    }
++    if (listed.length === 0) {
++      return "No enabled models are available in 小瞳. Configure a model channel in Settings.";
++    }
++    if (slug === "xtwork/standard") {
++      const preferred = yield* readPreferredDefaultModel();
++      const preferredEntry =
++        preferred !== null &&
++        findReportedPiModel(`${preferred.provider}/${preferred.modelId}`, listed) !== undefined
++          ? preferred
++          : listed[0]
++            ? { provider: listed[0].provider, modelId: listed[0].id }
++            : null;
++      if (preferredEntry === null) {
++        return "No enabled models are available in 小瞳. Configure a model channel in Settings.";
++      }
++      if (preferredEntry.provider === COMPANY_PROVIDER) {
++        return CHOOSE_MODEL;
++      }
++      return null;
++    }
++    if (slug.startsWith(COMPANY_PROVIDER + "/")) {
++      return CHOOSE_MODEL;
++    }
++    return `Selected model '${slug}' is no longer available. Choose an available model before sending.`;
++  });
++
+   return ProviderAdapter.ProviderAdapterV2.of({
+     instanceId: options.instanceId,
+     driver: PI_PROVIDER,
+@@ -546,6 +647,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+     planSelectionTransition: Effect.fn("PiAdapter.planSelectionTransition")(function () {
+       return Effect.succeed(turnScopedSelectionTransition());
+     }),
++    validateModelSelection,
+     openSession: Effect.fn("PiAdapterV2.openSession")(function* (
+       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
+     ) {
+@@ -810,22 +912,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+       let contextWindow: number | null = null;
+       const modelContextWindows = new Map<string, number>();
+       let discoveredModels: ReadonlyArray<unknown> | null = null;
+-      const agentDir =
+-        typeof options.environment.PI_CODING_AGENT_DIR === "string" &&
+-        options.environment.PI_CODING_AGENT_DIR.length > 0
+-          ? options.environment.PI_CODING_AGENT_DIR
+-          : null;
+-      const modelsJsonPath = agentDir !== null ? path.join(agentDir, "models.json") : null;
+-      const settingsJsonPath = agentDir !== null ? path.join(agentDir, "settings.json") : null;
+-      const skillsRevisionPath =
+-        agentDir !== null ? path.join(agentDir, "active-skills-revision.json") : null;
+-      const readModelsJsonSnapshot = () =>
+-        modelsJsonPath === null
+-          ? Effect.succeed(null)
+-          : fileSystem.readFileString(modelsJsonPath).pipe(Effect.orElseSucceed(() => null));
+-      const decodeUnknownJsonOption = Schema.decodeUnknownOption(
+-        Schema.fromJsonString(Schema.Unknown),
+-      );
+       const readSkillsRevisionSnapshot = () =>
+         skillsRevisionPath === null
+           ? Effect.succeed(null)
+@@ -842,21 +928,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+               }),
+               Effect.orElseSucceed(() => null),
+             );
+-      const readPreferredDefaultModel = Effect.fnUntraced(function* () {
+-        if (settingsJsonPath === null) return null;
+-        const raw = yield* fileSystem
+-          .readFileString(settingsJsonPath)
+-          .pipe(Effect.orElseSucceed(() => null));
+-        if (raw === null) return null;
+-        const parsedOption = decodeUnknownJsonOption(raw);
+-        if (Option.isNone(parsedOption)) return null;
+-        const parsed = parsedOption.value;
+-        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+-        const provider = recordString(parsed, "defaultProvider");
+-        const modelId = recordString(parsed, "defaultModel");
+-        if (provider === undefined || modelId === undefined) return null;
+-        return { provider, modelId };
+-      });
+       let appliedModelsJsonSnapshot: string | null = yield* readModelsJsonSnapshot();
+       let appliedSkillsRevision: string | null = yield* readSkillsRevisionSnapshot();
+       let nextPromptId = 0;
+@@ -3597,25 +3668,36 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+           }
+           let effectiveModelSlug = modelSelection.model;
+           let parsed = resolvePiModelSlug(effectiveModelSlug, discoveredModels);
+-          // Reconcile stale explicit selections (including saved legacy `xtwork/standard` or
+-          // deleted/disabled channel models) against the gateway's preferred default in
+-          // settings.json, or return a clean unavailable error when zero channels exist.
+           if (
+             latestModelsJsonSnapshot !== null &&
+             Array.isArray(discoveredModels) &&
+             findReportedPiModel(effectiveModelSlug, discoveredModels) === undefined
+           ) {
+-            const fallback = yield* resolveFallbackPiModel();
+-            if (fallback === null) {
++            if (effectiveModelSlug === "xtwork/standard") {
++              const fallback = yield* resolveFallbackPiModel();
++              if (fallback === null) {
++                return yield* protocolError(
++                  "No enabled models are available in 小瞳. Configure a model channel in Settings.",
++                );
++              }
++              if (fallback.provider === COMPANY_PROVIDER) {
++                return yield* protocolError(CHOOSE_MODEL);
++              }
++              parsed = fallback;
++              effectiveModelSlug = `${fallback.provider}/${fallback.modelId}`;
++            } else {
++              if (discoveredModels.length === 0) {
++                return yield* protocolError(
++                  "No enabled models are available in 小瞳. Configure a model channel in Settings.",
++                );
++              }
++              if (effectiveModelSlug.startsWith(COMPANY_PROVIDER + "/")) {
++                return yield* protocolError(CHOOSE_MODEL);
++              }
+               return yield* protocolError(
+-                "No enabled models are available in 小瞳. Configure a model channel in Settings.",
++                `Selected model '${effectiveModelSlug}' is no longer available. Choose an available model before sending.`,
+               );
+             }
+-            if (fallback.provider === COMPANY_PROVIDER || effectiveModelSlug.startsWith(COMPANY_PROVIDER + "/")) {
+-              return yield* protocolError(CHOOSE_MODEL);
+-            }
+-            parsed = fallback;
+-            effectiveModelSlug = `${fallback.provider}/${fallback.modelId}`;
+           }
+           if (parsed === null) {
+             return yield* protocolError(

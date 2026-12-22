@@ -230,16 +230,82 @@ describe("evaluateModelReadiness", () => {
         makeModel("xtwork/standard", "标准", "xtwork"),
       ],
     });
+    const realDevFallbackChannels = makeChannelsState({
+      defaultModelSlug: "xtwork/standard",
+      enabledModelCount: 0,
+      zeroChannelState: false,
+      channels: [],
+      companyAuth: { phase: "signed-out", revision: 1 },
+    });
     const devResult = evaluateModelReadiness({
       selectedProviderEntry: devFallbackEntry,
       selectedModel: "xtwork/standard",
       providerCatalogKnown: true,
-      channelsState: makeChannelsState({ defaultModelSlug: "xtwork/standard", enabledModelCount: 0, zeroChannelState: true }),
+      channelsState: realDevFallbackChannels,
       channelsLoaded: true,
       isPrimaryDesktop: true,
     });
     expect(devResult.ready).toBe(true);
     expect(devResult.activeSourceLabel).toBe("小瞳 · 标准");
+
+    const devDefaultResult = evaluateModelReadiness({
+      selectedProviderEntry: devFallbackEntry,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: realDevFallbackChannels,
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+    });
+    expect(devDefaultResult.ready).toBe(true);
+    expect(devDefaultResult.activeSourceLabel).toBe("小瞳 · 标准");
+
+    const supersededByPersonalChannels = makeChannelsState({
+      defaultModelSlug: "personal-b/deepseek-r1",
+      enabledModelCount: 1,
+      zeroChannelState: false,
+      channels: [
+        {
+          id: "personal-b",
+          name: "个人 DeepSeek",
+          provider: "deepseek",
+          baseUrl: "https://api.deepseek.com/v1",
+          enabled: true,
+          hasCredentials: true,
+          isTeamChannel: false,
+          mixEnabled: false,
+          immutableFields: [],
+          createdAt: 1,
+          updatedAt: 1,
+          models: [{ id: "deepseek-r1", name: "DeepSeek R1", enabled: true }],
+        },
+      ],
+    });
+    const staleStandardBlocked = evaluateModelReadiness({
+      selectedProviderEntry: devFallbackEntry,
+      selectedModel: "xtwork/standard",
+      providerCatalogKnown: true,
+      channelsState: supersededByPersonalChannels,
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+    });
+    expect(staleStandardBlocked.ready).toBe(false);
+    expect(staleStandardBlocked.kind).toBe("selected-model-unavailable");
+
+    const staleStandardWithoutFallbackDefault = evaluateModelReadiness({
+      selectedProviderEntry: devFallbackEntry,
+      selectedModel: "xtwork/standard",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState({
+        defaultModelSlug: null,
+        enabledModelCount: 0,
+        zeroChannelState: true,
+        channels: [],
+      }),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+    });
+    expect(staleStandardWithoutFallbackDefault.ready).toBe(false);
+    expect(staleStandardWithoutFallbackDefault.kind).toBe("no-channel");
 
     const externalReady = makeProviderEntry({
       instanceId: "codex",
@@ -400,5 +466,50 @@ describe("evaluateModelReadiness", () => {
         policy: { status: "loaded", scope: "partial" },
       }),
     ).toBeNull();
+  });
+
+  it("ignores cached local desktop channels when evaluating a remote environment Pi session", () => {
+    const remoteReadyEntry = makeProviderEntry({
+      status: "ready",
+      models: [
+        makeModel("default", "小瞳 默认"),
+        makeModel("remote-chan/deepseek-r1", "DeepSeek R1", "remote-chan"),
+      ],
+    });
+    const localEmptyChannels = makeChannelsState({
+      enabledModelCount: 0,
+      zeroChannelState: true,
+      companyAuth: { phase: "signed-out", revision: 1 },
+    });
+
+    const remoteReady = evaluateModelReadiness({
+      selectedProviderEntry: remoteReadyEntry,
+      selectedModel: "remote-chan/deepseek-r1",
+      providerCatalogKnown: true,
+      channelsState: localEmptyChannels,
+      channelsLoaded: true,
+      isPrimaryDesktop: false,
+      lang: "zh",
+    });
+    expect(remoteReady.ready).toBe(true);
+    expect(remoteReady.kind).toBe("ready");
+
+    const remoteEmptyEntry = makeProviderEntry({
+      status: "warning",
+      authStatus: "unauthenticated",
+      models: [makeModel("default", "小瞳 默认")],
+    });
+    const remoteBlocked = evaluateModelReadiness({
+      selectedProviderEntry: remoteEmptyEntry,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: localEmptyChannels,
+      channelsLoaded: true,
+      isPrimaryDesktop: false,
+      lang: "zh",
+    });
+    expect(remoteBlocked.ready).toBe(false);
+    expect(remoteBlocked.kind).toBe("no-channel");
+    expect(remoteBlocked.action).toBe("provider-setup");
   });
 });

@@ -177,5 +177,5 @@ export function useModelChannelsState(
     void refreshModelChannelsState();
   }, [enabled, refreshTrigger]);
 
-  return current;
+  return enabled ? current : INITIAL_SNAPSHOT;
 }

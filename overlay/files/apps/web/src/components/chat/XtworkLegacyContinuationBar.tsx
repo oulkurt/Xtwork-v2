@@ -2,10 +2,11 @@ import {
   AlertCircleIcon,
   CheckCircle2Icon,
   Loader2Icon,
+  RefreshCwIcon,
   ShieldCheckIcon,
   ZapIcon,
 } from "lucide-react";
-import { memo, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { useNavigatorLang } from "../leader/leaderTypes";
 import {
   fetchLegacyThreadContinuationPolicy,
@@ -21,41 +22,103 @@ export type LegacyContinuationPolicySnapshot =
   | { readonly status: "loaded"; readonly scope: LegacyThreadContinuationScope }
   | { readonly status: "error" };
 
+export interface UseLegacyThreadContinuationPolicyOptions {
+  readonly environmentId?: string | null | undefined;
+  readonly connectionOnline?: boolean | undefined;
+}
+
+export interface LegacyThreadContinuationPolicyState {
+  readonly policy: LegacyContinuationPolicySnapshot | null;
+  readonly retry: () => void;
+}
+
 export function useLegacyThreadContinuationPolicy(
   threadId: string | null,
   enabled: boolean,
-): LegacyContinuationPolicySnapshot | null {
+  options?: UseLegacyThreadContinuationPolicyOptions,
+): LegacyThreadContinuationPolicyState {
+  const environmentKey = options?.environmentId ?? "primary";
+  const connectionOnline = options?.connectionOnline ?? true;
+  const targetKey = enabled && threadId ? `${environmentKey}:${threadId}` : null;
+
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [connectionState, setConnectionState] = useState<{
+    readonly online: boolean;
+    readonly epoch: number;
+  }>({ online: connectionOnline, epoch: 0 });
+  if (connectionState.online !== connectionOnline) {
+    setConnectionState({
+      online: connectionOnline,
+      epoch: connectionOnline ? connectionState.epoch + 1 : connectionState.epoch,
+    });
+  }
+
+  const refreshToken = `${connectionState.epoch}:${retryNonce}`;
+  const [requestState, setRequestState] = useState<{
+    readonly targetKey: string | null;
+    readonly refreshToken: string;
+    readonly requestId: number;
+  }>(() => ({
+    targetKey,
+    refreshToken,
+    requestId: targetKey ? 1 : 0,
+  }));
+  if (requestState.targetKey !== targetKey || requestState.refreshToken !== refreshToken) {
+    setRequestState({
+      targetKey,
+      refreshToken,
+      requestId: requestState.requestId + 1,
+    });
+  }
+
   const [settled, setSettled] = useState<{
-    readonly threadId: string;
+    readonly requestId: number;
+    readonly targetKey: string;
     readonly snapshot: Exclude<LegacyContinuationPolicySnapshot, { readonly status: "loading" }>;
   } | null>(null);
 
+  const activeRequestId = requestState.requestId;
+
   useEffect(() => {
-    if (!enabled || !threadId) return;
+    if (!enabled || !threadId || !targetKey || !connectionOnline) return;
     const controller = new AbortController();
-    const targetThreadId = threadId;
-    void fetchLegacyThreadContinuationPolicy(targetThreadId, controller.signal).then(
+    const requestIdForFetch = activeRequestId;
+    const keyForFetch = targetKey;
+    void fetchLegacyThreadContinuationPolicy(threadId, controller.signal).then(
       (result) => {
         if (controller.signal.aborted) return;
         setSettled({
-          threadId: targetThreadId,
+          requestId: requestIdForFetch,
+          targetKey: keyForFetch,
           snapshot: { status: "loaded", scope: result.scope },
         });
       },
       () => {
         if (controller.signal.aborted) return;
         setSettled({
-          threadId: targetThreadId,
+          requestId: requestIdForFetch,
+          targetKey: keyForFetch,
           snapshot: { status: "error" },
         });
       },
     );
     return () => controller.abort();
-  }, [enabled, threadId]);
+  }, [activeRequestId, connectionOnline, enabled, targetKey, threadId]);
 
-  if (!enabled || !threadId) return null;
-  if (settled && settled.threadId === threadId) return settled.snapshot;
-  return { status: "loading" };
+  const retry = useCallback(() => {
+    setRetryNonce((value) => value + 1);
+  }, []);
+
+  if (!enabled || !threadId || !targetKey) {
+    return { policy: null, retry };
+  }
+  if (!connectionOnline) {
+    return { policy: { status: "error" }, retry };
+  }
+  if (settled && settled.requestId === activeRequestId && settled.targetKey === targetKey) {
+    return { policy: settled.snapshot, retry };
+  }
+  return { policy: { status: "loading" }, retry };
 }
 
 export function getLegacyBoundaryBlockReason(input: {
@@ -99,6 +162,7 @@ export interface XtworkLegacyContinuationBarProps {
   readonly onOpenProviderSetup?: (() => void) | undefined;
   readonly onOpenModelPicker?: (() => void) | undefined;
   readonly onRefreshProvider?: (() => void) | undefined;
+  readonly onRetryPolicy?: (() => void) | undefined;
 }
 
 export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuationBar({
@@ -115,6 +179,7 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
   onOpenProviderSetup,
   onOpenModelPicker,
   onRefreshProvider,
+  onRetryPolicy,
 }: XtworkLegacyContinuationBarProps) {
   const isEn = useNavigatorLang() === "en";
   const [detailExpanded, setDetailExpanded] = useState(false);
@@ -151,14 +216,16 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
         role="status"
         data-testid="xtwork-legacy-continuation-bar"
         data-legacy-state="fresh-topic"
-        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/8 px-3 py-2 text-xs text-foreground"
+        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col items-stretch gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/8 px-3 py-2 text-xs text-foreground sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
           <CheckCircle2Icon
-            className="size-3.5 shrink-0 text-emerald-700 dark:text-emerald-300"
+            className="mt-0.5 size-3.5 shrink-0 text-emerald-700 dark:text-emerald-300 sm:mt-0"
             aria-hidden="true"
           />
-          <span className="xtwork-cjk-prose min-w-0 break-words">{freshText}</span>
+          <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
+            {freshText}
+          </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {!readiness.ready ? readinessActions : null}
@@ -182,24 +249,29 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
         role="status"
         data-testid="xtwork-legacy-continuation-bar"
         data-legacy-state="loading"
-        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/45 px-3 py-2 text-xs text-muted-foreground"
+        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col items-stretch gap-2 rounded-xl border border-border/80 bg-muted/45 px-3 py-2 text-xs text-muted-foreground sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <Loader2Icon className="size-3.5 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
-          <span className="xtwork-cjk-prose min-w-0 break-words">
+        <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
+          <Loader2Icon
+            className="mt-0.5 size-3.5 shrink-0 motion-safe:animate-spin sm:mt-0"
+            aria-hidden="true"
+          />
+          <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
             {isEn ? "Checking imported history range…" : "正在确认这条旧记录可带入的历史范围…"}
           </span>
         </div>
         {freshSessionAvailable ? (
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            data-testid="legacy-start-fresh-topic-btn"
-            onClick={onStartFreshTopic}
-          >
-            {isEn ? "Start fresh topic" : "改开新话题"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="legacy-start-fresh-topic-btn"
+              onClick={onStartFreshTopic}
+            >
+              {isEn ? "Start fresh topic" : "改开新话题"}
+            </Button>
+          </div>
         ) : null}
       </div>
     );
@@ -209,15 +281,18 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
     policy.status === "loaded" ? policy.scope : "unavailable";
 
   if (!readiness.ready) {
-    const leadText =
-      readiness.kind === "signed-in-no-model"
+    const leadText = syncingCompany
+      ? isEn
+        ? "Syncing company models… Viewing locally only — nothing is sent."
+        : "正在同步公司模型… 当前仅本地回看，不会发给模型。"
+      : readiness.kind === "signed-in-no-model"
         ? isEn
-          ? "Signed in to WeCom with no enabled models; viewing locally only — nothing is sent."
-          : "已登录企业微信，但暂无可用模型；当前仅本地回看，不会发给模型。"
+          ? "Verified with WeCom, but no models are enabled; viewing locally only."
+          : "已验证企业微信，但暂无可用模型；当前仅本地回看，不会发给模型。"
         : readiness.kind === "company-sync-failed"
           ? isEn
-            ? "Company model sync failed; viewing locally only — nothing is sent."
-            : "公司模型同步失败；当前仅本地回看，不会发给模型。"
+            ? "Verified with WeCom, model sync failed; viewing locally only."
+            : "已验证企业微信，模型同步失败；当前仅本地回看，不会发给模型。"
           : readiness.kind === "selected-model-unavailable"
             ? isEn
               ? "Previous model unavailable; viewing locally only — choose a model before continuing."
@@ -237,8 +312,8 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
             : "这条旧记录无法确认上下文范围，续聊时不会把上方旧记录发给模型，只会发送你新写的内容。"
           : scope === "unavailable"
             ? isEn
-              ? "Could not confirm the history range for this imported chat. Continue reading locally, or click 'Start fresh topic' before sending."
-              : "暂未确认这条旧记录的历史范围，目前无法带旧历史续聊；你可以继续本地回看，或先点「改开新话题」。"
+              ? "Could not confirm the history range for this imported chat. Continue reading locally, retry, or click 'Start fresh topic' before sending."
+              : "暂未确认这条旧记录的历史范围，目前无法带旧历史续聊；你可以重试确认、继续本地回看，或先点「改开新话题」。"
             : isEn
               ? "After connecting a model, continuing may send this imported history to the selected channel. Click 'Start fresh topic' to send only new messages."
               : "连接模型后，直接续聊可能会带上这段对话中的旧版历史给所选渠道；不想带旧记录可先点「改开新话题」。";
@@ -251,16 +326,30 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
         data-legacy-scope={scope}
         className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col rounded-xl border border-amber-500/35 bg-amber-500/8 text-xs text-foreground"
       >
-        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-3 py-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex flex-col items-stretch gap-2 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
             <ShieldCheckIcon
-              className="size-3.5 shrink-0 text-amber-700 dark:text-amber-300"
+              className="mt-0.5 size-3.5 shrink-0 text-amber-700 dark:text-amber-300 sm:mt-0"
               aria-hidden="true"
             />
-            <span className="xtwork-cjk-prose min-w-0 break-words font-medium">{leadText}</span>
+            <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug font-medium">
+              {leadText}
+            </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             {readinessActions}
+            {scope === "unavailable" && onRetryPolicy ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="legacy-retry-policy-btn"
+                onClick={onRetryPolicy}
+              >
+                <RefreshCwIcon className="size-3" aria-hidden="true" />
+                <span>{isEn ? "Retry" : "重试"}</span>
+              </Button>
+            ) : null}
             {freshSessionAvailable && scope !== "none_boundary_unclear" ? (
               <Button
                 type="button"
@@ -287,7 +376,7 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
         {detailExpanded ? (
           <div
             data-testid="legacy-detail-panel"
-            className="border-t border-amber-500/20 px-3 py-2 leading-relaxed text-muted-foreground"
+            className="xtwork-cjk-prose break-words border-t border-amber-500/20 px-3 py-2 leading-relaxed text-muted-foreground"
           >
             {detailText}
           </div>
@@ -303,30 +392,44 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
         data-testid="xtwork-legacy-continuation-bar"
         data-legacy-state="boundary-unavailable"
         data-legacy-scope="unavailable"
-        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3 py-2 text-xs text-foreground"
+        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col items-stretch gap-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3 py-2 text-xs text-foreground sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
           <AlertCircleIcon
-            className="size-3.5 shrink-0 text-amber-700 dark:text-amber-300"
+            className="mt-0.5 size-3.5 shrink-0 text-amber-700 dark:text-amber-300 sm:mt-0"
             aria-hidden="true"
           />
-          <span className="xtwork-cjk-prose min-w-0 break-words">
+          <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
             {isEn
-              ? `Could not confirm the history range for this imported chat. Click 'Start fresh topic' first to message "${channelLabel}" without the history above.`
-              : `暂未确认这条旧记录的历史范围，为避免带入旧内容，请先点「改开新话题」，再向「${channelLabel}」发送新消息。`}
+              ? `Could not confirm the history range for this imported chat. Retry or click 'Start fresh topic' first to message "${channelLabel}" without the history above.`
+              : `暂未确认这条旧记录的历史范围，为避免带入旧内容，请重试确认或先点「改开新话题」，再向「${channelLabel}」发送新消息。`}
           </span>
         </div>
-        {freshSessionAvailable ? (
-          <Button
-            type="button"
-            size="xs"
-            variant="default"
-            data-testid="legacy-start-fresh-topic-btn"
-            onClick={onStartFreshTopic}
-          >
-            {isEn ? "Start fresh topic" : "改开新话题"}
-          </Button>
-        ) : null}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onRetryPolicy ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="legacy-retry-policy-btn"
+              onClick={onRetryPolicy}
+            >
+              <RefreshCwIcon className="size-3" aria-hidden="true" />
+              <span>{isEn ? "Retry" : "重试"}</span>
+            </Button>
+          ) : null}
+          {freshSessionAvailable ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="default"
+              data-testid="legacy-start-fresh-topic-btn"
+              onClick={onStartFreshTopic}
+            >
+              {isEn ? "Start fresh topic" : "改开新话题"}
+            </Button>
+          ) : null}
+        </div>
       </div>
     );
   }
@@ -350,25 +453,29 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
       data-testid="xtwork-legacy-continuation-bar"
       data-legacy-state="ready-disclosure"
       data-legacy-scope={scope}
-      className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/30 bg-blue-500/8 px-3 py-2 text-xs text-foreground"
+      className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col items-stretch gap-2 rounded-xl border border-blue-500/30 bg-blue-500/8 px-3 py-2 text-xs text-foreground sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
     >
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
         <ZapIcon
-          className="size-3.5 shrink-0 text-blue-700 dark:text-blue-300"
+          className="mt-0.5 size-3.5 shrink-0 text-blue-700 dark:text-blue-300 sm:mt-0"
           aria-hidden="true"
         />
-        <span className="xtwork-cjk-prose min-w-0 break-words">{readyText}</span>
+        <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
+          {readyText}
+        </span>
       </div>
       {freshSessionAvailable && scope !== "none_boundary_unclear" ? (
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          data-testid="legacy-start-fresh-topic-btn"
-          onClick={onStartFreshTopic}
-        >
-          {isEn ? "Start fresh topic" : "改开新话题"}
-        </Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="legacy-start-fresh-topic-btn"
+            onClick={onStartFreshTopic}
+          >
+            {isEn ? "Start fresh topic" : "改开新话题"}
+          </Button>
+        </div>
       ) : null}
     </div>
   );

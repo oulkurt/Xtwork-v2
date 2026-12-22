@@ -25,11 +25,14 @@
    - 不把非空 `defaultModelSlug` / `defaultModelSelection` 误判为已就绪；必须核对真实可用模型目录与渠道启用状态。
    - 当某对话原选个人模型被删除或停用，而其他个人或公司渠道仍可用时，前端主动标记为 `selected-model-unavailable` 并阻止发送，防止后端静默回落将当前对话历史误发给其他渠道。
    - 不误拦已就绪的公司渠道、个人渠道、开发回退 `xtwork/standard` 及外部编码代理；允许本地指令（`/feedback`、`/fd`、`/clear`、总主管对话内的 `记住：`）。
-2. **全入口发送拦截（`overlay/patches/076-xtwork-onboarding-and-send-guard.patch`）**
-   - 统一覆盖主对话与侧边对话的 `ChatComposer`（含 Enter 快捷键与发送按钮）、`useComposerSend`（含引用回复、`@领航员` 分派、`/side` 侧聊与常规发送）、`useComposerResume`（续跑）、`chatViewSend`（多模型并发）、`useThreadLifecycle`（独立指令）与 `ChatView.sendAppMessage`。
-   - 被拦截时完整保留文字、附件与各对话草稿，提供直达企业微信工牌、模型渠道或重试同步入口；登录、同步或切换模型都不会自动发送。
+2. **全入口发送拦截（`overlay/patches/076-xtwork-onboarding-and-send-guard.patch` + `overlay/patches/079-xtwork-send-guard-hardening.patch`）**
+   - 统一覆盖主对话与侧边对话的 `ChatComposer`（含 Enter 快捷键与发送按钮）、`useComposerSend`（含引用回复、`@领航员` 分派、`/side` 侧聊与常规发送）、`useComposerResume`（含挂起队列恢复与续跑）、`chatViewSend`（多模型并发）、`useThreadLifecycle`（独立指令）与 `ChatView.sendAppMessage`。
+   - 被拦截时完整保留文字、附件与各对话草稿，同一状态仅在一处报告（打开工牌或状态切换/模型就绪时自动清理旧的发送拦截通知，等待同步时不展示旧错误）；窄视口（320px/390px）下提示条文案独占整行，动作按钮自动换行至次行。
+   - **侧聊 `/side` 与新话题边界保护**：旧版导入对话首次续聊前、主对话已开启「新话题」（`freshSessionArmed`）或存在排队中的 `freshContext` 任务时，禁止发起新侧聊（含 `/side` 命令、空侧聊与侧栏按钮）并禁止在预先打开的空侧聊中发送，明确指引在主输入框直接发送或取消新话题；服务端同步在 `thread.fork` 与侧聊首轮发送校验父对话未排队的 `freshContext` 任务。
+   - **排队与 Pi 底层跨渠道防回落**：显式选择的个人模型失效且存在其他个人渠道时，`provider-pi` 不再静默回落至其他渠道（同时保留 `default` 初始默认与 `xtwork/standard` 合法回退）；`Orchestrator` 在自动出队及 `queue.resume` / `queued-run.start` 前校验模型，失效时将排队任务保持为 `queueHeld: true` 不消耗不失败；用户在对话重选有效模型时将挂起失效任务重绑到新模型且仍保持挂起（不自动发送），由用户手动恢复后执行。
+   - **远端会话渠道隔离**：`useModelChannelsState(false)` 与 `evaluateModelReadiness` 在非主桌面环境下不读取本机渠道缓存，按远端自身模型目录判定。
 3. **旧版记录首次续聊告知（`XtworkLegacyContinuationBar.tsx`）**
-   - 按 `threadId` 同步派生策略状态（`useLegacyThreadContinuationPolicy` + `getLegacyBoundaryBlockReason`），从旧记录 A 切换至旧记录 B 的首帧即同步拦截发送，且丢弃 A 的迟到响应，避免按 A 的范围误发 B 的历史。
+   - 按 `(environmentId, threadId, reconnectEpoch, retryNonce)` 递增请求轮次同步派生策略状态（`useLegacyThreadContinuationPolicy` + `getLegacyBoundaryBlockReason`），从旧记录 A 切到 B 或在 B 返回前切回 A 都会使旧结果立即失效；断线重连后自动重查，失败时提供原地「重试」按钮，且在本地认证 401 时通过 `refreshDesktopPrimaryBearerToken` 重新获取桌面令牌并重试一次。
    - 策略请求失败或账本缺失时采用 fail-closed 禁止带旧历史续聊，并提供「改开新话题」（`/clear` `freshContext`）入口；模型未就绪时明确提示仅本地回看，模型就绪时告知实际历史范围（完整 / 分隔线后部分 / 边界不明仅发新消息）及目标渠道名称。
 
 ## 模型选择器中「标准」的当前含义
@@ -38,7 +41,7 @@
 
 ## 涉及代码位置
 
-- 服务端只读策略接口：`overlay/files/apps/server/src/xtwork/legacyConversationImporter.ts`、`overlay/files/apps/server/src/xtwork/legacyImportRoutes.ts`
-- 前端模型就绪与提示条：`overlay/files/apps/web/src/components/xtwork/modelChannelsStore.ts`、`overlay/files/apps/web/src/components/chat/xtworkModelReadiness.ts`、`overlay/files/apps/web/src/components/chat/XtworkComposerReadinessBar.tsx`、`overlay/files/apps/web/src/components/chat/XtworkLegacyContinuationBar.tsx`、`overlay/files/apps/web/src/components/chat/XtworkZeroChannelBanner.tsx`、`overlay/files/apps/web/src/components/chat/XtworkCompanyBadge.tsx`、`overlay/files/apps/web/src/components/settings/XtworkModelChannelsSettings.tsx`、`overlay/files/apps/web/src/components/settings/legacyImportClient.ts`
+- 服务端只读策略接口与回归测试：`overlay/files/apps/server/src/xtwork/legacyConversationImporter.ts`、`overlay/files/apps/server/src/xtwork/legacyImportRoutes.ts`、`overlay/files/apps/server/src/xtwork/xtworkQueuedModelGuard.test.ts`
+- 前端模型就绪与提示条：`overlay/files/apps/web/src/components/xtwork/modelChannelsStore.ts`、`overlay/files/apps/web/src/components/xtwork/modelChannelsApi.ts`、`overlay/files/apps/web/src/components/chat/xtworkModelReadiness.ts`、`overlay/files/apps/web/src/components/chat/XtworkComposerReadinessBar.tsx`、`overlay/files/apps/web/src/components/chat/XtworkLegacyContinuationBar.tsx`、`overlay/files/apps/web/src/components/chat/XtworkZeroChannelBanner.tsx`、`overlay/files/apps/web/src/components/chat/XtworkCompanyBadge.tsx`、`overlay/files/apps/web/src/components/chat/companyBadge.css`、`overlay/files/apps/web/src/components/settings/XtworkModelChannelsSettings.tsx`、`overlay/files/apps/web/src/components/settings/legacyImportClient.ts`
 - 前端引导、个性化、新版变化与帮助入口：`overlay/files/apps/web/src/components/leader/ChiefNavigatorOnboardingGate.tsx`、`overlay/files/apps/web/src/components/onboarding/`、`overlay/files/apps/web/src/components/sidebar/XtworkHelpMenu.tsx`
-- 上游最小补丁：`overlay/patches/076-xtwork-onboarding-and-send-guard.patch`（`__root.tsx`、`SidebarChrome.tsx`、`ChatComposer.tsx`、`useComposerSend.ts`、`useComposerResume.ts`、`chatViewSend.ts`、`useThreadLifecycle.tsx`、`ChatView.tsx`）
+- 上游最小补丁：`overlay/patches/076-xtwork-onboarding-and-send-guard.patch`、`overlay/patches/079-xtwork-send-guard-hardening.patch`
