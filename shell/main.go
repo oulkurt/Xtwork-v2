@@ -65,7 +65,8 @@ func run() error {
 	defer desktop.waitNotifications()
 	defer stopNotifications()
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		if e.SessionEnding {
+		if e.SessionEnding || (shutdown.Err() != nil && desktop.exitGuard.isRunning()) {
+			desktop.exitGuard.markQuitApproved()
 			ctx, cancel := context.WithTimeout(context.Background(), sessionEndingWriteTimeout)
 			desktop.waitClientStateWrites(ctx)
 			cancel()
@@ -77,7 +78,9 @@ func run() error {
 					return desktop.confirmDiscardUnsavedDrafts(win, "退出", "仍然退出")
 				}
 			}
-			if !desktop.quitGuard.handle(
+			if !desktop.exitGuard.handle(
+				win,
+				true,
 				draftFlushTimeout,
 				func(ctx context.Context) bool {
 					return desktop.flushComposerDrafts(ctx, win)
@@ -154,16 +157,10 @@ func (d *Desktop) openWindow(brand branding) {
 	d.brand = brand
 	win := mygo.NewWindow(opts)
 	d.setWindow(win)
-	var closeGuard exitFlushGuard
 	win.OnClose(func(e *mygo.CloseEvent) {
-		if d.quitGuard.isApproved() {
-			return
-		}
-		if d.quitGuard.isRunning() {
-			e.PreventDefault()
-			return
-		}
-		if !closeGuard.handle(
+		if !d.exitGuard.handle(
+			win,
+			false,
 			draftFlushTimeout,
 			func(ctx context.Context) bool {
 				return d.flushComposerDrafts(ctx, win)

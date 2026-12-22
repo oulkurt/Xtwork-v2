@@ -24,7 +24,7 @@ type Desktop struct {
 	windowMu          sync.Mutex
 	clientStateMu     sync.Mutex
 	clientStateWrites writeTracker
-	quitGuard         exitFlushGuard
+	exitGuard         exitFlushCoordinator
 	updateMu          sync.Mutex
 	updates         updateState
 	candidate       *mygo.Update
@@ -52,10 +52,11 @@ func (d *Desktop) setWindow(win *mygo.Window) {
 
 func (d *Desktop) clearWindow(win *mygo.Window) {
 	d.windowMu.Lock()
-	defer d.windowMu.Unlock()
 	if d.window == win {
 		d.window = nil
 	}
+	d.windowMu.Unlock()
+	d.exitGuard.clearWindow(win)
 }
 
 func (d *Desktop) GetLocalEnvironmentBearerToken(ctx context.Context) (string, error) {
@@ -272,41 +273,52 @@ func (w *writeTracker) wait(ctx context.Context) bool {
 	}
 }
 
-type exitFlushGuard struct {
-	mu       sync.Mutex
-	running  bool
-	approved bool
+type exitFlushCoordinator struct {
+	mu             sync.Mutex
+	running        bool
+	quitApproved   bool
+	approvedWindow *mygo.Window
 }
 
-func (g *exitFlushGuard) isApproved() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.approved
+func (c *exitFlushCoordinator) markQuitApproved() {
+	c.mu.Lock()
+	c.quitApproved = true
+	c.mu.Unlock()
 }
 
-func (g *exitFlushGuard) isRunning() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.running
+func (c *exitFlushCoordinator) clearWindow(win *mygo.Window) {
+	c.mu.Lock()
+	if c.approvedWindow == win {
+		c.approvedWindow = nil
+	}
+	c.mu.Unlock()
 }
 
-func (g *exitFlushGuard) handle(
+func (c *exitFlushCoordinator) isRunning() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.running
+}
+
+func (c *exitFlushCoordinator) handle(
+	win *mygo.Window,
+	appExit bool,
 	timeout time.Duration,
 	flush func(context.Context) bool,
 	confirmDiscard func() bool,
 	proceed func(),
 ) bool {
-	g.mu.Lock()
-	if g.approved {
-		g.mu.Unlock()
+	c.mu.Lock()
+	if c.quitApproved || (!appExit && win != nil && c.approvedWindow == win) {
+		c.mu.Unlock()
 		return true
 	}
-	if g.running {
-		g.mu.Unlock()
+	if c.running {
+		c.mu.Unlock()
 		return false
 	}
-	g.running = true
-	g.mu.Unlock()
+	c.running = true
+	c.mu.Unlock()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -315,6 +327,14 @@ func (g *exitFlushGuard) handle(
 			saved = flush(ctx)
 		}
 		cancel()
+
+		c.mu.Lock()
+		if c.quitApproved {
+			c.running = false
+			c.mu.Unlock()
+			return
+		}
+		c.mu.Unlock()
 
 		allow := saved
 		if !allow {
@@ -325,12 +345,20 @@ func (g *exitFlushGuard) handle(
 			}
 		}
 
-		g.mu.Lock()
-		g.running = false
-		if allow {
-			g.approved = true
+		c.mu.Lock()
+		c.running = false
+		if c.quitApproved {
+			c.mu.Unlock()
+			return
 		}
-		g.mu.Unlock()
+		if allow {
+			if appExit {
+				c.quitApproved = true
+			} else if win != nil {
+				c.approvedWindow = win
+			}
+		}
+		c.mu.Unlock()
 
 		if allow && proceed != nil {
 			proceed()
@@ -343,19 +371,26 @@ func (d *Desktop) waitClientStateWrites(ctx context.Context) bool {
 	return d.clientStateWrites.wait(ctx)
 }
 
-func (d *Desktop) flushComposerDrafts(ctx context.Context, win *mygo.Window) bool {
+func evalFlushSucceeded(val any, err error) bool {
+	if err != nil {
+		return false
+	}
+	ok, isBool := val.(bool)
+	return isBool && ok
+}
+
+func (d *Desktop) flushComposerDraftsWithEval(
+	ctx context.Context,
+	eval func(context.Context, string) (any, error),
+) bool {
 	saved := true
-	if win != nil {
-		if page := win.Page(); page != nil {
-			val, err := page.EvalContext(
-				ctx,
-				"typeof window.__xtworkFlushComposerDrafts === 'function' ? window.__xtworkFlushComposerDrafts() : true",
-			)
-			if err == nil {
-				if ok, isBool := val.(bool); isBool && !ok {
-					saved = false
-				}
-			}
+	if eval != nil {
+		val, err := eval(
+			ctx,
+			"typeof window.__xtworkFlushComposerDrafts === 'function' ? window.__xtworkFlushComposerDrafts() : true",
+		)
+		if !evalFlushSucceeded(val, err) {
+			saved = false
 		}
 	}
 	if !d.waitClientStateWrites(ctx) {
@@ -364,25 +399,56 @@ func (d *Desktop) flushComposerDrafts(ctx context.Context, win *mygo.Window) boo
 	return saved
 }
 
+func (d *Desktop) flushComposerDrafts(ctx context.Context, win *mygo.Window) bool {
+	var eval func(context.Context, string) (any, error)
+	if win != nil {
+		if page := win.Page(); page != nil {
+			eval = page.EvalContext
+		}
+	}
+	return d.flushComposerDraftsWithEval(ctx, eval)
+}
+
+func dialogConfirmedDiscard(res mygo.MessageResult, err error) bool {
+	return err == nil && res.Button == 1
+}
+
 func (d *Desktop) confirmDiscardUnsavedDrafts(win *mygo.Window, action, confirmButton string) bool {
 	if !mygo.App.IsReady() {
-		return true
+		return false
 	}
 	res, err := mygo.Dialog.Message(mygo.MessageOptions{
 		Parent:             win,
 		Type:               mygo.MessageWarning,
 		Title:              d.brand.DisplayName,
 		Message:            "草稿尚未保存",
-		Detail:             "当前草稿保存尚未成功，现在" + action + "可能会丢失未保存草稿，或导致旧草稿再次出现。",
+		Detail:             "当前草稿未能确认保存成功，现在" + action + "可能会丢失未保存草稿，或导致旧草稿再次出现。",
 		Buttons:            []string{"取消", confirmButton},
 		DefaultButton:      0,
 		CancelButton:       0,
 		DestructiveButtons: []int{1},
 	})
-	if err != nil {
-		return true
+	return dialogConfirmedDiscard(res, err)
+}
+
+func (d *Desktop) requestRelaunch() {
+	win := d.currentWindow()
+	if d.exitGuard.handle(
+		win,
+		true,
+		draftFlushTimeout,
+		func(ctx context.Context) bool {
+			return d.flushComposerDrafts(ctx, win)
+		},
+		func() bool {
+			return d.confirmDiscardUnsavedDrafts(win, "重启更新", "仍然重启")
+		},
+		func() {
+			mygo.App.Relaunch()
+		},
+	) {
+		mygo.App.Relaunch()
 	}
-	return res.Button == 1
 }
 
 func (d *Desktop) ReadClientState(kind string) (*string, error) {
