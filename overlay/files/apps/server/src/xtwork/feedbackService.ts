@@ -42,6 +42,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import { redactSensitiveText } from "./feedbackRedactor.ts";
 import {
@@ -50,7 +51,7 @@ import {
 } from "./feedbackSessionExporter.ts";
 import { XtworkModelChannels, type ModelChannelsService } from "./modelChannelsRoutes.ts";
 
-const DEFAULT_APP_VERSION = "0.1.0-alpha.1";
+const DEFAULT_APP_VERSION = normalizeNonEmpty(packageJson.version) ?? "0.0.0";
 const DEFAULT_FALLBACK_DISPLAY_NAME = "小瞳用户";
 const MAX_DRAFTS = 30;
 const MAX_LOCAL_SUBMISSIONS = 100;

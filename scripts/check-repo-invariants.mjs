@@ -89,6 +89,8 @@ export function checkLockAndBrand(rootDir, errors) {
       "slug",
       "scheme",
       "repository",
+      "releaseRepository",
+      "downloadUrl",
       "supportUrl",
       "updateUrl",
     ]) {
@@ -102,8 +104,37 @@ export function checkLockAndBrand(rootDir, errors) {
     if (typeof brand.updateUrl === "string" && !brand.updateUrl.includes("/xtwork-v2/")) {
       pushError(errors, "brand-update-prefix", "overlay/brand/brand.json", "updateUrl must use isolated /xtwork-v2/ prefix");
     }
-    if (/T3 Code|Proma/i.test(JSON.stringify(brand))) {
-      pushError(errors, "brand-leak", "overlay/brand/brand.json", "brand.json must not contain upstream brand names");
+    if (typeof brand.downloadUrl === "string" && brand.downloadUrl.trim() !== "" && !brand.downloadUrl.startsWith("https://")) {
+      pushError(errors, "brand-public-url", "overlay/brand/brand.json", "downloadUrl must use https://");
+    }
+    if (
+      typeof brand.releaseRepository === "string" &&
+      brand.releaseRepository.trim() !== "" &&
+      typeof brand.supportUrl === "string" &&
+      brand.supportUrl.toLowerCase().includes(`github.com/${brand.releaseRepository.trim().toLowerCase()}`)
+    ) {
+      pushError(
+        errors,
+        "brand-support-url-target",
+        "overlay/brand/brand.json",
+        "supportUrl must not point to the empty release repository",
+      );
+    }
+    if (
+      typeof brand.version === "string" &&
+      /^\d+\.\d+\.\d+$/.test(brand.version.trim()) &&
+      typeof brand.stageLabel === "string" &&
+      brand.stageLabel.trim().toLowerCase() === "alpha"
+    ) {
+      pushError(
+        errors,
+        "brand-formal-stage",
+        "overlay/brand/brand.json",
+        "Formal release version must not carry Alpha stageLabel",
+      );
+    }
+    if (/T3 Code|Proma|t3\.codes|pingdotgg\/t3code/i.test(JSON.stringify(brand))) {
+      pushError(errors, "brand-leak", "overlay/brand/brand.json", "brand.json must not contain upstream brand names or URLs");
     }
   }
 

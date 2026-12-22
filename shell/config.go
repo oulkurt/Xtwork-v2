@@ -51,6 +51,16 @@ type config struct {
 	eventKitToken string
 }
 
+func normalizeBranding(brand branding) branding {
+	if brand.DisplayName == "" {
+		brand.DisplayName = brand.Name
+	}
+	if brand.StageLabel == "" {
+		brand.StageLabel = "Latest"
+	}
+	return brand
+}
+
 func loadConfig() (config, error) {
 	resources, err := mygo.App.Path(mygo.PathResources)
 	if err != nil {
@@ -68,12 +78,7 @@ func loadConfig() (config, error) {
 	if brand.Name == "" {
 		return config{}, fmt.Errorf("desktop brand configuration requires name")
 	}
-	if brand.DisplayName == "" {
-		brand.DisplayName = brand.Name
-	}
-	if brand.StageLabel == "" {
-		brand.StageLabel = "Alpha"
-	}
+	brand = normalizeBranding(brand)
 	if version := mygo.App.Version(); version != "" {
 		brand.Version = version
 	}

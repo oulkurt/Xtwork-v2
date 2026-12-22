@@ -27,6 +27,7 @@ import * as NodeFs from "node:fs";
 import * as NodeHttps from "node:https";
 import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
+import packageJson from "../../package.json" with { type: "json" };
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { refreshPathFromLoginShell } from "../os-jank.ts";
@@ -664,7 +665,7 @@ const defaultAcpVerifier: ProvisionAcpVerifier = ({ executablePath, args, env, s
           params: {
             protocolVersion: 1,
             clientCapabilities: {},
-            clientInfo: { name: "xtwork-provisioner", version: "1.0.0" },
+            clientInfo: { name: "xtwork-provisioner", version: packageJson.version },
           },
         })}\n`,
       );

@@ -16,6 +16,13 @@ import {
   verifyExecutableBinaryHeader,
 } from "./desktop-packaging.mjs";
 import { brand, build, lock, overlay, readJson, root, run, t3 } from "./project.mjs";
+import {
+  inspectMacosAppBundle,
+  parseReleaseBuildOptions,
+  stageReleaseBundle,
+  validateReleasePreflight,
+  verifyEd25519UpdateManifest,
+} from "./release-verification.mjs";
 
 const target = parseDesktopTargetArg(process.argv.slice(2), process.platform, process.arch);
 const isWindows = target.goos === "windows";
@@ -42,16 +49,17 @@ function minimalSmokeEnv(homeDir) {
   return { PATH: "/usr/bin:/bin", HOME: homeDir };
 }
 
-const upload = process.argv.includes("--upload");
-const skipDmg = process.argv.includes("--skip-dmg");
-const skipInstaller = process.argv.includes("--skip-installer");
-const publicKey = process.env.XTWORK_UPDATE_PUBLIC_KEY;
-if (upload && (!publicKey || !process.env.R2_ACCOUNT_ID || !process.env.R2_BUCKET ||
-    !process.env.R2_ACCESS_KEY_ID || !process.env.R2_SECRET_ACCESS_KEY)) {
-  throw new Error("R2 upload needs XTWORK_UPDATE_PUBLIC_KEY, R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY");
+const buildOptions = parseReleaseBuildOptions(process.argv.slice(2), process.env);
+const upload = buildOptions.upload;
+const skipDmg = buildOptions.skipDmg;
+const skipInstaller = buildOptions.skipInstaller;
+const publicKey = buildOptions.updatePublicKey;
+const preflight = validateReleasePreflight({ target, brand, options: buildOptions, env: process.env });
+for (const warning of preflight.warnings) {
+  console.warn(`[desktop-build] ${warning}`);
 }
-if (publicKey && !process.env.MYGO_UPDATER_PRIVATE_KEY) {
-  throw new Error("Signed update artifacts need MYGO_UPDATER_PRIVATE_KEY");
+if (!preflight.ok) {
+  throw new Error(`Desktop build preflight failed:\n- ${preflight.errors.join("\n- ")}`);
 }
 
 const serverDist = join(t3, "apps", "server", "dist");
@@ -232,8 +240,17 @@ cpSync(join(root, "plugins"), join(resources, "plugins"), { recursive: true });
 if (isMac) {
   const eventKitDir = join(resources, "eventkit");
   mkdirSync(eventKitDir, { recursive: true });
+  const clangArch = target.goarch === "arm64" ? "arm64" : "x86_64";
   run("clang", [
     "-dynamiclib",
+    "-O2",
+    "-arch",
+    clangArch,
+    "-mmacosx-version-min=13.5",
+    "-Werror=unguarded-availability-new",
+    "-install_name",
+    "@loader_path/libxtwork-eventkit.dylib",
+    `-ffile-prefix-map=${root}=.`,
     "-fobjc-arc",
     "-fmodules",
     "-framework",
@@ -258,9 +275,15 @@ const config = {
   resourcesExclude: ["server/dist/**/*.map"],
   macos: {
     minimumSystemVersion: "13.5",
+    entitlements: "entitlements.mac.plist",
+    helperEntitlements: {
+      "node/bin/node": "entitlements.node.mac.plist",
+    },
     infoPlist: {
       NSMicrophoneUsageDescription: `${brand.displayName}需要使用麦克风进行本地离线语音输入。`,
+      NSCalendarsUsageDescription: `${brand.displayName}需要访问系统日历以同步与展示您的日程。`,
       NSCalendarsFullAccessUsageDescription: `${brand.displayName}需要访问系统日历以同步与展示您的日程。`,
+      NSRemindersUsageDescription: `${brand.displayName}需要访问提醒事项以同步与管理待办提醒。`,
       NSRemindersFullAccessUsageDescription: `${brand.displayName}需要访问提醒事项以同步与管理待办提醒。`,
     },
   },
@@ -269,6 +292,19 @@ if (isMac) {
   cpSync(join(icons, "Assets.car"), join(resources, "Assets.car"));
   config.resourcesExclude.push("Assets.car");
   config.macos.icon = "resources/Assets.car";
+  if (buildOptions.macSignIdentity && buildOptions.macSignIdentity !== "-" && buildOptions.macNotaryProfile) {
+    config.macos.notarize = {
+      keychainProfile: buildOptions.macNotaryProfile,
+      ...(buildOptions.macNotaryKeychain ? { keychain: buildOptions.macNotaryKeychain } : {}),
+    };
+  }
+}
+if (isWindows && (buildOptions.winSignCertificate || buildOptions.winSignCommand)) {
+  config.windows = {
+    ...(buildOptions.winSignCertificate ? { certificate: buildOptions.winSignCertificate } : {}),
+    ...(buildOptions.winSignCommand ? { signCommand: buildOptions.winSignCommand } : {}),
+    ...(buildOptions.winTimestampUrl ? { timestampUrl: buildOptions.winTimestampUrl } : {}),
+  };
 }
 if (publicKey) config.updates = { url: brand.updateUrl, publicKey, deltas: 0 };
 writeFileSync(join(desktop, "mygo.json"), `${JSON.stringify(config, null, 2)}\n`);
@@ -278,13 +314,29 @@ const release = join(dist, target.mygoReleaseDir);
 const flags = ["build", "-platform", `${target.goos}/${target.goarch}`, "-o", dist];
 if (isMac && skipDmg) flags.push("-skip-dmg");
 if (isWindows && (skipInstaller || skipDmg)) flags.push("-skip-installer");
-if (isMac && process.env.XTWORK_MACOS_SIGN_IDENTITY) flags.push("-sign", process.env.XTWORK_MACOS_SIGN_IDENTITY);
+if (isMac && buildOptions.macSignIdentity) flags.push("-sign", buildOptions.macSignIdentity);
 run("go", ["run", `github.com/egoist/mygo/cmd/mygo@${lock.mygo}`, ...flags], { cwd: desktop });
 let appResources = release;
 let desktopExe = join(release, isWindows ? `${brand.displayName}.exe` : brand.slug);
 if (isMac) {
   const app = join(release, `${brand.displayName}.app`);
-  run("codesign", ["--verify", "--strict", app]);
+  const dmgPath = join(release, `${brand.slug}-${brand.version}-${target.arch}.dmg`);
+  const macAudit = inspectMacosAppBundle({
+    appPath: app,
+    dmgPath: !skipDmg && existsSync(dmgPath) ? dmgPath : null,
+    expectedBrand: brand,
+    mode: buildOptions.mode,
+    maxMinOs: "13.5",
+  });
+  for (const warning of macAudit.warnings) {
+    console.warn(`[macos-audit] ${warning}`);
+  }
+  if (!macAudit.ok) {
+    throw new Error(`macOS bundle verification failed:\n- ${macAudit.errors.join("\n- ")}`);
+  }
+  console.log(
+    `Verified macOS bundle (${buildOptions.mode}): ${macAudit.binaries.length} Mach-O binaries, highest minos=${macAudit.distribution.highestMinOs ?? "unknown"}, stapled=${macAudit.distribution.appStapled}, spctl=${macAudit.distribution.appSpctlAccepted}`,
+  );
   appResources = join(app, "Contents", "Resources");
   desktopExe = join(app, "Contents", "MacOS", brand.displayName);
 }
@@ -318,7 +370,18 @@ function spawnPackaged(program, args, options) {
 }
 
 if (isNativeHostTarget) {
-  run(packagedNode, [join(appResources, "server", "dist", "bin.mjs"), "--version"]);
+  const serverVersionProbe = spawnSync(packagedNode, [join(appResources, "server", "dist", "bin.mjs"), "--version"], {
+    encoding: "utf8",
+  });
+  if (serverVersionProbe.error) throw serverVersionProbe.error;
+  if (serverVersionProbe.status !== 0) {
+    throw new Error(`Packaged server --version failed: ${serverVersionProbe.stderr || serverVersionProbe.stdout}`);
+  }
+  const reportedServerVersion = serverVersionProbe.stdout.trim();
+  if (!reportedServerVersion.includes(brand.version)) {
+    throw new Error(`Packaged server --version returned "${reportedServerVersion}", expected "${brand.version}"`);
+  }
+  console.log(`Packaged server version verified: ${reportedServerVersion}`);
   run(packagedPiBin, ["--version"]);
   {
     const piSmoke = mkdtempSync(join(tmpdir(), "xtwork-pi-ext-smoke-"));
@@ -469,14 +532,38 @@ if (isNativeHostTarget) {
 }
 
 
+if (buildOptions.stageDir) {
+  const staged = stageReleaseBundle({
+    distDir: dist,
+    stageDir: buildOptions.stageDir,
+    brand,
+    repoRoot: root,
+    targets: [target.mygoReleaseDir],
+    mode: buildOptions.mode,
+    publicKeyBase64: publicKey,
+    manualUpdateOnly: buildOptions.manualUpdateOnly,
+    requireAllPublicInstallers: buildOptions.release,
+  });
+  if (!staged.ok) {
+    throw new Error(`Staging release bundle failed:\n- ${staged.errors.join("\n- ")}`);
+  }
+  console.log(`Staged ${buildOptions.mode} artifacts to ${buildOptions.stageDir}`);
+}
+
 if (upload) {
   const manifestName = `update-${target.mygoReleaseDir}.json`;
   const archiveName = `${brand.slug}-${brand.version}-${target.mygoReleaseDir}.tar.gz`;
-  const manifest = readJson(join(release, manifestName));
-  if (manifest.version !== brand.version || !manifest.signature ||
-      manifest.url !== `${brand.updateUrl}/${archiveName}` ||
-      manifest.size !== statSync(join(release, archiveName)).size) {
-    throw new Error("The signed update manifest does not match the verified build");
+  const updateVerification = verifyEd25519UpdateManifest({
+    manifestPath: join(release, manifestName),
+    archivePath: join(release, archiveName),
+    publicKeyBase64: publicKey,
+    expectedVersion: brand.version,
+    expectedUpdateUrl: brand.updateUrl,
+    expectedTarget: target.mygoReleaseDir,
+    expectedSlug: brand.slug,
+  });
+  if (!updateVerification.ok) {
+    throw new Error(`Signed update verification failed:\n- ${updateVerification.errors.join("\n- ")}`);
   }
   const endpoint = `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
   const prefix = new URL(brand.updateUrl).pathname.slice(1);

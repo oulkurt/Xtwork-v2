@@ -57,7 +57,7 @@ function permissionMessage(permission: PlanningNativeSyncPermissionResult): stri
     case "restricted":
       return "此 Mac 的系统策略限制了日历访问权限。";
     case "unsupported":
-      return "仅支持 macOS 14 或更高版本。";
+      return "仅支持 macOS 13.5 或更高版本。";
     case "unavailable":
       return permission.error ? `系统桥暂不可用：${permission.error}` : "系统桥暂不可用。";
     case "full-access":

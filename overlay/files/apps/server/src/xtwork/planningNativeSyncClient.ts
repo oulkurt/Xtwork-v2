@@ -57,10 +57,13 @@ export interface PlanningNativeSyncClient {
 
 const REQUEST_ACCESS_TIMEOUT_MS = 12_000;
 
-function isDarwin14OrNewer(): boolean {
+function isDarwin13_5OrNewer(): boolean {
   if (process.platform !== "darwin") return false;
-  const darwinMajor = Number.parseInt(NodeOs.release().split(".")[0] ?? "", 10);
-  return Number.isFinite(darwinMajor) && darwinMajor >= 23;
+  const parts = NodeOs.release().split(".");
+  const darwinMajor = Number.parseInt(parts[0] ?? "", 10);
+  const darwinMinor = Number.parseInt(parts[1] ?? "0", 10);
+  if (!Number.isFinite(darwinMajor)) return false;
+  return darwinMajor > 22 || (darwinMajor === 22 && Number.isFinite(darwinMinor) && darwinMinor >= 6);
 }
 
 function unsupportedPermission(
@@ -145,7 +148,7 @@ export function createHttpEventKitTransport(options?: {
   const fetchFn = options?.fetchImpl ?? fetch;
 
   const isSupported = () => {
-    if (!isDarwin14OrNewer()) return false;
+    if (!isDarwin13_5OrNewer()) return false;
     return resolveUrl().length > 0 && resolveToken().length > 0;
   };
 
@@ -289,7 +292,7 @@ export function createPlanningNativeSyncClient(
     },
     listItems: async (entity, targetId, range) => {
       if (!transport.isSupported()) {
-        throw new Error("macOS 14 或更高版本才支持系统日历与提醒事项同步");
+        throw new Error("macOS 13.5 或更高版本才支持系统日历与提醒事项同步");
       }
       const permission = await getPermission(entity);
       if (permission.status !== "full-access") {
@@ -307,7 +310,7 @@ export function createPlanningNativeSyncClient(
     listItemsByIdentifier: async (entity, targetId, calendarItemIdentifiers) => {
       if (calendarItemIdentifiers.length === 0) return [];
       if (!transport.isSupported()) {
-        throw new Error("macOS 14 或更高版本才支持系统日历与提醒事项同步");
+        throw new Error("macOS 13.5 或更高版本才支持系统日历与提醒事项同步");
       }
       const permission = await getPermission(entity);
       if (permission.status !== "full-access") {
@@ -324,7 +327,7 @@ export function createPlanningNativeSyncClient(
     },
     upsert: async (entity, item) => {
       if (!transport.isSupported()) {
-        throw new Error("macOS 14 或更高版本才支持系统日历与提醒事项同步");
+        throw new Error("macOS 13.5 或更高版本才支持系统日历与提醒事项同步");
       }
       return await transport.command<PlanningNativeSyncIdentifiers>(
         "upsert",

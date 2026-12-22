@@ -25,7 +25,7 @@ func TestPreloadInitIncludesBackendLogPath(t *testing.T) {
 		server:  &backend{origin: "http://127.0.0.1:43123", secret: "test-secret"},
 		dataDir: "/tmp/xtwork-isolated-profile",
 	}
-	init := desktop.preloadInit(branding{Name: "小瞳 Work", DisplayName: "小瞳 Work v2", StageLabel: "Alpha"}, nil)
+	init := desktop.preloadInit(branding{Name: "小瞳 Work", DisplayName: "小瞳 Work v2", StageLabel: "Latest"}, nil)
 	want := filepath.Join("/tmp/xtwork-isolated-profile", "backend.log")
 	if got := init["backendLogPath"]; got != want {
 		t.Fatalf("unexpected backendLogPath: got %v, want %q", got, want)
@@ -33,7 +33,7 @@ func TestPreloadInitIncludesBackendLogPath(t *testing.T) {
 }
 
 func TestWindowOptionsDarwin(t *testing.T) {
-	brand := branding{Name: "小瞳 Work", DisplayName: "小瞳 Work v2", StageLabel: "Alpha"}
+	brand := branding{Name: "小瞳 Work", DisplayName: "小瞳 Work v2", StageLabel: "Latest"}
 	opts := windowOptions(brand, "darwin")
 	if opts.Title != brand.DisplayName {
 		t.Fatalf("unexpected Title: got %q, want %q", opts.Title, brand.DisplayName)
@@ -56,7 +56,7 @@ func TestWindowOptionsDarwin(t *testing.T) {
 }
 
 func TestWindowOptionsLinux(t *testing.T) {
-	brand := branding{Name: "小瞳 Work", DisplayName: "小瞳 Work v2", StageLabel: "Alpha"}
+	brand := branding{Name: "小瞳 Work", DisplayName: "小瞳 Work v2", StageLabel: "Latest"}
 	opts := windowOptions(brand, "linux")
 	if opts.Title != brand.DisplayName {
 		t.Fatalf("unexpected Title: got %q, want %q", opts.Title, brand.DisplayName)

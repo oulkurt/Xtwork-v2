@@ -8,7 +8,7 @@ const env = Object.fromEntries(
   Object.entries(process.env).filter(([key]) => !/^(?:T3CODE_|VITE_|EXPO_PUBLIC_)/.test(key)),
 );
 env.APP_VERSION = brand.version;
-env.T3CODE_DESKTOP_UPDATE_REPOSITORY = brand.repository;
+env.T3CODE_DESKTOP_UPDATE_REPOSITORY = brand.releaseRepository ?? brand.repository;
 env.T3CODE_SERVER_MINIFY = "1";
 env.T3CODE_SERVER_SOURCEMAP = "0";
 env.CI = "true";

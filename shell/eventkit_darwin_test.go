@@ -15,9 +15,18 @@ func TestDarwinEventKitDylibCompilationAndSmoke(t *testing.T) {
 		t.Skip("clang not available")
 	}
 	outPath := filepath.Join(t.TempDir(), "libxtwork-eventkit.dylib")
+	absRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
 	cmd := exec.Command(
 		"clang",
 		"-dynamiclib",
+		"-O2",
+		"-mmacosx-version-min=13.5",
+		"-Werror=unguarded-availability-new",
+		"-install_name", "@loader_path/libxtwork-eventkit.dylib",
+		"-ffile-prefix-map="+absRoot+"=.",
 		"-fobjc-arc",
 		"-fmodules",
 		"-framework", "Foundation",
@@ -28,6 +37,27 @@ func TestDarwinEventKitDylibCompilationAndSmoke(t *testing.T) {
 	)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("compile eventkit dylib: %v\n%s", err, string(output))
+	}
+
+	if otoolPath, lookErr := exec.LookPath("otool"); lookErr == nil {
+		otoolOut, otoolErr := exec.Command(otoolPath, "-l", outPath).CombinedOutput()
+		if otoolErr != nil {
+			t.Fatalf("otool -l failed: %v\n%s", otoolErr, string(otoolOut))
+		}
+		if !bytes.Contains(otoolOut, []byte("minos 13.5")) {
+			t.Fatalf("expected eventkit dylib minos 13.5, got:\n%s", string(otoolOut))
+		}
+		if !bytes.Contains(otoolOut, []byte("name @loader_path/libxtwork-eventkit.dylib ")) {
+			t.Fatalf("expected relative install_name @loader_path/libxtwork-eventkit.dylib, got:\n%s", string(otoolOut))
+		}
+		otoolLines := bytes.SplitN(otoolOut, []byte("\n"), 2)
+		otoolBody := otoolOut
+		if len(otoolLines) == 2 {
+			otoolBody = otoolLines[1]
+		}
+		if bytes.Contains(otoolBody, []byte(absRoot)) || bytes.Contains(otoolBody, []byte("/Users/")) {
+			t.Fatalf("eventkit dylib leaked local build path in load commands:\n%s", string(otoolBody))
+		}
 	}
 
 	driver, err := openDarwinEventKitDriver(outPath)
