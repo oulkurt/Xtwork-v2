@@ -14,6 +14,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it, vi } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CommandId,
   EnvironmentId,
   EventId,
@@ -24,17 +25,21 @@ import {
   ProviderThreadId,
   RunId,
   ScheduledTaskId,
+  TextGenerationError,
   ThreadId,
   TurnItemId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as GitManager from "../git/GitManager.ts";
@@ -43,6 +48,7 @@ import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
+import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -143,6 +149,99 @@ const makeServerHarness = (baseDir: string, dbPath?: string) => {
     Layer.provideMerge(ServerConfig.layerTest(baseDir, baseDir)),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
+};
+
+const makeTestCodexAdapter = (options?: {
+  readonly cwd?: string;
+  readonly shouldFailOpenSession?: () => boolean;
+  readonly onStartTurn?: (turn: { readonly runId: RunId; readonly prompt: string }) => void;
+}): ProviderAdapter.ProviderAdapterV2["Service"] => {
+  const instanceId = ProviderInstanceId.make("codex");
+  const driver = ProviderDriverKind.make("codex");
+  let nativeSeq = 0;
+  return {
+    instanceId,
+    driver,
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession:
+      options?.onStartTurn === undefined && options?.shouldFailOpenSession === undefined
+        ? () => Effect.die("unused")
+        : (openInput) =>
+            Effect.gen(function* () {
+              if (options?.shouldFailOpenSession?.()) {
+                return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                  driver,
+                  providerSessionId: openInput.providerSessionId,
+                  requiresSignIn: true,
+                  cause: "temporary provider outage",
+                });
+              }
+              const now = yield* DateTime.now;
+              const session = {
+                instanceId,
+                driver,
+                providerSessionId: openInput.providerSessionId,
+                providerSession: {
+                  id: openInput.providerSessionId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  status: "ready",
+                  cwd: options?.cwd ?? process.cwd(),
+                  model: "gpt-5.1-codex",
+                  capabilities: CodexProviderCapabilitiesV2,
+                  lastError: null,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+                events: Stream.never,
+                ensureThread: (threadInput) => {
+                  const existing = threadInput.existingProviderThread;
+                  const nextRef =
+                    threadInput.forceNewNativeThread || existing?.nativeThreadRef == null
+                      ? {
+                          driver,
+                          nativeId: `native-codex-${++nativeSeq}`,
+                          strength: "strong" as const,
+                        }
+                      : existing.nativeThreadRef;
+                  return Effect.succeed({
+                    id: existing?.id ?? ProviderThreadId.make(`pt-codex-${nativeSeq}`),
+                    driver,
+                    providerInstanceId: instanceId,
+                    providerSessionId: openInput.providerSessionId,
+                    appThreadId: threadInput.threadId,
+                    ownerNodeId: existing?.ownerNodeId ?? null,
+                    nativeThreadRef: nextRef,
+                    nativeConversationHeadRef: existing?.nativeConversationHeadRef ?? null,
+                    status: "idle",
+                    firstRunOrdinal: existing?.firstRunOrdinal ?? 1,
+                    lastRunOrdinal: existing?.lastRunOrdinal ?? 1,
+                    handoffIds: existing?.handoffIds ?? [],
+                    forkedFrom: existing?.forkedFrom ?? null,
+                    createdAt: existing?.createdAt ?? now,
+                    updatedAt: now,
+                  });
+                },
+                resumeThread: (resumeInput) => Effect.succeed(resumeInput.providerThread),
+                startTurn: (turnInput) =>
+                  Effect.sync(() => {
+                    options?.onStartTurn?.({
+                      runId: turnInput.runId,
+                      prompt: turnInput.message.text,
+                    });
+                  }),
+                steerTurn: () => Effect.void,
+                interruptTurn: () => Effect.void,
+                stopSubagent: () => Effect.void,
+                respondToRuntimeRequest: () => Effect.void,
+                readThreadSnapshot: () => Effect.die("unused"),
+                rollbackThread: () => Effect.die("unused"),
+                forkThread: () => Effect.die("unused"),
+              } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+              return session;
+            }),
+  } satisfies ProviderAdapter.ProviderAdapterV2["Service"];
 };
 
 const makeOrchestratorImportHarness = (options: {
@@ -2717,13 +2816,7 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
             instanceId: ProviderInstanceId.make("codex"),
             model: "gpt-5.1-codex",
           } as const;
-          const codexAdapter = {
-            instanceId: codexSelection.instanceId,
-            driver: ProviderDriverKind.make("codex"),
-            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
-            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
-            openSession: () => Effect.die("unused"),
-          } as ProviderAdapter.ProviderAdapterV2["Service"];
+          const codexAdapter = makeTestCodexAdapter();
 
           let watchedThreadId: ThreadId | null = null;
           let legacyTurnItemReads = 0;
@@ -2824,6 +2917,556 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
               }),
             );
             assert.isTrue(Exit.isFailure(staleAppendExit));
+          }).pipe(Effect.provide(fullLayer));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "blocks pending regular and side-chat handoffs across /clear in ProviderTurnStartService while preserving same-topic retry and scheduled fresh run isolation",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-turn-start-clear-"));
+        try {
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const baseDir = join(tempRoot, "v2-base");
+          mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+          mkdirSync(baseDir, { recursive: true });
+
+          writeJson(join(sourceDir, "conversations.json"), {
+            version: 1,
+            conversations: [
+              {
+                id: "chat-side-clear",
+                title: "侧聊失败跨话题测试",
+                createdAt: 1700012000000,
+                updatedAt: 1700012002000,
+              },
+              {
+                id: "chat-retry-sched",
+                title: "同话题重试与定时隔离测试",
+                createdAt: 1700012100000,
+                updatedAt: 1700012102000,
+              },
+            ],
+          });
+          writeJsonl(join(sourceDir, "conversations", "chat-side-clear.jsonl"), [
+            { id: "sc1", role: "user", content: "SIDE_OLD_SECRET_111", createdAt: 1700012001000 },
+            { id: "sc2", role: "assistant", content: "SIDE_OLD_REPLY_111", createdAt: 1700012002000 },
+          ]);
+          writeJsonl(join(sourceDir, "conversations", "chat-retry-sched.jsonl"), [
+            { id: "rs1", role: "user", content: "RETRY_ALLOWED_333", createdAt: 1700012101000 },
+            { id: "rs2", role: "assistant", content: "RETRY_REPLY_333", createdAt: 1700012102000 },
+          ]);
+
+          const codexSelection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.1-codex",
+          } as const;
+          let failStart = true;
+          const capturedTurns: Array<{
+            readonly runId: RunId;
+            readonly prompt: string;
+          }> = [];
+
+          const codexAdapter = makeTestCodexAdapter({
+            cwd: baseDir,
+            shouldFailOpenSession: () => failStart,
+            onStartTurn: (turn) => {
+              capturedTurns.push(turn);
+            },
+          });
+
+          const fullLayer = makeOrchestratorImportHarness({
+            baseDir,
+            name: "legacy-turn-start-clear",
+            adapters: [codexAdapter],
+          });
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+
+            const settleRunningRun = (threadId: ThreadId) =>
+              Effect.gen(function* () {
+                const proj = yield* projectionStore.getThreadProjection(threadId);
+                const active = proj.runs.find((r) => r.status === "running");
+                if (!active) return;
+                const now = yield* DateTime.now;
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make(`ev-complete:${active.id}`),
+                      type: "run.updated",
+                      threadId,
+                      runId: active.id,
+                      occurredAt: now,
+                      payload: { ...active, status: "completed", completedAt: now },
+                    },
+                  ],
+                });
+              });
+
+            const preview = yield* importer.previewSource({ sourceDir });
+            const imported = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: preview.previewFingerprint,
+            });
+            const sideSourceId = ThreadId.make(
+              imported.items.find((i) => i.sessionKey === "chat:chat-side-clear")!.threadId!,
+            );
+            const retryThreadId = ThreadId.make(
+              imported.items.find((i) => i.sessionKey === "chat:chat-retry-sched")!.threadId!,
+            );
+
+            const sideChatId = ThreadId.make("thread:side-chat-fail-clear");
+            yield* threads.dispatch({
+              type: "thread.fork",
+              commandId: CommandId.make("cmd:side-fail-fork"),
+              sourceThreadId: sideSourceId,
+              targetThreadId: sideChatId,
+              sourcePoint: { type: "latest_stable" },
+              sideChat: true,
+              createdBy: "user",
+              creationSource: "web",
+            });
+
+            failStart = true;
+            yield* threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd:side-run1-fail"),
+              threadId: sideChatId,
+              messageId: MessageId.make("msg:side-run1-fail"),
+              text: "SIDE_FIRST_TRY",
+              attachments: [],
+              modelSelection: codexSelection,
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain(20);
+
+            const afterSideFail = yield* projectionStore.getThreadProjection(sideChatId);
+            assert.equal(afterSideFail.runs[0]?.status, "failed");
+            assert.equal(afterSideFail.contextHandoffs.length, 1);
+            assert.isUndefined(afterSideFail.contextHandoffs[0]?.delivery);
+
+            yield* threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd:retry-run1-fail"),
+              threadId: retryThreadId,
+              messageId: MessageId.make("msg:retry-run1-fail"),
+              text: "FIRST_TRY_FAIL",
+              attachments: [],
+              modelSelection: codexSelection,
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain(20);
+            const afterRetryFail = yield* projectionStore.getThreadProjection(retryThreadId);
+            assert.equal(afterRetryFail.runs[0]?.status, "failed");
+            assert.equal(afterRetryFail.contextHandoffs.length, 1);
+            assert.isUndefined(afterRetryFail.contextHandoffs[0]?.delivery);
+
+            failStart = false;
+            yield* threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd:side-run2-clear"),
+              threadId: sideChatId,
+              messageId: MessageId.make("msg:side-run2-clear"),
+              text: "SIDE_NEW_TOPIC_222",
+              attachments: [],
+              modelSelection: codexSelection,
+              freshContext: true,
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain(20);
+
+            const sideClearTurn = capturedTurns.at(-1)!;
+            assert.include(sideClearTurn.prompt, "SIDE_NEW_TOPIC_222");
+            assert.notInclude(sideClearTurn.prompt, "SIDE_OLD_SECRET_111");
+            assert.notInclude(sideClearTurn.prompt, "SIDE_OLD_REPLY_111");
+            const afterSideClear = yield* projectionStore.getThreadProjection(sideChatId);
+            assert.isUndefined(afterSideClear.contextHandoffs[0]?.delivery);
+
+            yield* settleRunningRun(sideChatId);
+            yield* threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd:side-run3-followup"),
+              threadId: sideChatId,
+              messageId: MessageId.make("msg:side-run3-followup"),
+              text: "SIDE_FOLLOWUP_223",
+              attachments: [],
+              modelSelection: codexSelection,
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain(20);
+            const sideFollowupTurn = capturedTurns.at(-1)!;
+            assert.include(sideFollowupTurn.prompt, "SIDE_FOLLOWUP_223");
+            assert.notInclude(sideFollowupTurn.prompt, "SIDE_OLD_SECRET_111");
+
+            yield* threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd:retry-run2-sched"),
+              threadId: retryThreadId,
+              messageId: MessageId.make("msg:retry-run2-sched"),
+              text: "SCHED_INDEPENDENT_444",
+              attachments: [],
+              modelSelection: codexSelection,
+              freshContext: true,
+              scheduledTaskId: ScheduledTaskId.make("sched-isolated-1"),
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain(20);
+            const schedTurn = capturedTurns.at(-1)!;
+            assert.include(schedTurn.prompt, "SCHED_INDEPENDENT_444");
+            assert.notInclude(schedTurn.prompt, "RETRY_ALLOWED_333");
+
+            yield* settleRunningRun(retryThreadId);
+            yield* threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd:retry-run3-same-topic"),
+              threadId: retryThreadId,
+              messageId: MessageId.make("msg:retry-run3-same-topic"),
+              text: "NORMAL_RETRY_555",
+              attachments: [],
+              modelSelection: codexSelection,
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain(20);
+            const sameTopicTurn = capturedTurns.at(-1)!;
+            assert.include(sameTopicTurn.prompt, "NORMAL_RETRY_555");
+            assert.include(sameTopicTurn.prompt, "RETRY_ALLOWED_333");
+          }).pipe(Effect.provide(fullLayer));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "retires delayed, retrying, and in-flight initial/regenerate title jobs across /clear without calling the model again or overwriting the new title",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-title-clear-race-"));
+        try {
+          const baseDir = join(tempRoot, "v2-base");
+          mkdirSync(baseDir, { recursive: true });
+
+          const codexSelection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.1-codex",
+          } as const;
+          const codexAdapter = makeTestCodexAdapter();
+
+          let titleBehavior: (
+            input: Parameters<TextGeneration.TextGeneration["Service"]["generateThreadTitle"]>[0],
+          ) => Effect.Effect<{ readonly title: string }, TextGenerationError> = () =>
+            Effect.succeed({ title: "STALE_PRE_CLEAR_TITLE" });
+          const seenCalls: Array<
+            Parameters<TextGeneration.TextGeneration["Service"]["generateThreadTitle"]>[0]
+          > = [];
+          const generateThreadTitle = vi.fn(
+            (
+              input: Parameters<TextGeneration.TextGeneration["Service"]["generateThreadTitle"]>[0],
+            ) => {
+              seenCalls.push(input);
+              return titleBehavior(input);
+            },
+          );
+
+          const fullLayer = makeOrchestratorImportHarness({
+            baseDir,
+            name: "legacy-title-clear-race",
+            adapters: [codexAdapter],
+            generateThreadTitle,
+          });
+
+          yield* Effect.gen(function* () {
+            const eventSink = yield* EventSink.EventSinkV2;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+            const titleService = yield* ThreadTitleRegenerationService.ThreadTitleRegenerationService;
+            const scratchRoot = join(tempRoot, "scratch-project");
+            mkdirSync(scratchRoot, { recursive: true });
+            const projectId = (yield* threads.getThreadRecords(
+              ThreadId.make("nonexistent-probe"),
+              [],
+            ).pipe(
+              Effect.catch(() => Effect.void),
+              Effect.andThen(
+                Effect.gen(function* () {
+                  const importer = yield* XtworkLegacyConversationImporter;
+                  const emptySrc = join(tempRoot, "seed-src");
+                  mkdirSync(join(emptySrc, "conversations"), { recursive: true });
+                  writeJson(join(emptySrc, "conversations.json"), {
+                    version: 1,
+                    conversations: [{ id: "seed", title: "Seed", createdAt: 1700013000000 }],
+                  });
+                  writeJsonl(join(emptySrc, "conversations", "seed.jsonl"), [
+                    { id: "m1", role: "user", content: "seed", createdAt: 1700013001000 },
+                  ]);
+                  const p = yield* importer.previewSource({ sourceDir: emptySrc });
+                  const r = yield* importer.executeImport({
+                    sourceDir: emptySrc,
+                    expectedPreviewFingerprint: p.previewFingerprint,
+                  });
+                  return (yield* projectionStore.getThreadProjection(
+                    ThreadId.make(r.items[0]!.threadId!),
+                  )).thread.projectId;
+                }),
+              ),
+            ));
+
+            const createArmedThread = (suffix: string, text: string) =>
+              Effect.gen(function* () {
+                const threadId = ThreadId.make(`thread:title-race:${suffix}`);
+                yield* threads.dispatch({
+                  type: "thread.create",
+                  commandId: CommandId.make(`cmd:create:${suffix}`),
+                  threadId,
+                  projectId,
+                  title: "New thread",
+                  modelSelection: codexSelection,
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                  branch: null,
+                  worktreePath: null,
+                  createdBy: "user",
+                  creationSource: "web",
+                });
+                const reqId = CommandId.make(`cmd:msg1:${suffix}`);
+                const msgId = MessageId.make(`msg:msg1:${suffix}`);
+                yield* threads.dispatch({
+                  type: "message.dispatch",
+                  commandId: reqId,
+                  threadId,
+                  messageId: msgId,
+                  text,
+                  titleSeed: "New topic seed",
+                  attachments: [
+                    {
+                      type: "image",
+                      id: ChatAttachmentId.make(`att-${suffix}`),
+                      name: "secret.png",
+                      mimeType: "image/png",
+                      sizeBytes: 12,
+                    },
+                  ],
+                  modelSelection: codexSelection,
+                  dispatchMode: { type: "defer_start" },
+                  createdBy: "user",
+                  creationSource: "web",
+                });
+                return { threadId, reqId, msgId };
+              });
+
+            const injectDirectClearRun = (threadId: ThreadId, runIdStr: string, ordinal: number) =>
+              Effect.gen(function* () {
+                const now = yield* DateTime.now;
+                const runId = RunId.make(runIdStr);
+                const msgId = MessageId.make(`${runIdStr}:u`);
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make(`${runIdStr}:run`),
+                      type: "run.created",
+                      threadId,
+                      runId,
+                      occurredAt: now,
+                      payload: {
+                        id: runId,
+                        threadId,
+                        ordinal: PositiveInt.make(ordinal),
+                        providerInstanceId: codexSelection.instanceId,
+                        modelSelection: codexSelection,
+                        providerThreadId: null,
+                        userMessageId: msgId,
+                        rootNodeId: null,
+                        activeAttemptId: null,
+                        status: "completed",
+                        freshContext: true,
+                        requestedAt: now,
+                        startedAt: now,
+                        completedAt: now,
+                        checkpointId: null,
+                        contextHandoffId: null,
+                      },
+                    },
+                    {
+                      id: EventId.make(`${runIdStr}:uitem`),
+                      type: "turn-item.updated",
+                      threadId,
+                      runId,
+                      occurredAt: now,
+                      payload: {
+                        id: TurnItemId.make(`${runIdStr}:uitem`),
+                        threadId,
+                        runId,
+                        nodeId: null,
+                        providerThreadId: null,
+                        providerTurnId: null,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: ordinal * 10,
+                        title: null,
+                        status: "completed",
+                        startedAt: now,
+                        completedAt: now,
+                        updatedAt: now,
+                        type: "user_message",
+                        createdBy: "user",
+                        creationSource: "web",
+                        inputIntent: "turn_start",
+                        messageId: msgId,
+                        text: "FRESH_TOPIC_ONLY",
+                        attachments: [],
+                      },
+                    },
+                  ],
+                });
+              });
+
+            const delayed = yield* createArmedThread("delayed", "OLD_SECRET_DELAYED_701");
+            yield* injectDirectClearRun(delayed.threadId, "run:delayed-clear", 2);
+            yield* titleService.execute({
+              threadId: delayed.threadId,
+              requestId: delayed.reqId,
+              kind: { type: "initial", messageId: delayed.msgId },
+            });
+            assert.equal(seenCalls.length, 0);
+            const delayedProj = yield* projectionStore.getThreadProjection(delayed.threadId);
+            assert.isNull(delayedProj.thread.titleRegeneration);
+            assert.equal(delayedProj.thread.title, "New topic seed");
+
+            const retrying = yield* createArmedThread("retry", "OLD_SECRET_RETRY_702");
+            let retryAttempt = 0;
+            titleBehavior = () =>
+              Effect.gen(function* () {
+                retryAttempt += 1;
+                if (retryAttempt === 1) {
+                  yield* injectDirectClearRun(retrying.threadId, "run:retry-clear", 2).pipe(
+                    Effect.orDie,
+                  );
+                  return yield* new TextGenerationError({
+                    operation: "generateThreadTitle",
+                    detail: "transient outage",
+                  });
+                }
+                return { title: "STALE_PRE_CLEAR_TITLE" };
+              });
+            const retryFiber = yield* Effect.forkChild(
+              titleService.execute({
+                threadId: retrying.threadId,
+                requestId: retrying.reqId,
+                kind: { type: "initial", messageId: retrying.msgId },
+              }),
+            );
+            yield* TestClock.adjust("5 seconds");
+            yield* Fiber.join(retryFiber);
+            assert.equal(retryAttempt, 1);
+            const retryingProj = yield* projectionStore.getThreadProjection(retrying.threadId);
+            assert.isNull(retryingProj.thread.titleRegeneration);
+            assert.equal(retryingProj.thread.title, "New topic seed");
+
+            const inFlight = yield* createArmedThread("inflight", "OLD_SECRET_INFLIGHT_703");
+            titleBehavior = () =>
+              Effect.gen(function* () {
+                yield* injectDirectClearRun(inFlight.threadId, "run:inflight-clear", 2).pipe(
+                  Effect.orDie,
+                );
+                return { title: "STALE_PRE_CLEAR_TITLE" };
+              });
+            yield* titleService.execute({
+              threadId: inFlight.threadId,
+              requestId: inFlight.reqId,
+              kind: { type: "initial", messageId: inFlight.msgId },
+            });
+            const inFlightProj = yield* projectionStore.getThreadProjection(inFlight.threadId);
+            assert.isNull(inFlightProj.thread.titleRegeneration);
+            assert.notEqual(inFlightProj.thread.title, "STALE_PRE_CLEAR_TITLE");
+
+            const inFlightViaOrchestrator = yield* createArmedThread(
+              "inflight-orch",
+              "OLD_SECRET_INFLIGHT_704",
+            );
+            const prevRun = (yield* projectionStore.getThreadProjection(
+              inFlightViaOrchestrator.threadId,
+            )).runs[0]!;
+            const doneNow = yield* DateTime.now;
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("ev-done-orch-prev"),
+                  type: "run.updated",
+                  threadId: inFlightViaOrchestrator.threadId,
+                  runId: prevRun.id,
+                  occurredAt: doneNow,
+                  payload: { ...prevRun, status: "completed", completedAt: doneNow },
+                },
+              ],
+            });
+            titleBehavior = () =>
+              Effect.gen(function* () {
+                yield* threads
+                  .dispatch({
+                    type: "message.dispatch",
+                    commandId: CommandId.make("cmd:orch-clear"),
+                    threadId: inFlightViaOrchestrator.threadId,
+                    messageId: MessageId.make("msg:orch-clear"),
+                    text: "NEW_TOPIC_VIA_ORCH",
+                    attachments: [],
+                    modelSelection: codexSelection,
+                    freshContext: true,
+                    dispatchMode: { type: "defer_start" },
+                    createdBy: "user",
+                    creationSource: "web",
+                  })
+                  .pipe(Effect.orDie);
+                return { title: "STALE_PRE_CLEAR_TITLE" };
+              });
+            yield* titleService.execute({
+              threadId: inFlightViaOrchestrator.threadId,
+              requestId: inFlightViaOrchestrator.reqId,
+              kind: { type: "initial", messageId: inFlightViaOrchestrator.msgId },
+            });
+            const orchProj = yield* projectionStore.getThreadProjection(
+              inFlightViaOrchestrator.threadId,
+            );
+            assert.isNull(orchProj.thread.titleRegeneration);
+            assert.notEqual(orchProj.thread.title, "STALE_PRE_CLEAR_TITLE");
+
+            const callsBeforeRegen = seenCalls.length;
+            const regenReqId = CommandId.make("cmd:regen-empty-after-clear");
+            yield* threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: regenReqId,
+              threadId: delayed.threadId,
+              regenerateTitle: true,
+            });
+            yield* titleService.execute({
+              threadId: delayed.threadId,
+              requestId: regenReqId,
+              kind: { type: "regenerate" },
+            });
+            assert.equal(seenCalls.length, callsBeforeRegen);
+            const afterRegenProj = yield* projectionStore.getThreadProjection(delayed.threadId);
+            assert.isNull(afterRegenProj.thread.titleRegeneration);
+            assert.equal(afterRegenProj.thread.title, "New topic seed");
           }).pipe(Effect.provide(fullLayer));
         } finally {
           rmSync(tempRoot, { recursive: true, force: true });

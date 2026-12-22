@@ -20,7 +20,7 @@
 1. **普通对话**：`conversations.json` 与 `conversations/{id}.jsonl`
    - 保留显式标题、消息原文与顺序、角色身份、时间戳、Markdown 与代码块、推理思考（`reasoning`）、只读工具记录（`toolActivities`）、错误信息、归档与置顶状态；若旧普通对话缺少索引或标题为空，统一生成不依赖正文的中性标题（`旧版对话 YYYY-MM-DD · <6位稳定短号>`），避免把受限或分隔线前的用户原文泄漏到标题、列表、搜索摘要或链接中，同时保留显式旧标题与新版手动重命名，正文仍可在界面时间线与界面搜索中检索回看。
    - 同时解析用户消息与助手消息（含仅生成图、空文本或正文+生成图）的 `attachments`，统一受限于当前会话附件目录 `attachments/{conversationId}`。
-   - 完整保留 `contextDividers` 与 `contextLength`：分隔线之前的历史在用户界面时间线与界面搜索中可完整回看和检索，但在模型侧续聊、切换模型、恢复、派生交接、侧聊、合并回写、自动标题生成以及模型工具读取/检索（`t3_thread_read`、`t3_thread_search`）时严格执行旧版边界与新版「新话题」（`/clear` `freshContext`）边界的交集过滤（遇有效 `freshContext` 边界即停止向祖先追溯，同时保留计划任务 `scheduledTaskId` 的新会话特例；自动标题亦避免通过 `forkSource.title` 或 `previousTitle` 泄漏旧源或分隔前标题）。当旧索引中 `contextDividers` 或 `contextLength` 字段显式为 `null` 或类型损坏、分隔消息缺失/损坏，或 `conversations.json` 缺失/损坏导致普通对话成为孤立文件而无法确认边界时，均保持原文可回看并可继续发送新消息，同时显式提示且禁止自动向模型交接或通过模型工具读取边界不明的旧历史。索引完好且未设置或为空数组时按正常续聊处理，非迁移线程不受影响。
+   - 完整保留 `contextDividers` 与 `contextLength`：分隔线之前的历史在用户界面时间线与界面搜索中可完整回看和检索，但在模型侧续聊、切换模型、恢复、派生交接、侧聊、合并回写、运行启动期既有待发/侧聊交接、自动标题生成（含首次起标题、失败重试与在途返回）以及模型工具读取/检索（`t3_thread_read`、`t3_thread_search`）时严格执行旧版边界与新版「新话题」（`/clear` `freshContext`）边界的交集过滤（遇有效 `freshContext` 边界即停止向祖先追溯，同时保留计划任务 `scheduledTaskId` 的新会话特例；自动标题亦避免通过 `forkSource.title` 或 `previousTitle` 泄漏旧源或分隔前标题，并在换话题后干净结束旧标题任务、清理挂起状态且不覆盖新标题）。当旧索引中 `contextDividers` 或 `contextLength` 字段显式为 `null` 或类型损坏、分隔消息缺失/损坏，或 `conversations.json` 缺失/损坏导致普通对话成为孤立文件而无法确认边界时，均保持原文可回看并可继续发送新消息，同时显式提示且禁止自动向模型交接或通过模型工具读取边界不明的旧历史。索引完好且未设置或为空数组时按正常续聊处理，非迁移线程不受影响。
 2. **Agent 会话**：`agent-sessions.json`、`agent-workspaces.json` 与 `agent-sessions/{id}.jsonl`
    - 兼容旧扁平 `AgentMessage` 与 SDK `SDKMessage`（支持 `message.content` 字符串与多形态内容块、`<think>` 标签、内联 Base64 图片、工具调用与工具结果、压缩事件、权限拒绝、错误结果、Pi 用户可见记录）。
    - 保留原始文本首尾缩进与换行；同一轮共享 `message.id` 的递进快照按最后快照与首次出现顺序合并，不跨轮去重相同文本。
@@ -47,8 +47,8 @@
 其它安全约束：
 
 - 所有导入接口（`POST /api/xtwork/legacy-import/{sources,preview,execute}`）仅限已认证的本机桌面客户端访问，且写入入口要求 `orchestration.operate` 权限；`/sources` 支持 `includeCalendarAndVault` 参数，通用设置传入 `false` 以跳过 `inspectElectronSourceDir`（不打开 `planning.db` 也不读笔记库配置，避免仅有日程/笔记时产生空行或生成 `-wal`/`-shm`），插件页传入 `true` 保持按需展示。
-- 预览阶段完全只读，不创建目标工作区也不建账本表；预览指纹同时绑定来源快照、筛选范围与目标会话的计划动作；执行前若源内容或目标对话状态发生变化（例如另一窗口已有续聊）则立即拒绝写入并引导刷新预览（单项重试仅校验待重试会话的目标状态，不会因前次已成功会话的状态变化而失效）；原地追加与首次续聊交接在 SQLite 写事务内通过账本版本核对（`content_hash`、`min_continuation_ordinal`、`status` 与运行数）严格互斥，若续聊准备期间另一窗口提交了收紧边界的原地追加，事件落盘将回滚命令回执并由编排器按最新边界重试（重试耗尽则 fail-closed），避免 check-then-act 泄漏旧历史。
-- 所有新导入线程统一归入新版「无项目工作区（No project）」，且默认运行模式固定为最低权限 `approval-required`，绝不沿用旧权限或提升为全权限，也不改动已存在线程的权限或全局设置。
+- 预览阶段完全只读，不创建目标工作区也不建账本表；预览指纹同时绑定来源快照、筛选范围与目标会话的计划动作；执行前若源内容或目标对话状态发生变化（例如另一窗口已有续聊）则立即拒绝写入并引导刷新预览（单项重试仅校验待重试会话的目标状态，不会因前次已成功会话的状态变化而失效）；原地追加与首次续聊交接在 SQLite 写事务内通过账本版本核对（`content_hash`、`min_continuation_ordinal`、`status` 与运行数）严格互斥，若续聊准备期间另一窗口提交了收紧边界的原地追加，事件落盘将回滚命令回执并由编排器按最新边界重试（重试耗尽则 fail-closed 并向界面返回可读中文提示「旧版对话正在更新，这条消息还没发出。请稍后重试。」），避免 check-then-act 泄漏旧历史。
+- 所有新导入线程统一归入新版「无项目工作区（No project）」，且默认运行模式固定为最低权限 `approval-required`，绝不沿用旧权限或提升为全权限，也不改动已存在线程的权限或全局设置；前端展示层仅依据可靠的 `isScratch` 工作区元数据与默认占位标题在中文界面显示「无项目工作区」（侧栏、窗口标题、已归档分组与设置项一致，同时修复已归档时间行中文渲染），保持英文界面「No project」及用户手动命名为 `No project` 的真实项目不受影响（若远端/离线环境的 `serverConfig` 尚未加载导致无法确认 `isScratch`，则按安全原则回退显示原项目标题）。
 - 未配置模型渠道时仍可完整导入与查阅历史记录，不会自动向任何渠道发起网络请求；历史工具调用与思考仅作只读展示，不会重新执行。导入历史行仅自动加载已安全复制到新版附件目录的原生附件，不会在回看 Markdown/HTML 时自动通过 `media-file` 读取旧路径或本机外部图片/音视频，也不会自动加载外链图片、`<picture>` 主题源或站点图标（原文 Markdown 仍可查看与复制，且不影响新增消息的正规媒体预览）。
 - 附件在写入前按 `O_NOFOLLOW` 单次读取并校验 SHA-256，内容直接落盘且使用内容指纹参与目标标识生成，避免覆盖已被其他对话使用的旧附件或重放过期内容；预览时可读的健康附件若在执行期读取或写入失败（如目标目录不可写、磁盘空间不足或多附件后一项失败），该会话按原子事务回滚并清理本次已写文件，明确标记为失败可重试（不泄露动态异常路径或正文），不会落账为已导入而造成永久丢图；若进程在落盘后、数据库提交前被强杀，已落盘的确定性内容指纹附件文件在重试时可直接原样复用，因此无需引入高风险的目录级清理；源目录原本缺失、越界或超限的附件仍保留消息正文与提示。
 
@@ -67,4 +67,4 @@
 - 后端续聊上下文过滤策略：`overlay/files/apps/server/src/xtwork/legacyContinuationFilter.ts`
 - 后端 HTTP 路由：`overlay/files/apps/server/src/xtwork/legacyImportRoutes.ts`
 - 前端客户端与设置页：`overlay/files/apps/web/src/components/settings/legacyImportClient.ts`、`XtworkLegacyImportSection.tsx`、`XtworkPluginsSettings.tsx`
-- 上游最小补丁：`overlay/patches/075-xtwork-legacy-conversations.patch`（`ProjectionStore`、`EventSink`、`Orchestrator`、`ContextHandoffService`、`ProviderTurnStartService`、`ThreadTitleRegenerationService`、`ThreadSearch`、`OrchestratorMcpService`、`runtimeLayer`、`server`、`TimelineAssistantRows`、`TimelineUserMessageRow`、`TimelineWorkEntryRow`、`TimelineWorkGroupRows`、`ChatMarkdown`、`SettingsPanels`、`settingsSearch`、`tsconfig.effect.json`）
+- 上游最小补丁：`overlay/patches/075-xtwork-legacy-conversations.patch`（`ProjectionStore`、`EventSink`、`Orchestrator`、`ContextHandoffService`、`ProviderTurnStartService`、`ThreadTitleRegenerationService`、`ThreadSearch`、`OrchestratorMcpService`、`runtimeLayer`、`server`、`TimelineAssistantRows`、`TimelineUserMessageRow`、`TimelineWorkEntryRow`、`TimelineWorkGroupRows`、`ChatMarkdown`、`SettingsPanels`、`settingsSearch`、`ArchivedThreadsPanel`、`appInit`、`sidebarProjectGrouping`、`useSidebarProjectGroups`、`useSettingsProjectGroups`、`CommandPaletteLookups`、`projectGrouping`、`zh.json`、`tsconfig.effect.json`）

@@ -145,7 +145,7 @@ index ca6b5ff0..a90c2eb5 100644
  });
  
 diff --git a/apps/server/src/orchestration-v2/EventSink.ts b/apps/server/src/orchestration-v2/EventSink.ts
-index 69f59598..f95e0132 100644
+index 69f59598..28b70d6d 100644
 --- a/apps/server/src/orchestration-v2/EventSink.ts
 +++ b/apps/server/src/orchestration-v2/EventSink.ts
 @@ -44,6 +44,11 @@ import {
@@ -246,7 +246,7 @@ index 69f59598..f95e0132 100644
 +                acceptedAt: input.acceptedAt,
 +                resultSequence: 0,
 +                status: "rejected" as const,
-+                error: "Legacy continuation boundary changed during dispatch.",
++                error: "旧版对话正在更新，这条消息还没发出。请稍后重试。",
 +              },
 +              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
 +              committed: false as const,
@@ -265,7 +265,7 @@ index 69f59598..f95e0132 100644
        };
      });
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index c5369faf..b544414d 100644
+index c5369faf..09c4a5d9 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
 @@ -87,6 +87,17 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -359,7 +359,39 @@ index c5369faf..b544414d 100644
        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
      );
  
-@@ -8635,7 +8683,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8010,6 +8058,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         cause: "A fresh session can't start while a fork or merge is still being applied.",
+       });
+     }
++    if (
++      freshContext &&
++      command.scheduledTaskId === undefined &&
++      projection.thread.titleRegeneration != null &&
++      projection.thread.titleRegeneration.requestId !== command.commandId
++    ) {
++      const clearedThread: OrchestrationV2AppThread = {
++        ...projection.thread,
++        providerInstanceId: modelSelection.instanceId,
++        modelSelection,
++        titleRegeneration: null,
++        updatedAt: now,
++      };
++      const clearTitleEvent = yield* emit(
++        events,
++        command,
++      )({
++        type: "thread.metadata-updated",
++        threadId: command.threadId,
++        providerInstanceId: modelSelection.instanceId,
++        occurredAt: now,
++        payload: clearedThread,
++      });
++      projection = applyToProjection(projection, clearTitleEvent);
++    }
+     const ordinal = nextRunOrdinal(projection);
+     const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
+     const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
+@@ -8635,7 +8708,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      const portableForkItems =
        !requiresPortableFork || sourceProjection === null || sourceRun === null
          ? []
@@ -372,7 +404,7 @@ index c5369faf..b544414d 100644
              Effect.mapError(
                (cause) =>
                  new OrchestratorProjectionError({ threadId: sourceProjection.thread.id, cause }),
-@@ -8676,10 +8728,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8676,10 +8753,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              );
      // Without a source run the digest covers the parent's whole history: inherited fork rows
      // first, so the cap truncates them first, then imported and run items.
@@ -410,7 +442,7 @@ index c5369faf..b544414d 100644
          ? [null]
          : []),
      ];
-@@ -8687,7 +8763,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8687,7 +8788,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        !sideChatFork || sourceProjection === null
          ? []
          : [
@@ -421,7 +453,7 @@ index c5369faf..b544414d 100644
              ...(sideChatParentRunIds.length === 0
                ? []
                : visibleConversationItems(
-@@ -8902,16 +8980,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8902,16 +9005,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          }),
        );
      }
@@ -462,7 +494,7 @@ index c5369faf..b544414d 100644
              ),
            );
      const mergeBackHandoff =
-@@ -15508,10 +15605,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15508,10 +15630,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
    });
  
    /** `sideChatIds` are the live side chats a `thread.delete` cascades to, read under their locks. */
@@ -482,7 +514,7 @@ index c5369faf..b544414d 100644
    ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
      yield* Effect.annotateCurrentSpan({
        "orchestration_v2.command_id": command.commandId,
-@@ -15548,6 +15653,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15548,6 +15678,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
      // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
      if (
@@ -490,7 +522,7 @@ index c5369faf..b544414d 100644
        command.type === "message.dispatch" &&
        command.restartContinuationOfRunId === undefined &&
        (command.dispatchMode.type === "start_immediately" ||
-@@ -15559,7 +15665,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15559,7 +15690,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        );
      }
  
@@ -500,7 +532,7 @@ index c5369faf..b544414d 100644
        Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
        Effect.filterOrFail(
          (planned) =>
-@@ -15710,6 +15818,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15710,6 +15843,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ...(plan.updateDelegatedCompletionOnlyRunId === undefined
            ? {}
            : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
@@ -510,7 +542,7 @@ index c5369faf..b544414d 100644
        })
        .pipe(
          Effect.mapError(
-@@ -15722,6 +15833,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15722,6 +15858,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ),
        );
  
@@ -526,7 +558,7 @@ index c5369faf..b544414d 100644
 +      return yield* new OrchestratorDispatchError({
 +        commandId: command.commandId,
 +        commandType: command.type,
-+        cause: "Legacy continuation boundary changed concurrently during dispatch.",
++        cause: "旧版对话正在更新，这条消息还没发出。请稍后重试。",
 +      });
 +    }
 +
@@ -534,7 +566,7 @@ index c5369faf..b544414d 100644
        return yield* new OrchestratorCommandPreviouslyRejectedError({
          commandId: command.commandId,
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index be816dbd..91883f1e 100644
+index be816dbd..0bc4d241 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
 @@ -1,4 +1,10 @@
@@ -548,7 +580,15 @@ index be816dbd..91883f1e 100644
  import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
  import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
  import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
-@@ -442,6 +448,7 @@ export interface ProjectionTimelinePageOptions {
+@@ -7,6 +13,7 @@ import * as Stream from "effect/Stream";
+ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+ import { makeThreadFind } from "./ThreadFind.ts";
+ import { unsentManualContinuationSource } from "./manualContinuation.ts";
++import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
+ import type {
+   OrchestrationV2ThreadLinkMetadata,
+   OrchestrationV2SearchThreadInput,
+@@ -442,6 +449,7 @@ export interface ProjectionTimelinePageOptions {
    readonly attachmentId?: string;
    readonly view?: "messages" | "activity";
    readonly limit: number;
@@ -556,7 +596,18 @@ index be816dbd..91883f1e 100644
  }
  export interface ProjectionTimelinePage {
    readonly items: ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
-@@ -696,6 +703,12 @@ export interface ProjectionStoreV2Shape {
+@@ -689,13 +697,22 @@ export interface ProjectionStoreV2Shape {
+       | "contextHandoffs"
+       | "contextTransfers"
+       | "turnItems"
+-    > & { readonly hasConversation: boolean },
++    > & {
++      readonly hasConversation: boolean;
++      readonly freshContextTurnItems?: ReadonlyArray<OrchestrationV2TurnItem>;
++    },
+     ProjectionStoreV2Error
+   >;
+   readonly getTurnStartHistory: (
      threadId: ThreadId,
      runIds?: ReadonlyArray<RunId>,
    ) => Effect.Effect<ReadonlyArray<OrchestrationV2TurnItem>, ProjectionStoreV2Error>;
@@ -569,7 +620,41 @@ index be816dbd..91883f1e 100644
    readonly getThreadProjection: (
      threadId: ThreadId,
    ) => Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error>;
-@@ -5380,6 +5393,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -5301,6 +5318,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+               INDEXED BY orchestration_v2_projection_turn_items_run_ordinal_idx
+               WHERE thread_id = ${threadId} AND run_id = ${runId} ORDER BY ordinal ASC, turn_item_id ASC
+             `.pipe(Effect.flatMap(decodeRows(decodeTurnItemPayload, threadId)));
++            const earlierFreshRunIds = runs
++              .filter(
++                (candidate) =>
++                  candidate.freshContext === true &&
++                  candidate.id !== runId &&
++                  candidate.status !== "queued" &&
++                  !cancelledBeforeStart(candidate),
++              )
++              .map((candidate) => candidate.id);
++            const freshContextTurnItems =
++              earlierFreshRunIds.length === 0
++                ? ([] as ReadonlyArray<OrchestrationV2TurnItem>)
++                : yield* sql<PayloadRow>`
++                    SELECT payload_json FROM orchestration_v2_projection_turn_items
++                    WHERE thread_id = ${threadId}
++                      AND run_id IN ${sql.in(earlierFreshRunIds)}
++                      AND type = 'user_message'
++                    ORDER BY ordinal ASC, turn_item_id ASC
++                  `.pipe(Effect.flatMap(decodeRows(decodeTurnItemPayload, threadId)));
+             const providerSessions = yield* sql<PayloadRow>`
+               SELECT sessions.payload_json FROM orchestration_v2_projection_provider_sessions AS sessions
+               INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
+@@ -5351,6 +5387,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+               contextHandoffs,
+               contextTransfers,
+               turnItems,
++              freshContextTurnItems,
+             };
+           }),
+         )
+@@ -5380,6 +5417,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
          effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
      );
  
@@ -596,7 +681,7 @@ index be816dbd..91883f1e 100644
      const getThreadProjection: ProjectionStoreV2Shape["getThreadProjection"] = (threadId) =>
        sql
          .withTransaction(readProjection(threadId, new Set()))
-@@ -7720,6 +7753,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -7720,6 +7777,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
          .withTransaction(
            Effect.gen(function* () {
              const local =
@@ -604,7 +689,7 @@ index be816dbd..91883f1e 100644
                options.attachmentId === undefined &&
                Number.isSafeInteger(options.limit) &&
                options.limit >= 0 &&
-@@ -7731,21 +7765,55 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -7731,21 +7789,55 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                  : null;
              const whole = Effect.gen(function* () {
                const index = yield* readSnapshotTimelineIndex(threadId, false);
@@ -667,7 +752,7 @@ index be816dbd..91883f1e 100644
                  .map((row, position) => ({ ...row, position }))
                  .filter((row) =>
                    options.itemId === undefined
-@@ -7772,7 +7840,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -7772,7 +7864,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                const pageStart = page[0]?.position ?? (options.afterPosition ?? -1) + 1;
                return {
                  page,
@@ -676,7 +761,7 @@ index be816dbd..91883f1e 100644
                  hasMore:
                    options.beforePosition === undefined
                      ? matching.length > page.length
-@@ -9479,6 +9547,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -9479,6 +9571,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
        getThreadProjection: readOnReader(getThreadProjection),
        getTurnStartContext: readOnReader(getTurnStartContext),
        getTurnStartHistory: readOnReader(getTurnStartHistory),
@@ -686,7 +771,7 @@ index be816dbd..91883f1e 100644
        getRunningTurnContext: readOnReader(getRunningTurnContext),
        getThreadProviderContext: readOnReader(getThreadProviderContext),
 diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
-index 69b9003d..fb37ba94 100644
+index 69b9003d..986fcd9d 100644
 --- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 +++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 @@ -81,6 +81,7 @@ import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDeliv
@@ -697,10 +782,45 @@ index 69b9003d..fb37ba94 100644
  import { unsentManualContinuationSource } from "./manualContinuation.ts";
  import * as ProviderSessionManager from "./ProviderSessionManager.ts";
  import {
-@@ -1392,6 +1393,19 @@ export const layer: Layer.Layer<
+@@ -532,6 +533,20 @@ export const layer: Layer.Layer<
+           .filter((transfer) => transfer.type === "subagent_result")
+           .map((transfer) => transfer.id),
+       );
++      const runsThroughCurrent = projection.runs.filter(
++        (candidate) => candidate.ordinal <= run.ordinal,
++      );
++      const boundaryTurnItems =
++        projection.freshContextTurnItems === undefined ||
++        projection.freshContextTurnItems.length === 0
++          ? projection.turnItems
++          : [...projection.freshContextTurnItems, ...projection.turnItems];
++      const runContextBoundary = contextBoundaryOrdinal({
++        runs: runsThroughCurrent,
++        turnItems: boundaryTurnItems,
++      });
++      const effectiveHandoffFloor =
++        run.freshContext === true ? run.ordinal : runContextBoundary;
+       const isPendingForRun = (handoff: OrchestrationV2ContextHandoff, anyProviderThread = false) =>
+         handoff.status === "ready" &&
+         (handoff.targetRunId === run.id ||
+@@ -539,6 +554,8 @@ export const layer: Layer.Layer<
+             projection.runs.some(
+               (source) =>
+                 source.id === handoff.targetRunId &&
++                source.ordinal >= effectiveHandoffFloor &&
++                source.ordinal < run.ordinal &&
+                 (source.status === "failed" ||
+                   source.status === "interrupted" ||
+                   source.status === "cancelled" ||
+@@ -1391,7 +1408,23 @@ export const layer: Layer.Layer<
+           });
            const createdAt = yield* DateTime.now;
            const history = yield* projectionStore.getTurnStartHistory(input.threadId);
-           const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
+-          const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
++          const boundary = contextBoundaryOrdinal({
++            runs: runsThroughCurrent,
++            turnItems: history,
++          });
 +          const safeHistory =
 +            boundary === 0
 +              ? yield* applyLegacyContinuationPolicy({
@@ -717,7 +837,7 @@ index 69b9003d..fb37ba94 100644
            const from = Math.max(1, boundary);
            const handoff = yield* contextHandoffService.prepareProviderHandoff({
              threadId: projection.thread.id,
-@@ -1411,7 +1425,7 @@ export const layer: Layer.Layer<
+@@ -1411,7 +1444,7 @@ export const layer: Layer.Layer<
                      projection.thread,
                    )
                  : []),
@@ -852,10 +972,18 @@ index 3ad48b26..9533c773 100644
      const messageHits = matches
        .filter((match) => subjectById.has(match.threadId))
 diff --git a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts b/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
-index b161fd50..b5d8515b 100644
+index b161fd50..6a1eedef 100644
 --- a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
-@@ -26,8 +26,10 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+@@ -6,6 +6,7 @@ import {
+   type MessageId,
+   type OrchestrationV2AppThread,
+   type OrchestrationV2ConversationMessage,
++  type OrchestrationV2Run,
+   type RunId,
+   type ServerSettingsError,
+   TextGenerationError,
+@@ -26,8 +27,10 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
  import type { OrchestratorV2Error } from "./Orchestrator.ts";
  import * as ProjectStore from "./ProjectStore.ts";
  import { forkInheritedRunOrdinals, ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
@@ -866,7 +994,7 @@ index b161fd50..b5d8515b 100644
  
  import { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
  export { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
-@@ -108,18 +110,34 @@ const make = Effect.gen(function* () {
+@@ -108,18 +111,34 @@ const make = Effect.gen(function* () {
  
    const messagesThroughRun = Effect.fn("ThreadTitleRegenerationService.messagesThroughRun")(
      function* (threadId: ThreadId, runId: RunId, forkCreatedAt: DateTime.Utc) {
@@ -905,7 +1033,7 @@ index b161fd50..b5d8515b 100644
      },
    );
  
-@@ -128,6 +146,7 @@ const make = Effect.gen(function* () {
+@@ -128,6 +147,7 @@ const make = Effect.gen(function* () {
      thread: OrchestrationV2AppThread,
    ) {
      let title: string | undefined;
@@ -913,7 +1041,7 @@ index b161fd50..b5d8515b 100644
      const history: Array<ReadonlyArray<OrchestrationV2ConversationMessage>> = [];
      const seen = new Set([thread.id]);
      let current = thread;
-@@ -142,12 +161,23 @@ const make = Effect.gen(function* () {
+@@ -142,12 +162,85 @@ const make = Effect.gen(function* () {
        if (source === undefined) break;
        history.push(source.messages);
        title ??= source.thread.title;
@@ -937,10 +1065,72 @@ index b161fd50..b5d8515b 100644
 +            },
 +      hideSourceTitle,
 +    };
++  });
++
++  const findValidInitialMessage = (input: {
++    readonly threadId: ThreadId;
++    readonly messageId: MessageId;
++    readonly ownBoundary: number;
++    readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
++    readonly runs: ReadonlyArray<OrchestrationV2Run>;
++  }):
++    | {
++        readonly status: "valid";
++        readonly message: OrchestrationV2ConversationMessage;
++        readonly runOrdinal: number | undefined;
++      }
++    | { readonly status: "missing" }
++    | { readonly status: "invalidated" } => {
++    const message = input.messages.find(
++      (candidate) => candidate.id === input.messageId && !candidate.streaming,
++    );
++    if (message === undefined) {
++      return input.ownBoundary > 0 ? { status: "invalidated" } : { status: "missing" };
++    }
++    if (message.runId === null) {
++      return input.ownBoundary > 0 || isXtworkLegacyImportedThreadId(input.threadId)
++        ? { status: "invalidated" }
++        : { status: "valid", message, runOrdinal: undefined };
++    }
++    const messageRun = input.runs.find((candidate) => candidate.id === message.runId);
++    if (messageRun === undefined) {
++      return input.ownBoundary > 0
++        ? { status: "invalidated" }
++        : { status: "valid", message, runOrdinal: undefined };
++    }
++    if (messageRun.ordinal < input.ownBoundary || messageRun.status === "rolled_back") {
++      return { status: "invalidated" };
++    }
++    return { status: "valid", message, runOrdinal: messageRun.ordinal };
++  };
++
++  const verifyStillValid = Effect.fnUntraced(function* (
++    threadId: ThreadId,
++    requestId: CommandId,
++    expectedBoundary: number,
++    initialMessageRunOrdinal: number | undefined,
++  ) {
++    const current = yield* threads.getThreadRecords(threadId, ["runs", "turnItems"], {
++      turnItemTypes: ["user_message"],
++    });
++    if (current.thread.titleRegeneration?.requestId !== requestId) {
++      return "stale" as const;
++    }
++    const currentBoundary = contextBoundaryOrdinal({
++      runs: current.runs,
++      turnItems: current.turnItems,
++    });
++    if (currentBoundary > expectedBoundary) {
++      return "invalidated" as const;
++    }
++    if (initialMessageRunOrdinal !== undefined && initialMessageRunOrdinal < currentBoundary) {
++      return "invalidated" as const;
++    }
++    return "valid" as const;
    });
  
    const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
-@@ -156,10 +186,10 @@ const make = Effect.gen(function* () {
+@@ -156,10 +249,10 @@ const make = Effect.gen(function* () {
      const outcome: Outcome | { readonly status: "stale" } = yield* Effect.gen(function* () {
        const projection = yield* threads.getThreadRecords(
          input.threadId,
@@ -954,7 +1144,7 @@ index b161fd50..b5d8515b 100644
        );
        if (projection.thread.titleRegeneration?.requestId !== input.requestId) {
          return { status: "stale" as const };
-@@ -173,6 +203,11 @@ const make = Effect.gen(function* () {
+@@ -173,36 +266,72 @@ const make = Effect.gen(function* () {
          return { status: "failed" as const, message: "This thread's project no longer exists." };
        }
  
@@ -966,14 +1156,48 @@ index b161fd50..b5d8515b 100644
        let context: {
          readonly message: string;
          readonly attachments: ReadonlyArray<ChatAttachment>;
-@@ -190,19 +225,34 @@ const make = Effect.gen(function* () {
-                 attachments: message.attachments,
-               };
+       };
++      let initialMessageRunOrdinal: number | undefined;
+       if (input.kind.type === "initial") {
+-        const messageId = input.kind.messageId;
+-        const message = projection.messages.find(
+-          (candidate) => candidate.id === messageId && !candidate.streaming,
+-        );
+-        context =
+-          message === undefined
+-            ? { message: "", attachments: [] }
+-            : {
+-                message: isAttachmentOnlyBootstrapPrompt(message.text) ? "" : message.text,
+-                attachments: message.attachments,
+-              };
++        const checked = findValidInitialMessage({
++          threadId: input.threadId,
++          messageId: input.kind.messageId,
++          ownBoundary,
++          messages: projection.messages,
++          runs: projection.runs,
++        });
++        if (checked.status === "invalidated") {
++          return { status: "unchanged" as const };
++        }
++        if (checked.status === "missing") {
++          context = { message: "", attachments: [] };
++        } else {
++          initialMessageRunOrdinal = checked.runOrdinal;
++          context = {
++            message: isAttachmentOnlyBootstrapPrompt(checked.message.text)
++              ? ""
++              : checked.message.text,
++            attachments: checked.message.attachments,
++          };
++        }
        } else {
 -        context = formatThreadTitleContext(
 -          projection.messages.filter((message) => !message.streaming),
 +        const allowedRunIds = new Set(
-+          projection.runs.filter((run) => run.ordinal >= ownBoundary).map((run) => run.id),
++          projection.runs
++            .filter((run) => run.ordinal >= ownBoundary && run.status !== "rolled_back")
++            .map((run) => run.id),
 +        );
 +        const eligibleMessages = projection.messages.filter(
 +          (message) =>
@@ -982,7 +1206,10 @@ index b161fd50..b5d8515b 100644
 +              ? ownBoundary === 0 && !isXtworkLegacyImportedThreadId(input.threadId)
 +              : allowedRunIds.has(message.runId)),
          );
-+        if (isXtworkLegacyImportedThreadId(input.threadId) && eligibleMessages.length === 0) {
++        if (
++          (isXtworkLegacyImportedThreadId(input.threadId) || ownBoundary > 0) &&
++          eligibleMessages.length === 0
++        ) {
 +          return { status: "unchanged" as const };
 +        }
 +        context = formatThreadTitleContext(eligibleMessages);
@@ -1011,7 +1238,7 @@ index b161fd50..b5d8515b 100644
        if (
          context.message.length === 0 &&
          context.attachments.length === 0 &&
-@@ -222,12 +272,18 @@ const make = Effect.gen(function* () {
+@@ -222,17 +351,47 @@ const make = Effect.gen(function* () {
        const worktreeExists =
          worktreePath !== null &&
          (yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => false)));
@@ -1019,6 +1246,18 @@ index b161fd50..b5d8515b 100644
 +        ownBoundary > 0 ||
 +        isXtworkLegacyImportedThreadId(input.threadId) ||
 +        inheritedResult.hideSourceTitle;
++      const beforeStatus = yield* verifyStillValid(
++        input.threadId,
++        input.requestId,
++        ownBoundary,
++        initialMessageRunOrdinal,
++      );
++      if (beforeStatus === "stale") {
++        return { status: "stale" as const };
++      }
++      if (beforeStatus === "invalidated") {
++        return { status: "unchanged" as const };
++      }
        const result = yield* textGeneration.generateThreadTitle({
          cwd: worktreeExists ? worktreePath : project.value.workspaceRoot,
          message: context.message,
@@ -1031,6 +1270,23 @@ index b161fd50..b5d8515b 100644
          ...(inherited === undefined ? {} : { forkSource: inherited }),
          instructions: settings.threadTitleInstructions,
          modelSelection: settings.textGenerationModelSelection,
+         projectId: projection.thread.projectId,
+       });
++      const afterStatus = yield* verifyStillValid(
++        input.threadId,
++        input.requestId,
++        ownBoundary,
++        initialMessageRunOrdinal,
++      );
++      if (afterStatus === "stale") {
++        return { status: "stale" as const };
++      }
++      if (afterStatus === "invalidated") {
++        return { status: "unchanged" as const };
++      }
+       const generatedTitle = result.title.trim();
+       const lowerTitle = generatedTitle.toLowerCase();
+       const isDegenerateTitle =
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
 index 9c36a7fc..ffdd737a 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.ts
@@ -1071,6 +1327,32 @@ index 496203a0..f5088da2 100644
    Layer.provide(XtworkModelChannels.layer),
  );
  
+diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
+index ae8e685c..05170cdd 100644
+--- a/apps/web/src/appInit.tsx
++++ b/apps/web/src/appInit.tsx
+@@ -7,6 +7,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts";
+ import type { ClientSettings } from "@t3tools/contracts/settings";
+ import { createBrowserHistory, createHashHistory } from "@tanstack/react-router";
+ import * as Schema from "effect/Schema";
++import { msg } from "gt-react";
+ 
+ import { applyAppearanceContrast } from "./appearanceContrast";
+ import { applyAppearanceFontVariables, TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "./appearanceFonts";
+@@ -173,7 +174,12 @@ function startDocumentTitle(router: AppRouter): void {
+         primaryServerVersion:
+           appAtomRegistry.get(primaryServerConfigAtom)?.environment.serverVersion ?? null,
+       }),
+-      projectTitle: project?.title ?? null,
++      projectTitle:
++        project === null
++          ? null
++          : project.isScratch === true && project.title === "No project"
++            ? m(msg("No project"))
++            : project.title,
+       threadTitle: thread?.title ?? null,
+       ...(getClientSettings().screenReaderWindowTitle && {
+         screenReader: {
 diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
 index 852237c9..12d3e168 100644
 --- a/apps/web/src/components/ChatMarkdown.tsx
@@ -1151,6 +1433,35 @@ index 852237c9..12d3e168 100644
      const { className, style: _style, width, height, ...imageProps } = props;
      const authoredSizeStyle = authoredImageSizeStyle(width, height);
      const imageSource = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
+diff --git a/apps/web/src/components/CommandPaletteLookups.ts b/apps/web/src/components/CommandPaletteLookups.ts
+index 75e94a33..c9a7db79 100644
+--- a/apps/web/src/components/CommandPaletteLookups.ts
++++ b/apps/web/src/components/CommandPaletteLookups.ts
+@@ -3,7 +3,7 @@ import {
+   type EnvironmentId,
+   resolveEnvironmentMachineKind,
+ } from "@t3tools/contracts";
+-import { useGT } from "gt-react";
++import { useGT, useMessages } from "gt-react";
+ 
+ import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
+ import { useClientSettings } from "../hooks/useSettings";
+@@ -60,6 +60,7 @@ export const selectCommandPaletteClientSettings = (settings: ClientSettings) =>
+ });
+ 
+ export function useSortedProjectGroups(environmentLabelById: ReadonlyMap<EnvironmentId, string>) {
++  const m = useMessages();
+   const projects = useProjects();
+   const threads = useVisibleThreadShells();
+   const projectOrder = useUiStateStore((store) => store.projectOrder);
+@@ -83,6 +84,7 @@ export function useSortedProjectGroups(environmentLabelById: ReadonlyMap<Environ
+     settings: projectGroupingSettings,
+     primaryEnvironmentId,
+     resolveEnvironmentLabel: (environmentId) => environmentLabelById.get(environmentId) ?? null,
++    resolve: m,
+   });
+   return sortLogicalProjectsForSidebar(
+     unsortedProjectGroups,
 diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
 index e86a23b2..8508da6c 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
@@ -1635,6 +1946,113 @@ index 05b503cf..186aee60 100644
 +  }
 +  return typeof input.id === "string" && input.id.startsWith(LEGACY_IMPORT_ITEM_ID_PREFIX);
 +}
+diff --git a/apps/web/src/components/settings/ArchivedThreadsPanel.tsx b/apps/web/src/components/settings/ArchivedThreadsPanel.tsx
+index c44d37a3..3ae66f64 100644
+--- a/apps/web/src/components/settings/ArchivedThreadsPanel.tsx
++++ b/apps/web/src/components/settings/ArchivedThreadsPanel.tsx
+@@ -4,6 +4,7 @@ import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
+ import { Spinner } from "~/components/ui/spinner";
+ import { ArchiveIcon, ArchiveX, Trash2Icon } from "lucide-react";
+ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
++import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+ import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
+ import {
+   type AtomCommandResult,
+@@ -12,20 +13,33 @@ import {
+   squashAtomCommandFailure,
+ } from "@t3tools/client-runtime/state/runtime";
+ import { useSettingsScope } from "./SettingsScopeContext";
++import { useRelativeTimeState } from "../../hooks/useRelativeTimeState";
+ import { useThreadActions } from "../../hooks/useThreadActions";
+ import { readLocalApi } from "../../localApi";
+ import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
+-import { RelativeTime } from "../RelativeTime";
+ import { Button } from "../ui/button";
+ import { stackedThreadToast, toastManager } from "../ui/toast";
+ import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
+ import { useSearchableSetting } from "./settingsSearch";
+ import { ProjectFavicon } from "../ProjectFavicon";
+ 
+-import { msg, T, useGT, useMessages } from "gt-react";
++import { msg, useGT, useMessages } from "gt-react";
+ import { useRef, useState } from "react";
+ import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
+ 
++function ArchivedThreadMeta(props: {
++  readonly archivedAt: string;
++  readonly createdAt: string;
++}) {
++  const gt = useGT();
++  const archived = useRelativeTimeState(props.archivedAt);
++  const created = useRelativeTimeState(props.createdAt);
++  return gt("Archived {archived} · Created {created}", {
++    archived: archived.status === "relative" ? archived.label : "",
++    created: created.status === "relative" ? created.label : "",
++  });
++}
++
+ const ARCHIVE_ACTIONS = [
+   {
+     action: "unarchive",
+@@ -104,6 +118,18 @@ export function ArchivedThreadsPanel() {
+         ),
+       ),
+     );
++    const serverConfigByEnvId = new Map(
++      environments.map(
++        (environment) => [environment.environmentId, environment.serverConfig] as const,
++      ),
++    );
++    const scratchMemberKeys = new Set(
++      projectGroups.flatMap((group) =>
++        group.memberProjects
++          .filter((member) => member.isScratch)
++          .map((member) => `${member.environmentId}:${member.id}`),
++      ),
++    );
+ 
+     const archivedProjects = Array.from(projectsByEnvironmentAndId.values());
+     const groups = new Map<
+@@ -131,9 +157,22 @@ export function ArchivedThreadsPanel() {
+         if (group) {
+           group.threads.push(...projectThreads);
+         } else {
++          const envConfig = serverConfigByEnvId.get(project.environmentId);
++          const projectIsScratch =
++            scratchMemberKeys.has(physicalProjectKey) ||
++            isScratchProject(
++              project,
++              envConfig?.scratchWorkspaceRoot,
++              envConfig?.scratchWorkspaceRoots,
++            );
++          const displayTitle =
++            logicalGroup?.displayName ??
++            (projectIsScratch && project.title === "No project"
++              ? m(msg("No project"))
++              : project.title);
+           groups.set(groupKey, {
+             project,
+-            title: logicalGroup?.displayName ?? project.title,
++            title: displayTitle,
+             threads: projectThreads,
+           });
+         }
+@@ -260,11 +299,10 @@ export function ArchivedThreadsPanel() {
+                   description={
+                     <span className={hasMultipleEnvironments ? "block truncate" : undefined}>
+                       {hasMultipleEnvironments ? `${thread.environmentLabel} · ` : null}
+-                      <T>
+-                        Archived <RelativeTime timestamp={thread.archivedAt ?? thread.createdAt} />
+-                        {" \u00b7 Created "}
+-                        <RelativeTime timestamp={thread.createdAt} />
+-                      </T>
++                      <ArchivedThreadMeta
++                        archivedAt={thread.archivedAt ?? thread.createdAt}
++                        createdAt={thread.createdAt}
++                      />
+                     </span>
+                   }
+                   control={
 diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
 index db6c2f70..4d07749f 100644
 --- a/apps/web/src/components/settings/SettingsPanels.tsx
@@ -1684,6 +2102,137 @@ index 60c22346..30990c8e 100644
    {
      id: "storage-artifacts",
      title: msg("Artifacts and logs"),
+diff --git a/apps/web/src/components/settings/useSettingsProjectGroups.ts b/apps/web/src/components/settings/useSettingsProjectGroups.ts
+index 4986d1d4..de58ebfb 100644
+--- a/apps/web/src/components/settings/useSettingsProjectGroups.ts
++++ b/apps/web/src/components/settings/useSettingsProjectGroups.ts
+@@ -1,9 +1,11 @@
++import { useMessages } from "gt-react";
+ import { useClientSettings } from "../../hooks/useSettings";
+ import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
+ import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
+ import { useProjects } from "../../state/entities";
+ 
+ export function useSettingsProjectGroups() {
++  const m = useMessages();
+   const projects = useProjects();
+   // Avoid object selector identities that rebuild groups and every settings row on each write.
+   const sidebarProjectGroupingMode = useClientSettings(
+@@ -20,5 +22,6 @@ export function useSettingsProjectGroups() {
+     settings: { sidebarProjectGroupingMode, sidebarProjectGroupingOverrides },
+     primaryEnvironmentId,
+     resolveEnvironmentLabel: (id) => labels.get(id) ?? null,
++    resolve: m,
+   }).sort((a, b) => a.displayName.localeCompare(b.displayName));
+ }
+diff --git a/apps/web/src/hooks/useSidebarProjectGroups.ts b/apps/web/src/hooks/useSidebarProjectGroups.ts
+index 88210360..7cf1c78e 100644
+--- a/apps/web/src/hooks/useSidebarProjectGroups.ts
++++ b/apps/web/src/hooks/useSidebarProjectGroups.ts
+@@ -1,3 +1,4 @@
++import { useMessages } from "gt-react";
+ import { orderItemsByPreferredIds, sortSidebarV2ProjectGroups } from "../components/Sidebar.logic";
+ import {
+   getProjectOrderKey,
+@@ -10,6 +11,7 @@ import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore"
+ import { useClientSettings } from "./useSettings";
+ 
+ export function useSidebarProjectGroups() {
++  const m = useMessages();
+   const projects = useProjects();
+   // Activity order lags a running thread's streaming ticks until its next
+   // real change; reading every tick re-rendered the whole sidebar with it.
+@@ -38,6 +40,7 @@ export function useSidebarProjectGroups() {
+     settings: groupingSettings,
+     primaryEnvironmentId,
+     resolveEnvironmentLabel: (environmentId) => labels.get(environmentId) ?? null,
++    resolve: m,
+   });
+   return sortSidebarV2ProjectGroups(unsortedGroups, threads, sortOrder, delegatedUnderParent);
+ }
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index f7d9f049..01afdee2 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -1,4 +1,7 @@
+ {
++  "944a010b42960c1e": "无项目工作区",
++  "442d8052840cb9a2": "无项目工作区位置",
++  "2a364723e6e2978e": "归档于 {archived} · 创建于 {created}",
+   "ec12ab09b6db5c40": "选择界面显示语言。",
+   "22b5bc4b64f18ca9": "远程连接",
+   "435c0011b2e8fea7": "模型渠道",
+@@ -674,7 +677,7 @@
+   "a38af621f8debde9": "此环境没有登录状态。",
+   "824399675009e523": "来源环境未连接。",
+   "c67f4c995f7463d0": "无文件夹对话的文件夹尚未同步到此设备。请重试。",
+-  "29d8f46d9cf75b32": "无文件夹",
++  "29d8f46d9cf75b32": "无项目工作区",
+   "0c4f94983b71ebde": "{count, plural, other {移除工作副本“{label}”并删除其 {count} 个对话？}}",
+   "8153db8ebc900c1f": "{count, plural, other {移除文件夹“{label}”并删除其 {count} 个对话？}}",
+   "2846d078c8fb289e": "移除工作副本“{label}”？",
+diff --git a/apps/web/src/sidebarProjectGrouping.ts b/apps/web/src/sidebarProjectGrouping.ts
+index 8209922a..ff53eb52 100644
+--- a/apps/web/src/sidebarProjectGrouping.ts
++++ b/apps/web/src/sidebarProjectGrouping.ts
+@@ -10,6 +10,7 @@ import {
+   type ProjectGroupingSettings,
+ } from "@t3tools/client-runtime/state/project-grouping";
+ import { msg } from "gt-react";
++import type { MessageResolver } from "./i18n/messages";
+ 
+ import type { Project } from "./types";
+ 
+@@ -147,13 +148,17 @@ export function buildSidebarProjectSnapshots(input: {
+   resolveEnvironmentLabel: (environmentId: EnvironmentId) => string | null;
+   isDesktopLocalEnvironment?: (environmentId: EnvironmentId) => boolean;
+   isWslEnvironment?: (environmentId: EnvironmentId) => boolean;
++  resolve?: MessageResolver;
+ }): SidebarProjectSnapshot[] {
+-  return buildProjectGroups({
+-    projects: input.projects,
+-    groupScratchProjects: input.groupScratchProjects ?? false,
+-    settings: input.settings,
+-    preferredEnvironmentId: input.primaryEnvironmentId,
+-  }).map((group): SidebarProjectSnapshot => {
++  return buildProjectGroups(
++    {
++      projects: input.projects,
++      groupScratchProjects: input.groupScratchProjects ?? false,
++      settings: input.settings,
++      preferredEnvironmentId: input.primaryEnvironmentId,
++    },
++    input.resolve,
++  ).map((group): SidebarProjectSnapshot => {
+     const members = group.members.map(
+       ({ physicalProjectKey, project }): SidebarProjectGroupMember => ({
+         ...project,
+diff --git a/packages/client-runtime/src/state/projectGrouping.ts b/packages/client-runtime/src/state/projectGrouping.ts
+index 3fcddf3d..a85744e0 100644
+--- a/packages/client-runtime/src/state/projectGrouping.ts
++++ b/packages/client-runtime/src/state/projectGrouping.ts
+@@ -376,6 +376,9 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
+   }
+ 
+   const preferredEnvironmentId = input.preferredEnvironmentId ?? null;
++  const usesDefaultScratchTitle = (
++    project: Pick<EnvironmentProject, "isScratch" | "title">,
++  ) => project.isScratch === true && project.title === "No project";
+   return Array.from(groupedMembers, ([key, members]) => {
+     const representative =
+       (preferredEnvironmentId
+@@ -384,7 +387,10 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
+     return {
+       key,
+       label:
+-        input.groupScratchProjects && representative.isScratch
++        (input.groupScratchProjects &&
++          representative.isScratch &&
++          members.every((member) => usesDefaultScratchTitle(member.project))) ||
++        (members.length === 1 && usesDefaultScratchTitle(representative))
+           ? resolve(msg("No project"))
+           : members.length > 1
+             ? deriveProjectGroupLabel({
 diff --git a/tsconfig.effect.json b/tsconfig.effect.json
 index 19f3121c..4590ef76 100644
 --- a/tsconfig.effect.json
