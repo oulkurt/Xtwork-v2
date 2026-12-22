@@ -3200,6 +3200,7 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
             const eventSink = yield* EventSink.EventSinkV2;
             const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
             const threads = yield* ThreadManagementService.ThreadManagementService;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
             const titleService = yield* ThreadTitleRegenerationService.ThreadTitleRegenerationService;
             const scratchRoot = join(tempRoot, "scratch-project");
             mkdirSync(scratchRoot, { recursive: true });
@@ -3467,6 +3468,137 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
             const afterRegenProj = yield* projectionStore.getThreadProjection(delayed.threadId);
             assert.isNull(afterRegenProj.thread.titleRegeneration);
             assert.equal(afterRegenProj.thread.title, "New topic seed");
+
+            const runQueuedFreshCase = (input: {
+              readonly suffix: string;
+              readonly initialText: string;
+              readonly queuedText: string;
+              readonly modelSelection: typeof codexSelection | {
+                readonly instanceId: ProviderInstanceId;
+                readonly model: string;
+              };
+              readonly scheduledTaskId?: ScheduledTaskId;
+            }) =>
+              Effect.gen(function* () {
+                const armed = yield* createArmedThread(input.suffix, input.initialText);
+                const initialProj = yield* projectionStore.getThreadProjection(armed.threadId);
+                const firstRun = initialProj.runs[0]!;
+                const startTs = yield* DateTime.now;
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make(`ev-running:${input.suffix}:r1`),
+                      type: "run.updated",
+                      threadId: armed.threadId,
+                      runId: firstRun.id,
+                      occurredAt: startTs,
+                      payload: { ...firstRun, status: "running", startedAt: startTs },
+                    },
+                  ],
+                });
+                const queuedMsgId = MessageId.make(`msg:${input.suffix}:enqueue`);
+                yield* threads.dispatch({
+                  type: "message.dispatch",
+                  commandId: CommandId.make(`cmd:${input.suffix}:enqueue`),
+                  threadId: armed.threadId,
+                  messageId: queuedMsgId,
+                  text: input.queuedText,
+                  attachments: [],
+                  modelSelection: input.modelSelection,
+                  freshContext: true,
+                  ...(input.scheduledTaskId === undefined
+                    ? {}
+                    : { scheduledTaskId: input.scheduledTaskId }),
+                  dispatchMode: { type: "queue_after_active" },
+                  createdBy: "user",
+                  creationSource: "web",
+                });
+                const whileQueuedProj = yield* projectionStore.getThreadProjection(armed.threadId);
+                assert.equal(whileQueuedProj.thread.titleRegeneration?.requestId, armed.reqId);
+                const queuedRun = whileQueuedProj.runs.find(
+                  (r) => r.userMessageId === queuedMsgId && r.status === "queued",
+                )!;
+                assert.isDefined(queuedRun);
+                const ts = yield* DateTime.now;
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make(`ev-complete:${input.suffix}:r1`),
+                      type: "run.updated",
+                      threadId: armed.threadId,
+                      runId: firstRun.id,
+                      occurredAt: ts,
+                      payload: { ...firstRun, status: "completed", startedAt: startTs, completedAt: ts },
+                    },
+                  ],
+                });
+                yield* orchestrator.resumeQueuedRuns;
+                const afterStartProj = yield* projectionStore.getThreadProjection(armed.threadId);
+                assert.equal(
+                  afterStartProj.runs.find((r) => r.id === queuedRun.id)?.status,
+                  "starting",
+                );
+                return { armed, afterStartProj };
+              });
+
+            const switchedCase = yield* runQueuedFreshCase({
+              suffix: "queued-clear",
+              initialText: "OLD_SECRET_QUEUED_705",
+              queuedText: "QUEUED_CLEAR_NEW_TOPIC",
+              modelSelection: {
+                instanceId: codexSelection.instanceId,
+                model: "gpt-5.2-codex",
+              },
+            });
+            assert.isNull(switchedCase.afterStartProj.thread.titleRegeneration);
+            assert.equal(
+              switchedCase.afterStartProj.thread.modelSelection.model,
+              "gpt-5.2-codex",
+            );
+            yield* threads.dispatch({
+              type: "thread.title.regeneration.complete",
+              commandId: CommandId.make("cmd:queued-clear-late-complete"),
+              threadId: switchedCase.armed.threadId,
+              requestId: switchedCase.armed.reqId,
+              title: "STALE_PRE_CLEAR_TITLE",
+            });
+            const afterSwitchedLateProj = yield* projectionStore.getThreadProjection(
+              switchedCase.armed.threadId,
+            );
+            assert.isNull(afterSwitchedLateProj.thread.titleRegeneration);
+            assert.equal(afterSwitchedLateProj.thread.title, "New topic seed");
+
+            const sameModelCase = yield* runQueuedFreshCase({
+              suffix: "queued-clear-same",
+              initialText: "OLD_SECRET_QUEUED_706",
+              queuedText: "QUEUED_CLEAR_SAME_MODEL",
+              modelSelection: codexSelection,
+            });
+            assert.isNull(sameModelCase.afterStartProj.thread.titleRegeneration);
+            yield* threads.dispatch({
+              type: "thread.title.regeneration.complete",
+              commandId: CommandId.make("cmd:queued-clear-same-late-complete"),
+              threadId: sameModelCase.armed.threadId,
+              requestId: sameModelCase.armed.reqId,
+              title: "STALE_PRE_CLEAR_TITLE",
+            });
+            const afterSameLateProj = yield* projectionStore.getThreadProjection(
+              sameModelCase.armed.threadId,
+            );
+            assert.isNull(afterSameLateProj.thread.titleRegeneration);
+            assert.equal(afterSameLateProj.thread.title, "New topic seed");
+
+            const schedCase = yield* runQueuedFreshCase({
+              suffix: "queued-sched",
+              initialText: "OLD_TOPIC_SCHED_707",
+              queuedText: "QUEUED_SCHED_FRESH",
+              modelSelection: codexSelection,
+              scheduledTaskId: ScheduledTaskId.make("sched-queued-1"),
+            });
+            assert.equal(
+              schedCase.afterStartProj.thread.titleRegeneration?.requestId,
+              schedCase.armed.reqId,
+            );
           }).pipe(Effect.provide(fullLayer));
         } finally {
           rmSync(tempRoot, { recursive: true, force: true });

@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.activity.test.ts b/apps/server/src/mcp/OrchestratorMcpService.activity.test.ts
-index 4a7b08fb..41f8faf4 100644
+index 4a7b08f..41f8faf 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.activity.test.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.activity.test.ts
 @@ -509,9 +509,14 @@ it("readThread returns the newest items that fit the response budget", async ()
@@ -21,7 +21,7 @@ index 4a7b08fb..41f8faf4 100644
      // Claude Code saves results over ~50k chars of this JSON to a file instead of showing them.
      expect(JSON.stringify(result).length).toBeLessThan(31_000);
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 3d60cc61..a30117f8 100644
+index 3d60cc6..a30117f 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -3727,6 +3727,7 @@ const make = Effect.gen(function* () {
@@ -33,7 +33,7 @@ index 3d60cc61..a30117f8 100644
          })
          .pipe(Effect.mapError(threadManagementFailure));
 diff --git a/apps/server/src/orchestration-v2/ContextHandoffService.ts b/apps/server/src/orchestration-v2/ContextHandoffService.ts
-index ca6b5ff0..a90c2eb5 100644
+index ca6b5ff..a90c2eb 100644
 --- a/apps/server/src/orchestration-v2/ContextHandoffService.ts
 +++ b/apps/server/src/orchestration-v2/ContextHandoffService.ts
 @@ -25,7 +25,9 @@ import {
@@ -145,7 +145,7 @@ index ca6b5ff0..a90c2eb5 100644
  });
  
 diff --git a/apps/server/src/orchestration-v2/EventSink.ts b/apps/server/src/orchestration-v2/EventSink.ts
-index 69f59598..28b70d6d 100644
+index 69f5959..28b70d6 100644
 --- a/apps/server/src/orchestration-v2/EventSink.ts
 +++ b/apps/server/src/orchestration-v2/EventSink.ts
 @@ -44,6 +44,11 @@ import {
@@ -265,7 +265,7 @@ index 69f59598..28b70d6d 100644
        };
      });
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index c5369faf..09c4a5d9 100644
+index c5369fa..be4d6c4 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
 @@ -87,6 +87,17 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -294,7 +294,41 @@ index c5369faf..09c4a5d9 100644
    ProjectionStoreV2,
    type ProjectionRecordField,
    type ProjectionTimelinePage,
-@@ -1779,20 +1791,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -1456,6 +1468,33 @@ function sessionsReleasedByFreshContext(
+ 
+ const FRESH_CONTEXT_DETACH_REASON = "Started a fresh session.";
+ 
++function clearedTitleRegenerationOnFreshStart(input: {
++  readonly freshContext: boolean;
++  readonly scheduledTaskId: OrchestrationV2ConversationMessage["scheduledTaskId"];
++  readonly thread: OrchestrationV2AppThread;
++  readonly providerInstanceId: ModelSelection["instanceId"];
++  readonly modelSelection: ModelSelection;
++  readonly now: DateTime.Utc;
++  readonly preserveRequestId?: CommandId | undefined;
++}): OrchestrationV2AppThread | null {
++  if (
++    !input.freshContext ||
++    input.scheduledTaskId !== undefined ||
++    input.thread.titleRegeneration == null ||
++    (input.preserveRequestId !== undefined &&
++      input.thread.titleRegeneration.requestId === input.preserveRequestId)
++  ) {
++    return null;
++  }
++  return {
++    ...input.thread,
++    providerInstanceId: input.providerInstanceId,
++    modelSelection: input.modelSelection,
++    titleRegeneration: null,
++    updatedAt: input.now,
++  };
++}
++
+ function uniqueSessions(
+   sessions: ReadonlyArray<OrchestrationV2ProviderSession>,
+ ): ReadonlyArray<OrchestrationV2ProviderSession> {
+@@ -1779,20 +1818,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
            );
  
@@ -359,23 +393,78 @@ index c5369faf..09c4a5d9 100644
        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
      );
  
-@@ -8010,6 +8058,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3091,27 +3166,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       const detachReason = freshContext
+         ? FRESH_CONTEXT_DETACH_REASON
+         : "Provider or model selection changed.";
+-      yield* writeSystemEvents(
+-        [
+-          ...(selectionChanged
+-            ? [
+-                {
+-                  type:
+-                    queuedRun.providerInstanceId === projection.thread.providerInstanceId
+-                      ? ("thread.model-selection-updated" as const)
+-                      : ("thread.provider-switched" as const),
+-                  threadId,
++      const clearedTitleThread = clearedTitleRegenerationOnFreshStart({
++        freshContext,
++        scheduledTaskId: queuedMessage.scheduledTaskId,
++        thread: projection.thread,
++        providerInstanceId: queuedRun.providerInstanceId,
++        modelSelection: queuedRun.modelSelection,
++        now,
++      });
++      const threadUpdateEvents =
++        selectionChanged || clearedTitleThread !== null
++          ? [
++              {
++                type: selectionChanged
++                  ? queuedRun.providerInstanceId === projection.thread.providerInstanceId
++                    ? ("thread.model-selection-updated" as const)
++                    : ("thread.provider-switched" as const)
++                  : ("thread.metadata-updated" as const),
++                threadId,
++                providerInstanceId: queuedRun.providerInstanceId,
++                occurredAt: now,
++                payload: clearedTitleThread ?? {
++                  ...projection.thread,
+                   providerInstanceId: queuedRun.providerInstanceId,
+-                  occurredAt: now,
+-                  payload: {
+-                    ...projection.thread,
+-                    providerInstanceId: queuedRun.providerInstanceId,
+-                    modelSelection: queuedRun.modelSelection,
+-                    updatedAt: now,
+-                  },
++                  modelSelection: queuedRun.modelSelection,
++                  updatedAt: now,
+                 },
+-              ]
+-            : []),
++              },
++            ]
++          : [];
++      yield* writeSystemEvents(
++        [
++          ...threadUpdateEvents,
+           ...(handoff === null || transferId === null || latestHandoffRun === undefined
+             ? []
+             : [
+@@ -8010,6 +8096,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          cause: "A fresh session can't start while a fork or merge is still being applied.",
        });
      }
-+    if (
-+      freshContext &&
-+      command.scheduledTaskId === undefined &&
-+      projection.thread.titleRegeneration != null &&
-+      projection.thread.titleRegeneration.requestId !== command.commandId
-+    ) {
-+      const clearedThread: OrchestrationV2AppThread = {
-+        ...projection.thread,
-+        providerInstanceId: modelSelection.instanceId,
-+        modelSelection,
-+        titleRegeneration: null,
-+        updatedAt: now,
-+      };
++    const clearedTitleThread = clearedTitleRegenerationOnFreshStart({
++      freshContext,
++      scheduledTaskId: command.scheduledTaskId,
++      thread: projection.thread,
++      providerInstanceId: modelSelection.instanceId,
++      modelSelection,
++      now,
++      preserveRequestId: command.commandId,
++    });
++    if (clearedTitleThread !== null) {
 +      const clearTitleEvent = yield* emit(
 +        events,
 +        command,
@@ -384,14 +473,14 @@ index c5369faf..09c4a5d9 100644
 +        threadId: command.threadId,
 +        providerInstanceId: modelSelection.instanceId,
 +        occurredAt: now,
-+        payload: clearedThread,
++        payload: clearedTitleThread,
 +      });
 +      projection = applyToProjection(projection, clearTitleEvent);
 +    }
      const ordinal = nextRunOrdinal(projection);
      const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
      const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
-@@ -8635,7 +8708,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8635,7 +8743,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      const portableForkItems =
        !requiresPortableFork || sourceProjection === null || sourceRun === null
          ? []
@@ -404,7 +493,7 @@ index c5369faf..09c4a5d9 100644
              Effect.mapError(
                (cause) =>
                  new OrchestratorProjectionError({ threadId: sourceProjection.thread.id, cause }),
-@@ -8676,10 +8753,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8676,10 +8788,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              );
      // Without a source run the digest covers the parent's whole history: inherited fork rows
      // first, so the cap truncates them first, then imported and run items.
@@ -442,7 +531,7 @@ index c5369faf..09c4a5d9 100644
          ? [null]
          : []),
      ];
-@@ -8687,7 +8788,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8687,7 +8823,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        !sideChatFork || sourceProjection === null
          ? []
          : [
@@ -453,7 +542,7 @@ index c5369faf..09c4a5d9 100644
              ...(sideChatParentRunIds.length === 0
                ? []
                : visibleConversationItems(
-@@ -8902,16 +9005,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8902,16 +9040,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          }),
        );
      }
@@ -494,7 +583,7 @@ index c5369faf..09c4a5d9 100644
              ),
            );
      const mergeBackHandoff =
-@@ -15508,10 +15630,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15508,10 +15665,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
    });
  
    /** `sideChatIds` are the live side chats a `thread.delete` cascades to, read under their locks. */
@@ -514,7 +603,7 @@ index c5369faf..09c4a5d9 100644
    ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
      yield* Effect.annotateCurrentSpan({
        "orchestration_v2.command_id": command.commandId,
-@@ -15548,6 +15678,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15548,6 +15713,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
      // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
      if (
@@ -522,7 +611,7 @@ index c5369faf..09c4a5d9 100644
        command.type === "message.dispatch" &&
        command.restartContinuationOfRunId === undefined &&
        (command.dispatchMode.type === "start_immediately" ||
-@@ -15559,7 +15690,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15559,7 +15725,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        );
      }
  
@@ -532,7 +621,7 @@ index c5369faf..09c4a5d9 100644
        Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
        Effect.filterOrFail(
          (planned) =>
-@@ -15710,6 +15843,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15710,6 +15878,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ...(plan.updateDelegatedCompletionOnlyRunId === undefined
            ? {}
            : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
@@ -542,7 +631,7 @@ index c5369faf..09c4a5d9 100644
        })
        .pipe(
          Effect.mapError(
-@@ -15722,6 +15858,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15722,6 +15893,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ),
        );
  
@@ -566,7 +655,7 @@ index c5369faf..09c4a5d9 100644
        return yield* new OrchestratorCommandPreviouslyRejectedError({
          commandId: command.commandId,
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index be816dbd..0bc4d241 100644
+index be816db..0bc4d24 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
 @@ -1,4 +1,10 @@
@@ -771,7 +860,7 @@ index be816dbd..0bc4d241 100644
        getRunningTurnContext: readOnReader(getRunningTurnContext),
        getThreadProviderContext: readOnReader(getThreadProviderContext),
 diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
-index 69b9003d..986fcd9d 100644
+index 69b9003..986fcd9 100644
 --- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 +++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 @@ -81,6 +81,7 @@ import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDeliv
@@ -847,7 +936,7 @@ index 69b9003d..986fcd9d 100644
                    ? boundary === 0
                    : projection.runs.some(
 diff --git a/apps/server/src/orchestration-v2/ThreadSearch.ts b/apps/server/src/orchestration-v2/ThreadSearch.ts
-index 3ad48b26..9533c773 100644
+index 3ad48b2..9533c77 100644
 --- a/apps/server/src/orchestration-v2/ThreadSearch.ts
 +++ b/apps/server/src/orchestration-v2/ThreadSearch.ts
 @@ -40,6 +40,10 @@ import {
@@ -972,7 +1061,7 @@ index 3ad48b26..9533c773 100644
      const messageHits = matches
        .filter((match) => subjectById.has(match.threadId))
 diff --git a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts b/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
-index b161fd50..6a1eedef 100644
+index b161fd5..6a1eede 100644
 --- a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
 @@ -6,6 +6,7 @@ import {
@@ -1288,7 +1377,7 @@ index b161fd50..6a1eedef 100644
        const lowerTitle = generatedTitle.toLowerCase();
        const isDegenerateTitle =
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
-index 9c36a7fc..ffdd737a 100644
+index 9c36a7f..ffdd737 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
 @@ -396,6 +396,7 @@ export const layerProduction = Layer.mergeAll(
@@ -1300,7 +1389,7 @@ index 9c36a7fc..ffdd737a 100644
    EffectOutbox.layer,
    layerManagedProjectFoldersProvided,
 diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
-index 496203a0..f5088da2 100644
+index 496203a..f5088da 100644
 --- a/apps/server/src/server.ts
 +++ b/apps/server/src/server.ts
 @@ -100,6 +100,7 @@ import * as XtworkTeamRoutes from "./xtwork/teamRoutes.ts";
@@ -1328,7 +1417,7 @@ index 496203a0..f5088da2 100644
  );
  
 diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
-index ae8e685c..05170cdd 100644
+index ae8e685..05170cd 100644
 --- a/apps/web/src/appInit.tsx
 +++ b/apps/web/src/appInit.tsx
 @@ -7,6 +7,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts";
@@ -1354,7 +1443,7 @@ index ae8e685c..05170cdd 100644
        ...(getClientSettings().screenReaderWindowTitle && {
          screenReader: {
 diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
-index 852237c9..12d3e168 100644
+index 852237c..12d3e16 100644
 --- a/apps/web/src/components/ChatMarkdown.tsx
 +++ b/apps/web/src/components/ChatMarkdown.tsx
 @@ -271,6 +271,7 @@ interface ChatMarkdownProps {
@@ -1434,7 +1523,7 @@ index 852237c9..12d3e168 100644
      const authoredSizeStyle = authoredImageSizeStyle(width, height);
      const imageSource = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
 diff --git a/apps/web/src/components/CommandPaletteLookups.ts b/apps/web/src/components/CommandPaletteLookups.ts
-index 75e94a33..c9a7db79 100644
+index 75e94a3..c9a7db7 100644
 --- a/apps/web/src/components/CommandPaletteLookups.ts
 +++ b/apps/web/src/components/CommandPaletteLookups.ts
 @@ -3,7 +3,7 @@ import {
@@ -1463,7 +1552,7 @@ index 75e94a33..c9a7db79 100644
    return sortLogicalProjectsForSidebar(
      unsortedProjectGroups,
 diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
-index e86a23b2..8508da6c 100644
+index e86a23b..8508da6 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
 +++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
 @@ -725,12 +725,26 @@ function expandedWorkGroupRow(
@@ -1495,7 +1584,7 @@ index e86a23b2..8508da6c 100644
      ? []
      : [{ kind: "viewed-images", id: `${groupId}:viewed-images`, createdAt, paths }];
 diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
-index 29cccc75..aee7aaf4 100644
+index 29cccc7..aee7aaf 100644
 --- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
 +++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
 @@ -4,7 +4,21 @@ import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thr
@@ -1711,7 +1800,7 @@ index 29cccc75..aee7aaf4 100644
            <AssistantChangedFilesSection
              turnSummary={row.assistantTurnDiffSummary}
 diff --git a/apps/web/src/components/chat/TimelineUserMessageRow.tsx b/apps/web/src/components/chat/TimelineUserMessageRow.tsx
-index 7d1a576f..6d639f73 100644
+index 7d1a576..6d639f7 100644
 --- a/apps/web/src/components/chat/TimelineUserMessageRow.tsx
 +++ b/apps/web/src/components/chat/TimelineUserMessageRow.tsx
 @@ -87,7 +87,12 @@ import { useMediaQuery } from "~/hooks/useMediaQuery";
@@ -1789,7 +1878,7 @@ index 7d1a576f..6d639f73 100644
        renderContextReference={props.renderContextReference}
        headingLevelOffset={MESSAGE_HEADING_LEVEL}
 diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
-index 74d2f2c9..28725947 100644
+index 74d2f2c..2872594 100644
 --- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
 +++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
 @@ -61,6 +61,7 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
@@ -1834,7 +1923,7 @@ index 74d2f2c9..28725947 100644
                      workEntry.toolLifecycleStatus === "inProgress"
                        ? thoughtPreviewPlugins(gt("Thinking"))
 diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
-index 745a7aff..70548f9e 100644
+index 745a7af..70548f9 100644
 --- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
 +++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
 @@ -34,6 +34,7 @@ import { WorktreeSetupCard } from "./WorktreeSetupCard";
@@ -1889,7 +1978,7 @@ index 745a7aff..70548f9e 100644
                  row.active
                    ? thoughtPreviewPlugins(gt("Thinking"))
 diff --git a/apps/web/src/components/chat/V2ItemInspector.tsx b/apps/web/src/components/chat/V2ItemInspector.tsx
-index ad4fd7dd..7918d11d 100644
+index ad4fd7d..7918d11 100644
 --- a/apps/web/src/components/chat/V2ItemInspector.tsx
 +++ b/apps/web/src/components/chat/V2ItemInspector.tsx
 @@ -28,7 +28,11 @@ import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPa
@@ -1916,7 +2005,7 @@ index ad4fd7dd..7918d11d 100644
                environmentId: props.environmentId,
                threadId: props.projectedItem.sourceThreadId,
 diff --git a/apps/web/src/components/chat/timelineRowContext.ts b/apps/web/src/components/chat/timelineRowContext.ts
-index 05b503cf..186aee60 100644
+index 05b503c..186aee6 100644
 --- a/apps/web/src/components/chat/timelineRowContext.ts
 +++ b/apps/web/src/components/chat/timelineRowContext.ts
 @@ -163,3 +163,26 @@ export function useInitialOutputReady(pending: boolean, onReady: (() => void) |
@@ -1947,7 +2036,7 @@ index 05b503cf..186aee60 100644
 +  return typeof input.id === "string" && input.id.startsWith(LEGACY_IMPORT_ITEM_ID_PREFIX);
 +}
 diff --git a/apps/web/src/components/settings/ArchivedThreadsPanel.tsx b/apps/web/src/components/settings/ArchivedThreadsPanel.tsx
-index c44d37a3..3ae66f64 100644
+index c44d37a..3ae66f6 100644
 --- a/apps/web/src/components/settings/ArchivedThreadsPanel.tsx
 +++ b/apps/web/src/components/settings/ArchivedThreadsPanel.tsx
 @@ -4,6 +4,7 @@ import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
@@ -2054,7 +2143,7 @@ index c44d37a3..3ae66f64 100644
                    }
                    control={
 diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
-index db6c2f70..4d07749f 100644
+index db6c2f7..4d07749 100644
 --- a/apps/web/src/components/settings/SettingsPanels.tsx
 +++ b/apps/web/src/components/settings/SettingsPanels.tsx
 @@ -126,6 +126,7 @@ import { AdvancedSettings } from "./AdvancedSettings";
@@ -2074,7 +2163,7 @@ index db6c2f70..4d07749f 100644
          <NotificationSettings />
          <SettingsRow
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
-index 60c22346..30990c8e 100644
+index 60c2234..30990c8 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
 @@ -309,6 +309,24 @@ export const SETTINGS_SEARCH_ITEMS = [
@@ -2103,7 +2192,7 @@ index 60c22346..30990c8e 100644
      id: "storage-artifacts",
      title: msg("Artifacts and logs"),
 diff --git a/apps/web/src/components/settings/useSettingsProjectGroups.ts b/apps/web/src/components/settings/useSettingsProjectGroups.ts
-index 4986d1d4..de58ebfb 100644
+index 4986d1d..de58ebf 100644
 --- a/apps/web/src/components/settings/useSettingsProjectGroups.ts
 +++ b/apps/web/src/components/settings/useSettingsProjectGroups.ts
 @@ -1,9 +1,11 @@
@@ -2126,7 +2215,7 @@ index 4986d1d4..de58ebfb 100644
    }).sort((a, b) => a.displayName.localeCompare(b.displayName));
  }
 diff --git a/apps/web/src/hooks/useSidebarProjectGroups.ts b/apps/web/src/hooks/useSidebarProjectGroups.ts
-index 88210360..7cf1c78e 100644
+index 8821036..7cf1c78 100644
 --- a/apps/web/src/hooks/useSidebarProjectGroups.ts
 +++ b/apps/web/src/hooks/useSidebarProjectGroups.ts
 @@ -1,3 +1,4 @@
@@ -2151,7 +2240,7 @@ index 88210360..7cf1c78e 100644
    return sortSidebarV2ProjectGroups(unsortedGroups, threads, sortOrder, delegatedUnderParent);
  }
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index f7d9f049..01afdee2 100644
+index f7d9f04..01afdee 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
 @@ -1,4 +1,7 @@
@@ -2172,7 +2261,7 @@ index f7d9f049..01afdee2 100644
    "8153db8ebc900c1f": "{count, plural, other {移除文件夹“{label}”并删除其 {count} 个对话？}}",
    "2846d078c8fb289e": "移除工作副本“{label}”？",
 diff --git a/apps/web/src/sidebarProjectGrouping.ts b/apps/web/src/sidebarProjectGrouping.ts
-index 8209922a..ff53eb52 100644
+index 8209922..ff53eb5 100644
 --- a/apps/web/src/sidebarProjectGrouping.ts
 +++ b/apps/web/src/sidebarProjectGrouping.ts
 @@ -10,6 +10,7 @@ import {
@@ -2208,7 +2297,7 @@ index 8209922a..ff53eb52 100644
        ({ physicalProjectKey, project }): SidebarProjectGroupMember => ({
          ...project,
 diff --git a/packages/client-runtime/src/state/projectGrouping.ts b/packages/client-runtime/src/state/projectGrouping.ts
-index 3fcddf3d..a85744e0 100644
+index 3fcddf3..a85744e 100644
 --- a/packages/client-runtime/src/state/projectGrouping.ts
 +++ b/packages/client-runtime/src/state/projectGrouping.ts
 @@ -376,6 +376,9 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
@@ -2234,7 +2323,7 @@ index 3fcddf3d..a85744e0 100644
            : members.length > 1
              ? deriveProjectGroupLabel({
 diff --git a/tsconfig.effect.json b/tsconfig.effect.json
-index 19f3121c..4590ef76 100644
+index 19f3121..4590ef7 100644
 --- a/tsconfig.effect.json
 +++ b/tsconfig.effect.json
 @@ -133,6 +133,24 @@
