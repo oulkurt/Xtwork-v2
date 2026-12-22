@@ -1,0 +1,146 @@
+Xtwork v2 Bundled Runtime Skills Third-Party Notices
+====================================================
+
+This directory (`runtime/pi/skills/`) bundles third-party open-source skills
+alongside first-party XiaoTong Work skills. Source versions, licenses, embedded
+standard schema origins, local modifications, and independent verification
+methods are recorded factually below without constituting legal advice.
+
+Summary of Bundled Third-Party Skills
+-------------------------------------
+  1. anthropics/skills — docx, pdf, pptx, xlsx
+     Upstream:  https://github.com/anthropics/skills
+     Commit:    e4bb5d960d87126ff3b3a8af1a104b7db67560ba (2026-11-16, PR #2221)
+     Relicense: 2c5958ecac7cee2b583967a2c4981d0f4a75c579 (2026-11-06, PR #2146)
+     License:   Apache License, Version 2.0 (verbatim text in each skill's LICENSE.txt)
+     Manifest:  runtime/pi/skills/OFFICE_SKILLS_PROVENANCE.json
+  2. anthropics/skills — skill-creator
+     Upstream:  https://github.com/anthropics/skills
+     License:   Apache License, Version 2.0 (verbatim text in skill-creator/LICENSE.txt)
+  3. guizang-ppt-skill
+     Copyright: Copyright (c) 2026 op7418 (歸藏)
+     License:   MIT License (verbatim text in guizang-ppt-skill/LICENSE)
+
+------------------------------------------------------------------------
+1. anthropics/skills — Office Document Skills (docx, pdf, pptx, xlsx)
+------------------------------------------------------------------------
+
+Upstream Repository: https://github.com/anthropics/skills
+Pinned Commit:       e4bb5d960d87126ff3b3a8af1a104b7db67560ba (2026-11-16T14:22:47Z)
+Upstream PR History:
+  - PR #2146 (2c5958ecac7cee2b583967a2c4981d0f4a75c579, 2026-11-06):
+    "Move Office skills to the Apache 2.0 license"
+  - PR #2217 (1780c5e5a552fd4d1c9d6a7b0cab26b0c2bef064, 2026-11-14):
+    "Update docx, pptx, xlsx, and pdf skills"
+  - PR #2221 (e4bb5d960d87126ff3b3a8af1a104b7db67560ba, 2026-11-16):
+    "Update docx, pptx and xlsx skills: zipfile unpack, zip -y, validate.py and soffice.py fixes"
+
+File Inventory (184 files total across docx, pdf, pptx, xlsx):
+  - 179 files are preserved verbatim byte-for-byte from commit
+    e4bb5d960d87126ff3b3a8af1a104b7db67560ba, including all four Apache 2.0
+    LICENSE.txt files, pdf/FORMS.md, pdf/REFERENCE.md, pptx/scripts/apply_theme.js,
+    pptx/scripts/slide_text.py, docx/scripts/merge_runs.py, all validator and
+    office helper scripts, XML templates, and schema files.
+  - 5 files carry targeted local modifications by 小瞳 Work v2 (each modified
+    file carries a prominent modification notice per Apache License 2.0 §4(b)):
+      1. runtime/pi/skills/docx/SKILL.md
+         Localized YAML frontmatter description into Chinese; replaced sandbox
+         preinstalled/auto-install instructions with on-demand dependency checks,
+         clear missing-dependency reporting, and no global installation or system
+         modification without explicit user permission; added Modification Notice.
+      2. runtime/pi/skills/docx/scripts/accept_changes.py
+         Replaced hardcoded `/tmp/libreoffice_docx_profile` path with
+         `tempfile.gettempdir()` and `Path.resolve().as_uri()` for cross-platform
+         support; added Modification Notice in CLI ArgumentParser epilog.
+      3. runtime/pi/skills/pdf/SKILL.md
+         Localized YAML frontmatter description into Chinese; migrated local
+         read-only PDF routing rules (built-in Read tool first without writing
+         scripts; `markitdown` when available for PDFs over 100 pages) while
+         retaining uppercase `FORMS.md` and `REFERENCE.md` references; replaced
+         auto-global-install instructions with on-demand dependency checks,
+         clear missing-dependency reporting, and no global installation or system
+         modification without explicit user permission; added Modification Notice.
+      4. runtime/pi/skills/pptx/SKILL.md
+         Localized YAML frontmatter description into Chinese; replaced sandbox
+         preinstalled/auto-install instructions with on-demand dependency checks,
+         clear missing-dependency reporting, and no global installation or system
+         modification without explicit user permission; added Modification Notice.
+      5. runtime/pi/skills/xlsx/SKILL.md
+         Localized YAML frontmatter description into Chinese; replaced sandbox
+         preinstalled/auto-install instructions with on-demand dependency checks,
+         clear missing-dependency reporting, and no global installation or system
+         modification without explicit user permission; added Modification Notice.
+
+License Text:
+  The complete, unmodified text of the Apache License, Version 2.0 is preserved
+  in each bundled skill directory:
+    - runtime/pi/skills/docx/LICENSE.txt
+    - runtime/pi/skills/pdf/LICENSE.txt
+    - runtime/pi/skills/pptx/LICENSE.txt
+    - runtime/pi/skills/xlsx/LICENSE.txt
+
+Embedded Third-Party XML Schema Origins in scripts/office/schemas/
+------------------------------------------------------------------
+Upstream commit e4bb5d960d87126ff3b3a8af1a104b7db67560ba distributes an identical
+set of 39 XML Schema Definition (.xsd) files under `scripts/office/schemas/` in
+each of `docx`, `pptx`, and `xlsx` (117 files total). Their upstream standards
+and third-party origins are recorded below:
+
+  a) schemas/ISO-IEC29500-4_2016/xml.xsd
+     W3C XML Namespace Schema (http://www.w3.org/2001/03/xml.xsd).
+     Subject to the W3C Software and Document Notice and License
+     (https://www.w3.org/Consortium/Legal/). Original W3C documentation
+     annotations inside the file are preserved verbatim.
+
+  b) schemas/ISO-IEC29500-4_2016/*.xsd (26 files, excluding xml.xsd) and
+     schemas/ecma/fouth-edition/opc-*.xsd (4 files)
+     Office Open XML (OOXML) Transitional and Open Packaging Conventions (OPC)
+     schemas corresponding to ISO/IEC 29500-4:2016 and ECMA-376 4th Edition.
+     Ecma International Bylaws Section 9.4 makes approved Ecma standards
+     available to interested parties without restriction; Microsoft and Adobe
+     patent covenants (including Microsoft Open Specification Promise) apply to
+     implementations of ECMA-376 / ISO/IEC 29500.
+
+  c) schemas/mce/mc.xsd
+     Derived from Plutext `docx4j` (`xsd/mce/markup-compatibility-2006-MINIMAL.xsd`,
+     Apache License 2.0), as stated in the preserved upstream XML header comment
+     inside `mc.xsd`.
+
+  d) schemas/microsoft/wml-*.xsd (7 files: wml-2010.xsd, wml-2012.xsd,
+     wml-2018.xsd, wml-cex-2018.xsd, wml-cid-2016.xsd, wml-sdtdatahash-2020.xsd,
+     wml-symex-2015.xsd)
+     Word Extensions to Office Open XML schemas published in Microsoft Open
+     Specifications documentation ([MS-DOCX]). Microsoft's Open Specifications
+     Intellectual Property Rights Notice permits distributing schemas included
+     in the documentation in implementations, with or without modification.
+
+Independent Verification Procedure
+----------------------------------
+Anyone can independently verify every file in `runtime/pi/skills/{docx,pdf,pptx,xlsx}`
+against upstream GitHub commit `e4bb5d960d87126ff3b3a8af1a104b7db67560ba`:
+
+  1. Fetch the exact upstream commit into a clean temporary repository:
+       git init /tmp/verify-anthropic-skills
+       git -C /tmp/verify-anthropic-skills remote add origin https://github.com/anthropics/skills.git
+       git -C /tmp/verify-anthropic-skills fetch --depth=1 origin e4bb5d960d87126ff3b3a8af1a104b7db67560ba
+  2. Compare the Git tree path list (case-sensitive) and SHA-256 digests against
+     `runtime/pi/skills/OFFICE_SKILLS_PROVENANCE.json`:
+       node scripts/check-repo-invariants.mjs
+  3. Inspect the exact diff of the 5 modified files against upstream:
+       for f in docx/SKILL.md docx/scripts/accept_changes.py pdf/SKILL.md pptx/SKILL.md xlsx/SKILL.md; do
+         diff -u <(git -C /tmp/verify-anthropic-skills show "e4bb5d960d87126ff3b3a8af1a104b7db67560ba:skills/$f") "runtime/pi/skills/$f"
+       done
+
+------------------------------------------------------------------------
+2. anthropics/skills — skill-creator
+------------------------------------------------------------------------
+
+Upstream: https://github.com/anthropics/skills
+License:  Apache License, Version 2.0 (see runtime/pi/skills/skill-creator/LICENSE.txt)
+
+------------------------------------------------------------------------
+3. guizang-ppt-skill
+------------------------------------------------------------------------
+
+Copyright (c) 2026 op7418 (歸藏)
+License:  MIT License (see runtime/pi/skills/guizang-ppt-skill/LICENSE)

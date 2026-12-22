@@ -1,0 +1,1527 @@
+{
+  "schemaVersion": 1,
+  "upstreamRepository": "https://github.com/anthropics/skills",
+  "upstreamCommit": "e4bb5d960d87126ff3b3a8af1a104b7db67560ba",
+  "upstreamCommitDate": "2026-11-16T14:22:47Z",
+  "upstreamRelicenseCommit": "2c5958ecac7cee2b583967a2c4981d0f4a75c579",
+  "upstreamRelicensePullRequest": "https://github.com/anthropics/skills/pull/2146",
+  "upstreamLatestPullRequest": "https://github.com/anthropics/skills/pull/2221",
+  "upstreamLicense": "Apache-2.0",
+  "skills": [
+    "docx",
+    "pdf",
+    "pptx",
+    "xlsx"
+  ],
+  "counts": {
+    "totalFiles": 184,
+    "verbatimUpstreamFiles": 179,
+    "modifiedUpstreamFiles": 5
+  },
+  "embeddedSchemaOrigins": [
+    {
+      "pattern": "runtime/pi/skills/{docx,pptx,xlsx}/scripts/office/schemas/ISO-IEC29500-4_2016/xml.xsd",
+      "source": "W3C XML Namespace Schema (http://www.w3.org/2001/03/xml.xsd)",
+      "upstreamReference": "W3C Software and Document Notice and License (bundled verbatim from anthropics/skills@e4bb5d960d87126ff3b3a8af1a104b7db67560ba)"
+    },
+    {
+      "pattern": "runtime/pi/skills/{docx,pptx,xlsx}/scripts/office/schemas/ISO-IEC29500-4_2016/*.xsd (excluding xml.xsd)",
+      "source": "ISO/IEC 29500-4:2016 / ECMA-376 4th Edition Office Open XML Transitional Schemas",
+      "upstreamReference": "Bundled verbatim from anthropics/skills@e4bb5d960d87126ff3b3a8af1a104b7db67560ba; Ecma International Bylaws §9.4 & Microsoft Open Specification Promise"
+    },
+    {
+      "pattern": "runtime/pi/skills/{docx,pptx,xlsx}/scripts/office/schemas/ecma/fouth-edition/*.xsd",
+      "source": "ECMA-376 4th Edition Part 2 Open Packaging Conventions (OPC) Schemas",
+      "upstreamReference": "Bundled verbatim from anthropics/skills@e4bb5d960d87126ff3b3a8af1a104b7db67560ba; Ecma International Bylaws §9.4"
+    },
+    {
+      "pattern": "runtime/pi/skills/{docx,pptx,xlsx}/scripts/office/schemas/mce/mc.xsd",
+      "source": "Modified from plutext/docx4j xsd/mce/markup-compatibility-2006-MINIMAL.xsd",
+      "upstreamReference": "Apache-2.0 (docx4j), bundled verbatim from anthropics/skills@e4bb5d960d87126ff3b3a8af1a104b7db67560ba"
+    },
+    {
+      "pattern": "runtime/pi/skills/{docx,pptx,xlsx}/scripts/office/schemas/microsoft/wml-*.xsd",
+      "source": "Microsoft [MS-DOCX] Word Extensions to Office Open XML Schemas",
+      "upstreamReference": "Microsoft Open Specifications Documentation Intellectual Property Rights Notice (bundled verbatim from anthropics/skills@e4bb5d960d87126ff3b3a8af1a104b7db67560ba)"
+    }
+  ],
+  "files": [
+    {
+      "path": "runtime/pi/skills/docx/LICENSE.txt",
+      "upstreamPath": "skills/docx/LICENSE.txt",
+      "origin": "upstream-verbatim",
+      "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "upstreamSha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "upstreamBlobSha": "7a4a3ea2424c09fbe48d455aed1eaa94d9124835"
+    },
+    {
+      "path": "runtime/pi/skills/docx/SKILL.md",
+      "upstreamPath": "skills/docx/SKILL.md",
+      "origin": "upstream-modified",
+      "sha256": "032688c01d97f9d45def45998271e03c35212a77a08a98a23258e67905a648e0",
+      "upstreamSha256": "895d5aa6c4cd98e4aed4c995d846f056f3549086e79bcd6617afea6014f82288",
+      "upstreamBlobSha": "a95379e1bb058bbca8c51edbd30de4d31ae4785b",
+      "modifications": "Localized YAML frontmatter description into Chinese; replaced sandbox preinstalled/auto-install assumptions with on-demand dependency checks, clear missing-dependency reporting, and no global installation or system modification without explicit user permission; added Apache-2.0 Section 4(b) modification notice."
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/__init__.py",
+      "upstreamPath": "skills/docx/scripts/__init__.py",
+      "origin": "upstream-verbatim",
+      "sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+      "upstreamSha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+      "upstreamBlobSha": "8b137891791fe96927ad78e64b0aad7bded08bdc"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/accept_changes.py",
+      "upstreamPath": "skills/docx/scripts/accept_changes.py",
+      "origin": "upstream-modified",
+      "sha256": "211eed33debb4b4863ea1fc391f24566a428c62cecbc5bbefc2cb4b137bf2f7f",
+      "upstreamSha256": "0c991d2bc7304a1248e9f3bf9b1498f0b6e76641fc457e7cbd73c99b4eef3a74",
+      "upstreamBlobSha": "8e363161915d3720409bb8b6ef9bc4ade33b64e4",
+      "modifications": "Replaced hardcoded /tmp LibreOffice profile path with tempfile.gettempdir() and Path.resolve().as_uri(), and added CLI epilog modification notice."
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/comment.py",
+      "upstreamPath": "skills/docx/scripts/comment.py",
+      "origin": "upstream-verbatim",
+      "sha256": "37d116e5f56bb142b208c6c6a4bbcf960495abf470ddb7c6675ccfac864ba3d7",
+      "upstreamSha256": "37d116e5f56bb142b208c6c6a4bbcf960495abf470ddb7c6675ccfac864ba3d7",
+      "upstreamBlobSha": "46ed5f52eb639934a8ead383976eecc2a6867fa7"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/merge_runs.py",
+      "upstreamPath": "skills/docx/scripts/merge_runs.py",
+      "origin": "upstream-verbatim",
+      "sha256": "3ab367fd7fba4647943d0aa5e65203b15458551410f5ffc821d902616a4b9f40",
+      "upstreamSha256": "3ab367fd7fba4647943d0aa5e65203b15458551410f5ffc821d902616a4b9f40",
+      "upstreamBlobSha": "4c7c1bf261b1ec3febe4112e30f46c2aa9f4a141"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/helpers/__init__.py",
+      "upstreamPath": "skills/docx/scripts/office/helpers/__init__.py",
+      "origin": "upstream-verbatim",
+      "sha256": "5c456ffc522900399b5f9402f92d66aaf2d9f87655d236c69f60bf07f4fd7c9b",
+      "upstreamSha256": "5c456ffc522900399b5f9402f92d66aaf2d9f87655d236c69f60bf07f4fd7c9b",
+      "upstreamBlobSha": "4902e2ad85e6789b71d7d944bc8e16d978f8cb6e"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/helpers/pptx_chart.py",
+      "upstreamPath": "skills/docx/scripts/office/helpers/pptx_chart.py",
+      "origin": "upstream-verbatim",
+      "sha256": "aed734e9a6c743ae712fc228c868bf0f6abcfb6a53549eefb19081b15d240fda",
+      "upstreamSha256": "aed734e9a6c743ae712fc228c868bf0f6abcfb6a53549eefb19081b15d240fda",
+      "upstreamBlobSha": "0e86aed6ed60c248001c7fa007f1ac4bb498d65f"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/helpers/pptx_slide.py",
+      "upstreamPath": "skills/docx/scripts/office/helpers/pptx_slide.py",
+      "origin": "upstream-verbatim",
+      "sha256": "06fe06953bf038826b85ecc142f4dc9299a37fa0c4e4dd9b00b10486df33524d",
+      "upstreamSha256": "06fe06953bf038826b85ecc142f4dc9299a37fa0c4e4dd9b00b10486df33524d",
+      "upstreamBlobSha": "55274b837847f0b918dcf5cc692b775f06723f0a"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/helpers/pptx_theme.py",
+      "upstreamPath": "skills/docx/scripts/office/helpers/pptx_theme.py",
+      "origin": "upstream-verbatim",
+      "sha256": "ebb54c56e9c13807f5f98f0cae22d47cdd0162da8525eaa664e3f2c8c8d6bb03",
+      "upstreamSha256": "ebb54c56e9c13807f5f98f0cae22d47cdd0162da8525eaa664e3f2c8c8d6bb03",
+      "upstreamBlobSha": "84466201cf22ca237cd640c80a08e9e2cabcce90"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chart.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chart.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "41b93bd8857cc68b1e43be2806a872d736a9bdd6566900062d8fdb57d7bbb354",
+      "upstreamSha256": "41b93bd8857cc68b1e43be2806a872d736a9bdd6566900062d8fdb57d7bbb354",
+      "upstreamBlobSha": "6454ef9a94d52512e4905df61280a3fd1dafc0a4"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chartDrawing.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chartDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3fd0586f2637b98bb9886f0e0b67d89e1cc987c2d158cc7deb5f5b9890ced412",
+      "upstreamSha256": "3fd0586f2637b98bb9886f0e0b67d89e1cc987c2d158cc7deb5f5b9890ced412",
+      "upstreamBlobSha": "afa4f463e3140a3f626c73f7966d689270d89b2c"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-diagram.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-diagram.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "29b254ee0d10414a8504b5a08149c7baec35a60d5ff607d6b3f492aa36815f40",
+      "upstreamSha256": "29b254ee0d10414a8504b5a08149c7baec35a60d5ff607d6b3f492aa36815f40",
+      "upstreamBlobSha": "64e66b8abd496d2e450c08110e40607e90b3fe13"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-lockedCanvas.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-lockedCanvas.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "5cb76dabd8b97d1e9308a1700b90c20139be4d50792d21a7f09789f5cccd6026",
+      "upstreamSha256": "5cb76dabd8b97d1e9308a1700b90c20139be4d50792d21a7f09789f5cccd6026",
+      "upstreamBlobSha": "687eea8297caa298581aa06c40ca40ef7b8a58bc"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-main.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-main.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "5375417f0f5394b8dd1a7035b9679151f19a6b65df309dec10cfb4a420cb00e9",
+      "upstreamSha256": "5375417f0f5394b8dd1a7035b9679151f19a6b65df309dec10cfb4a420cb00e9",
+      "upstreamBlobSha": "6ac81b06b7a3ef916d677953084ae225504a77bc"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-picture.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-picture.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "5d389d42befbebd91945d620242347caecd3367f9a3a7cf8d97949507ae1f53c",
+      "upstreamSha256": "5d389d42befbebd91945d620242347caecd3367f9a3a7cf8d97949507ae1f53c",
+      "upstreamBlobSha": "1dbf05140d07fa014f18a5630acc0613d8058e52"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-spreadsheetDrawing.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-spreadsheetDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "b4532b6d258832953fbb3ee4c711f4fe25d3faf46a10644b2505f17010d01e88",
+      "upstreamSha256": "b4532b6d258832953fbb3ee4c711f4fe25d3faf46a10644b2505f17010d01e88",
+      "upstreamBlobSha": "f1af17db4e83b1c40152577eca4a575ab63a1ca7"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-wordprocessingDrawing.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-wordprocessingDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "bdad416b096b61d37b71603b2c949484f9070c830bdaeba93bf35e15c8900614",
+      "upstreamSha256": "bdad416b096b61d37b71603b2c949484f9070c830bdaeba93bf35e15c8900614",
+      "upstreamBlobSha": "0a185ab6ed0c2dd9b383a403c56c909bbab8b9a1"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/pml.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/pml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "d173c3e5d61e42e2e3a97226c632fd2ab7cc481fc4e492365b87024ab546daff",
+      "upstreamSha256": "d173c3e5d61e42e2e3a97226c632fd2ab7cc481fc4e492365b87024ab546daff",
+      "upstreamBlobSha": "14ef488865f3ae6150776220ebbcf4788f89066a"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-additionalCharacteristics.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-additionalCharacteristics.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3c6709101c6aaa82888df5d8795c33f9e857196790eb320d9194e64be2b6bdd8",
+      "upstreamSha256": "3c6709101c6aaa82888df5d8795c33f9e857196790eb320d9194e64be2b6bdd8",
+      "upstreamBlobSha": "c20f3bf14720d34247e8e1302dc3c40f7b832099"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-bibliography.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-bibliography.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0b364451dc36a48dd6dae0f3b6ada05fd9b71e5208211f8ee5537d7e51a587e2",
+      "upstreamSha256": "0b364451dc36a48dd6dae0f3b6ada05fd9b71e5208211f8ee5537d7e51a587e2",
+      "upstreamBlobSha": "ac60252262534e7b87523fd04d252f085b38bec0"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-commonSimpleTypes.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-commonSimpleTypes.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "e2abacbb9a55ce1365f8961bc1b1395bbc811e512b111000d8c333f98458dece",
+      "upstreamSha256": "e2abacbb9a55ce1365f8961bc1b1395bbc811e512b111000d8c333f98458dece",
+      "upstreamBlobSha": "424b8ba8d1f9ebb22ba72cdd174c8a2ade0ecf89"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlDataProperties.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlDataProperties.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0ef4bb354ff44b923564c4ddbdda5987919d220225129ec94614a618ceafc281",
+      "upstreamSha256": "0ef4bb354ff44b923564c4ddbdda5987919d220225129ec94614a618ceafc281",
+      "upstreamBlobSha": "2bddce29214882eb9fdf2be8a50ed5bdd0c69dfc"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlSchemaProperties.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlSchemaProperties.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0d103b99a4a8652f8871552a69d42d2a3760ac6a5e3ef02d979c4273257ff6a4",
+      "upstreamSha256": "0d103b99a4a8652f8871552a69d42d2a3760ac6a5e3ef02d979c4273257ff6a4",
+      "upstreamBlobSha": "8a8c18ba2d5caa7e60a365e77ae0d1b872141bb0"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesCustom.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesCustom.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "9c085407751b9061c1f996f6c39ce58451be22a8d334f09175f0e89e42736285",
+      "upstreamSha256": "9c085407751b9061c1f996f6c39ce58451be22a8d334f09175f0e89e42736285",
+      "upstreamBlobSha": "5c42706a0d53c5e8b96818d9c29a292d1504f720"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesExtended.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesExtended.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "bc92e36ccd233722d4c5869bec71ddc7b12e2df56059942cce5a39065cc9c368",
+      "upstreamSha256": "bc92e36ccd233722d4c5869bec71ddc7b12e2df56059942cce5a39065cc9c368",
+      "upstreamBlobSha": "853c341c87feb51e10d757aea28b4185ae4c2731"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesVariantTypes.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesVariantTypes.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "7b5b7413e2c895b1e148e82e292a117d53c7ec65b0696c992edca57b61b4a74b",
+      "upstreamSha256": "7b5b7413e2c895b1e148e82e292a117d53c7ec65b0696c992edca57b61b4a74b",
+      "upstreamBlobSha": "da835ee82d5cc31be9fa9792512930f7ae3fb5ce"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-math.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-math.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3213ef1631606250f5010b42cad7ef716f7c59426367798e33c374c0ec391d3a",
+      "upstreamSha256": "3213ef1631606250f5010b42cad7ef716f7c59426367798e33c374c0ec391d3a",
+      "upstreamBlobSha": "87ad2658fa51cb4c172f82d0fdf33a492a750eca"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-relationshipReference.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-relationshipReference.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "12264f3c03d738311cd9237d212f1c07479e70f0cbe1ae725d29b36539aef637",
+      "upstreamSha256": "12264f3c03d738311cd9237d212f1c07479e70f0cbe1ae725d29b36539aef637",
+      "upstreamBlobSha": "9e86f1b2be0d431cd3c250ddeaf4efabdbcb088b"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/sml.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/sml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "beffeed56945c22a77440122c8bdc426f3fcbe7f3b12ea0976c770d1f8d54578",
+      "upstreamSha256": "beffeed56945c22a77440122c8bdc426f3fcbe7f3b12ea0976c770d1f8d54578",
+      "upstreamBlobSha": "d0be42e757f3cce533c1c80770239f0097d3de6b"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-main.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-main.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "f5ee623b08b6a66935e5aced2f5d8ad0fc71bf9e8e833cd490150c0fa94b8763",
+      "upstreamSha256": "f5ee623b08b6a66935e5aced2f5d8ad0fc71bf9e8e833cd490150c0fa94b8763",
+      "upstreamBlobSha": "8821dd183caf9c8c3b809e0e2d9e0df56c4e9ed9"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-officeDrawing.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-officeDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "585bedc1313b40888dcc544cb74cd939a105ee674f3b1d3aa1cc6d34f70ff155",
+      "upstreamSha256": "585bedc1313b40888dcc544cb74cd939a105ee674f3b1d3aa1cc6d34f70ff155",
+      "upstreamBlobSha": "ca2575c753be78cdaa96de56b3ff8770173c324d"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-presentationDrawing.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-presentationDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "133c9f64a5c5d573b78d0a474122b22506d8eadb5e063f67cdbbb8fa2f161d0e",
+      "upstreamSha256": "133c9f64a5c5d573b78d0a474122b22506d8eadb5e063f67cdbbb8fa2f161d0e",
+      "upstreamBlobSha": "dd079e603f5770176212776a1d565b108875cf64"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-spreadsheetDrawing.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-spreadsheetDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "6bdeb169c3717eb01108853bd9fc5a3750fb1fa5b82abbdd854d49855a40f519",
+      "upstreamSha256": "6bdeb169c3717eb01108853bd9fc5a3750fb1fa5b82abbdd854d49855a40f519",
+      "upstreamBlobSha": "3dd6cf625a740398c2a4dc8abbe18e25e0ac5e9f"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-wordprocessingDrawing.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-wordprocessingDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "475dcae1e7d1ea46232db6f8481040c15e53a52a3c256831d3df204212b0e831",
+      "upstreamSha256": "475dcae1e7d1ea46232db6f8481040c15e53a52a3c256831d3df204212b0e831",
+      "upstreamBlobSha": "f1041e34ef365926f5670b896f5bb23e553ac36d"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/wml.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/wml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "c2dd9f61f892deae6acd8d20771ea79b12018af25f3bf8d06639c8542d218cfd",
+      "upstreamSha256": "c2dd9f61f892deae6acd8d20771ea79b12018af25f3bf8d06639c8542d218cfd",
+      "upstreamBlobSha": "9c5b7a633411c2313ce839f748e4623bb0a70efe"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/xml.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ISO-IEC29500-4_2016/xml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "a539aa2fb154fa50e0f5cc97e6ad7cbc66f8ec3e3746f61ec6a8b0d5d15ecdf2",
+      "upstreamSha256": "a539aa2fb154fa50e0f5cc97e6ad7cbc66f8ec3e3746f61ec6a8b0d5d15ecdf2",
+      "upstreamBlobSha": "0f13678d80a762375223f060e23b56c7b2eac89e"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ecma/fouth-edition/opc-contentTypes.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ecma/fouth-edition/opc-contentTypes.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "9e0b7209fc69ab11987900404540969976000c5ebe4d4f58c43dc3842886bf3a",
+      "upstreamSha256": "9e0b7209fc69ab11987900404540969976000c5ebe4d4f58c43dc3842886bf3a",
+      "upstreamBlobSha": "a6de9d2733d3f0eea12ae87b24122495df1f0928"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ecma/fouth-edition/opc-coreProperties.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ecma/fouth-edition/opc-coreProperties.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "451958454e8588dfc7cd945981ada142ca06ff3307937f5700df059c2b307fa8",
+      "upstreamSha256": "451958454e8588dfc7cd945981ada142ca06ff3307937f5700df059c2b307fa8",
+      "upstreamBlobSha": "10e978b661fc291cbeea9ab0c248601cf216f96d"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ecma/fouth-edition/opc-digSig.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ecma/fouth-edition/opc-digSig.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "6de111e11403f7cd49027400755bae0ea1cabef2815f09bd40a24f0017613b24",
+      "upstreamSha256": "6de111e11403f7cd49027400755bae0ea1cabef2815f09bd40a24f0017613b24",
+      "upstreamBlobSha": "4248bf7a39c793c9f319bae7d09f92983efe5368"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/ecma/fouth-edition/opc-relationships.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/ecma/fouth-edition/opc-relationships.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "f565adfef5a502044abc3a9153e157edc25af78304d335994afb958874b15e26",
+      "upstreamSha256": "f565adfef5a502044abc3a9153e157edc25af78304d335994afb958874b15e26",
+      "upstreamBlobSha": "56497467120b52b742756379959d4b2536be6df7"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/mce/mc.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/mce/mc.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3a37e461ecf5a8670fdec34029703401f8728ab9c96ec1739a6ae58d55212413",
+      "upstreamSha256": "3a37e461ecf5a8670fdec34029703401f8728ab9c96ec1739a6ae58d55212413",
+      "upstreamBlobSha": "ef725457cf39116672e285d021be69b7ad022574"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/microsoft/wml-2010.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/microsoft/wml-2010.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "568b26ee156cb9549aa439ca2158965f77b7c1602b7e0316f40ac6cf586e35f2",
+      "upstreamSha256": "568b26ee156cb9549aa439ca2158965f77b7c1602b7e0316f40ac6cf586e35f2",
+      "upstreamBlobSha": "f65f777730d82162f4248f03c703b1b85fda5fe2"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/microsoft/wml-2012.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/microsoft/wml-2012.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0fa75578a000439a7988ba0c59fdc69f774bbd416cbacc14d07125b3f686cb74",
+      "upstreamSha256": "0fa75578a000439a7988ba0c59fdc69f774bbd416cbacc14d07125b3f686cb74",
+      "upstreamBlobSha": "6b00755a9a8733f0fb171a47b25d0d7b4c70dee8"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/microsoft/wml-2018.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/microsoft/wml-2018.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "be0ff793a22dd31384650c3a4da14c2fa8062751c2e97b0e5ee852bda13c60ad",
+      "upstreamSha256": "be0ff793a22dd31384650c3a4da14c2fa8062751c2e97b0e5ee852bda13c60ad",
+      "upstreamBlobSha": "f321d333a5e6ef98cbdfeeeaa334923e4cfc8a6c"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/microsoft/wml-cex-2018.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/microsoft/wml-cex-2018.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "fddc2b880cabb9005aebbc7e783e53c19fec1c03df7d0e2f2076a33a0fdfd081",
+      "upstreamSha256": "fddc2b880cabb9005aebbc7e783e53c19fec1c03df7d0e2f2076a33a0fdfd081",
+      "upstreamBlobSha": "364c6a9b8df6e252bb5ae39e2ca031fcbfc4e8a5"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/microsoft/wml-cid-2016.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/microsoft/wml-cid-2016.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "127ca209fa73d7cb708449cb355c871867948a96e4a74f7bf5811ef62d17991d",
+      "upstreamSha256": "127ca209fa73d7cb708449cb355c871867948a96e4a74f7bf5811ef62d17991d",
+      "upstreamBlobSha": "fed9d15b7f504e14ac82793d79db2d7ad83d56ed"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/microsoft/wml-sdtdatahash-2020.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/microsoft/wml-sdtdatahash-2020.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "842e7163409c8d74f4d7088a8bc99500d80bc75332681a0980055b08f374a604",
+      "upstreamSha256": "842e7163409c8d74f4d7088a8bc99500d80bc75332681a0980055b08f374a604",
+      "upstreamBlobSha": "680cf15400cd57ce2bf17a58ecd29caa0d8a8422"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/schemas/microsoft/wml-symex-2015.xsd",
+      "upstreamPath": "skills/docx/scripts/office/schemas/microsoft/wml-symex-2015.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "16f6f8072249f431370723c2cd8974672e0d9c897e00e97dd918079df934871b",
+      "upstreamSha256": "16f6f8072249f431370723c2cd8974672e0d9c897e00e97dd918079df934871b",
+      "upstreamBlobSha": "89ada90837b2db3f3d453212ae426520acedbbea"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/soffice.py",
+      "upstreamPath": "skills/docx/scripts/office/soffice.py",
+      "origin": "upstream-verbatim",
+      "sha256": "bcfa227707681ffbecc0f0af5c4e7155407b3baaf5cec5cdd41387c97cdd40c7",
+      "upstreamSha256": "bcfa227707681ffbecc0f0af5c4e7155407b3baaf5cec5cdd41387c97cdd40c7",
+      "upstreamBlobSha": "59b18d91ba8dfc523fbc436d8aebceb2ddb2af9d"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/validate.py",
+      "upstreamPath": "skills/docx/scripts/office/validate.py",
+      "origin": "upstream-verbatim",
+      "sha256": "8c10ec61d8e880877515019e1fe8fab9a1f590c9e50ed0631418e960aca1e313",
+      "upstreamSha256": "8c10ec61d8e880877515019e1fe8fab9a1f590c9e50ed0631418e960aca1e313",
+      "upstreamBlobSha": "cdd6a91e0bc95f00e339a046517c78a586691330"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/validators/__init__.py",
+      "upstreamPath": "skills/docx/scripts/office/validators/__init__.py",
+      "origin": "upstream-verbatim",
+      "sha256": "83e0f035c5abea238d3f2c3968afbd511ed022b527b7c9cb60a9434cc34ff987",
+      "upstreamSha256": "83e0f035c5abea238d3f2c3968afbd511ed022b527b7c9cb60a9434cc34ff987",
+      "upstreamBlobSha": "db092ece7e21de98f87bd81471578259a1bc642f"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/validators/base.py",
+      "upstreamPath": "skills/docx/scripts/office/validators/base.py",
+      "origin": "upstream-verbatim",
+      "sha256": "6129ec6a4fc0a4aa78af1434f9baa73994cc24d3261afda4e680e00f215cbf3b",
+      "upstreamSha256": "6129ec6a4fc0a4aa78af1434f9baa73994cc24d3261afda4e680e00f215cbf3b",
+      "upstreamBlobSha": "04d6169c1cb489dc94aa78ece22e60ee5911b854"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/validators/docx.py",
+      "upstreamPath": "skills/docx/scripts/office/validators/docx.py",
+      "origin": "upstream-verbatim",
+      "sha256": "7b0f1a23c9cd9ff07187d9d7d359f62317f94a5e389d63fd19766e1688a195a2",
+      "upstreamSha256": "7b0f1a23c9cd9ff07187d9d7d359f62317f94a5e389d63fd19766e1688a195a2",
+      "upstreamBlobSha": "2acdaf4ef4e5ec84c7191dadf9eeb73b00a81cc2"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/validators/pptx.py",
+      "upstreamPath": "skills/docx/scripts/office/validators/pptx.py",
+      "origin": "upstream-verbatim",
+      "sha256": "3a100ec5f00ae183bca67f4aaa8e3e902caee60254e141b8120f32c53d85cee7",
+      "upstreamSha256": "3a100ec5f00ae183bca67f4aaa8e3e902caee60254e141b8120f32c53d85cee7",
+      "upstreamBlobSha": "bb06b825e3dad82c3859243f294a963868d7dc8f"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/office/validators/redlining.py",
+      "upstreamPath": "skills/docx/scripts/office/validators/redlining.py",
+      "origin": "upstream-verbatim",
+      "sha256": "f9c4455adc32b3890d5203d6c25d868d98d7e970bbad76b686f502950737599a",
+      "upstreamSha256": "f9c4455adc32b3890d5203d6c25d868d98d7e970bbad76b686f502950737599a",
+      "upstreamBlobSha": "4406912e654dca3fc1869dc6bdd7099ac6573041"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/templates/comments.xml",
+      "upstreamPath": "skills/docx/scripts/templates/comments.xml",
+      "origin": "upstream-verbatim",
+      "sha256": "a08ba83ee8790ac9e3dc61921f4988f19edd7e06ac09d6f1897a877c1581818d",
+      "upstreamSha256": "a08ba83ee8790ac9e3dc61921f4988f19edd7e06ac09d6f1897a877c1581818d",
+      "upstreamBlobSha": "cd01a7d7155f9a78cf3d11470e2ce2b5ccdac640"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/templates/commentsExtended.xml",
+      "upstreamPath": "skills/docx/scripts/templates/commentsExtended.xml",
+      "origin": "upstream-verbatim",
+      "sha256": "544eeecfeceed4b468fff163cd9c366d33641c8b8ab691ce002576197846afe8",
+      "upstreamSha256": "544eeecfeceed4b468fff163cd9c366d33641c8b8ab691ce002576197846afe8",
+      "upstreamBlobSha": "411003cc485356c560e29687ca359d64cd89d4b4"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/templates/commentsExtensible.xml",
+      "upstreamPath": "skills/docx/scripts/templates/commentsExtensible.xml",
+      "origin": "upstream-verbatim",
+      "sha256": "bad10b3283e6ad6e7ef6d1ca5169683721ed690ee331282c65df04017e080631",
+      "upstreamSha256": "bad10b3283e6ad6e7ef6d1ca5169683721ed690ee331282c65df04017e080631",
+      "upstreamBlobSha": "f5572d710826dd7a1f455af7487e2157ef01ada0"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/templates/commentsIds.xml",
+      "upstreamPath": "skills/docx/scripts/templates/commentsIds.xml",
+      "origin": "upstream-verbatim",
+      "sha256": "db20f9616e004ec42ef736e80c2384e45db0f8d1194d31dc8b37c7d6ecdd6420",
+      "upstreamSha256": "db20f9616e004ec42ef736e80c2384e45db0f8d1194d31dc8b37c7d6ecdd6420",
+      "upstreamBlobSha": "32f1629f2a8bb9aafebb0699349d0d799edce9f3"
+    },
+    {
+      "path": "runtime/pi/skills/docx/scripts/templates/people.xml",
+      "upstreamPath": "skills/docx/scripts/templates/people.xml",
+      "origin": "upstream-verbatim",
+      "sha256": "056f63aa1197fd8c9dda980c9f1b9ff016fd5fa4a462df8aec5f384f39d23e37",
+      "upstreamSha256": "056f63aa1197fd8c9dda980c9f1b9ff016fd5fa4a462df8aec5f384f39d23e37",
+      "upstreamBlobSha": "3803d2de0faa635687a48947b52ab98b9655f631"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/FORMS.md",
+      "upstreamPath": "skills/pdf/FORMS.md",
+      "origin": "upstream-verbatim",
+      "sha256": "d5df5757e23634cd8a1a37e092af6c3b3b63afb3fd3ce86337fce9017cc3ee9f",
+      "upstreamSha256": "d5df5757e23634cd8a1a37e092af6c3b3b63afb3fd3ce86337fce9017cc3ee9f",
+      "upstreamBlobSha": "13493857340a31c41970faf407327b57b0aac8e1"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/LICENSE.txt",
+      "upstreamPath": "skills/pdf/LICENSE.txt",
+      "origin": "upstream-verbatim",
+      "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "upstreamSha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "upstreamBlobSha": "7a4a3ea2424c09fbe48d455aed1eaa94d9124835"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/REFERENCE.md",
+      "upstreamPath": "skills/pdf/REFERENCE.md",
+      "origin": "upstream-verbatim",
+      "sha256": "07af9a8f59e77e88fe9b238a403348244f38a4771c54911c412716d8f88f0ea9",
+      "upstreamSha256": "07af9a8f59e77e88fe9b238a403348244f38a4771c54911c412716d8f88f0ea9",
+      "upstreamBlobSha": "7748e376a0f174cb36738599268c30227ebe1f3c"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/SKILL.md",
+      "upstreamPath": "skills/pdf/SKILL.md",
+      "origin": "upstream-modified",
+      "sha256": "d6e09a9133bc1a7a75dab942f8c0c2a03aa83c35a93bb392a48427ea5972e3a9",
+      "upstreamSha256": "d1c7caf5f35eb7d37877dd7fc33a095037be2b34fb5d2f7f4d43bde3165bb4ee",
+      "upstreamBlobSha": "9f606f1cd68dcab9dabb75b548e90c1de028b8a2",
+      "modifications": "Localized YAML frontmatter description into Chinese; migrated local read-only PDF routing rules (built-in Read tool first, markitdown when available for >100-page PDFs) while preserving FORMS.md and REFERENCE.md references; replaced auto-global-install instructions with on-demand dependency checks, clear missing-dependency reporting, and no global installation or system modification without explicit user permission; added Apache-2.0 Section 4(b) modification notice."
+    },
+    {
+      "path": "runtime/pi/skills/pdf/scripts/check_bounding_boxes.py",
+      "upstreamPath": "skills/pdf/scripts/check_bounding_boxes.py",
+      "origin": "upstream-verbatim",
+      "sha256": "0ced522402dd7b3c82a0be9518cf4e485fa9cc0467d7beab6ddb04cb36fcc3e1",
+      "upstreamSha256": "0ced522402dd7b3c82a0be9518cf4e485fa9cc0467d7beab6ddb04cb36fcc3e1",
+      "upstreamBlobSha": "2cc5e348f359b7aa7179e6a26772dacfdbbeba53"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/scripts/check_fillable_fields.py",
+      "upstreamPath": "skills/pdf/scripts/check_fillable_fields.py",
+      "origin": "upstream-verbatim",
+      "sha256": "1fe10b9980a5493c9bbec8c20630c603eaa475b45403751c08f26738736647b8",
+      "upstreamSha256": "1fe10b9980a5493c9bbec8c20630c603eaa475b45403751c08f26738736647b8",
+      "upstreamBlobSha": "36dfb9513e2f54e051820b58c3cdd1f09bc6ff37"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/scripts/convert_pdf_to_images.py",
+      "upstreamPath": "skills/pdf/scripts/convert_pdf_to_images.py",
+      "origin": "upstream-verbatim",
+      "sha256": "7f58e292a67e18a8ff000d30bad2469389546731f7e8a698cc1d0aed001ea15d",
+      "upstreamSha256": "7f58e292a67e18a8ff000d30bad2469389546731f7e8a698cc1d0aed001ea15d",
+      "upstreamBlobSha": "7939cef56c1220dd9dd0d04ec9594b2fe089ee74"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/scripts/create_validation_image.py",
+      "upstreamPath": "skills/pdf/scripts/create_validation_image.py",
+      "origin": "upstream-verbatim",
+      "sha256": "8fa9fd7962c9f940045b81cf6b991e7c1057c1838e3f9cc6d305007a222ffebf",
+      "upstreamSha256": "8fa9fd7962c9f940045b81cf6b991e7c1057c1838e3f9cc6d305007a222ffebf",
+      "upstreamBlobSha": "10eadd8124b1f94f9b1a78708c2d947a3f6773e7"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/scripts/extract_form_field_info.py",
+      "upstreamPath": "skills/pdf/scripts/extract_form_field_info.py",
+      "origin": "upstream-verbatim",
+      "sha256": "bb235b36f497bbb1c7c6821cecf527bbba7213520de11219da99f7b13a38c109",
+      "upstreamSha256": "bb235b36f497bbb1c7c6821cecf527bbba7213520de11219da99f7b13a38c109",
+      "upstreamBlobSha": "64cd4703a4af80bf6abe16f4c3065d8abd55d173"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/scripts/extract_form_structure.py",
+      "upstreamPath": "skills/pdf/scripts/extract_form_structure.py",
+      "origin": "upstream-verbatim",
+      "sha256": "6814e3fe8f78c2b16d766c132b5a727ff7a31b71d76a7d46bd6e40fe50bc97c5",
+      "upstreamSha256": "6814e3fe8f78c2b16d766c132b5a727ff7a31b71d76a7d46bd6e40fe50bc97c5",
+      "upstreamBlobSha": "f219e7d5b5e30616b2259abb924253afd0240aee"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/scripts/fill_fillable_fields.py",
+      "upstreamPath": "skills/pdf/scripts/fill_fillable_fields.py",
+      "origin": "upstream-verbatim",
+      "sha256": "d140872c2e92e41b1e05370ae8d270c5b7f5ebdf55d9905f03bc974a9c708ff5",
+      "upstreamSha256": "d140872c2e92e41b1e05370ae8d270c5b7f5ebdf55d9905f03bc974a9c708ff5",
+      "upstreamBlobSha": "51c2600f3895723cac15ec3ffcd8a482e42f95d7"
+    },
+    {
+      "path": "runtime/pi/skills/pdf/scripts/fill_pdf_form_with_annotations.py",
+      "upstreamPath": "skills/pdf/scripts/fill_pdf_form_with_annotations.py",
+      "origin": "upstream-verbatim",
+      "sha256": "8a56e063a49ed53c0b0e1d312ecf8023af76816ed139486ec3b539873de202fd",
+      "upstreamSha256": "8a56e063a49ed53c0b0e1d312ecf8023af76816ed139486ec3b539873de202fd",
+      "upstreamBlobSha": "b430069fd016cff11560d0f2b95c63074736e5e4"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/LICENSE.txt",
+      "upstreamPath": "skills/pptx/LICENSE.txt",
+      "origin": "upstream-verbatim",
+      "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "upstreamSha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "upstreamBlobSha": "7a4a3ea2424c09fbe48d455aed1eaa94d9124835"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/SKILL.md",
+      "upstreamPath": "skills/pptx/SKILL.md",
+      "origin": "upstream-modified",
+      "sha256": "0344f1360163b0f38a76fd0931f46526631a18af5dc668ac6761827a855fc7df",
+      "upstreamSha256": "598c981d93f2173b251f86a4bc94e9fb4e4f5ddaa314ba2dd4eca24b7a07808e",
+      "upstreamBlobSha": "6857031b6d9942039b9fe1871887910e8f5c5ff5",
+      "modifications": "Localized YAML frontmatter description into Chinese; replaced sandbox preinstalled/auto-install assumptions with on-demand dependency checks, clear missing-dependency reporting, and no global installation or system modification without explicit user permission; added Apache-2.0 Section 4(b) modification notice."
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/__init__.py",
+      "upstreamPath": "skills/pptx/scripts/__init__.py",
+      "origin": "upstream-verbatim",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "upstreamSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "upstreamBlobSha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/add_slide.py",
+      "upstreamPath": "skills/pptx/scripts/add_slide.py",
+      "origin": "upstream-verbatim",
+      "sha256": "23a4c66a9f43e651189cbc9f82ba0a8271d19dc8d44cf0c426dda66f7eb6a93a",
+      "upstreamSha256": "23a4c66a9f43e651189cbc9f82ba0a8271d19dc8d44cf0c426dda66f7eb6a93a",
+      "upstreamBlobSha": "9b418bceb49ef063d8f32d4b98a364de669588d2"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/apply_theme.js",
+      "upstreamPath": "skills/pptx/scripts/apply_theme.js",
+      "origin": "upstream-verbatim",
+      "sha256": "e440b33c43f2e707076cb64b57ca926ce886564b115c19ee23ac487bdb1a6259",
+      "upstreamSha256": "e440b33c43f2e707076cb64b57ca926ce886564b115c19ee23ac487bdb1a6259",
+      "upstreamBlobSha": "ea6e45a11ca11a4ce64dd1c1dcd7335ca746831e"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/clean.py",
+      "upstreamPath": "skills/pptx/scripts/clean.py",
+      "origin": "upstream-verbatim",
+      "sha256": "5c808cd4dff7e02661ef3c68b5917f4e25097cc6610c92a3a7df4a6366a5c3c1",
+      "upstreamSha256": "5c808cd4dff7e02661ef3c68b5917f4e25097cc6610c92a3a7df4a6366a5c3c1",
+      "upstreamBlobSha": "551dd23192f6eae8e79d4b59b08a3cd9d10feadd"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/helpers/__init__.py",
+      "upstreamPath": "skills/pptx/scripts/office/helpers/__init__.py",
+      "origin": "upstream-verbatim",
+      "sha256": "5c456ffc522900399b5f9402f92d66aaf2d9f87655d236c69f60bf07f4fd7c9b",
+      "upstreamSha256": "5c456ffc522900399b5f9402f92d66aaf2d9f87655d236c69f60bf07f4fd7c9b",
+      "upstreamBlobSha": "4902e2ad85e6789b71d7d944bc8e16d978f8cb6e"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/helpers/pptx_chart.py",
+      "upstreamPath": "skills/pptx/scripts/office/helpers/pptx_chart.py",
+      "origin": "upstream-verbatim",
+      "sha256": "aed734e9a6c743ae712fc228c868bf0f6abcfb6a53549eefb19081b15d240fda",
+      "upstreamSha256": "aed734e9a6c743ae712fc228c868bf0f6abcfb6a53549eefb19081b15d240fda",
+      "upstreamBlobSha": "0e86aed6ed60c248001c7fa007f1ac4bb498d65f"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/helpers/pptx_slide.py",
+      "upstreamPath": "skills/pptx/scripts/office/helpers/pptx_slide.py",
+      "origin": "upstream-verbatim",
+      "sha256": "06fe06953bf038826b85ecc142f4dc9299a37fa0c4e4dd9b00b10486df33524d",
+      "upstreamSha256": "06fe06953bf038826b85ecc142f4dc9299a37fa0c4e4dd9b00b10486df33524d",
+      "upstreamBlobSha": "55274b837847f0b918dcf5cc692b775f06723f0a"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/helpers/pptx_theme.py",
+      "upstreamPath": "skills/pptx/scripts/office/helpers/pptx_theme.py",
+      "origin": "upstream-verbatim",
+      "sha256": "ebb54c56e9c13807f5f98f0cae22d47cdd0162da8525eaa664e3f2c8c8d6bb03",
+      "upstreamSha256": "ebb54c56e9c13807f5f98f0cae22d47cdd0162da8525eaa664e3f2c8c8d6bb03",
+      "upstreamBlobSha": "84466201cf22ca237cd640c80a08e9e2cabcce90"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chart.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chart.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "41b93bd8857cc68b1e43be2806a872d736a9bdd6566900062d8fdb57d7bbb354",
+      "upstreamSha256": "41b93bd8857cc68b1e43be2806a872d736a9bdd6566900062d8fdb57d7bbb354",
+      "upstreamBlobSha": "6454ef9a94d52512e4905df61280a3fd1dafc0a4"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chartDrawing.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chartDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3fd0586f2637b98bb9886f0e0b67d89e1cc987c2d158cc7deb5f5b9890ced412",
+      "upstreamSha256": "3fd0586f2637b98bb9886f0e0b67d89e1cc987c2d158cc7deb5f5b9890ced412",
+      "upstreamBlobSha": "afa4f463e3140a3f626c73f7966d689270d89b2c"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-diagram.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-diagram.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "29b254ee0d10414a8504b5a08149c7baec35a60d5ff607d6b3f492aa36815f40",
+      "upstreamSha256": "29b254ee0d10414a8504b5a08149c7baec35a60d5ff607d6b3f492aa36815f40",
+      "upstreamBlobSha": "64e66b8abd496d2e450c08110e40607e90b3fe13"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-lockedCanvas.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-lockedCanvas.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "5cb76dabd8b97d1e9308a1700b90c20139be4d50792d21a7f09789f5cccd6026",
+      "upstreamSha256": "5cb76dabd8b97d1e9308a1700b90c20139be4d50792d21a7f09789f5cccd6026",
+      "upstreamBlobSha": "687eea8297caa298581aa06c40ca40ef7b8a58bc"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-main.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-main.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "5375417f0f5394b8dd1a7035b9679151f19a6b65df309dec10cfb4a420cb00e9",
+      "upstreamSha256": "5375417f0f5394b8dd1a7035b9679151f19a6b65df309dec10cfb4a420cb00e9",
+      "upstreamBlobSha": "6ac81b06b7a3ef916d677953084ae225504a77bc"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-picture.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-picture.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "5d389d42befbebd91945d620242347caecd3367f9a3a7cf8d97949507ae1f53c",
+      "upstreamSha256": "5d389d42befbebd91945d620242347caecd3367f9a3a7cf8d97949507ae1f53c",
+      "upstreamBlobSha": "1dbf05140d07fa014f18a5630acc0613d8058e52"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-spreadsheetDrawing.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-spreadsheetDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "b4532b6d258832953fbb3ee4c711f4fe25d3faf46a10644b2505f17010d01e88",
+      "upstreamSha256": "b4532b6d258832953fbb3ee4c711f4fe25d3faf46a10644b2505f17010d01e88",
+      "upstreamBlobSha": "f1af17db4e83b1c40152577eca4a575ab63a1ca7"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-wordprocessingDrawing.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-wordprocessingDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "bdad416b096b61d37b71603b2c949484f9070c830bdaeba93bf35e15c8900614",
+      "upstreamSha256": "bdad416b096b61d37b71603b2c949484f9070c830bdaeba93bf35e15c8900614",
+      "upstreamBlobSha": "0a185ab6ed0c2dd9b383a403c56c909bbab8b9a1"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/pml.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/pml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "d173c3e5d61e42e2e3a97226c632fd2ab7cc481fc4e492365b87024ab546daff",
+      "upstreamSha256": "d173c3e5d61e42e2e3a97226c632fd2ab7cc481fc4e492365b87024ab546daff",
+      "upstreamBlobSha": "14ef488865f3ae6150776220ebbcf4788f89066a"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-additionalCharacteristics.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-additionalCharacteristics.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3c6709101c6aaa82888df5d8795c33f9e857196790eb320d9194e64be2b6bdd8",
+      "upstreamSha256": "3c6709101c6aaa82888df5d8795c33f9e857196790eb320d9194e64be2b6bdd8",
+      "upstreamBlobSha": "c20f3bf14720d34247e8e1302dc3c40f7b832099"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-bibliography.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-bibliography.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0b364451dc36a48dd6dae0f3b6ada05fd9b71e5208211f8ee5537d7e51a587e2",
+      "upstreamSha256": "0b364451dc36a48dd6dae0f3b6ada05fd9b71e5208211f8ee5537d7e51a587e2",
+      "upstreamBlobSha": "ac60252262534e7b87523fd04d252f085b38bec0"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-commonSimpleTypes.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-commonSimpleTypes.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "e2abacbb9a55ce1365f8961bc1b1395bbc811e512b111000d8c333f98458dece",
+      "upstreamSha256": "e2abacbb9a55ce1365f8961bc1b1395bbc811e512b111000d8c333f98458dece",
+      "upstreamBlobSha": "424b8ba8d1f9ebb22ba72cdd174c8a2ade0ecf89"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlDataProperties.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlDataProperties.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0ef4bb354ff44b923564c4ddbdda5987919d220225129ec94614a618ceafc281",
+      "upstreamSha256": "0ef4bb354ff44b923564c4ddbdda5987919d220225129ec94614a618ceafc281",
+      "upstreamBlobSha": "2bddce29214882eb9fdf2be8a50ed5bdd0c69dfc"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlSchemaProperties.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlSchemaProperties.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0d103b99a4a8652f8871552a69d42d2a3760ac6a5e3ef02d979c4273257ff6a4",
+      "upstreamSha256": "0d103b99a4a8652f8871552a69d42d2a3760ac6a5e3ef02d979c4273257ff6a4",
+      "upstreamBlobSha": "8a8c18ba2d5caa7e60a365e77ae0d1b872141bb0"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesCustom.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesCustom.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "9c085407751b9061c1f996f6c39ce58451be22a8d334f09175f0e89e42736285",
+      "upstreamSha256": "9c085407751b9061c1f996f6c39ce58451be22a8d334f09175f0e89e42736285",
+      "upstreamBlobSha": "5c42706a0d53c5e8b96818d9c29a292d1504f720"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesExtended.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesExtended.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "bc92e36ccd233722d4c5869bec71ddc7b12e2df56059942cce5a39065cc9c368",
+      "upstreamSha256": "bc92e36ccd233722d4c5869bec71ddc7b12e2df56059942cce5a39065cc9c368",
+      "upstreamBlobSha": "853c341c87feb51e10d757aea28b4185ae4c2731"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesVariantTypes.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesVariantTypes.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "7b5b7413e2c895b1e148e82e292a117d53c7ec65b0696c992edca57b61b4a74b",
+      "upstreamSha256": "7b5b7413e2c895b1e148e82e292a117d53c7ec65b0696c992edca57b61b4a74b",
+      "upstreamBlobSha": "da835ee82d5cc31be9fa9792512930f7ae3fb5ce"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-math.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-math.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3213ef1631606250f5010b42cad7ef716f7c59426367798e33c374c0ec391d3a",
+      "upstreamSha256": "3213ef1631606250f5010b42cad7ef716f7c59426367798e33c374c0ec391d3a",
+      "upstreamBlobSha": "87ad2658fa51cb4c172f82d0fdf33a492a750eca"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-relationshipReference.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-relationshipReference.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "12264f3c03d738311cd9237d212f1c07479e70f0cbe1ae725d29b36539aef637",
+      "upstreamSha256": "12264f3c03d738311cd9237d212f1c07479e70f0cbe1ae725d29b36539aef637",
+      "upstreamBlobSha": "9e86f1b2be0d431cd3c250ddeaf4efabdbcb088b"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/sml.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/sml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "beffeed56945c22a77440122c8bdc426f3fcbe7f3b12ea0976c770d1f8d54578",
+      "upstreamSha256": "beffeed56945c22a77440122c8bdc426f3fcbe7f3b12ea0976c770d1f8d54578",
+      "upstreamBlobSha": "d0be42e757f3cce533c1c80770239f0097d3de6b"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-main.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-main.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "f5ee623b08b6a66935e5aced2f5d8ad0fc71bf9e8e833cd490150c0fa94b8763",
+      "upstreamSha256": "f5ee623b08b6a66935e5aced2f5d8ad0fc71bf9e8e833cd490150c0fa94b8763",
+      "upstreamBlobSha": "8821dd183caf9c8c3b809e0e2d9e0df56c4e9ed9"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-officeDrawing.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-officeDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "585bedc1313b40888dcc544cb74cd939a105ee674f3b1d3aa1cc6d34f70ff155",
+      "upstreamSha256": "585bedc1313b40888dcc544cb74cd939a105ee674f3b1d3aa1cc6d34f70ff155",
+      "upstreamBlobSha": "ca2575c753be78cdaa96de56b3ff8770173c324d"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-presentationDrawing.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-presentationDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "133c9f64a5c5d573b78d0a474122b22506d8eadb5e063f67cdbbb8fa2f161d0e",
+      "upstreamSha256": "133c9f64a5c5d573b78d0a474122b22506d8eadb5e063f67cdbbb8fa2f161d0e",
+      "upstreamBlobSha": "dd079e603f5770176212776a1d565b108875cf64"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-spreadsheetDrawing.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-spreadsheetDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "6bdeb169c3717eb01108853bd9fc5a3750fb1fa5b82abbdd854d49855a40f519",
+      "upstreamSha256": "6bdeb169c3717eb01108853bd9fc5a3750fb1fa5b82abbdd854d49855a40f519",
+      "upstreamBlobSha": "3dd6cf625a740398c2a4dc8abbe18e25e0ac5e9f"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-wordprocessingDrawing.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-wordprocessingDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "475dcae1e7d1ea46232db6f8481040c15e53a52a3c256831d3df204212b0e831",
+      "upstreamSha256": "475dcae1e7d1ea46232db6f8481040c15e53a52a3c256831d3df204212b0e831",
+      "upstreamBlobSha": "f1041e34ef365926f5670b896f5bb23e553ac36d"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/wml.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/wml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "c2dd9f61f892deae6acd8d20771ea79b12018af25f3bf8d06639c8542d218cfd",
+      "upstreamSha256": "c2dd9f61f892deae6acd8d20771ea79b12018af25f3bf8d06639c8542d218cfd",
+      "upstreamBlobSha": "9c5b7a633411c2313ce839f748e4623bb0a70efe"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/xml.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ISO-IEC29500-4_2016/xml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "a539aa2fb154fa50e0f5cc97e6ad7cbc66f8ec3e3746f61ec6a8b0d5d15ecdf2",
+      "upstreamSha256": "a539aa2fb154fa50e0f5cc97e6ad7cbc66f8ec3e3746f61ec6a8b0d5d15ecdf2",
+      "upstreamBlobSha": "0f13678d80a762375223f060e23b56c7b2eac89e"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ecma/fouth-edition/opc-contentTypes.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ecma/fouth-edition/opc-contentTypes.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "9e0b7209fc69ab11987900404540969976000c5ebe4d4f58c43dc3842886bf3a",
+      "upstreamSha256": "9e0b7209fc69ab11987900404540969976000c5ebe4d4f58c43dc3842886bf3a",
+      "upstreamBlobSha": "a6de9d2733d3f0eea12ae87b24122495df1f0928"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ecma/fouth-edition/opc-coreProperties.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ecma/fouth-edition/opc-coreProperties.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "451958454e8588dfc7cd945981ada142ca06ff3307937f5700df059c2b307fa8",
+      "upstreamSha256": "451958454e8588dfc7cd945981ada142ca06ff3307937f5700df059c2b307fa8",
+      "upstreamBlobSha": "10e978b661fc291cbeea9ab0c248601cf216f96d"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ecma/fouth-edition/opc-digSig.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ecma/fouth-edition/opc-digSig.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "6de111e11403f7cd49027400755bae0ea1cabef2815f09bd40a24f0017613b24",
+      "upstreamSha256": "6de111e11403f7cd49027400755bae0ea1cabef2815f09bd40a24f0017613b24",
+      "upstreamBlobSha": "4248bf7a39c793c9f319bae7d09f92983efe5368"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/ecma/fouth-edition/opc-relationships.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/ecma/fouth-edition/opc-relationships.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "f565adfef5a502044abc3a9153e157edc25af78304d335994afb958874b15e26",
+      "upstreamSha256": "f565adfef5a502044abc3a9153e157edc25af78304d335994afb958874b15e26",
+      "upstreamBlobSha": "56497467120b52b742756379959d4b2536be6df7"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/mce/mc.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/mce/mc.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3a37e461ecf5a8670fdec34029703401f8728ab9c96ec1739a6ae58d55212413",
+      "upstreamSha256": "3a37e461ecf5a8670fdec34029703401f8728ab9c96ec1739a6ae58d55212413",
+      "upstreamBlobSha": "ef725457cf39116672e285d021be69b7ad022574"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/microsoft/wml-2010.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/microsoft/wml-2010.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "568b26ee156cb9549aa439ca2158965f77b7c1602b7e0316f40ac6cf586e35f2",
+      "upstreamSha256": "568b26ee156cb9549aa439ca2158965f77b7c1602b7e0316f40ac6cf586e35f2",
+      "upstreamBlobSha": "f65f777730d82162f4248f03c703b1b85fda5fe2"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/microsoft/wml-2012.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/microsoft/wml-2012.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0fa75578a000439a7988ba0c59fdc69f774bbd416cbacc14d07125b3f686cb74",
+      "upstreamSha256": "0fa75578a000439a7988ba0c59fdc69f774bbd416cbacc14d07125b3f686cb74",
+      "upstreamBlobSha": "6b00755a9a8733f0fb171a47b25d0d7b4c70dee8"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/microsoft/wml-2018.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/microsoft/wml-2018.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "be0ff793a22dd31384650c3a4da14c2fa8062751c2e97b0e5ee852bda13c60ad",
+      "upstreamSha256": "be0ff793a22dd31384650c3a4da14c2fa8062751c2e97b0e5ee852bda13c60ad",
+      "upstreamBlobSha": "f321d333a5e6ef98cbdfeeeaa334923e4cfc8a6c"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/microsoft/wml-cex-2018.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/microsoft/wml-cex-2018.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "fddc2b880cabb9005aebbc7e783e53c19fec1c03df7d0e2f2076a33a0fdfd081",
+      "upstreamSha256": "fddc2b880cabb9005aebbc7e783e53c19fec1c03df7d0e2f2076a33a0fdfd081",
+      "upstreamBlobSha": "364c6a9b8df6e252bb5ae39e2ca031fcbfc4e8a5"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/microsoft/wml-cid-2016.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/microsoft/wml-cid-2016.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "127ca209fa73d7cb708449cb355c871867948a96e4a74f7bf5811ef62d17991d",
+      "upstreamSha256": "127ca209fa73d7cb708449cb355c871867948a96e4a74f7bf5811ef62d17991d",
+      "upstreamBlobSha": "fed9d15b7f504e14ac82793d79db2d7ad83d56ed"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/microsoft/wml-sdtdatahash-2020.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/microsoft/wml-sdtdatahash-2020.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "842e7163409c8d74f4d7088a8bc99500d80bc75332681a0980055b08f374a604",
+      "upstreamSha256": "842e7163409c8d74f4d7088a8bc99500d80bc75332681a0980055b08f374a604",
+      "upstreamBlobSha": "680cf15400cd57ce2bf17a58ecd29caa0d8a8422"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/schemas/microsoft/wml-symex-2015.xsd",
+      "upstreamPath": "skills/pptx/scripts/office/schemas/microsoft/wml-symex-2015.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "16f6f8072249f431370723c2cd8974672e0d9c897e00e97dd918079df934871b",
+      "upstreamSha256": "16f6f8072249f431370723c2cd8974672e0d9c897e00e97dd918079df934871b",
+      "upstreamBlobSha": "89ada90837b2db3f3d453212ae426520acedbbea"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/soffice.py",
+      "upstreamPath": "skills/pptx/scripts/office/soffice.py",
+      "origin": "upstream-verbatim",
+      "sha256": "bcfa227707681ffbecc0f0af5c4e7155407b3baaf5cec5cdd41387c97cdd40c7",
+      "upstreamSha256": "bcfa227707681ffbecc0f0af5c4e7155407b3baaf5cec5cdd41387c97cdd40c7",
+      "upstreamBlobSha": "59b18d91ba8dfc523fbc436d8aebceb2ddb2af9d"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/validate.py",
+      "upstreamPath": "skills/pptx/scripts/office/validate.py",
+      "origin": "upstream-verbatim",
+      "sha256": "8c10ec61d8e880877515019e1fe8fab9a1f590c9e50ed0631418e960aca1e313",
+      "upstreamSha256": "8c10ec61d8e880877515019e1fe8fab9a1f590c9e50ed0631418e960aca1e313",
+      "upstreamBlobSha": "cdd6a91e0bc95f00e339a046517c78a586691330"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/validators/__init__.py",
+      "upstreamPath": "skills/pptx/scripts/office/validators/__init__.py",
+      "origin": "upstream-verbatim",
+      "sha256": "83e0f035c5abea238d3f2c3968afbd511ed022b527b7c9cb60a9434cc34ff987",
+      "upstreamSha256": "83e0f035c5abea238d3f2c3968afbd511ed022b527b7c9cb60a9434cc34ff987",
+      "upstreamBlobSha": "db092ece7e21de98f87bd81471578259a1bc642f"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/validators/base.py",
+      "upstreamPath": "skills/pptx/scripts/office/validators/base.py",
+      "origin": "upstream-verbatim",
+      "sha256": "6129ec6a4fc0a4aa78af1434f9baa73994cc24d3261afda4e680e00f215cbf3b",
+      "upstreamSha256": "6129ec6a4fc0a4aa78af1434f9baa73994cc24d3261afda4e680e00f215cbf3b",
+      "upstreamBlobSha": "04d6169c1cb489dc94aa78ece22e60ee5911b854"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/validators/docx.py",
+      "upstreamPath": "skills/pptx/scripts/office/validators/docx.py",
+      "origin": "upstream-verbatim",
+      "sha256": "7b0f1a23c9cd9ff07187d9d7d359f62317f94a5e389d63fd19766e1688a195a2",
+      "upstreamSha256": "7b0f1a23c9cd9ff07187d9d7d359f62317f94a5e389d63fd19766e1688a195a2",
+      "upstreamBlobSha": "2acdaf4ef4e5ec84c7191dadf9eeb73b00a81cc2"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/validators/pptx.py",
+      "upstreamPath": "skills/pptx/scripts/office/validators/pptx.py",
+      "origin": "upstream-verbatim",
+      "sha256": "3a100ec5f00ae183bca67f4aaa8e3e902caee60254e141b8120f32c53d85cee7",
+      "upstreamSha256": "3a100ec5f00ae183bca67f4aaa8e3e902caee60254e141b8120f32c53d85cee7",
+      "upstreamBlobSha": "bb06b825e3dad82c3859243f294a963868d7dc8f"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/office/validators/redlining.py",
+      "upstreamPath": "skills/pptx/scripts/office/validators/redlining.py",
+      "origin": "upstream-verbatim",
+      "sha256": "f9c4455adc32b3890d5203d6c25d868d98d7e970bbad76b686f502950737599a",
+      "upstreamSha256": "f9c4455adc32b3890d5203d6c25d868d98d7e970bbad76b686f502950737599a",
+      "upstreamBlobSha": "4406912e654dca3fc1869dc6bdd7099ac6573041"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/slide_text.py",
+      "upstreamPath": "skills/pptx/scripts/slide_text.py",
+      "origin": "upstream-verbatim",
+      "sha256": "0deab09d4ae494411ee893f9c69fffc19fe264a6053990a2f066334c0d88d422",
+      "upstreamSha256": "0deab09d4ae494411ee893f9c69fffc19fe264a6053990a2f066334c0d88d422",
+      "upstreamBlobSha": "c583efabc4fc3e5d3b4d569fe9e5ca77d8dc5249"
+    },
+    {
+      "path": "runtime/pi/skills/pptx/scripts/thumbnail.py",
+      "upstreamPath": "skills/pptx/scripts/thumbnail.py",
+      "origin": "upstream-verbatim",
+      "sha256": "94ef83a84346aa2d63913de0d42bb2fe902ccdc17bfac6130096ca758381793c",
+      "upstreamSha256": "94ef83a84346aa2d63913de0d42bb2fe902ccdc17bfac6130096ca758381793c",
+      "upstreamBlobSha": "d49cac0e1a138fd0cbf46dece32b0da153cdc4f7"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/LICENSE.txt",
+      "upstreamPath": "skills/xlsx/LICENSE.txt",
+      "origin": "upstream-verbatim",
+      "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "upstreamSha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "upstreamBlobSha": "7a4a3ea2424c09fbe48d455aed1eaa94d9124835"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/SKILL.md",
+      "upstreamPath": "skills/xlsx/SKILL.md",
+      "origin": "upstream-modified",
+      "sha256": "a8dfec42465550b0b1617f088cede31bbc4cfa5eb1b9f4a3d6b6ccca7aab48a2",
+      "upstreamSha256": "f32b1c2b5d5d31e02964df110d6489613d9345f86830c118cfe24159d8448ce6",
+      "upstreamBlobSha": "419ecd344b776826107eef93a9727af3772cb755",
+      "modifications": "Localized YAML frontmatter description into Chinese; replaced sandbox preinstalled/auto-install assumptions with on-demand dependency checks, clear missing-dependency reporting, and no global installation or system modification without explicit user permission; added Apache-2.0 Section 4(b) modification notice."
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/helpers/__init__.py",
+      "upstreamPath": "skills/xlsx/scripts/office/helpers/__init__.py",
+      "origin": "upstream-verbatim",
+      "sha256": "5c456ffc522900399b5f9402f92d66aaf2d9f87655d236c69f60bf07f4fd7c9b",
+      "upstreamSha256": "5c456ffc522900399b5f9402f92d66aaf2d9f87655d236c69f60bf07f4fd7c9b",
+      "upstreamBlobSha": "4902e2ad85e6789b71d7d944bc8e16d978f8cb6e"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/helpers/pptx_chart.py",
+      "upstreamPath": "skills/xlsx/scripts/office/helpers/pptx_chart.py",
+      "origin": "upstream-verbatim",
+      "sha256": "aed734e9a6c743ae712fc228c868bf0f6abcfb6a53549eefb19081b15d240fda",
+      "upstreamSha256": "aed734e9a6c743ae712fc228c868bf0f6abcfb6a53549eefb19081b15d240fda",
+      "upstreamBlobSha": "0e86aed6ed60c248001c7fa007f1ac4bb498d65f"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/helpers/pptx_slide.py",
+      "upstreamPath": "skills/xlsx/scripts/office/helpers/pptx_slide.py",
+      "origin": "upstream-verbatim",
+      "sha256": "06fe06953bf038826b85ecc142f4dc9299a37fa0c4e4dd9b00b10486df33524d",
+      "upstreamSha256": "06fe06953bf038826b85ecc142f4dc9299a37fa0c4e4dd9b00b10486df33524d",
+      "upstreamBlobSha": "55274b837847f0b918dcf5cc692b775f06723f0a"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/helpers/pptx_theme.py",
+      "upstreamPath": "skills/xlsx/scripts/office/helpers/pptx_theme.py",
+      "origin": "upstream-verbatim",
+      "sha256": "ebb54c56e9c13807f5f98f0cae22d47cdd0162da8525eaa664e3f2c8c8d6bb03",
+      "upstreamSha256": "ebb54c56e9c13807f5f98f0cae22d47cdd0162da8525eaa664e3f2c8c8d6bb03",
+      "upstreamBlobSha": "84466201cf22ca237cd640c80a08e9e2cabcce90"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chart.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chart.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "41b93bd8857cc68b1e43be2806a872d736a9bdd6566900062d8fdb57d7bbb354",
+      "upstreamSha256": "41b93bd8857cc68b1e43be2806a872d736a9bdd6566900062d8fdb57d7bbb354",
+      "upstreamBlobSha": "6454ef9a94d52512e4905df61280a3fd1dafc0a4"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chartDrawing.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-chartDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3fd0586f2637b98bb9886f0e0b67d89e1cc987c2d158cc7deb5f5b9890ced412",
+      "upstreamSha256": "3fd0586f2637b98bb9886f0e0b67d89e1cc987c2d158cc7deb5f5b9890ced412",
+      "upstreamBlobSha": "afa4f463e3140a3f626c73f7966d689270d89b2c"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-diagram.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-diagram.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "29b254ee0d10414a8504b5a08149c7baec35a60d5ff607d6b3f492aa36815f40",
+      "upstreamSha256": "29b254ee0d10414a8504b5a08149c7baec35a60d5ff607d6b3f492aa36815f40",
+      "upstreamBlobSha": "64e66b8abd496d2e450c08110e40607e90b3fe13"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-lockedCanvas.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-lockedCanvas.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "5cb76dabd8b97d1e9308a1700b90c20139be4d50792d21a7f09789f5cccd6026",
+      "upstreamSha256": "5cb76dabd8b97d1e9308a1700b90c20139be4d50792d21a7f09789f5cccd6026",
+      "upstreamBlobSha": "687eea8297caa298581aa06c40ca40ef7b8a58bc"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-main.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-main.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "5375417f0f5394b8dd1a7035b9679151f19a6b65df309dec10cfb4a420cb00e9",
+      "upstreamSha256": "5375417f0f5394b8dd1a7035b9679151f19a6b65df309dec10cfb4a420cb00e9",
+      "upstreamBlobSha": "6ac81b06b7a3ef916d677953084ae225504a77bc"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-picture.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-picture.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "5d389d42befbebd91945d620242347caecd3367f9a3a7cf8d97949507ae1f53c",
+      "upstreamSha256": "5d389d42befbebd91945d620242347caecd3367f9a3a7cf8d97949507ae1f53c",
+      "upstreamBlobSha": "1dbf05140d07fa014f18a5630acc0613d8058e52"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-spreadsheetDrawing.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-spreadsheetDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "b4532b6d258832953fbb3ee4c711f4fe25d3faf46a10644b2505f17010d01e88",
+      "upstreamSha256": "b4532b6d258832953fbb3ee4c711f4fe25d3faf46a10644b2505f17010d01e88",
+      "upstreamBlobSha": "f1af17db4e83b1c40152577eca4a575ab63a1ca7"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-wordprocessingDrawing.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/dml-wordprocessingDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "bdad416b096b61d37b71603b2c949484f9070c830bdaeba93bf35e15c8900614",
+      "upstreamSha256": "bdad416b096b61d37b71603b2c949484f9070c830bdaeba93bf35e15c8900614",
+      "upstreamBlobSha": "0a185ab6ed0c2dd9b383a403c56c909bbab8b9a1"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/pml.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/pml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "d173c3e5d61e42e2e3a97226c632fd2ab7cc481fc4e492365b87024ab546daff",
+      "upstreamSha256": "d173c3e5d61e42e2e3a97226c632fd2ab7cc481fc4e492365b87024ab546daff",
+      "upstreamBlobSha": "14ef488865f3ae6150776220ebbcf4788f89066a"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-additionalCharacteristics.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-additionalCharacteristics.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3c6709101c6aaa82888df5d8795c33f9e857196790eb320d9194e64be2b6bdd8",
+      "upstreamSha256": "3c6709101c6aaa82888df5d8795c33f9e857196790eb320d9194e64be2b6bdd8",
+      "upstreamBlobSha": "c20f3bf14720d34247e8e1302dc3c40f7b832099"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-bibliography.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-bibliography.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0b364451dc36a48dd6dae0f3b6ada05fd9b71e5208211f8ee5537d7e51a587e2",
+      "upstreamSha256": "0b364451dc36a48dd6dae0f3b6ada05fd9b71e5208211f8ee5537d7e51a587e2",
+      "upstreamBlobSha": "ac60252262534e7b87523fd04d252f085b38bec0"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-commonSimpleTypes.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-commonSimpleTypes.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "e2abacbb9a55ce1365f8961bc1b1395bbc811e512b111000d8c333f98458dece",
+      "upstreamSha256": "e2abacbb9a55ce1365f8961bc1b1395bbc811e512b111000d8c333f98458dece",
+      "upstreamBlobSha": "424b8ba8d1f9ebb22ba72cdd174c8a2ade0ecf89"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlDataProperties.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlDataProperties.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0ef4bb354ff44b923564c4ddbdda5987919d220225129ec94614a618ceafc281",
+      "upstreamSha256": "0ef4bb354ff44b923564c4ddbdda5987919d220225129ec94614a618ceafc281",
+      "upstreamBlobSha": "2bddce29214882eb9fdf2be8a50ed5bdd0c69dfc"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlSchemaProperties.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-customXmlSchemaProperties.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0d103b99a4a8652f8871552a69d42d2a3760ac6a5e3ef02d979c4273257ff6a4",
+      "upstreamSha256": "0d103b99a4a8652f8871552a69d42d2a3760ac6a5e3ef02d979c4273257ff6a4",
+      "upstreamBlobSha": "8a8c18ba2d5caa7e60a365e77ae0d1b872141bb0"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesCustom.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesCustom.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "9c085407751b9061c1f996f6c39ce58451be22a8d334f09175f0e89e42736285",
+      "upstreamSha256": "9c085407751b9061c1f996f6c39ce58451be22a8d334f09175f0e89e42736285",
+      "upstreamBlobSha": "5c42706a0d53c5e8b96818d9c29a292d1504f720"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesExtended.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesExtended.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "bc92e36ccd233722d4c5869bec71ddc7b12e2df56059942cce5a39065cc9c368",
+      "upstreamSha256": "bc92e36ccd233722d4c5869bec71ddc7b12e2df56059942cce5a39065cc9c368",
+      "upstreamBlobSha": "853c341c87feb51e10d757aea28b4185ae4c2731"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesVariantTypes.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-documentPropertiesVariantTypes.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "7b5b7413e2c895b1e148e82e292a117d53c7ec65b0696c992edca57b61b4a74b",
+      "upstreamSha256": "7b5b7413e2c895b1e148e82e292a117d53c7ec65b0696c992edca57b61b4a74b",
+      "upstreamBlobSha": "da835ee82d5cc31be9fa9792512930f7ae3fb5ce"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-math.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-math.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3213ef1631606250f5010b42cad7ef716f7c59426367798e33c374c0ec391d3a",
+      "upstreamSha256": "3213ef1631606250f5010b42cad7ef716f7c59426367798e33c374c0ec391d3a",
+      "upstreamBlobSha": "87ad2658fa51cb4c172f82d0fdf33a492a750eca"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-relationshipReference.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/shared-relationshipReference.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "12264f3c03d738311cd9237d212f1c07479e70f0cbe1ae725d29b36539aef637",
+      "upstreamSha256": "12264f3c03d738311cd9237d212f1c07479e70f0cbe1ae725d29b36539aef637",
+      "upstreamBlobSha": "9e86f1b2be0d431cd3c250ddeaf4efabdbcb088b"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/sml.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/sml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "beffeed56945c22a77440122c8bdc426f3fcbe7f3b12ea0976c770d1f8d54578",
+      "upstreamSha256": "beffeed56945c22a77440122c8bdc426f3fcbe7f3b12ea0976c770d1f8d54578",
+      "upstreamBlobSha": "d0be42e757f3cce533c1c80770239f0097d3de6b"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-main.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-main.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "f5ee623b08b6a66935e5aced2f5d8ad0fc71bf9e8e833cd490150c0fa94b8763",
+      "upstreamSha256": "f5ee623b08b6a66935e5aced2f5d8ad0fc71bf9e8e833cd490150c0fa94b8763",
+      "upstreamBlobSha": "8821dd183caf9c8c3b809e0e2d9e0df56c4e9ed9"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-officeDrawing.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-officeDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "585bedc1313b40888dcc544cb74cd939a105ee674f3b1d3aa1cc6d34f70ff155",
+      "upstreamSha256": "585bedc1313b40888dcc544cb74cd939a105ee674f3b1d3aa1cc6d34f70ff155",
+      "upstreamBlobSha": "ca2575c753be78cdaa96de56b3ff8770173c324d"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-presentationDrawing.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-presentationDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "133c9f64a5c5d573b78d0a474122b22506d8eadb5e063f67cdbbb8fa2f161d0e",
+      "upstreamSha256": "133c9f64a5c5d573b78d0a474122b22506d8eadb5e063f67cdbbb8fa2f161d0e",
+      "upstreamBlobSha": "dd079e603f5770176212776a1d565b108875cf64"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-spreadsheetDrawing.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-spreadsheetDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "6bdeb169c3717eb01108853bd9fc5a3750fb1fa5b82abbdd854d49855a40f519",
+      "upstreamSha256": "6bdeb169c3717eb01108853bd9fc5a3750fb1fa5b82abbdd854d49855a40f519",
+      "upstreamBlobSha": "3dd6cf625a740398c2a4dc8abbe18e25e0ac5e9f"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-wordprocessingDrawing.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/vml-wordprocessingDrawing.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "475dcae1e7d1ea46232db6f8481040c15e53a52a3c256831d3df204212b0e831",
+      "upstreamSha256": "475dcae1e7d1ea46232db6f8481040c15e53a52a3c256831d3df204212b0e831",
+      "upstreamBlobSha": "f1041e34ef365926f5670b896f5bb23e553ac36d"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/wml.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/wml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "c2dd9f61f892deae6acd8d20771ea79b12018af25f3bf8d06639c8542d218cfd",
+      "upstreamSha256": "c2dd9f61f892deae6acd8d20771ea79b12018af25f3bf8d06639c8542d218cfd",
+      "upstreamBlobSha": "9c5b7a633411c2313ce839f748e4623bb0a70efe"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/xml.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ISO-IEC29500-4_2016/xml.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "a539aa2fb154fa50e0f5cc97e6ad7cbc66f8ec3e3746f61ec6a8b0d5d15ecdf2",
+      "upstreamSha256": "a539aa2fb154fa50e0f5cc97e6ad7cbc66f8ec3e3746f61ec6a8b0d5d15ecdf2",
+      "upstreamBlobSha": "0f13678d80a762375223f060e23b56c7b2eac89e"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ecma/fouth-edition/opc-contentTypes.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ecma/fouth-edition/opc-contentTypes.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "9e0b7209fc69ab11987900404540969976000c5ebe4d4f58c43dc3842886bf3a",
+      "upstreamSha256": "9e0b7209fc69ab11987900404540969976000c5ebe4d4f58c43dc3842886bf3a",
+      "upstreamBlobSha": "a6de9d2733d3f0eea12ae87b24122495df1f0928"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ecma/fouth-edition/opc-coreProperties.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ecma/fouth-edition/opc-coreProperties.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "451958454e8588dfc7cd945981ada142ca06ff3307937f5700df059c2b307fa8",
+      "upstreamSha256": "451958454e8588dfc7cd945981ada142ca06ff3307937f5700df059c2b307fa8",
+      "upstreamBlobSha": "10e978b661fc291cbeea9ab0c248601cf216f96d"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ecma/fouth-edition/opc-digSig.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ecma/fouth-edition/opc-digSig.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "6de111e11403f7cd49027400755bae0ea1cabef2815f09bd40a24f0017613b24",
+      "upstreamSha256": "6de111e11403f7cd49027400755bae0ea1cabef2815f09bd40a24f0017613b24",
+      "upstreamBlobSha": "4248bf7a39c793c9f319bae7d09f92983efe5368"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/ecma/fouth-edition/opc-relationships.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/ecma/fouth-edition/opc-relationships.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "f565adfef5a502044abc3a9153e157edc25af78304d335994afb958874b15e26",
+      "upstreamSha256": "f565adfef5a502044abc3a9153e157edc25af78304d335994afb958874b15e26",
+      "upstreamBlobSha": "56497467120b52b742756379959d4b2536be6df7"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/mce/mc.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/mce/mc.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "3a37e461ecf5a8670fdec34029703401f8728ab9c96ec1739a6ae58d55212413",
+      "upstreamSha256": "3a37e461ecf5a8670fdec34029703401f8728ab9c96ec1739a6ae58d55212413",
+      "upstreamBlobSha": "ef725457cf39116672e285d021be69b7ad022574"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/microsoft/wml-2010.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/microsoft/wml-2010.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "568b26ee156cb9549aa439ca2158965f77b7c1602b7e0316f40ac6cf586e35f2",
+      "upstreamSha256": "568b26ee156cb9549aa439ca2158965f77b7c1602b7e0316f40ac6cf586e35f2",
+      "upstreamBlobSha": "f65f777730d82162f4248f03c703b1b85fda5fe2"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/microsoft/wml-2012.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/microsoft/wml-2012.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "0fa75578a000439a7988ba0c59fdc69f774bbd416cbacc14d07125b3f686cb74",
+      "upstreamSha256": "0fa75578a000439a7988ba0c59fdc69f774bbd416cbacc14d07125b3f686cb74",
+      "upstreamBlobSha": "6b00755a9a8733f0fb171a47b25d0d7b4c70dee8"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/microsoft/wml-2018.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/microsoft/wml-2018.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "be0ff793a22dd31384650c3a4da14c2fa8062751c2e97b0e5ee852bda13c60ad",
+      "upstreamSha256": "be0ff793a22dd31384650c3a4da14c2fa8062751c2e97b0e5ee852bda13c60ad",
+      "upstreamBlobSha": "f321d333a5e6ef98cbdfeeeaa334923e4cfc8a6c"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/microsoft/wml-cex-2018.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/microsoft/wml-cex-2018.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "fddc2b880cabb9005aebbc7e783e53c19fec1c03df7d0e2f2076a33a0fdfd081",
+      "upstreamSha256": "fddc2b880cabb9005aebbc7e783e53c19fec1c03df7d0e2f2076a33a0fdfd081",
+      "upstreamBlobSha": "364c6a9b8df6e252bb5ae39e2ca031fcbfc4e8a5"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/microsoft/wml-cid-2016.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/microsoft/wml-cid-2016.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "127ca209fa73d7cb708449cb355c871867948a96e4a74f7bf5811ef62d17991d",
+      "upstreamSha256": "127ca209fa73d7cb708449cb355c871867948a96e4a74f7bf5811ef62d17991d",
+      "upstreamBlobSha": "fed9d15b7f504e14ac82793d79db2d7ad83d56ed"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/microsoft/wml-sdtdatahash-2020.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/microsoft/wml-sdtdatahash-2020.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "842e7163409c8d74f4d7088a8bc99500d80bc75332681a0980055b08f374a604",
+      "upstreamSha256": "842e7163409c8d74f4d7088a8bc99500d80bc75332681a0980055b08f374a604",
+      "upstreamBlobSha": "680cf15400cd57ce2bf17a58ecd29caa0d8a8422"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/schemas/microsoft/wml-symex-2015.xsd",
+      "upstreamPath": "skills/xlsx/scripts/office/schemas/microsoft/wml-symex-2015.xsd",
+      "origin": "upstream-verbatim",
+      "sha256": "16f6f8072249f431370723c2cd8974672e0d9c897e00e97dd918079df934871b",
+      "upstreamSha256": "16f6f8072249f431370723c2cd8974672e0d9c897e00e97dd918079df934871b",
+      "upstreamBlobSha": "89ada90837b2db3f3d453212ae426520acedbbea"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/soffice.py",
+      "upstreamPath": "skills/xlsx/scripts/office/soffice.py",
+      "origin": "upstream-verbatim",
+      "sha256": "bcfa227707681ffbecc0f0af5c4e7155407b3baaf5cec5cdd41387c97cdd40c7",
+      "upstreamSha256": "bcfa227707681ffbecc0f0af5c4e7155407b3baaf5cec5cdd41387c97cdd40c7",
+      "upstreamBlobSha": "59b18d91ba8dfc523fbc436d8aebceb2ddb2af9d"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/validate.py",
+      "upstreamPath": "skills/xlsx/scripts/office/validate.py",
+      "origin": "upstream-verbatim",
+      "sha256": "8c10ec61d8e880877515019e1fe8fab9a1f590c9e50ed0631418e960aca1e313",
+      "upstreamSha256": "8c10ec61d8e880877515019e1fe8fab9a1f590c9e50ed0631418e960aca1e313",
+      "upstreamBlobSha": "cdd6a91e0bc95f00e339a046517c78a586691330"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/validators/__init__.py",
+      "upstreamPath": "skills/xlsx/scripts/office/validators/__init__.py",
+      "origin": "upstream-verbatim",
+      "sha256": "83e0f035c5abea238d3f2c3968afbd511ed022b527b7c9cb60a9434cc34ff987",
+      "upstreamSha256": "83e0f035c5abea238d3f2c3968afbd511ed022b527b7c9cb60a9434cc34ff987",
+      "upstreamBlobSha": "db092ece7e21de98f87bd81471578259a1bc642f"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/validators/base.py",
+      "upstreamPath": "skills/xlsx/scripts/office/validators/base.py",
+      "origin": "upstream-verbatim",
+      "sha256": "6129ec6a4fc0a4aa78af1434f9baa73994cc24d3261afda4e680e00f215cbf3b",
+      "upstreamSha256": "6129ec6a4fc0a4aa78af1434f9baa73994cc24d3261afda4e680e00f215cbf3b",
+      "upstreamBlobSha": "04d6169c1cb489dc94aa78ece22e60ee5911b854"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/validators/docx.py",
+      "upstreamPath": "skills/xlsx/scripts/office/validators/docx.py",
+      "origin": "upstream-verbatim",
+      "sha256": "7b0f1a23c9cd9ff07187d9d7d359f62317f94a5e389d63fd19766e1688a195a2",
+      "upstreamSha256": "7b0f1a23c9cd9ff07187d9d7d359f62317f94a5e389d63fd19766e1688a195a2",
+      "upstreamBlobSha": "2acdaf4ef4e5ec84c7191dadf9eeb73b00a81cc2"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/validators/pptx.py",
+      "upstreamPath": "skills/xlsx/scripts/office/validators/pptx.py",
+      "origin": "upstream-verbatim",
+      "sha256": "3a100ec5f00ae183bca67f4aaa8e3e902caee60254e141b8120f32c53d85cee7",
+      "upstreamSha256": "3a100ec5f00ae183bca67f4aaa8e3e902caee60254e141b8120f32c53d85cee7",
+      "upstreamBlobSha": "bb06b825e3dad82c3859243f294a963868d7dc8f"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/office/validators/redlining.py",
+      "upstreamPath": "skills/xlsx/scripts/office/validators/redlining.py",
+      "origin": "upstream-verbatim",
+      "sha256": "f9c4455adc32b3890d5203d6c25d868d98d7e970bbad76b686f502950737599a",
+      "upstreamSha256": "f9c4455adc32b3890d5203d6c25d868d98d7e970bbad76b686f502950737599a",
+      "upstreamBlobSha": "4406912e654dca3fc1869dc6bdd7099ac6573041"
+    },
+    {
+      "path": "runtime/pi/skills/xlsx/scripts/recalc.py",
+      "upstreamPath": "skills/xlsx/scripts/recalc.py",
+      "origin": "upstream-verbatim",
+      "sha256": "7265aa4a41f5273596ee5694ce8a4d881c18adafb6203fece769107d08403263",
+      "upstreamSha256": "7265aa4a41f5273596ee5694ce8a4d881c18adafb6203fece769107d08403263",
+      "upstreamBlobSha": "9f1d1b9abf0b602fac6ab75d5d0f9b923287b9fd"
+    }
+  ]
+}

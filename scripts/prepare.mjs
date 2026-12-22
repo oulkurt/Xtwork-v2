@@ -236,9 +236,11 @@ overlayFile(settingsPath, [
   ...settingsSource.split("\n")
     .filter((line) => /^import \{ (?:useAtomValue|desktopUpdateChannelOf|MobileAppSettingsRow|UpdateTrackSwitchDialog|environmentIdsKey|environmentSessionStatesAtom|useCheckProviderUpdates|canUpdateServer|useUpdateEverythingRun|awaitsTrackSwitch|isHostedByThisApp)\b/.test(line))
     .map((line) => [`${line}\n`, ""]),
+  ['import { PRIVACY_POLICY_URL } from "../../legalLinks";\n', ""],
   ['import { managedTelemetryOffMessage, usePrimaryManagedPolicy }', 'import { usePrimaryManagedPolicy }'],
   ['  const telemetryOff = managedTelemetryOffMessage(primaryPolicy, messages);\n', ""],
-  ['description={\n            telemetryOff === undefined\n              ? gt("How we handle your data, including the anonymous usage data T3 Code collects.")\n              : gt("How we handle your data. {telemetryOff}", { telemetryOff })\n          }', 'description={gt("How we handle your data.")}'],
+  ['description={\n            telemetryOff === undefined\n              ? gt("How we handle your data, including the anonymous usage data T3 Code collects.")\n              : gt("How we handle your data. {telemetryOff}", { telemetryOff })\n          }', 'description={gt("Where your chats, drafts, and files stay, when data is sent, and how to delete it.")}'],
+  ['render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}', 'render={<Link to="/settings/privacy" />}'],
   ['        <MobileAppSettingsRow />\n', ""],
   ['See your agents, import projects, and set up your phone.', 'See your agents and import projects.'],
   ['Notices for dependencies, assets, and optional tools used by T3 Code.', 'Open-source notices for dependencies, assets, and optional tools.'],
