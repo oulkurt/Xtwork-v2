@@ -84,6 +84,23 @@ const OUTCOME_STATUS_META: Readonly<
   failed: { label: "失败", variant: "error" },
 };
 
+function distinctSessionWarnings(
+  error: string | undefined,
+  warnings: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  const normalizedError = error?.trim();
+  if (normalizedError) seen.add(normalizedError);
+  const result: string[] = [];
+  for (const warning of warnings) {
+    const normalized = warning.trim();
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(warning);
+  }
+  return result;
+}
+
 function previewPriority(session: LegacySessionPreviewItem): number {
   if (session.action === "error") return 0;
   if (session.warnings.length > 0) return 1;
@@ -110,14 +127,34 @@ function outcomePriority(item: LegacySessionImportOutcome): number {
   return 3;
 }
 
+function splitDisplayChars(value: string): ReadonlyArray<string> {
+  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+    return Array.from(
+      new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(value),
+      (part) => part.segment,
+    );
+  }
+  return Array.from(value);
+}
+
+function middleEllipsisSegment(segment: string, maxChars: number): string {
+  const chars = splitDisplayChars(segment);
+  if (chars.length <= maxChars) return segment;
+  const head = Math.ceil((maxChars - 1) / 2);
+  const tail = Math.floor((maxChars - 1) / 2);
+  return `${chars.slice(0, head).join("")}…${chars.slice(-tail).join("")}`;
+}
+
 function shortPathLabel(fullPath: string): string {
   const parts = fullPath.replaceAll("\\", "/").split("/").filter(Boolean);
   if (parts.length === 0) return fullPath;
   const leaf = parts[parts.length - 1]!;
-  if (parts.length === 1) return fullPath;
+  if (parts.length === 1) return middleEllipsisSegment(fullPath, 28);
   const parent = parts[parts.length - 2]!;
-  if (parent.length > 24 || parent.length + leaf.length > 48) {
-    return `…/${leaf}`;
+  const parentLen = splitDisplayChars(parent).length;
+  const leafLen = splitDisplayChars(leaf).length;
+  if (parentLen > 18 || leafLen > 26 || parentLen + leafLen > 36) {
+    return `…/${middleEllipsisSegment(leaf, 24)}`;
   }
   if (parts.length === 2) return fullPath;
   return `…/${parent}/${leaf}`;
@@ -497,7 +534,10 @@ export function XtworkLegacyImportSection({
   const totalCorruptedPreview = preview
     ? preview.counts.chat.corrupted + preview.counts.agent.corrupted
     : 0;
-  const isAllAlreadyImportedPreview = Boolean(
+  const totalSessionsPreview = preview
+    ? preview.counts.chat.total + preview.counts.agent.total
+    : 0;
+  const isValidNoWritablePreview = Boolean(
     !importResult &&
       !previewLoading &&
       !previewError &&
@@ -505,17 +545,15 @@ export function XtworkLegacyImportSection({
       !importDrifted &&
       preview &&
       preview.targetWorkspace.available &&
+      totalActionable === 0,
+  );
+  const isAllAlreadyImportedPreview = Boolean(
+    isValidNoWritablePreview &&
+      preview &&
       preview.indexDiagnostics.length === 0 &&
-      totalActionable === 0 &&
-      totalCorruptedPreview === 0 &&
-      preview.counts.chat.empty === 0 &&
-      preview.counts.agent.empty === 0 &&
-      totalSkippedExistingPreview > 0 &&
-      preview.sessions.length > 0 &&
-      preview.sessions.every(
-        (session) =>
-          session.action === "skip_existing" && !session.error && session.corruptedLineCount === 0,
-      ),
+      totalSessionsPreview > 0 &&
+      totalSkippedExistingPreview === totalSessionsPreview &&
+      totalCorruptedPreview === 0,
   );
 
   const failedOutcomeKeys = importResult
@@ -533,7 +571,7 @@ export function XtworkLegacyImportSection({
 
   const resultDialogTitle = !importResult
     ? isAllAlreadyImportedPreview
-      ? "当前范围已全部导入"
+      ? `所选 ${totalSkippedExistingPreview} 条会话已导入`
       : "确认导入旧版对话"
     : importResult.summary.failed > 0
       ? succeededOutcomeCount > 0
@@ -567,7 +605,7 @@ export function XtworkLegacyImportSection({
               onClick={handleDetectDefaultSources}
             >
               {detectState === "loading" && lastDetectMode.includeDefaultPaths ? (
-                <Loader2Icon className="size-3.5 animate-spin" />
+                <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
               ) : (
                 <RefreshCwIcon className="size-3.5" />
               )}
@@ -634,7 +672,7 @@ export function XtworkLegacyImportSection({
           </div>
         ) : detectState === "loading" ? (
           <div className="flex items-center gap-2 px-4 py-4 text-sm text-muted-foreground">
-            <Loader2Icon className="size-4 animate-spin" />
+            <Loader2Icon className="size-4 motion-safe:animate-spin" />
             <span>正在扫描旧版数据目录…</span>
           </div>
         ) : detectState === "ready" && sources.length === 0 ? (
@@ -686,14 +724,16 @@ export function XtworkLegacyImportSection({
                       >
                         <ChevronRightIcon
                           aria-hidden="true"
-                          className="mt-0.5 size-3.5 shrink-0 transition-transform group-open:rotate-90"
+                          className="mt-0.5 size-3.5 shrink-0 motion-safe:transition-transform group-open:rotate-90"
                         />
-                        <span className="shrink-0 whitespace-nowrap">目录位置：</span>
-                        <span className="min-w-0 flex-1 break-all [overflow-wrap:anywhere]">
+                        <span className="shrink-0 whitespace-nowrap">
+                          目录位置<span className="group-open:hidden">：</span>
+                        </span>
+                        <span className="min-w-0 flex-1 break-all [overflow-wrap:anywhere] group-open:hidden">
                           {shortPathLabel(source.sourceDir)}
                         </span>
                       </summary>
-                      <div className="mt-1 pl-4.5 break-all [overflow-wrap:anywhere] font-mono text-[11px] text-muted-foreground">
+                      <div className="mt-1 select-text pl-4.5 break-all [overflow-wrap:anywhere] font-mono text-[11px] text-muted-foreground">
                         {source.sourceDir}
                       </div>
                     </details>
@@ -852,6 +892,7 @@ export function XtworkLegacyImportSection({
                   {sortedOutcomeItems.map((item) => {
                     const meta = OUTCOME_STATUS_META[item.status];
                     const canOpen = Boolean(item.threadId);
+                    const warnings = distinctSessionWarnings(item.error, item.warnings);
                     return (
                       <div key={item.sessionKey} className="px-3 py-2 text-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -908,9 +949,9 @@ export function XtworkLegacyImportSection({
                             {item.error}
                           </div>
                         ) : null}
-                        {item.warnings.length > 0 ? (
+                        {warnings.length > 0 ? (
                           <ul className="mt-1 space-y-0.5 text-amber-800 dark:text-amber-300">
-                            {item.warnings.map((warning, wIdx) => (
+                            {warnings.map((warning, wIdx) => (
                               <li key={`${item.sessionKey}:w:${wIdx}`}>· {warning}</li>
                             ))}
                           </ul>
@@ -960,7 +1001,7 @@ export function XtworkLegacyImportSection({
 
                 {previewLoading ? (
                   <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
-                    <Loader2Icon className="size-4 animate-spin" />
+                    <Loader2Icon className="size-4 motion-safe:animate-spin" />
                     <span>正在扫描旧版记录并校验附件…</span>
                   </div>
                 ) : previewError ? (
@@ -1018,25 +1059,13 @@ export function XtworkLegacyImportSection({
                     ) : null}
 
                     {isAllAlreadyImportedPreview ? (
-                      <Alert variant="success">
-                        <CheckCircle2Icon />
-                        <AlertTitle>
-                          当前所选 {totalSkippedExistingPreview} 条会话均已导入
-                        </AlertTitle>
-                        <AlertDescription>
-                          这些旧版对话已存在且没有新增消息，无需重复导入；如需检查其他类型，可调整上方筛选范围。
-                        </AlertDescription>
-                      </Alert>
+                      <div className="text-xs text-muted-foreground">
+                        没有新增消息，无需再次导入。
+                      </div>
                     ) : null}
 
                     <div className="xtwork-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                      {isAllAlreadyImportedPreview ? (
-                        <span>
-                          已全部导入{" "}
-                          <strong className="text-foreground">{totalSkippedExistingPreview}</strong>{" "}
-                          条会话
-                        </span>
-                      ) : (
+                      {!isAllAlreadyImportedPreview ? (
                         <>
                           <span>
                             待写入 <strong className="text-foreground">{totalActionable}</strong>{" "}
@@ -1046,23 +1075,34 @@ export function XtworkLegacyImportSection({
                             <span>已存在跳过 {totalSkippedExistingPreview} 条</span>
                           ) : null}
                         </>
-                      )}
+                      ) : null}
                       <span>
                         消息 {totalMessagesPreview} 条 / 原始 {totalRawLinesPreview} 行
                       </span>
                       {preview.counts.attachments.totalReferenced > 0 ? (
-                        <span className="inline-flex items-center gap-1">
-                          <PaperclipIcon className="size-3" />
-                          附件{" "}
-                          {preview.counts.attachments.importableImages +
-                            preview.counts.attachments.importableFiles}{" "}
-                          个
-                          {preview.counts.attachments.missing > 0
-                            ? ` · 缺失 ${preview.counts.attachments.missing}`
-                            : ""}
-                          {preview.counts.attachments.blockedExternal > 0
-                            ? ` · 外部跳过 ${preview.counts.attachments.blockedExternal}`
-                            : ""}
+                        <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span className="inline-flex items-center gap-1">
+                            <PaperclipIcon className="size-3" />
+                            附件{" "}
+                            {preview.counts.attachments.importableImages +
+                              preview.counts.attachments.importableFiles}{" "}
+                            个
+                          </span>
+                          {preview.counts.attachments.missing > 0 ? (
+                            <span className="text-amber-800 dark:text-amber-300">
+                              · 缺失 {preview.counts.attachments.missing} 个
+                            </span>
+                          ) : null}
+                          {preview.counts.attachments.oversized > 0 ? (
+                            <span className="text-amber-800 dark:text-amber-300">
+                              · 超限跳过 {preview.counts.attachments.oversized} 个
+                            </span>
+                          ) : null}
+                          {preview.counts.attachments.blockedExternal > 0 ? (
+                            <span className="text-amber-800 dark:text-amber-300">
+                              · 外部跳过 {preview.counts.attachments.blockedExternal} 个
+                            </span>
+                          ) : null}
                         </span>
                       ) : null}
                       {totalCorruptedPreview > 0 ? (
@@ -1100,6 +1140,7 @@ export function XtworkLegacyImportSection({
                       <div className="divide-y divide-border rounded-lg border border-border">
                         {sortedPreviewSessions.map((session) => {
                           const meta = PREVIEW_ACTION_META[session.action];
+                          const warnings = distinctSessionWarnings(session.error, session.warnings);
                           return (
                             <div key={session.sessionKey} className="px-3 py-2 text-xs">
                               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1133,9 +1174,9 @@ export function XtworkLegacyImportSection({
                               {session.error ? (
                                 <div className="mt-1 text-destructive">{session.error}</div>
                               ) : null}
-                              {session.warnings.length > 0 ? (
+                              {warnings.length > 0 ? (
                                 <ul className="mt-1 space-y-0.5 text-amber-800 dark:text-amber-300">
-                                  {session.warnings.map((warning, wIdx) => (
+                                  {warnings.map((warning, wIdx) => (
                                     <li key={`${session.sessionKey}:pw:${wIdx}`}>· {warning}</li>
                                   ))}
                                 </ul>
@@ -1150,12 +1191,12 @@ export function XtworkLegacyImportSection({
                       <summary className="flex max-w-full min-w-0 cursor-pointer list-none items-center gap-1 rounded-sm select-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
                         <ChevronRightIcon
                           aria-hidden="true"
-                          className="size-3.5 shrink-0 transition-transform group-open:rotate-90"
+                          className="size-3.5 shrink-0 motion-safe:transition-transform group-open:rotate-90"
                         />
                         <span>查看源目录路径与不会迁移的范围说明</span>
                       </summary>
                       <div className="mt-2 space-y-1.5 pl-4.5">
-                        <div className="break-all [overflow-wrap:anywhere] font-mono text-[11px]">
+                        <div className="select-text break-all [overflow-wrap:anywhere] font-mono text-[11px]">
                           {preview.sourceDir}
                         </div>
                         <ul className="space-y-0.5">
@@ -1203,7 +1244,7 @@ export function XtworkLegacyImportSection({
                     onClick={() => void handleConfirmImport(failedOutcomeKeys)}
                   >
                     {importing ? (
-                      <Loader2Icon className="size-3.5 animate-spin" />
+                      <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                     ) : (
                       <RefreshCwIcon className="size-3.5" />
                     )}
@@ -1211,11 +1252,14 @@ export function XtworkLegacyImportSection({
                   </Button>
                 ) : null}
               </>
-            ) : isAllAlreadyImportedPreview ? (
+            ) : isValidNoWritablePreview ? (
               <DialogClose
                 render={
-                  <Button variant="default" disabled={importing}>
-                    完成
+                  <Button
+                    variant={isAllAlreadyImportedPreview ? "default" : "outline"}
+                    disabled={importing}
+                  >
+                    {isAllAlreadyImportedPreview ? "完成" : "关闭"}
                   </Button>
                 }
               />
@@ -1244,7 +1288,7 @@ export function XtworkLegacyImportSection({
                 >
                   {importing ? (
                     <>
-                      <Loader2Icon className="size-3.5 animate-spin" />
+                      <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                       正在导入…
                     </>
                   ) : (
