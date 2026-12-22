@@ -28,7 +28,10 @@ export interface XtworkOnboardingScreenProps {
   readonly mode: "initial" | "reopened";
   readonly chiefDraft: ChiefProfileDraft;
   readonly submitting: boolean;
+  readonly submittingLabel?: string | undefined;
   readonly submitError?: string | undefined;
+  readonly retrySubmitLabel?: string | undefined;
+  readonly onRetrySubmit?: (() => void) | undefined;
   readonly onOpenCustomize: () => void;
   readonly onOpenLegacyImport: () => void;
   readonly onOpenChannels?: (() => void) | undefined;
@@ -40,7 +43,10 @@ export function XtworkOnboardingScreen({
   mode,
   chiefDraft,
   submitting,
+  submittingLabel = "",
   submitError = "",
+  retrySubmitLabel = "",
+  onRetrySubmit,
   onOpenCustomize,
   onOpenLegacyImport,
   onOpenChannels,
@@ -53,7 +59,23 @@ export function XtworkOnboardingScreen({
   const [connectOpen, setConnectOpen] = useState(false);
   const connectButtonRef = useRef<HTMLButtonElement | null>(null);
   const postSyncFocusRef = useRef<HTMLButtonElement | null>(null);
+  const errorAlertRef = useRef<HTMLDivElement | null>(null);
+  const retrySubmitButtonRef = useRef<HTMLButtonElement | null>(null);
   const retryFocusPendingRef = useRef(false);
+
+  useEffect(() => {
+    if (!submitError) return;
+    errorAlertRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
+    if (!onRetrySubmit) return;
+    const frame = window.requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active instanceof Element && active.closest('[role="dialog"]:not([data-ending-style])')) {
+        return;
+      }
+      retrySubmitButtonRef.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [submitError, onRetrySubmit]);
 
   useEffect(() => {
     if (
@@ -359,14 +381,52 @@ export function XtworkOnboardingScreen({
             ) : null}
           </div>
 
+          {submitting && submittingLabel ? (
+            <div
+              role="status"
+              data-testid="chief-onboarding-submitting"
+              className="flex items-center gap-2 rounded-xl border border-border/80 bg-muted/40 px-3.5 py-2.5 text-[13px] text-foreground"
+            >
+              <Loader2Icon
+                className="size-4 shrink-0 motion-safe:animate-spin"
+                aria-hidden="true"
+              />
+              <span className="xtwork-cjk-prose min-w-0 flex-1 break-words">
+                {submittingLabel}
+              </span>
+            </div>
+          ) : null}
+
           {submitError ? (
             <div
+              ref={errorAlertRef}
               data-testid="chief-onboarding-error"
               role="alert"
-              className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/8 px-3.5 py-2.5 text-[13px] text-destructive"
+              className="flex flex-col gap-2.5 rounded-xl border border-destructive/30 bg-destructive/8 px-3.5 py-3 text-[13px] text-destructive"
             >
-              <AlertCircleIcon className="size-4 shrink-0" aria-hidden="true" />
-              <span>{submitError}</span>
+              <div className="flex items-start gap-2">
+                <AlertCircleIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-relaxed">
+                  {submitError}
+                </span>
+              </div>
+              {onRetrySubmit && retrySubmitLabel ? (
+                <div className="flex flex-wrap items-center gap-2 pl-6">
+                  <Button
+                    ref={retrySubmitButtonRef}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="chief-onboarding-retry-target-btn"
+                    disabled={submitting || !chiefDraft.name.trim()}
+                    className="h-8 border-destructive/35 bg-background text-[13px] text-foreground hover:bg-accent"
+                    onClick={onRetrySubmit}
+                  >
+                    <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+                    <span>{retrySubmitLabel}</span>
+                  </Button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -410,6 +470,7 @@ export function XtworkOnboardingScreen({
         open={connectOpen}
         onOpenChange={setConnectOpen}
         chiefDraft={chiefDraft}
+        submitting={submitting}
         postSyncFocusRef={postSyncFocusRef}
         cancelFocusRef={connectButtonRef}
         onOpenChannels={() => {

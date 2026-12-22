@@ -3,7 +3,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useNavigate } from "@tanstack/react-router";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { RotateCwIcon } from "lucide-react";
-import { useComposerDraftStore } from "../../composerDraftStore";
+import {
+  composerDraftHasUserContent,
+  useComposerDraftStore,
+} from "../../composerDraftStore";
 import { useProjects } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import {
@@ -49,6 +52,79 @@ type PostOnboardingTarget =
   | { readonly kind: "thread"; readonly threadId: string }
   | { readonly kind: "archived" };
 
+function describePendingTarget(target: PostOnboardingTarget | null, isEn: boolean): string {
+  if (!target) return "";
+  if (target.kind === "thread") {
+    return isEn
+      ? "Legacy chats are imported. Opening the conversation…"
+      : "旧版对话已导入，正在打开目标对话…";
+  }
+  if (target.kind === "archived") {
+    return isEn
+      ? "Legacy chats are imported. Opening archived chats…"
+      : "旧版对话已导入，正在打开已归档对话…";
+  }
+  if (target.kind === "channels") {
+    return isEn ? "Opening personal channels…" : "正在前往个人渠道…";
+  }
+  if (target.prefillPrompt) {
+    return isEn ? "Preparing your real draft…" : "正在进入对话并带入示例请求…";
+  }
+  return "";
+}
+
+function describeRetryLabel(target: PostOnboardingTarget | null, isEn: boolean): string {
+  if (!target) return "";
+  if (target.kind === "thread") {
+    return isEn ? "Open conversation again" : "重新打开对话";
+  }
+  if (target.kind === "archived") {
+    return isEn ? "Open archived chats again" : "重新打开已归档对话";
+  }
+  if (target.kind === "channels") {
+    return isEn ? "Retry opening channels" : "重试前往个人渠道";
+  }
+  if (target.prefillPrompt) {
+    return isEn ? "Retry filling draft" : "重试带入真实草稿";
+  }
+  return isEn ? "Retry" : "重试";
+}
+
+function formatOnboardingTargetError(
+  target: PostOnboardingTarget,
+  cause: unknown,
+  lang: "zh" | "en",
+): string {
+  const isEn = lang === "en";
+  if (target.kind === "thread") {
+    return isEn
+      ? "Legacy chats are imported, but couldn't open yet. No need to re-import."
+      : "旧版对话已导入，暂时打不开。无需重新导入。";
+  }
+  if (target.kind === "archived") {
+    return isEn
+      ? "Legacy chats are imported, but archived chats couldn't open yet. No need to re-import."
+      : "旧版对话已导入，暂时打不开已归档列表。无需重新导入。";
+  }
+  if (target.kind === "channels") {
+    return isEn
+      ? "Couldn't open personal channels yet. Your assistant settings are kept."
+      : "暂时打不开个人渠道，助手设置已保留。";
+  }
+  if (target.prefillPrompt) {
+    return isEn
+      ? "Couldn't open the real draft yet. Your assistant settings are kept."
+      : "暂时无法带入真实草稿，助手设置已保留。";
+  }
+  return formatXtworkError(cause, {
+    lang,
+    draftPreserved: false,
+    fallback: isEn
+      ? "Failed to initialize your Chief Navigator. Please try again."
+      : "初始化总主管失败，请重试。",
+  });
+}
+
 export function ChiefNavigatorOnboardingGate({
   enabled,
   children,
@@ -75,9 +151,12 @@ export function ChiefNavigatorOnboardingGate({
   }));
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [legacyImportOpen, setLegacyImportOpen] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [pendingTarget, setPendingTarget] = useState<PostOnboardingTarget | null>(null);
+  const [failedTarget, setFailedTarget] = useState<PostOnboardingTarget | null>(null);
   const [submitError, setSubmitError] = useState("");
 
+  const submitting = pendingTarget !== null;
+  const submittingRef = useRef(false);
   const clientRequestIdRef = useRef<string>(createClientRequestId("chief-primary"));
   const checkControllerRef = useRef<AbortController | null>(null);
 
@@ -155,11 +234,61 @@ export function ChiefNavigatorOnboardingGate({
     };
   }, [active, onboardingRequired]);
 
+  const completeTarget = useCallback(
+    (target: PostOnboardingTarget, threadId: string, primaryLeaderId: string) => {
+      if (
+        target.kind === "chief" &&
+        target.prefillPrompt &&
+        primaryEnvironmentId &&
+        threadId
+      ) {
+        const store = useComposerDraftStore.getState();
+        const chiefRef = scopeThreadRef(primaryEnvironmentId, threadId as ThreadId);
+        if (!composerDraftHasUserContent(store.getComposerDraft(chiefRef))) {
+          store.setPrompt(chiefRef, target.prefillPrompt);
+        }
+      }
+      emitNavigatorsChanged();
+      if (target.kind === "channels") {
+        void navigate({ to: "/settings/channels", replace: true });
+        return;
+      }
+      if (target.kind === "thread" && primaryEnvironmentId) {
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: { environmentId: primaryEnvironmentId, threadId: target.threadId },
+          replace: true,
+        });
+        return;
+      }
+      if (target.kind === "archived") {
+        void navigate({ to: "/settings/archived", replace: true });
+        return;
+      }
+      if (onCompleted && primaryLeaderId && threadId) {
+        onCompleted({
+          environmentId: primaryEnvironmentId,
+          threadId,
+          primaryLeaderId,
+        });
+      } else if (primaryEnvironmentId && threadId) {
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: { environmentId: primaryEnvironmentId, threadId },
+          replace: true,
+        });
+      }
+    },
+    [navigate, onCompleted, primaryEnvironmentId],
+  );
+
   const finalizeOnboarding = useCallback(
     async (target: PostOnboardingTarget) => {
       const trimmedName = chiefDraft.name.trim();
-      if (!trimmedName || submitting) return;
-      setSubmitting(true);
+      if (!trimmedName || submittingRef.current) return;
+      submittingRef.current = true;
+      setPendingTarget(target);
+      setFailedTarget(null);
       setSubmitError("");
       const submittedName = trimmedName;
       const submittedAvatar = chiefDraft.avatar.trim();
@@ -204,85 +333,30 @@ export function ChiefNavigatorOnboardingGate({
             },
           );
         }
-        if (
-          target.kind === "chief" &&
-          target.prefillPrompt &&
-          primaryEnvironmentId &&
-          created.threadId
-        ) {
-          useComposerDraftStore
-            .getState()
-            .setPrompt(
-              scopeThreadRef(primaryEnvironmentId, created.threadId as ThreadId),
-              target.prefillPrompt,
-            );
-        }
         setPrimaryLeaderState({
           primaryLeaderId: created.primaryLeaderId,
           onboardingRequired: false,
         });
-        emitNavigatorsChanged();
-        if (target.kind === "channels") {
-          void navigate({ to: "/settings/channels", replace: true });
-          return;
-        }
-        if (target.kind === "thread" && primaryEnvironmentId) {
-          void navigate({
-            to: "/$environmentId/$threadId",
-            params: { environmentId: primaryEnvironmentId, threadId: target.threadId },
-            replace: true,
-          });
-          return;
-        }
-        if (target.kind === "archived") {
-          void navigate({ to: "/settings/archived", replace: true });
-          return;
-        }
-        if (onCompleted) {
-          onCompleted({
-            environmentId: primaryEnvironmentId,
-            threadId: created.threadId,
-            primaryLeaderId: created.primaryLeaderId,
-          });
-        } else if (primaryEnvironmentId && created.threadId) {
-          void navigate({
-            to: "/$environmentId/$threadId",
-            params: { environmentId: primaryEnvironmentId, threadId: created.threadId },
-            replace: true,
-          });
-        }
+        completeTarget(target, created.threadId, created.primaryLeaderId);
       } catch (cause) {
         if (isLeaderApiError(cause) && cause.code === "PRIMARY_LEADER_ALREADY_EXISTS") {
           const refreshed = await fetchPrimaryLeaderState().catch(() => null);
           if (refreshed && !refreshed.onboardingRequired) {
-            emitNavigatorsChanged();
-            if (target.kind === "channels") {
-              void navigate({ to: "/settings/channels", replace: true });
-            } else if (target.kind === "thread" && primaryEnvironmentId) {
-              void navigate({
-                to: "/$environmentId/$threadId",
-                params: { environmentId: primaryEnvironmentId, threadId: target.threadId },
-                replace: true,
-              });
-            } else if (target.kind === "archived") {
-              void navigate({ to: "/settings/archived", replace: true });
-            }
+            completeTarget(
+              target,
+              refreshed.leader?.pinnedThreadId ?? "",
+              refreshed.primaryLeaderId ?? "",
+            );
             return;
           }
         }
-        setSubmitError(
-          formatXtworkError(cause, {
-            lang,
-            draftPreserved: true,
-            fallback: isEn
-              ? "Failed to initialize your Chief Navigator. Please try again."
-              : "初始化总主管失败，请重试。",
-          }),
-        );
-        setSubmitting(false);
+        setSubmitError(formatOnboardingTargetError(target, cause, lang));
+        setFailedTarget(target);
+        setPendingTarget(null);
+        submittingRef.current = false;
       }
     },
-    [chiefDraft, isEn, lang, navigate, onCompleted, primaryEnvironmentId, submitting],
+    [chiefDraft, completeTarget, lang],
   );
 
   if (!active || bypassGate || onboardingRequired === false) {
@@ -329,7 +403,16 @@ export function ChiefNavigatorOnboardingGate({
           mode="initial"
           chiefDraft={chiefDraft}
           submitting={submitting}
+          submittingLabel={describePendingTarget(pendingTarget, isEn)}
           submitError={submitError}
+          retrySubmitLabel={describeRetryLabel(failedTarget, isEn)}
+          onRetrySubmit={
+            failedTarget
+              ? () => {
+                  void finalizeOnboarding(failedTarget);
+                }
+              : undefined
+          }
           onOpenCustomize={() => setCustomizeOpen(true)}
           onOpenLegacyImport={() => setLegacyImportOpen(true)}
           onOpenChannels={() => {

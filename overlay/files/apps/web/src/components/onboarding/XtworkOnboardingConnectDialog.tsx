@@ -23,6 +23,7 @@ export interface XtworkOnboardingConnectDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly chiefDraft: ChiefProfileDraft;
+  readonly submitting?: boolean | undefined;
   readonly onOpenChannels: () => void;
   readonly postSyncFocusRef?: RefObject<HTMLElement | null> | undefined;
   readonly cancelFocusRef?: RefObject<HTMLElement | null> | undefined;
@@ -32,6 +33,7 @@ export function XtworkOnboardingConnectDialog({
   open,
   onOpenChange,
   chiefDraft,
+  submitting = false,
   onOpenChannels,
   postSyncFocusRef,
   cancelFocusRef,
@@ -113,8 +115,10 @@ export function XtworkOnboardingConnectDialog({
               type="button"
               size="sm"
               variant="outline"
+              disabled={submitting}
               data-testid="onboarding-open-channels-btn"
               onClick={() => {
+                if (submitting) return;
                 closeReasonRef.current = "channels";
                 onOpenChange(false);
                 onOpenChannels();

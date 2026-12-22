@@ -13,6 +13,7 @@
    - 点击「修改」打开个性化弹窗（`XtworkChiefPersonalizeDialog`）：取消/`Esc` 放弃修改，空名称禁用保存并提示 `role="alert"`。
 2. **旧版回归首屏入口（`XtworkLegacyImportDialog`）**
    - 首屏左侧底部常驻「导入旧版对话」入口，复用正式 `XtworkLegacyImportSection`（无 Proma，未点检测不后台扫盘），未配模型也能检测、预览、确认并回看原记录。
+   - 跨弹窗动作（打开已导入对话/已归档列表、前往个人渠道、带入真实草稿）初始化总主管时若 `POST /api/xtwork/im/leaders/primary` 失败（如 503），欢迎页会保留原目标与个性化输入、提供就地重试按钮（复用同一幂等 `clientRequestId`，不重复写入旧版导入；409 命中既有总主管时不覆写已有草稿/附件）、展示慢请求状态并同步防双击，窄屏自动将错误与重试按钮滚入视口；已导入场景简短提示「旧版对话已导入，暂时打不开。无需重新导入。」，不误报草稿。
 3. **已有 v2 用户、帮助重看与「新版有什么变化」（`XtworkHelpMenu` + `XtworkOnboardingHosts` + `XtworkWhatsNewDrawer`）**
    - 已有总主管用户（服务端 `leaders/primary` 返回 `onboardingRequired: false`）直接进入工作区，不弹出阻塞引导。
    - 侧边栏底部常驻「帮助与引导」（Kubai `CompassIcon`）菜单，可随时打开「重新打开首次上手引导」「查看新版有什么变化」「从旧版小瞳 Work 导入」。
