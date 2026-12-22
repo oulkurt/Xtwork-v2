@@ -32,13 +32,14 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 
 describe("Xtwork queued model validation and fresh-topic side chat guard", () => {
   it.effect(
-    "holds queued run when explicit personal model is disabled, rejects resume until reselected without auto-sending, and blocks side chat while a fresh run is queued",
+    "pauses unavailable queued runs without batch-rebinding or releasing on normal sends, and strips pre-boundary history from pre-opened side chats",
     () =>
       Effect.gen(function* () {
         const piInstanceId = ProviderInstanceId.make("xtworkPi");
         const piDriver = ProviderDriverKind.make("pi");
         const availableModels = new Set<string>(["chan-a/model-a", "chan-b/model-b"]);
         const startedTurns: Array<{
+          readonly threadId: ThreadId;
           readonly runId: RunId;
           readonly attemptId: RunAttemptId;
           readonly providerThreadId: ProviderThreadId;
@@ -111,6 +112,7 @@ describe("Xtwork queued model validation and fresh-topic side chat guard", () =>
                   Effect.gen(function* () {
                     const startedAt = yield* DateTime.now;
                     startedTurns.push({
+                      threadId: turnInput.threadId,
                       runId: turnInput.runId,
                       attemptId: turnInput.attemptId,
                       providerThreadId: turnInput.providerThread.id,
@@ -156,11 +158,7 @@ describe("Xtwork queued model validation and fresh-topic side chat guard", () =>
           layerRegistry,
           { databaseLayer: layerDatabase, runEffectWorker: false },
         );
-        const fullLayer = Layer.mergeAll(
-          layerOrchestrator,
-          NodeServices.layer,
-          NodeCrypto.layer,
-        );
+        const fullLayer = Layer.mergeAll(layerOrchestrator, NodeServices.layer, NodeCrypto.layer);
 
         return yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -183,7 +181,7 @@ describe("Xtwork queued model validation and fresh-topic side chat guard", () =>
             creationSource: "web",
           });
 
-          const waitFirstRunning = yield* orchestrator.streamDomainEvents.pipe(
+          const waitTurn1Running = yield* orchestrator.streamDomainEvents.pipe(
             Stream.filter(
               (event) =>
                 event.type === "provider-turn.updated" && event.payload.status === "running",
@@ -198,7 +196,7 @@ describe("Xtwork queued model validation and fresh-topic side chat guard", () =>
             commandId: CommandId.make("cmd:turn1"),
             threadId,
             messageId: MessageId.make("msg:turn1"),
-            text: "first turn on chan-a",
+            text: "PRE_CLEAR_SECRET_ALPHA",
             titleSeed: "first turn",
             attachments: [],
             modelSelection: { instanceId: piInstanceId, model: "chan-a/model-a" },
@@ -207,81 +205,35 @@ describe("Xtwork queued model validation and fresh-topic side chat guard", () =>
             creationSource: "web",
           });
           yield* worker.drain(20);
-          yield* Fiber.join(waitFirstRunning);
+          yield* Fiber.join(waitTurn1Running);
           assert.equal(startedTurns.length, 1);
-          assert.equal(startedTurns[0]?.model, "chan-a/model-a");
 
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make("cmd:turn2-queued"),
             threadId,
             messageId: MessageId.make("msg:turn2-queued"),
-            text: "queued follow-up on chan-a",
-            titleSeed: "queued follow-up",
+            text: "queued-a-1",
+            titleSeed: "queued-a-1",
             attachments: [],
             modelSelection: { instanceId: piInstanceId, model: "chan-a/model-a" },
             dispatchMode: { type: "queue_after_active" },
             createdBy: "user",
             creationSource: "web",
           });
-
-          const preOpenedSideChatId = ThreadId.make("thread:preopened-side");
-          yield* orchestrator.dispatch({
-            type: "thread.fork",
-            commandId: CommandId.make("cmd:preopen-side"),
-            sourceThreadId: threadId,
-            targetThreadId: preOpenedSideChatId,
-            sourcePoint: { type: "latest_stable" },
-            sideChat: true,
-            createdBy: "user",
-            creationSource: "web",
-          });
-
           yield* orchestrator.dispatch({
             type: "message.dispatch",
-            commandId: CommandId.make("cmd:turn3-fresh-queued"),
+            commandId: CommandId.make("cmd:turn3-queued"),
             threadId,
-            messageId: MessageId.make("msg:turn3-fresh-queued"),
-            text: "queued fresh topic",
-            titleSeed: "queued fresh",
+            messageId: MessageId.make("msg:turn3-queued"),
+            text: "queued-a-2",
+            titleSeed: "queued-a-2",
             attachments: [],
-            modelSelection: { instanceId: piInstanceId, model: "chan-b/model-b" },
-            freshContext: true,
+            modelSelection: { instanceId: piInstanceId, model: "chan-a/model-a" },
             dispatchMode: { type: "queue_after_active" },
             createdBy: "user",
             creationSource: "web",
           });
-
-          const blockedNewSideFork = yield* orchestrator
-            .dispatch({
-              type: "thread.fork",
-              commandId: CommandId.make("cmd:blocked-side-fork"),
-              sourceThreadId: threadId,
-              targetThreadId: ThreadId.make("thread:blocked-side"),
-              sourcePoint: { type: "latest_stable" },
-              sideChat: true,
-              createdBy: "user",
-              creationSource: "web",
-            })
-            .pipe(Effect.result);
-          assert.equal(blockedNewSideFork._tag, "Failure");
-
-          const blockedPreOpenedSideTurn = yield* orchestrator
-            .dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make("cmd:blocked-preopen-side-msg"),
-              threadId: preOpenedSideChatId,
-              messageId: MessageId.make("msg:blocked-preopen-side-msg"),
-              text: "should not inherit pre-clear context",
-              titleSeed: "side",
-              attachments: [],
-              modelSelection: { instanceId: piInstanceId, model: "chan-b/model-b" },
-              dispatchMode: { type: "start_immediately" },
-              createdBy: "user",
-              creationSource: "web",
-            })
-            .pipe(Effect.result);
-          assert.equal(blockedPreOpenedSideTurn._tag, "Failure");
 
           availableModels.delete("chan-a/model-a");
 
@@ -307,12 +259,44 @@ describe("Xtwork queued model validation and fresh-topic side chat guard", () =>
           }
           yield* worker.drain(20);
           afterDrain = yield* orchestrator.getThreadProjection(threadId);
-          const queuedTurn2 = afterDrain.runs.find(
+
+          const pausedRun2 = afterDrain.runs.find(
             (r) => r.userMessageId === MessageId.make("msg:turn2-queued"),
           );
-          assert.equal(queuedTurn2?.status, "queued");
-          assert.equal(queuedTurn2?.queueHeld, true);
+          const pausedRun3 = afterDrain.runs.find(
+            (r) => r.userMessageId === MessageId.make("msg:turn3-queued"),
+          );
+          assert.equal(pausedRun2?.status, "queued");
+          assert.equal(pausedRun2?.queueHeld, true);
+          assert.equal(pausedRun3?.status, "queued");
+          assert.equal(pausedRun3?.queueHeld, true);
           assert.equal(startedTurns.length, 1);
+
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("cmd:switch-to-b"),
+            threadId,
+            modelSelection: { instanceId: piInstanceId, model: "chan-b/model-b" },
+          });
+          yield* worker.drain(20);
+
+          const afterModelSwitch = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            afterModelSwitch.runs.find((r) => r.id === pausedRun2!.id)?.modelSelection.model,
+            "chan-a/model-a",
+          );
+          assert.equal(
+            afterModelSwitch.runs.find((r) => r.id === pausedRun3!.id)?.modelSelection.model,
+            "chan-a/model-a",
+          );
+          assert.equal(
+            afterModelSwitch.runs.find((r) => r.id === pausedRun2!.id)?.queueHeld,
+            true,
+          );
+          assert.equal(
+            afterModelSwitch.runs.find((r) => r.id === pausedRun3!.id)?.queueHeld,
+            true,
+          );
 
           const rejectedResume = yield* orchestrator
             .dispatch({
@@ -324,33 +308,96 @@ describe("Xtwork queued model validation and fresh-topic side chat guard", () =>
           assert.equal(rejectedResume._tag, "Failure");
           assert.equal(startedTurns.length, 1);
 
+          const preOpenedSideChatId = ThreadId.make("thread:preopened-side");
           yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("cmd:reselect-chan-b"),
-            threadId,
-            modelSelection: { instanceId: piInstanceId, model: "chan-b/model-b" },
+            type: "thread.fork",
+            commandId: CommandId.make("cmd:preopen-side"),
+            sourceThreadId: threadId,
+            targetThreadId: preOpenedSideChatId,
+            sourcePoint: { type: "run", runId: firstStarted.runId },
+            sideChat: true,
+            createdBy: "user",
+            creationSource: "web",
           });
-          yield* worker.drain(20);
 
-          const afterReselect = yield* orchestrator.getThreadProjection(threadId);
-          const reboundTurn2 = afterReselect.runs.find(
-            (r) => r.userMessageId === MessageId.make("msg:turn2-queued"),
+          const waitFreshRunning = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "provider-turn.updated" && event.payload.status === "running",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
           );
-          assert.equal(reboundTurn2?.status, "queued");
-          assert.equal(reboundTurn2?.queueHeld, true);
-          assert.equal(reboundTurn2?.modelSelection.model, "chan-b/model-b");
-          assert.equal(startedTurns.length, 1);
-
+          yield* Effect.yieldNow;
           yield* orchestrator.dispatch({
-            type: "queue.resume",
-            commandId: CommandId.make("cmd:resume-after-reselect"),
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:fresh-on-b"),
             threadId,
+            messageId: MessageId.make("msg:fresh-on-b"),
+            text: "POST_CLEAR_TOPIC_BETA",
+            titleSeed: "fresh topic",
+            attachments: [],
+            modelSelection: { instanceId: piInstanceId, model: "chan-b/model-b" },
+            freshContext: true,
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
           });
           yield* worker.drain(20);
+          yield* Fiber.join(waitFreshRunning);
 
+          const afterNormalSend = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            afterNormalSend.runs.find((r) => r.id === pausedRun2!.id)?.queueHeld,
+            true,
+          );
+          assert.equal(
+            afterNormalSend.runs.find((r) => r.id === pausedRun3!.id)?.queueHeld,
+            true,
+          );
           assert.equal(startedTurns.length, 2);
           assert.equal(startedTurns[1]?.model, "chan-b/model-b");
-          assert.equal(startedTurns[1]?.text, "queued follow-up on chan-a");
+
+          const freshStarted = startedTurns[1]!;
+          yield* Queue.offer(eventQueue, {
+            type: "turn.terminal",
+            driver: piDriver,
+            providerThreadId: freshStarted.providerThreadId,
+            providerTurnId: ProviderTurnId.make(`provider-turn:${freshStarted.attemptId}`),
+            runOrdinal: PositiveInt.make(freshStarted.runOrdinal),
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+          for (let attempt = 0; attempt < 40; attempt++) {
+            const p = yield* orchestrator.getThreadProjection(threadId);
+            if (p.runs.find((r) => r.id === freshStarted.runId)?.status === "completed") break;
+            yield* Effect.yieldNow;
+          }
+          yield* worker.drain(20);
+
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:side-after-clear"),
+            threadId: preOpenedSideChatId,
+            messageId: MessageId.make("msg:side-after-clear"),
+            text: "SIDE_AFTER_CLEAR_GAMMA",
+            titleSeed: "side after clear",
+            attachments: [],
+            modelSelection: { instanceId: piInstanceId, model: "chan-b/model-b" },
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          const sideProjection = yield* orchestrator.getThreadProjection(preOpenedSideChatId);
+          assert.equal(sideProjection.providerThreads[0]?.forkedFrom, null);
+          const sideHandoffSummary = sideProjection.contextHandoffs
+            .map((h) => h.summaryText)
+            .join("\n");
+          assert.include(sideHandoffSummary, "POST_CLEAR_TOPIC_BETA");
+          assert.notInclude(sideHandoffSummary, "PRE_CLEAR_SECRET_ALPHA");
         }).pipe(Effect.provide(fullLayer));
       }),
   );

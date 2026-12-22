@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index 2a8c9d5d..2ec3f3a2 100644
+index 2a8c9d5d..307fe301 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
 @@ -1591,6 +1591,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
@@ -39,47 +39,7 @@ index 2a8c9d5d..2ec3f3a2 100644
              ? []
              : queuedRunsInDeliveryOrder(projection).filter((run) => {
                  const message = projection.messages.find(
-@@ -5376,6 +5392,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
-       occurredAt: now,
-       payload: updatedThread,
-     });
-+    if (
-+      (command.type === "thread.model-selection.set" || command.type === "provider.switch") &&
-+      (yield* validateModelSelectionForAdapter(command.modelSelection)) === null
-+    ) {
-+      const queuedProjection = yield* loadProjectionForCommand(command, ["runs", "messages"], {
-+        turnItemTypes: [],
-+        messageRoles: ["user"],
-+      });
-+      for (const run of queuedProjection.runs) {
-+        if (run.status !== "queued" || run.queueHeld !== true) continue;
-+        const message = queuedProjection.messages.find(
-+          (candidate) => candidate.id === run.userMessageId,
-+        );
-+        if (followsCurrentConversation(message)) continue;
-+        const unavailableReason = yield* validateModelSelectionForAdapter(run.modelSelection);
-+        if (unavailableReason === null) continue;
-+        yield* emit(
-+          events,
-+          command,
-+        )({
-+          type: "run.updated",
-+          threadId: command.threadId,
-+          runId: run.id,
-+          providerInstanceId: command.modelSelection.instanceId,
-+          occurredAt: now,
-+          payload: {
-+            ...run,
-+            providerInstanceId: command.modelSelection.instanceId,
-+            modelSelection: command.modelSelection,
-+          },
-+        });
-+      }
-+    }
-     // Archiving ends the guest share, so its waiting files go too.
-     yield* releaseGuestAttachments(command, thread.guestShare, updatedThread.guestShare, effects);
- 
-@@ -5817,6 +5866,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -5817,6 +5833,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          cause: `Thread ${command.sourceThreadId} has no worktree yet. Start the side chat once its worktree is set up.`,
        });
      }
@@ -96,7 +56,18 @@ index 2a8c9d5d..2ec3f3a2 100644
      if ((yield* findThread(command.targetThreadId)) !== null) {
        return yield* new OrchestratorThreadAlreadyExistsError({
          commandId: command.commandId,
-@@ -8597,6 +8656,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -7679,6 +7705,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         : [];
+     const releasedAt = yield* DateTime.now;
+     for (const held of heldRunsToRelease) {
++      const heldUnavailableReason = yield* validateModelSelectionForAdapter(
++        queuedRunModelSelection(projection, held),
++      );
++      if (heldUnavailableReason !== null) continue;
+       yield* emit(
+         events,
+         command,
+@@ -8597,6 +8627,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
            undefined);
      const sideChatFork =
        pendingForkTransfer !== undefined && projection.thread.lineage.sideChat === true;
@@ -114,7 +85,82 @@ index 2a8c9d5d..2ec3f3a2 100644
      // Opened during the parent's first turn: the digest is the whole context.
      const sideChatWithoutSource =
        sideChatFork && pendingForkTransfer.sourcePoint.runId === undefined;
-@@ -15513,6 +15583,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8672,8 +8713,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         : sourceProjection.runs.filter(
+             (candidate) => sourceRun === null || candidate.ordinal > sourceRun.ordinal,
+           );
++    const sourceContextBoundary =
++      !sideChatFork || sourceProjection === null
++        ? 0
++        : contextBoundaryOrdinal({
++            runs: sourceProjection.runs,
++            turnItems: (
++              yield* projectionStore
++                .getThreadRecords(sourceProjection.thread.id, ["turnItems"], {
++                  turnItemTypes: ["user_message"],
++                })
++                .pipe(
++                  Effect.mapError(
++                    (cause) =>
++                      new OrchestratorProjectionError({
++                        threadId: sourceProjection.thread.id,
++                        cause,
++                      }),
++                  ),
++                )
++            ).turnItems,
++          });
++    const sideChatResetToPostBoundary =
++      sideChatFork &&
++      sourceContextBoundary > 0 &&
++      (sourceRun === null || sourceRun.ordinal < sourceContextBoundary);
+     const forkExecution =
+-      pendingForkTransfer === undefined || sourceRun === null
++      pendingForkTransfer === undefined || sourceRun === null || sideChatResetToPostBoundary
+         ? null
+         : yield* mapDispatchError(command)(
+             commandPolicy.decideForkExecution({
+@@ -8786,29 +8852,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+                   }),
+               ),
+             );
+-    // Without a source run the digest covers the parent's whole history: inherited fork rows
+-    // first, so the cap truncates them first, then imported and run items.
+-    const sourceContextBoundary =
+-      !sideChatFork || sourceProjection === null
+-        ? 0
+-        : contextBoundaryOrdinal({
+-            runs: sourceProjection.runs,
+-            turnItems: (
+-              yield* projectionStore
+-                .getThreadRecords(sourceProjection.thread.id, ["turnItems"], {
+-                  turnItemTypes: ["user_message"],
+-                })
+-                .pipe(
+-                  Effect.mapError(
+-                    (cause) =>
+-                      new OrchestratorProjectionError({
+-                        threadId: sourceProjection.thread.id,
+-                        cause,
+-                      }),
+-                  ),
+-                )
+-            ).turnItems,
+-          });
+     const sideChatParentRunIds = [
+       ...sourceRunsAfterFork
+         .filter((run) => run.status !== "queued" && run.ordinal >= sourceContextBoundary)
+@@ -9321,7 +9364,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             providerThreadRef: providerThread.nativeThreadRef,
+           };
+     const portableForkContext =
+-      portableForkHandoff ?? (sideChatWithoutSource ? sideChatContextHandoff : null);
++      portableForkHandoff ??
++      (sideChatWithoutSource || sideChatResetToPostBoundary ? sideChatContextHandoff : null);
+     const portableForkResolution: OrchestrationV2ContextTransferResolution | null =
+       pendingForkTransfer === undefined || portableForkContext === null
+         ? null
+@@ -15513,9 +15557,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              cause: "Retry worktree setup or choose a workspace before resuming the queue.",
            });
          }
@@ -132,8 +178,15 @@ index 2a8c9d5d..2ec3f3a2 100644
          const now = yield* DateTime.now;
          const queued = projection.runs.filter((run) => run.status === "queued");
          for (const run of queued) {
++          const runUnavailableReason = yield* validateModelSelectionForAdapter(
++            queuedRunModelSelection(projection, run),
++          );
++          if (runUnavailableReason !== null) continue;
+           yield* emit(
+             events,
+             command,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index bfad0a03..b1bcbe1a 100644
+index bfad0a03..395dfaa8 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -322,6 +322,7 @@ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
@@ -144,7 +197,38 @@ index bfad0a03..b1bcbe1a 100644
  import { useRemoteOpenState } from "~/remoteOpen";
  import { shouldShowOpenInPicker } from "./chat/OpenInPicker.logic";
  import { useOpenFavoriteEditorShortcut } from "./chat/OpenInPickerShortcut";
-@@ -3052,6 +3053,31 @@ export default function ChatView(props: ChatViewProps) {
+@@ -2671,12 +2672,29 @@ export default function ChatView(props: ChatViewProps) {
+   const toggleKeepFullHistoryStable = useStableCallback(toggleKeepFullHistory);
+   const armFreshSessionStable = useStableCallback(() => armFreshSession(routeThreadKey));
+   const disarmFreshSessionStable = useStableCallback(() => disarmFreshSession(routeThreadKey));
++  const legacyHistoryCutOffByFreshTopic =
++    serverProjection !== null &&
++    serverProjection.runs.some(
++      (run) =>
++        run.freshContext === true &&
++        run.status !== "queued" &&
++        run.status !== "cancelled" &&
++        !serverProjection.turnItems.some(
++          (item) =>
++            item.type === "user_message" &&
++            item.messageId === run.userMessageId &&
++            item.scheduledTaskId !== undefined,
++        ),
++    );
+   const isLegacyFirstContinuation =
+     isServerThread &&
+     !threadDetailLoading &&
+     activeThreadId !== null &&
+     isXtworkLegacyThreadId(activeThreadId) &&
+-    (serverProjection?.runs.length ?? 0) === 0;
++    !legacyHistoryCutOffByFreshTopic;
++  const isLegacyBeforeFirstCompletedReply =
++    isLegacyFirstContinuation &&
++    !(serverProjection?.runs.some((run) => run.status === "completed") === true);
+   const handleRestoreThreadBranch = () => {
+     if (!developerFeatures || !canWriteSourceControl) return;
+     if (gitStatusQuery.data?.hasWorkingTreeChanges) {
+@@ -3052,6 +3070,69 @@ export default function ChatView(props: ChatViewProps) {
      if (activeThreadRef) useRightPanelStore.getState().setMaximized(activeThreadRef, false);
      runShellCommandStable(command);
    });
@@ -161,13 +245,51 @@ index bfad0a03..b1bcbe1a 100644
 +    sideChatParentProjection?.runs.some(
 +      (run) => run.status === "queued" && run.freshContext === true,
 +    ) === true;
-+  const emptySideChatFreshBlockReason =
++  const sideChatParentContextBoundary = (() => {
++    if (!sideChatParentProjection) return 0;
++    let boundary = 0;
++    for (const run of sideChatParentProjection.runs) {
++      if (run.freshContext !== true || run.status === "queued" || run.status === "cancelled") {
++        continue;
++      }
++      const isScheduled = sideChatParentProjection.turnItems.some(
++        (item) =>
++          item.type === "user_message" &&
++          item.messageId === run.userMessageId &&
++          item.scheduledTaskId !== undefined,
++      );
++      if (!isScheduled && run.ordinal > boundary) boundary = run.ordinal;
++    }
++    return boundary;
++  })();
++  const pendingSideChatForkTransfer =
++    activeThread?.lineage.sideChat === true && (serverProjection?.runs.length ?? 0) === 0
++      ? serverProjection?.contextTransfers.find(
++          (transfer) => transfer.type === "fork" && transfer.status === "pending",
++        )
++      : undefined;
++  const sideChatForkSourceOrdinal =
++    pendingSideChatForkTransfer?.sourcePoint.runId === undefined
++      ? 0
++      : (sideChatParentProjection?.runs.find(
++          (run) => run.id === pendingSideChatForkTransfer.sourcePoint.runId,
++        )?.ordinal ?? 0);
++  const sideChatForkPredatesParentBoundary =
 +    activeThread?.lineage.sideChat === true &&
 +    (serverProjection?.runs.length ?? 0) === 0 &&
-+    (sideChatParentFreshArmed || sideChatParentHasPendingFreshQueued)
-+      ? navigatorLang === "en"
-+        ? "The main thread has a fresh topic pending. Send in the main thread first or cancel fresh topic so this side chat does not inherit old history."
-+        : "主对话已开启「新话题」，此未发送侧边对话仍会继承旧上下文。请回到主对话直接发送，或先取消主对话的「新话题」。"
++    sideChatParentContextBoundary > 0 &&
++    sideChatForkSourceOrdinal < sideChatParentContextBoundary;
++  const emptySideChatFreshBlockReason =
++    activeThread?.lineage.sideChat === true && (serverProjection?.runs.length ?? 0) === 0
++      ? sideChatForkPredatesParentBoundary
++        ? navigatorLang === "en"
++          ? "The main thread started a fresh topic after this empty side chat was opened. Close and reopen a new side chat; your draft is preserved."
++          : "主对话已开启新话题，当前空侧边对话创建于新话题之前，请关闭后重新发起侧边对话（当前输入已保留）。"
++        : sideChatParentFreshArmed || sideChatParentHasPendingFreshQueued
++          ? navigatorLang === "en"
++            ? "The main thread has a fresh topic pending. Send in the main thread first or cancel fresh topic so this side chat does not inherit old history."
++            : "主对话已开启「新话题」，此未发送侧边对话仍会继承旧上下文。请回到主对话直接发送，或先取消主对话的「新话题」。"
++          : null
 +      : null;
 +  const hasPendingFreshQueuedRun =
 +    serverProjection?.runs.some(
@@ -176,7 +298,7 @@ index bfad0a03..b1bcbe1a 100644
    // Main-thread surfaces show this reason; `/side` sent anyway gets it as a toast.
    const sideChatDisabledReason =
      activeThread?.lineage.sideChat === true
-@@ -3064,14 +3090,33 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3064,14 +3145,33 @@ export default function ChatView(props: ChatViewProps) {
              ? gt("Update this environment's 小瞳 Work server to use side chats.")
              : sideChatsOffered && !isServerThread
                ? gt("Side chats start after the first message.")
@@ -200,7 +322,7 @@ index bfad0a03..b1bcbe1a 100644
 +                  ? navigatorLang === "en"
 +                    ? "A fresh-topic message is queued on this thread. Wait for it to start before opening a side chat."
 +                    : "主对话中已有待发送的「新话题」任务，请等它开始后再发起侧边对话。"
-+                  : isLegacyFirstContinuation
++                  : isLegacyBeforeFirstCompletedReply
 +                    ? navigatorLang === "en"
 +                      ? "Side chats are unavailable before the first reply on an imported chat. Continue or start a fresh topic in the main composer first."
 +                      : "旧版导入记录首次续聊前暂不支持发起侧边对话，请先在主输入框继续或点「改开新话题」发送首条消息。"
@@ -218,7 +340,7 @@ index bfad0a03..b1bcbe1a 100644
    const sendSideChatStable = useStableCallback(sideChat.open);
    const { onConfirmRevertStable, onForkFromRunStable, onRevertTimelineTurnStable } =
      useTimelineRewind({
-@@ -3967,7 +4012,8 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3967,7 +4067,8 @@ export default function ChatView(props: ChatViewProps) {
                                              ? gt("Messages loading")
                                              : worktreeSetupBlocksSend
                                                ? gt("Preparing worktree")
@@ -229,12 +351,25 @@ index bfad0a03..b1bcbe1a 100644
                                  isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                  bannerItems={
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 83399854..b27b3d27 100644
+index 83399854..fd8353a0 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
-@@ -1006,9 +1006,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -1003,12 +1003,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const { leaderByPinnedThreadId } = useLeaderDirectory();
+   const isLeaderThread = Boolean(activeThreadId && leaderByPinnedThreadId.has(activeThreadId));
+   const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
++  const legacyDeliveredToSelectedTarget = activeThreadRuns.some(
++    (run) =>
++      run.status === "completed" &&
++      run.providerInstanceId === selectedInstanceId &&
++      run.modelSelection.model === selectedModel,
++  );
    const legacyFirstContinuationActive = Boolean(
-     props.isLegacyFirstContinuation && activeThreadId && !activePendingProgress,
+-    props.isLegacyFirstContinuation && activeThreadId && !activePendingProgress,
++    props.isLegacyFirstContinuation &&
++      activeThreadId &&
++      !activePendingProgress &&
++      !legacyDeliveredToSelectedTarget,
    );
 -  const legacyPolicy = useLegacyThreadContinuationPolicy(
 +  const { policy: legacyPolicy, retry: retryLegacyPolicy } = useLegacyThreadContinuationPolicy(
@@ -247,7 +382,7 @@ index 83399854..b27b3d27 100644
    );
    const legacyBoundaryBlockReason = getLegacyBoundaryBlockReason({
      enabled: legacyFirstContinuationActive,
-@@ -1021,9 +1025,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -1021,9 +1034,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      selectedProviderEntry,
      selectedModel,
      providerCatalogKnown,
@@ -260,7 +395,7 @@ index 83399854..b27b3d27 100644
      companyBlocked: company.blocked,
      isPrimaryDesktop,
      lang: badgeLang,
-@@ -1047,6 +1051,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -1047,6 +1060,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    const [badge, setBadge] = useState<{ target: string; empty: boolean } | null>(null);
    const [modelBlockedAttemptNotice, setModelBlockedAttemptNotice] = useState<{
      readonly targetKey: string;
@@ -268,7 +403,7 @@ index 83399854..b27b3d27 100644
      readonly message: string;
    } | null>(null);
    const badgeEnterHeld = useRef(false);
-@@ -1054,12 +1059,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -1054,12 +1068,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    const rawProviderBlockReason = !modelReadiness.ready
      ? modelReadiness.shortReason
      : legacyBoundaryBlockReason;
@@ -290,7 +425,7 @@ index 83399854..b27b3d27 100644
    const providerSendBlockReason = localOnlyCommand ? null : rawProviderBlockReason;
    const sendDisabledReason =
      externalSendDisabledReason ??
-@@ -2391,8 +2400,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2391,8 +2409,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
              : " 当前草稿与附件已保留，未发送。";
          setModelBlockedAttemptNotice({
            targetKey: composerDraftTargetKey,
@@ -310,7 +445,7 @@ index 83399854..b27b3d27 100644
        }
        return false;
      }
-@@ -2713,6 +2733,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2713,6 +2742,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
          : null,
      );
    const openBadge = () => {
@@ -318,7 +453,7 @@ index 83399854..b27b3d27 100644
      setBadge({
        target: composerDraftTargetKey,
        empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
-@@ -3782,6 +3803,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3782,6 +3812,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
              });
              if (routeKind === "server") void applyThreadModelPick(composerDraftTarget);
            }}
@@ -326,7 +461,7 @@ index 83399854..b27b3d27 100644
            onClose={() => setBadge(null)}
          />
        ) : null}
-@@ -3807,6 +3829,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3807,6 +3838,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            }
            onOpenModelPicker={showModelPicker ? openModelPickerStable : undefined}
            onRefreshProvider={props.onRefreshProviderStatus}
@@ -334,6 +469,39 @@ index 83399854..b27b3d27 100644
          />
        ) : null}
        {!activePendingProgress && multipleModelSelections === null ? (
+diff --git a/apps/web/src/components/chat/chatViewSend.ts b/apps/web/src/components/chat/chatViewSend.ts
+index 445d7559..0d7a76ea 100644
+--- a/apps/web/src/components/chat/chatViewSend.ts
++++ b/apps/web/src/components/chat/chatViewSend.ts
+@@ -342,21 +342,23 @@ export function resolveMultipleModelTargets(input: {
+   readonly selections: ReadonlyArray<ModelSelection>;
+   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
+   readonly messageText: string;
++  readonly isPrimaryDesktop?: boolean | undefined;
+ }): Array<MultipleModelTarget | { readonly error: string }> {
+   const { messageText } = input;
++  const isPrimaryDesktop = input.isPrimaryDesktop === true;
++  const channelsSnapshot = isPrimaryDesktop ? readModelChannelsStoreSnapshot() : null;
+   return input.selections.map((selection) => {
+     const provider = input.providerInstanceEntries.find(
+       (entry) => entry.instanceId === selection.instanceId,
+     );
+-    const channelsSnapshot = readModelChannelsStoreSnapshot();
+     const readiness = evaluateModelReadiness({
+       selectedProviderEntry: provider,
+       selectedModel: selection.model,
+       providerCatalogKnown: true,
+-      channelsState: channelsSnapshot.state,
+-      channelsLoaded: channelsSnapshot.loaded,
+-      lastSyncError: channelsSnapshot.lastSyncError,
+-      isPrimaryDesktop: typeof window !== "undefined" && Boolean(window.desktopBridge),
++      channelsState: channelsSnapshot?.state ?? null,
++      channelsLoaded: channelsSnapshot?.loaded ?? false,
++      lastSyncError: channelsSnapshot?.lastSyncError ?? null,
++      isPrimaryDesktop,
+     });
+     if (!provider || !readiness.ready) {
+       return {
 diff --git a/apps/web/src/components/chat/useComposerResume.ts b/apps/web/src/components/chat/useComposerResume.ts
 index 972e33d1..f20e35de 100644
 --- a/apps/web/src/components/chat/useComposerResume.ts
@@ -348,7 +516,7 @@ index 972e33d1..f20e35de 100644
          threadId,
          m(msg("Selected model is not ready. Configure or choose an available model before resuming.")),
 diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
-index 57c635da..c48a06a6 100644
+index 57c635da..0efdd775 100644
 --- a/apps/web/src/components/chat/useComposerSend.ts
 +++ b/apps/web/src/components/chat/useComposerSend.ts
 @@ -734,6 +734,19 @@ export function useComposerSend(input: ComposerSendInput) {
@@ -371,6 +539,14 @@ index 57c635da..c48a06a6 100644
        const replyTo =
          useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
        const prompt = withReplyReference(sideChatCommand.prompt, replyTo);
+@@ -1238,6 +1251,7 @@ export function useComposerSend(input: ComposerSendInput) {
+       selections: multipleModelSelections ?? [],
+       providerInstanceEntries,
+       messageText: messageTextForSend,
++      isPrimaryDesktop,
+     })) {
+       if ("error" in resolved) {
+         setThreadError(threadIdForSend, resolved.error);
 diff --git a/apps/web/src/environments/primary/desktopAuth.ts b/apps/web/src/environments/primary/desktopAuth.ts
 index 325773d9..7dda8a7f 100644
 --- a/apps/web/src/environments/primary/desktopAuth.ts
@@ -432,10 +608,10 @@ index 62fe110d..4b1089b4 100644
        input: ProviderAdapterV2OpenSessionInput,
      ) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderAdapterV2Error, Scope.Scope>;
 diff --git a/packages/provider-pi/src/server/adapter.test.ts b/packages/provider-pi/src/server/adapter.test.ts
-index 6749d2d8..6cd99c37 100644
+index 6749d2d8..45739477 100644
 --- a/packages/provider-pi/src/server/adapter.test.ts
 +++ b/packages/provider-pi/src/server/adapter.test.ts
-@@ -7355,8 +7355,23 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+@@ -7355,8 +7355,30 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
          fake.failNextAvailableModels();
          yield* completeTurn(4, "chan-a/model-a");
  
@@ -457,11 +633,18 @@ index 6749d2d8..6cd99c37 100644
 +        );
 +        assert.equal(fake.promptModels.length, 4);
 +
++        assert.equal(
++          (yield* adapter.validateModelSelection!(modelSelection("xtwork/standard"))) !== null,
++          true,
++        );
++        assert.equal(yield* adapter.validateModelSelection!(modelSelection("chan-b/model-b")), null);
++        assert.equal(yield* adapter.validateModelSelection!(modelSelection("default")), null);
++
 +        yield* completeTurn(6, "xtwork/standard");
          assert.equal(fake.promptModels[fake.promptModels.length - 1], "chan-b/model-b");
  
          const reloadCalls = fake
-@@ -7374,12 +7389,11 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+@@ -7374,12 +7396,11 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
            [],
            "turn-expired",
            modelSelection("xiaotong-work-team/expired"),
@@ -475,7 +658,7 @@ index 6749d2d8..6cd99c37 100644
          yield* fileSystem.writeFileString(modelsPath, JSON.stringify({ providers: {} }));
          yield* fileSystem.writeFileString(settingsPath, JSON.stringify({ transport: "sse" }));
          fake.queueModels([]);
-@@ -7390,7 +7404,7 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+@@ -7390,7 +7411,7 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
            [],
            "turn-zero",
            modelSelection("chan-b/model-b"),
@@ -485,10 +668,10 @@ index 6749d2d8..6cd99c37 100644
          assert.isTrue(
            zeroResult._tag === "Failure" &&
 diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
-index a08c86c5..940ac32c 100644
+index a08c86c5..00f6f90d 100644
 --- a/packages/provider-pi/src/server/adapter.ts
 +++ b/packages/provider-pi/src/server/adapter.ts
-@@ -537,6 +537,107 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -537,6 +537,90 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
        ...(payload === undefined ? {} : { payload }),
      });
  
@@ -570,23 +753,6 @@ index a08c86c5..940ac32c 100644
 +    if (listed.length === 0) {
 +      return "No enabled models are available in 小瞳. Configure a model channel in Settings.";
 +    }
-+    if (slug === "xtwork/standard") {
-+      const preferred = yield* readPreferredDefaultModel();
-+      const preferredEntry =
-+        preferred !== null &&
-+        findReportedPiModel(`${preferred.provider}/${preferred.modelId}`, listed) !== undefined
-+          ? preferred
-+          : listed[0]
-+            ? { provider: listed[0].provider, modelId: listed[0].id }
-+            : null;
-+      if (preferredEntry === null) {
-+        return "No enabled models are available in 小瞳. Configure a model channel in Settings.";
-+      }
-+      if (preferredEntry.provider === COMPANY_PROVIDER) {
-+        return CHOOSE_MODEL;
-+      }
-+      return null;
-+    }
 +    if (slug.startsWith(COMPANY_PROVIDER + "/")) {
 +      return CHOOSE_MODEL;
 +    }
@@ -596,7 +762,7 @@ index a08c86c5..940ac32c 100644
    return ProviderAdapter.ProviderAdapterV2.of({
      instanceId: options.instanceId,
      driver: PI_PROVIDER,
-@@ -546,6 +647,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -546,6 +630,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
      planSelectionTransition: Effect.fn("PiAdapter.planSelectionTransition")(function () {
        return Effect.succeed(turnScopedSelectionTransition());
      }),
@@ -604,7 +770,7 @@ index a08c86c5..940ac32c 100644
      openSession: Effect.fn("PiAdapterV2.openSession")(function* (
        input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
      ) {
-@@ -810,22 +912,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -810,22 +895,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
        let contextWindow: number | null = null;
        const modelContextWindows = new Map<string, number>();
        let discoveredModels: ReadonlyArray<unknown> | null = null;
@@ -627,7 +793,7 @@ index a08c86c5..940ac32c 100644
        const readSkillsRevisionSnapshot = () =>
          skillsRevisionPath === null
            ? Effect.succeed(null)
-@@ -842,21 +928,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -842,21 +911,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                }),
                Effect.orElseSucceed(() => null),
              );
@@ -649,7 +815,7 @@ index a08c86c5..940ac32c 100644
        let appliedModelsJsonSnapshot: string | null = yield* readModelsJsonSnapshot();
        let appliedSkillsRevision: string | null = yield* readSkillsRevisionSnapshot();
        let nextPromptId = 0;
-@@ -3597,25 +3668,36 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+@@ -3597,25 +3651,36 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
            }
            let effectiveModelSlug = modelSelection.model;
            let parsed = resolvePiModelSlug(effectiveModelSlug, discoveredModels);

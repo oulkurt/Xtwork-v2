@@ -2,6 +2,11 @@ import { describe, expect, it } from "vite-plus/test";
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
+import {
+  resetModelChannelsStoreForTests,
+  setModelChannelsStoreForTests,
+} from "../xtwork/modelChannelsStore";
+import { resolveMultipleModelTargets } from "./chatViewSend";
 import { getLegacyBoundaryBlockReason } from "./XtworkLegacyContinuationBar";
 import {
   evaluateModelReadiness,
@@ -511,5 +516,27 @@ describe("evaluateModelReadiness", () => {
     expect(remoteBlocked.ready).toBe(false);
     expect(remoteBlocked.kind).toBe("no-channel");
     expect(remoteBlocked.action).toBe("provider-setup");
+
+    setModelChannelsStoreForTests({
+      state: localEmptyChannels,
+      loaded: true,
+    });
+    try {
+      const remoteFanout = resolveMultipleModelTargets({
+        selections: [
+          {
+            instanceId: ProviderInstanceId.make("xtworkPi"),
+            model: "remote-chan/deepseek-r1",
+          },
+        ],
+        providerInstanceEntries: [remoteReadyEntry],
+        messageText: "hello remote",
+        isPrimaryDesktop: false,
+      });
+      expect(remoteFanout).toHaveLength(1);
+      expect("error" in remoteFanout[0]!).toBe(false);
+    } finally {
+      resetModelChannelsStoreForTests();
+    }
   });
 });
