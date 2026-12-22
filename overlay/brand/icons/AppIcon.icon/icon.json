@@ -1,0 +1,48 @@
+{
+  "fill": {
+    "solid": "srgb:0.95686,0.95294,0.93333,1.00000"
+  },
+  "groups": [
+    {
+      "name": "Head",
+      "layers": [
+        {
+          "image-name": "Head.svg",
+          "name": "Head",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.15
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "name": "Bubble",
+      "layers": [
+        {
+          "image-name": "Bubble.svg",
+          "name": "Bubble",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.15
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}
