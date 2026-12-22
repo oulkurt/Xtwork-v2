@@ -157,7 +157,7 @@ func (d *Desktop) InstallUpdate(expectedVersion string) updateActionResult {
 	if state.DownloadedVersion == nil || (expectedVersion != "" && *state.DownloadedVersion != expectedVersion) {
 		return updateActionResult{State: state}
 	}
-	mygo.App.Relaunch()
+	d.requestRelaunch()
 	return updateActionResult{true, true, state}
 }
 

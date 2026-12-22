@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -543,15 +544,18 @@ func TestComposerDraftsClientStatePersistenceIsolationAndErrors(t *testing.T) {
 	}
 }
 
-func TestExitFlushGuardLifecycleAndUserChoice(t *testing.T) {
+func TestExitFlushCoordinatorLifecycleAndUserChoice(t *testing.T) {
 	t.Run("proceeds without confirmation when flush succeeds", func(t *testing.T) {
-		var guard exitFlushGuard
+		var coord exitFlushCoordinator
+		win := &mygo.Window{}
 		proceeded := make(chan struct{}, 1)
 		var confirmCalls atomic.Int32
 		var flushCalls atomic.Int32
 		blockFlush := make(chan struct{})
 
-		if guard.handle(
+		if coord.handle(
+			win,
+			true,
 			200*time.Millisecond,
 			func(ctx context.Context) bool {
 				flushCalls.Add(1)
@@ -568,11 +572,11 @@ func TestExitFlushGuardLifecycleAndUserChoice(t *testing.T) {
 		) {
 			t.Fatal("first handle must defer exit until flush completes")
 		}
-		if guard.handle(200*time.Millisecond, func(context.Context) bool {
+		if coord.handle(win, false, 200*time.Millisecond, func(context.Context) bool {
 			flushCalls.Add(1)
 			return true
 		}, nil, nil) {
-			t.Fatal("duplicate trigger while flushing must stay deferred")
+			t.Fatal("concurrent window close while app exit is flushing must stay deferred without duplicate flush")
 		}
 		close(blockFlush)
 
@@ -587,101 +591,221 @@ func TestExitFlushGuardLifecycleAndUserChoice(t *testing.T) {
 		if confirmCalls.Load() != 0 {
 			t.Fatalf("expected no confirmation dialog on successful flush, got %d", confirmCalls.Load())
 		}
-		if !guard.isApproved() {
-			t.Fatal("expected guard to be approved after successful flush")
+		if !coord.handle(win, true, 200*time.Millisecond, nil, nil, nil) {
+			t.Fatal("approved quit must allow OnBeforeQuit immediately")
 		}
-		if !guard.handle(200*time.Millisecond, nil, nil, nil) {
-			t.Fatal("approved guard must allow subsequent close/quit immediately")
+		if !coord.handle(win, false, 200*time.Millisecond, nil, nil, nil) {
+			t.Fatal("approved quit must allow OnClose immediately")
 		}
 	})
 
-	t.Run("asks confirmation on explicit flush failure and stays retryable after cancel", func(t *testing.T) {
-		var guard exitFlushGuard
-		confirmStarted := make(chan struct{}, 2)
-		confirmDecision := make(chan bool, 2)
-		proceeded := make(chan struct{}, 1)
-		var flushCalls atomic.Int32
+	t.Run("relaunch uses explicit Relaunch on approval and cancel does not poison later normal quit", func(t *testing.T) {
+		var coord exitFlushCoordinator
+		win := &mygo.Window{}
+		confirmStarted := make(chan struct{}, 1)
+		confirmDecision := make(chan bool, 1)
+		var relaunchCalls atomic.Int32
+		var quitCalls atomic.Int32
 
-		if guard.handle(
+		if coord.handle(
+			win,
+			true,
 			200*time.Millisecond,
-			func(context.Context) bool {
-				flushCalls.Add(1)
-				return false
-			},
+			func(context.Context) bool { return false },
 			func() bool {
 				confirmStarted <- struct{}{}
 				return <-confirmDecision
 			},
-			func() {
-				proceeded <- struct{}{}
-			},
+			func() { relaunchCalls.Add(1) },
 		) {
-			t.Fatal("expected initial exit to defer")
+			t.Fatal("expected relaunch attempt to defer until flushed")
 		}
-
 		select {
 		case <-confirmStarted:
 		case <-time.After(time.Second):
-			t.Fatal("expected confirmation prompt when flush returns false")
+			t.Fatal("expected confirmation prompt on failed flush before relaunch")
 		}
 		confirmDecision <- false
 
 		deadline := time.Now().Add(time.Second)
-		for guard.isRunning() && time.Now().Before(deadline) {
+		for coord.isRunning() && time.Now().Before(deadline) {
 			time.Sleep(5 * time.Millisecond)
 		}
-		if guard.isRunning() || guard.isApproved() {
-			t.Fatalf("expected canceled exit to reset guard, running=%v approved=%v", guard.isRunning(), guard.isApproved())
-		}
-		select {
-		case <-proceeded:
-			t.Fatal("canceled confirmation must not proceed with exit")
-		default:
+		if relaunchCalls.Load() != 0 {
+			t.Fatalf("canceled relaunch must not call Relaunch, got %d", relaunchCalls.Load())
 		}
 
-		if guard.handle(
+		quitProceeded := make(chan struct{}, 1)
+		if coord.handle(
+			win,
+			true,
+			200*time.Millisecond,
+			func(context.Context) bool { return true },
+			nil,
+			func() {
+				quitCalls.Add(1)
+				quitProceeded <- struct{}{}
+			},
+		) {
+			t.Fatal("later normal quit must run fresh flush after canceled relaunch")
+		}
+		select {
+		case <-quitProceeded:
+		case <-time.After(time.Second):
+			t.Fatal("expected later normal quit to proceed")
+		}
+		if quitCalls.Load() != 1 || relaunchCalls.Load() != 0 {
+			t.Fatalf("expected normal quit=1 and relaunch=0, got quit=%d relaunch=%d", quitCalls.Load(), relaunchCalls.Load())
+		}
+
+		var relaunchCoord exitFlushCoordinator
+		relaunchProceeded := make(chan struct{}, 1)
+		if relaunchCoord.handle(
+			win,
+			true,
+			200*time.Millisecond,
+			func(context.Context) bool { return true },
+			nil,
+			func() { relaunchProceeded <- struct{}{} },
+		) {
+			t.Fatal("expected first relaunch handle to defer")
+		}
+		select {
+		case <-relaunchProceeded:
+		case <-time.After(time.Second):
+			t.Fatal("expected successful relaunch to invoke Relaunch callback")
+		}
+		if !relaunchCoord.handle(win, true, 200*time.Millisecond, nil, nil, nil) {
+			t.Fatal("OnBeforeQuit triggered by Relaunch must pass through without preventing relaunch")
+		}
+		if !relaunchCoord.handle(win, false, 200*time.Millisecond, nil, nil, nil) {
+			t.Fatal("OnClose triggered by Relaunch must pass through without preventing relaunch")
+		}
+	})
+
+	t.Run("prevents duplicate dialog when window close and Cmd+Q race", func(t *testing.T) {
+		var coord exitFlushCoordinator
+		win := &mygo.Window{}
+		confirmStarted := make(chan struct{}, 2)
+		confirmDecision := make(chan bool, 2)
+		var confirmCalls atomic.Int32
+		windowClosed := make(chan struct{}, 1)
+
+		if coord.handle(
+			win,
+			false,
+			200*time.Millisecond,
+			func(context.Context) bool { return false },
+			func() bool {
+				confirmCalls.Add(1)
+				confirmStarted <- struct{}{}
+				return <-confirmDecision
+			},
+			func() { windowClosed <- struct{}{} },
+		) {
+			t.Fatal("expected window close to defer")
+		}
+		select {
+		case <-confirmStarted:
+		case <-time.After(time.Second):
+			t.Fatal("expected first confirmation dialog from window close")
+		}
+
+		if coord.handle(
+			win,
+			true,
+			200*time.Millisecond,
+			func(context.Context) bool { return false },
+			func() bool {
+				confirmCalls.Add(1)
+				return true
+			},
+			func() { t.Error("racing Cmd+Q must not proceed while close confirmation is open") },
+		) {
+			t.Fatal("racing Cmd+Q must defer while window close dialog is active")
+		}
+		if confirmCalls.Load() != 1 {
+			t.Fatalf("expected single confirmation dialog during close+Cmd+Q race, got %d", confirmCalls.Load())
+		}
+
+		confirmDecision <- true
+		select {
+		case <-windowClosed:
+		case <-time.After(time.Second):
+			t.Fatal("expected confirmed window close to proceed")
+		}
+		if !coord.handle(win, false, 200*time.Millisecond, nil, nil, nil) {
+			t.Fatal("approved window close must pass through immediately")
+		}
+		coord.clearWindow(win)
+	})
+
+	t.Run("SessionEnding bypasses subsequent OnClose and cancels pending interactive confirm", func(t *testing.T) {
+		var coord exitFlushCoordinator
+		win := &mygo.Window{}
+		coord.markQuitApproved()
+		var flushCalls atomic.Int32
+		var confirmCalls atomic.Int32
+
+		if !coord.handle(
+			win,
+			false,
 			200*time.Millisecond,
 			func(context.Context) bool {
 				flushCalls.Add(1)
 				return false
 			},
 			func() bool {
-				confirmStarted <- struct{}{}
-				return <-confirmDecision
+				confirmCalls.Add(1)
+				return false
 			},
-			func() {
-				proceeded <- struct{}{}
-			},
+			func() { t.Error("SessionEnding OnClose must return true directly without async proceed") },
 		) {
-			t.Fatal("second exit attempt after cancel must run flush again")
+			t.Fatal("OnClose after SessionEnding markQuitApproved must return true synchronously")
+		}
+		if flushCalls.Load() != 0 || confirmCalls.Load() != 0 {
+			t.Fatalf("SessionEnding OnClose must not run async flush or dialog, got flush=%d confirm=%d", flushCalls.Load(), confirmCalls.Load())
 		}
 
-		select {
-		case <-confirmStarted:
-		case <-time.After(time.Second):
-			t.Fatal("expected second confirmation prompt")
+		var racingCoord exitFlushCoordinator
+		flushStarted := make(chan struct{})
+		releaseFlush := make(chan struct{})
+		racingCoord.handle(
+			win,
+			false,
+			200*time.Millisecond,
+			func(context.Context) bool {
+				close(flushStarted)
+				<-releaseFlush
+				return false
+			},
+			func() bool {
+				t.Error("must not show confirmation after SessionEnding arrived")
+				return false
+			},
+			func() { t.Error("must not call proceed after SessionEnding arrived") },
+		)
+		<-flushStarted
+		racingCoord.markQuitApproved()
+		close(releaseFlush)
+		deadline := time.Now().Add(time.Second)
+		for racingCoord.isRunning() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
 		}
-		confirmDecision <- true
-
-		select {
-		case <-proceeded:
-		case <-time.After(time.Second):
-			t.Fatal("expected confirmed exit to proceed")
-		}
-		if flushCalls.Load() != 2 {
-			t.Fatalf("expected 2 flush attempts, got %d", flushCalls.Load())
-		}
-		if !guard.isApproved() {
-			t.Fatal("expected guard to approve after user confirmed leaving")
+		if racingCoord.isRunning() {
+			t.Fatal("expected racing flush goroutine to finish cleanly after SessionEnding")
 		}
 	})
 
 	t.Run("prompts on bounded unfinished write and skips confirmation on non-interactive exit", func(t *testing.T) {
-		var timeoutGuard exitFlushGuard
+		var timeoutCoord exitFlushCoordinator
+		win := &mygo.Window{}
 		confirmCalled := make(chan struct{}, 1)
 		proceeded := make(chan struct{}, 1)
 		start := time.Now()
-		timeoutGuard.handle(
+		timeoutCoord.handle(
+			win,
+			true,
 			50*time.Millisecond,
 			func(ctx context.Context) bool {
 				<-ctx.Done()
@@ -709,9 +833,11 @@ func TestExitFlushGuardLifecycleAndUserChoice(t *testing.T) {
 			t.Fatalf("expected bounded flush timeout, took %v", elapsed)
 		}
 
-		var forcedGuard exitFlushGuard
+		var forcedCoord exitFlushCoordinator
 		forcedProceeded := make(chan struct{}, 1)
-		forcedGuard.handle(
+		forcedCoord.handle(
+			win,
+			true,
 			50*time.Millisecond,
 			func(context.Context) bool { return false },
 			nil,
@@ -723,6 +849,55 @@ func TestExitFlushGuardLifecycleAndUserChoice(t *testing.T) {
 			t.Fatal("non-interactive exit must not block even when flush returns false")
 		}
 	})
+}
+
+func TestFlushComposerDraftsEvalResultsAndDialogErrors(t *testing.T) {
+	desktop := &Desktop{dataDir: t.TempDir()}
+	ctx := context.Background()
+
+	if !desktop.flushComposerDraftsWithEval(ctx, func(context.Context, string) (any, error) {
+		return true, nil
+	}) {
+		t.Fatal("explicit true (including unloaded page without hook) must succeed")
+	}
+	if desktop.flushComposerDraftsWithEval(ctx, func(context.Context, string) (any, error) {
+		return false, nil
+	}) {
+		t.Fatal("explicit false must fail")
+	}
+	if desktop.flushComposerDraftsWithEval(ctx, func(context.Context, string) (any, error) {
+		return nil, context.DeadlineExceeded
+	}) {
+		t.Fatal("EvalContext timeout before Go write starts must fail")
+	}
+	if desktop.flushComposerDraftsWithEval(ctx, func(context.Context, string) (any, error) {
+		return nil, errors.New("js threw")
+	}) {
+		t.Fatal("JS exception during flush eval must fail")
+	}
+	if desktop.flushComposerDraftsWithEval(ctx, func(context.Context, string) (any, error) {
+		return "not-a-bool", nil
+	}) {
+		t.Fatal("non-boolean eval result must fail")
+	}
+	if desktop.flushComposerDraftsWithEval(ctx, func(context.Context, string) (any, error) {
+		return nil, nil
+	}) {
+		t.Fatal("nil eval result must fail")
+	}
+	if !desktop.flushComposerDraftsWithEval(ctx, nil) {
+		t.Fatal("nil page/window with no active Go writes must succeed")
+	}
+
+	if !dialogConfirmedDiscard(mygo.MessageResult{Button: 1}, nil) {
+		t.Fatal("explicit discard button click without error must confirm discard")
+	}
+	if dialogConfirmedDiscard(mygo.MessageResult{Button: 0}, nil) {
+		t.Fatal("cancel button click must not confirm discard")
+	}
+	if dialogConfirmedDiscard(mygo.MessageResult{Button: 1}, errors.New("dialog failed")) {
+		t.Fatal("dialog error must not silently confirm discarding drafts")
+	}
 }
 
 func TestWaitClientStateWritesRespectsContextBound(t *testing.T) {
