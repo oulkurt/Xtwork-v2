@@ -1,3 +1,37 @@
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.activity.test.ts b/apps/server/src/mcp/OrchestratorMcpService.activity.test.ts
+index 4a7b08fb..41f8faf4 100644
+--- a/apps/server/src/mcp/OrchestratorMcpService.activity.test.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.activity.test.ts
+@@ -509,9 +509,14 @@ it("readThread returns the newest items that fit the response budget", async ()
+     const fromStart = yield* service.readThread(makeScope(), { ...read, afterPosition: -1 });
+ 
+     expect(pageOptions).toEqual([
+-      { beforePosition: Number.POSITIVE_INFINITY, limit: 100, view: "activity" },
+-      { limit: 100, view: "activity" },
+-      { afterPosition: -1, limit: 100, view: "activity" },
++      {
++        beforePosition: Number.POSITIVE_INFINITY,
++        limit: 100,
++        view: "activity",
++        respectLegacyContinuationBoundary: true,
++      },
++      { limit: 100, view: "activity", respectLegacyContinuationBoundary: true },
++      { afterPosition: -1, limit: 100, view: "activity", respectLegacyContinuationBoundary: true },
+     ]);
+     // Claude Code saves results over ~50k chars of this JSON to a file instead of showing them.
+     expect(JSON.stringify(result).length).toBeLessThan(31_000);
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
+index 3d60cc61..a30117f8 100644
+--- a/apps/server/src/mcp/OrchestratorMcpService.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.ts
+@@ -3727,6 +3727,7 @@ const make = Effect.gen(function* () {
+             : {}),
+           limit,
+           view,
++          respectLegacyContinuationBoundary: true,
+           ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
+         })
+         .pipe(Effect.mapError(threadManagementFailure));
 diff --git a/apps/server/src/orchestration-v2/ContextHandoffService.ts b/apps/server/src/orchestration-v2/ContextHandoffService.ts
 index ca6b5ff0..ecdc516f 100644
 --- a/apps/server/src/orchestration-v2/ContextHandoffService.ts
@@ -108,16 +142,27 @@ index c5369faf..94a52eaf 100644
        );
  
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index be816dbd..37ec20c1 100644
+index be816dbd..1792180c 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  import { readPluginActionReceipt } from "@t3tools/shared/xtworkPluginReceipt";
-+import { readLegacyContinuationMinOrdinal } from "../xtwork/legacyContinuationFilter.ts";
++import {
++  isXtworkLegacyImportedThreadId,
++  readLegacyContinuationMinOrdinal,
++} from "../xtwork/legacyContinuationFilter.ts";
  import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
  import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
  import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
-@@ -696,6 +697,9 @@ export interface ProjectionStoreV2Shape {
+@@ -442,6 +446,7 @@ export interface ProjectionTimelinePageOptions {
+   readonly attachmentId?: string;
+   readonly view?: "messages" | "activity";
+   readonly limit: number;
++  readonly respectLegacyContinuationBoundary?: boolean;
+ }
+ export interface ProjectionTimelinePage {
+   readonly items: ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
+@@ -696,6 +701,9 @@ export interface ProjectionStoreV2Shape {
      threadId: ThreadId,
      runIds?: ReadonlyArray<RunId>,
    ) => Effect.Effect<ReadonlyArray<OrchestrationV2TurnItem>, ProjectionStoreV2Error>;
@@ -127,7 +172,7 @@ index be816dbd..37ec20c1 100644
    readonly getThreadProjection: (
      threadId: ThreadId,
    ) => Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error>;
-@@ -5380,6 +5384,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -5380,6 +5388,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
          effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
      );
  
@@ -144,7 +189,87 @@ index be816dbd..37ec20c1 100644
      const getThreadProjection: ProjectionStoreV2Shape["getThreadProjection"] = (threadId) =>
        sql
          .withTransaction(readProjection(threadId, new Set()))
-@@ -9479,6 +9493,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -7720,6 +7738,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+         .withTransaction(
+           Effect.gen(function* () {
+             const local =
++              !(options.respectLegacyContinuationBoundary === true && isXtworkLegacyImportedThreadId(threadId)) &&
+               options.attachmentId === undefined &&
+               Number.isSafeInteger(options.limit) &&
+               options.limit >= 0 &&
+@@ -7731,21 +7750,55 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+                 : null;
+             const whole = Effect.gen(function* () {
+               const index = yield* readSnapshotTimelineIndex(threadId, false);
++              let baseVisible = index.visible;
++              if (options.respectLegacyContinuationBoundary === true) {
++                const legacySourceIds = [
++                  ...new Set(
++                    baseVisible
++                      .filter(
++                        (row) =>
++                          row.item.runId === null &&
++                          isXtworkLegacyImportedThreadId(row.sourceThreadId),
++                      )
++                      .map((row) => row.sourceThreadId),
++                  ),
++                ];
++                if (legacySourceIds.length > 0) {
++                  const minBySource = new Map<ThreadId, number | null>();
++                  for (const sourceId of legacySourceIds) {
++                    const minOrdinal = yield* readLegacyContinuationMinOrdinal(sql, sourceId).pipe(
++                      Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
++                    );
++                    minBySource.set(sourceId, minOrdinal);
++                  }
++                  baseVisible = baseVisible.filter((row) => {
++                    if (row.item.runId !== null) return true;
++                    if (!isXtworkLegacyImportedThreadId(row.sourceThreadId)) return true;
++                    const minOrdinal = minBySource.get(row.sourceThreadId);
++                    if (minOrdinal === undefined) return false;
++                    if (minOrdinal === null) return true;
++                    if (minOrdinal < 0) return false;
++                    return row.item.ordinal >= minOrdinal;
++                  });
++                }
++              }
+               const attachmentOwners =
+                 options.attachmentId === undefined
+                   ? undefined
+-                  : new Set(
+-                      (yield* sql<{ thread_id: string; turn_item_id: string }>`
++                  : baseVisible.length === 0
++                    ? new Set<string>()
++                    : new Set(
++                        (yield* sql<{ thread_id: string; turn_item_id: string }>`
+           SELECT item.thread_id, item.turn_item_id
+           FROM orchestration_v2_projection_turn_items AS item,
+             json_each(item.payload_json, '$.attachments') AS attachment
+-          WHERE item.thread_id IN ${sql.in([...new Set(index.visible.map((row) => row.sourceThreadId))])}
++          WHERE item.thread_id IN ${sql.in([...new Set(baseVisible.map((row) => row.sourceThreadId))])}
+             AND item.type = 'user_message'
+             AND json_extract(attachment.value, '$.id') = ${options.attachmentId}`).map(
+-                        (row) => `${row.thread_id}:${row.turn_item_id}`,
+-                      ),
+-                    );
+-              const inView = index.visible
++                          (row) => `${row.thread_id}:${row.turn_item_id}`,
++                        ),
++                      );
++              const inView = baseVisible
+                 .map((row, position) => ({ ...row, position }))
+                 .filter((row) =>
+                   options.itemId === undefined
+@@ -7772,7 +7825,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+               const pageStart = page[0]?.position ?? (options.afterPosition ?? -1) + 1;
+               return {
+                 page,
+-                totalItems: index.visible.length,
++                totalItems: baseVisible.length,
+                 hasMore:
+                   options.beforePosition === undefined
+                     ? matching.length > page.length
+@@ -9479,6 +9532,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
        getThreadProjection: readOnReader(getThreadProjection),
        getTurnStartContext: readOnReader(getTurnStartContext),
        getTurnStartHistory: readOnReader(getTurnStartHistory),
@@ -193,6 +318,131 @@ index 69b9003d..fb37ba94 100644
                  item.runId === null
                    ? boundary === 0
                    : projection.runs.some(
+diff --git a/apps/server/src/orchestration-v2/ThreadSearch.ts b/apps/server/src/orchestration-v2/ThreadSearch.ts
+index 3ad48b26..9533c773 100644
+--- a/apps/server/src/orchestration-v2/ThreadSearch.ts
++++ b/apps/server/src/orchestration-v2/ThreadSearch.ts
+@@ -40,6 +40,10 @@ import {
+   nonPlaceholderMessageCondition,
+ } from "./messageSearchIndex.ts";
+ import { loadOlderSettledThreadsPage } from "./ShellStream.ts";
++import {
++  isXtworkLegacyImportedThreadId,
++  readLegacyContinuationMinOrdinal,
++} from "../xtwork/legacyContinuationFilter.ts";
+ 
+ // When the user last wrote in the thread aliased `threads`, as the clients
+ // rank recency; agent notices in the user role do not count.
+@@ -506,6 +510,7 @@ export const make = Effect.gen(function* () {
+       readonly excludedThreadIds?: ReadonlySet<ThreadId>;
+       /** Off for an agent's search, which has no use for the user's picks. */
+       readonly picks?: boolean;
++      readonly respectLegacyBoundary?: boolean;
+     },
+   ) {
+     // One message per thread: the best word match, then what the user wrote,
+@@ -531,13 +536,86 @@ export const make = Effect.gen(function* () {
+           SELECT 1 FROM sqlite_master WHERE name = 'orchestration_v2_message_search'
+         `;
+         const messageSearch = buildMessageSearch(input.query, index.length > 0);
+-        return messageSearch === null
+-          ? []
+-          : yield* searchRows({
+-              ...messageSearch,
+-              projectId: input.projectId,
+-              excludedThreadIds: [...(input.excludedThreadIds ?? [])],
+-            });
++        const rawRows =
++          messageSearch === null
++            ? []
++            : yield* searchRows({
++                ...messageSearch,
++                projectId: input.projectId,
++                excludedThreadIds: [...(input.excludedThreadIds ?? [])],
++              });
++        if (!input.respectLegacyBoundary || rawRows.length === 0) {
++          return rawRows;
++        }
++        const legacyThreadIds = [
++          ...new Set(
++            rawRows
++              .filter((row) => isXtworkLegacyImportedThreadId(row.threadId))
++              .map((row) => row.threadId),
++          ),
++        ];
++        if (legacyThreadIds.length === 0) {
++          return rawRows;
++        }
++        const allowedMessageIdsByThread = new Map<ThreadId, ReadonlySet<MessageId> | "all">();
++        for (const legacyThreadId of legacyThreadIds) {
++          const minOrdinalOpt = yield* readLegacyContinuationMinOrdinal(sql, legacyThreadId).pipe(
++            Effect.option,
++          );
++          if (Option.isSome(minOrdinalOpt) && minOrdinalOpt.value === null) {
++            allowedMessageIdsByThread.set(legacyThreadId, "all");
++            continue;
++          }
++          const minOrdinal = Option.isSome(minOrdinalOpt) ? minOrdinalOpt.value : -1;
++          const candidateMessageIds = [
++            ...new Set(
++              rawRows
++                .filter((row) => row.threadId === legacyThreadId)
++                .map((row) => row.messageId),
++            ),
++          ];
++          const msgMetaRows = yield* sql<{
++            readonly message_id: string;
++            readonly run_id: string | null;
++            readonly ordinal: number | null;
++          }>`
++            SELECT
++              m.message_id,
++              m.run_id,
++              (
++                SELECT ti.ordinal
++                FROM orchestration_v2_projection_turn_items AS ti
++                WHERE ti.thread_id = m.thread_id
++                  AND json_extract(ti.payload_json, '$.messageId') = m.message_id
++                ORDER BY ti.ordinal ASC
++                LIMIT 1
++              ) AS ordinal
++            FROM orchestration_v2_projection_messages AS m
++            WHERE m.thread_id = ${legacyThreadId}
++              AND m.message_id IN ${sql.in(candidateMessageIds)}
++          `;
++          const allowed = new Set<MessageId>();
++          for (const meta of msgMetaRows) {
++            if (meta.run_id !== null) {
++              allowed.add(MessageId.make(meta.message_id));
++              continue;
++            }
++            if (
++              minOrdinal !== null &&
++              minOrdinal >= 0 &&
++              typeof meta.ordinal === "number" &&
++              meta.ordinal >= minOrdinal
++            ) {
++              allowed.add(MessageId.make(meta.message_id));
++            }
++          }
++          allowedMessageIdsByThread.set(legacyThreadId, allowed);
++        }
++        return rawRows.filter((row) => {
++          const allowed = allowedMessageIdsByThread.get(row.threadId);
++          if (allowed === undefined || allowed === "all") return true;
++          return allowed.has(row.messageId);
++        });
+       }),
+     );
+     const best = new Map<ThreadId, Hit>();
+@@ -650,6 +728,7 @@ export const make = Effect.gen(function* () {
+       projectId: input.projectId ?? null,
+       excludedThreadIds: shown,
+       picks: false,
++      respectLegacyBoundary: true,
+     });
+     const messageHits = matches
+       .filter((match) => subjectById.has(match.threadId))
 diff --git a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts b/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
 index b161fd50..39c6233d 100644
 --- a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
@@ -277,8 +527,120 @@ index 496203a0..f5088da2 100644
    Layer.provide(XtworkModelChannels.layer),
  );
  
+diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
+index 852237c9..12d3e168 100644
+--- a/apps/web/src/components/ChatMarkdown.tsx
++++ b/apps/web/src/components/ChatMarkdown.tsx
+@@ -271,6 +271,7 @@ interface ChatMarkdownProps {
+   /** The change request's repository, when it can differ from the checkout at `cwd`. */
+   sourceControlMediaRepository?: string | undefined;
+   headingLevelOffset?: number | undefined;
++  disableAutoMedia?: boolean | undefined;
+ }
+ 
+ export interface ChatMarkdownContextReference {
+@@ -539,6 +540,7 @@ function useChatMarkdownState({
+   headingLevelOffset = 0,
+   sourceControlMedia = false,
+   sourceControlMediaRepository,
++  disableAutoMedia = false,
+ }: ChatMarkdownProps) {
+   const gt = useGT();
+   const messages = useMessages();
+@@ -1005,6 +1007,7 @@ function useChatMarkdownState({
+     canOperateHost,
+     canOperatePreview,
+     cwd,
++    disableAutoMedia,
+     diffThemeName,
+     environmentId,
+     expandMedia,
+@@ -1190,6 +1193,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+       canOperateHost,
+       canOperatePreview,
+       cwd,
++      disableAutoMedia,
+       environmentId,
+       imageBaseDir,
+       markdownFileLinkMetaByHref,
+@@ -1424,7 +1428,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+             });
+           }}
+         >
+-          {faviconHost && hasText && !isPullRequestAutolink ? (
++          {!disableAutoMedia && faviconHost && hasText && !isPullRequestAutolink ? (
+             <MarkdownExternalLinkContent host={faviconHost} plainText={plainHastText(node)}>
+               {linkChildren}
+             </MarkdownExternalLinkContent>
+@@ -1433,7 +1437,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+           )}
+         </a>
+       );
+-      if (!faviconHost || !href) {
++      if (disableAutoMedia || !faviconHost || !href) {
+         return link;
+       }
+       if (pullRequestPreviewTarget !== null) {
+@@ -1546,6 +1550,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+   },
+   img: function MarkdownImage({ node, title, src, alt, ...props }) {
+     const {
++      disableAutoMedia,
+       expandMedia,
+       cwd,
+       environmentId,
+@@ -1582,6 +1587,17 @@ const CHAT_MARKDOWN_COMPONENTS = {
+       typeof localSrc === "string" ? srcString.replaceAll("\\", "/") : srcString;
+     const altText = alt ?? "";
+     const copyMarkdown = markdownImageCopy(altText, srcString, authoredTitle);
++    if (disableAutoMedia) {
++      return (
++        <span
++          data-markdown-copy={copyMarkdown}
++          data-legacy-media-blocked="true"
++          className="inline-flex max-w-full items-center rounded-md border border-border/40 bg-muted/40 px-2 py-0.5 font-mono text-xs text-muted-foreground break-all select-text"
++        >
++          {copyMarkdown}
++        </span>
++      );
++    }
+     const { className, style: _style, width, height, ...imageProps } = props;
+     const authoredSizeStyle = authoredImageSizeStyle(width, height);
+     const imageSource = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
+diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+index e86a23b2..8508da6c 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
++++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+@@ -725,12 +725,26 @@ function expandedWorkGroupRow(
+   };
+ }
+ 
++function isLegacyImportedWorkEntry(entry: WorkLogEntry): boolean {
++  const projected = entry.projectedItem;
++  if (projected !== undefined) {
++    if (projected.item.runId !== null) return false;
++    return (
++      projected.item.id.startsWith("xtwork-legacy-import:") ||
++      /^legacy-(?:chat|agent)-/.test(projected.sourceThreadId)
++    );
++  }
++  return entry.id.startsWith("xtwork-legacy-import:");
++}
++
+ function viewedImagesRows(
+   groupId: string,
+   createdAt: string,
+   groupedEntries: ReadonlyArray<WorkLogEntry>,
+ ): Array<Extract<MessagesTimelineRow, { kind: "viewed-images" }>> {
+-  const paths = workEntriesViewedImagePaths(groupedEntries);
++  const paths = workEntriesViewedImagePaths(
++    groupedEntries.filter((entry) => !isLegacyImportedWorkEntry(entry)),
++  );
+   return paths.length === 0
+     ? []
+     : [{ kind: "viewed-images", id: `${groupId}:viewed-images`, createdAt, paths }];
 diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
-index 7f9e4479..8c5e67a3 100644
+index 7f9e4479..8283dc50 100644
 --- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
 +++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
 @@ -4,7 +4,21 @@ import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thr
@@ -304,7 +666,21 @@ index 7f9e4479..8c5e67a3 100644
  import ChatMarkdown from "../ChatMarkdown";
  import { GitForkIcon, ReplyIcon } from "lucide-react";
  import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
-@@ -48,41 +62,141 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
+@@ -31,7 +45,12 @@ import { useUiStateStore } from "~/uiStateStore";
+ import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
+ import { readThreadTurnItems } from "../../state/entities";
+ import { useV2ItemSupport } from "../../state/v2ItemSupport";
+-import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
++import {
++  isLegacyImportedTimelineItem,
++  TimelineRowCtx,
++  TimelineRowActivityCtx,
++  type TimelineRow,
++} from "./timelineRowContext";
+ import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
+ import { useAtomValue } from "@effect/atom-react";
+ import { AsyncResult, Atom } from "effect/reactivity";
+@@ -48,41 +67,145 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
      row.projectedItem?.item.id,
    );
    const text = liveText ?? row.message.text;
@@ -375,6 +751,10 @@ index 7f9e4479..8c5e67a3 100644
 +                text={messageText}
 +                renderInsights
 +                cwd={ctx.markdownCwd}
++                disableAutoMedia={isLegacyImportedTimelineItem({
++                  projectedItem: row.projectedItem,
++                  id: row.message.id,
++                })}
 +                agentDirectories={() =>
 +                  ctx.threadRef && row.projectedItem
 +                    ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
@@ -475,6 +855,242 @@ index 7f9e4479..8c5e67a3 100644
          {ctx.onOpenTurnDiff ? (
            <AssistantChangedFilesSection
              turnSummary={row.assistantTurnDiffSummary}
+diff --git a/apps/web/src/components/chat/TimelineUserMessageRow.tsx b/apps/web/src/components/chat/TimelineUserMessageRow.tsx
+index 6fc9ccc7..46ee9f76 100644
+--- a/apps/web/src/components/chat/TimelineUserMessageRow.tsx
++++ b/apps/web/src/components/chat/TimelineUserMessageRow.tsx
+@@ -87,7 +87,12 @@ import { useMediaQuery } from "~/hooks/useMediaQuery";
+ import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
+ import { WorkflowOpeningBlock } from "./WorkflowOpeningBlock";
+ import { useTallEnoughToFold } from "./useTallEnoughToFold";
+-import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
++import {
++  isLegacyImportedTimelineItem,
++  TimelineRowCtx,
++  TimelineRowActivityCtx,
++  type TimelineRow,
++} from "./timelineRowContext";
+ import {
+   MESSAGE_HEADING_LEVEL,
+   MessageAuthorHeading,
+@@ -348,7 +353,15 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
+             className={cn("px-3 pb-3", !ctx.findActive && "max-h-96 overflow-auto")}
+             data-thread-find-text="true"
+           >
+-            <UserMessageBody text={text} skills={ctx.skills} markdownCwd={ctx.markdownCwd} />
++            <UserMessageBody
++              text={text}
++              skills={ctx.skills}
++              markdownCwd={ctx.markdownCwd}
++              disableAutoMedia={isLegacyImportedTimelineItem({
++                projectedItem: row.projectedItem,
++                id: row.message.id,
++              })}
++            />
+           </div>
+         ) : null}
+       </div>
+@@ -1103,6 +1116,10 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message"
+                   skills={ctx.skills}
+                   markdownCwd={ctx.markdownCwd}
+                   collapsible={!folded}
++                  disableAutoMedia={isLegacyImportedTimelineItem({
++                    projectedItem: row.projectedItem,
++                    id: row.message.id,
++                  })}
+                 />
+               </div>
+             )}
+@@ -1218,6 +1235,7 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
+   skills: ReadonlyArray<ServerProviderSkill>;
+   markdownCwd: string | undefined;
+   collapsible?: boolean;
++  disableAutoMedia?: boolean | undefined;
+ }) {
+   const [expanded, setExpanded] = useState(false);
+   const revealForFind = () => setExpanded(true);
+@@ -1256,6 +1274,7 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
+               renderContextReference={props.renderContextReference}
+               skills={props.skills}
+               markdownCwd={props.markdownCwd}
++              disableAutoMedia={props.disableAutoMedia}
+             />
+           </div>
+         </div>
+@@ -1291,6 +1310,7 @@ const UserMessageBody = memo(function UserMessageBody(props: {
+   renderContextReference?: (reference: ChatMarkdownContextReference) => ReactNode;
+   skills: ReadonlyArray<ServerProviderSkill>;
+   markdownCwd: string | undefined;
++  disableAutoMedia?: boolean | undefined;
+ }) {
+   const ctx = use(TimelineRowCtx);
+   if (props.text.length === 0) {
+@@ -1305,6 +1325,7 @@ const UserMessageBody = memo(function UserMessageBody(props: {
+       className="text-message-foreground user-message-markdown"
+       lineBreaks
+       parseRawHtml={false}
++      disableAutoMedia={props.disableAutoMedia}
+       extraRemarkPlugins={USER_MESSAGE_REMARK_PLUGINS}
+       renderContextReference={props.renderContextReference}
+       headingLevelOffset={MESSAGE_HEADING_LEVEL}
+diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+index f82c6aa5..00de14b1 100644
+--- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
++++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+@@ -61,6 +61,7 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
+ import { FetchedToolOutput, V2ItemInspector } from "./V2ItemInspector";
+ import { SubagentNotificationLink } from "./V2LifecycleRow";
+ import {
++  isLegacyImportedTimelineItem,
+   TimelineRowCtx,
+   TimelineRowActivityCtx,
+   WorkGroupViewCtx,
+@@ -215,6 +216,10 @@ export function ReasoningTraceContent({ entries }: { entries: ReadonlyArray<Time
+           threadRef={ctx.threadRef ?? undefined}
+           skills={ctx.skills}
+           isStreaming={isStreaming(entry)}
++          disableAutoMedia={isLegacyImportedTimelineItem({
++            projectedItem: entry.projectedItem,
++            id: entry.id,
++          })}
+           headingLevelOffset={MESSAGE_HEADING_LEVEL}
+           onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+           onImageExpand={ctx.onImageExpand}
+@@ -464,8 +469,12 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
+       : skill
+         ? (skill.args ?? null)
+         : undefined;
++  const isLegacyImported = isLegacyImportedTimelineItem({
++    projectedItem: workEntry.projectedItem,
++    id: workEntry.id,
++  });
+   const viewedImage =
+-    viewedImagePath && threadRef
++    !isLegacyImported && viewedImagePath && threadRef
+       ? resolveViewedImageAsset(viewedImagePath, {
+           threadId: threadRef.threadId,
+           workspaceRoot,
+@@ -593,6 +602,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
+                   )}
+                   cwd={ctx.markdownCwd}
+                   parseRawHtml={false}
++                  disableAutoMedia={isLegacyImported}
+                   extraRemarkPlugins={
+                     workEntry.toolLifecycleStatus === "inProgress"
+                       ? thoughtPreviewPlugins(gt("Thinking"))
+diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+index 745a7aff..70548f9e 100644
+--- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
++++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+@@ -34,6 +34,7 @@ import { WorktreeSetupCard } from "./WorktreeSetupCard";
+ import { cn } from "~/lib/utils";
+ import { type TimestampFormat } from "@t3tools/contracts/settings";
+ import {
++  isLegacyImportedTimelineItem,
+   TimelineRowCtx,
+   TimelineRowActivityCtx,
+   WorkGroupViewCtx,
+@@ -147,8 +148,15 @@ function useWorkGroupViewedImages(
+   const { threadRef, workspaceRoot, activeThreadEnvironmentId } = use(TimelineRowCtx);
+   const gt = useGT();
+   const fallbackName = gt("image", { $context: "fallback name of an image without alt text" });
++  const liveEntries = groupedEntries.filter(
++    (entry) =>
++      !isLegacyImportedTimelineItem({
++        projectedItem: entry.projectedItem,
++        id: entry.id,
++      }),
++  );
+   const viewed = threadRef
+-    ? workEntriesViewedImagePaths(groupedEntries).flatMap((path) => {
++    ? workEntriesViewedImagePaths(liveEntries).flatMap((path) => {
+         const asset = resolveViewedImageAsset(path, {
+           threadId: threadRef.threadId,
+           workspaceRoot,
+@@ -640,6 +648,14 @@ export function LiveWorkEntryTimelineRow({
+                 text={thoughtLine}
+                 cwd={ctx.markdownCwd}
+                 parseRawHtml={false}
++                disableAutoMedia={
++                  row.thought
++                    ? isLegacyImportedTimelineItem({
++                        projectedItem: row.thought.projectedItem,
++                        id: row.thought.id,
++                      })
++                    : false
++                }
+                 extraRemarkPlugins={thoughtPreviewPlugins(gt("Thought"))}
+               />
+             </span>
+@@ -661,6 +677,10 @@ export function LiveWorkEntryTimelineRow({
+               text={(row.entry.detail ?? label).slice(0, THOUGHT_PREVIEW_SOURCE_MAX_LENGTH)}
+               cwd={ctx.markdownCwd}
+               parseRawHtml={false}
++              disableAutoMedia={isLegacyImportedTimelineItem({
++                projectedItem: row.entry.projectedItem,
++                id: row.entry.id,
++              })}
+               extraRemarkPlugins={
+                 row.active
+                   ? thoughtPreviewPlugins(gt("Thinking"))
+diff --git a/apps/web/src/components/chat/V2ItemInspector.tsx b/apps/web/src/components/chat/V2ItemInspector.tsx
+index ad4fd7dd..7918d11d 100644
+--- a/apps/web/src/components/chat/V2ItemInspector.tsx
++++ b/apps/web/src/components/chat/V2ItemInspector.tsx
+@@ -28,7 +28,11 @@ import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPa
+ import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
+ import type { ExpandedImagePreview } from "./ExpandedImagePreview";
+ import { ShellCommandBlock } from "./ShellCommandBlock";
+-import { useInitialOutputReady, type TurnItemSource } from "./timelineRowContext";
++import {
++  isLegacyImportedTimelineItem,
++  useInitialOutputReady,
++  type TurnItemSource,
++} from "./timelineRowContext";
+ 
+ interface V2ItemInspectorProps {
+   readonly onInitialOutputReady?: (() => void) | undefined;
+@@ -264,6 +268,9 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
+           <ChatMarkdown
+             text={item.text}
+             cwd={props.cwd}
++            disableAutoMedia={isLegacyImportedTimelineItem({
++              projectedItem: props.projectedItem,
++            })}
+             threadRef={{
+               environmentId: props.environmentId,
+               threadId: props.projectedItem.sourceThreadId,
+diff --git a/apps/web/src/components/chat/timelineRowContext.ts b/apps/web/src/components/chat/timelineRowContext.ts
+index 05b503cf..186aee60 100644
+--- a/apps/web/src/components/chat/timelineRowContext.ts
++++ b/apps/web/src/components/chat/timelineRowContext.ts
+@@ -163,3 +163,26 @@ export function useInitialOutputReady(pending: boolean, onReady: (() => void) |
+     }
+   }, [pending, onReady]);
+ }
++
++const LEGACY_IMPORT_ITEM_ID_PREFIX = "xtwork-legacy-import:";
++const LEGACY_IMPORT_THREAD_ID_PATTERN = /^legacy-(?:chat|agent)-/;
++
++export function isLegacyImportedTimelineItem(input: {
++  readonly projectedItem?:
++    | {
++        readonly sourceThreadId: string;
++        readonly item: { readonly id: string; readonly runId: RunId | null };
++      }
++    | undefined;
++  readonly id?: string | undefined;
++}): boolean {
++  const projected = input.projectedItem;
++  if (projected !== undefined) {
++    if (projected.item.runId !== null) return false;
++    return (
++      projected.item.id.startsWith(LEGACY_IMPORT_ITEM_ID_PREFIX) ||
++      LEGACY_IMPORT_THREAD_ID_PATTERN.test(projected.sourceThreadId)
++    );
++  }
++  return typeof input.id === "string" && input.id.startsWith(LEGACY_IMPORT_ITEM_ID_PREFIX);
++}
 diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
 index db6c2f70..474d4133 100644
 --- a/apps/web/src/components/settings/SettingsPanels.tsx
@@ -496,7 +1112,7 @@ index db6c2f70..474d4133 100644
          <NotificationSettings />
          <SettingsRow
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
-index 60c22346..4db7ee46 100644
+index 60c22346..30990c8e 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
 @@ -309,6 +309,24 @@ export const SETTINGS_SEARCH_ITEMS = [

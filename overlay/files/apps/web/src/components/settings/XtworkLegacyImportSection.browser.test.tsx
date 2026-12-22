@@ -15,8 +15,10 @@ afterEach(() => {
 it("does not auto-scan on mount, distinguishes scan errors from empty results, previews before writing, handles drift, and supports jump and selective retry", async () => {
   const fetchCalls: Array<{ readonly url: string; readonly body: unknown }> = [];
   let sourcesFailOnce = true;
+  let previewCount = 0;
   let executeDriftOnce = true;
   let executeRetryCallCount = 0;
+  let releasePendingRetry: (() => void) | null = null;
   const openedThreads: string[] = [];
   let openedArchivedCount = 0;
 
@@ -58,10 +60,11 @@ it("does not auto-scan on mount, distinguishes scan errors from empty results, p
       }
 
       if (url === "/api/xtwork/legacy-import/preview") {
+        previewCount += 1;
         return Response.json({
           sourceDir: "/tmp/fake-legacy-backup",
           label: "小瞳 Work（正式版）",
-          previewFingerprint: executeDriftOnce ? "fp-v1" : "fp-v2",
+          previewFingerprint: `fp-v${previewCount}`,
           targetWorkspace: {
             projectId: "proj-scratch",
             title: "无项目工作区",
@@ -282,6 +285,63 @@ it("does not auto-scan on mount, distinguishes scan errors from empty results, p
             notMigratedNotes: ["旧版密钥与登录态不会迁移。"],
           });
         }
+        if (executeRetryCallCount === 2) {
+          await new Promise<void>((resolvePending) => {
+            releasePendingRetry = resolvePending;
+          });
+          return Response.json(
+            {
+              error: "旧版目录内容或所选范围在预览后发生变化，已取消写入。请重新预览确认后再导入。",
+              code: "preview_drifted",
+            },
+            { status: 409 },
+          );
+        }
+        if (executeRetryCallCount === 3) {
+          return Response.json({
+            sourceDir: "/tmp/fake-legacy-backup",
+            label: "小瞳 Work（正式版）",
+            targetProjectId: "proj-scratch",
+            targetProjectTitle: "无项目工作区",
+            indexDiagnostics: [],
+            summary: {
+              total: 1,
+              imported: 0,
+              updated: 0,
+              importedAsCopy: 0,
+              skippedExisting: 0,
+              skippedEmpty: 0,
+              failed: 1,
+              messagesImported: 0,
+              rawLinesProcessed: 3,
+              corruptedLines: 0,
+              attachmentsImported: 0,
+              attachmentsMissing: 0,
+              attachmentsBlockedExternal: 0,
+              warningsCount: 0,
+            },
+            items: [
+              {
+                sessionKey: "agent:a1",
+                kind: "agent",
+                sourceSessionId: "a1",
+                title: "研究助手",
+                status: "failed",
+                archived: false,
+                pinned: true,
+                messageCount: 0,
+                rawLineCount: 3,
+                corruptedLineCount: 0,
+                attachmentsImported: 0,
+                attachmentsMissing: 0,
+                attachmentsBlockedExternal: 0,
+                warnings: [],
+                error: "写入失败可重试",
+              },
+            ],
+            notMigratedNotes: ["旧版密钥与登录态不会迁移。"],
+          });
+        }
         return Response.json({
           sourceDir: "/tmp/fake-legacy-backup",
           label: "小瞳 Work（正式版）",
@@ -357,11 +417,16 @@ it("does not auto-scan on mount, distinguishes scan errors from empty results, p
   await expect.element(screen.getByText("查看源目录路径与不会迁移的范围说明")).toBeVisible();
 
   await screen.getByRole("button", { name: /确认导入（3 条会话）/ }).click();
-  await expect.element(screen.getByText("源目录已变动，已取消写入")).toBeVisible();
+  await expect.element(screen.getByText("导入内容或状态有变化，请刷新预览")).toBeVisible();
 
   await screen.getByRole("button", { name: "刷新预览" }).click();
   await vi.waitFor(() => {
     expect(fetchCalls.filter((c) => c.url === "/api/xtwork/legacy-import/preview").length).toBe(2);
+  });
+
+  await screen.getByRole("checkbox", { name: "包含已归档对话" }).click();
+  await vi.waitFor(() => {
+    expect(fetchCalls.filter((c) => c.url === "/api/xtwork/legacy-import/preview").length).toBe(3);
   });
 
   await screen.getByRole("button", { name: /确认导入（3 条会话）/ }).click();
@@ -373,9 +438,49 @@ it("does not auto-scan on mount, distinguishes scan errors from empty results, p
 
   await screen.getByRole("button", { name: /重试失败项（1）/ }).click();
   await vi.waitFor(() => {
+    expect(releasePendingRetry).not.toBeNull();
+  });
+  await expect.element(screen.getByRole("button", { name: "完成" })).toBeDisabled();
+  releasePendingRetry!();
+
+  await expect.element(screen.getByText("导入内容或状态有变化，请刷新预览")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "刷新预览" })).toBeVisible();
+  expect(screen.container.textContent).not.toContain("重试失败项（1）");
+  expect(screen.container.textContent).not.toContain("已成功处理 2 条，仍有 1 条失败");
+  await vi.waitFor(() => {
+    expect(document.activeElement?.textContent).toContain("刷新预览");
+  });
+
+  const execCountBeforeRefresh = fetchCalls.filter(
+    (c) => c.url === "/api/xtwork/legacy-import/execute",
+  ).length;
+  await screen.getByRole("button", { name: "刷新预览" }).click();
+  await vi.waitFor(() => {
+    expect(fetchCalls.filter((c) => c.url === "/api/xtwork/legacy-import/preview").length).toBe(4);
+  });
+  expect(screen.container.querySelector('[role="status"]')?.textContent ?? "").toBe("");
+  const refreshedPreview = fetchCalls
+    .filter((c) => c.url === "/api/xtwork/legacy-import/preview")
+    .at(-1);
+  expect(refreshedPreview?.body).toMatchObject({
+    sourceDir: "/tmp/fake-legacy-backup",
+    includeChat: true,
+    includeAgent: true,
+    includeArchived: false,
+  });
+  expect(
+    fetchCalls.filter((c) => c.url === "/api/xtwork/legacy-import/execute").length,
+  ).toBe(execCountBeforeRefresh);
+  await expect.element(screen.getByText("确认导入旧版对话")).toBeVisible();
+
+  await screen.getByRole("button", { name: /确认导入（3 条会话）/ }).click();
+  await expect.element(screen.getByRole("button", { name: /重试失败项（1）/ })).toBeVisible();
+
+  await screen.getByRole("button", { name: /重试失败项（1）/ }).click();
+  await vi.waitFor(() => {
     const lastExec = fetchCalls.filter((c) => c.url === "/api/xtwork/legacy-import/execute").at(-1);
     expect(lastExec?.body).toMatchObject({
-      expectedPreviewFingerprint: "fp-v2",
+      expectedPreviewFingerprint: "fp-v4",
       retrySessionKeys: ["agent:a1"],
     });
   });

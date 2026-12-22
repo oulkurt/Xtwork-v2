@@ -176,6 +176,7 @@ export function XtworkLegacyImportSection({
   const importLockRef = useRef(false);
   const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
   const resultHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const refreshPreviewButtonRef = useRef<HTMLButtonElement | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
   useEffect(() => {
@@ -202,6 +203,14 @@ export function XtworkLegacyImportSection({
       resultHeadingRef.current?.focus();
     });
   }, [importResult]);
+
+  useEffect(() => {
+    if (!importDrifted) return;
+    setLiveAnnouncement("导入内容或状态有变化，请刷新预览。");
+    requestAnimationFrame(() => {
+      refreshPreviewButtonRef.current?.focus();
+    });
+  }, [importDrifted]);
 
   const runDetect = useCallback(
     async (mode: {
@@ -253,6 +262,7 @@ export function XtworkLegacyImportSection({
       setPreviewError(null);
       setImportError(null);
       setImportDrifted(false);
+      setLiveAnnouncement("");
 
       try {
         const data = await previewLegacyConversationSource(
@@ -326,7 +336,22 @@ export function XtworkLegacyImportSection({
     const next: ImportOptionsState = { ...options, ...patch };
     setOptions(next);
     setImportResult(null);
+    setLiveAnnouncement("");
     void runPreview(activeSource, next);
+  };
+
+  const handleRefreshPreviewFromResult = () => {
+    if (!activeSource || importing) return;
+    setImportResult(null);
+    setImportError(null);
+    setImportDrifted(false);
+    setPreview(null);
+    setPreviewError(null);
+    setLiveAnnouncement("");
+    requestAnimationFrame(() => {
+      resultHeadingRef.current?.focus();
+    });
+    void runPreview(activeSource, options);
   };
 
   const handleConfirmImport = async (retrySessionKeys?: ReadonlyArray<string>) => {
@@ -468,6 +493,9 @@ export function XtworkLegacyImportSection({
       importResult.summary.updated +
       importResult.summary.importedAsCopy
     : 0;
+  const hasActionableResultStep = Boolean(
+    activeSource && (importDrifted || failedOutcomeKeys.length > 0),
+  );
 
   const resultDialogTitle = !importResult
     ? "确认导入旧版对话"
@@ -710,7 +738,21 @@ export function XtworkLegacyImportSection({
           <DialogPanel className="min-h-0 flex-1 space-y-3 overflow-y-auto">
             {importResult ? (
               <div className="xtwork-enter space-y-3">
-                {importResult.summary.failed > 0 ? (
+                {importError ? (
+                  <Alert variant={importDrifted ? "warning" : "error"}>
+                    <AlertTriangleIcon />
+                    <AlertTitle>
+                      {importDrifted ? "导入内容或状态有变化，请刷新预览" : "重试未完成"}
+                    </AlertTitle>
+                    <AlertDescription>
+                      {importResult.summary.failed > 0
+                        ? succeededOutcomeCount > 0
+                          ? `已成功 ${succeededOutcomeCount} 条，仍有 ${importResult.summary.failed} 条失败。${importError}`
+                          : `${importResult.summary.failed} 条会话失败。${importError}`
+                        : importError}
+                    </AlertDescription>
+                  </Alert>
+                ) : importResult.summary.failed > 0 ? (
                   <Alert variant="error">
                     <AlertTriangleIcon />
                     <AlertTitle>
@@ -752,14 +794,6 @@ export function XtworkLegacyImportSection({
                   ) : null}
                 </div>
 
-                {importError ? (
-                  <Alert variant="error">
-                    <AlertTriangleIcon />
-                    <AlertTitle>重试未完成</AlertTitle>
-                    <AlertDescription>{importError}</AlertDescription>
-                  </Alert>
-                ) : null}
-
                 <div className="divide-y divide-border rounded-lg border border-border">
                   {sortedOutcomeItems.map((item) => {
                     const meta = OUTCOME_STATUS_META[item.status];
@@ -788,6 +822,7 @@ export function XtworkLegacyImportSection({
                               <Button
                                 size="xs"
                                 variant="outline"
+                                disabled={importing}
                                 aria-label={`查看归档：${item.title}`}
                                 className="xtwork-press"
                                 onClick={navigateToArchived}
@@ -799,6 +834,7 @@ export function XtworkLegacyImportSection({
                               <Button
                                 size="xs"
                                 variant="outline"
+                                disabled={importing}
                                 aria-label={`打开对话：${item.title}`}
                                 className="xtwork-press"
                                 onClick={() => navigateToThread(item.threadId!)}
@@ -897,12 +933,13 @@ export function XtworkLegacyImportSection({
                       <Alert variant={importDrifted ? "warning" : "error"}>
                         <AlertTriangleIcon />
                         <AlertTitle>
-                          {importDrifted ? "源目录已变动，已取消写入" : "导入失败"}
+                          {importDrifted ? "导入内容或状态有变化，请刷新预览" : "导入失败"}
                         </AlertTitle>
                         <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
                           <span>{importError}</span>
                           {importDrifted && activeSource ? (
                             <Button
+                              ref={refreshPreviewButtonRef}
                               size="xs"
                               variant="outline"
                               className="xtwork-press"
@@ -1054,9 +1091,30 @@ export function XtworkLegacyImportSection({
           <DialogFooter className="shrink-0">
             {importResult ? (
               <>
-                {failedOutcomeKeys.length > 0 && activeSource ? (
+                <DialogClose
+                  render={
+                    <Button
+                      variant={hasActionableResultStep ? "outline" : "default"}
+                      disabled={importing}
+                    >
+                      完成
+                    </Button>
+                  }
+                />
+                {importDrifted && activeSource ? (
                   <Button
-                    variant="outline"
+                    ref={refreshPreviewButtonRef}
+                    variant="default"
+                    disabled={importing || previewLoading}
+                    className="xtwork-press"
+                    onClick={handleRefreshPreviewFromResult}
+                  >
+                    <RefreshCwIcon className="size-3.5" />
+                    刷新预览
+                  </Button>
+                ) : failedOutcomeKeys.length > 0 && activeSource ? (
+                  <Button
+                    variant="default"
                     disabled={importing}
                     className="xtwork-press"
                     onClick={() => void handleConfirmImport(failedOutcomeKeys)}
@@ -1069,7 +1127,6 @@ export function XtworkLegacyImportSection({
                     重试失败项（{failedOutcomeKeys.length}）
                   </Button>
                 ) : null}
-                <DialogClose render={<Button variant="default">完成</Button>} />
               </>
             ) : (
               <>

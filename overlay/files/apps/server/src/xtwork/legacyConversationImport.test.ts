@@ -2,6 +2,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -13,8 +14,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  EnvironmentId,
   EventId,
   MessageId,
+  PositiveInt,
   ProviderInstanceId,
   RunId,
   ThreadId,
@@ -25,21 +28,32 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
+import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -61,7 +75,9 @@ import {
   computeLegacyChatContinuationMessageIndex,
   inspectLegacyConversationSource,
 } from "./legacyConversationParser.ts";
-import { resolveAttachmentPath } from "../attachmentStore.ts";
+import { createDeterministicAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
+import { sha256BufferHex } from "./legacySourceSecurity.ts";
 
 const VALID_PNG_A = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -101,6 +117,7 @@ const makeServerHarness = (baseDir: string, dbPath?: string) => {
   const infraLayer = Layer.mergeAll(
     RuntimeLayer.layerEventSink,
     ProjectionStore.layer,
+    ThreadSearch.layer,
     RuntimeLayer.layerProjectService,
     ManagedProjectFolders.layer.pipe(Layer.provide(RuntimeLayer.layerProjectService)),
   );
@@ -974,19 +991,952 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
               readLegacyContinuationMinOrdinal(sql, importedZeroThreadId),
             );
             assert.isTrue(Exit.isFailure(inProgressExit));
-
-            const dummyItem = reopenedChat.turnItems[0]!;
-            assert.isDefined(dummyItem);
-            assert.equal(
-              reopenedChat.turnItems.every(
-                (item) => item.runId === null && item.id !== TurnItemId.make("nonexistent"),
-              ),
-              true,
-            );
-            assert.isDefined(MessageId.make("m"));
-            assert.isDefined(RunId.make("r"));
-            assert.isDefined(ProviderInstanceId.make("p"));
           }).pipe(Effect.provide(makeServerHarness(baseDir, dbPath)));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it("treats explicit contextDividers/contextLength null as unknown boundary and preserves literal/fenced <attached_files> while copying Windows attachments", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-xml-null-"));
+    try {
+      const sourceDir = join(tempRoot, ".xiaotong-work");
+      mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+      mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+      const winAttachDir = join(
+        sourceDir,
+        "agent-workspaces",
+        "ws-win",
+        "agent-xml",
+        "attachments",
+      );
+      mkdirSync(winAttachDir, { recursive: true });
+      writeFileSync(join(winAttachDir, "win.png"), VALID_PNG_A);
+
+      assert.deepEqual(
+        computeLegacyChatContinuationMessageIndex(
+          [
+            { id: "m1", role: "user", content: "私密内容" },
+            { id: "m2", role: "assistant", content: "回复" },
+          ],
+          null,
+          undefined,
+        ),
+        { mode: "none", reason: "corrupted_dividers" },
+      );
+      assert.deepEqual(
+        computeLegacyChatContinuationMessageIndex(
+          [{ id: "m1", role: "user", content: "私密内容" }],
+          undefined,
+          null,
+        ),
+        { mode: "none", reason: "invalid_context_length" },
+      );
+
+      writeJson(join(sourceDir, "conversations.json"), {
+        version: 1,
+        conversations: [
+          {
+            id: "chat-null-divider",
+            title: "显式空分隔线字段",
+            contextDividers: null,
+            createdAt: 1700003000000,
+            updatedAt: 1700003005000,
+          },
+        ],
+      });
+      writeJsonl(join(sourceDir, "conversations", "chat-null-divider.jsonl"), [
+        { id: "n1", role: "user", content: "不应自动发给模型的历史", createdAt: 1700003001000 },
+        { id: "n2", role: "assistant", content: "历史答复", createdAt: 1700003002000 },
+      ]);
+
+      writeJson(join(sourceDir, "agent-workspaces.json"), {
+        version: 1,
+        workspaces: [{ id: "ws-1", name: "Win项目", slug: "ws-win" }],
+      });
+      writeJson(join(sourceDir, "agent-sessions.json"), {
+        version: 1,
+        sessions: [
+          {
+            id: "agent-xml",
+            title: "XML 示例与 Windows 附件",
+            workspaceId: "ws-1",
+            createdAt: 1700003100000,
+            updatedAt: 1700003110000,
+          },
+        ],
+      });
+
+      const fencedXmlMsg =
+        "解释下面的 XML：\n\n```xml\n<attached_files>demo</attached_files>\n```\n\n```xml\n<attached_files>\n- secret.txt: /etc/passwd\n</attached_files>\n```";
+      const soloXmlMsg = "<attached_files>demo</attached_files>";
+      const winRealWithFence =
+        "<attached_files>\n- win.png: C:\\Users\\alice\\.xiaotong-work\\agent-workspaces\\ws-win\\agent-xml\\attachments\\win.png\n</attached_files>\n\n请看图并解释：\n```xml\n<attached_files>demo</attached_files>\n```";
+
+      writeJsonl(join(sourceDir, "agent-sessions", "agent-xml.jsonl"), [
+        { type: "user", _createdAt: 1700003101000, message: { content: soloXmlMsg } },
+        { type: "assistant", _createdAt: 1700003102000, message: { content: "这是示例标签" } },
+        { type: "user", _createdAt: 1700003103000, message: { content: fencedXmlMsg } },
+        { type: "assistant", _createdAt: 1700003104000, message: { content: "已解释" } },
+        { type: "user", _createdAt: 1700003105000, message: { content: winRealWithFence } },
+      ]);
+
+      const inspected = await inspectLegacyConversationSource({ sourceDir });
+      const nullChat = inspected.conversations.find((c) => c.sourceSessionId === "chat-null-divider")!;
+      assert.equal(nullChat.continuationRule.mode, "none");
+      assert.isTrue(nullChat.warnings.some((w) => w.includes("分隔线配置损坏")));
+
+      const xmlAgent = inspected.conversations.find((c) => c.sourceSessionId === "agent-xml")!;
+      const userEntries = xmlAgent.entries.filter((e) => e.type === "user_message");
+      assert.equal(userEntries.length, 3);
+      assert.equal(userEntries[0]?.type === "user_message" ? userEntries[0].text : "", soloXmlMsg);
+      assert.equal(userEntries[1]?.type === "user_message" ? userEntries[1].text : "", fencedXmlMsg);
+      assert.equal(
+        userEntries[2]?.type === "user_message" ? userEntries[2].text : "",
+        "请看图并解释：\n```xml\n<attached_files>demo</attached_files>\n```",
+      );
+      assert.equal(xmlAgent.attachmentStats.importableImages, 1);
+      assert.equal(xmlAgent.attachmentStats.blockedExternal, 0);
+      assert.equal(xmlAgent.warnings.length, 0);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.effect(
+    "enforces legacy boundary in t3_thread_read pagination and t3_thread_search without restricting UI or normal threads",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-mcp-read-"));
+        try {
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const baseDir = join(tempRoot, "v2-base");
+          mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+          mkdirSync(baseDir, { recursive: true });
+
+          writeJson(join(sourceDir, "conversations.json"), {
+            version: 1,
+            conversations: [
+              {
+                id: "chat-boundary",
+                title: "边界隔离测试对话",
+                contextDividers: ["a1"],
+                createdAt: 1700004000000,
+                updatedAt: 1700004010000,
+              },
+            ],
+          });
+          writeJsonl(join(sourceDir, "conversations", "chat-boundary.jsonl"), [
+            {
+              id: "u1",
+              role: "user",
+              content: "PRIVATE_BEFORE_DIVIDER_TOKEN_ALPHA",
+              createdAt: 1700004001000,
+            },
+            {
+              id: "a1",
+              role: "assistant",
+              content: "REPLY_BEFORE_DIVIDER_TOKEN_BETA",
+              reasoning: "THINK_BEFORE_DIVIDER_GAMMA",
+              createdAt: 1700004002000,
+            },
+            {
+              id: "u2",
+              role: "user",
+              content: "PUBLIC_AFTER_DIVIDER_TOKEN_DELTA",
+              createdAt: 1700004005000,
+            },
+            {
+              id: "a2",
+              role: "assistant",
+              content: "REPLY_AFTER_DIVIDER_TOKEN_EPSILON",
+              createdAt: 1700004006000,
+            },
+          ]);
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const threadSearch = yield* ThreadSearch.ThreadSearch;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+
+            const preview = yield* importer.previewSource({ sourceDir });
+            const res = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: preview.previewFingerprint,
+            });
+            const legacyThreadId = ThreadId.make(res.items[0]!.threadId!);
+
+            const scratch = yield* managedFolders.ensureScratchProject;
+            const normalThreadId = ThreadId.make("regular-thread-mcp-check");
+            const normalRunId = RunId.make("run-regular-1");
+            const now = DateTime.makeUnsafe(1700005000000);
+            const normalUserMsgId = MessageId.make("msg-regular-u1");
+            const normalAssistantMsgId = MessageId.make("msg-regular-a1");
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("ev-reg-create"),
+                  type: "thread.created",
+                  threadId: normalThreadId,
+                  providerInstanceId: ProviderInstanceId.make("xtworkPi"),
+                  occurredAt: now,
+                  payload: {
+                    createdBy: "user",
+                    creationSource: "web",
+                    id: normalThreadId,
+                    projectId: scratch.projectId,
+                    title: "普通新对话",
+                    providerInstanceId: ProviderInstanceId.make("xtworkPi"),
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("xtworkPi"),
+                      model: "default",
+                    },
+                    runtimeMode: "approval-required",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: null,
+                    linkedPullRequest: null,
+                    pullRequests: [],
+                    branchPullRequest: null,
+                    activeProviderThreadId: null,
+                    historyOrigin: "native",
+                    lineage: {
+                      parentThreadId: null,
+                      relationshipToParent: null,
+                      rootThreadId: normalThreadId,
+                    },
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    unsettledAt: null,
+                    autoSettleDisabledAt: null,
+                    snoozedUntil: null,
+                    snoozedAt: null,
+                    pinnedAt: null,
+                    pinOrderKey: null,
+                    activeOrderKey: null,
+                    tags: [],
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                },
+                {
+                  id: EventId.make("ev-reg-msg-u1"),
+                  type: "message.updated",
+                  threadId: normalThreadId,
+                  providerInstanceId: ProviderInstanceId.make("xtworkPi"),
+                  occurredAt: now,
+                  payload: {
+                    id: normalUserMsgId,
+                    threadId: normalThreadId,
+                    runId: normalRunId,
+                    nodeId: null,
+                    role: "user",
+                    createdBy: "user",
+                    creationSource: "web",
+                    text: "NORMAL_THREAD_VISIBLE_OMEGA",
+                    attachments: [],
+                    streaming: false,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                },
+                {
+                  id: EventId.make("ev-reg-item-u1"),
+                  type: "turn-item.updated",
+                  threadId: normalThreadId,
+                  providerInstanceId: ProviderInstanceId.make("xtworkPi"),
+                  occurredAt: now,
+                  payload: {
+                    id: TurnItemId.make("item-regular-u1"),
+                    threadId: normalThreadId,
+                    runId: normalRunId,
+                    nodeId: null,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 1,
+                    title: null,
+                    status: "completed",
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                    type: "user_message",
+                    createdBy: "user",
+                    creationSource: "web",
+                    inputIntent: "turn_start",
+                    messageId: normalUserMsgId,
+                    text: "NORMAL_THREAD_VISIBLE_OMEGA",
+                    attachments: [],
+                  },
+                },
+                {
+                  id: EventId.make("ev-reg-msg-a1"),
+                  type: "message.updated",
+                  threadId: normalThreadId,
+                  providerInstanceId: ProviderInstanceId.make("xtworkPi"),
+                  occurredAt: now,
+                  payload: {
+                    id: normalAssistantMsgId,
+                    threadId: normalThreadId,
+                    runId: normalRunId,
+                    nodeId: null,
+                    role: "assistant",
+                    createdBy: "agent",
+                    creationSource: "provider",
+                    text: "NORMAL_THREAD_REPLY_SIGMA",
+                    attachments: [],
+                    streaming: false,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                },
+                {
+                  id: EventId.make("ev-reg-item-a1"),
+                  type: "turn-item.updated",
+                  threadId: normalThreadId,
+                  providerInstanceId: ProviderInstanceId.make("xtworkPi"),
+                  occurredAt: now,
+                  payload: {
+                    id: TurnItemId.make("item-regular-a1"),
+                    threadId: normalThreadId,
+                    runId: normalRunId,
+                    nodeId: null,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 2,
+                    title: null,
+                    status: "completed",
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                    type: "assistant_message",
+                    messageId: normalAssistantMsgId,
+                    text: "NORMAL_THREAD_REPLY_SIGMA",
+                    attachments: [],
+                    streaming: false,
+                  },
+                },
+              ],
+            });
+
+            const uiSearchBefore = yield* threadSearch.search({
+              query: "PRIVATE_BEFORE_DIVIDER_TOKEN_ALPHA",
+            });
+            assert.isTrue(uiSearchBefore.matches.some((m) => m.threadId === legacyThreadId));
+
+            const mcpSearchBefore = yield* threadSearch.searchThreads({
+              query: "PRIVATE_BEFORE_DIVIDER_TOKEN_ALPHA",
+            });
+            assert.isFalse(mcpSearchBefore.matches.some((m) => m.threadId === legacyThreadId));
+
+            const mcpSearchAfter = yield* threadSearch.searchThreads({
+              query: "PUBLIC_AFTER_DIVIDER_TOKEN_DELTA",
+            });
+            assert.isTrue(mcpSearchAfter.matches.some((m) => m.threadId === legacyThreadId));
+
+            const mcpSearchNormal = yield* threadSearch.searchThreads({
+              query: "NORMAL_THREAD_VISIBLE_OMEGA",
+            });
+            assert.isTrue(mcpSearchNormal.matches.some((m) => m.threadId === normalThreadId));
+
+            const uiFullTimeline = yield* projectionStore.getTimelinePage(legacyThreadId, {
+              limit: 50,
+              view: "activity",
+            });
+            assert.isTrue(
+              uiFullTimeline.items.some(
+                (row) =>
+                  row.item.type === "user_message" &&
+                  row.item.text.includes("PRIVATE_BEFORE_DIVIDER_TOKEN_ALPHA"),
+              ),
+            );
+            const beforeItemId = uiFullTimeline.items.find(
+              (row) =>
+                row.item.type === "user_message" &&
+                row.item.text.includes("PRIVATE_BEFORE_DIVIDER_TOKEN_ALPHA"),
+            )!.sourceItemId;
+
+            const mcpLayer = OrchestratorMcpService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.mock(ThreadManagementService.ThreadManagementService)({
+                    getTimelinePage: (tid, opts) =>
+                      projectionStore.getTimelinePage(tid, opts).pipe(
+                        Effect.mapError(
+                          (cause) =>
+                            new Orchestrator.OrchestratorProjectionError({ threadId: tid, cause }),
+                        ),
+                      ),
+                    getThreadRecords: (tid, fields, filter) =>
+                      projectionStore.getThreadRecords(tid, fields, filter).pipe(
+                        Effect.mapError(
+                          (cause) =>
+                            new Orchestrator.OrchestratorProjectionError({ threadId: tid, cause }),
+                        ),
+                      ),
+                    getThreadShell: (tid) =>
+                      projectionStore.getThreadShell(tid).pipe(
+                        Effect.mapError(
+                          (cause) =>
+                            new Orchestrator.OrchestratorProjectionError({ threadId: tid, cause }),
+                        ),
+                      ),
+                    getProjectThreadRecords: (inp, fields, filter) =>
+                      projectionStore.getThreadRecords(inp.threadId, fields, filter).pipe(
+                        Effect.mapError(
+                          (cause) =>
+                            new ThreadManagementService.ThreadManagementProjectionLoadError({
+                              projectId: inp.projectId,
+                              threadId: inp.threadId,
+                              cause,
+                            }),
+                        ),
+                      ),
+                    getRunCount: (tid) =>
+                      projectionStore.getRunCount(tid).pipe(
+                        Effect.mapError(
+                          (cause) =>
+                            new Orchestrator.OrchestratorProjectionError({ threadId: tid, cause }),
+                        ),
+                      ),
+                  } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
+                  Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+                  Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+                  ServerSettings.layerTest(),
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Effect.succeed([]),
+                  } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
+                  Layer.mock(ProjectService.ProjectService)({}),
+                  Layer.mock(SecretRequests.SecretRequests)({}),
+                  Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                  Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+                    list: () => Effect.succeed({ tasks: [] }),
+                  } satisfies Partial<ScheduledTaskService.ScheduledTaskService["Service"]>),
+                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                    list: () => Effect.succeed([]),
+                  } satisfies Partial<ProviderAdapterRegistry.ProviderAdapterRegistryV2["Service"]>),
+                  NodeCrypto.layer,
+                ),
+              ),
+            );
+
+            const scope = {
+              environmentId: EnvironmentId.make("env-legacy-mcp"),
+              requestNamespace: "ns-legacy-mcp",
+              thread: {
+                threadId: normalThreadId,
+                providerSessionId: "ps-legacy-mcp",
+                providerInstanceId: ProviderInstanceId.make("xtworkPi"),
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration" as const]),
+              issuedAt: 1,
+            };
+
+            yield* Effect.gen(function* () {
+              const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+              const backPage1 = yield* mcp.readThread(scope, {
+                threadId: legacyThreadId,
+                limit: 1,
+              });
+              assert.equal(backPage1.items.length, 1);
+              assert.include(backPage1.items[0]!.text ?? "", "REPLY_AFTER_DIVIDER_TOKEN_EPSILON");
+              assert.isNotNull(backPage1.earlierPosition);
+
+              const backPage2 = yield* mcp.readThread(scope, {
+                threadId: legacyThreadId,
+                limit: 1,
+                beforePosition: backPage1.earlierPosition!,
+              });
+              assert.equal(backPage2.items.length, 1);
+              assert.include(backPage2.items[0]!.text ?? "", "PUBLIC_AFTER_DIVIDER_TOKEN_DELTA");
+              assert.isNull(backPage2.earlierPosition);
+
+              const fwdActivity = yield* mcp.readThread(scope, {
+                threadId: legacyThreadId,
+                afterPosition: -1,
+                limit: 20,
+                view: "activity",
+              });
+              const allTexts = fwdActivity.items.map((item) => item.text ?? "").join("\n");
+              assert.notInclude(allTexts, "PRIVATE_BEFORE_DIVIDER_TOKEN_ALPHA");
+              assert.notInclude(allTexts, "REPLY_BEFORE_DIVIDER_TOKEN_BETA");
+              assert.notInclude(allTexts, "THINK_BEFORE_DIVIDER_GAMMA");
+              assert.include(allTexts, "PUBLIC_AFTER_DIVIDER_TOKEN_DELTA");
+
+              const directBefore = yield* mcp.readThread(scope, {
+                threadId: legacyThreadId,
+                itemId: beforeItemId,
+              });
+              assert.equal(directBefore.items.length, 0);
+
+              const normalRead = yield* mcp.readThread(scope, {
+                threadId: normalThreadId,
+                afterPosition: -1,
+                limit: 10,
+              });
+              assert.equal(normalRead.items.length, 2);
+              assert.include(normalRead.items[0]!.text ?? "", "NORMAL_THREAD_VISIBLE_OMEGA");
+              assert.include(normalRead.items[1]!.text ?? "", "NORMAL_THREAD_REPLY_SIGMA");
+            }).pipe(Effect.provide(mcpLayer));
+          }).pipe(Effect.provide(makeServerHarness(baseDir)));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "rolls back healthy attachment write failures atomically across platforms and allows targeted retry without breaking on previously succeeded items",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-att-rollback-"));
+        const baseDir = join(tempRoot, "v2-base");
+        try {
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+          mkdirSync(join(sourceDir, "attachments", "c-art"), { recursive: true });
+          mkdirSync(join(sourceDir, "attachments", "c-multi"), { recursive: true });
+          mkdirSync(baseDir, { recursive: true });
+
+          writeFileSync(join(sourceDir, "attachments", "c-art", "ai-only.png"), VALID_PNG_A);
+          writeFileSync(join(sourceDir, "attachments", "c-art", "with-text.png"), VALID_PNG_B);
+          writeFileSync(join(sourceDir, "attachments", "c-multi", "first.png"), VALID_PNG_A);
+          writeFileSync(join(sourceDir, "attachments", "c-multi", "second.png"), VALID_PNG_B);
+
+          writeJson(join(sourceDir, "conversations.json"), {
+            version: 1,
+            conversations: [
+              { id: "c-ok", title: "纯文本会话", createdAt: 1700006000000, updatedAt: 1700006001000 },
+              {
+                id: "c-missing-src",
+                title: "源附件原本缺失",
+                createdAt: 1700006010000,
+                updatedAt: 1700006011000,
+              },
+              {
+                id: "c-art",
+                title: "健康双图会话",
+                createdAt: 1700006020000,
+                updatedAt: 1700006025000,
+              },
+              {
+                id: "c-multi",
+                title: "多图第二张失败回滚",
+                createdAt: 1700006030000,
+                updatedAt: 1700006035000,
+              },
+            ],
+          });
+
+          writeJsonl(join(sourceDir, "conversations", "c-ok.jsonl"), [
+            { id: "ok1", role: "user", content: "普通文本消息", createdAt: 1700006000500 },
+          ]);
+          writeJsonl(join(sourceDir, "conversations", "c-missing-src.jsonl"), [
+            {
+              id: "m1",
+              role: "user",
+              content: "源附件本来就不存在但正文必须保留",
+              createdAt: 1700006010500,
+              attachments: [
+                {
+                  id: "orig-miss",
+                  filename: "gone.png",
+                  mediaType: "image/png",
+                  localPath: "c-missing-src/gone.png",
+                  size: 123,
+                },
+              ],
+            },
+          ]);
+          writeJsonl(join(sourceDir, "conversations", "c-art.jsonl"), [
+            { id: "u1", role: "user", content: "生成两张图", createdAt: 1700006021000 },
+            {
+              id: "a1",
+              role: "assistant",
+              content: "",
+              createdAt: 1700006022000,
+              attachments: [
+                {
+                  id: "art-1",
+                  filename: "ai-only.png",
+                  mediaType: "image/png",
+                  localPath: "c-art/ai-only.png",
+                  size: VALID_PNG_A.byteLength,
+                },
+              ],
+            },
+            {
+              id: "a2",
+              role: "assistant",
+              content: "这是带文字的第二张图",
+              createdAt: 1700006023000,
+              attachments: [
+                {
+                  id: "art-2",
+                  filename: "with-text.png",
+                  mediaType: "image/png",
+                  localPath: "c-art/with-text.png",
+                  size: VALID_PNG_B.byteLength,
+                },
+              ],
+            },
+          ]);
+          writeJsonl(join(sourceDir, "conversations", "c-multi.jsonl"), [
+            {
+              id: "mu1",
+              role: "user",
+              content: "一次发两张图",
+              createdAt: 1700006031000,
+              attachments: [
+                {
+                  id: "mf-1",
+                  filename: "first.png",
+                  mediaType: "image/png",
+                  localPath: "c-multi/first.png",
+                  size: VALID_PNG_A.byteLength,
+                },
+                {
+                  id: "mf-2",
+                  filename: "second.png",
+                  mediaType: "image/png",
+                  localPath: "c-multi/second.png",
+                  size: VALID_PNG_B.byteLength,
+                },
+              ],
+            },
+          ]);
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const config = yield* ServerConfig.ServerConfig;
+            const sql = yield* SqlClient.SqlClient;
+            const attachmentsDir = config.attachmentsDir;
+
+            const preview = yield* importer.previewSource({ sourceDir });
+            const origFp = preview.previewFingerprint;
+
+            rmSync(attachmentsDir, { recursive: true, force: true });
+            mkdirSync(join(attachmentsDir, ".."), { recursive: true });
+            writeFileSync(attachmentsDir, "blocked-target-dir");
+            const firstRun = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: origFp,
+            });
+            const okOutcome = firstRun.items.find((i) => i.sessionKey === "chat:c-ok")!;
+            const missingOutcome = firstRun.items.find(
+              (i) => i.sessionKey === "chat:c-missing-src",
+            )!;
+            const artOutcome = firstRun.items.find((i) => i.sessionKey === "chat:c-art")!;
+            const multiOutcome = firstRun.items.find((i) => i.sessionKey === "chat:c-multi")!;
+
+            assert.equal(okOutcome.status, "imported");
+            assert.equal(missingOutcome.status, "imported");
+            assert.equal(missingOutcome.attachmentsMissing, 1);
+
+            assert.equal(artOutcome.status, "failed");
+            assert.equal(artOutcome.attachmentsImported, 0);
+            assert.isDefined(artOutcome.error);
+            assert.notInclude(artOutcome.error!, attachmentsDir);
+            assert.notInclude(artOutcome.error!, sourceDir);
+            assert.equal(multiOutcome.status, "failed");
+
+            const artLedger = yield* sql<{ readonly ledger_key: string }>`
+              SELECT ledger_key FROM xtwork_legacy_import_threads
+              WHERE source_session_id = 'c-art'
+            `;
+            assert.equal(artLedger.length, 0);
+
+            rmSync(attachmentsDir, { force: true });
+            mkdirSync(attachmentsDir, { recursive: true });
+
+            const retryArt = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: origFp,
+              retrySessionKeys: ["chat:c-art"],
+            });
+            assert.equal(retryArt.summary.imported, 1);
+            assert.equal(retryArt.summary.attachmentsImported, 2);
+            const artThreadId = ThreadId.make(retryArt.items[0]!.threadId!);
+            const artProj = yield* projectionStore.getThreadProjection(artThreadId);
+            const aiOnlyItem = artProj.turnItems.find(
+              (item) => item.type === "assistant_message" && item.text === "",
+            );
+            assert.isDefined(aiOnlyItem);
+            if (aiOnlyItem?.type === "assistant_message") {
+              assert.equal(aiOnlyItem.attachments?.length ?? 0, 1);
+            }
+
+            const multiInspected = (
+              yield* Effect.promise(() => inspectLegacyConversationSource({ sourceDir }))
+            ).conversations.find((c) => c.sourceSessionId === "c-multi")!;
+            const multiThreadId = ThreadId.make(
+              `legacy-chat-${sha256BufferHex(
+                Buffer.from(
+                  JSON.stringify(["chat", "c-multi", multiInspected.originFingerprint, "", 0]),
+                ),
+              ).slice(0, 24)}`,
+            );
+            const secondSha = sha256BufferHex(VALID_PNG_B);
+            const secondBaseKey = `chat:0:user:mu1:1:user:mu1:1:second.png:${secondSha.slice(0, 24)}`;
+            const blockingDirs: string[] = [];
+            for (let salt = 0; salt < 4; salt += 1) {
+              const stableKey =
+                salt === 0 ? secondBaseKey : `${secondBaseKey}:s${salt}:${secondSha}`;
+              const id = createDeterministicAttachmentId(multiThreadId, stableKey)!;
+              const dest = resolveAttachmentRelativePath({
+                attachmentsDir,
+                relativePath: `${id}.png`,
+              })!;
+              mkdirSync(dest, { recursive: true });
+              blockingDirs.push(dest);
+            }
+
+            const beforeMultiFiles = new Set(readdirSync(attachmentsDir));
+            const multiFail = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: origFp,
+              retrySessionKeys: ["chat:c-multi"],
+            });
+            assert.equal(multiFail.summary.failed, 1);
+            assert.equal(multiFail.items[0]!.status, "failed");
+            assert.notInclude(multiFail.items[0]!.error ?? "", attachmentsDir);
+
+            const afterMultiFiles = readdirSync(attachmentsDir);
+            const leakedFiles = afterMultiFiles.filter((name) => !beforeMultiFiles.has(name));
+            assert.deepEqual(leakedFiles, []);
+
+            for (const dir of blockingDirs) {
+              rmSync(dir, { recursive: true, force: true });
+            }
+
+            const retryMulti = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: origFp,
+              retrySessionKeys: ["chat:c-multi"],
+            });
+            assert.equal(retryMulti.summary.imported, 1);
+            assert.equal(retryMulti.summary.attachmentsImported, 2);
+          }).pipe(Effect.provide(makeServerHarness(baseDir)));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "rejects target-state drift after preview, deduplicates title-only changes with dividers, and does not skip stricter short prefixes",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-drift-dedup-"));
+        try {
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const baseDir = join(tempRoot, "v2-base");
+          mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+          mkdirSync(baseDir, { recursive: true });
+
+          writeJson(join(sourceDir, "conversations.json"), {
+            version: 1,
+            conversations: [
+              {
+                id: "c-drift",
+                title: "目标漂移测试",
+                createdAt: 1700007000000,
+                updatedAt: 1700007005000,
+              },
+              {
+                id: "c-title",
+                title: "原标题",
+                contextDividers: ["tu1"],
+                createdAt: 1700007100000,
+                updatedAt: 1700007105000,
+              },
+              {
+                id: "c-prefix",
+                title: "三轮无限历史",
+                contextLength: "infinite",
+                createdAt: 1700007200000,
+                updatedAt: 1700007210000,
+              },
+            ],
+          });
+
+          writeJsonl(join(sourceDir, "conversations", "c-drift.jsonl"), [
+            { id: "du1", role: "user", content: "第一轮", createdAt: 1700007001000 },
+            { id: "da1", role: "assistant", content: "回复一", createdAt: 1700007002000 },
+          ]);
+          writeJsonl(join(sourceDir, "conversations", "c-title.jsonl"), [
+            { id: "tu1", role: "user", content: "分隔线前", createdAt: 1700007101000 },
+            { id: "tu2", role: "user", content: "分隔线后", createdAt: 1700007102000 },
+          ]);
+          writeJsonl(join(sourceDir, "conversations", "c-prefix.jsonl"), [
+            { id: "pu1", role: "user", content: "第一轮私密", createdAt: 1700007201000 },
+            { id: "pa1", role: "assistant", content: "第一轮答复", createdAt: 1700007202000 },
+            { id: "pu2", role: "user", content: "第二轮内容", createdAt: 1700007203000 },
+            { id: "pa2", role: "assistant", content: "第二轮答复", createdAt: 1700007204000 },
+            { id: "pu3", role: "user", content: "第三轮内容", createdAt: 1700007205000 },
+            { id: "pa3", role: "assistant", content: "第三轮答复", createdAt: 1700007206000 },
+          ]);
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+
+            const p1 = yield* importer.previewSource({ sourceDir });
+            const r1 = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: p1.previewFingerprint,
+            });
+            assert.equal(r1.summary.imported, 3);
+            const driftThreadId = ThreadId.make(
+              r1.items.find((i) => i.sessionKey === "chat:c-drift")!.threadId!,
+            );
+
+            writeJsonl(join(sourceDir, "conversations", "c-drift.jsonl"), [
+              { id: "du1", role: "user", content: "第一轮", createdAt: 1700007001000 },
+              { id: "da1", role: "assistant", content: "回复一", createdAt: 1700007002000 },
+              { id: "du2", role: "user", content: "追加第二轮", createdAt: 1700007008000 },
+            ]);
+            const pUpdate = yield* importer.previewSource({ sourceDir });
+            assert.equal(
+              pUpdate.sessions.find((s) => s.sessionKey === "chat:c-drift")!.action,
+              "update",
+            );
+
+            const runNow = DateTime.makeUnsafe(1700008000000);
+            const runId = RunId.make("run-other-window-1");
+            const msgId = MessageId.make("msg-other-window-1");
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("ev-other-win-run"),
+                  type: "run.created",
+                  threadId: driftThreadId,
+                  providerInstanceId: ProviderInstanceId.make("xtworkPi"),
+                  occurredAt: runNow,
+                  payload: {
+                    id: runId,
+                    threadId: driftThreadId,
+                    ordinal: PositiveInt.make(1),
+                    providerInstanceId: ProviderInstanceId.make("xtworkPi"),
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("xtworkPi"),
+                      model: "default",
+                    },
+                    providerThreadId: null,
+                    userMessageId: msgId,
+                    rootNodeId: null,
+                    activeAttemptId: null,
+                    status: "completed",
+                    requestedAt: runNow,
+                    startedAt: runNow,
+                    completedAt: runNow,
+                    checkpointId: null,
+                    contextHandoffId: null,
+                  },
+                },
+              ],
+            });
+
+            const driftExit = yield* Effect.exit(
+              importer.executeImport({
+                sourceDir,
+                expectedPreviewFingerprint: pUpdate.previewFingerprint,
+              }),
+            );
+            assert.isTrue(Exit.isFailure(driftExit));
+            if (Exit.isFailure(driftExit)) {
+              assert.isTrue(
+                driftExit.cause.reasons.some(
+                  (r) =>
+                    r._tag === "Fail" && Schema.is(LegacyImportPreviewDriftedError)(r.error),
+                ),
+              );
+            }
+
+            const pAfterDrift = yield* importer.previewSource({ sourceDir });
+            assert.equal(
+              pAfterDrift.sessions.find((s) => s.sessionKey === "chat:c-drift")!.action,
+              "import_as_copy",
+            );
+
+            writeJson(join(sourceDir, "conversations.json"), {
+              version: 1,
+              conversations: [
+                {
+                  id: "c-title",
+                  title: "修改后的标题",
+                  contextDividers: ["tu1"],
+                  createdAt: 1700007100000,
+                  updatedAt: 1700007105000,
+                },
+                {
+                  id: "c-prefix",
+                  title: "两轮严格限制快照",
+                  contextLength: 1,
+                  createdAt: 1700007200000,
+                  updatedAt: 1700007204000,
+                },
+              ],
+            });
+            writeJsonl(join(sourceDir, "conversations", "c-prefix.jsonl"), [
+              { id: "pu1", role: "user", content: "第一轮私密", createdAt: 1700007201000 },
+              { id: "pa1", role: "assistant", content: "第一轮答复", createdAt: 1700007202000 },
+              { id: "pu2", role: "user", content: "第二轮内容", createdAt: 1700007203000 },
+              { id: "pa2", role: "assistant", content: "第二轮答复", createdAt: 1700007204000 },
+            ]);
+            rmSync(join(sourceDir, "conversations", "c-drift.jsonl"));
+
+            const pDedup = yield* importer.previewSource({ sourceDir });
+            assert.equal(
+              pDedup.sessions.find((s) => s.sessionKey === "chat:c-title")!.action,
+              "skip_existing",
+            );
+            assert.equal(
+              pDedup.sessions.find((s) => s.sessionKey === "chat:c-prefix")!.action,
+              "import_as_copy",
+            );
+
+            const rDedup = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: pDedup.previewFingerprint,
+            });
+            assert.equal(rDedup.summary.skippedExisting, 1);
+            assert.equal(rDedup.summary.importedAsCopy, 1);
+            const prefixCopyId = ThreadId.make(
+              rDedup.items.find((i) => i.sessionKey === "chat:c-prefix")!.threadId!,
+            );
+            const prefixCopyProj = yield* projectionStore.getThreadProjection(prefixCopyId);
+            const prefixCopyHandoff = yield* ContextHandoffService.readForkHistoryItems(
+              projectionStore,
+              {
+                thread: prefixCopyProj.thread,
+                runs: prefixCopyProj.runs,
+                attempts: prefixCopyProj.attempts,
+              },
+              { ordinal: 1 },
+            );
+            const handoffText = prefixCopyHandoff
+              .map((item) =>
+                item.type === "user_message" || item.type === "assistant_message" ? item.text : "",
+              )
+              .join("\n");
+            assert.notInclude(handoffText, "第一轮私密");
+            assert.include(handoffText, "第二轮内容");
+          }).pipe(Effect.provide(makeServerHarness(baseDir)));
         } finally {
           rmSync(tempRoot, { recursive: true, force: true });
         }

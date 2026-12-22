@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import {
   ChatAttachmentId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -351,7 +351,43 @@ function buildLedgerKey(
     : `${kind}:${sourceSessionId}:${originFingerprint}`;
 }
 
-function computeScopedPreviewFingerprint(input: {
+interface SessionPreviewTargetPlan {
+  readonly action: LegacySessionPreviewAction;
+  readonly existingThreadId: string | null;
+  readonly ledgerKey: string | null;
+  readonly ledgerContentHash: string | null;
+  readonly appendStartIndex: number;
+}
+
+const MAX_PREVIEW_PLAN_SNAPSHOTS = 64;
+
+function toSessionPreviewTargetPlan(
+  classified: SessionClassification,
+): SessionPreviewTargetPlan {
+  return {
+    action: classified.action,
+    existingThreadId: classified.existingThreadId ?? null,
+    ledgerKey: classified.ledgerRow?.ledger_key ?? null,
+    ledgerContentHash: classified.ledgerRow?.content_hash ?? null,
+    appendStartIndex: classified.appendStartIndex,
+  };
+}
+
+function sameSessionPreviewTargetPlan(
+  left: SessionPreviewTargetPlan | undefined,
+  right: SessionPreviewTargetPlan,
+): boolean {
+  if (!left) return false;
+  return (
+    left.action === right.action &&
+    left.existingThreadId === right.existingThreadId &&
+    left.ledgerKey === right.ledgerKey &&
+    left.ledgerContentHash === right.ledgerContentHash &&
+    left.appendStartIndex === right.appendStartIndex
+  );
+}
+
+function computeSourcePreviewFingerprint(input: {
   readonly sourceDir: string;
   readonly includeChat: boolean;
   readonly includeAgent: boolean;
@@ -376,6 +412,34 @@ function computeScopedPreviewFingerprint(input: {
       ]),
     }),
   ).slice(0, 32);
+}
+
+function computeTargetPreviewFingerprint(
+  planEntries: ReadonlyArray<readonly [string, SessionPreviewTargetPlan]>,
+): string {
+  const sorted = [...planEntries].sort((a, b) => a[0].localeCompare(b[0]));
+  return sha256Hex(
+    JSON.stringify(
+      sorted.map(([sessionKey, plan]) => [
+        sessionKey,
+        plan.action,
+        plan.existingThreadId,
+        plan.ledgerKey,
+        plan.ledgerContentHash,
+        plan.appendStartIndex,
+      ]),
+    ),
+  ).slice(0, 32);
+}
+
+function parseCombinedPreviewFingerprint(
+  raw: string,
+): { readonly sourceFp: string; readonly targetFp: string } | null {
+  const parts = raw.split(":");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return null;
+  }
+  return { sourceFp: parts[0], targetFp: parts[1] };
 }
 
 function parseEntryFingerprintsJson(raw: string | null | undefined): ReadonlyArray<LegacyEntryFingerprint> {
@@ -521,32 +585,39 @@ function sortSessionsParentsFirst(
   return ordered;
 }
 
-function readSingleVerifiedAttachmentBytes(att: LegacyResolvedAttachment):
+function sanitizeAttachmentDisplayName(rawName: string, fallback: string): string {
+  const base = basename(rawName.replaceAll("\\", "/"))
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, 120);
+  return base.length > 0 ? base : fallback;
+}
+
+function readSingleVerifiedAttachmentBytes(
+  att: LegacyResolvedAttachment,
+  safeName: string,
+):
   | { readonly ok: true; readonly bytes: Buffer; readonly sha256: string }
-  | { readonly ok: false; readonly drifted: boolean; readonly warning: string } {
-  const safeName = att.filename.trim().slice(0, 255) || "attachment";
+  | { readonly ok: false; readonly error: string } {
   if (att.kind === "inline_base64") {
     if (!att.base64Data) {
       return {
         ok: false,
-        drifted: false,
-        warning: `附件「${safeName}」数据缺失，已保留消息正文。`,
+        error: `附件「${safeName}」内联数据无效，已回滚该会话变更，请重新预览后重试。`,
       };
     }
     const bytes = Buffer.from(att.base64Data, "base64");
     if (bytes.byteLength <= 0 || bytes.byteLength > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
       return {
         ok: false,
-        drifted: false,
-        warning: `附件「${safeName}」大小无效，未复制，已保留消息正文。`,
+        error: `附件「${safeName}」大小无效，已回滚该会话变更，请重新预览后重试。`,
       };
     }
     const sha256 = sha256BufferHex(bytes);
     if (sha256 !== att.contentSha256) {
       return {
         ok: false,
-        drifted: true,
-        warning: `附件「${safeName}」内容校验不一致，请重新预览后重试。`,
+        error: `附件「${safeName}」内容校验不一致，已回滚该会话变更，请重新预览后重试。`,
       };
     }
     return { ok: true, bytes, sha256 };
@@ -555,8 +626,7 @@ function readSingleVerifiedAttachmentBytes(att: LegacyResolvedAttachment):
   if (!att.sourcePath) {
     return {
       ok: false,
-      drifted: false,
-      warning: `附件「${safeName}」路径无效，已保留消息正文。`,
+      error: `附件「${safeName}」来源信息无效，已回滚该会话变更，请重新预览后重试。`,
     };
   }
 
@@ -571,32 +641,34 @@ function readSingleVerifiedAttachmentBytes(att: LegacyResolvedAttachment):
     if (!stat.isFile()) {
       return {
         ok: false,
-        drifted: false,
-        warning: `附件「${safeName}」不是普通文件，已按安全策略跳过。`,
+        error: `附件「${safeName}」在写入前变为非常规文件，已回滚该会话变更，请重新预览后重试。`,
       };
     }
     if (stat.size <= 0 || stat.size > maxBytes) {
       return {
         ok: false,
-        drifted: true,
-        warning: `附件「${safeName}」大小已超出限制或变为空文件，请重新预览后重试。`,
+        error: `附件「${safeName}」在写入前大小发生变化或超出限制，已回滚该会话变更，请重新预览后重试。`,
       };
     }
     const bytes = readFileSync(fd);
+    if (bytes.byteLength <= 0 || bytes.byteLength > maxBytes) {
+      return {
+        ok: false,
+        error: `附件「${safeName}」在写入前大小发生变化或超出限制，已回滚该会话变更，请重新预览后重试。`,
+      };
+    }
     const sha256 = sha256BufferHex(bytes);
     if (sha256 !== att.contentSha256) {
       return {
         ok: false,
-        drifted: true,
-        warning: `附件「${safeName}」在写入前内容发生变化，请重新预览后重试。`,
+        error: `附件「${safeName}」在写入前内容发生变化，已回滚该会话变更，请重新预览后重试。`,
       };
     }
     return { ok: true, bytes, sha256 };
   } catch {
     return {
       ok: false,
-      drifted: false,
-      warning: `附件「${safeName}」在写入时无法读取，已保留消息正文。`,
+      error: `附件「${safeName}」在写入前无法读取，已回滚该会话变更，请检查源文件权限或完整性后重试。`,
     };
   } finally {
     if (fd !== undefined) {
@@ -617,12 +689,12 @@ function writeAttachmentBytesSafely(input: {
   readonly bytes: Buffer;
   readonly sha256: string;
   readonly createdPaths: string[];
-}): ChatAttachment | null {
-  const safeName = input.filename.trim().slice(0, 255) || "attachment";
+}): { readonly ok: true; readonly attachment: ChatAttachment } | { readonly ok: false } {
+  const safeName = sanitizeAttachmentDisplayName(input.filename, "attachment");
   for (let salt = 0; salt < 4; salt += 1) {
     const stableKey = salt === 0 ? input.baseStableKey : `${input.baseStableKey}:s${salt}:${input.sha256}`;
     const baseId = createDeterministicAttachmentId(input.threadId, stableKey);
-    if (!baseId) return null;
+    if (!baseId) return { ok: false };
 
     const attachmentIdStr = input.isImage
       ? baseId
@@ -635,59 +707,22 @@ function writeAttachmentBytesSafely(input: {
       attachmentsDir: input.attachmentsDir,
       relativePath,
     });
-    if (!destPath) return null;
+    if (!destPath) return { ok: false };
 
-    if (existsSync(destPath)) {
+    let destExists = false;
+    try {
+      destExists = existsSync(destPath);
+    } catch {
+      return { ok: false };
+    }
+
+    if (destExists) {
       try {
         const existingBytes = readFileSync(destPath);
         if (sha256BufferHex(existingBytes) === input.sha256) {
-          return input.isImage
-            ? {
-                type: "image",
-                id: ChatAttachmentId.make(attachmentIdStr),
-                name: safeName,
-                mimeType: input.mimeType,
-                sizeBytes: input.bytes.byteLength,
-              }
-            : {
-                type: "file",
-                id: ChatAttachmentId.make(attachmentIdStr),
-                name: safeName,
-                mimeType: input.mimeType,
-                sizeBytes: input.bytes.byteLength,
-              };
-        }
-        continue;
-      } catch {
-        continue;
-      }
-    }
-
-    mkdirSync(dirname(destPath), { recursive: true });
-    try {
-      writeFileSync(destPath, input.bytes, { flag: "wx" });
-      input.createdPaths.push(destPath);
-      return input.isImage
-        ? {
-            type: "image",
-            id: ChatAttachmentId.make(attachmentIdStr),
-            name: safeName,
-            mimeType: input.mimeType,
-            sizeBytes: input.bytes.byteLength,
-          }
-        : {
-            type: "file",
-            id: ChatAttachmentId.make(attachmentIdStr),
-            name: safeName,
-            mimeType: input.mimeType,
-            sizeBytes: input.bytes.byteLength,
-          };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
-        try {
-          const raceBytes = readFileSync(destPath);
-          if (sha256BufferHex(raceBytes) === input.sha256) {
-            return input.isImage
+          return {
+            ok: true,
+            attachment: input.isImage
               ? {
                   type: "image",
                   id: ChatAttachmentId.make(attachmentIdStr),
@@ -701,17 +736,81 @@ function writeAttachmentBytesSafely(input: {
                   name: safeName,
                   mimeType: input.mimeType,
                   sizeBytes: input.bytes.byteLength,
-                };
+                },
+          };
+        }
+        continue;
+      } catch {
+        continue;
+      }
+    }
+
+    try {
+      mkdirSync(dirname(destPath), { recursive: true });
+    } catch {
+      return { ok: false };
+    }
+
+    try {
+      writeFileSync(destPath, input.bytes, { flag: "wx" });
+      input.createdPaths.push(destPath);
+      return {
+        ok: true,
+        attachment: input.isImage
+          ? {
+              type: "image",
+              id: ChatAttachmentId.make(attachmentIdStr),
+              name: safeName,
+              mimeType: input.mimeType,
+              sizeBytes: input.bytes.byteLength,
+            }
+          : {
+              type: "file",
+              id: ChatAttachmentId.make(attachmentIdStr),
+              name: safeName,
+              mimeType: input.mimeType,
+              sizeBytes: input.bytes.byteLength,
+            },
+      };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
+        try {
+          const raceBytes = readFileSync(destPath);
+          if (sha256BufferHex(raceBytes) === input.sha256) {
+            return {
+              ok: true,
+              attachment: input.isImage
+                ? {
+                    type: "image",
+                    id: ChatAttachmentId.make(attachmentIdStr),
+                    name: safeName,
+                    mimeType: input.mimeType,
+                    sizeBytes: input.bytes.byteLength,
+                  }
+                : {
+                    type: "file",
+                    id: ChatAttachmentId.make(attachmentIdStr),
+                    name: safeName,
+                    mimeType: input.mimeType,
+                    sizeBytes: input.bytes.byteLength,
+                  },
+            };
           }
           continue;
         } catch {
           continue;
         }
       }
-      return null;
+      if (code === "ENOSPC" || code === "EIO" || code === "EFBIG") {
+        try {
+          unlinkSync(destPath);
+        } catch {}
+      }
+      return { ok: false };
     }
   }
-  return null;
+  return { ok: false };
 }
 
 function persistLegacyAttachments(input: {
@@ -720,32 +819,28 @@ function persistLegacyAttachments(input: {
   readonly entryKey: string;
   readonly attachments: ReadonlyArray<LegacyResolvedAttachment>;
   readonly createdPaths: string[];
-}): {
-  readonly stored: ReadonlyArray<ChatAttachment>;
-  readonly warnings: ReadonlyArray<string>;
-  readonly driftedError?: string | undefined;
-} {
+}):
+  | { readonly ok: true; readonly stored: ReadonlyArray<ChatAttachment> }
+  | { readonly ok: false; readonly error: string } {
   if (input.attachments.length === 0) {
-    return { stored: [], warnings: [] };
+    return { ok: true, stored: [] };
   }
-  mkdirSync(input.attachmentsDir, { recursive: true });
+  try {
+    mkdirSync(input.attachmentsDir, { recursive: true });
+  } catch {
+    return {
+      ok: false,
+      error: "无法准备附件存储目录，已回滚该会话变更，请检查存储目录权限或磁盘空间后重试。",
+    };
+  }
   const stored: ChatAttachment[] = [];
-  const warnings: string[] = [];
 
   for (let index = 0; index < input.attachments.length; index += 1) {
     const att = input.attachments[index]!;
-    const safeName = att.filename.trim().slice(0, 255) || `attachment-${index + 1}`;
-    const readResult = readSingleVerifiedAttachmentBytes(att);
+    const safeName = sanitizeAttachmentDisplayName(att.filename, `attachment-${index + 1}`);
+    const readResult = readSingleVerifiedAttachmentBytes(att, safeName);
     if (!readResult.ok) {
-      if (readResult.drifted) {
-        return {
-          stored,
-          warnings,
-          driftedError: readResult.warning,
-        };
-      }
-      warnings.push(readResult.warning);
-      continue;
+      return { ok: false, error: readResult.error };
     }
     const baseStableKey = `${input.entryKey}:${index}:${att.stableHint}:${readResult.sha256.slice(0, 24)}`;
     const written = writeAttachmentBytesSafely({
@@ -759,14 +854,16 @@ function persistLegacyAttachments(input: {
       sha256: readResult.sha256,
       createdPaths: input.createdPaths,
     });
-    if (!written) {
-      warnings.push(`附件「${safeName}」写入失败，已保留消息正文。`);
-      continue;
+    if (!written.ok) {
+      return {
+        ok: false,
+        error: `附件「${safeName}」写入失败，已回滚该会话变更，请检查存储目录权限或磁盘空间后重试。`,
+      };
     }
-    stored.push(written);
+    stored.push(written.attachment);
   }
 
-  return { stored, warnings };
+  return { ok: true, stored };
 }
 
 function deriveDeterministicTurnItemId(threadId: ThreadId, entryKey: string): TurnItemId {
@@ -1017,6 +1114,22 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   let schemaEnsured = false;
   let importInFlight = false;
+  const previewPlanSnapshots = new Map<string, ReadonlyMap<string, SessionPreviewTargetPlan>>();
+
+  const rememberPreviewPlan = (
+    fingerprint: string,
+    planMap: ReadonlyMap<string, SessionPreviewTargetPlan>,
+  ) => {
+    if (previewPlanSnapshots.has(fingerprint)) {
+      previewPlanSnapshots.delete(fingerprint);
+    }
+    previewPlanSnapshots.set(fingerprint, planMap);
+    while (previewPlanSnapshots.size > MAX_PREVIEW_PLAN_SNAPSHOTS) {
+      const oldestKey = previewPlanSnapshots.keys().next().value;
+      if (oldestKey === undefined) break;
+      previewPlanSnapshots.delete(oldestKey);
+    }
+  };
 
   const ensureLedgerSchema = Effect.gen(function* () {
     if (schemaEnsured) return;
@@ -1117,6 +1230,64 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const resolveTurnItemOrdinal = (
+    threadId: ThreadId,
+    entryKey: string,
+  ): Effect.Effect<number | null, LegacyImportExecutionError> => {
+    const targetItemId = deriveDeterministicTurnItemId(threadId, entryKey);
+    return sql<{ readonly ordinal: number }>`
+      SELECT ordinal
+      FROM orchestration_v2_turn_item_positions
+      WHERE thread_id = ${threadId}
+        AND turn_item_id = ${targetItemId}
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) => {
+        const ord = rows[0]?.ordinal;
+        return typeof ord === "number" && Number.isFinite(ord) ? ord : null;
+      }),
+      Effect.mapError(
+        () => new LegacyImportExecutionError({ message: "读取已有对话边界序号失败，请稍后重试。" }),
+      ),
+    );
+  };
+
+  const isContinuationBoundaryCompatible = Effect.fn(
+    "XtworkLegacyImport.isContinuationBoundaryCompatible",
+  )(function* (
+    existingId: ThreadId,
+    row: LedgerRow,
+    conv: ParsedLegacyConversation,
+    isShortPrefix: boolean,
+  ): Effect.fn.Return<boolean, LegacyImportExecutionError> {
+    const existingBound =
+      row.min_continuation_ordinal === null
+        ? 0
+        : row.min_continuation_ordinal < 0
+          ? Number.POSITIVE_INFINITY
+          : row.min_continuation_ordinal;
+
+    let incomingBound: number | null;
+    if (conv.continuationRule.mode === "all") {
+      incomingBound = 0;
+    } else if (conv.continuationRule.mode === "none") {
+      incomingBound = Number.POSITIVE_INFINITY;
+    } else {
+      incomingBound = yield* resolveTurnItemOrdinal(
+        existingId,
+        conv.continuationRule.firstIncludedEntryKey,
+      );
+    }
+
+    if (incomingBound === null) {
+      return false;
+    }
+    if (isShortPrefix) {
+      return existingBound >= incomingBound;
+    }
+    return existingBound === incomingBound;
+  });
+
   const classifyConversation = Effect.fn("XtworkLegacyImport.classifyConversation")(function* (
     conv: ParsedLegacyConversation,
     allowMissingTable: boolean,
@@ -1144,20 +1315,40 @@ const make = Effect.gen(function* () {
 
     for (const row of rows) {
       const seenHashes = parseSeenHashesJson(row.seen_hashes_json);
-      if (row.content_hash !== conv.contentHash && !seenHashes.includes(conv.contentHash)) {
+      const isExactCurrent = row.content_hash === conv.contentHash;
+      if (!isExactCurrent && !seenHashes.includes(conv.contentHash)) {
         continue;
       }
       const existingId = ThreadId.make(row.thread_id);
       const state = yield* inspectExistingThreadState(existingId);
       if (state.exists && !state.deleted) {
         if (row.status === "completed" || row.status === "partial") {
-          return {
-            action: "skip_existing" as const,
-            existingThreadId: existingId,
-            ledgerRow: row,
-            appendStartIndex: 0,
-            reimportIndex: 0,
-          };
+          if (isExactCurrent) {
+            return {
+              action: "skip_existing" as const,
+              existingThreadId: existingId,
+              ledgerRow: row,
+              appendStartIndex: 0,
+              reimportIndex: 0,
+            };
+          }
+          const prevFingerprints = parseEntryFingerprintsJson(row.entry_keys_json);
+          const isShortPrefix = conv.entryFingerprints.length < prevFingerprints.length;
+          const compatible = yield* isContinuationBoundaryCompatible(
+            existingId,
+            row,
+            conv,
+            isShortPrefix,
+          );
+          if (compatible) {
+            return {
+              action: "skip_existing" as const,
+              existingThreadId: existingId,
+              ledgerRow: row,
+              appendStartIndex: 0,
+              reimportIndex: 0,
+            };
+          }
         }
       }
     }
@@ -1180,11 +1371,13 @@ const make = Effect.gen(function* () {
         if (row.status === "completed" || row.status === "partial") {
           const prevFingerprints = parseEntryFingerprintsJson(row.entry_keys_json);
           if (isStrictPrefixOrEqual(conv.entryFingerprints, prevFingerprints)) {
-            const continuationCompatible =
-              conv.entryFingerprints.length < prevFingerprints.length ||
-              (conv.continuationRule.mode === "all" && row.min_continuation_ordinal === null) ||
-              (conv.continuationRule.mode === "none" &&
-                row.min_continuation_ordinal === LEGACY_CONTINUATION_NONE);
+            const isShortPrefix = conv.entryFingerprints.length < prevFingerprints.length;
+            const continuationCompatible = yield* isContinuationBoundaryCompatible(
+              existingId,
+              row,
+              conv,
+              isShortPrefix,
+            );
             if (continuationCompatible) {
               return {
                 action: "skip_existing" as const,
@@ -1369,9 +1562,9 @@ const make = Effect.gen(function* () {
           includeChat,
           includeAgent,
         }),
-      catch: (cause) =>
+      catch: () =>
         new LegacyImportValidationError({
-          message: cause instanceof Error ? cause.message : "扫描旧版目录失败。",
+          message: "扫描旧版目录失败，请检查目录权限或文件完整性后重试。",
         }),
     });
 
@@ -1379,7 +1572,7 @@ const make = Effect.gen(function* () {
       ? inspected.conversations
       : inspected.conversations.filter((conv) => !conv.metadata.archived);
 
-    const previewFingerprint = computeScopedPreviewFingerprint({
+    const sourceFp = computeSourcePreviewFingerprint({
       sourceDir: inspected.sourceDir,
       includeChat,
       includeAgent,
@@ -1401,9 +1594,11 @@ const make = Effect.gen(function* () {
     let oversized = 0;
 
     const sessions: LegacySessionPreviewItem[] = [];
+    const planEntries: Array<readonly [string, SessionPreviewTargetPlan]> = [];
 
     for (const conv of filteredConversations) {
       const classified = yield* classifyConversation(conv, true);
+      planEntries.push([conv.sessionKey, toSessionPreviewTargetPlan(classified)]);
       if (conv.kind === "chat") {
         chatCounts = bumpKindCounts(chatCounts, conv, classified.action);
       } else {
@@ -1456,6 +1651,10 @@ const make = Effect.gen(function* () {
         error: conv.unreadableReason,
       });
     }
+
+    const targetFp = computeTargetPreviewFingerprint(planEntries);
+    const previewFingerprint = `${sourceFp}:${targetFp}`;
+    rememberPreviewPlan(previewFingerprint, new Map(planEntries));
 
     return {
       sourceDir: inspected.sourceDir,
@@ -1522,6 +1721,13 @@ const make = Effect.gen(function* () {
       const includeAgent = input.includeAgent !== false;
       const includeArchived = input.includeArchived !== false;
 
+      const parsedExpectedFp = parseCombinedPreviewFingerprint(expectedFingerprint);
+      if (!parsedExpectedFp) {
+        return yield* new LegacyImportPreviewDriftedError({
+          message: "预览校验指纹无效或已过期，请重新预览确认后再导入。",
+        });
+      }
+
       const inspected = yield* Effect.tryPromise({
         try: () =>
           inspectLegacyConversationSource({
@@ -1530,9 +1736,9 @@ const make = Effect.gen(function* () {
             includeChat,
             includeAgent,
           }),
-        catch: (cause) =>
+        catch: () =>
           new LegacyImportValidationError({
-            message: cause instanceof Error ? cause.message : "读取旧版目录失败。",
+            message: "读取旧版目录失败，请检查目录权限或文件完整性后重试。",
           }),
       });
 
@@ -1540,7 +1746,7 @@ const make = Effect.gen(function* () {
         ? inspected.conversations
         : inspected.conversations.filter((conv) => !conv.metadata.archived);
 
-      const livePreviewFingerprint = computeScopedPreviewFingerprint({
+      const liveSourceFp = computeSourcePreviewFingerprint({
         sourceDir: inspected.sourceDir,
         includeChat,
         includeAgent,
@@ -1549,7 +1755,7 @@ const make = Effect.gen(function* () {
         scopedConversations: scopedByOptions,
       });
 
-      if (livePreviewFingerprint !== expectedFingerprint) {
+      if (liveSourceFp !== parsedExpectedFp.sourceFp) {
         return yield* new LegacyImportPreviewDriftedError({
           message: "旧版目录内容或所选范围在预览后发生变化，已取消写入。请重新预览确认后再导入。",
         });
@@ -1569,13 +1775,43 @@ const make = Effect.gen(function* () {
         targetConversations = scopedByOptions.filter((conv) => retrySet.has(conv.sessionKey));
       }
 
+      const savedPreviewPlan = previewPlanSnapshots.get(expectedFingerprint);
+      const expectedTargetPlanByKey = new Map<string, SessionPreviewTargetPlan>();
+
+      if (input.retrySessionKeys !== undefined && savedPreviewPlan !== undefined) {
+        for (const conv of targetConversations) {
+          const liveClassified = yield* classifyConversation(conv, true);
+          const livePlan = toSessionPreviewTargetPlan(liveClassified);
+          const expectedPlan = savedPreviewPlan.get(conv.sessionKey);
+          if (!sameSessionPreviewTargetPlan(expectedPlan, livePlan)) {
+            return yield* new LegacyImportPreviewDriftedError({
+              message: "待重试对话的目标状态在预览后发生变化，已取消写入。请重新预览确认后再导入。",
+            });
+          }
+          expectedTargetPlanByKey.set(conv.sessionKey, livePlan);
+        }
+      } else {
+        const livePlanEntries: Array<readonly [string, SessionPreviewTargetPlan]> = [];
+        for (const conv of scopedByOptions) {
+          const liveClassified = yield* classifyConversation(conv, true);
+          const livePlan = toSessionPreviewTargetPlan(liveClassified);
+          livePlanEntries.push([conv.sessionKey, livePlan]);
+          expectedTargetPlanByKey.set(conv.sessionKey, livePlan);
+        }
+        const liveTargetFp = computeTargetPreviewFingerprint(livePlanEntries);
+        if (liveTargetFp !== parsedExpectedFp.targetFp) {
+          return yield* new LegacyImportPreviewDriftedError({
+            message: "目标对话状态在预览后发生变化，已取消写入。请重新预览确认后再导入。",
+          });
+        }
+      }
+
       const ensuredProject = yield* managedFolders.ensureScratchProject.pipe(
         Effect.mapError(
-          (cause) =>
+          () =>
             new LegacyImportTargetUnavailableError({
               message:
-                cause.message ||
-                "无法准备「无项目工作区」，请先在通用设置中选择有效的无项目目录。",
+                "无法准备「无项目工作区」，请先在通用设置中选择有效的无项目目录并检查访问权限。",
             }),
         ),
       );
@@ -1616,6 +1852,12 @@ const make = Effect.gen(function* () {
 
         const sessionOutcome = yield* Effect.gen(function* () {
           const classified = yield* classifyConversation(conv, false);
+          const expectedPlan = expectedTargetPlanByKey.get(conv.sessionKey);
+          if (!sameSessionPreviewTargetPlan(expectedPlan, toSessionPreviewTargetPlan(classified))) {
+            return yield* new LegacyImportExecutionError({
+              message: "目标对话状态在写入前发生变化，已取消该会话写入，请刷新预览后重试。",
+            });
+          }
           if (classified.action === "error") {
             return {
               sessionKey: conv.sessionKey,
@@ -1858,14 +2100,11 @@ const make = Effect.gen(function* () {
                 attachments: entry.attachments,
                 createdPaths: createdAttachmentPaths,
               });
-              if (persisted.driftedError) {
-                return yield* new LegacyImportExecutionError({ message: persisted.driftedError });
+              if (!persisted.ok) {
+                return yield* new LegacyImportExecutionError({ message: persisted.error });
               }
               storedAttachments = persisted.stored;
               sessionAttachmentsImported += persisted.stored.length;
-              if (persisted.warnings.length > 0) {
-                sessionWarnings.push(...persisted.warnings);
-              }
             }
             const built = buildEventsForEntry({
               threadId: targetThreadId,
@@ -1889,6 +2128,62 @@ const make = Effect.gen(function* () {
 
           yield* eventSink.withProviderBatch(
             Effect.gen(function* () {
+              if (isUpdate) {
+                const threadRows = yield* sql<{ readonly deleted_at: string | null }>`
+                  SELECT deleted_at
+                  FROM orchestration_v2_projection_threads
+                  WHERE thread_id = ${targetThreadId}
+                  LIMIT 1
+                `;
+                if (threadRows.length === 0 || threadRows[0]?.deleted_at !== null) {
+                  return yield* new LegacyImportExecutionError({
+                    message: "目标对话在写入期间已被删除或变更，已取消原地追加并回滚，请刷新预览后重试。",
+                  });
+                }
+                const runRows = yield* sql<{ readonly count: number }>`
+                  SELECT COUNT(*) AS count
+                  FROM orchestration_v2_projection_runs
+                  WHERE thread_id = ${targetThreadId}
+                `;
+                if ((runRows[0]?.count ?? 0) > 0) {
+                  return yield* new LegacyImportExecutionError({
+                    message: "目标对话在写入期间已有新续聊，已取消原地追加并回滚，请刷新预览后重新导入。",
+                  });
+                }
+                const currentLedgerRows = yield* sql<{ readonly content_hash: string }>`
+                  SELECT content_hash
+                  FROM xtwork_legacy_import_threads
+                  WHERE ledger_key = ${ledgerKey}
+                  LIMIT 1
+                `;
+                if (
+                  currentLedgerRows.length === 0 ||
+                  currentLedgerRows[0]?.content_hash !== classified.ledgerRow?.content_hash
+                ) {
+                  return yield* new LegacyImportExecutionError({
+                    message: "目标对话导入记录在写入期间发生变化，已取消原地追加并回滚，请刷新预览后重试。",
+                  });
+                }
+              } else {
+                const existingThreadRows = yield* sql<{ readonly thread_id: string }>`
+                  SELECT thread_id
+                  FROM orchestration_v2_projection_threads
+                  WHERE thread_id = ${targetThreadId}
+                  LIMIT 1
+                `;
+                const existingLedgerRows = yield* sql<{ readonly ledger_key: string }>`
+                  SELECT ledger_key
+                  FROM xtwork_legacy_import_threads
+                  WHERE ledger_key = ${ledgerKey}
+                  LIMIT 1
+                `;
+                if (existingThreadRows.length > 0 || existingLedgerRows.length > 0) {
+                  return yield* new LegacyImportExecutionError({
+                    message: "目标对话已存在并发写入，已取消本次写入并回滚，请刷新预览后重试。",
+                  });
+                }
+              }
+
               const ordinalByTurnItemId = new Map<string, number>();
               for (const batch of buildChunks(allEvents, WRITE_BATCH_SIZE)) {
                 const committed = yield* eventSink.write({ events: batch });
@@ -2010,6 +2305,13 @@ const make = Effect.gen(function* () {
             warnings: sessionWarnings,
           };
         }).pipe(
+          Effect.catchDefect(() =>
+            Effect.fail(
+              new LegacyImportExecutionError({
+                message: "写入该对话时发生异常，已回滚该会话变更，可点击重试单独补导。",
+              }),
+            ),
+          ),
           Effect.catch((error) => {
             for (const pathToClean of createdAttachmentPaths) {
               try {

@@ -344,7 +344,7 @@ export function computeLegacyChatContinuationMessageIndex(
   }
 
   let effectiveContextLength: number | "infinite" | undefined;
-  if (rawContextLength !== undefined && rawContextLength !== null) {
+  if (rawContextLength !== undefined) {
     if (rawContextLength === "infinite") {
       effectiveContextLength = "infinite";
     } else if (
@@ -361,7 +361,7 @@ export function computeLegacyChatContinuationMessageIndex(
   let afterDividerStart = 0;
   let restricted = false;
 
-  if (rawContextDividers !== undefined && rawContextDividers !== null) {
+  if (rawContextDividers !== undefined) {
     if (!Array.isArray(rawContextDividers)) {
       return { mode: "none", reason: "corrupted_dividers" };
     }
@@ -726,7 +726,6 @@ async function parseChatConversation(input: {
     : [];
   const hasCorruptedDividersField =
     rawContextDividers !== undefined &&
-    rawContextDividers !== null &&
     (!Array.isArray(rawContextDividers) ||
       rawContextDividers.some((item) => typeof item !== "string" || item.trim().length === 0));
   const rawContextLength = input.indexMeta?.contextLength;
@@ -1473,37 +1472,65 @@ function extractInlineImageFromBlock(
   };
 }
 
+function isPlausibleAttachmentPath(rawPath: string, label: string): boolean {
+  const pathText = rawPath.trim();
+  if (pathText.length === 0 || pathText.includes("\0")) return false;
+  if (/^(?:https?|data|javascript|mailto):/i.test(pathText)) return false;
+  if (pathText.startsWith("/") && !pathText.startsWith("//") && pathText.length > 1) return true;
+  if (/^[a-zA-Z]:[\\/].+/.test(pathText)) return true;
+  if (/^\\\\[^\\\s]+\\.+/.test(pathText)) return true;
+  if (/^~[\\/].+/.test(pathText)) return true;
+  if (/^(?:\.\.?|attachments|agent-workspaces)[\\/].+/.test(pathText)) return true;
+  const normalizedLabel = label.replaceAll("\\", "/").trim();
+  if (normalizedLabel.startsWith("attachments/") && /[\\/]/.test(pathText)) return true;
+  return false;
+}
+
 function extractAttachedFileRefsFromUserText(text: string): {
   readonly cleanedText: string;
   readonly refs: ReadonlyArray<{ readonly label: string; readonly rawPath: string }>;
 } {
-  const refs: Array<{ readonly label: string; readonly rawPath: string }> = [];
-  const collectRefs = (body: string) => {
-    for (const line of body.split(/\r?\n/)) {
-      const match = /^\s*-\s+(.+?):\s+(.+?)\s*$/.exec(line);
-      if (match?.[1] && match[2]) {
-        refs.push({ label: match[1].trim(), rawPath: match[2].trim() });
-      }
-    }
-  };
-  let cleaned = text
+  const withoutMarker = text
     .replace(new RegExp(`${SCHEDULED_RUN_MARKER}(?:\\r?\\n){1,2}`, "g"), "")
     .replaceAll(SCHEDULED_RUN_MARKER, "");
-  cleaned = cleaned.replace(
-    /(?:(?:\r?\n){1,2})?<attached_files>\s*([\s\S]*?)<\/attached_files>(?:[ \t]*(?:\r?\n){1,2})?/g,
-    (full, body: string, offset: number, source: string) => {
-      collectRefs(body);
-      const beforeEndsWithNewline = offset > 0 && source.charCodeAt(offset - 1) === 10;
-      const afterStart = offset + full.length;
-      const hasBefore = offset > 0;
-      const hasAfter = afterStart < source.length;
-      if (hasBefore && hasAfter && !beforeEndsWithNewline) {
-        return "\n";
-      }
-      return "";
-    },
-  );
-  return { cleanedText: cleaned, refs };
+
+  const openMatch = /^<attached_files>[ \t]*\r?\n/.exec(withoutMarker);
+  if (!openMatch) {
+    return { cleanedText: withoutMarker, refs: [] };
+  }
+
+  const afterOpen = withoutMarker.slice(openMatch[0].length);
+  const closeMatch = /^<\/attached_files>[ \t]*(?:\r?\n|$)/m.exec(afterOpen);
+  if (!closeMatch) {
+    return { cleanedText: withoutMarker, refs: [] };
+  }
+
+  const body = afterOpen.slice(0, closeMatch.index);
+  const refs: Array<{ readonly label: string; readonly rawPath: string }> = [];
+  for (const rawLine of body.split(/\r?\n/)) {
+    if (rawLine.trim().length === 0) continue;
+    const match = /^-\s+(.+?):\s+(.+?)\s*$/.exec(rawLine);
+    if (!match?.[1] || !match[2]) {
+      return { cleanedText: withoutMarker, refs: [] };
+    }
+    const label = match[1].trim();
+    const rawPath = match[2].trim();
+    if (!isPlausibleAttachmentPath(rawPath, label)) {
+      return { cleanedText: withoutMarker, refs: [] };
+    }
+    refs.push({ label, rawPath });
+  }
+
+  if (refs.length === 0) {
+    return { cleanedText: withoutMarker, refs: [] };
+  }
+
+  let rest = afterOpen.slice(closeMatch.index + closeMatch[0].length);
+  const trailingBlankLine = /^\r?\n/.exec(rest);
+  if (trailingBlankLine) {
+    rest = rest.slice(trailingBlankLine[0].length);
+  }
+  return { cleanedText: rest, refs };
 }
 
 function formatToolResultOutput(content: unknown): unknown {
