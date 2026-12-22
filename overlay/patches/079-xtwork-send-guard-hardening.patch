@@ -421,7 +421,7 @@ index bfad0a03..af1913dc 100644
                                  isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                  bannerItems={
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 83399854..6522dcae 100644
+index 83399854..611b97d1 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -1003,12 +1003,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
@@ -542,7 +542,28 @@ index 83399854..6522dcae 100644
      setBadge({
        target: composerDraftTargetKey,
        empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
-@@ -3782,6 +3831,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2858,12 +2907,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                 }),
+           },
+         ];
++  const showLegacyContinuationBar = Boolean(
++    legacyFirstContinuationActive && activeThreadId && legacyPolicy,
++  );
++  const visibleBannerItems = showLegacyContinuationBar
++    ? bannerItems.filter((item) => item.id !== "fresh-session")
++    : bannerItems;
+   const shelfItems = hasBlockingComposerTopDrawer
+-    ? bannerItems.filter(
++    ? visibleBannerItems.filter(
+         (item) =>
+           item.group === "environment" && (item.variant === "error" || item.variant === "warning"),
+       )
+-    : bannerItems;
++    : visibleBannerItems;
+
+   const insertComposerText = (
+     text: string,
+@@ -3782,12 +3837,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
              });
              if (routeKind === "server") void applyThreadModelPick(composerDraftTarget);
            }}
@@ -550,7 +571,24 @@ index 83399854..6522dcae 100644
            onClose={() => setBadge(null)}
          />
        ) : null}
-@@ -3807,6 +3857,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       <LeaderReplyQuoteBar environmentId={environmentId} activeThreadId={activeThreadId} />
+       <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} environmentId={environmentId} />
+-      {legacyFirstContinuationActive && activeThreadId && legacyPolicy ? (
++      {showLegacyContinuationBar && activeThreadId && legacyPolicy ? (
+         <XtworkLegacyContinuationBar
+           key={activeThreadId}
+           policy={legacyPolicy}
+@@ -3795,6 +3851,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           freshSessionAvailable={props.freshSessionAvailable === true}
+           freshSessionArmed={freshSessionArmed}
+           badgeOpen={badge !== null}
++          hideReadinessActions={Boolean(
++            activeBlockedAttemptNotice && !activePendingProgress && multipleModelSelections === null,
++          )}
+           canOpenBadge={badgeAvailable}
+           syncingCompany={modelChannelsStore.syncingCompany}
+           onStartFreshTopic={() => props.onFreshSession?.()}
+@@ -3807,13 +3866,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            }
            onOpenModelPicker={showModelPicker ? openModelPickerStable : undefined}
            onRefreshProvider={props.onRefreshProviderStatus}
@@ -558,6 +596,14 @@ index 83399854..6522dcae 100644
          />
        ) : null}
        {!activePendingProgress && multipleModelSelections === null ? (
+         <XtworkComposerReadinessBar
+           readiness={modelReadiness}
+           blockedAttemptNotice={activeBlockedAttemptNotice}
+-          hideCompactBar={Boolean(legacyFirstContinuationActive && activeThreadId && legacyPolicy)}
++          hideCompactBar={showLegacyContinuationBar}
+           badgeOpen={badge !== null}
+           canOpenBadge={badgeAvailable}
+           syncingCompany={modelChannelsStore.syncingCompany}
 diff --git a/apps/web/src/components/chat/QueuedRunsControl.tsx b/apps/web/src/components/chat/QueuedRunsControl.tsx
 index d367ded7..51a07013 100644
 --- a/apps/web/src/components/chat/QueuedRunsControl.tsx

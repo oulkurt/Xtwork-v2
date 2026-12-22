@@ -52,6 +52,22 @@ export function readModelChannelsStoreSnapshot(): ModelChannelsStoreSnapshot {
   return snapshot;
 }
 
+export function applyModelChannelsState(nextState: ModelChannelsStateView): void {
+  activeController?.abort();
+  activeController = null;
+  fetchSeq += 1;
+  setSnapshot({
+    ...snapshot,
+    state: nextState,
+    loaded: true,
+    loading: false,
+    loadError: null,
+    syncingCompany: false,
+    lastSyncError: nextState.companyAuth.error?.trim() || null,
+    version: snapshot.version + 1,
+  });
+}
+
 export async function refreshModelChannelsState(): Promise<ModelChannelsStateView | null> {
   if (!isDesktopBridgeAvailable()) return null;
   activeController?.abort();

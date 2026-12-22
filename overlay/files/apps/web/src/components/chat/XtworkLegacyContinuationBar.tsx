@@ -154,6 +154,7 @@ export interface XtworkLegacyContinuationBarProps {
   readonly freshSessionAvailable: boolean;
   readonly freshSessionArmed: boolean;
   readonly badgeOpen: boolean;
+  readonly hideReadinessActions?: boolean | undefined;
   readonly canOpenBadge: boolean;
   readonly syncingCompany: boolean;
   readonly onStartFreshTopic: () => void;
@@ -171,6 +172,7 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
   freshSessionAvailable,
   freshSessionArmed,
   badgeOpen,
+  hideReadinessActions = false,
   canOpenBadge,
   syncingCompany,
   onStartFreshTopic,
@@ -205,11 +207,11 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
   if (freshSessionArmed) {
     const freshText = readiness.ready
       ? isEn
-        ? `Fresh topic armed: your next message to "${channelLabel}" will not include the imported history above.`
-        : `已开启「新话题」：下一条发给「${channelLabel}」的消息不会带上上方旧版记录。`
+        ? `Fresh topic armed: your next message to "${channelLabel}" won't include the imported history above.`
+        : `已开启新话题：接下来发给「${channelLabel}」的消息不会带上上方旧版记录。`
       : isEn
-        ? `Fresh topic armed (${readiness.shortReason ?? "no model ready"}): imported history above will not be sent once ready.`
-        : `已开启「新话题」（${readiness.shortReason ?? "尚未就绪可用模型"}）：就绪后发送也不会带上上方旧版记录。`;
+        ? "Fresh topic armed: once a model is ready, sending won't include the imported history above."
+        : "已开启新话题：模型就绪后发送，不会带上上方旧版记录。";
 
     return (
       <div
@@ -228,7 +230,7 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          {!readiness.ready ? readinessActions : null}
+          {!readiness.ready && !hideReadinessActions ? readinessActions : null}
           <Button
             type="button"
             size="xs"
@@ -337,7 +339,7 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {readinessActions}
+            {!hideReadinessActions ? readinessActions : null}
             {scope === "unavailable" && onRetryPolicy ? (
               <Button
                 type="button"

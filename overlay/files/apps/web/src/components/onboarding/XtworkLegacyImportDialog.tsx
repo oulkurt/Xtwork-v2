@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { useNavigatorLang } from "../leader/leaderTypes";
 import { XtworkLegacyImportSection } from "../settings/XtworkLegacyImportSection";
 import { Button } from "../ui/button";
@@ -27,12 +28,18 @@ export function XtworkLegacyImportDialog({
 }: XtworkLegacyImportDialogProps) {
   const lang = useNavigatorLang();
   const isEn = lang === "en";
+  const navigatingOutRef = useRef(false);
+
+  useEffect(() => {
+    if (open) navigatingOutRef.current = false;
+  }, [open]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup
         data-testid="xtwork-legacy-import-dialog"
         className="flex max-h-[calc(100dvh-1rem)] max-w-2xl flex-col overflow-hidden"
+        finalFocus={() => !navigatingOutRef.current}
       >
         <DialogHeader className="shrink-0 pr-8">
           <DialogTitle>
@@ -51,10 +58,12 @@ export function XtworkLegacyImportDialog({
             title={isEn ? "Source folder" : "选择来源"}
             showCalendarAndVaultActions={false}
             onOpenThread={(threadId) => {
+              navigatingOutRef.current = true;
               onOpenChange(false);
               onOpenThread?.(threadId);
             }}
             onOpenArchived={() => {
+              navigatingOutRef.current = true;
               onOpenChange(false);
               onOpenArchived?.();
             }}

@@ -227,10 +227,10 @@ export function XtworkOnboardingHosts() {
       >
         <DialogPopup
           data-testid="reopened-onboarding-dialog"
-          className="flex max-h-[calc(100dvh-1.5rem)] max-w-2xl flex-col overflow-hidden"
+          className="flex max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] max-w-5xl flex-col overflow-hidden"
           showCloseButton
         >
-          <DialogPanel className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-6 sm:py-6">
+          <DialogPanel className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-7 sm:py-6">
             <XtworkOnboardingScreen
               mode="reopened"
               chiefDraft={currentChiefDraft}
