@@ -570,7 +570,10 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
           getThreadRecords: () =>
             Effect.succeed({
               runs: [{ id: "run-1", status: runStatus, userMessageId }],
-              messages: [{ runId: "run-1", role: "assistant", text: "Working on step 1" }],
+              messages: [
+                { id: userMessageId, runId: "run-1", role: "user", text: "request" },
+                { runId: "run-1", role: "assistant", text: "Working on step 1" },
+              ],
             }),
         },
         settle: () => Effect.void,
@@ -633,7 +636,10 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
         getThreadRecords: () =>
           Effect.succeed({
             runs: [{ id: "run-life", status: runStatus, userMessageId }],
-            messages: [{ runId: "run-life", role: "assistant", text: "Final answer delivered" }],
+            messages: [
+              { id: userMessageId, runId: "run-life", role: "user", text: "request" },
+              { runId: "run-life", role: "assistant", text: "Final answer delivered" },
+            ],
           }),
       },
       settle: () =>
