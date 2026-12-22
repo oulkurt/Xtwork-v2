@@ -29,6 +29,8 @@ const REQUIRED_MACOS_USAGE_KEYS = [
   "NSRemindersFullAccessUsageDescription",
 ];
 
+export const WINDOWS_BUILD_EVIDENCE_FILENAME = ".xtwork-windows-build-evidence.json";
+
 const FORBIDDEN_PUBLIC_ASSET_PATTERNS = [
   /^latest(?:-[a-z0-9-]+)?\.yml$/i,
   /\.blockmap$/i,
@@ -42,7 +44,71 @@ const FORBIDDEN_PUBLIC_ASSET_PATTERNS = [
   /\.delta$/i,
   /^pkgbuild$/i,
   /^install\.(?:sh|ps1)$/i,
+  /^\.xtwork-.*$/i,
 ];
+
+export function escapeNsisString(value) {
+  return String(value ?? "").replace(/[$"\n\r\t]/g, (ch) => {
+    if (ch === "$") return "$$";
+    if (ch === '"') return '$\\"';
+    if (ch === "\n") return "$\\n";
+    if (ch === "\r") return "$\\r";
+    return "$\\t";
+  });
+}
+
+export function renderWindowsInstallerEntryNsh(brand) {
+  const appId = escapeNsisString(brand.identifier);
+  const appExe = escapeNsisString(`${brand.displayName}.exe`);
+  return `\uFEFF!define XTWORK_APP_ID "${appId}"\r\n!define XTWORK_APP_EXE "${appExe}"\r\n!define XTWORK_INSTALL_MARKER ".xtwork-v2-install-marker"\r\n!include "installer.windows.nsh"\r\n`;
+}
+
+export function validateWindowsInstallerGuardScript(scriptContent) {
+  const errors = [];
+  const lines = String(scriptContent ?? "").split(/\r?\n/);
+  const requiredSnippets = [
+    "Function .onVerifyInstDir",
+    "!macro customInit",
+    'Section "-XtworkPreInstallGuard"',
+    "!macro customInstall",
+    "Function un.onInit",
+    "!macro customUnInstall",
+    "GetFileAttributes",
+    "0x400",
+    "app.asar",
+    'RMDir "$INSTDIR"',
+  ];
+  for (const snippet of requiredSnippets) {
+    if (!scriptContent.includes(snippet)) {
+      errors.push(`Windows NSIS guard script is missing required construct: ${snippet}`);
+    }
+  }
+  let fnDepth = 0;
+  let secDepth = 0;
+  let macroDepth = 0;
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const trimmed = lines[idx].trim();
+    if (trimmed.startsWith(";") || trimmed.startsWith("#") || trimmed.startsWith("//")) {
+      errors.push(`Windows NSIS guard script must not contain comment at line ${idx + 1}`);
+    }
+    if (/^Function\s+/i.test(trimmed)) fnDepth += 1;
+    else if (/^FunctionEnd\b/i.test(trimmed)) fnDepth -= 1;
+    if (/^Section\b/i.test(trimmed) && !/^SectionEnd\b/i.test(trimmed)) secDepth += 1;
+    else if (/^SectionEnd\b/i.test(trimmed)) secDepth -= 1;
+    if (/^!macro\s+/i.test(trimmed)) macroDepth += 1;
+    else if (/^!macroend\b/i.test(trimmed)) macroDepth -= 1;
+    if (fnDepth < 0 || secDepth < 0 || macroDepth < 0) {
+      errors.push(`Unbalanced NSIS block end at line ${idx + 1}`);
+    }
+  }
+  if (fnDepth !== 0) errors.push(`Unbalanced NSIS Function/FunctionEnd blocks (${fnDepth})`);
+  if (secDepth !== 0) errors.push(`Unbalanced NSIS Section/SectionEnd blocks (${secDepth})`);
+  if (macroDepth !== 0) errors.push(`Unbalanced NSIS !macro/!macroend blocks (${macroDepth})`);
+  if (/[^\x00-\x7F]/.test(scriptContent)) {
+    errors.push("shell/installer.windows.nsh must stay pure ASCII to avoid Windows code-page drift");
+  }
+  return { ok: errors.length === 0, errors };
+}
 
 export function parseFlagValue(argv, flagName) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -192,6 +258,7 @@ export function validateReleasePreflight({
   options,
   env = process.env,
   availableIdentities,
+  checkCertFiles = true,
 }) {
   const errors = [];
   const warnings = [];
@@ -296,15 +363,19 @@ export function validateReleasePreflight({
       if (options.skipInstaller || options.skipDmg) {
         errors.push("Formal Windows release cannot skip the NSIS installer");
       }
-      if (options.requireWindowsSign && !options.winSignCertificate && !options.winSignCommand) {
-        errors.push(
-          "Formal Windows release with --require-windows-sign needs XTWORK_WINDOWS_SIGN_CERTIFICATE or XTWORK_WINDOWS_SIGN_COMMAND",
-        );
-      }
       if (!options.winSignCertificate && !options.winSignCommand) {
-        warnings.push(
-          "Windows Authenticode signing credentials are not configured; SmartScreen may warn users until signed",
+        errors.push(
+          "Formal Windows release requires Authenticode signing credentials in XTWORK_WINDOWS_SIGN_CERTIFICATE or XTWORK_WINDOWS_SIGN_COMMAND",
         );
+      } else if (options.winSignCertificate && !options.winSignCommand) {
+        if (checkCertFiles && !existsSync(options.winSignCertificate)) {
+          errors.push("Formal Windows release signing certificate file configured in XTWORK_WINDOWS_SIGN_CERTIFICATE was not found");
+        }
+        if (!(env.MYGO_WINDOWS_CERTIFICATE_PASSWORD ?? "").trim()) {
+          errors.push(
+            "Formal Windows release with XTWORK_WINDOWS_SIGN_CERTIFICATE requires MYGO_WINDOWS_CERTIFICATE_PASSWORD",
+          );
+        }
       }
     }
   } else if (target.goos === "darwin") {
@@ -315,6 +386,12 @@ export function validateReleasePreflight({
     } else if (!options.macNotaryProfile) {
       warnings.push(
         "Candidate macOS build has a signing identity but no XTWORK_MACOS_NOTARY_KEYCHAIN_PROFILE; bundle will not be notarized",
+      );
+    }
+  } else if (target.goos === "windows") {
+    if (!options.winSignCertificate && !options.winSignCommand) {
+      warnings.push(
+        "Local candidate Windows build has no Authenticode certificate; installer is unsigned and not suitable for formal public distribution",
       );
     }
   }
@@ -882,17 +959,20 @@ export function validateMacosReleaseProof({
       return { ok: false, errors, warnings, verified: null };
     }
     errors.push(...validateMacosAttestationPayload(attestation, brand, dmgSha256));
-    return { ok: errors.length === 0, errors, warnings, verified: attestation };
+    return { ok: errors.length === 0, errors, warnings, verified: attestation.distribution ?? null };
   }
 
   warnings.push("Non-macOS host skipped live codesign/spctl inspection in candidate mode");
-  return { ok: true, errors, warnings, verified: attestation ?? null };
+  return { ok: true, errors, warnings, verified: attestation?.distribution ?? null };
 }
 
 function validateMacosAttestationPayload(attestation, brand, expectedDmgSha256) {
   const errors = [];
   if (!attestation || typeof attestation !== "object") {
     return ["Missing macOS release verification attestation"];
+  }
+  if (attestation.hostPlatform !== "darwin") {
+    errors.push(`macOS attestation must be produced on darwin host, got "${attestation.hostPlatform ?? ""}"`);
   }
   if (attestation.mode !== "release") {
     errors.push(`macOS attestation mode must be "release", got "${attestation.mode ?? ""}"`);
@@ -928,6 +1008,406 @@ function validateMacosAttestationPayload(attestation, brand, expectedDmgSha256) 
   if (dist.dmg?.stapled !== true) errors.push("macOS attestation did not pass DMG stapler validation");
   if (dist.dmg?.spctlAccepted !== true) errors.push("macOS attestation did not pass DMG Gatekeeper spctl assessment");
   return errors;
+}
+
+export function parseWindowsAuthenticodeResult(rawOutput) {
+  const trimmed = String(rawOutput ?? "").trim();
+  if (!trimmed) {
+    return {
+      status: "Unknown",
+      statusMessage: "Empty PowerShell Authenticode response",
+      signerSubject: null,
+      signerIssuer: null,
+      signerThumbprint: null,
+      hasTimestamp: false,
+      timestamperSubject: null,
+      isOSBinary: false,
+      fileVersion: null,
+      productVersion: null,
+      productName: null,
+    };
+  }
+  const parsed = JSON.parse(trimmed);
+  return {
+    status: typeof parsed.Status === "string" ? parsed.Status : "Unknown",
+    statusMessage: typeof parsed.StatusMessage === "string" ? parsed.StatusMessage : "",
+    signerSubject: typeof parsed.SignerSubject === "string" && parsed.SignerSubject.trim() ? parsed.SignerSubject.trim() : null,
+    signerIssuer: typeof parsed.SignerIssuer === "string" && parsed.SignerIssuer.trim() ? parsed.SignerIssuer.trim() : null,
+    signerThumbprint:
+      typeof parsed.SignerThumbprint === "string" && parsed.SignerThumbprint.trim()
+        ? parsed.SignerThumbprint.trim().toUpperCase()
+        : null,
+    hasTimestamp: parsed.HasTimestamp === true,
+    timestamperSubject:
+      typeof parsed.TimestamperSubject === "string" && parsed.TimestamperSubject.trim()
+        ? parsed.TimestamperSubject.trim()
+        : null,
+    isOSBinary: parsed.IsOSBinary === true,
+    fileVersion: typeof parsed.FileVersion === "string" && parsed.FileVersion.trim() ? parsed.FileVersion.trim() : null,
+    productVersion:
+      typeof parsed.ProductVersion === "string" && parsed.ProductVersion.trim() ? parsed.ProductVersion.trim() : null,
+    productName: typeof parsed.ProductName === "string" && parsed.ProductName.trim() ? parsed.ProductName.trim() : null,
+  };
+}
+
+function defaultWindowsAuthenticodeProbe(filePath) {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$p = $env:XTWORK_INSPECT_FILE",
+    "$sig = Get-AuthenticodeSignature -FilePath $p",
+    "$vi = (Get-Item -LiteralPath $p).VersionInfo",
+    "$obj = [ordered]@{",
+    "  Status = [string]$sig.Status",
+    "  StatusMessage = [string]$sig.StatusMessage",
+    "  SignerSubject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { $null }",
+    "  SignerIssuer = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Issuer } else { $null }",
+    "  SignerThumbprint = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Thumbprint } else { $null }",
+    "  HasTimestamp = [bool]($null -ne $sig.TimeStamperCertificate)",
+    "  TimestamperSubject = if ($sig.TimeStamperCertificate) { [string]$sig.TimeStamperCertificate.Subject } else { $null }",
+    "  IsOSBinary = [bool]$sig.IsOSBinary",
+    "  FileVersion = [string]$vi.FileVersion",
+    "  ProductVersion = [string]$vi.ProductVersion",
+    "  ProductName = [string]$vi.ProductName",
+    "}",
+    "$obj | ConvertTo-Json -Compress",
+  ].join("; ");
+  const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8",
+    env: { ...process.env, XTWORK_INSPECT_FILE: filePath },
+  });
+  if (res.error || res.status !== 0) {
+    throw new Error(
+      `PowerShell Get-AuthenticodeSignature failed for ${basename(filePath)}: ${(res.stderr || res.stdout || res.error?.message || "").trim()}`,
+    );
+  }
+  return parseWindowsAuthenticodeResult(res.stdout);
+}
+
+export function inspectWindowsReleaseArtifacts({
+  targetDir,
+  installerPath,
+  expectedBrand,
+  mode = "candidate",
+  runProbe = defaultWindowsAuthenticodeProbe,
+  platformOverride = process.platform,
+}) {
+  const errors = [];
+  const warnings = [];
+  const isRelease = mode === "release";
+
+  if (platformOverride !== "win32") {
+    return {
+      ok: false,
+      mode,
+      errors: ["Direct Windows Authenticode verification requires a trusted Windows host"],
+      warnings,
+      distribution: null,
+    };
+  }
+  if (!installerPath || !existsSync(installerPath)) {
+    return {
+      ok: false,
+      mode,
+      errors: [`Windows NSIS installer not found at ${installerPath}`],
+      warnings,
+      distribution: null,
+    };
+  }
+
+  const installerItem = expectedPublicReleaseAssets(expectedBrand).required.find(
+    (item) => item.target === "windows-amd64" && item.kind === "nsis-exe",
+  );
+  const formatErrors = verifyInstallerArtifactFormat(installerPath, installerItem ?? { filename: basename(installerPath), kind: "nsis-exe" });
+  errors.push(...formatErrors);
+  const installerSha256 = sha256File(installerPath).toString("hex");
+
+  let installerAuth = null;
+  try {
+    installerAuth = runProbe(installerPath);
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error));
+  }
+
+  const appExeName = `${expectedBrand.displayName}.exe`;
+  const appExePath = targetDir ? join(targetDir, appExeName) : null;
+  let appExecutable = null;
+  if (appExePath && existsSync(appExePath)) {
+    try {
+      const appAuth = runProbe(appExePath);
+      appExecutable = {
+        filename: appExeName,
+        sha256: sha256File(appExePath).toString("hex"),
+        authenticode: appAuth,
+      };
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  } else if (isRelease) {
+    errors.push(`Formal Windows release verification requires built application executable ${appExeName} alongside the installer`);
+  }
+
+  const pluginHostPath = targetDir ? join(targetDir, "plugin-host", "xtwork-plugin-host.exe") : null;
+  let pluginHost = null;
+  if (pluginHostPath && existsSync(pluginHostPath)) {
+    try {
+      const hostAuth = runProbe(pluginHostPath);
+      pluginHost = {
+        filename: "plugin-host/xtwork-plugin-host.exe",
+        sha256: sha256File(pluginHostPath).toString("hex"),
+        authenticode: hostAuth,
+      };
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  let buildEvidence = null;
+  const evidencePath = targetDir ? join(targetDir, WINDOWS_BUILD_EVIDENCE_FILENAME) : null;
+  if (evidencePath && existsSync(evidencePath)) {
+    try {
+      buildEvidence = JSON.parse(readFileSync(evidencePath, "utf8"));
+    } catch (error) {
+      errors.push(`Failed to parse ${WINDOWS_BUILD_EVIDENCE_FILENAME}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  const installerGuardVerified = Boolean(
+    buildEvidence &&
+      buildEvidence.installerGuardIncluded === true &&
+      typeof buildEvidence.installerGuardSha256 === "string" &&
+      /^[0-9a-f]{64}$/i.test(buildEvidence.installerGuardSha256) &&
+      buildEvidence.version === expectedBrand.version &&
+      buildEvidence.identifier === expectedBrand.identifier,
+  );
+
+  if (isRelease) {
+    if (!installerAuth || installerAuth.status !== "Valid") {
+      errors.push(
+        `Formal Windows release installer ${basename(installerPath)} failed Authenticode verification (status=${installerAuth?.status ?? "unknown"}: ${installerAuth?.statusMessage ?? ""})`,
+      );
+    }
+    if (!installerAuth?.signerSubject || !installerAuth?.signerThumbprint) {
+      errors.push(`Formal Windows release installer ${basename(installerPath)} is missing a valid Authenticode signer certificate`);
+    }
+    if (!installerAuth?.hasTimestamp) {
+      errors.push(`Formal Windows release installer ${basename(installerPath)} is missing a trusted RFC 3161 signing timestamp`);
+    }
+    if (appExecutable) {
+      const appAuth = appExecutable.authenticode;
+      if (appAuth.status !== "Valid") {
+        errors.push(
+          `Formal Windows release app executable ${appExeName} failed Authenticode verification (status=${appAuth.status}: ${appAuth.statusMessage})`,
+        );
+      }
+      if (!appAuth.signerThumbprint) {
+        errors.push(`Formal Windows release app executable ${appExeName} is missing a signer certificate`);
+      } else if (installerAuth?.signerThumbprint && appAuth.signerThumbprint !== installerAuth.signerThumbprint) {
+        errors.push(
+          `Formal Windows release app executable signer thumbprint "${appAuth.signerThumbprint}" does not match installer thumbprint "${installerAuth.signerThumbprint}"`,
+        );
+      }
+      if (!appAuth.hasTimestamp) {
+        errors.push(`Formal Windows release app executable ${appExeName} is missing a signing timestamp`);
+      }
+      const embeddedVer = appAuth.productVersion || appAuth.fileVersion || "";
+      if (embeddedVer && !embeddedVer.startsWith(expectedBrand.version)) {
+        errors.push(
+          `Windows app executable embedded version "${embeddedVer}" does not match brand.version "${expectedBrand.version}"`,
+        );
+      }
+    }
+    if (pluginHost) {
+      if (pluginHost.authenticode.status !== "Valid") {
+        errors.push(
+          `Formal Windows release plugin-host executable failed Authenticode verification (status=${pluginHost.authenticode.status})`,
+        );
+      }
+      if (!pluginHost.authenticode.hasTimestamp) {
+        errors.push("Formal Windows release plugin-host executable is missing a signing timestamp");
+      }
+    }
+    if (!installerGuardVerified) {
+      errors.push(
+        `Formal Windows release is missing verified NSIS install/uninstall guard build evidence (${WINDOWS_BUILD_EVIDENCE_FILENAME})`,
+      );
+    }
+  } else {
+    if (!installerAuth || installerAuth.status !== "Valid") {
+      warnings.push(
+        `Windows installer is not Authenticode-signed (local candidate only; status=${installerAuth?.status ?? "NotSigned"})`,
+      );
+    }
+    if (!installerGuardVerified) {
+      warnings.push(`Windows build evidence ${WINDOWS_BUILD_EVIDENCE_FILENAME} not found in candidate dist`);
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    mode,
+    errors,
+    warnings,
+    distribution: {
+      installer: {
+        filename: basename(installerPath),
+        sha256: installerSha256,
+        authenticode: installerAuth,
+      },
+      appExecutable,
+      pluginHost,
+      installerGuardVerified,
+      installerGuardSha256: buildEvidence?.installerGuardSha256 ?? null,
+    },
+  };
+}
+
+export function validateWindowsAttestationPayload(
+  attestation,
+  brand,
+  expectedInstallerSha256,
+  expectedInstallerGuardSha256 = null,
+) {
+  const errors = [];
+  if (!attestation || typeof attestation !== "object") {
+    return ["Missing trusted Windows release verification attestation"];
+  }
+  if (attestation.hostPlatform !== "win32") {
+    errors.push(`Windows attestation must be produced on a trusted win32 host, got "${attestation.hostPlatform ?? ""}"`);
+  }
+  if (attestation.mode !== "release") {
+    errors.push(`Windows attestation mode must be "release", got "${attestation.mode ?? ""}"`);
+  }
+  if (attestation.version !== brand.version) {
+    errors.push(`Windows attestation version "${attestation.version ?? ""}" does not match "${brand.version}"`);
+  }
+  if (attestation.identifier !== brand.identifier) {
+    errors.push(`Windows attestation identifier "${attestation.identifier ?? ""}" does not match "${brand.identifier}"`);
+  }
+  const dist = attestation.distribution;
+  if (!dist || typeof dist !== "object") {
+    errors.push("Windows attestation is missing distribution verification results");
+    return errors;
+  }
+  const installer = dist.installer;
+  const expectedInstallerName = `${brand.slug}-setup-${brand.version}-amd64.exe`;
+  if (!installer || typeof installer !== "object") {
+    errors.push("Windows attestation is missing installer verification evidence");
+  } else {
+    if (installer.filename && installer.filename !== expectedInstallerName) {
+      errors.push(`Windows attestation installer filename "${installer.filename}" does not match "${expectedInstallerName}"`);
+    }
+    if (installer.sha256 !== expectedInstallerSha256) {
+      errors.push("Windows attestation installer SHA-256 does not match the staged .exe installer");
+    }
+    const auth = installer.authenticode;
+    if (!auth || auth.status !== "Valid") {
+      errors.push(`Windows attestation installer Authenticode status must be "Valid", got "${auth?.status ?? ""}"`);
+    }
+    if (!auth?.signerSubject || !auth?.signerThumbprint) {
+      errors.push("Windows attestation installer is missing Authenticode signer subject/thumbprint");
+    }
+    if (auth?.hasTimestamp !== true) {
+      errors.push("Windows attestation installer is missing RFC 3161 signing timestamp proof");
+    }
+  }
+  const appExe = dist.appExecutable;
+  if (!appExe || typeof appExe !== "object") {
+    errors.push("Windows attestation is missing signed application executable evidence");
+  } else {
+    const appAuth = appExe.authenticode;
+    if (!appAuth || appAuth.status !== "Valid") {
+      errors.push(`Windows attestation app executable Authenticode status must be "Valid", got "${appAuth?.status ?? ""}"`);
+    }
+    if (!appAuth?.signerThumbprint || (installer?.authenticode?.signerThumbprint && appAuth.signerThumbprint !== installer.authenticode.signerThumbprint)) {
+      errors.push("Windows attestation app executable signer thumbprint does not match installer thumbprint");
+    }
+    if (appAuth?.hasTimestamp !== true) {
+      errors.push("Windows attestation app executable is missing signing timestamp proof");
+    }
+  }
+  if (dist.pluginHost) {
+    const hostAuth = dist.pluginHost.authenticode;
+    if (!hostAuth || hostAuth.status !== "Valid") {
+      errors.push(`Windows attestation plugin-host Authenticode status must be "Valid", got "${hostAuth?.status ?? ""}"`);
+    }
+    if (hostAuth?.hasTimestamp !== true) {
+      errors.push("Windows attestation plugin-host is missing signing timestamp proof");
+    }
+  }
+  if (dist.installerGuardVerified !== true || !/^[0-9a-f]{64}$/i.test(String(dist.installerGuardSha256 ?? ""))) {
+    errors.push("Windows attestation did not verify NSIS pre-install and uninstall guard build evidence");
+  } else if (expectedInstallerGuardSha256 && dist.installerGuardSha256.toLowerCase() !== expectedInstallerGuardSha256.toLowerCase()) {
+    errors.push("Windows attestation NSIS guard SHA-256 does not match repository shell/installer.windows.nsh");
+  }
+  return errors;
+}
+
+export function validateWindowsReleaseProof({
+  targetDir,
+  installerPath,
+  installerSha256,
+  brand,
+  attestation,
+  mode,
+  expectedInstallerGuardSha256 = null,
+  runProbe = defaultWindowsAuthenticodeProbe,
+  platformOverride = process.platform,
+}) {
+  const errors = [];
+  const warnings = [];
+  if (platformOverride === "win32") {
+    const live = inspectWindowsReleaseArtifacts({
+      targetDir,
+      installerPath,
+      expectedBrand: brand,
+      mode,
+      runProbe,
+      platformOverride,
+    });
+    if (
+      mode === "release" &&
+      expectedInstallerGuardSha256 &&
+      live.distribution?.installerGuardSha256 &&
+      live.distribution.installerGuardSha256.toLowerCase() !== expectedInstallerGuardSha256.toLowerCase()
+    ) {
+      live.errors.push("Windows build evidence NSIS guard SHA-256 does not match repository shell/installer.windows.nsh");
+    }
+    return {
+      ok: live.errors.length === 0,
+      errors: live.errors,
+      warnings: live.warnings,
+      hostPlatform: "win32",
+      verified: live.distribution,
+    };
+  }
+
+  if (mode === "release") {
+    if (!attestation) {
+      errors.push(
+        "Formal Windows release verification cannot rely on PE headers or mode name on a non-Windows host; provide a trusted win32 Authenticode attestation matching the installer SHA-256",
+      );
+      return { ok: false, errors, warnings, hostPlatform: platformOverride, verified: null };
+    }
+    errors.push(
+      ...validateWindowsAttestationPayload(attestation, brand, installerSha256, expectedInstallerGuardSha256),
+    );
+    return {
+      ok: errors.length === 0,
+      errors,
+      warnings,
+      hostPlatform: attestation.hostPlatform ?? platformOverride,
+      verified: attestation.distribution ?? null,
+    };
+  }
+
+  warnings.push("Non-Windows host skipped live Windows Authenticode verification in candidate mode (PE header only)");
+  return {
+    ok: true,
+    errors,
+    warnings,
+    hostPlatform: attestation?.hostPlatform ?? platformOverride,
+    verified: attestation?.distribution ?? null,
+  };
 }
 
 export function expectedPublicReleaseAssets(brand) {
@@ -1229,6 +1709,7 @@ export function stageReleaseBundle({
         mode,
       });
       verificationEvidence["darwin-arm64"] = {
+        hostPlatform: process.platform === "darwin" ? "darwin" : (platformAttestations["darwin-arm64"]?.hostPlatform ?? process.platform),
         mode,
         version: brand.version,
         identifier: brand.identifier,
@@ -1236,6 +1717,32 @@ export function stageReleaseBundle({
       };
       errors.push(...macProof.errors);
       warnings.push(...macProof.warnings);
+    }
+
+    if (item.target === "windows-amd64" && item.kind === "nsis-exe") {
+      const guardPath = repoRoot ? join(repoRoot, "shell", "installer.windows.nsh") : null;
+      const expectedInstallerGuardSha256 =
+        guardPath && existsSync(guardPath)
+          ? createHash("sha256").update(readFileSync(guardPath, "utf8"), "utf8").digest("hex")
+          : null;
+      const winProof = validateWindowsReleaseProof({
+        targetDir: join(distDir, item.target),
+        installerPath: sourcePath,
+        installerSha256: sha256,
+        brand,
+        attestation: platformAttestations["windows-amd64"] ?? null,
+        mode,
+        expectedInstallerGuardSha256,
+      });
+      verificationEvidence["windows-amd64"] = {
+        hostPlatform: winProof.hostPlatform,
+        mode,
+        version: brand.version,
+        identifier: brand.identifier,
+        distribution: winProof.verified,
+      };
+      errors.push(...winProof.errors);
+      warnings.push(...winProof.warnings);
     }
 
     cpSync(sourcePath, join(publicDir, item.filename), { force: false, errorOnExist: true });

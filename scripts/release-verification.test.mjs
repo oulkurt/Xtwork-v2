@@ -6,17 +6,24 @@ import { join } from "node:path";
 import test from "node:test";
 import { resolveDesktopTarget } from "./desktop-packaging.mjs";
 import {
+  WINDOWS_BUILD_EVIDENCE_FILENAME,
   assertSafeEmptyStageDir,
   compareOsVersions,
   expectedPublicReleaseAssets,
+  inspectWindowsReleaseArtifacts,
   isForbiddenPublicReleaseFile,
   parseCodesignDetails,
   parseEntitlementsSummary,
   parseOtoolMachOInfo,
   parseReleaseBuildOptions,
   parseSecurityIdentities,
+  parseWindowsAuthenticodeResult,
+  renderWindowsInstallerEntryNsh,
   stageReleaseBundle,
   validateReleasePreflight,
+  validateWindowsAttestationPayload,
+  validateWindowsInstallerGuardScript,
+  validateWindowsReleaseProof,
   verifyEd25519UpdateManifest,
   verifyInstallerArtifactFormat,
 } from "./release-verification.mjs";
@@ -462,4 +469,249 @@ test("parseReleaseBuildOptions rejects typoed mode or flags and conflicting manu
   assert.equal(conflict.ok, false);
   assert.equal(conflict.errors.some((e) => e.includes("--manual-update-only")), true);
   assert.equal(JSON.stringify(conflict).includes("super-secret-private-key-do-not-print"), false);
+});
+
+test("Windows NSIS pre-install and uninstall guard script and BOM entry generator validate cleanly", () => {
+  const scriptPath = join(process.cwd(), "shell", "installer.windows.nsh");
+  const script = readFileSync(scriptPath, "utf8");
+  const checked = validateWindowsInstallerGuardScript(script);
+  assert.equal(checked.ok, true, checked.errors.join("; "));
+
+  const broken = validateWindowsInstallerGuardScript("; comment\nFunction Foo\n");
+  assert.equal(broken.ok, false);
+  assert.equal(broken.errors.some((e) => e.includes("Unbalanced NSIS Function")), true);
+
+  const entry = renderWindowsInstallerEntryNsh(SAMPLE_BRAND);
+  assert.equal(entry.startsWith("\uFEFF"), true);
+  assert.equal(entry.includes('!define XTWORK_APP_ID "cn.skykale.xtwork.v2"'), true);
+  assert.equal(entry.includes('!define XTWORK_APP_EXE "小瞳 Work v2.exe"'), true);
+  assert.equal(entry.includes('!include "installer.windows.nsh"'), true);
+
+  const escaped = renderWindowsInstallerEntryNsh({
+    ...SAMPLE_BRAND,
+    displayName: 'Test $1 "App"',
+  });
+  assert.equal(escaped.includes('Test $$1 $\\"App$\\".exe'), true);
+  assert.equal(isForbiddenPublicReleaseFile(WINDOWS_BUILD_EVIDENCE_FILENAME), true);
+});
+
+test("Windows release preflight, Authenticode verification, and cross-host attestation reject unsigned or PE-only formal builds", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-win-verify-"));
+  try {
+    const winTarget = resolveDesktopTarget("win32", "x64");
+    const candidatePreflight = validateReleasePreflight({
+      target: winTarget,
+      brand: SAMPLE_BRAND,
+      options: parseReleaseBuildOptions([], {}),
+      env: {},
+    });
+    assert.equal(candidatePreflight.ok, true);
+    assert.equal(candidatePreflight.warnings.some((w) => w.includes("unsigned")), true);
+
+    const releaseNoCert = validateReleasePreflight({
+      target: winTarget,
+      brand: SAMPLE_BRAND,
+      options: parseReleaseBuildOptions(["--release", "--manual-update-only"], {}),
+      env: {},
+    });
+    assert.equal(releaseNoCert.ok, false);
+    assert.equal(
+      releaseNoCert.errors.some((e) => e.includes("XTWORK_WINDOWS_SIGN_CERTIFICATE")),
+      true,
+    );
+
+    const fakePfx = join(dir, "sign.pfx");
+    writeFileSync(fakePfx, "dummy-pfx");
+    const pfxNoPassEnv = { XTWORK_WINDOWS_SIGN_CERTIFICATE: fakePfx };
+    const releaseNoPass = validateReleasePreflight({
+      target: winTarget,
+      brand: SAMPLE_BRAND,
+      options: parseReleaseBuildOptions(["--release", "--manual-update-only"], pfxNoPassEnv),
+      env: pfxNoPassEnv,
+    });
+    assert.equal(releaseNoPass.ok, false);
+    assert.equal(
+      releaseNoPass.errors.some((e) => e.includes("MYGO_WINDOWS_CERTIFICATE_PASSWORD")),
+      true,
+    );
+
+    const pfxWithPassEnv = {
+      XTWORK_WINDOWS_SIGN_CERTIFICATE: fakePfx,
+      MYGO_WINDOWS_CERTIFICATE_PASSWORD: "secret-password",
+    };
+    const releaseWithPfx = validateReleasePreflight({
+      target: winTarget,
+      brand: SAMPLE_BRAND,
+      options: parseReleaseBuildOptions(["--release", "--manual-update-only"], pfxWithPassEnv),
+      env: pfxWithPassEnv,
+    });
+    assert.equal(releaseWithPfx.ok, true, releaseWithPfx.errors.join("; "));
+    assert.equal(JSON.stringify(releaseWithPfx).includes("secret-password"), false);
+
+    const targetDir = join(dir, "windows-amd64");
+    mkdirSync(join(targetDir, "plugin-host"), { recursive: true });
+    const installerPath = join(targetDir, "xtwork-v2-setup-0.2.0-amd64.exe");
+    const appExePath = join(targetDir, "小瞳 Work v2.exe");
+    const pluginHostPath = join(targetDir, "plugin-host", "xtwork-plugin-host.exe");
+    const peBytes = fakeValidPeBytes();
+    writeFileSync(installerPath, peBytes);
+    writeFileSync(appExePath, peBytes);
+    writeFileSync(pluginHostPath, peBytes);
+
+    const guardSha256 = createHash("sha256")
+      .update(readFileSync(join(process.cwd(), "shell", "installer.windows.nsh"), "utf8"), "utf8")
+      .digest("hex");
+    writeFileSync(
+      join(targetDir, WINDOWS_BUILD_EVIDENCE_FILENAME),
+      JSON.stringify({
+        schemaVersion: 1,
+        mode: "release",
+        hostPlatform: "win32",
+        targetArch: "x64",
+        version: "0.2.0",
+        identifier: "cn.skykale.xtwork.v2",
+        installerGuardIncluded: true,
+        installerGuardSha256: guardSha256,
+      }),
+    );
+
+    const parsedValid = parseWindowsAuthenticodeResult(
+      JSON.stringify({
+        Status: "Valid",
+        StatusMessage: "Signature verified.",
+        SignerSubject: "CN=Example Publisher",
+        SignerIssuer: "CN=Trusted CA",
+        SignerThumbprint: "aabbccddeeff00112233445566778899aabbccdd",
+        HasTimestamp: true,
+        TimestamperSubject: "CN=DigiCert Timestamp",
+        IsOSBinary: false,
+        FileVersion: "0.2.0.0",
+        ProductVersion: "0.2.0",
+        ProductName: "小瞳 Work v2",
+      }),
+    );
+    assert.equal(parsedValid.status, "Valid");
+    assert.equal(parsedValid.signerThumbprint, "AABBCCDDEEFF00112233445566778899AABBCCDD");
+
+    const signedAudit = inspectWindowsReleaseArtifacts({
+      targetDir,
+      installerPath,
+      expectedBrand: SAMPLE_BRAND,
+      mode: "release",
+      platformOverride: "win32",
+      runProbe: () => parsedValid,
+    });
+    assert.equal(signedAudit.ok, true, signedAudit.errors.join("; "));
+    assert.equal(signedAudit.distribution.installerGuardVerified, true);
+
+    const unsignedRelease = inspectWindowsReleaseArtifacts({
+      targetDir,
+      installerPath,
+      expectedBrand: SAMPLE_BRAND,
+      mode: "release",
+      platformOverride: "win32",
+      runProbe: () =>
+        parseWindowsAuthenticodeResult(
+          JSON.stringify({
+            Status: "NotSigned",
+            StatusMessage: "File is not signed.",
+            HasTimestamp: false,
+          }),
+        ),
+    });
+    assert.equal(unsignedRelease.ok, false);
+    assert.equal(unsignedRelease.errors.some((e) => e.includes("Authenticode")), true);
+
+    const unsignedCandidate = inspectWindowsReleaseArtifacts({
+      targetDir,
+      installerPath,
+      expectedBrand: SAMPLE_BRAND,
+      mode: "candidate",
+      platformOverride: "win32",
+      runProbe: () =>
+        parseWindowsAuthenticodeResult(
+          JSON.stringify({
+            Status: "NotSigned",
+            StatusMessage: "File is not signed.",
+            HasTimestamp: false,
+          }),
+        ),
+    });
+    assert.equal(unsignedCandidate.ok, true);
+    assert.equal(unsignedCandidate.warnings.some((w) => w.includes("not Authenticode-signed")), true);
+
+    const installerSha256 = createHash("sha256").update(peBytes).digest("hex");
+    const nonWinReleaseNoAttestation = validateWindowsReleaseProof({
+      targetDir,
+      installerPath,
+      installerSha256,
+      brand: SAMPLE_BRAND,
+      attestation: null,
+      mode: "release",
+      expectedInstallerGuardSha256: guardSha256,
+      platformOverride: "linux",
+    });
+    assert.equal(nonWinReleaseNoAttestation.ok, false);
+    assert.equal(
+      nonWinReleaseNoAttestation.errors.some((e) => e.includes("cannot rely on PE headers")),
+      true,
+    );
+
+    const validAttestation = {
+      hostPlatform: "win32",
+      mode: "release",
+      version: "0.2.0",
+      identifier: "cn.skykale.xtwork.v2",
+      distribution: signedAudit.distribution,
+    };
+    const nonWinReleaseValid = validateWindowsReleaseProof({
+      targetDir,
+      installerPath,
+      installerSha256,
+      brand: SAMPLE_BRAND,
+      attestation: validAttestation,
+      mode: "release",
+      expectedInstallerGuardSha256: guardSha256,
+      platformOverride: "linux",
+    });
+    assert.equal(nonWinReleaseValid.ok, true, nonWinReleaseValid.errors.join("; "));
+
+    const forgedHostErrors = validateWindowsAttestationPayload(
+      { ...validAttestation, hostPlatform: "linux" },
+      SAMPLE_BRAND,
+      installerSha256,
+      guardSha256,
+    );
+    assert.equal(forgedHostErrors.some((e) => e.includes("trusted win32 host")), true);
+
+    const driftedGuardErrors = validateWindowsAttestationPayload(
+      validAttestation,
+      SAMPLE_BRAND,
+      installerSha256,
+      "0".repeat(64),
+    );
+    assert.equal(driftedGuardErrors.some((e) => e.includes("NSIS guard SHA-256")), true);
+
+    const wrongShaErrors = validateWindowsAttestationPayload(
+      validAttestation,
+      SAMPLE_BRAND,
+      "f".repeat(64),
+      guardSha256,
+    );
+    assert.equal(wrongShaErrors.some((e) => e.includes("SHA-256 does not match")), true);
+
+    const nonWinCandidate = validateWindowsReleaseProof({
+      targetDir,
+      installerPath,
+      installerSha256,
+      brand: SAMPLE_BRAND,
+      attestation: null,
+      mode: "candidate",
+      platformOverride: "darwin",
+    });
+    assert.equal(nonWinCandidate.ok, true);
+    assert.equal(nonWinCandidate.warnings.some((w) => w.includes("candidate mode")), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
