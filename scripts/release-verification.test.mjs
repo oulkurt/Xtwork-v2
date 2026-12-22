@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +23,6 @@ import {
   stageReleaseBundle,
   validateReleasePreflight,
   validateWindowsAttestationPayload,
-  validateWindowsInstallerGuardScript,
   validateWindowsReleaseProof,
   verifyEd25519UpdateManifest,
   verifyInstallerArtifactFormat,
@@ -471,28 +471,125 @@ test("parseReleaseBuildOptions rejects typoed mode or flags and conflicting manu
   assert.equal(JSON.stringify(conflict).includes("super-secret-private-key-do-not-print"), false);
 });
 
-test("Windows NSIS pre-install and uninstall guard script and BOM entry generator validate cleanly", () => {
+test("renderWindowsInstallerEntryNsh inlines single-source guard with UTF-8 BOM and compiles with separate work dir when makensis is available", () => {
   const scriptPath = join(process.cwd(), "shell", "installer.windows.nsh");
-  const script = readFileSync(scriptPath, "utf8");
-  const checked = validateWindowsInstallerGuardScript(script);
-  assert.equal(checked.ok, true, checked.errors.join("; "));
+  const guardSource = readFileSync(scriptPath, "utf8");
 
-  const broken = validateWindowsInstallerGuardScript("; comment\nFunction Foo\n");
-  assert.equal(broken.ok, false);
-  assert.equal(broken.errors.some((e) => e.includes("Unbalanced NSIS Function")), true);
+  assert.throws(() => renderWindowsInstallerEntryNsh(SAMPLE_BRAND, ""), /non-empty/);
 
-  const entry = renderWindowsInstallerEntryNsh(SAMPLE_BRAND);
+  const entry = renderWindowsInstallerEntryNsh(SAMPLE_BRAND, guardSource);
   assert.equal(entry.startsWith("\uFEFF"), true);
   assert.equal(entry.includes('!define XTWORK_APP_ID "cn.skykale.xtwork.v2"'), true);
   assert.equal(entry.includes('!define XTWORK_APP_EXE "小瞳 Work v2.exe"'), true);
-  assert.equal(entry.includes('!include "installer.windows.nsh"'), true);
+  assert.equal(entry.includes('!include "installer.windows.nsh"'), false);
+  assert.equal(entry.endsWith(guardSource), true);
 
-  const escaped = renderWindowsInstallerEntryNsh({
-    ...SAMPLE_BRAND,
-    displayName: 'Test $1 "App"',
-  });
+  const escaped = renderWindowsInstallerEntryNsh(
+    { ...SAMPLE_BRAND, displayName: 'Test $1 "App"' },
+    guardSource,
+  );
   assert.equal(escaped.includes('Test $$1 $\\"App$\\".exe'), true);
   assert.equal(isForbiddenPublicReleaseFile(WINDOWS_BUILD_EVIDENCE_FILENAME), true);
+
+  const makensisBin = process.env.XTWORK_MAKENSIS_BIN || "makensis";
+  const probe = spawnSync(makensisBin, ["-VERSION"], { encoding: "utf8" });
+  if (probe.error || probe.status !== 0) return;
+
+  const tmpBase = mkdtempSync(join(tmpdir(), "xtwork-nsis-compile-"));
+  try {
+    const projectDir = join(tmpBase, "产品 目录 小瞳 Work v2");
+    const workDir = join(tmpBase, "build work dir");
+    const stageDir = join(tmpBase, "stage 小瞳");
+    mkdirSync(projectDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(stageDir, { recursive: true });
+
+    const exeName = `${SAMPLE_BRAND.displayName}.exe`;
+    const entryPath = join(projectDir, "installer.entry.nsh");
+    const outExe = join(stageDir, `${SAMPLE_BRAND.slug}-setup-${SAMPLE_BRAND.version}-amd64.exe`);
+    writeFileSync(entryPath, entry, "utf8");
+    writeFileSync(join(stageDir, exeName), fakeValidPeBytes());
+    writeFileSync(join(stageDir, "brand.json"), `${JSON.stringify(SAMPLE_BRAND, null, 2)}\n`);
+    writeFileSync(join(stageDir, ".mygo-files"), `${exeName}\nbrand.json\n`);
+
+    const nsiScript = [
+      "Unicode true",
+      "ManifestDPIAware true",
+      "SetCompressor /SOLID lzma",
+      `Name "${SAMPLE_BRAND.displayName}"`,
+      `OutFile "${outExe}"`,
+      `InstallDir "$LOCALAPPDATA\\Programs\\${SAMPLE_BRAND.displayName}"`,
+      `InstallDirRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${SAMPLE_BRAND.identifier}" "InstallLocation"`,
+      "RequestExecutionLevel user",
+      'BrandingText " "',
+      `!define MUI_FINISHPAGE_RUN "$INSTDIR\\${exeName}"`,
+      "!define MUI_FINISHPAGE_SHOWREADME",
+      '!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(MYGO_DESKTOP_SHORTCUT)"',
+      "!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut",
+      '!include "MUI2.nsh"',
+      "!insertmacro MUI_PAGE_DIRECTORY",
+      "!insertmacro MUI_PAGE_INSTFILES",
+      "!insertmacro MUI_PAGE_FINISH",
+      "!insertmacro MUI_UNPAGE_CONFIRM",
+      "!insertmacro MUI_UNPAGE_INSTFILES",
+      '!insertmacro MUI_LANGUAGE "English"',
+      'LangString MYGO_DESKTOP_SHORTCUT ${LANG_ENGLISH} "Create a desktop shortcut"',
+      `!include "${entryPath}"`,
+      "!ifmacrodef customInit",
+      "Function .onInit",
+      "  !insertmacro customInit",
+      "FunctionEnd",
+      "!endif",
+      "Function CloseApp",
+      "  Exch $0",
+      "  Pop $0",
+      "FunctionEnd",
+      "Function un.CloseApp",
+      "  Exch $0",
+      "  Pop $0",
+      "FunctionEnd",
+      "Section",
+      '  Push "$INSTDIR"',
+      "  Call CloseApp",
+      '  SetOutPath "$INSTDIR"',
+      `  File "${join(stageDir, exeName)}"`,
+      `  File "${join(stageDir, "brand.json")}"`,
+      `  File "${join(stageDir, ".mygo-files")}"`,
+      '  WriteUninstaller "$INSTDIR\\Uninstall.exe"',
+      "  !ifmacrodef customInstall",
+      "    !insertmacro customInstall",
+      "  !endif",
+      "SectionEnd",
+      "Function CreateDesktopShortcut",
+      '  SetOutPath "$INSTDIR"',
+      `  CreateShortCut "$DESKTOP\\${SAMPLE_BRAND.displayName}.lnk" "$INSTDIR\\${exeName}"`,
+      "FunctionEnd",
+      'Section "Uninstall"',
+      '  Push "$INSTDIR"',
+      "  Call un.CloseApp",
+      "  !ifmacrodef customUnInstall",
+      "    !insertmacro customUnInstall",
+      "  !endif",
+      '  RMDir /r "$INSTDIR"',
+      "SectionEnd",
+      "",
+    ].join("\n");
+    const nsiPath = join(workDir, "installer.nsi");
+    writeFileSync(nsiPath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(nsiScript, "utf8")]));
+    const compiled = spawnSync(makensisBin, ["-V3", nsiPath], { encoding: "utf8" });
+    const output = `${compiled.stdout ?? ""}\n${compiled.stderr ?? ""}`;
+    assert.equal(compiled.status, 0, output);
+    assert.equal(/\bwarning\b/i.test(output), false, output);
+    assert.deepEqual(
+      verifyInstallerArtifactFormat(outExe, {
+        filename: `${SAMPLE_BRAND.slug}-setup-${SAMPLE_BRAND.version}-amd64.exe`,
+        kind: "nsis-exe",
+      }),
+      [],
+    );
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
 });
 
 test("Windows release preflight, Authenticode verification, and cross-host attestation reject unsigned or PE-only formal builds", () => {
@@ -558,8 +655,10 @@ test("Windows release preflight, Authenticode verification, and cross-host attes
     writeFileSync(appExePath, peBytes);
     writeFileSync(pluginHostPath, peBytes);
 
-    const guardSha256 = createHash("sha256")
-      .update(readFileSync(join(process.cwd(), "shell", "installer.windows.nsh"), "utf8"), "utf8")
+    const guardSource = readFileSync(join(process.cwd(), "shell", "installer.windows.nsh"), "utf8");
+    const guardSha256 = createHash("sha256").update(guardSource, "utf8").digest("hex");
+    const entrySha256 = createHash("sha256")
+      .update(renderWindowsInstallerEntryNsh(SAMPLE_BRAND, guardSource), "utf8")
       .digest("hex");
     writeFileSync(
       join(targetDir, WINDOWS_BUILD_EVIDENCE_FILENAME),
@@ -572,6 +671,7 @@ test("Windows release preflight, Authenticode verification, and cross-host attes
         identifier: "cn.skykale.xtwork.v2",
         installerGuardIncluded: true,
         installerGuardSha256: guardSha256,
+        installerEntrySha256: entrySha256,
       }),
     );
 
@@ -649,6 +749,7 @@ test("Windows release preflight, Authenticode verification, and cross-host attes
       attestation: null,
       mode: "release",
       expectedInstallerGuardSha256: guardSha256,
+      expectedInstallerEntrySha256: entrySha256,
       platformOverride: "linux",
     });
     assert.equal(nonWinReleaseNoAttestation.ok, false);
@@ -672,6 +773,7 @@ test("Windows release preflight, Authenticode verification, and cross-host attes
       attestation: validAttestation,
       mode: "release",
       expectedInstallerGuardSha256: guardSha256,
+      expectedInstallerEntrySha256: entrySha256,
       platformOverride: "linux",
     });
     assert.equal(nonWinReleaseValid.ok, true, nonWinReleaseValid.errors.join("; "));
@@ -681,6 +783,7 @@ test("Windows release preflight, Authenticode verification, and cross-host attes
       SAMPLE_BRAND,
       installerSha256,
       guardSha256,
+      entrySha256,
     );
     assert.equal(forgedHostErrors.some((e) => e.includes("trusted win32 host")), true);
 
@@ -689,14 +792,25 @@ test("Windows release preflight, Authenticode verification, and cross-host attes
       SAMPLE_BRAND,
       installerSha256,
       "0".repeat(64),
+      entrySha256,
     );
     assert.equal(driftedGuardErrors.some((e) => e.includes("NSIS guard SHA-256")), true);
+
+    const driftedEntryErrors = validateWindowsAttestationPayload(
+      validAttestation,
+      SAMPLE_BRAND,
+      installerSha256,
+      guardSha256,
+      "1".repeat(64),
+    );
+    assert.equal(driftedEntryErrors.some((e) => e.includes("installer.entry.nsh SHA-256")), true);
 
     const wrongShaErrors = validateWindowsAttestationPayload(
       validAttestation,
       SAMPLE_BRAND,
       "f".repeat(64),
       guardSha256,
+      entrySha256,
     );
     assert.equal(wrongShaErrors.some((e) => e.includes("SHA-256 does not match")), true);
 

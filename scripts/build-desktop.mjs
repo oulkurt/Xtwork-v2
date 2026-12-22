@@ -24,7 +24,6 @@ import {
   renderWindowsInstallerEntryNsh,
   stageReleaseBundle,
   validateReleasePreflight,
-  validateWindowsInstallerGuardScript,
   verifyEd25519UpdateManifest,
 } from "./release-verification.mjs";
 
@@ -304,18 +303,18 @@ if (isMac) {
   }
 }
 let windowsInstallerGuardSha256 = null;
+let windowsInstallerEntrySha256 = null;
 if (isWindows) {
   const guardPath = join(desktop, "installer.windows.nsh");
   if (!existsSync(guardPath)) {
     throw new Error(`Missing Windows NSIS install guard script: ${guardPath}`);
   }
   const guardSource = readFileSync(guardPath, "utf8");
-  const guardValidation = validateWindowsInstallerGuardScript(guardSource);
-  if (!guardValidation.ok) {
-    throw new Error(`Invalid Windows NSIS install guard script:\n- ${guardValidation.errors.join("\n- ")}`);
-  }
+  const entrySource = renderWindowsInstallerEntryNsh(brand, guardSource);
   windowsInstallerGuardSha256 = createHash("sha256").update(guardSource, "utf8").digest("hex");
-  writeFileSync(join(desktop, "installer.entry.nsh"), renderWindowsInstallerEntryNsh(brand), "utf8");
+  windowsInstallerEntrySha256 = createHash("sha256").update(entrySource, "utf8").digest("hex");
+  writeFileSync(join(desktop, "installer.entry.nsh"), entrySource, "utf8");
+  rmSync(guardPath, { force: true });
   config.windows = {
     installerInclude: "installer.entry.nsh",
     ...(buildOptions.winSignCertificate ? { certificate: buildOptions.winSignCertificate } : {}),
@@ -366,8 +365,9 @@ if (isWindows) {
     version: brand.version,
     identifier: brand.identifier,
     installerInclude: "installer.entry.nsh",
-    installerGuardIncluded: Boolean(windowsInstallerGuardSha256),
+    installerGuardIncluded: Boolean(windowsInstallerGuardSha256 && windowsInstallerEntrySha256),
     installerGuardSha256: windowsInstallerGuardSha256,
+    installerEntrySha256: windowsInstallerEntrySha256,
   };
   writeFileSync(join(release, WINDOWS_BUILD_EVIDENCE_FILENAME), `${JSON.stringify(winEvidence, null, 2)}\n`);
   const installerPath = join(release, `${brand.slug}-setup-${brand.version}-${target.goarch}.exe`);
