@@ -2,21 +2,21 @@
 
 ## 概览
 
-面向小瞳 Work v0.2.0 的正式 Web 首次上手引导、已有用户帮助入口、旧版对话首次续聊范围提示与全路径无模型发送保护。所有状态均优先依据已有服务端事实（`leaders/primary`、`/api/xtwork/model-channels`、`/api/xtwork/legacy-import/thread-policy`），不依赖跨重启易失效的本地 `localStorage` 首次标记，也不修改 `composerDraftStore.ts`。
+面向小瞳 Work v0.2.0 的正式 Web 首次上手引导、已有用户帮助入口、旧版对话首次续聊范围提示与全路径无模型发送保护。所有状态均优先依据已有服务端事实（`leaders/primary`、`/api/xtwork/channels/state`、`/api/xtwork/legacy-import/thread-policy`），不依赖跨重启易失效的本地 `localStorage` 首次标记，也不修改 `composerDraftStore.ts`。
 
 ## 首次上手、旧版回归与已有用户路径
 
-1. **新用户首屏（`ChiefNavigatorOnboardingGate` + `XtworkOnboardingScreen`）**
-   - 单一明确主操作「直接开始工作」，默认沿用「小瞳」与默认职责，并提示名称与职责后续随时可改。
-   - 点击「修改名称或职责」打开独立个性化弹窗（`XtworkChiefPersonalizeDialog`）：点击取消或按 `Esc` 放弃未保存修改，空名称不可保存并给出 `role="alert"` 提示，保存后才应用。
-   - 3 条日常示例（首条为「帮我把这周的工作安排整理成待办清单，先挑出最急的两件」）点击后仅填入真实可编辑草稿，不会自动发送。
+1. **新用户首屏（`ChiefNavigatorOnboardingGate` + `XtworkOnboardingScreen` + `XtworkWalkthroughStage` + `XtworkOnboardingConnectDialog`）**
+   - 桌面端（`>= 900px`）采用左右分栏构图与固定高度演示框，外层按视口高度留白，换幕与展开交互不上下跳动；矮窗与窄窗自动转为紧凑单列滚动。左侧复用 `<XtworkBrandWordmark size="standalone" classicOverride />` 与可修改的总主管头像（`NavigatorBotAvatar` 非交互态），不堆叠冗长职责表单。
+   - 模型状态区分 `checking`、`error`（带原地重试）、`waiting`、`ready`、`sync-failed`、`signed-in-no-model` 与 `disconnected`：就绪时主操作为「开始对话」；未连或同步失败时打开「连接模型」弹窗（内嵌独立态 `XtworkCompanyBadge` 与单一「前往个人渠道」入口，绝不自动扫码或发送；取消/`Esc` 还焦原按钮，同步成功自动关窗后还焦「开始对话」或重看态「返回原对话」），并保留「先进入工作区」。
+   - 右侧围绕「筹备周五 15:00 部门分享会」提供 4 幕可交互演示（交办、跟进、安排、整理），按容器宽度自适应紧凑导航；点击「重置」还焦当前幕签；底部「带入真实草稿」只填入开头示例请求且不自动发送。
+   - 点击「修改」打开个性化弹窗（`XtworkChiefPersonalizeDialog`）：取消/`Esc` 放弃修改，空名称禁用保存并提示 `role="alert"`。
 2. **旧版回归首屏入口（`XtworkLegacyImportDialog`）**
-   - 首屏直接提供「从旧版小瞳 Work 导入」入口，复用正式 `XtworkLegacyImportSection`（不引入 Proma 入口，未点击检测前不后台扫描本机目录）。
-   - 未配置模型时仍可完成检测、预览、确认并打开原记录回看。
-3. **已有 v2 用户与重看引导（`XtworkHelpMenu` + `XtworkOnboardingHosts`）**
+   - 首屏左侧底部常驻「导入旧版对话」入口，复用正式 `XtworkLegacyImportSection`（无 Proma，未点检测不后台扫盘），未配模型也能检测、预览、确认并回看原记录。
+3. **已有 v2 用户、帮助重看与「新版有什么变化」（`XtworkHelpMenu` + `XtworkOnboardingHosts` + `XtworkWhatsNewDrawer`）**
    - 已有总主管用户（服务端 `leaders/primary` 返回 `onboardingRequired: false`）直接进入工作区，不弹出阻塞引导。
    - 侧边栏底部常驻「帮助与引导」（Kubai `CompassIcon`）菜单，可随时打开「重新打开首次上手引导」「查看新版有什么变化」「从旧版小瞳 Work 导入」。
-   - 重看引导以浮层承载，不卸载当前对话视图；关闭或按 `Esc` 回到原具体对话与焦点位置，且不影响待处理请求、任务卡片与现有草稿。重看中点选示例若总主管已有草稿，会另开无项目草稿填入，不覆盖原有草稿。
+   - 重看引导与「新版有什么变化」均复用同一份 `xtworkOnboardingContent.ts` 与 `XtworkWalkthroughStage` 单套导航，每步只保留对应真实工作区快捷入口（总主管对话、模型渠道、待办、日程、笔记、导入旧版），关闭或按 `Esc` 回到原具体对话与焦点位置，且不影响待处理请求、任务卡片与现有草稿；重看中填入示例若总主管已有草稿，会另开无项目草稿填入，不覆盖原有草稿。
 
 ## 模型就绪态与全路径发送保护
 

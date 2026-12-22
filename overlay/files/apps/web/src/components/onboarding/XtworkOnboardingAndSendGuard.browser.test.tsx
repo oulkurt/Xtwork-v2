@@ -48,6 +48,7 @@ import {
   useModelChannelsState,
 } from "../xtwork/modelChannelsStore";
 import { XtworkOnboardingHosts } from "./XtworkOnboardingHosts";
+import { ONBOARDING_DEMO_PROMPT_ZH } from "./xtworkOnboardingContent";
 import { resetXtworkOnboardingUiForTests } from "./xtworkOnboardingStore";
 
 const testEnv = vi.hoisted(() => ({
@@ -163,21 +164,28 @@ afterEach(() => {
   });
 });
 
-it("personalization Cancel and Esc discard edits, empty name disables Save, Save applies, and starter fills editable draft without auto-sending", async () => {
+it("personalization Cancel and Esc discard edits, empty name disables Save, Save applies, walkthrough and connect modal preserve state, and demo prompt fills editable draft without auto-sending", async () => {
   stubDesktopBridge();
   await page.viewport(1280, 900);
 
   const createdBodies: Record<string, unknown>[] = [];
+  let channelsStatus: "error" | "waiting" | "disconnected" = "error";
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.endsWith("/api/xtwork/model-channels")) {
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        if (channelsStatus === "error") {
+          return jsonResponse({ error: "temporary timeout" }, 503);
+        }
         return jsonResponse({
           catalogVersion: "test",
           catalog: [],
           channels: [],
-          companyAuth: { phase: "signed-out", revision: 1 },
+          companyAuth:
+            channelsStatus === "waiting"
+              ? { phase: "waiting", revision: 2, authUrl: "https://work.weixin.qq.com/mock" }
+              : { phase: "signed-out", revision: 1 },
           oauthSessions: [],
           defaultModelSlug: null,
           enabledModelCount: 0,
@@ -228,25 +236,59 @@ it("personalization Cancel and Esc discard edits, empty name disables Save, Save
   );
 
   await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-model-status")).toHaveAttribute(
+    "data-model-status",
+    "error",
+  );
+  channelsStatus = "disconnected";
+  await page.getByTestId("onboarding-model-retry-btn").click();
+  await expect.element(page.getByTestId("onboarding-model-status")).toHaveAttribute(
+    "data-model-status",
+    "disconnected",
+  );
+  await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
 
   await page.getByTestId("chief-onboarding-customize-btn").click();
   await expect.element(page.getByTestId("chief-personalize-dialog")).toBeVisible();
   await page.getByTestId("chief-onboarding-name").fill("临时取消名");
   await page.getByTestId("chief-personalize-cancel").click();
-  await expect.element(page.getByTestId("chief-onboarding-title")).toHaveTextContent("和「小瞳」开始今天的工作");
+  await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("小瞳");
 
   await page.getByTestId("chief-onboarding-customize-btn").click();
   await page.getByTestId("chief-onboarding-name").fill("   ");
   await expect.element(page.getByTestId("chief-personalize-name-error")).toBeVisible();
   await expect.element(page.getByTestId("chief-personalize-save")).toBeDisabled();
   await userEvent.keyboard("{Escape}");
-  await expect.element(page.getByTestId("chief-onboarding-title")).toHaveTextContent("和「小瞳」开始今天的工作");
+  await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("小瞳");
 
   await page.getByTestId("chief-onboarding-customize-btn").click();
   await page.getByTestId("chief-onboarding-name").fill("小星");
   await page.getByTestId("chief-personalize-save").click();
-  await expect.element(page.getByTestId("chief-onboarding-title")).toHaveTextContent("和「小星」开始今天的工作");
-  await expect.element(page.getByTestId("chief-onboarding-submit")).toHaveTextContent("直接开始工作");
+  await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("小星");
+
+  await page.getByTestId("onboarding-chapter-cards").click();
+  await expect.element(page.getByTestId("onboarding-stage-cards")).toBeVisible();
+  await page.getByTestId("onboarding-demo-quote-btn").click();
+  await page.getByTestId("onboarding-demo-answer-sample").click();
+  await expect.element(page.getByTestId("onboarding-demo-decision-status")).toHaveTextContent("已确认");
+  await page.getByTestId("onboarding-demo-reset").click();
+  expect(document.activeElement?.getAttribute("data-testid")).toBe("onboarding-chapter-cards");
+  expect(createdBodies).toHaveLength(0);
+
+  await page.getByTestId("chief-onboarding-connect-btn").click();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-open-channels-btn")).toBeVisible();
+  const standaloneCard = document.querySelector<HTMLButtonElement>(
+    '[data-testid="onboarding-connect-dialog"] .xt-badge-card',
+  );
+  expect(standaloneCard?.getAttribute("aria-label")).not.toContain("拖到模型");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+  await expect
+    .poll(() => document.activeElement?.getAttribute("data-testid"))
+    .toBe("chief-onboarding-connect-btn");
+  await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("小星");
+  await expect.element(page.getByTestId("onboarding-stage-cards")).toBeVisible();
 
   await page.getByTestId("onboarding-starter-work-to-todos").click();
   await expect.element(page.getByTestId("workspace-shell")).toBeVisible();
@@ -257,7 +299,7 @@ it("personalization Cancel and Esc discard edits, empty name disables Save, Save
   const draft = useComposerDraftStore
     .getState()
     .getComposerDraft(scopeThreadRef(testEnv.primaryEnvironmentId, ThreadId.make("xtwork-leader-main")));
-  expect(draft?.prompt).toBe("帮我把这周的工作安排整理成待办清单，先挑出最急的两件");
+  expect(draft?.prompt).toBe(ONBOARDING_DEMO_PROMPT_ZH);
 });
 
 it("opens legacy import from first screen without background scanning and without Proma, and supports Help menu reopen without disturbing drafts", async () => {
@@ -853,4 +895,146 @@ it("blocks Enter submission in ChatComposer when no model is ready or selected p
   await userEvent.keyboard("{Enter}");
   expect(onSend).not.toHaveBeenCalled();
   expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("先整理本周最急两件事");
+});
+
+it("restores focus to Start chatting or Return after standalone company sync succeeds while keeping normal launch focus untouched", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const signedInFailedState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [],
+    companyAuth: {
+      phase: "signed-in" as const,
+      revision: 2,
+      member: { subject: "u1", userId: 1, name: "Mizu", username: "mizu" },
+      error: "upstream sync timeout",
+    },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: 0,
+    zeroChannelState: true,
+  };
+  const signedInReadyState = {
+    ...signedInFailedState,
+    channels: [
+      {
+        id: "xiaotong-work-team",
+        name: "公司团队",
+        provider: "company-team",
+        baseUrl: "",
+        enabled: true,
+        hasCredentials: true,
+        isTeamChannel: true,
+        mixEnabled: true,
+        immutableFields: [],
+        createdAt: 1,
+        updatedAt: 1,
+        models: [{ id: "mix", name: "混合", enabled: true }],
+      },
+    ],
+    companyAuth: {
+      phase: "signed-in" as const,
+      revision: 3,
+      member: { subject: "u1", userId: 1, name: "Mizu", username: "mizu" },
+    },
+    defaultModelSlug: "xiaotong-work-team/mix",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  };
+
+  let currentChannelsState: Record<string, unknown> = signedInFailedState;
+  let resolveSync!: (response: Response) => void;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary")) {
+        return Promise.resolve(
+          jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true }),
+        );
+      }
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return Promise.resolve(jsonResponse(currentChannelsState));
+      }
+      if (url.endsWith("/api/xtwork/channels/company/sync")) {
+        return new Promise<Response>((resolve) => {
+          resolveSync = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({}));
+    }),
+  );
+
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div>READY</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+    expect(document.activeElement?.getAttribute("data-testid")).not.toBe("chief-onboarding-submit");
+
+    await page.getByTestId("chief-onboarding-connect-btn").click();
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    const standaloneCard = document.querySelector<HTMLButtonElement>(
+      '[data-testid="onboarding-connect-dialog"] .xt-badge-card',
+    );
+    expect(standaloneCard?.getAttribute("aria-label")).toContain("点击同步");
+    expect(standaloneCard?.getAttribute("aria-label")).not.toContain("拖到模型");
+
+    await page.getByRole("button", { name: "重新同步" }).click();
+    await expect.element(page.getByRole("heading", { name: "正在同步公司模型" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "请稍候…" })).toBeVisible();
+
+    currentChannelsState = signedInReadyState;
+    resolveSync(
+      jsonResponse({ state: signedInReadyState, models: [{ id: "mix", name: "混合", enabled: true }] }),
+    );
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    await expect.element(page.getByTestId("chief-onboarding-submit")).toHaveTextContent("开始对话");
+    await expect
+      .poll(() => document.activeElement?.getAttribute("data-testid"))
+      .toBe("chief-onboarding-submit");
+  }
+
+  resetModelChannelsStoreForTests();
+  currentChannelsState = signedInFailedState;
+  setLeaderDirectorySnapshot([makeLeader("leader-default", "小瞳", "xtwork-leader-main")]);
+  setPrimaryLeaderState({ primaryLeaderId: "leader-default", onboardingRequired: false });
+
+  await using _reopenScreen = await render(
+    <ToastProvider>
+      <TooltipProvider>
+        <SidebarProvider>
+          <XtworkHelpMenu />
+          <XtworkOnboardingHosts />
+        </SidebarProvider>
+      </TooltipProvider>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await page.getByTestId("sidebar-help-menu-trigger").click();
+  await page.getByTestId("help-reopen-onboarding-item").click();
+  await expect.element(page.getByTestId("reopened-onboarding-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+
+  await page.getByTestId("chief-onboarding-connect-btn").click();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await page.getByRole("button", { name: "重新同步" }).click();
+  currentChannelsState = signedInReadyState;
+  resolveSync(
+    jsonResponse({ state: signedInReadyState, models: [{ id: "mix", name: "混合", enabled: true }] }),
+  );
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+  await expect
+    .poll(() => document.activeElement?.getAttribute("data-testid"))
+    .toBe("onboarding-return-btn");
 });

@@ -1,58 +1,28 @@
 import {
   AlertCircleIcon,
   ArrowRightIcon,
-  CpuIcon,
+  CheckCircle2Icon,
   DownloadIcon,
-  FolderPlusIcon,
-  LayersIcon,
-  ListChecksIcon,
   Loader2Icon,
   PencilIcon,
-  SparklesIcon,
+  RefreshCwIcon,
+  ScanLineIcon,
 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigatorLang } from "../leader/leaderTypes";
 import { isLightAvatarBodyColor, parseNavigatorAvatar } from "../leader/navigatorAvatarModel";
 import { NavigatorBotAvatar } from "../leader/NavigatorBotAvatar";
 import { Button } from "../ui/button";
-import { useModelChannelsState } from "../xtwork/modelChannelsStore";
+import { XtworkBrandWordmark } from "../xtwork/XtworkBrandWordmark";
+import {
+  refreshModelChannelsState,
+  useModelChannelsState,
+} from "../xtwork/modelChannelsStore";
 import "../xtwork/xtworkMotion.css";
 import type { ChiefProfileDraft } from "./XtworkChiefPersonalizeDialog";
-
-export interface OnboardingStarterItem {
-  readonly id: string;
-  readonly icon: "todo" | "layers" | "folder";
-  readonly titleZh: string;
-  readonly titleEn: string;
-  readonly descZh: string;
-  readonly descEn: string;
-}
-
-export const ONBOARDING_STARTER_ITEMS: readonly OnboardingStarterItem[] = [
-  {
-    id: "work-to-todos",
-    icon: "todo",
-    titleZh: "帮我把这周的工作安排整理成待办清单，先挑出最急的两件",
-    titleEn: "Turn this week's work plan into a todo list and highlight the top two urgent items",
-    descZh: "拆出的待办可在侧栏「待办」继续跟进",
-    descEn: "Track extracted items in sidebar Todo",
-  },
-  {
-    id: "parallel-prep",
-    icon: "layers",
-    titleZh: "帮我筹备本周重点事项：一边整理要点，一边核对需要我拍板的问题",
-    titleEn: "Help prepare this week's key milestones: summarize highlights and list decisions I need to make",
-    descZh: "小瞳会分头跟进，你可以在任务卡片上直接回复",
-    descEn: "Follows up in parallel, and you can reply right on each task card",
-  },
-  {
-    id: "no-project-notes",
-    icon: "folder",
-    titleZh: "把今天的会议纪要整理成一页行动清单，先存到无项目工作区",
-    titleEn: "Organize today's meeting notes into a one-page action list in the No project workspace",
-    descZh: "免建项目直接开聊，按日期整理产出，需要时随时原地保存为项目",
-    descEn: "Start without creating a project first, and save as a project in place anytime",
-  },
-];
+import { XtworkOnboardingConnectDialog } from "./XtworkOnboardingConnectDialog";
+import { XtworkWalkthroughStage } from "./XtworkWalkthroughStage";
+import { isValidChannelsState, resolveOnboardingModelStatus } from "./xtworkOnboardingContent";
 
 export interface XtworkOnboardingScreenProps {
   readonly mode: "initial" | "reopened";
@@ -78,84 +48,75 @@ export function XtworkOnboardingScreen({
   onPrimaryAction,
 }: XtworkOnboardingScreenProps) {
   const isEn = useNavigatorLang() === "en";
-  const channelsState = useModelChannelsState(true).state;
-  const avatarLight = isLightAvatarBodyColor(parseNavigatorAvatar(chiefDraft.avatar).color);
+  const modelStore = useModelChannelsState(true);
+  const modelStatus = resolveOnboardingModelStatus(modelStore, isEn);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const connectButtonRef = useRef<HTMLButtonElement | null>(null);
+  const postSyncFocusRef = useRef<HTMLButtonElement | null>(null);
+  const retryFocusPendingRef = useRef(false);
 
-  const hasEnabledModel =
-    channelsState !== null &&
-    (channelsState.enabledModelCount > 0 || channelsState.defaultModelSlug === "xtwork/standard");
-
-  const readyChannelName = (() => {
-    if (!channelsState) return null;
-    if (channelsState.defaultModelSlug) {
-      const channelId = channelsState.defaultModelSlug.split("/")[0];
-      const matched = channelsState.channels.find(
-        (channel) => channel.id === channelId && channel.enabled,
-      );
-      if (matched?.name.trim()) return matched.name.trim();
+  useEffect(() => {
+    if (
+      !retryFocusPendingRef.current ||
+      modelStatus.kind === "error" ||
+      modelStatus.kind === "checking"
+    ) {
+      return;
     }
-    const firstEnabled = channelsState.channels.find(
-      (channel) => channel.enabled && channel.models.some((model) => model.enabled),
-    );
-    return firstEnabled?.name.trim() || null;
-  })();
+    retryFocusPendingRef.current = false;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) {
+      return;
+    }
+    const target = connectButtonRef.current?.isConnected
+      ? connectButtonRef.current
+      : postSyncFocusRef.current?.isConnected
+        ? postSyncFocusRef.current
+        : null;
+    target?.focus({ preventScroll: true });
+  }, [modelStatus.kind]);
 
-  const modelStatusSummary =
-    channelsState === null
+  const avatarLight = isLightAvatarBodyColor(parseNavigatorAvatar(chiefDraft.avatar).color);
+  const chiefDisplayName = chiefDraft.name.trim() || (isEn ? "Xiaotong" : "小瞳");
+  const needsModelAction =
+    modelStatus.kind === "disconnected" ||
+    modelStatus.kind === "waiting" ||
+    modelStatus.kind === "signed-in-no-model" ||
+    modelStatus.kind === "sync-failed";
+
+  const connectButtonLabel =
+    modelStatus.kind === "waiting"
       ? isEn
-        ? "No model connected yet — write drafts or import and read legacy chats first."
-        : "未连接模型，可先写草稿或导入回看旧版对话。"
-      : hasEnabledModel
-        ? channelsState.enabledModelCount === 0 &&
-          channelsState.defaultModelSlug === "xtwork/standard"
-          ? isEn
-            ? "Model ready (default: Standard)"
-            : "模型已就绪（当前默认：标准）"
-          : readyChannelName
-            ? channelsState.enabledModelCount > 1
-              ? isEn
-                ? `Model ready: using ${readyChannelName} (${channelsState.enabledModelCount} models available)`
-                : `模型已就绪：当前使用「${readyChannelName}」，可用 ${channelsState.enabledModelCount} 个模型`
-              : isEn
-                ? `Model ready: using ${readyChannelName}`
-                : `模型已就绪：当前使用「${readyChannelName}」`
-            : isEn
-              ? `Model ready (${channelsState.enabledModelCount} available)`
-              : `模型已就绪，当前可用 ${channelsState.enabledModelCount} 个模型`
-        : channelsState.companyAuth.phase === "signed-in" && channelsState.companyAuth.error
-          ? isEn
-            ? "Verified with WeCom, but model sync failed — retry or add a personal channel inside."
-            : "已验证企业微信，但模型同步失败；进入后可重试或配置个人渠道。"
-          : channelsState.companyAuth.phase === "signed-in"
-            ? isEn
-              ? "Verified with WeCom, but no company models are enabled yet."
-              : "已验证企业微信，暂无可用公司模型；进入后可查看渠道或配置个人渠道。"
-            : isEn
-              ? "No model connected yet — write drafts first, then connect WeCom badge or a personal channel inside."
-              : "未连接模型，可先写草稿；进入后可用企业微信领工牌或配置个人渠道。";
+        ? "View verification"
+        : "查看工牌验证"
+      : modelStatus.kind === "sync-failed"
+        ? isEn
+          ? "Retry or manage models"
+          : "重试同步或连接模型"
+        : isEn
+          ? "Connect a model"
+          : "连接模型";
 
   return (
     <div
       data-testid={mode === "initial" ? "chief-navigator-onboarding" : "reopened-onboarding-view"}
-      className="xtwork-panel-enter-fade mx-auto flex w-full max-w-[700px] flex-col gap-3.5 sm:gap-4"
+      className="xtwork-panel-enter-fade mx-auto flex w-full max-w-[1120px] flex-col gap-5"
     >
       {mode === "reopened" ? (
         <div
           role="status"
           data-testid="reopened-onboarding-notice"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/50 px-3 py-2 text-xs text-foreground"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/40 px-4 py-2.5 text-[13px] text-foreground"
         >
-          <span className="flex min-w-0 flex-1 items-center gap-2">
-            <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />
-            <span className="xtwork-cjk-prose min-w-0">
-              {isEn
-                ? "Reviewing onboarding guide — your conversation, pending items, tasks, and drafts remain untouched."
-                : "正在重看上手引导，原有对话、待处理项、任务与草稿均已保留。"}
-            </span>
+          <span className="xtwork-cjk-prose min-w-0 flex-1">
+            {isEn
+              ? "Your conversation, pending items, and drafts stay untouched."
+              : "正在重看引导，原有对话、待处理与草稿都会保留。"}
           </span>
           <Button
+            ref={postSyncFocusRef}
             type="button"
-            size="xs"
+            size="sm"
             variant="default"
             data-testid="onboarding-return-btn"
             onClick={onPrimaryAction}
@@ -165,210 +126,296 @@ export function XtworkOnboardingScreen({
         </div>
       ) : null}
 
-      <div className="flex items-start gap-3">
-        <div
-          aria-hidden="true"
-          className={`flex size-11 shrink-0 items-center justify-center rounded-[14px] border border-border shadow-2xs sm:size-12 ${
-            avatarLight ? "bg-foreground/[0.06] dark:bg-white/10" : "bg-muted/50"
-          }`}
-        >
-          <NavigatorBotAvatar
-            avatar={chiefDraft.avatar}
-            size={36}
-            still
-            testId="chief-onboarding-avatar-preview"
-          />
-        </div>
-        <div className="min-w-0 flex-1">
-          <h1
-            data-testid="chief-onboarding-title"
-            className="xtwork-cjk-heading text-lg font-semibold tracking-tight text-foreground sm:text-[21px]"
-          >
-            {isEn ? `Start today's work with ${chiefDraft.name}` : `和「${chiefDraft.name}」开始今天的工作`}
-          </h1>
-          <p className="xtwork-cjk-prose mt-1 text-[13px] leading-relaxed text-muted-foreground">
-            {isEn
-              ? `"${chiefDraft.name}" acts as your Chief Navigator — coordinating goals, parallel work threads, and summaries.`
-              : `「${chiefDraft.name}」会作为你的总主管，帮你统筹目标、分头跟进并汇总结果。`}
-          </p>
-          <div className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
-            <span>{isEn ? "Role" : "当前职责"}</span>
-            <span
-              data-testid="chief-onboarding-current-role"
-              className="max-w-full rounded-md border border-border bg-muted/45 px-2 py-0.5 text-foreground"
+      <div className="grid grid-cols-1 items-start gap-7 min-[900px]:grid-cols-[316px_minmax(0,1fr)] min-[900px]:gap-7 lg:grid-cols-[364px_minmax(0,1fr)] lg:gap-10">
+        <div className="flex min-w-0 flex-col gap-5 min-[900px]:pt-2">
+          <XtworkBrandWordmark size="standalone" classicOverride />
+
+          <div className="space-y-2.5">
+            <h1
+              data-testid="chief-onboarding-title"
+              className="xtwork-cjk-heading text-[26px] font-semibold tracking-tight text-foreground sm:text-[32px] sm:leading-[1.18]"
             >
-              “{chiefDraft.role}”
-            </span>
-            <button
-              type="button"
-              data-testid="chief-onboarding-customize-btn"
-              disabled={submitting}
-              onClick={onOpenCustomize}
-              className="inline-flex items-center gap-1 rounded-sm font-medium text-primary underline decoration-primary/40 underline-offset-3 transition-colors hover:decoration-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <PencilIcon className="size-3" aria-hidden="true" />
-              <span>{isEn ? "Edit name or role" : "修改名称或职责"}</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {mode === "initial" ? (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <Button
-            type="button"
-            size="default"
-            variant="default"
-            data-testid="chief-onboarding-submit"
-            disabled={submitting || !chiefDraft.name.trim()}
-            className="min-w-0 max-sm:w-full sm:px-5"
-            onClick={onPrimaryAction}
-          >
-            {submitting ? (
-              <Loader2Icon className="size-4 motion-safe:animate-spin" aria-hidden="true" />
-            ) : (
-              <SparklesIcon className="size-4" aria-hidden="true" />
-            )}
-            <span>{isEn ? "Start working" : "直接开始工作"}</span>
-          </Button>
-          <span className="xtwork-cjk-prose text-xs text-muted-foreground">
-            {isEn ? "Name and role can be changed anytime." : "名称和职责以后也能改"}
-          </span>
-        </div>
-      ) : null}
-
-      {submitError ? (
-        <div
-          data-testid="chief-onboarding-error"
-          role="alert"
-          className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/8 px-3 py-2 text-xs text-destructive"
-        >
-          <AlertCircleIcon className="size-3.5 shrink-0" aria-hidden="true" />
-          <span>{submitError}</span>
-        </div>
-      ) : null}
-
-      <section
-        aria-label={isEn ? "Import from legacy Xiaotong Work" : "从旧版小瞳 Work 导入"}
-        data-testid="onboarding-legacy-return-banner"
-        className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border bg-muted/35 px-3.5 py-2.5"
-      >
-        <div className="flex min-w-0 flex-1 items-start gap-2.5">
-          <span className="mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
-            <DownloadIcon className="size-3.5" aria-hidden="true" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="xtwork-cjk-heading text-[13px] font-medium text-foreground">
-              {isEn ? "Restore legacy Xiaotong Work chats" : "从旧版小瞳 Work 找回历史对话"}
-            </div>
-            <p className="xtwork-cjk-prose mt-0.5 text-xs leading-relaxed text-muted-foreground">
+              {isEn ? "Welcome to Xiaotong Work" : "欢迎来到小瞳 Work"}
+            </h1>
+            <p className="xtwork-cjk-prose text-[15px] leading-relaxed text-muted-foreground">
               {isEn
-                ? "Detect → Preview → Confirm. Original files stay untouched; readable without a model."
-                : "检测 → 预览 → 确认；不会改旧文件，没配模型也能回看。"}
+                ? "Hand tasks to Xiaotong and keep progress and schedule in one place."
+                : "把任务交给小瞳，随时跟进进度和日程。"}
             </p>
           </div>
-        </div>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          data-testid="chief-onboarding-legacy-import-btn"
-          disabled={submitting}
-          className="shrink-0 max-sm:w-full"
-          onClick={onOpenLegacyImport}
-        >
-          <DownloadIcon className="size-3.5" aria-hidden="true" />
-          <span>{isEn ? "Import legacy chats" : "从旧版小瞳 Work 导入"}</span>
-        </Button>
-      </section>
 
-      <section
-        aria-label={isEn ? "Try a starter prompt" : "点一条填入草稿试试"}
-        className="space-y-2"
-      >
-        <div className="text-xs font-medium text-muted-foreground">
-          {isEn
-            ? "Pick an example to fill an editable draft (never auto-sends)"
-            : "点一条填入可编辑草稿，不会自动发送"}
-        </div>
-        <div className="flex flex-col gap-2">
-          {ONBOARDING_STARTER_ITEMS.map((item) => {
-            const title = isEn ? item.titleEn : item.titleZh;
-            const chiefName = chiefDraft.name.trim() || (isEn ? "Xiaotong" : "小瞳");
-            const desc =
-              item.id === "parallel-prep"
-                ? isEn
-                  ? `${chiefName} follows up in parallel, and you can reply right on each task card`
-                  : `${chiefName}会分头跟进，你可以在任务卡片上直接回复`
-                : isEn
-                  ? item.descEn
-                  : item.descZh;
-            const Icon =
-              item.icon === "todo"
-                ? ListChecksIcon
-                : item.icon === "layers"
-                  ? LayersIcon
-                  : FolderPlusIcon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-testid={`onboarding-starter-${item.id}`}
-                disabled={submitting}
-                onClick={() => onPickStarter(title)}
-                className="xtwork-press group flex w-full flex-col gap-1.5 rounded-xl border border-border bg-card px-3.5 py-2.5 text-left transition-colors hover:border-border/90 hover:bg-accent/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
+          <div
+            data-testid="chief-onboarding-persona"
+            className="flex flex-wrap items-center justify-between gap-2 py-0.5"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div
+                aria-hidden="true"
+                className={`flex size-9 shrink-0 items-center justify-center rounded-xl ${
+                  avatarLight
+                    ? "bg-foreground/[0.06] ring-1 ring-border/70 dark:bg-white/10"
+                    : "bg-muted/70"
+                }`}
               >
-                <span className="flex min-w-0 flex-1 items-start gap-2.5">
-                  <span className="mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/45 text-muted-foreground group-hover:text-foreground">
-                    <Icon className="size-4" aria-hidden="true" />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="xtwork-cjk-prose block text-[13px] font-medium leading-snug text-foreground">
-                      {title}
-                    </span>
-                    <span className="xtwork-cjk-prose mt-0.5 block text-xs leading-relaxed text-muted-foreground">
-                      {desc}
-                    </span>
-                  </span>
+                <NavigatorBotAvatar
+                  avatar={chiefDraft.avatar}
+                  size={28}
+                  still
+                  testId="chief-onboarding-avatar-preview"
+                />
+              </div>
+              <div className="flex min-w-0 items-center gap-1.5 text-[14px]">
+                <span className="text-muted-foreground">
+                  {isEn ? "Assistant" : "你的助手"}
                 </span>
-                <span className="inline-flex shrink-0 items-center gap-1 self-end text-xs font-medium text-primary sm:self-center">
-                  <span>{isEn ? "Fill draft" : "填入草稿"}</span>
-                  <ArrowRightIcon className="size-3.5" aria-hidden="true" />
+                <span
+                  data-testid="chief-onboarding-persona-name"
+                  className="truncate font-semibold text-foreground"
+                >
+                  {chiefDisplayName}
                 </span>
-              </button>
-            );
-          })}
-        </div>
-      </section>
+              </div>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              data-testid="chief-onboarding-customize-btn"
+              disabled={submitting}
+              className="h-8 px-2.5 text-[13px] text-muted-foreground hover:text-foreground"
+              onClick={onOpenCustomize}
+            >
+              <PencilIcon className="size-3.5" aria-hidden="true" />
+              <span>{isEn ? "Customize" : "修改"}</span>
+            </Button>
+          </div>
 
-      <div
-        role="status"
-        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
-      >
-        <span className="flex min-w-0 flex-1 items-start gap-2">
-          <CpuIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-          <span className="xtwork-cjk-prose min-w-0 leading-relaxed">{modelStatusSummary}</span>
-        </span>
-        {mode === "reopened" && onOpenChannels && !hasEnabledModel ? (
-          <Button type="button" size="xs" variant="outline" onClick={onOpenChannels}>
-            {isEn ? "Model channels" : "前往模型渠道"}
-          </Button>
-        ) : null}
+          <div className="flex flex-col gap-3">
+            <div
+              role="status"
+              data-testid="onboarding-model-status"
+              data-model-status={modelStatus.kind}
+              className="flex flex-col gap-1 text-[13.5px]"
+            >
+              <div className="flex items-start gap-2">
+                {modelStatus.kind === "ready" ? (
+                  <CheckCircle2Icon
+                    className="mt-0.5 size-4 shrink-0 text-emerald-700 dark:text-emerald-300"
+                    aria-hidden="true"
+                  />
+                ) : modelStatus.kind === "checking" || modelStatus.kind === "waiting" ? (
+                  <Loader2Icon
+                    className="mt-0.5 size-4 shrink-0 text-muted-foreground motion-safe:animate-spin"
+                    aria-hidden="true"
+                  />
+                ) : modelStatus.kind === "error" || modelStatus.kind === "sync-failed" ? (
+                  <AlertCircleIcon
+                    className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-300"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ScanLineIcon
+                    className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                )}
+                <span
+                  className={`xtwork-cjk-prose min-w-0 flex-1 leading-relaxed ${
+                    modelStatus.kind === "ready" ||
+                    modelStatus.kind === "error" ||
+                    modelStatus.kind === "sync-failed"
+                      ? "font-medium text-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                >
+                  {modelStatus.summaryText}
+                </span>
+                {modelStatus.kind === "error" ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="onboarding-model-retry-btn"
+                    className="h-7 shrink-0 px-2 text-[13px]"
+                    onClick={() => {
+                      retryFocusPendingRef.current = true;
+                      void refreshModelChannelsState().then((next) => {
+                        if (!isValidChannelsState(next)) retryFocusPendingRef.current = false;
+                      });
+                    }}
+                  >
+                    <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+                    <span>{isEn ? "Retry" : "重试"}</span>
+                  </Button>
+                ) : null}
+              </div>
+              {modelStatus.detailError && modelStatus.kind === "sync-failed" ? (
+                <p className="xtwork-cjk-prose pl-6 text-[12.5px] text-muted-foreground">
+                  {modelStatus.detailError}
+                </p>
+              ) : null}
+            </div>
+
+            {mode === "initial" ? (
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+                {needsModelAction ? (
+                  <>
+                    <Button
+                      ref={connectButtonRef}
+                      type="button"
+                      size="default"
+                      variant="default"
+                      data-testid="chief-onboarding-connect-btn"
+                      disabled={submitting}
+                      className="h-10 w-full px-5 text-[14px] font-medium sm:w-auto"
+                      onClick={() => setConnectOpen(true)}
+                    >
+                      <ScanLineIcon className="size-4" aria-hidden="true" />
+                      <span>{connectButtonLabel}</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="default"
+                      variant="outline"
+                      data-testid="chief-onboarding-submit"
+                      disabled={submitting || !chiefDraft.name.trim()}
+                      className="h-10 w-full px-4 text-[14px] sm:w-auto"
+                      onClick={onPrimaryAction}
+                    >
+                      {submitting ? (
+                        <Loader2Icon
+                          className="size-4 motion-safe:animate-spin"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <ArrowRightIcon className="size-4" aria-hidden="true" />
+                      )}
+                      <span>{isEn ? "Enter workspace first" : "先进入工作区"}</span>
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      ref={postSyncFocusRef}
+                      type="button"
+                      size="default"
+                      variant="default"
+                      data-testid="chief-onboarding-submit"
+                      disabled={submitting || !chiefDraft.name.trim()}
+                      className="h-10 w-full px-5 text-[14px] font-medium sm:w-auto"
+                      onClick={onPrimaryAction}
+                    >
+                      {submitting ? (
+                        <Loader2Icon
+                          className="size-4 motion-safe:animate-spin"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <ArrowRightIcon className="size-4" aria-hidden="true" />
+                      )}
+                      <span>
+                        {modelStatus.kind === "ready"
+                          ? isEn
+                            ? "Start chatting"
+                            : "开始对话"
+                          : isEn
+                            ? "Enter workspace"
+                            : "进入工作区"}
+                      </span>
+                    </Button>
+                    {modelStatus.kind === "error" ? (
+                      <Button
+                        ref={connectButtonRef}
+                        type="button"
+                        size="default"
+                        variant="outline"
+                        data-testid="chief-onboarding-connect-btn"
+                        disabled={submitting}
+                        className="h-10 w-full px-4 text-[14px] sm:w-auto"
+                        onClick={() => setConnectOpen(true)}
+                      >
+                        <ScanLineIcon className="size-4" aria-hidden="true" />
+                        <span>{isEn ? "Connect a model" : "连接模型"}</span>
+                      </Button>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            ) : needsModelAction ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  ref={connectButtonRef}
+                  type="button"
+                  size="sm"
+                  variant="default"
+                  data-testid="chief-onboarding-connect-btn"
+                  className="h-9 px-4 text-[13.5px]"
+                  onClick={() => setConnectOpen(true)}
+                >
+                  <ScanLineIcon className="size-4" aria-hidden="true" />
+                  <span>{connectButtonLabel}</span>
+                </Button>
+              </div>
+            ) : null}
+          </div>
+
+          {submitError ? (
+            <div
+              data-testid="chief-onboarding-error"
+              role="alert"
+              className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/8 px-3.5 py-2.5 text-[13px] text-destructive"
+            >
+              <AlertCircleIcon className="size-4 shrink-0" aria-hidden="true" />
+              <span>{submitError}</span>
+            </div>
+          ) : null}
+
+          <section
+            aria-label={isEn ? "Import from legacy Xiaotong Work" : "从旧版小瞳 Work 导入"}
+            data-testid="onboarding-legacy-return-banner"
+            className="flex flex-col gap-2.5 border-t border-border/60 pt-4 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="min-w-0">
+              <div className="xtwork-cjk-heading text-[13.5px] font-medium text-foreground">
+                {isEn ? "Legacy Xiaotong Work" : "旧版小瞳 Work"}
+              </div>
+              <p className="xtwork-cjk-prose mt-0.5 text-[13px] leading-snug text-muted-foreground">
+                {isEn ? "Original files stay untouched." : "不改旧文件，没配模型也能回看。"}
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              data-testid="chief-onboarding-legacy-import-btn"
+              disabled={submitting}
+              className="h-9 shrink-0 self-start border border-border/75 px-3 text-[13px] sm:self-center"
+              onClick={onOpenLegacyImport}
+            >
+              <DownloadIcon className="size-3.5" aria-hidden="true" />
+              <span>{isEn ? "Import legacy chats" : "导入旧版对话"}</span>
+            </Button>
+          </section>
+        </div>
+
+        <XtworkWalkthroughStage
+          chiefName={chiefDisplayName}
+          chiefAvatar={chiefDraft.avatar}
+          submitting={submitting}
+          onFillDemoDraft={onPickStarter}
+        />
       </div>
 
-      {mode === "reopened" ? (
-        <div className="flex justify-end">
-          <Button
-            type="button"
-            size="sm"
-            variant="default"
-            data-testid="onboarding-return-footer-btn"
-            onClick={onPrimaryAction}
-          >
-            {isEn ? "Return to conversation" : "返回原对话"}
-          </Button>
-        </div>
-      ) : null}
+      <XtworkOnboardingConnectDialog
+        open={connectOpen}
+        onOpenChange={setConnectOpen}
+        chiefDraft={chiefDraft}
+        postSyncFocusRef={postSyncFocusRef}
+        cancelFocusRef={connectButtonRef}
+        onOpenChannels={() => {
+          onOpenChannels?.();
+        }}
+      />
     </div>
   );
 }

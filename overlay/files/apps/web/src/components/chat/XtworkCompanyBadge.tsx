@@ -22,11 +22,19 @@ import { companyChannel, firstCompanyModel } from "./companyBadge";
 import { attachBadgeMotion } from "./companyBadgeMotion";
 import "./companyBadge.css";
 
-function BadgePortrait({ threadId, size }: { threadId: string | undefined; size: number }) {
+function BadgePortrait({
+  threadId,
+  size,
+  avatar,
+}: {
+  threadId: string | undefined;
+  size: number;
+  avatar?: string | undefined;
+}) {
   const { leaderByPinnedThreadId, leaders, primaryLeaderId } = useLeaderDirectory();
   const leader = leaderByPinnedThreadId.get(threadId ?? "") ??
     leaders.find((item) => item.id === primaryLeaderId);
-  return <NavigatorBotAvatar avatar={leader?.avatar} leaderId={leader?.id} size={size} still />;
+  return <NavigatorBotAvatar avatar={avatar ?? leader?.avatar} leaderId={leader?.id} size={size} still />;
 }
 
 export function CompanyBadgeControl(props: {
@@ -84,6 +92,8 @@ function Strap({ id }: { id: string }) {
 function BadgeCard(props: {
   label: string;
   threadId: string | undefined;
+  avatar?: string | undefined;
+  chiefName?: string | undefined;
   disabled: boolean;
   onVerify: () => void;
 }) {
@@ -112,13 +122,13 @@ function BadgeCard(props: {
         <span className="xt-badge-sleeve" aria-hidden="true">
           <span className="xt-badge-stock">
             <span className="xt-badge-ink">XTWork!</span>
-            <BadgePortrait threadId={props.threadId} size={44} />
+            <BadgePortrait threadId={props.threadId} size={44} avatar={props.avatar} />
             <span className="xt-badge-foil">
               <svg viewBox="0 0 20 20" fill="currentColor">
                 <path d="M11 3a7 7 0 1 0 6 9 7 7 0 0 1-6-9ZM15 3l.8 2.3L18 6l-2.2.7L15 9l-.8-2.3L12 6l2.2-.7Z" />
               </svg>
             </span>
-            <b>小瞳</b>
+            <b>{props.chiefName?.trim() || "小瞳"}</b>
             <span className="xt-badge-caption">{en ? "Team models" : "公司模型"}</span>
             <span className="xt-badge-bars">XTWork</span>
           </span>
@@ -131,12 +141,16 @@ function BadgeCard(props: {
 }
 
 export function XtworkCompanyBadge(props: {
-  catalog: ReadonlyArray<ServerProviderModel> | undefined;
-  threadId: string | undefined;
-  modelName: string | undefined;
-  canSelect: boolean;
-  onSelect: (slug: string) => void;
-  onSynced?: (() => void) | undefined;
+  catalog?: ReadonlyArray<ServerProviderModel> | undefined;
+  threadId?: string | undefined;
+  modelName?: string | undefined;
+  canSelect?: boolean | undefined;
+  standalone?: boolean | undefined;
+  avatar?: string | undefined;
+  chiefName?: string | undefined;
+  onSelect?: ((slug: string) => void) | undefined;
+  onSynced?: ((state: ModelChannelsStateView) => void) | undefined;
+  onCompleted?: (() => void) | undefined;
   onClose: () => void;
 }) {
   const en = useNavigatorLang() === "en";
@@ -145,6 +159,7 @@ export function XtworkCompanyBadge(props: {
   const primary = useRef<HTMLButtonElement>(null);
   const request = useRef<AbortController | null>(null);
   const ownedLogin = useRef<number | undefined>(undefined);
+  const completed = useRef(false);
   const [state, setState] = useState<ModelChannelsStateView>();
   const [error, setError] = useState<{ message: string; revision?: number }>();
   const [ownsLogin, setOwnsLogin] = useState(false);
@@ -161,6 +176,7 @@ export function XtworkCompanyBadge(props: {
       tray.current.closest("form")?.querySelector<HTMLElement>('[data-testid="composer-editor"]')
         ?.focus({ preventScroll: true });
     }
+    if (completed.current) props.onCompleted?.();
     props.onClose();
   });
 
@@ -171,9 +187,10 @@ export function XtworkCompanyBadge(props: {
   };
 
   const complete = useStableCallback((next: ModelChannelsStateView, startedEmpty: boolean) => {
+    completed.current = true;
     emitModelChannelsChanged();
-    const slug = firstCompanyModel(next, startedEmpty, props.canSelect);
-    if (slug) props.onSelect(slug);
+    const slug = firstCompanyModel(next, startedEmpty, props.canSelect === true);
+    if (slug) props.onSelect?.(slug);
     revealDesktopWindow();
     toastManager.add({
       type: "success",
@@ -197,7 +214,7 @@ export function XtworkCompanyBadge(props: {
     if (action !== "load") setError(undefined);
     if (action === "verify") primary.current?.focus({ preventScroll: true });
     const verifying = action === "verify";
-    const startedEmpty = verifying && !signedIn && state?.zeroChannelState === true && props.canSelect;
+    const startedEmpty = verifying && !signedIn && state?.zeroChannelState === true && props.canSelect === true;
     try {
       let next: ModelChannelsStateView;
       if (action === "cancel") {
@@ -244,7 +261,7 @@ export function XtworkCompanyBadge(props: {
         if (auth.phase !== "waiting" && auth.phase !== "connecting") {
           if (verifying) {
             emitModelChannelsChanged();
-            props.onSynced?.();
+            props.onSynced?.(next);
           }
           if (
             verifying &&
@@ -287,6 +304,7 @@ export function XtworkCompanyBadge(props: {
   useLayoutEffect(() => {
     primary.current?.focus({ preventScroll: true });
     const onKeyDown = (event: KeyboardEvent) => {
+      if (props.standalone) return;
       if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
       if (event.target instanceof Node && event.target !== document.body &&
           !tray.current?.closest("form")?.contains(event.target)) return;
@@ -303,7 +321,7 @@ export function XtworkCompanyBadge(props: {
       });
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [close]);
+  }, [close, props.standalone]);
   useLayoutEffect(() => {
     if (success && !tray.current?.getAnimations().length) close();
   }, [success, close]);
@@ -315,7 +333,7 @@ export function XtworkCompanyBadge(props: {
   };
   const retry = signedIn ? (en ? "Sync again" : "重新同步") : (en ? "Try again" : "重试");
   const action = waiting ? ownsLogin ? en ? "Cancel" : "取消验证" : en ? "Close" : "收起"
-    : syncingSignedIn ? en ? "Syncing…" : "同步中…"
+    : syncingSignedIn ? en ? "Please wait…" : "请稍候…"
     : failure ? retry
     : signedIn ? en ? "Sync again" : "重新同步"
     : en ? "Verify with WeCom" : "用企业微信验证";
@@ -327,21 +345,31 @@ export function XtworkCompanyBadge(props: {
         : en ? "Verification incomplete" : "验证未通过"
     : waiting ? en ? "Verify with WeCom" : "企业微信验证"
     : signedIn ? en ? "Xiaotong’s badge" : "小瞳的工牌"
+    : props.standalone ? en ? "WeCom company badge" : "刷企业微信工牌领模型"
     : en ? "Drag to “" + target + "”" : "拖到「" + target + "」上刷一下";
   const detail = failure ?? (waiting || syncingSignedIn
     ? phase === "waiting" ? en ? "Scan the QR code in your browser." : "请在浏览器中用企业微信扫码，完成后会自动返回。"
-      : syncingSignedIn ? en ? "Syncing available company models…" : "正在同步可用公司模型…"
+      : syncingSignedIn ? en ? "Your available model list will update automatically." : "完成后会自动更新可用模型列表，草稿不变。"
       : en ? "Checking model access…" : "正在核验公司模型权限…"
     : signedIn
       ? team ? en ? "Connected to company models. Manage your account in Settings." : "已连接公司模型。可以在模型渠道中管理或退出登录。"
         : en ? "Verified with WeCom, but no company models are enabled yet." : "已验证企业微信，但暂无可用公司模型，可点「重新同步」或前往模型渠道查看。"
+      : props.standalone ? en ? "Click the badge or button below to verify with WeCom. You can switch models anytime." : "点击工牌或下方按钮即可用企业微信验证，随时可切换其他模型。"
       : props.canSelect ? en ? "Or click the badge. This empty chat will use a company model after verification." : "也可以直接点卡身。验证通过后，这段空白对话将用公司模型。"
         : en ? "Or click the badge. Your model and draft will stay as they are." : "也可以直接点卡身。验证后保留当前模型和草稿，由你选择是否切换。");
+  const badgeCardLabel = props.standalone
+    ? signedIn
+      ? en ? "WeCom company badge, click to sync company models" : "企业微信工牌，点击同步公司模型"
+      : en ? "WeCom company badge, click to verify with WeCom" : "企业微信工牌，点击用企业微信验证"
+    : en ? "Drag the badge or strap to the model, or click to verify" : "拎挂绳或卡身拖到模型处，也可点卡身验证";
   return (
-    <div className="xt-badge-dock" data-composer-banner-surface="attached">
+    <div
+      className={props.standalone ? "xt-badge-dock xt-badge-dock-standalone" : "xt-badge-dock"}
+      data-composer-banner-surface={props.standalone ? undefined : "attached"}
+    >
       <div
         ref={tray}
-        role="dialog"
+        role={props.standalone ? "region" : "dialog"}
         aria-labelledby={titleId}
         className="xt-badge-tray"
         data-company-badge=""
@@ -351,8 +379,10 @@ export function XtworkCompanyBadge(props: {
         }}
       >
         <BadgeCard
-          label={en ? "Drag the badge or strap to the model, or click to verify" : "拎挂绳或卡身拖到模型处，也可点卡身验证"}
+          label={badgeCardLabel}
           threadId={props.threadId}
+          avatar={props.avatar}
+          chiefName={props.chiefName}
           disabled={disabled}
           onVerify={verify}
         />
@@ -377,7 +407,7 @@ export function XtworkCompanyBadge(props: {
             >
               {action}
             </button>
-            {signedIn || failure ? (
+            {!props.standalone && (signedIn || failure) ? (
               <button type="button" onClick={() => void navigate({ to: "/settings/channels" })}>
                 {en ? "Manage" : "管理"}
               </button>
@@ -385,14 +415,16 @@ export function XtworkCompanyBadge(props: {
               <button type="button" onClick={() => openExternalUrl(state.companyAuth.authUrl!)}>
                 {en ? "Reopen" : "重新打开"}
               </button>
-            ) : !waiting ? (
+            ) : !waiting && !props.standalone ? (
               <button type="button" onClick={close}>{en ? "Later" : "稍后"}</button>
             ) : null}
           </div>
         </div>
-        <button className="xt-badge-close" type="button" aria-label={en ? "Close badge" : "收起工牌"} onClick={close}>
-          <XIcon />
-        </button>
+        {!props.standalone ? (
+          <button className="xt-badge-close" type="button" aria-label={en ? "Close badge" : "收起工牌"} onClick={close}>
+            <XIcon />
+          </button>
+        ) : null}
       </div>
     </div>
   );

@@ -45,6 +45,7 @@ export interface ChiefNavigatorOnboardingGateProps {
 
 type PostOnboardingTarget =
   | { readonly kind: "chief"; readonly prefillPrompt?: string }
+  | { readonly kind: "channels" }
   | { readonly kind: "thread"; readonly threadId: string }
   | { readonly kind: "archived" };
 
@@ -221,6 +222,10 @@ export function ChiefNavigatorOnboardingGate({
           onboardingRequired: false,
         });
         emitNavigatorsChanged();
+        if (target.kind === "channels") {
+          void navigate({ to: "/settings/channels", replace: true });
+          return;
+        }
         if (target.kind === "thread" && primaryEnvironmentId) {
           void navigate({
             to: "/$environmentId/$threadId",
@@ -251,7 +256,9 @@ export function ChiefNavigatorOnboardingGate({
           const refreshed = await fetchPrimaryLeaderState().catch(() => null);
           if (refreshed && !refreshed.onboardingRequired) {
             emitNavigatorsChanged();
-            if (target.kind === "thread" && primaryEnvironmentId) {
+            if (target.kind === "channels") {
+              void navigate({ to: "/settings/channels", replace: true });
+            } else if (target.kind === "thread" && primaryEnvironmentId) {
               void navigate({
                 to: "/$environmentId/$threadId",
                 params: { environmentId: primaryEnvironmentId, threadId: target.threadId },
@@ -316,8 +323,8 @@ export function ChiefNavigatorOnboardingGate({
   }
 
   return (
-    <main className="flex h-dvh min-h-0 w-full flex-col overflow-y-auto bg-background px-4 py-6 text-foreground sm:px-6 sm:py-10">
-      <div className="my-auto w-full">
+    <main className="flex h-dvh min-h-0 w-full flex-col overflow-y-auto bg-background px-4 text-foreground max-[899px]:py-5 sm:px-7 min-[900px]:pt-[clamp(1.25rem,calc((100dvh-488px)*0.38),7.5rem)] min-[900px]:pb-10 lg:px-10 [@media(max-height:560px)]:py-4">
+      <div className="w-full">
         <XtworkOnboardingScreen
           mode="initial"
           chiefDraft={chiefDraft}
@@ -325,6 +332,9 @@ export function ChiefNavigatorOnboardingGate({
           submitError={submitError}
           onOpenCustomize={() => setCustomizeOpen(true)}
           onOpenLegacyImport={() => setLegacyImportOpen(true)}
+          onOpenChannels={() => {
+            void finalizeOnboarding({ kind: "channels" });
+          }}
           onPickStarter={(promptText) => {
             void finalizeOnboarding({ kind: "chief", prefillPrompt: promptText });
           }}
