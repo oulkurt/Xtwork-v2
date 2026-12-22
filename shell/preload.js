@@ -107,6 +107,14 @@
       await call("WriteClientState", "connection-catalog", catalog);
       return true;
     },
+    getComposerDrafts: async () => {
+      const raw = await call("ReadClientState", "composer-drafts");
+      return raw === null || raw === undefined || raw === "null" ? null : raw;
+    },
+    setComposerDrafts: async (drafts) => {
+      await call("WriteClientState", "composer-drafts", drafts === null ? "null" : drafts);
+      return true;
+    },
     pickFolder: (options = {}) => call("PickFolder", options),
     toLocalBackendPath: nothing,
     pickProjectFavicon: nothing,

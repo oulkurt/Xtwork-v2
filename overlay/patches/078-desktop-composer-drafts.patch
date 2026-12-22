@@ -1,0 +1,1263 @@
+diff --git a/apps/web/src/composerDraftStore.test.ts b/apps/web/src/composerDraftStore.test.ts
+index a04d00cb..b3f6269b 100644
+--- a/apps/web/src/composerDraftStore.test.ts
++++ b/apps/web/src/composerDraftStore.test.ts
+@@ -78,7 +78,11 @@ import { createMemoryStorage } from "./lib/storage";
+ 
+ import {
+   COMPOSER_DRAFT_STORAGE_KEY,
++  ensureComposerDraftsHydrated,
++  getDesktopComposerDraftPersistenceIssue,
++  retryDesktopComposerDraftSync,
+   subscribeComposerDraftModelReconciliation,
++  subscribeDesktopComposerDraftPersistenceIssue,
+   deriveEffectiveComposerModelState,
+   checkoutPullRequestUrlToLink,
+   clearComposerDraftsEnvironment,
+@@ -2954,3 +2958,383 @@ describe("composerDraftStore checkout pull request", () => {
+     }
+   });
+ });
++
++function createDesktopDraftHarness(initialRaw: string | null = null) {
++  let raw: string | null = initialRaw;
++  let readError: Error | null = null;
++  let writeError: Error | null = null;
++  let deferredReads: Array<{
++    resolve: (value: string | null) => void;
++    reject: (error: unknown) => void;
++  }> = [];
++  let deferNextRead = false;
++  let readCalls = 0;
++  let writeCalls = 0;
++
++  const bridge = {
++    xtwork: true,
++    getComposerDrafts: vi.fn((): Promise<string | null> => {
++      readCalls += 1;
++      if (deferNextRead) {
++        deferNextRead = false;
++        return new Promise<string | null>((resolve, reject) => {
++          deferredReads.push({ resolve, reject });
++        });
++      }
++      if (readError !== null) {
++        return Promise.reject(readError);
++      }
++      return Promise.resolve(raw);
++    }),
++    setComposerDrafts: vi.fn((next: string | null): Promise<boolean> => {
++      writeCalls += 1;
++      if (writeError !== null) {
++        return Promise.reject(writeError);
++      }
++      raw = next;
++      return Promise.resolve(true);
++    }),
++  };
++
++  return {
++    bridge,
++    getRaw: () => raw,
++    setReadError: (err: Error | null) => {
++      readError = err;
++    },
++    setWriteError: (err: Error | null) => {
++      writeError = err;
++    },
++    deferNextRead: () => {
++      deferNextRead = true;
++    },
++    resolveNextRead: (overrideRaw?: string | null) => {
++      const next = deferredReads.shift();
++      if (!next) throw new Error("No deferred read pending");
++      next.resolve(overrideRaw !== undefined ? overrideRaw : raw);
++    },
++    getReadCalls: () => readCalls,
++    getWriteCalls: () => writeCalls,
++    resetWriteCalls: () => {
++      writeCalls = 0;
++    },
++  };
++}
++
++function createDesktopWindowStub(bridge: unknown) {
++  return Object.assign(new EventTarget(), { desktopBridge: bridge });
++}
++
++async function flushMicrotasks(rounds = 6): Promise<void> {
++  for (let index = 0; index < rounds; index += 1) {
++    await Promise.resolve();
++  }
++}
++
++describe("composerDraftStore desktop cross-port persistence", () => {
++  afterEach(() => {
++    vi.useRealTimers();
++    vi.unstubAllGlobals();
++    vi.restoreAllMocks();
++    vi.resetModules();
++  });
++
++  it("restores no-model text, image, and file drafts across port restarts and isolates data dirs", async () => {
++    vi.useFakeTimers();
++    const profileADisk = createDesktopDraftHarness();
++    const profileBDisk = createDesktopDraftHarness();
++    const leaderRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("leader-default"));
++    const siblingRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("thread-sibling"));
++    const projectRef = scopeProjectRef(TEST_ENVIRONMENT_ID, ProjectId.make("project-onboarding"));
++    const draftSessionId = DraftId.make("draft-onboarding");
++    const imageDataUrl = `data:image/png;base64,${btoa("png-bytes")}`;
++    const localStoragePort1 = createMemoryStorage();
++
++    vi.stubGlobal("localStorage", localStoragePort1);
++    vi.stubGlobal("window", createDesktopWindowStub(profileADisk.bridge));
++    vi.resetModules();
++    const port1 = await import("./composerDraftStore");
++    await port1.ensureComposerDraftsHydrated();
++    expect(profileADisk.getWriteCalls()).toBe(0);
++
++    const store1 = port1.useComposerDraftStore.getState();
++    store1.setPrompt(leaderRef, "未配模型时先写一段总主管草稿");
++    store1.setPrompt(leaderRef, "未配模型时先写一段总主管草稿（合并防抖）");
++    expect(profileADisk.getWriteCalls()).toBe(0);
++    store1.addImages(leaderRef, [
++      makeImage({ id: "img-1", name: "board.png", previewUrl: "blob:board", sizeBytes: 9 }),
++    ]);
++    await store1.syncPersistedAttachments(leaderRef, [
++      {
++        id: "img-1",
++        name: "board.png",
++        mimeType: "image/png",
++        sizeBytes: 9,
++        dataUrl: imageDataUrl,
++      },
++    ]);
++    store1.addFiles(leaderRef, [
++      makeFile("file-uploaded"),
++      { ...makeFile("file-marker"), name: "notes.txt", mimeType: "text/plain" },
++    ]);
++    store1.setFileUpload(leaderRef, "file-uploaded", TEST_ENVIRONMENT_ID, "att-uploaded-1");
++    store1.setPrompt(siblingRef, "另一条线程的独立草稿");
++    store1.setProjectDraftThreadId(projectRef, draftSessionId, {
++      threadId: ThreadId.make("thread-draft-onboarding"),
++    });
++    store1.setPrompt(draftSessionId, "新建草稿会话内容");
++    await vi.advanceTimersByTimeAsync(300);
++    await flushMicrotasks();
++
++    expect(localStoragePort1.getItem(COMPOSER_DRAFT_STORAGE_KEY)).toBeNull();
++    const writesAfterEdit = profileADisk.getWriteCalls();
++    expect(writesAfterEdit).toBeGreaterThan(0);
++
++    port1.beginBackgroundDraftSubmissionByRef(leaderRef);
++    port1.clearBackgroundDraftSubmissionByRef(leaderRef);
++    await vi.advanceTimersByTimeAsync(300);
++    await flushMicrotasks();
++    expect(profileADisk.getWriteCalls()).toBe(writesAfterEdit);
++
++    profileADisk.resetWriteCalls();
++    vi.stubGlobal("localStorage", createMemoryStorage());
++    vi.stubGlobal("window", createDesktopWindowStub(profileADisk.bridge));
++    vi.resetModules();
++    const port2 = await import("./composerDraftStore");
++    await port2.ensureComposerDraftsHydrated();
++    await vi.advanceTimersByTimeAsync(300);
++    await flushMicrotasks();
++
++    expect(profileADisk.getWriteCalls()).toBe(0);
++    const store2 = port2.useComposerDraftStore.getState();
++    const restoredLeader = store2.getComposerDraft(leaderRef);
++    expect(restoredLeader?.prompt).toContain("未配模型时先写一段总主管草稿（合并防抖）");
++    expect(restoredLeader?.activeProvider).toBeNull();
++    expect(restoredLeader?.modelSelectionByProvider).toEqual({});
++    expect(restoredLeader?.images.map((image) => image.id)).toEqual(["img-1"]);
++    expect(restoredLeader?.images[0]?.previewUrl).toBe(imageDataUrl);
++    expect(await restoredLeader?.images[0]?.file.text()).toBe("png-bytes");
++    expect(restoredLeader?.nonPersistedImageIds).toEqual([]);
++    expect(restoredLeader?.files).toMatchObject([
++      {
++        id: "file-uploaded",
++        uploadedAttachmentId: "att-uploaded-1",
++        uploadEnvironmentId: TEST_ENVIRONMENT_ID,
++      },
++      {
++        id: "file-marker",
++        name: "notes.txt",
++        file: null,
++      },
++    ]);
++    expect(store2.getComposerDraft(siblingRef)?.prompt).toBe("另一条线程的独立草稿");
++    expect(store2.getDraftSession(draftSessionId)?.projectId).toBe(projectRef.projectId);
++    expect(store2.getComposerDraft(draftSessionId)?.prompt).toBe("新建草稿会话内容");
++
++    vi.stubGlobal("localStorage", createMemoryStorage());
++    vi.stubGlobal("window", createDesktopWindowStub(profileBDisk.bridge));
++    vi.resetModules();
++    const profileB = await import("./composerDraftStore");
++    await profileB.ensureComposerDraftsHydrated();
++    expect(profileB.useComposerDraftStore.getState().getComposerDraft(leaderRef)).toBeNull();
++    expect(profileB.useComposerDraftStore.getState().getComposerDraft(siblingRef)).toBeNull();
++    expect(profileBDisk.getWriteCalls()).toBe(0);
++  });
++
++  it("does not resurrect sent or cleared drafts and preserves edits/clears made during async load", async () => {
++    vi.useFakeTimers();
++    const editedRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("thread-edited"));
++    const clearedRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("thread-cleared"));
++    const untouchedRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("thread-untouched"));
++    const initialPayload = JSON.stringify({
++      version: 9,
++      state: {
++        draftsByThreadKey: {
++          [scopedThreadKey(editedRef)]: { prompt: "旧草稿A", attachments: [] },
++          [scopedThreadKey(clearedRef)]: { prompt: "已清空旧草稿B", attachments: [] },
++          [scopedThreadKey(untouchedRef)]: { prompt: "未触碰旧草稿C", attachments: [] },
++        },
++        draftThreadsByThreadKey: {},
++        logicalProjectDraftThreadKeyByLogicalProjectKey: {},
++        stickyModelSelectionByProvider: {},
++        stickyOptionsByModelByProvider: {},
++        stickyActiveProvider: null,
++      },
++    });
++    const disk = createDesktopDraftHarness(initialPayload);
++    disk.deferNextRead();
++
++    vi.stubGlobal("localStorage", createMemoryStorage());
++    vi.stubGlobal("window", createDesktopWindowStub(disk.bridge));
++    vi.resetModules();
++    const run1 = await import("./composerDraftStore");
++
++    run1.useComposerDraftStore.getState().setPrompt(editedRef, "加载期间新编辑A");
++    run1.useComposerDraftStore.getState().clearComposerContent(clearedRef);
++    await vi.advanceTimersByTimeAsync(300);
++    await flushMicrotasks();
++    expect(disk.getWriteCalls()).toBe(0);
++
++    disk.resolveNextRead();
++    await run1.ensureComposerDraftsHydrated();
++    await flushMicrotasks();
++
++    expect(run1.useComposerDraftStore.getState().getComposerDraft(editedRef)?.prompt).toBe(
++      "加载期间新编辑A",
++    );
++    expect(run1.useComposerDraftStore.getState().getComposerDraft(clearedRef)).toBeNull();
++    expect(run1.useComposerDraftStore.getState().getComposerDraft(untouchedRef)?.prompt).toBe(
++      "未触碰旧草稿C",
++    );
++
++    run1.useComposerDraftStore.getState().setPrompt(editedRef, "");
++    await flushMicrotasks();
++
++    vi.stubGlobal("localStorage", createMemoryStorage());
++    vi.stubGlobal("window", createDesktopWindowStub(disk.bridge));
++    vi.resetModules();
++    const run2 = await import("./composerDraftStore");
++    await run2.ensureComposerDraftsHydrated();
++    expect(run2.useComposerDraftStore.getState().getComposerDraft(editedRef)).toBeNull();
++    expect(run2.useComposerDraftStore.getState().getComposerDraft(clearedRef)).toBeNull();
++    expect(run2.useComposerDraftStore.getState().getComposerDraft(untouchedRef)?.prompt).toBe(
++      "未触碰旧草稿C",
++    );
++  });
++
++  it("surfaces read, write, and clear failures without clobbering disk or looping retries and recovers on manual retry", async () => {
++    vi.useFakeTimers();
++    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
++    const existingRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("thread-on-disk"));
++    const newRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("thread-while-failing"));
++    const initialPayload = JSON.stringify({
++      version: 9,
++      state: {
++        draftsByThreadKey: {
++          [scopedThreadKey(existingRef)]: { prompt: "磁盘上的珍贵草稿", attachments: [] },
++        },
++        draftThreadsByThreadKey: {},
++        logicalProjectDraftThreadKeyByLogicalProjectKey: {},
++        stickyModelSelectionByProvider: {},
++        stickyOptionsByModelByProvider: {},
++        stickyActiveProvider: null,
++      },
++    });
++    const disk = createDesktopDraftHarness(initialPayload);
++    disk.setReadError(new Error("EACCES"));
++
++    vi.stubGlobal("localStorage", createMemoryStorage());
++    vi.stubGlobal("window", createDesktopWindowStub(disk.bridge));
++    vi.resetModules();
++    const run = await import("./composerDraftStore");
++    const observedIssues: Array<string | null> = [];
++    const unsubscribe = run.subscribeDesktopComposerDraftPersistenceIssue((issue) => {
++      observedIssues.push(issue?.kind ?? null);
++    });
++    await expect(run.ensureComposerDraftsHydrated()).rejects.toThrow("EACCES");
++    expect(run.getDesktopComposerDraftPersistenceIssue()).toEqual({
++      kind: "read",
++      retryable: true,
++    });
++    const readsAfterInitialFailure = disk.getReadCalls();
++
++    run.useComposerDraftStore.getState().setPrompt(newRef, "读取失败期间的输入");
++    await vi.advanceTimersByTimeAsync(300);
++    await flushMicrotasks();
++    expect(disk.getWriteCalls()).toBe(0);
++    expect(disk.getReadCalls()).toBe(readsAfterInitialFailure);
++    expect(disk.getRaw()).toBe(initialPayload);
++
++    disk.setReadError(null);
++    expect(await run.retryDesktopComposerDraftSync()).toBe(true);
++    await flushMicrotasks();
++    expect(run.getDesktopComposerDraftPersistenceIssue()).toBeNull();
++    expect(run.useComposerDraftStore.getState().getComposerDraft(existingRef)?.prompt).toBe(
++      "磁盘上的珍贵草稿",
++    );
++    expect(run.useComposerDraftStore.getState().getComposerDraft(newRef)?.prompt).toBe(
++      "读取失败期间的输入",
++    );
++
++    disk.setWriteError(new Error("ENOSPC"));
++    const writesBeforeFail = disk.getWriteCalls();
++    run.useComposerDraftStore.getState().clearComposerContent(existingRef);
++    await flushMicrotasks();
++    expect(disk.getWriteCalls()).toBe(writesBeforeFail + 1);
++    expect(run.getDesktopComposerDraftPersistenceIssue()).toEqual({
++      kind: "clear",
++      retryable: true,
++    });
++    expect(disk.getRaw()).toContain("磁盘上的珍贵草稿");
++
++    disk.setWriteError(null);
++    expect(await run.retryDesktopComposerDraftSync()).toBe(true);
++    await flushMicrotasks();
++    expect(run.getDesktopComposerDraftPersistenceIssue()).toBeNull();
++    expect(disk.getRaw()).not.toContain("磁盘上的珍贵草稿");
++
++    disk.setWriteError(new Error("EIO"));
++    run.useComposerDraftStore.getState().addImages(newRef, [
++      makeImage({ id: "img-fail", name: "huge.png", previewUrl: "blob:huge", sizeBytes: 4 }),
++    ]);
++    await run.useComposerDraftStore.getState().syncPersistedAttachments(newRef, [
++      {
++        id: "img-fail",
++        name: "huge.png",
++        mimeType: "image/png",
++        sizeBytes: 4,
++        dataUrl: "data:image/png;base64,YQ==",
++      },
++    ]);
++    expect(run.getDesktopComposerDraftPersistenceIssue()).toEqual({
++      kind: "write",
++      retryable: true,
++    });
++    expect(
++      run.useComposerDraftStore.getState().getComposerDraft(newRef)?.nonPersistedImageIds,
++    ).toEqual(["img-fail"]);
++    expect(
++      run.useComposerDraftStore.getState().getComposerDraft(newRef)?.persistedAttachments,
++    ).toEqual([]);
++    expect(observedIssues).toContain("clear");
++    expect(observedIssues).toContain("write");
++    expect(errorSpy).toHaveBeenCalled();
++    for (const call of errorSpy.mock.calls) {
++      expect(JSON.stringify(call)).not.toContain("珍贵草稿");
++      expect(JSON.stringify(call)).not.toContain("读取失败期间的输入");
++    }
++    unsubscribe();
++  });
++
++  it("flushes pending desktop edits on pagehide and keeps standard web localStorage synchronous", async () => {
++    vi.useFakeTimers();
++    const disk = createDesktopDraftHarness();
++    const ref = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("thread-pagehide"));
++    const desktopWindow = createDesktopWindowStub(disk.bridge);
++
++    vi.stubGlobal("localStorage", createMemoryStorage());
++    vi.stubGlobal("window", desktopWindow);
++    vi.resetModules();
++    const desktopRun = await import("./composerDraftStore");
++    await desktopRun.ensureComposerDraftsHydrated();
++
++    desktopRun.useComposerDraftStore.getState().setPrompt(ref, "退出前立即落盘");
++    expect(disk.getWriteCalls()).toBe(0);
++    desktopWindow.dispatchEvent(new Event("pagehide"));
++    await flushMicrotasks();
++    expect(disk.getWriteCalls()).toBe(1);
++    expect(disk.getRaw()).toContain("退出前立即落盘");
++
++    const webStorage = createMemoryStorage();
++    vi.stubGlobal("localStorage", webStorage);
++    vi.stubGlobal("window", new EventTarget());
++    vi.resetModules();
++    const webRun = await import("./composerDraftStore");
++    expect(webRun.getDesktopComposerDraftPersistenceIssue()).toBeNull();
++    await webRun.ensureComposerDraftsHydrated();
++    webRun.useComposerDraftStore.getState().setPrompt(ref, "标准网页草稿");
++    await vi.advanceTimersByTimeAsync(300);
++    const saved = JSON.parse(webStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY) as string);
++    expect(saved.state.draftsByThreadKey[scopedThreadKey(ref)]?.prompt).toBe("标准网页草稿");
++  });
++});
+diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
+index 3c64aa0f..3c92fc09 100644
+--- a/apps/web/src/composerDraftStore.ts
++++ b/apps/web/src/composerDraftStore.ts
+@@ -133,6 +133,163 @@ type ComposerPersistState =
+ const composerDraftBaseStorage =
+   typeof localStorage !== "undefined" ? localStorage : createMemoryStorage();
+ 
++interface DesktopComposerDraftBridge {
++  readonly getComposerDrafts: () => Promise<string | null>;
++  readonly setComposerDrafts: (drafts: string | null) => Promise<boolean>;
++}
++
++export type DesktopComposerDraftPersistenceIssue = {
++  readonly kind: "read" | "write" | "clear";
++  readonly retryable: true;
++} | null;
++
++function getDesktopComposerDraftBridge(): DesktopComposerDraftBridge | null {
++  if (typeof window === "undefined") {
++    return null;
++  }
++  const bridge = window.desktopBridge;
++  if (
++    !bridge ||
++    typeof bridge.getComposerDrafts !== "function" ||
++    typeof bridge.setComposerDrafts !== "function"
++  ) {
++    return null;
++  }
++  return {
++    getComposerDrafts: () => bridge.getComposerDrafts!(),
++    setComposerDrafts: (drafts) => bridge.setComposerDrafts!(drafts),
++  };
++}
++
++const desktopIssueListeners = new Set<(issue: DesktopComposerDraftPersistenceIssue) => void>();
++const desktopPreHydrationClearedKeys = new Set<string>();
++let desktopStatus: "idle" | "hydrating" | "ready" | "failed" = "idle";
++let desktopIssue: DesktopComposerDraftPersistenceIssue = null;
++let desktopLastPersistedText: string | null = null;
++let desktopPendingRead: { readonly raw: string | null; readonly version: number | null } | null =
++  null;
++let desktopHydrationSettled: Promise<void> | null = null;
++let desktopHydrationError: unknown = null;
++let desktopPreserveLocalOnMerge = true;
++let desktopWriteTask: Promise<boolean> | null = null;
++let desktopQueuedWrite: {
++  readonly text: string | null;
++  readonly kind: "write" | "clear";
++} | null = null;
++let desktopPendingClearIntent = false;
++
++function isDesktopDraftReady(): boolean {
++  return desktopStatus === "ready";
++}
++
++function setDesktopIssue(next: DesktopComposerDraftPersistenceIssue): void {
++  if (desktopIssue?.kind === next?.kind) {
++    return;
++  }
++  desktopIssue = next;
++  for (const listener of desktopIssueListeners) {
++    listener(next);
++  }
++}
++
++export function getDesktopComposerDraftPersistenceIssue(): DesktopComposerDraftPersistenceIssue {
++  return desktopIssue;
++}
++
++export function subscribeDesktopComposerDraftPersistenceIssue(
++  listener: (issue: DesktopComposerDraftPersistenceIssue) => void,
++): () => void {
++  desktopIssueListeners.add(listener);
++  return () => {
++    desktopIssueListeners.delete(listener);
++  };
++}
++
++function parseDesktopDraftStorageValue(raw: string): StorageValue<ComposerPersistState> {
++  const parsed: unknown = JSON.parse(raw);
++  if (
++    !parsed ||
++    typeof parsed !== "object" ||
++    Array.isArray(parsed) ||
++    !("state" in parsed) ||
++    typeof parsed.state !== "object" ||
++    parsed.state === null ||
++    Array.isArray(parsed.state) ||
++    !("version" in parsed) ||
++    typeof parsed.version !== "number"
++  ) {
++    throw new Error("Invalid desktop composer drafts payload");
++  }
++  return parsed as StorageValue<ComposerPersistState>;
++}
++
++function enqueueDesktopWrite(
++  bridge: DesktopComposerDraftBridge,
++  text: string | null,
++  kind: "write" | "clear",
++): Promise<boolean> {
++  desktopQueuedWrite = { text, kind };
++  if (desktopWriteTask !== null) {
++    return desktopWriteTask;
++  }
++  const run = async (): Promise<boolean> => {
++    let ok = true;
++    while (desktopQueuedWrite !== null) {
++      const op = desktopQueuedWrite;
++      desktopQueuedWrite = null;
++      if (op.text !== null && op.text === desktopLastPersistedText) {
++        setDesktopIssue(null);
++        continue;
++      }
++      try {
++        const stored = await bridge.setComposerDrafts(op.text);
++        if (stored === false) {
++          throw new Error("Desktop composer drafts write rejected");
++        }
++        desktopLastPersistedText = op.text;
++        setDesktopIssue(null);
++        ok = true;
++      } catch (error) {
++        ok = false;
++        setDesktopIssue({ kind: op.kind, retryable: true });
++        console.error("[COMPOSER_DRAFTS] desktop persist failed", {
++          operation: op.kind,
++          error: error instanceof Error ? error.message : String(error),
++        });
++      }
++    }
++    return ok;
++  };
++  const task = run().finally(() => {
++    if (desktopWriteTask === task) {
++      desktopWriteTask = null;
++    }
++  });
++  desktopWriteTask = task;
++  return task;
++}
++
++function noteDesktopDraftClear(target: ComposerThreadTarget | null, threadKey: string): void {
++  if (getDesktopComposerDraftBridge() === null) {
++    return;
++  }
++  desktopPendingClearIntent = true;
++  if (desktopStatus !== "ready") {
++    if (threadKey.length > 0) {
++      desktopPreHydrationClearedKeys.add(threadKey);
++    }
++    if (target !== null && typeof target !== "string") {
++      desktopPreHydrationClearedKeys.add(scopedThreadKey(target));
++    }
++  }
++}
++
++function flushDesktopDraftClear(): void {
++  if (getDesktopComposerDraftBridge() !== null) {
++    composerDebouncedStorage.flush();
++  }
++}
++
+ interface ComposerDraftWrite {
+   readonly text: string;
+   /** This tab's own state as of the write; entries it still matches were not edited here. */
+@@ -207,6 +364,9 @@ function serializeComposerDraftState(value: StorageValue<ComposerPersistState>):
+     return JSON.stringify({ state: value.state, version: value.version });
+   }
+   const local = partializeComposerDraftStoreState(value.state.capturedState);
++  if (getDesktopComposerDraftBridge() !== null) {
++    return JSON.stringify({ state: local, version: value.version });
++  }
+   const baseline = composerDraftLastWrite?.local ?? composerDraftLoadedState;
+   const stored = baseline ? readStoredComposerDraftState() : null;
+   const merged = stored && baseline ? mergeComposerDraftStates(stored, local, baseline) : local;
+@@ -217,13 +377,48 @@ function serializeComposerDraftState(value: StorageValue<ComposerPersistState>):
+ 
+ const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPersistState>>(
+   {
+-    getItem: (name) => composerDraftBaseStorage.getItem(name),
++    getItem: (name) => {
++      const bridge = getDesktopComposerDraftBridge();
++      if (bridge !== null) {
++        try {
++          return Promise.resolve(bridge.getComposerDrafts());
++        } catch (error) {
++          return Promise.reject(error);
++        }
++      }
++      return composerDraftBaseStorage.getItem(name);
++    },
+     setItem: (name, text) => {
++      const bridge = getDesktopComposerDraftBridge();
++      if (bridge !== null) {
++        const writeKind: "write" | "clear" = desktopPendingClearIntent ? "clear" : "write";
++        desktopPendingClearIntent = false;
++        if (desktopStatus !== "ready") {
++          return;
++        }
++        if (desktopLastPersistedText === null && text === EMPTY_DESKTOP_SERIALIZED_DRAFT_STATE) {
++          return;
++        }
++        if (text === desktopLastPersistedText) {
++          return;
++        }
++        void enqueueDesktopWrite(bridge, text, writeKind);
++        return;
++      }
+       composerDraftBaseStorage.setItem(name, text);
+       if (composerDraftPendingWrite?.text === text)
+         composerDraftLastWrite = composerDraftPendingWrite;
+     },
+     removeItem: (name) => {
++      const bridge = getDesktopComposerDraftBridge();
++      if (bridge !== null) {
++        desktopPreHydrationClearedKeys.clear();
++        desktopPendingClearIntent = false;
++        desktopHydrationError = null;
++        desktopStatus = "ready";
++        void enqueueDesktopWrite(bridge, null, "clear");
++        return;
++      }
+       composerDraftBaseStorage.removeItem(name);
+       composerDraftLoadedState = null;
+       composerDraftLastWrite = null;
+@@ -236,18 +431,48 @@ const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPers
+ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
+   getItem: (name) => {
+     const raw = composerDebouncedStorage.getItem(name);
++    if (raw instanceof Promise) {
++      return raw.then((resolved) => {
++        if (resolved === null || resolved === undefined) {
++          desktopPendingRead = { raw: null, version: null };
++          return null;
++        }
++        if (typeof resolved !== "string") {
++          throw new Error("Invalid desktop composer drafts payload");
++        }
++        const parsed = parseDesktopDraftStorageValue(resolved);
++        desktopPendingRead = {
++          raw: resolved,
++          version: typeof parsed.version === "number" ? parsed.version : null,
++        };
++        return parsed;
++      });
++    }
+     if (typeof raw !== "string") {
+       return null;
+     }
+     return JSON.parse(raw) as StorageValue<ComposerPersistState>;
+   },
+   setItem: (name, value) => composerDebouncedStorage.setItem(name, value),
+-  removeItem: (name) => composerDebouncedStorage.removeItem(name),
++  removeItem: (name) => {
++    composerDebouncedStorage.removeItem(name);
++    return desktopWriteTask?.then(() => undefined);
++  },
+ };
+ 
+ if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+-  window.addEventListener("beforeunload", () => {
++  const flushComposerDrafts = () => {
+     composerDebouncedStorage.flush();
++  };
++  window.addEventListener("beforeunload", flushComposerDrafts);
++  window.addEventListener("pagehide", flushComposerDrafts);
++}
++
++if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
++  document.addEventListener("visibilitychange", () => {
++    if (document.visibilityState === "hidden") {
++      composerDebouncedStorage.flush();
++    }
+   });
+ }
+ 
+@@ -851,6 +1076,11 @@ const EMPTY_PERSISTED_DRAFT_STORE_STATE = Object.freeze<PersistedComposerDraftSt
+   stickyActiveProvider: null,
+ });
+ 
++const EMPTY_DESKTOP_SERIALIZED_DRAFT_STATE = JSON.stringify({
++  state: EMPTY_PERSISTED_DRAFT_STORE_STATE,
++  version: COMPOSER_DRAFT_STORAGE_VERSION,
++});
++
+ const EMPTY_IMAGES: ComposerImageAttachment[] = [];
+ const EMPTY_FILES: ComposerFileAttachment[] = [];
+ const EMPTY_IDS: string[] = [];
+@@ -2583,7 +2813,33 @@ function readPersistedAttachmentIdsFromStorage(threadKey: string): string[] {
+   }
+ }
+ 
+-function verifyPersistedAttachments(
++async function readPersistedAttachmentIdsFromDesktopStorage(
++  bridge: DesktopComposerDraftBridge,
++  threadKey: string,
++): Promise<string[]> {
++  if (threadKey.length === 0) {
++    return [];
++  }
++  try {
++    const raw = await bridge.getComposerDrafts();
++    if (typeof raw !== "string") {
++      return [];
++    }
++    const persisted = Schema.decodeSync(
++      Schema.fromJsonString(PersistedComposerDraftStoreStorage),
++    )(raw);
++    if (persisted.version !== COMPOSER_DRAFT_STORAGE_VERSION) {
++      return [];
++    }
++    return (persisted.state.draftsByThreadKey[threadKey]?.attachments ?? []).map(
++      (attachment) => attachment.id,
++    );
++  } catch {
++    return [];
++  }
++}
++
++async function verifyPersistedAttachments(
+   threadKey: string,
+   attachments: PersistedComposerImageAttachment[],
+   set: (
+@@ -2595,11 +2851,24 @@ function verifyPersistedAttachments(
+         ) => ComposerDraftStoreState | Partial<ComposerDraftStoreState>),
+     replace?: false,
+   ) => void,
+-): void {
++): Promise<void> {
++  const bridge = getDesktopComposerDraftBridge();
+   let persistedIdSet = new Set<string>();
+   try {
+     composerDebouncedStorage.flush();
+-    persistedIdSet = new Set(readPersistedAttachmentIdsFromStorage(threadKey));
++    if (bridge !== null) {
++      if (desktopStatus === "hydrating" && desktopHydrationSettled !== null) {
++        await desktopHydrationSettled;
++      }
++      const writeOk = desktopWriteTask !== null ? await desktopWriteTask : true;
++      if (desktopStatus === "ready" && writeOk && desktopIssue === null) {
++        persistedIdSet = new Set(
++          await readPersistedAttachmentIdsFromDesktopStorage(bridge, threadKey),
++        );
++      }
++    } else {
++      persistedIdSet = new Set(readPersistedAttachmentIdsFromStorage(threadKey));
++    }
+   } catch {
+     persistedIdSet = new Set();
+   }
+@@ -2618,6 +2887,12 @@ function verifyPersistedAttachments(
+         nonPersistedImageIds.push(image.id);
+       }
+     }
++    if (
++      Equal.equals(current.persistedAttachments, persistedAttachments) &&
++      Equal.equals(current.nonPersistedImageIds, nonPersistedImageIds)
++    ) {
++      return state;
++    }
+     const nextDraft: ComposerThreadDraftState = {
+       ...current,
+       persistedAttachments,
+@@ -3168,6 +3443,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+           if (threadKey.length === 0) {
+             return;
+           }
++          noteDesktopDraftClear(threadRef, threadKey);
+           set((state) => {
+             const existing = state.draftThreadsByThreadKey[threadKey];
+             if (!existing?.promotedTo) {
+@@ -3181,12 +3457,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+               },
+             };
+           });
++          flushDesktopDraftClear();
+         },
+         clearDraftThread: (threadRef) => {
+           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+           if (threadKey.length === 0) {
+             return;
+           }
++          noteDesktopDraftClear(threadRef, threadKey);
+           set((state) => {
+             const hasDraftThread = state.draftThreadsByThreadKey[threadKey] !== undefined;
+             const hasLogicalProjectMapping = Object.values(
+@@ -3198,6 +3476,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+             }
+             return removeDraftThreadReferences(state, threadKey);
+           });
++          flushDesktopDraftClear();
+         },
+         setStickyModelSelection: (modelSelection) => {
+           const normalized = normalizeModelSelection(modelSelection);
+@@ -3264,6 +3543,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+           if (threadKey.length === 0) {
+             return;
+           }
++          const hadDraft = get().draftsByThreadKey[threadKey] !== undefined;
++          let removedDraft = false;
+           set((state) => {
+             const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+             const nextDraft: ComposerThreadDraftState = {
+@@ -3273,11 +3554,18 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+             if (shouldRemoveDraft(nextDraft)) {
+               delete nextDraftsByThreadKey[threadKey];
++              removedDraft = true;
+             } else {
+               nextDraftsByThreadKey[threadKey] = nextDraft;
+             }
+             return { draftsByThreadKey: nextDraftsByThreadKey };
+           });
++          if (removedDraft) {
++            noteDesktopDraftClear(threadRef, threadKey);
++            if (hadDraft) {
++              flushDesktopDraftClear();
++            }
++          }
+         },
+         setTerminalContexts: (threadRef, contexts) => {
+           const threadKey = resolveComposerDraftKey(get(), threadRef);
+@@ -4364,13 +4652,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+             return { draftsByThreadKey: nextDraftsByThreadKey };
+           });
+           await Promise.resolve();
+-          verifyPersistedAttachments(threadKey, attachments, set);
++          await verifyPersistedAttachments(threadKey, attachments, set);
+         },
+         clearComposerContent: (threadRef) => {
+           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+           if (threadKey.length === 0) {
+             return;
+           }
++          noteDesktopDraftClear(threadRef, threadKey);
+           set((state) => {
+             const current = state.draftsByThreadKey[threadKey];
+             if (!current) {
+@@ -4388,12 +4677,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+             }
+             return { draftsByThreadKey: nextDraftsByThreadKey };
+           });
++          flushDesktopDraftClear();
+         },
+         clearComposerPromptAndImages: (threadRef) => {
+           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+           if (threadKey.length === 0) {
+             return;
+           }
++          noteDesktopDraftClear(threadRef, threadKey);
+           set((state) => {
+             const current = state.draftsByThreadKey[threadKey];
+             if (!current) {
+@@ -4424,6 +4715,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+             }
+             return { draftsByThreadKey: nextDraftsByThreadKey };
+           });
++          flushDesktopDraftClear();
+         },
+         moveComposerContent: (from, to) => {
+           const fromKey = resolveComposerDraftKey(get(), from) ?? "";
+@@ -4474,35 +4766,191 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+       storage: composerPersistStorage,
+       migrate: migratePersistedComposerDraftStoreState,
+       partialize: (state): ComposerPersistState => ({ capturedState: state }),
++      onRehydrateStorage: () => {
++        if (getDesktopComposerDraftBridge() === null) {
++          return undefined;
++        }
++        desktopPreserveLocalOnMerge = desktopStatus !== "ready";
++        desktopStatus = "hydrating";
++        let settle!: () => void;
++        desktopHydrationSettled = new Promise<void>((resolve) => {
++          settle = resolve;
++        });
++        return (_hydratedState, error) => {
++          try {
++            if (error !== undefined) {
++              desktopStatus = "failed";
++              desktopHydrationError = error;
++              desktopPendingRead = null;
++              setDesktopIssue({ kind: "read", retryable: true });
++              console.error("[COMPOSER_DRAFTS] desktop read failed", {
++                error: error instanceof Error ? error.message : String(error),
++              });
++              return;
++            }
++            desktopStatus = "ready";
++            desktopHydrationError = null;
++            if (desktopIssue?.kind === "read") {
++              setDesktopIssue(null);
++            }
++            const activeBridge = getDesktopComposerDraftBridge();
++            if (activeBridge !== null) {
++              const local = partializeComposerDraftStoreState(composerDraftStore.getState());
++              const text = JSON.stringify({ state: local, version: COMPOSER_DRAFT_STORAGE_VERSION });
++              const shouldPersist =
++                text !== desktopLastPersistedText &&
++                !(desktopLastPersistedText === null && text === EMPTY_DESKTOP_SERIALIZED_DRAFT_STATE);
++              if (shouldPersist) {
++                const kind: "write" | "clear" = desktopPendingClearIntent ? "clear" : "write";
++                desktopPendingClearIntent = false;
++                void enqueueDesktopWrite(activeBridge, text, kind);
++              }
++            }
++          } finally {
++            settle();
++          }
++        };
++      },
+       merge: (persistedState, currentState) => {
+         const normalizedPersisted =
+           normalizeCurrentPersistedComposerDraftStoreState(persistedState);
++        const pendingRead = desktopPendingRead;
++        desktopPendingRead = null;
++        let resolvedPersisted = normalizedPersisted;
++        let needsPersist = false;
++        if (pendingRead !== null && desktopPreserveLocalOnMerge) {
++          const localPersisted = partializeComposerDraftStoreState(currentState);
++          const hasLocalDiff =
++            desktopPreHydrationClearedKeys.size > 0 ||
++            !Equal.equals(localPersisted, EMPTY_PERSISTED_DRAFT_STORE_STATE);
++          if (hasLocalDiff) {
++            const diskDrafts = { ...normalizedPersisted.draftsByThreadKey };
++            const diskThreads = { ...normalizedPersisted.draftThreadsByThreadKey };
++            for (const key of desktopPreHydrationClearedKeys) {
++              delete diskDrafts[key];
++              delete diskThreads[key];
++            }
++            for (const [draftKey, draftThread] of Object.entries(diskThreads)) {
++              const refKey = scopedThreadKey(
++                scopeThreadRef(
++                  draftThread.environmentId as EnvironmentId,
++                  draftThread.threadId,
++                ),
++              );
++              if (desktopPreHydrationClearedKeys.has(refKey)) {
++                delete diskDrafts[draftKey];
++                delete diskThreads[draftKey];
++              }
++            }
++            const diskMappings = Object.fromEntries(
++              Object.entries(
++                normalizedPersisted.logicalProjectDraftThreadKeyByLogicalProjectKey,
++              ).filter(([, draftKey]) => diskThreads[draftKey] !== undefined),
++            );
++            resolvedPersisted = mergeComposerDraftStates(
++              {
++                ...normalizedPersisted,
++                draftsByThreadKey: diskDrafts,
++                draftThreadsByThreadKey: diskThreads,
++                logicalProjectDraftThreadKeyByLogicalProjectKey: diskMappings,
++              },
++              localPersisted,
++              EMPTY_PERSISTED_DRAFT_STORE_STATE,
++            );
++            needsPersist = true;
++          }
++          desktopPreHydrationClearedKeys.clear();
++        }
+         const draftsByThreadKey = Object.fromEntries(
+-          Object.entries(normalizedPersisted.draftsByThreadKey).map(([threadKey, draft]) => [
++          Object.entries(resolvedPersisted.draftsByThreadKey).map(([threadKey, draft]) => [
+             threadKey,
+             toHydratedThreadDraft(draft),
+           ]),
+         );
+         const draftThreadsByThreadKey = Object.fromEntries(
+-          Object.entries(normalizedPersisted.draftThreadsByThreadKey).map(
++          Object.entries(resolvedPersisted.draftThreadsByThreadKey).map(
+             ([threadKey, draftThread]) => [threadKey, toHydratedDraftThreadState(draftThread)],
+           ),
+         ) as Record<string, DraftThreadState>;
+-        return {
++        const mergedState: ComposerDraftStoreState = {
+           ...currentState,
+           draftsByThreadKey,
+           draftThreadsByThreadKey,
+           logicalProjectDraftThreadKeyByLogicalProjectKey:
+-            normalizedPersisted.logicalProjectDraftThreadKeyByLogicalProjectKey,
+-          stickyModelSelectionByProvider: normalizedPersisted.stickyModelSelectionByProvider ?? {},
+-          stickyOptionsByModelByProvider: normalizedPersisted.stickyOptionsByModelByProvider ?? {},
+-          stickyActiveProvider: normalizedPersisted.stickyActiveProvider ?? null,
++            resolvedPersisted.logicalProjectDraftThreadKeyByLogicalProjectKey,
++          stickyModelSelectionByProvider: resolvedPersisted.stickyModelSelectionByProvider ?? {},
++          stickyOptionsByModelByProvider: resolvedPersisted.stickyOptionsByModelByProvider ?? {},
++          stickyActiveProvider: resolvedPersisted.stickyActiveProvider ?? null,
+         };
++        if (pendingRead !== null) {
++          if (needsPersist || pendingRead.version !== COMPOSER_DRAFT_STORAGE_VERSION) {
++            desktopLastPersistedText = pendingRead.raw;
++          } else if (pendingRead.raw === null) {
++            desktopLastPersistedText = null;
++          } else {
++            desktopLastPersistedText = JSON.stringify({
++              state: partializeComposerDraftStoreState(mergedState),
++              version: COMPOSER_DRAFT_STORAGE_VERSION,
++            });
++          }
++        }
++        return mergedState;
+       },
+     },
+   ),
+ );
+ 
++export async function ensureComposerDraftsHydrated(): Promise<void> {
++  if (getDesktopComposerDraftBridge() === null || isDesktopDraftReady()) {
++    return;
++  }
++  if (desktopStatus === "hydrating" && desktopHydrationSettled !== null) {
++    await desktopHydrationSettled;
++    if (!isDesktopDraftReady()) {
++      throw desktopHydrationError ?? new Error("Failed to hydrate desktop composer drafts");
++    }
++    return;
++  }
++  await Promise.resolve(composerDraftStore.persist.rehydrate()).catch(() => undefined);
++  if (desktopHydrationSettled !== null) {
++    await desktopHydrationSettled;
++  }
++  if (!isDesktopDraftReady()) {
++    throw desktopHydrationError ?? new Error("Failed to hydrate desktop composer drafts");
++  }
++}
++
++export async function retryDesktopComposerDraftSync(): Promise<boolean> {
++  const bridge = getDesktopComposerDraftBridge();
++  if (bridge === null) {
++    return true;
++  }
++  if (desktopStatus !== "ready") {
++    try {
++      await ensureComposerDraftsHydrated();
++    } catch {
++      return false;
++    }
++  }
++  if (desktopWriteTask !== null) {
++    const ok = await desktopWriteTask;
++    if (!ok) {
++      return false;
++    }
++  }
++  const local = partializeComposerDraftStoreState(composerDraftStore.getState());
++  const text = JSON.stringify({ state: local, version: COMPOSER_DRAFT_STORAGE_VERSION });
++  if (
++    (desktopLastPersistedText === null && text === EMPTY_DESKTOP_SERIALIZED_DRAFT_STATE) ||
++    text === desktopLastPersistedText
++  ) {
++    setDesktopIssue(null);
++    return true;
++  }
++  const kind: "write" | "clear" = desktopIssue?.kind === "clear" ? "clear" : "write";
++  return enqueueDesktopWrite(bridge, text, kind);
++}
++
+ composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.getState());
+ 
+ export const useComposerDraftStore = composerDraftStore;
+@@ -4664,6 +5112,9 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
+       ),
+     };
+   });
++  if (getDesktopComposerDraftBridge() !== null) {
++    desktopPendingClearIntent = true;
++  }
+   composerDebouncedStorage.flush();
+ }
+ 
+diff --git a/apps/web/src/main.tsx b/apps/web/src/main.tsx
+index 4ff60c63..21fe4010 100644
+--- a/apps/web/src/main.tsx
++++ b/apps/web/src/main.tsx
+@@ -8,16 +8,23 @@ import "./components/xtwork/xtworkMaterials.css";
+ 
+ import { hasCloudPublicConfig } from "./cloud/publicConfig";
+ import { hydrateXtworkVisualMaterials } from "./components/xtwork/xtworkVisualMaterials";
++import { toastManager } from "./components/ui/toast";
+ import { isElectron } from "./env";
+ import { startAppServices } from "./appInit";
+ import { AppRoot } from "./AppRoot";
++import {
++  ensureComposerDraftsHydrated,
++  getDesktopComposerDraftPersistenceIssue,
++  retryDesktopComposerDraftSync,
++  subscribeDesktopComposerDraftPersistenceIssue,
++  type DesktopComposerDraftPersistenceIssue,
++} from "./composerDraftStore";
++import { getActiveLocale } from "./i18n/messages";
+ import { whenLocaleReady } from "./i18n/runtime";
+ import { reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
+ 
+ hydrateXtworkVisualMaterials();
+ 
+-const router = startAppServices();
+-
+ const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
+ 
+ let reloadScheduled = false;
+@@ -28,9 +35,6 @@ window.addEventListener("vite:preloadError", (event) => {
+   }
+ });
+ 
+-const app = <AppRoot router={router} />;
+-
+-// Split by runtime to keep Clerk out of local startup and clerk-js out of browser builds.
+ const managedAuthShellModule =
+   clerkPublishableKey && hasCloudPublicConfig()
+     ? isElectron
+@@ -38,25 +42,114 @@ const managedAuthShellModule =
+       : import("./components/clerk/BrowserManagedAuthShell")
+     : null;
+ 
+-export const startup = Promise.all([
+-  managedAuthShellModule?.then((module) => module.default) ?? null,
+-  // Chained so settings have usually hydrated; English resolves without a chunk load.
+-  router.load().then(whenLocaleReady),
+-])
+-  .then(([ManagedAuthShell]) => {
+-    // Route chunk failures resolve router.load() and surface later through the error boundary.
+-    if (reloadScheduled) return;
+-    ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+-      <React.StrictMode>
+-        {ManagedAuthShell && clerkPublishableKey ? (
+-          <ManagedAuthShell publishableKey={clerkPublishableKey}>{app}</ManagedAuthShell>
+-        ) : (
+-          app
+-        )}
+-      </React.StrictMode>,
+-    );
+-  })
+-  .catch((error: unknown) => {
+-    if (reloadScheduled) return;
+-    throw error;
+-  });
++function installDesktopDraftPersistenceToast(): void {
++  if (!window.desktopBridge?.getComposerDrafts) {
++    return;
++  }
++  let activeToastId: ReturnType<typeof toastManager.add> | null = null;
++  let activeKind: NonNullable<DesktopComposerDraftPersistenceIssue>["kind"] | null = null;
++  const renderIssue = (issue: DesktopComposerDraftPersistenceIssue) => {
++    if (issue === null) {
++      if (activeToastId !== null) {
++        toastManager.close(activeToastId);
++        activeToastId = null;
++        activeKind = null;
++      }
++      return;
++    }
++    if (activeToastId !== null && activeKind === issue.kind) {
++      return;
++    }
++    if (activeToastId !== null) {
++      toastManager.close(activeToastId);
++      activeToastId = null;
++    }
++    const zh = getActiveLocale().toLowerCase().startsWith("zh");
++    const copy =
++      issue.kind === "read"
++        ? zh
++          ? {
++              title: "本地草稿加载失败",
++              description: "无法读取本地草稿文件，当前不会覆盖已有草稿，请重试加载。",
++              retry: "重试加载",
++            }
++          : {
++              title: "Failed to load local drafts",
++              description:
++                "Could not read the local draft file. Saved drafts will not be overwritten.",
++              retry: "Retry",
++            }
++        : issue.kind === "clear"
++          ? zh
++            ? {
++                title: "草稿清空未落盘",
++                description: "已清空或发送的草稿未能写入本地文件，重启后旧草稿可能再次出现。",
++                retry: "重试保存",
++              }
++            : {
++                title: "Draft clear not saved",
++                description:
++                  "Could not persist the cleared draft to disk. The old draft may reappear after restart.",
++                retry: "Retry",
++              }
++          : zh
++            ? {
++                title: "草稿保存失败",
++                description: "草稿变更未能写入本地文件，关闭或重启后可能丢失。",
++                retry: "重试保存",
++              }
++            : {
++                title: "Failed to save draft",
++                description: "Could not write draft changes to disk. Unsaved edits may be lost.",
++                retry: "Retry",
++              };
++    activeKind = issue.kind;
++    activeToastId = toastManager.add({
++      type: "error",
++      title: copy.title,
++      description: copy.description,
++      actionProps: {
++        children: copy.retry,
++        onClick: () => {
++          void retryDesktopComposerDraftSync();
++        },
++      },
++      data: {
++        onClose: () => {
++          activeToastId = null;
++          activeKind = null;
++        },
++      },
++    });
++  };
++  subscribeDesktopComposerDraftPersistenceIssue(renderIssue);
++  renderIssue(getDesktopComposerDraftPersistenceIssue());
++}
++
++const syncRouter = window.desktopBridge?.getComposerDrafts ? null : startAppServices();
++
++export const startup = (async () => {
++  if (syncRouter === null) {
++    await ensureComposerDraftsHydrated().catch(() => undefined);
++  }
++  const router = syncRouter ?? startAppServices();
++  const [ManagedAuthShell] = await Promise.all([
++    managedAuthShellModule?.then((module) => module.default) ?? null,
++    router.load().then(whenLocaleReady),
++  ]);
++  installDesktopDraftPersistenceToast();
++  if (reloadScheduled) return;
++  const app = <AppRoot router={router} />;
++  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
++    <React.StrictMode>
++      {ManagedAuthShell && clerkPublishableKey ? (
++        <ManagedAuthShell publishableKey={clerkPublishableKey}>{app}</ManagedAuthShell>
++      ) : (
++        app
++      )}
++    </React.StrictMode>,
++  );
++})().catch((error: unknown) => {
++  if (reloadScheduled) return;
++  throw error;
++});
+diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
+index 61b19a58..504f867a 100644
+--- a/packages/contracts/src/ipc.ts
++++ b/packages/contracts/src/ipc.ts
+@@ -1093,6 +1093,8 @@ export interface DesktopBridge {
+   setClientSettings: (settings: ClientSettings) => Promise<void>;
+   getConnectionCatalog: () => Promise<string | null>;
+   setConnectionCatalog: (catalog: string) => Promise<boolean>;
++  getComposerDrafts?: () => Promise<string | null>;
++  setComposerDrafts?: (drafts: string | null) => Promise<boolean>;
+   discoverSshHosts: () => Promise<readonly DesktopDiscoveredSshHost[]>;
+   resolveSshHost: (alias: string) => Promise<DesktopSshEnvironmentTarget>;
+   requestSnapShotPermissions: (includeAccessibility: boolean) => Promise<void>;
