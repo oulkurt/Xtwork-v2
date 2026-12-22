@@ -45,7 +45,7 @@ describe("showBootError", () => {
 
     const links = Array.from(bootShell.querySelectorAll("a"));
     const downloadLink = links.find(
-      (link) => link.getAttribute("href") === "https://github.com/oulkurt/Xtwork-v2/releases",
+      (link) => link.getAttribute("href") === "https://xiaotongwork.skykale.cn/index.html",
     );
     expect(downloadLink?.textContent).toBe("Download and reinstall 小瞳 Work");
 
@@ -53,7 +53,7 @@ describe("showBootError", () => {
     expect(issueLink).toBeTruthy();
     const issueUrl = new URL(issueLink!.href);
     expect(`${issueUrl.origin}${issueUrl.pathname}`).toBe(
-      "https://github.com/oulkurt/Xtwork-v2/issues/new",
+      "https://github.com/oulkurt/Xtwork-v2-feedback/issues/new",
     );
     expect(issueUrl.searchParams.get("template")).toBeNull();
     expect(issueUrl.searchParams.get("area")).toBeNull();
@@ -65,6 +65,7 @@ describe("showBootError", () => {
     expect(renderedText).not.toContain("npx t3 triage");
     expect(hrefs).not.toContain("t3.codes");
     expect(hrefs).not.toContain("pingdotgg/t3code");
+    expect(hrefs).not.toContain("oulkurt/Xtwork-v2/");
   });
 
   it("uses desktopBridge.getBackendLogPath when provided by the desktop shell", async () => {

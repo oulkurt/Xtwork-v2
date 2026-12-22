@@ -13,7 +13,7 @@
    - `planningVaultRoutes.ts` 与 `planningVaultMcp.ts`：暴露 Bearer 鉴权的 `/api/xtwork/calendar/*`、`/api/xtwork/vault/*` 路由（含原始二进制图片流与上传）以及 19 个日程 MCP 工具与 8 个 Obsidian MCP 工具。IM 线程继续保持 fail-closed，不暴露 `calendar__` 或 `obsidian__` 工具。
 
 2. **macOS 原生 EventKit 桥接（`shell/`）**
-   - `shell/native/eventkit_darwin.m` 由 `scripts/build-desktop.mjs` 编译为 `Contents/Resources/eventkit/libxtwork-eventkit.dylib`，并在打包 `Info.plist` 中声明 `NSCalendarsFullAccessUsageDescription` 与 `NSRemindersFullAccessUsageDescription`。
+   - `shell/native/eventkit_darwin.m` 由 `scripts/build-desktop.mjs` 以 `-mmacosx-version-min=13.5 -Werror=unguarded-availability-new -install_name @loader_path/libxtwork-eventkit.dylib` 编译为 `Contents/Resources/eventkit/libxtwork-eventkit.dylib`，运行时通过 `@available(macOS 14.0, *)` 同时兼容 macOS 13.5 与 macOS 14+ 权限接口，并在打包 `Info.plist` 中声明 `NSCalendarsUsageDescription`、`NSCalendarsFullAccessUsageDescription`、`NSRemindersUsageDescription` 与 `NSRemindersFullAccessUsageDescription`。
    - `shell/eventkit_darwin.go` 通过 `purego` 在主 `.app` 进程内加载动态库，并经由 `shell/eventkit_bridge.go` 的本地回环 Bearer 鉴权 HTTP 桥接暴露给 Node 后端，同时转发 `EKEventStoreChangedNotification` 变更通知；桥接地址与随机令牌通过独立管道文件描述符（`XTWORK_SHELL_EVENTKIT_FD`）在启动时一次性移交并立即关闭，不写入后端子进程环境变量。非 macOS 平台通过 `shell/eventkit_other.go` 返回不支持状态，前端自动隐藏系统日历同步控件。
 
 3. **桌面端第一方视图（`overlay/files/apps/web/src/components/`）**

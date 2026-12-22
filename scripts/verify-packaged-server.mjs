@@ -138,6 +138,9 @@ child.stdin.end(`${bootstrapPayload}\n`);
 try {
   const envInfo = await waitForReadiness(origin, child, logs);
   assert.ok(typeof envInfo.environmentId === "string" && envInfo.environmentId.length > 0);
+  if (typeof envInfo.serverVersion === "string") {
+    assert.equal(envInfo.serverVersion, brand.version);
+  }
 
   const indexRes = await httpGetRaw(`${origin}/`);
   assert.equal(indexRes.status, 200);

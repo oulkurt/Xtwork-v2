@@ -54,8 +54,23 @@ static NSString *statusName(EKAuthorizationStatus status) {
       case EKAuthorizationStatusRestricted:
         return @"restricted";
     }
+    return @"unsupported";
   }
-  return @"unsupported";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  switch (status) {
+    case EKAuthorizationStatusAuthorized:
+      return @"full-access";
+    case EKAuthorizationStatusNotDetermined:
+      return @"not-determined";
+    case EKAuthorizationStatusDenied:
+      return @"denied";
+    case EKAuthorizationStatusRestricted:
+      return @"restricted";
+    default:
+      return @"unsupported";
+  }
+#pragma clang diagnostic pop
 }
 
 static EKEntityType typeFor(NSString *entity) {
@@ -277,7 +292,7 @@ static void removeCalendarItem(NSString *entity, EKCalendarItem *item, Completio
 
 static void executeCommand(NSString *command, NSString *entity, NSDictionary *payload, CompletionHandler done) {
   @autoreleasepool {
-    if (!@available(macOS 14.0, *)) {
+    if (!@available(macOS 13.5, *)) {
       done(envelopeData(YES, @{ @"entity": entity, @"status": @"unsupported" }, nil));
       return;
     }
@@ -301,10 +316,17 @@ static void executeCommand(NSString *command, NSString *entity, NSDictionary *pa
           @"error": error.localizedDescription ?: @"",
         }, nil));
       };
-      if ([entity isEqualToString:@"calendar"]) {
-        [eventStore() requestFullAccessToEventsWithCompletion:completion];
+      if (@available(macOS 14.0, *)) {
+        if ([entity isEqualToString:@"calendar"]) {
+          [eventStore() requestFullAccessToEventsWithCompletion:completion];
+        } else {
+          [eventStore() requestFullAccessToRemindersWithCompletion:completion];
+        }
       } else {
-        [eventStore() requestFullAccessToRemindersWithCompletion:completion];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [eventStore() requestAccessToEntityType:entityType completion:completion];
+#pragma clang diagnostic pop
       }
       return;
     }

@@ -36,7 +36,13 @@ test("checkRepositoryInvariants catches lock drift, forbidden patches, platform 
     "shell/go.mod": "module test\nrequire github.com/egoist/mygo v0.9.0\n",
     "overlay/brand/brand.json": JSON.stringify({
       name: "T3 Code",
+      version: "0.2.0",
+      stageLabel: "Alpha",
       identifier: "cn.skykale.xtwork",
+      repository: "oulkurt/Xtwork-v2",
+      releaseRepository: "oulkurt/xiaotong-work-releases",
+      supportUrl: "https://github.com/oulkurt/xiaotong-work-releases/issues",
+      downloadUrl: "http://example.com/download",
       updateUrl: "https://example.com/updates",
     }),
     "runtime/pi/package.json": JSON.stringify({
@@ -69,6 +75,9 @@ test("checkRepositoryInvariants catches lock drift, forbidden patches, platform 
       "brand-required-field",
       "brand-v2-isolation",
       "brand-update-prefix",
+      "brand-public-url",
+      "brand-support-url-target",
+      "brand-formal-stage",
       "brand-leak",
       "pi-exact-pin",
       "im-bridge-dep-allowlist",
@@ -189,7 +198,7 @@ test("shell/preload.js injects desktopBridge only for matching top-level origin 
       platform: "darwin",
       preferredLanguages: ["zh-CN"],
       backendLogPath: "/tmp/backend.log",
-      branding: { baseName: "小瞳 Work", displayName: "小瞳 Work v2", stageLabel: "Alpha" },
+      branding: { baseName: "小瞳 Work", displayName: "小瞳 Work v2", stageLabel: "Latest" },
     });
     return win.desktopBridge;
   };

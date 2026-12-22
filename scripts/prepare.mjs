@@ -128,8 +128,14 @@ if (existsSync(join(runtimeDir, "gateway.ts"))) {
 const quotedName = JSON.stringify(brand.name);
 const quotedLabel = JSON.stringify(brand.stageLabel);
 const quotedDisplayName = JSON.stringify(brand.displayName);
+const download = JSON.stringify(brand.downloadUrl ?? brand.supportUrl);
 const support = JSON.stringify(brand.supportUrl);
 const safeHtml = (value) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+for (const manifestRelPath of ["apps/server/package.json", "apps/web/package.json"]) {
+  const manifestPath = join(t3, manifestRelPath);
+  const pkgManifest = readJson(manifestPath);
+  writeFileSync(manifestPath, `${JSON.stringify({ ...pkgManifest, version: brand.version }, null, 2)}\n`);
+}
 overlayFile("apps/web/src/branding.ts", [
   ['injectedDesktopAppBranding?.baseName ?? "T3 Code"', `injectedDesktopAppBranding?.baseName ?? ${quotedName}`],
   [
@@ -137,8 +143,8 @@ overlayFile("apps/web/src/branding.ts", [
     `  injectedDesktopAppBranding?.stageLabel ?? ${quotedLabel};`,
   ],
   ["  formatAppDisplayName({ baseName: APP_BASE_NAME, stageLabel: APP_STAGE_LABEL });", `  ${quotedDisplayName};`],
-  ['"https://t3.codes/download"', support],
-  ['"https://t3.codes/mobile"', support],
+  ['"https://t3.codes/download"', download],
+  ['"https://t3.codes/mobile"', download],
   [
     'import {\n  formatAppDisplayName,\n  resolveHostedAppChannelLabel,\n  resolveWebAppStageLabel,\n} from "./branding.logic";',
     'import { resolveHostedAppChannelLabel } from "./branding.logic";',
@@ -206,7 +212,7 @@ overlayFile("apps/web/src/legalLinks.ts", [
 overlayFile("apps/web/src/lib/bootError.ts", [
   [
     'const DOWNLOAD_URL = "https://t3.codes/download";',
-    `const DOWNLOAD_URL = ${JSON.stringify(`https://github.com/${brand.repository}/releases`)};`,
+    `const DOWNLOAD_URL = ${download};`,
   ],
   [
     'const ISSUE_URL = "https://github.com/pingdotgg/t3code/issues/new";',

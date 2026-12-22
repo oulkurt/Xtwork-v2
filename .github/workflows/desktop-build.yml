@@ -63,8 +63,6 @@ jobs:
                   ".build/desktop-dist/linux-arm64/*.deb",
                   ".build/desktop-dist/linux-arm64/*.rpm",
                   ".build/desktop-dist/linux-arm64/*.tar.gz",
-                  ".build/desktop-dist/linux-arm64/install.sh",
-                  ".build/desktop-dist/linux-arm64/PKGBUILD",
                 ].join("\n"),
               },
             ];
@@ -136,6 +134,10 @@ jobs:
       - name: Verify live packaged desktop HTTP server and precompressed assets
         shell: bash
         run: node scripts/verify-packaged-server.mjs
+
+      - name: Verify candidate release artifacts and platform metadata
+        shell: bash
+        run: node scripts/verify-release-artifacts.mjs --mode candidate
 
       - name: Summarize built artifacts
         shell: bash

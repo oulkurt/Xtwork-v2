@@ -81,3 +81,17 @@ func TestPlatformResourceBinNames(t *testing.T) {
 		t.Fatalf("unexpected darwin bin names: %+v", mac)
 	}
 }
+
+func TestNormalizeBrandingUsesFormalStageDefault(t *testing.T) {
+	got := normalizeBranding(branding{Name: "小瞳 Work"})
+	if got.DisplayName != "小瞳 Work" {
+		t.Fatalf("expected displayName fallback to Name, got %q", got.DisplayName)
+	}
+	if got.StageLabel != "Latest" {
+		t.Fatalf("expected non-Alpha default stageLabel Latest, got %q", got.StageLabel)
+	}
+	custom := normalizeBranding(branding{Name: "小瞳 Work", DisplayName: "小瞳 Work v2", StageLabel: "Beta"})
+	if custom.DisplayName != "小瞳 Work v2" || custom.StageLabel != "Beta" {
+		t.Fatalf("expected explicit branding fields preserved, got %+v", custom)
+	}
+}

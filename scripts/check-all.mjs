@@ -19,6 +19,7 @@ const steps = [
       "scripts/check-docs.test.mjs",
       "scripts/brandCatalog.test.mjs",
       "scripts/desktop-packaging.test.mjs",
+      "scripts/release-verification.test.mjs",
       "scripts/check-repo-invariants.test.mjs",
       "scripts/fetch-diag.test.mjs",
       "kubai-icons-kit/kubai-icons-kit.test.mjs",
