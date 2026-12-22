@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -211,7 +211,34 @@ type NativeConflictRow = {
   resolved_at: number | null;
 };
 
-const PLANNING_SCHEMA_VERSION = 9;
+const PLANNING_SCHEMA_VERSION = 10;
+
+export const PLANNING_OPERATION_CONFLICT_ERROR =
+  "同一操作标识已被用于不同请求参数，已拒绝执行以避免重复或误写";
+
+export interface PlanningCalendarCreateKey {
+  readonly threadId: string;
+  readonly operationKey: string;
+}
+
+function hashCalendarCreateInput(input: CreateCalendarEventInput): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        title: input.title,
+        notes: input.notes,
+        startAt: input.startAt,
+        endAt: input.endAt,
+        allDay: input.allDay,
+        groupId: input.groupId,
+        tagIds: input.tagIds,
+        reminders: input.reminders?.map((item) => ({ triggerAt: item.triggerAt })),
+        workspaceId: input.workspaceId,
+        todoId: input.todoId,
+      }),
+    )
+    .digest("hex");
+}
 
 export function planningNativeCalendarHash(
   item: Pick<PlanningNativeExternalItem, "title" | "notes" | "startAt" | "endAt" | "allDay">,
@@ -605,6 +632,21 @@ function migrateDatabase(db: DatabaseSync): void {
       `);
       version = 9;
     }
+    if (version < 10) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS calendar_event_operation_keys (
+          thread_id TEXT NOT NULL,
+          operation_key TEXT NOT NULL,
+          payload_hash TEXT NOT NULL,
+          calendar_event_id TEXT NOT NULL REFERENCES calendar_events(id) ON DELETE CASCADE,
+          PRIMARY KEY(thread_id, operation_key)
+        );
+        CREATE INDEX IF NOT EXISTS calendar_event_operation_keys_event_idx
+          ON calendar_event_operation_keys(calendar_event_id);
+        PRAGMA user_version = 10;
+      `);
+      version = 10;
+    }
     db.exec("COMMIT");
   } catch (error) {
     try {
@@ -635,6 +677,10 @@ export interface PlanningStore {
   readonly searchCalendarEvents: (query: string, limit?: number) => CalendarEvent[];
   readonly getCalendarEvent: (id: string) => CalendarEvent | undefined;
   readonly createCalendarEvent: (input: CreateCalendarEventInput) => CalendarEvent;
+  readonly createCalendarEventIdempotent: (
+    input: CreateCalendarEventInput,
+    key: PlanningCalendarCreateKey,
+  ) => { readonly event: CalendarEvent; readonly replayed: boolean };
   readonly updateCalendarEvent: (input: UpdateCalendarEventInput) => CalendarEvent | undefined;
   readonly deleteCalendarEvent: (id: string) => boolean;
   readonly createPlanningReminder: (input: CreatePlanningReminderRequest) => PlanningReminder;
@@ -1657,6 +1703,87 @@ export function createPlanningStore(dbPath: string): PlanningStore {
     return row ? reminderFromRow(row) : undefined;
   };
 
+  const insertCalendarEvent = (
+    input: CreateCalendarEventInput,
+    key?: PlanningCalendarCreateKey,
+  ): { readonly event: CalendarEvent; readonly replayed: boolean } => {
+    assertTimestamp(input.startAt, "startAt");
+    assertTimestamp(input.endAt, "endAt");
+    if (input.endAt && input.endAt < input.startAt) {
+      throw new Error("日程 endAt 不能早于 startAt");
+    }
+    if (input.reminders) assertReminderInputs(input.reminders);
+    const title = assertTitle(input.title, "日程");
+    const payloadHash = key !== undefined ? hashCalendarCreateInput(input) : undefined;
+    return withTransaction(() => {
+      if (key !== undefined && payloadHash !== undefined) {
+        const existing = db
+          .prepare(
+            "SELECT payload_hash, calendar_event_id FROM calendar_event_operation_keys WHERE thread_id = :threadId AND operation_key = :operationKey",
+          )
+          .get({ threadId: key.threadId, operationKey: key.operationKey }) as
+          | { payload_hash: string; calendar_event_id: string }
+          | undefined;
+        if (existing !== undefined) {
+          if (existing.payload_hash !== payloadHash) {
+            throw new Error(PLANNING_OPERATION_CONFLICT_ERROR);
+          }
+          const replayedEvent = getCalendarEvent(existing.calendar_event_id);
+          if (replayedEvent !== undefined) {
+            return { event: replayedEvent, replayed: true };
+          }
+        }
+      }
+      if (input.tagIds) assertTagIdsExist(input.tagIds);
+      if (input.groupId && !getPlanningGroup(input.groupId, "calendar")) {
+        throw new Error("日程分组不存在");
+      }
+      const now = Date.now();
+      const event = {
+        id: randomUUID(),
+        title,
+        notes: input.notes?.trim() || undefined,
+        startAt: input.startAt,
+        endAt: input.endAt,
+        allDay: input.allDay ?? false,
+        groupId: input.groupId,
+        workspaceId: input.workspaceId || undefined,
+        todoId: input.todoId || undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.prepare(
+        "INSERT INTO calendar_events (id,title,notes,start_at,end_at,all_day,calendar_group_id,workspace_id,todo_id,created_at,updated_at) VALUES (:id,:title,:notes,:startAt,:endAt,:allDay,:groupId,:workspaceId,:todoId,:createdAt,:updatedAt)",
+      ).run({
+        id: event.id,
+        title: event.title,
+        notes: event.notes ?? null,
+        startAt: event.startAt,
+        endAt: event.endAt ?? null,
+        allDay: event.allDay ? 1 : 0,
+        groupId: event.groupId ?? null,
+        workspaceId: event.workspaceId ?? null,
+        todoId: event.todoId ?? null,
+        createdAt: event.createdAt,
+        updatedAt: event.updatedAt,
+      });
+      if (input.tagIds !== undefined) replaceTags("calendar_event", event.id, input.tagIds);
+      if (input.reminders) createReminders("calendar_event", event.id, input.reminders);
+      if (key !== undefined && payloadHash !== undefined) {
+        db.prepare(
+          "INSERT INTO calendar_event_operation_keys (thread_id, operation_key, payload_hash, calendar_event_id) VALUES (:threadId, :operationKey, :payloadHash, :eventId)",
+        ).run({
+          threadId: key.threadId,
+          operationKey: key.operationKey,
+          payloadHash,
+          eventId: event.id,
+        });
+      }
+      enqueuePlanningSync("calendar_event", event.id, "upsert", now);
+      return { event: getCalendarEvent(event.id)!, replayed: false };
+    });
+  };
+
   return {
     dbPath,
     close: () => {
@@ -1968,53 +2095,8 @@ export function createPlanningStore(dbPath: string): PlanningStore {
       );
     },
     getCalendarEvent,
-    createCalendarEvent: (input) => {
-      assertTimestamp(input.startAt, "startAt");
-      assertTimestamp(input.endAt, "endAt");
-      if (input.endAt && input.endAt < input.startAt) {
-        throw new Error("日程 endAt 不能早于 startAt");
-      }
-      if (input.reminders) assertReminderInputs(input.reminders);
-      if (input.tagIds) assertTagIdsExist(input.tagIds);
-      const now = Date.now();
-      const event = {
-        id: randomUUID(),
-        title: assertTitle(input.title, "日程"),
-        notes: input.notes?.trim() || undefined,
-        startAt: input.startAt,
-        endAt: input.endAt,
-        allDay: input.allDay ?? false,
-        groupId: input.groupId,
-        workspaceId: input.workspaceId || undefined,
-        todoId: input.todoId || undefined,
-        createdAt: now,
-        updatedAt: now,
-      };
-      if (event.groupId && !getPlanningGroup(event.groupId, "calendar")) {
-        throw new Error("日程分组不存在");
-      }
-      withTransaction(() => {
-        db.prepare(
-          "INSERT INTO calendar_events (id,title,notes,start_at,end_at,all_day,calendar_group_id,workspace_id,todo_id,created_at,updated_at) VALUES (:id,:title,:notes,:startAt,:endAt,:allDay,:groupId,:workspaceId,:todoId,:createdAt,:updatedAt)",
-        ).run({
-          id: event.id,
-          title: event.title,
-          notes: event.notes ?? null,
-          startAt: event.startAt,
-          endAt: event.endAt ?? null,
-          allDay: event.allDay ? 1 : 0,
-          groupId: event.groupId ?? null,
-          workspaceId: event.workspaceId ?? null,
-          todoId: event.todoId ?? null,
-          createdAt: event.createdAt,
-          updatedAt: event.updatedAt,
-        });
-        if (input.tagIds !== undefined) replaceTags("calendar_event", event.id, input.tagIds);
-        if (input.reminders) createReminders("calendar_event", event.id, input.reminders);
-        enqueuePlanningSync("calendar_event", event.id, "upsert", now);
-      });
-      return getCalendarEvent(event.id)!;
-    },
+    createCalendarEvent: (input) => insertCalendarEvent(input).event,
+    createCalendarEventIdempotent: (input, key) => insertCalendarEvent(input, key),
     updateCalendarEvent: (input) => {
       const old = getCalendarEvent(input.id);
       if (!old) return undefined;

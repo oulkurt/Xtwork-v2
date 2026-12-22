@@ -5,12 +5,12 @@
 ## 架构分层
 
 1. **服务端存储与运行时（`overlay/files/apps/server/src/xtwork/`）**
-   - `planningStore.ts`：基于 Node 内置 `node:sqlite`（WAL + 外键约束）持久化 `<stateDir>/xtwork/planning.db`，兼容 Electron 版 Schema v9，包含日程事件、日程分组、标签、常驻提醒、macOS EventKit 受管同步配置、外部系统日历连接、事务性 Outbox、目标切换 Cleanup 队列与三路冲突账本。
+   - `planningStore.ts`：基于 Node 内置 `node:sqlite`（WAL + 外键约束）持久化 `<stateDir>/xtwork/planning.db`，在兼容 Electron 版 Schema v9 的基础上升级至 Schema v10，包含日程事件、日程分组、标签、常驻提醒、macOS EventKit 受管同步配置、外部系统日历连接、事务性 Outbox、目标切换 Cleanup 队列、三路冲突账本，以及仅保存操作标识与参数哈希的 `calendar_event_operation_keys` 幂等映射表（外键 `ON DELETE CASCADE`，删除日程时自动级联清理，不留存事件正文副本）。
    - `planningReminderScheduler.ts`：每 30 秒扫描到期提醒，通过现有 `/api/xtwork/plugins/events` SSE 推送 `planning.reminderDue`、`planning.changed` 及桌面系统通知 `plugin.notify`。
    - `planningSyncCoordinator.ts` 与 `planningNativeSyncClient.ts`：串行执行受管日历双向回流、外部日历有界时间窗导入、按 locator 精确删除检查与指数退避重试。
    - `vaultService.ts`、`vaultFileKind.ts`、`vaultWatcher.ts`：管理 `<stateDir>/xtwork/vault-config.json` 与默认自建 Vault（`<stateDir>/xtwork/vault`），支持 Obsidian 注册表自动发现、独立配额（5000 笔记 / 2000 图片 / 1000 文件夹 / 最大深度 16）、逐段软链接拦截、SHA-256 乐观锁原子写入、图片魔数校验（粘贴上限 10 MB，拖拽导入上限 20 MB）、全文搜索、递归目录监听及防抖刷新。
    - `electronImporter.ts`：提供手动按需检测与幂等导入 Electron 版 `planning.db`（日程、分组、标签与提醒）与 `vault.json`，只读访问旧版文件且不自动静默迁移。
-   - `planningVaultRoutes.ts` 与 `planningVaultMcp.ts`：暴露 Bearer 鉴权的 `/api/xtwork/calendar/*`、`/api/xtwork/vault/*` 路由（含原始二进制图片流与上传）以及 19 个日程 MCP 工具与 8 个 Obsidian MCP 工具。IM 线程继续保持 fail-closed，不暴露 `calendar__` 或 `obsidian__` 工具。
+   - `planningVaultRoutes.ts`、`planningVaultMcp.ts` 与 `XtworkPluginMcp.ts`：暴露 Bearer 鉴权的 `/api/xtwork/calendar/*`、`/api/xtwork/vault/*` 路由（含原始二进制图片流与上传）以及 19 个日程 MCP 工具与 8 个 Obsidian MCP 工具。`XtworkPluginMcp.ts` 在单一 JSON 出口通过标准 `JSON.stringify` / `JSON.parse` 构造同源的 `content[0].text` 与 `structuredContent`，确保经 MCP HTTP/JSON-RPC 编码时不会因 `undefined` 属性触发 `Expected JSON value`；同时将既有 `requestOperationKey` 与 `AbortSignal` 透传给第一方 `calendar__create`，使同一会话同一请求 ID 的并发或重试安全返回原事件、同键异参报错拒绝、不同请求的同名同时间日程正常新建，不靠标题+时间去重，也不绕过既有审批与权限拦截。IM 线程继续保持 fail-closed，不暴露 `calendar__` 或 `obsidian__` 工具。
 
 2. **macOS 原生 EventKit 桥接（`shell/`）**
    - `shell/native/eventkit_darwin.m` 由 `scripts/build-desktop.mjs` 编译为 `Contents/Resources/eventkit/libxtwork-eventkit.dylib`，并在打包 `Info.plist` 中声明 `NSCalendarsFullAccessUsageDescription` 与 `NSRemindersFullAccessUsageDescription`。
