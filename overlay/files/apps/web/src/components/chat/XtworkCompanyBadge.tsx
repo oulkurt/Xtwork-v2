@@ -41,6 +41,7 @@ export function CompanyBadgeControl(props: {
       <ComposerControl
         type="button"
         data-company-connect=""
+        data-company-badge=""
         onClick={() => void navigate({ to: "/settings/channels" })}
       >
         <ScanLineIcon />
@@ -53,6 +54,7 @@ export function CompanyBadgeControl(props: {
     <button
       type="button"
       className="xt-badge-mini"
+      data-company-badge=""
       aria-expanded={props.open}
       aria-label={label}
       title={label}
@@ -142,7 +144,7 @@ export function XtworkCompanyBadge(props: {
   const request = useRef<AbortController | null>(null);
   const ownedLogin = useRef<number | undefined>(undefined);
   const [state, setState] = useState<ModelChannelsStateView>();
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<{ message: string; revision?: number }>();
   const [ownsLogin, setOwnsLogin] = useState(false);
   const [busy, setBusy] = useState(true);
   const [success, setSuccess] = useState(false);
@@ -189,7 +191,7 @@ export function XtworkCompanyBadge(props: {
     request.current = controller;
     const { signal } = controller;
     setBusy(true);
-    setError(undefined);
+    if (action !== "load") setError(undefined);
     if (action === "verify") primary.current?.focus({ preventScroll: true });
     const verifying = action === "verify";
     const startedEmpty = verifying && !signedIn && state?.zeroChannelState === true && props.canSelect;
@@ -213,11 +215,20 @@ export function XtworkCompanyBadge(props: {
             ownedLogin.current = login.state.revision;
             const opened = await openExternalUrl(login.authUrl);
             if (signal.aborted) return;
-            if (!opened) {
-              await cancelOwnedLogin();
-              throw new Error(en ? "Couldn’t open your browser. Try again." : "无法打开浏览器，请重试。");
+            if (opened) {
+              setOwnsLogin(true);
+            } else {
+              const cancelled = await cancelOwnedLogin();
+              if (signal.aborted) return;
+              if (cancelled?.companyAuth.phase === "signed-out") {
+                setError({
+                  message: en ? "Couldn’t open your browser. Try again." : "无法打开浏览器，请重试。",
+                  revision: cancelled.companyAuth.revision,
+                });
+                setBusy(false);
+                return;
+              }
             }
-            setOwnsLogin(true);
           }
         }
         next = await loadModelChannels(signal);
@@ -226,6 +237,7 @@ export function XtworkCompanyBadge(props: {
         setState(next);
         setBusy(false);
         const auth = next.companyAuth;
+        setError((current) => current?.revision === auth.revision ? current : undefined);
         if (auth.phase !== "waiting" && auth.phase !== "connecting") {
           if (verifying && (signedIn || ownedLogin.current !== undefined) && !auth.error && companyChannel(next)) {
             complete(next, startedEmpty);
@@ -249,7 +261,9 @@ export function XtworkCompanyBadge(props: {
     } catch (cause) {
       if (signal.aborted) return;
       setBusy(false);
-      setError(cause instanceof Error ? cause.message : en ? "Verification failed." : "验证失败，请重试。");
+      setError({
+        message: cause instanceof Error ? cause.message : en ? "Verification failed." : "验证失败，请重试。",
+      });
     }
   });
 
@@ -261,7 +275,7 @@ export function XtworkCompanyBadge(props: {
   useLayoutEffect(() => {
     primary.current?.focus({ preventScroll: true });
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing) return;
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
       if (event.target instanceof Node && event.target !== document.body &&
           !tray.current?.closest("form")?.contains(event.target)) return;
       event.preventDefault();
@@ -281,7 +295,7 @@ export function XtworkCompanyBadge(props: {
   useLayoutEffect(() => {
     if (success && !tray.current?.getAnimations().length) close();
   }, [success, close]);
-  const failure = error ?? state?.companyAuth.error;
+  const failure = error?.message ?? state?.companyAuth.error;
   const disabled = busy || success || waiting;
   const verify = () => {
     if (!disabled) void update(state ? "verify" : "load");
@@ -311,6 +325,7 @@ export function XtworkCompanyBadge(props: {
         role="dialog"
         aria-labelledby={titleId}
         className="xt-badge-tray"
+        data-company-badge=""
         data-success={success || undefined}
         onAnimationEnd={(event) => {
           if (event.animationName === "xt-badge-close") close();

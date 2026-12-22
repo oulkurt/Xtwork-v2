@@ -1,5 +1,5 @@
 diff --git a/apps/web/src/components/ComposerPromptEditorTiptap.tsx b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
-index 3c02aa4d..e52d5743 100644
+index 3c02aa4d..990dbd38 100644
 --- a/apps/web/src/components/ComposerPromptEditorTiptap.tsx
 +++ b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
 @@ -156,6 +156,7 @@ export interface ComposerPromptEditorHandle {
@@ -10,7 +10,19 @@ index 3c02aa4d..e52d5743 100644
    readSelectionRange: () => { start: number; end: number };
    captureAttachmentInsertion: () => ComposerAttachmentInsertion | undefined;
    requestCitationComment: (request: ComposerCitationCommentRequest) => void;
-@@ -1767,6 +1768,18 @@ function ComposerPromptEditorTiptapInner(
+@@ -1145,6 +1146,11 @@ function ComposerPromptEditorTiptapInner(
+             }
+             return hasCommandForKeyDown(event);
+           },
++          beforeinput: (view, event) => {
++            if (!view.composing || event.inputType !== "insertParagraph") return false;
++            event.preventDefault();
++            return true;
++          },
+         },
+         handleKeyDown: (view, event) => {
+           // In a right-to-left line the start is on the right.
+@@ -1767,6 +1773,18 @@ function ComposerPromptEditorTiptapInner(
                ),
          );
        },
@@ -30,7 +42,7 @@ index 3c02aa4d..e52d5743 100644
          readSnapshot();
          return selectionRangeRef.current;
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index e2c962f0..171e6187 100644
+index e2c962f0..f307cee8 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -1,5 +1,9 @@
@@ -44,7 +56,7 @@ index e2c962f0..171e6187 100644
  import { copySnapshot } from "./copySnapshot";
  import { VoiceInputSetup } from "./VoiceInputSetup";
  import { useComposerTypingGuard } from "./useComposerTypingGuard";
-@@ -960,11 +964,28 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -960,11 +964,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        ? undefined
        : clampManagedRuntimeMode(managedPolicy, compatibleRuntimeMode, compatibleRuntimeModes);
 
@@ -69,6 +81,7 @@ index e2c962f0..171e6187 100644
 -    m,
    );
 +  const [badge, setBadge] = useState<{ target: string; empty: boolean } | null>(null);
++  const badgeEnterHeld = useRef(false);
 +  if (badge && (!badgeAvailable || badge.target !== composerDraftTargetKey)) setBadge(null);
 +  const providerSendBlockReason = company.blocked
 +    ? badgeLang === "en" ? "Choose an available model before sending." : "请先选择可用模型，再发送。"
@@ -76,7 +89,7 @@ index e2c962f0..171e6187 100644
    const sendDisabledReason =
      externalSendDisabledReason ??
      (multipleModelSelections?.length === 0 ? gt("Select at least one model.") : null) ??
-@@ -1082,8 +1103,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -1082,8 +1104,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      isRevertingCheckpointRef.current = isRevertingCheckpoint;
    });
 
@@ -85,7 +98,7 @@ index e2c962f0..171e6187 100644
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to keydown, window blur and the desktop paste-as-text event to arm plain-text paste
    useEffect(() => {
      // A background composer listens on its own form, so it never hears the main composer's keys.
-@@ -2587,6 +2606,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2587,6 +2607,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      : composerControlsCollapsed
        ? 0
        : expandedControlsIconOnlyBlockCount;
@@ -115,7 +128,7 @@ index e2c962f0..171e6187 100644
    const composerControls = (
      <ComposerControlsBar
        environmentId={environmentId}
-@@ -2631,6 +2673,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2631,6 +2674,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        modelOptionsByInstance={modelOptionsByInstance}
        terminalOpen={terminalOpen}
        showModelPicker={showModelPicker}
@@ -132,7 +145,7 @@ index e2c962f0..171e6187 100644
        modelPickerOpen={effectiveModelPickerOpen}
        onModelPickerOpenChange={setIsComposerModelPickerOpen}
        modelPickerIconClassName={composerProviderState.modelPickerIconClassName}
-@@ -2937,6 +2989,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2937,6 +2990,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      }
 
      if (pastedContext) return;
@@ -148,7 +161,29 @@ index e2c962f0..171e6187 100644
      if (!foldPastedText(plainText, bypassAutoAttachment)) {
        return;
      }
-@@ -3600,6 +3661,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3516,6 +3578,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     <form
+       ref={composerFormRef}
+       onSubmit={submitComposerStable}
++      onKeyDownCapture={(event) => {
++        if (event.key !== "Enter") return;
++        const onBadge = event.target instanceof Element && !!event.target.closest("[data-company-badge]");
++        if (!event.repeat) badgeEnterHeld.current = onBadge;
++        if (
++          (event.repeat && (onBadge || badgeEnterHeld.current)) ||
++          (onBadge && (event.nativeEvent.isComposing || event.keyCode === 229))
++        ) {
++          event.preventDefault();
++          event.stopPropagation();
++        }
++      }}
++      onKeyUpCapture={(event) => {
++        if (event.key === "Enter") badgeEnterHeld.current = false;
++      }}
+       onFocusCapture={(event) => {
+         const activeElement = event.target;
+         if (
+@@ -3600,6 +3677,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            onToggleMenu={toggleStashMenuStable}
          />
        </ComposerBanner.Dock>

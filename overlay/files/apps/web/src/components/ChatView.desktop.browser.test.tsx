@@ -19,7 +19,7 @@ import * as Queue from "effect/Queue";
 import { AsyncResult } from "effect/reactivity";
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
@@ -245,6 +245,76 @@ afterEach(() => {
   setDeveloperFeatures(false);
   __setClientSettingsForTests(previousSettings);
   vi.unstubAllGlobals();
+});
+
+it("keeps one Enter press on the company badge from cancelling or editing the draft", async () => {
+  await page.viewport(1280, 900);
+  const thread = threadWithHistory("desktop-badge", 1, {
+    instanceId: PI_PROVIDER.instanceId,
+    model: "xtwork/standard",
+  });
+  using _environment = installFakeEnvironment([thread], {
+    acceptCommands: true,
+    providers: [PI_PROVIDER, CURSOR_PROVIDER],
+  });
+  const openExternal = vi.fn(async () => true);
+  Object.assign(window.desktopBridge!, { openExternal });
+  const fetch = globalThis.fetch;
+  const actions: string[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input).split("/api/xtwork/channels/")[1];
+    if (!path) return fetch(input, init);
+    const authUrl = "https://example.invalid/verify";
+    if (path === "company/login" || path === "company/cancel") actions.push(path);
+    const companyAuth = actions.at(-1) === "company/login"
+      ? { phase: "waiting", revision: actions.length, authUrl }
+      : { phase: "signed-out", revision: actions.length };
+    return Response.json(
+      path === "company/login" ? { state: companyAuth, authUrl } : { companyAuth, channels: [] },
+    );
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.keyboard("draft");
+  const clipboardData = new DataTransfer();
+  clipboardData.setData("text/plain", "【小瞳工牌·XTWORK】");
+  const paste = new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true });
+  await act(() => editor.element().dispatchEvent(paste));
+  const enter = (type: "keyDown" | "keyUp", autoRepeat = false) =>
+    cdp().send("Input.dispatchKeyEvent", {
+      type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, autoRepeat,
+      ...(type === "keyDown" ? { text: "\r" } : {}),
+    });
+  const verify = page.getByRole("button", { name: /Verify with WeCom|用企业微信验证/ });
+  await expect.element(verify).toBeEnabled();
+  await enter("keyDown");
+  await expect.element(page.getByRole("button", { name: /^(Cancel|取消验证)$/ })).toHaveFocus();
+  await enter("keyDown", true);
+  await enter("keyUp");
+  expect(actions).toEqual(["company/login"]);
+  expect(openExternal).toHaveBeenCalledTimes(1);
+  page.getByRole("button", { name: /Close badge|收起工牌/ }).element().focus();
+  await enter("keyDown");
+  await expect.element(editor).toHaveFocus();
+  await enter("keyDown", true);
+  await enter("keyUp");
+  expect(actions).toEqual(["company/login", "company/cancel"]);
+  expect(editor.element()).toHaveProperty("innerText", "draft");
+  await userEvent.keyboard("{ArrowLeft}");
+  await cdp().send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
+  await enter("keyDown");
+  await cdp().send("Input.insertText", { text: "中" });
+  await enter("keyUp");
+  expect(editor.element()).toHaveProperty("innerText", "draf中t");
+  const sends = () => dispatchedCommands().filter((command) => command.type === "message.dispatch");
+  expect(sends()).toHaveLength(0);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(sends().map((command) => command.text)).toEqual(["draf中t"]));
 });
 
 it("hides /model in single-model ordinary mode and restores it in developer mode", async () => {
