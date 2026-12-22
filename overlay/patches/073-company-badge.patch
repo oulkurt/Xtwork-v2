@@ -1,0 +1,353 @@
+diff --git a/apps/web/src/components/ComposerPromptEditorTiptap.tsx b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+index 3c02aa4d..990dbd38 100644
+--- a/apps/web/src/components/ComposerPromptEditorTiptap.tsx
++++ b/apps/web/src/components/ComposerPromptEditorTiptap.tsx
+@@ -156,6 +156,7 @@ export interface ComposerPromptEditorHandle {
+   focus: () => void;
+   focusAt: (cursor: number) => void;
+   focusAtEnd: () => void;
++  syncSelectionFromDOM: () => void;
+   readSelectionRange: () => { start: number; end: number };
+   captureAttachmentInsertion: () => ComposerAttachmentInsertion | undefined;
+   requestCitationComment: (request: ComposerCitationCommentRequest) => void;
+@@ -1145,6 +1146,11 @@ function ComposerPromptEditorTiptapInner(
+             }
+             return hasCommandForKeyDown(event);
+           },
++          beforeinput: (view, event) => {
++            if (!view.composing || event.inputType !== "insertParagraph") return false;
++            event.preventDefault();
++            return true;
++          },
+         },
+         handleKeyDown: (view, event) => {
+           // In a right-to-left line the start is on the right.
+@@ -1767,6 +1773,18 @@ function ComposerPromptEditorTiptapInner(
+               ),
+         );
+       },
++      syncSelectionFromDOM: () => {
++        const dom = window.getSelection();
++        if (!editor || !dom?.anchorNode || !dom.focusNode) return;
++        const { view } = editor;
++        if (!view.dom.contains(dom.anchorNode) || !view.dom.contains(dom.focusNode)) return;
++        const { doc, selection } = view.state;
++        const anchor = view.posAtDOM(dom.anchorNode, dom.anchorOffset);
++        const head = view.posAtDOM(dom.focusNode, dom.focusOffset);
++        if (selection.anchor === anchor && selection.head === head) return;
++        const next = TextSelection.between(doc.resolve(anchor), doc.resolve(head));
++        view.dispatch(view.state.tr.setSelection(next));
++      },
+       readSelectionRange: () => {
+         readSnapshot();
+         return selectionRangeRef.current;
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index e2c962f0..f307cee8 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -1,5 +1,9 @@
+ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
+-import { showAssistantModelPicker } from "../../desktopFeatureVisibility";
++import { showAssistantModelPicker, BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
++import { isPrimaryDesktopEnvironment } from "../leader/leaderDirectoryStore";
++import { useNavigatorLang } from "../leader/leaderTypes";
++import { CompanyBadgeControl, XtworkCompanyBadge } from "./XtworkCompanyBadge";
++import { isCompanyInvitation, hasAssignedModel, useCompanySelection } from "./companyBadge";
+ import { copySnapshot } from "./copySnapshot";
+ import { VoiceInputSetup } from "./VoiceInputSetup";
+ import { useComposerTypingGuard } from "./useComposerTypingGuard";
+@@ -960,11 +964,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       ? undefined
+       : clampManagedRuntimeMode(managedPolicy, compatibleRuntimeMode, compatibleRuntimeModes);
+
+-  const providerSendBlockReason = getAntigravitySendBlockReason(
+-    selectedProviderEntry?.snapshot,
++  const backgroundThread = use(BackgroundThreadContext);
++  const hiddenThread = use(HiddenThreadContext);
++  const badgeAvailable =
++    isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId) &&
++    !backgroundThread &&
++    !hiddenThread &&
++    canOperateThread &&
++    !isEditingQueuedMessage &&
++    !incomingPendingApproval &&
++    pendingApprovals.length === 0 &&
++    incomingPendingUserInputs.length === 0 &&
++    !incomingPendingProgress;
++  const badgeLang = useNavigatorLang();
++  const company = useCompanySelection(
++    badgeAvailable && multipleModelSelections === null ? selectedProviderEntry : undefined,
+     selectedModel,
+-    m,
+   );
++  const [badge, setBadge] = useState<{ target: string; empty: boolean } | null>(null);
++  const badgeEnterHeld = useRef(false);
++  if (badge && (!badgeAvailable || badge.target !== composerDraftTargetKey)) setBadge(null);
++  const providerSendBlockReason = company.blocked
++    ? badgeLang === "en" ? "Choose an available model before sending." : "请先选择可用模型，再发送。"
++    : getAntigravitySendBlockReason(selectedProviderEntry?.snapshot, selectedModel, m);
+   const sendDisabledReason =
+     externalSendDisabledReason ??
+     (multipleModelSelections?.length === 0 ? gt("Select at least one model.") : null) ??
+@@ -1082,8 +1104,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     isRevertingCheckpointRef.current = isRevertingCheckpoint;
+   });
+
+-  const backgroundThread = use(BackgroundThreadContext);
+-  const hiddenThread = use(HiddenThreadContext);
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to keydown, window blur and the desktop paste-as-text event to arm plain-text paste
+   useEffect(() => {
+     // A background composer listens on its own form, so it never hears the main composer's keys.
+@@ -2587,6 +2607,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     : composerControlsCollapsed
+       ? 0
+       : expandedControlsIconOnlyBlockCount;
++  const connectModel = !showModelPicker || showProviderUnavailable;
++  const emptyForCompany =
++    !threadHasStarted(activeThread) &&
++    !composerDraft?.modelSelectionExplicit &&
++    !composerDraftHasUserContent(composerDraft) &&
++    prompt.length === 0 &&
++    !pendingDraftWork.has(attachmentTargetKey) &&
++    preparingComposerImages.length === 0 &&
++    stashQueue.length === 0 &&
++    multipleModelSelections === null &&
++    !hasAssignedModel(activeThreadModelSelection) &&
++    !hasAssignedModel(activeProjectDefaultModelSelection) &&
++    !hasAssignedModel(
++      composerDraft?.activeProvider
++        ? composerDraft.modelSelectionByProvider[composerDraft.activeProvider]
++        : null,
++    );
++  const openBadge = () => {
++    setBadge({
++      target: composerDraftTargetKey,
++      empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
++    });
++  };
+   const composerControls = (
+     <ComposerControlsBar
+       environmentId={environmentId}
+@@ -2631,6 +2674,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       modelOptionsByInstance={modelOptionsByInstance}
+       terminalOpen={terminalOpen}
+       showModelPicker={showModelPicker}
++      modelAccessory={
++        company.active || (badge && connectModel) ? (
++          <CompanyBadgeControl
++            threadId={activeThreadId ?? undefined}
++            connect={connectModel}
++            open={badge !== null}
++            onOpen={badge ? () => setBadge(null) : openBadge}
++          />
++        ) : null
++      }
+       modelPickerOpen={effectiveModelPickerOpen}
+       onModelPickerOpenChange={setIsComposerModelPickerOpen}
+       modelPickerIconClassName={composerProviderState.modelPickerIconClassName}
+@@ -2937,6 +2990,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     }
+
+     if (pastedContext) return;
++    if (badgeAvailable && files.length === 0 && isCompanyInvitation(plainText, event.clipboardData)) {
++      event.preventDefault();
++      event.stopPropagation();
++      if (!badge) {
++        composerEditorRef.current?.syncSelectionFromDOM();
++        openBadge();
++      }
++      return;
++    }
+     if (!foldPastedText(plainText, bypassAutoAttachment)) {
+       return;
+     }
+@@ -3516,6 +3578,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     <form
+       ref={composerFormRef}
+       onSubmit={submitComposerStable}
++      onKeyDownCapture={(event) => {
++        if (event.key !== "Enter") return;
++        const onBadge = event.target instanceof Element && !!event.target.closest("[data-company-badge]");
++        if (!event.repeat) badgeEnterHeld.current = onBadge;
++        if (
++          (event.repeat && (onBadge || badgeEnterHeld.current)) ||
++          (onBadge && (event.nativeEvent.isComposing || event.keyCode === 229))
++        ) {
++          event.preventDefault();
++          event.stopPropagation();
++        }
++      }}
++      onKeyUpCapture={(event) => {
++        if (event.key === "Enter") badgeEnterHeld.current = false;
++      }}
+       onFocusCapture={(event) => {
+         const activeElement = event.target;
+         if (
+@@ -3600,6 +3677,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           onToggleMenu={toggleStashMenuStable}
+         />
+       </ComposerBanner.Dock>
++      {badge ? (
++        <XtworkCompanyBadge
++          key={composerDraftTargetKey}
++          catalog={providerStatuses.find((entry) => entry.instanceId === BUILT_IN_ASSISTANT_ID)?.models}
++          threadId={activeThreadId ?? undefined}
++          modelName={connectModel ? undefined : selectedProviderModels.find((item) => item.slug === selectedModel)?.name ?? selectedModel}
++          canSelect={badge.empty && emptyForCompany}
++          onSelect={(slug) => {
++            if (composerDraftTargetKeyRef.current !== badge.target || promptRef.current.length) return;
++            const pick = { instanceId: ProviderInstanceId.make(BUILT_IN_ASSISTANT_ID), model: slug };
++            useComposerDraftStore.getState().setModelSelection(composerDraftTarget, pick, {
++              explicit: true,
++              replaceOptions: true,
++            });
++            if (routeKind === "server") void applyThreadModelPick(composerDraftTarget);
++          }}
++          onClose={() => setBadge(null)}
++        />
++      ) : null}
+       <LeaderReplyQuoteBar environmentId={environmentId} activeThreadId={activeThreadId} />
+       <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} environmentId={environmentId} />
+       <div className="relative">
+diff --git a/apps/web/src/components/chat/ComposerControlsBar.tsx b/apps/web/src/components/chat/ComposerControlsBar.tsx
+index 37ccf286..9fea6b8f 100644
+--- a/apps/web/src/components/chat/ComposerControlsBar.tsx
++++ b/apps/web/src/components/chat/ComposerControlsBar.tsx
+@@ -84,6 +84,7 @@ export function ComposerControlsBar(props: {
+   modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+   terminalOpen: boolean;
+   showModelPicker?: boolean;
++  modelAccessory?: React.ReactNode;
+   modelPickerOpen: boolean;
+   onModelPickerOpenChange: (open: boolean) => void;
+   modelPickerIconClassName: string | undefined;
+@@ -249,6 +250,7 @@ export function ComposerControlsBar(props: {
+       onOpenProviderSetup={onOpenProviderSetup}
+     />
+   );
++  if (showProviderUnavailable && props.modelAccessory) return props.modelAccessory;
+   return showProviderUnavailable ? (
+     <ComposerControl
+       type="button"
+@@ -266,6 +268,7 @@ export function ComposerControlsBar(props: {
+     </ComposerControl>
+   ) : (
+     <>
++      {props.modelAccessory}
+       {props.showModelPicker === false ? null : composerModelPicker}
+
+       <>
+diff --git a/packages/provider-pi/src/server/adapter.test.ts b/packages/provider-pi/src/server/adapter.test.ts
+index ac2804a9..6749d2d8 100644
+--- a/packages/provider-pi/src/server/adapter.test.ts
++++ b/packages/provider-pi/src/server/adapter.test.ts
+@@ -7367,6 +7367,18 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+           );
+         assert.equal(reloadCalls.length, 3);
+
++        const expired = yield* startTurn(
++          runtime,
++          providerThread,
++          "keep this on the company channel",
++          [],
++          "turn-expired",
++          modelSelection("xiaotong-work-team/expired"),
++          6,
++        ).pipe(Effect.result);
++        assert.isTrue(expired._tag === "Failure" && isProviderProtocolError(expired.failure.cause));
++        assert.equal(fake.promptModels.length, 5);
++
+         // 3. Removing all channels (empty models.json & empty discovered models) fails cleanly!
+         yield* fileSystem.writeFileString(modelsPath, JSON.stringify({ providers: {} }));
+         yield* fileSystem.writeFileString(settingsPath, JSON.stringify({ transport: "sse" }));
+@@ -7378,7 +7390,7 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+           [],
+           "turn-zero",
+           modelSelection("chan-b/model-b"),
+-          6,
++          7,
+         ).pipe(Effect.result);
+         assert.isTrue(
+           zeroResult._tag === "Failure" &&
+@@ -7494,6 +7506,22 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
+         // Turn 3: Switch back to inherited `default` -> MUST restore `chan-a/model-a` instead of staying stuck on B!
+         yield* completeTurn(3, "default");
+         assert.equal(fake.promptModels[2], "chan-a/model-a");
++
++        const team = "xiaotong-work-team";
++        yield* fileSystem.writeFileString(
++          modelsPath,
++          JSON.stringify({ providers: { [team]: { models: [{ id: "mix" }] } } }),
++        );
++        yield* fileSystem.writeFileString(
++          settingsPath,
++          JSON.stringify({ defaultProvider: team, defaultModel: "mix" }),
++        );
++        fake.queueModels([{ provider: team, id: "mix", contextWindow: 128000 }]);
++        const inherited = yield* startTurn(
++          runtime, providerThread, "keep this personal", [], "turn-inherit", modelSelection("default"), 4,
++        ).pipe(Effect.result);
++        assert.isTrue(inherited._tag === "Failure" && isProviderProtocolError(inherited.failure.cause));
++        assert.equal(fake.promptModels.length, 3);
+       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+   );
+
+diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
+index b216b0b0..32c56f40 100644
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -98,6 +98,8 @@ const DEFAULT_PI_SETTINGS = Schema.decodeSync(PiSettings)({});
+
+ // Inherit Pi's configured defaultProvider/defaultModel without calling set_model.
+ const PI_INHERIT_MODEL_SLUG = "default";
++const COMPANY_PROVIDER = "xiaotong-work-team";
++const CHOOSE_MODEL = "Choose a model before switching between company and personal channels.";
+
+ const STREAM_FLUSH_MS = 50;
+ const PI_REQUEST_TIMEOUT_MS = 15_000;
+@@ -3441,6 +3443,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+       });
+
+       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
++        if (
++          modelSelection.model === PI_INHERIT_MODEL_SLUG &&
++          (baselineModel?.provider === COMPANY_PROVIDER || appliedModel?.startsWith(COMPANY_PROVIDER + "/"))
++        ) {
++          return yield* protocolError(CHOOSE_MODEL);
++        }
+         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
+         const latestSkillsRevision = yield* readSkillsRevisionSnapshot();
+         let skillsReloaded = false;
+@@ -3523,12 +3531,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+             (modelsReloaded ||
+               (latestModelsJsonSnapshot !== null &&
+                 (skillsReloaded ||
++                  discoveredModels?.some((model) => recordString(model, "provider") === COMPANY_PROVIDER) ||
+                   appliedModel !== null ||
+                   (Array.isArray(discoveredModels) && discoveredModels.length === 0))));
+           if (needsFallbackCheck) {
+             const state = yield* request({ type: "get_state" });
+             const stateModel = recordField(state, "model");
+             const activeProvider = recordString(stateModel, "provider");
++            if (activeProvider === COMPANY_PROVIDER) return yield* protocolError(CHOOSE_MODEL);
+             const activeModelId = recordString(stateModel, "id");
+             const activeSlug =
+               activeProvider !== undefined && activeModelId !== undefined
+@@ -3540,6 +3550,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+               (appliedModel !== null && baselineModel === null)
+             ) {
+               const fallback = yield* resolveFallbackPiModel();
++              if (fallback?.provider === COMPANY_PROVIDER) return yield* protocolError(CHOOSE_MODEL);
+               if (fallback !== null) {
+                 const selectedFallback = yield* request({
+                   type: "set_model",
+@@ -3600,6 +3611,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+                 "No enabled models are available in 小瞳. Configure a model channel in Settings.",
+               );
+             }
++            if (fallback.provider === COMPANY_PROVIDER || effectiveModelSlug.startsWith(COMPANY_PROVIDER + "/")) {
++              return yield* protocolError(CHOOSE_MODEL);
++            }
+             parsed = fallback;
+             effectiveModelSlug = `${fallback.provider}/${fallback.modelId}`;
+           }

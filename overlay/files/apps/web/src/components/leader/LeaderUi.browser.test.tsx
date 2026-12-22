@@ -18,7 +18,7 @@ import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
 import { LeaderSidebarSlot } from "./LeaderSidebarSlot";
 import { LeaderSupervisoryBar } from "./LeaderSupervisoryBar";
 import { NavigatorBotAvatar } from "./NavigatorBotAvatar";
-import { NAVIGATOR_NICKNAMES_ZH } from "./navigatorAvatarModel";
+import { NAVIGATOR_NICKNAMES_ZH, WINKFOLD_PACKS, getWinkfoldPackAvatars } from "./navigatorAvatarModel";
 import {
   DEFAULT_IM_DELEGATION_POLICY,
   type LeaderListItem,
@@ -284,9 +284,7 @@ it("renders the Navigator sidebar section with heading, quick-create form, and o
   await vi.waitFor(() => {
     expect(createdPayloads).toHaveLength(1);
     expect(createdPayloads[0]).toMatchObject({ name: "研发领航员" });
-    expect(String(createdPayloads[0]?.avatar ?? "")).toMatch(
-      /^wf:v1:(doodles|blocks|profiles|bloom):[a-z0-9-]+$/,
-    );
+    expect(createdPayloads[0]?.avatar).toBe(`wf:v1:${rolledShape?.replace("/", ":")}`);
     expect(opened).toContainEqual({ envId: "local", threadId: "xtwork-leader-leader-eng-xyz789" });
   });
   await expect.element(page.getByTestId("leader-slot-leader-eng")).toBeVisible();
@@ -1082,7 +1080,7 @@ it("keeps a single polling timer even after repeated xtwork:leaders-changed even
   expect(leadersFetchCount - countAfterBurst).toBeLessThanOrEqual(2);
 });
 
-it("lets users randomize, choose among 23 bot shapes, and customize color in the Manage edit area", async () => {
+it("previews every Winkfold pack and reopens the saved avatar and tint in Manage", async () => {
   stubDesktopBridge();
   const updatePayloads: Record<string, unknown>[] = [];
   let currentOverview: LeaderOverview = structuredClone(sampleOverview);
@@ -1127,12 +1125,12 @@ it("lets users randomize, choose among 23 bot shapes, and customize color in the
   expect(page.getByTestId("leader-avatar-pack-tab-doodles").element().getAttribute("aria-selected")).toBe("true");
   expect(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button")).toHaveLength(20);
 
-  await page.getByTestId("leader-avatar-pack-tab-blocks").click();
-  expect(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button")).toHaveLength(20);
-  await page.getByTestId("leader-avatar-pack-tab-profiles").click();
-  expect(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button")).toHaveLength(32);
-  await page.getByTestId("leader-avatar-pack-tab-bloom").click();
-  expect(page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button")).toHaveLength(8);
+  for (const pack of WINKFOLD_PACKS) {
+    await page.getByTestId(`leader-avatar-pack-tab-${pack}`).click();
+    const buttons = page.getByTestId("leader-avatar-shape-grid").element().querySelectorAll("button");
+    expect(Array.from(buttons, (button) => button.querySelector("svg")?.getAttribute("data-wf-id")))
+      .toEqual(getWinkfoldPackAvatars(pack).map((entry) => entry.id));
+  }
 
   const beforeShape = page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-shape");
   await page.getByTestId("leader-avatar-randomize").click();
@@ -1143,11 +1141,11 @@ it("lets users randomize, choose among 23 bot shapes, and customize color in the
     page.getByTestId(`leader-avatar-pack-tab-${afterRandomPack}`).element().getAttribute("aria-selected"),
   ).toBe("true");
 
-  await page.getByTestId("leader-avatar-pack-tab-blocks").click();
-  await page.getByTestId("leader-avatar-shape-blocks/bright-eyed").click();
+  await page.getByTestId("leader-avatar-pack-tab-stamps").click();
+  await page.getByTestId("leader-avatar-shape-stamps/wink").click();
   await page.getByTestId("leader-avatar-swatch-2").click();
   expect(page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-shape")).toBe(
-    "blocks/bright-eyed",
+    "stamps/wink",
   );
   expect(page.getByTestId("leader-avatar-editor-preview").element().getAttribute("data-avatar-color")).toBe(
     "#108dfb",
@@ -1156,8 +1154,14 @@ it("lets users randomize, choose among 23 bot shapes, and customize color in the
   await page.getByRole("button", { name: "保存设置", exact: true }).click();
   await vi.waitFor(() => {
     expect(updatePayloads).toHaveLength(1);
-    expect(updatePayloads[0]).toEqual({ avatar: "wf:v1:blocks:bright-eyed:#108dfb" });
+    expect(updatePayloads[0]).toEqual({ avatar: "wf:v1:stamps:wink:#108dfb" });
+    expect(page.getByTestId("leader-header-avatar").element().querySelector("svg")?.getAttribute("data-wf-id"))
+      .toBe("stamps/wink");
   });
+  await page.getByRole("button", { name: "管理", exact: true }).click();
+  await expect.element(page.getByTestId("leader-avatar-pack-tab-stamps")).toHaveAttribute("aria-selected", "true");
+  await expect.element(page.getByTestId("leader-avatar-shape-stamps/wink")).toHaveAttribute("aria-pressed", "true");
+  await expect.element(page.getByTestId("leader-avatar-color-input")).toHaveValue("#108dfb");
 });
 
 it("renders bounded static Winkfold SVGs with unique DOM IDs, zero button overlap, accurate hit-testing, and no horizontal overflow in narrow split-pane", async () => {

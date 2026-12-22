@@ -1,0 +1,380 @@
+import type { ServerProviderModel } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
+import { ScanLineIcon, ShieldCheckIcon, XIcon } from "lucide-react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useStableCallback } from "../../hooks/useStableCallback";
+import { useLeaderDirectory } from "../leader/leaderDirectoryStore";
+import { useNavigatorLang } from "../leader/leaderTypes";
+import { NavigatorBotAvatar } from "../leader/NavigatorBotAvatar";
+import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
+import { toastManager } from "../ui/toast";
+import {
+  cancelCompanyLogin,
+  loadModelChannels,
+  openExternalUrl,
+  revealDesktopWindow,
+  startCompanyLogin,
+  syncCompanyModels,
+} from "../xtwork/modelChannelsApi";
+import { ComposerControl } from "./ComposerControl";
+import { companyChannel, firstCompanyModel } from "./companyBadge";
+import { attachBadgeMotion } from "./companyBadgeMotion";
+import "./companyBadge.css";
+
+function BadgePortrait({ threadId, size }: { threadId: string | undefined; size: number }) {
+  const { leaderByPinnedThreadId, leaders, primaryLeaderId } = useLeaderDirectory();
+  const leader = leaderByPinnedThreadId.get(threadId ?? "") ??
+    leaders.find((item) => item.id === primaryLeaderId);
+  return <NavigatorBotAvatar avatar={leader?.avatar} leaderId={leader?.id} size={size} still />;
+}
+
+export function CompanyBadgeControl(props: {
+  threadId: string | undefined;
+  connect: boolean;
+  open: boolean;
+  onOpen: () => void;
+}) {
+  const en = useNavigatorLang() === "en";
+  const navigate = useNavigate();
+  if (props.connect) {
+    return (
+      <ComposerControl
+        type="button"
+        data-company-connect=""
+        data-company-badge=""
+        onClick={() => void navigate({ to: "/settings/channels" })}
+      >
+        <ScanLineIcon />
+        {en ? "Connect a model" : "连接模型"}
+      </ComposerControl>
+    );
+  }
+  const label = en ? "View company badge" : "查看小瞳工牌";
+  return (
+    <button
+      type="button"
+      className="xt-badge-mini"
+      data-company-badge=""
+      aria-expanded={props.open}
+      aria-label={label}
+      title={label}
+      onClick={props.onOpen}
+    >
+      <span aria-hidden="true"><BadgePortrait threadId={props.threadId} size={12} /></span>
+    </button>
+  );
+}
+
+function Strap({ id }: { id: string }) {
+  return (
+    <g>
+      <defs><path id={id} /></defs>
+      <use href={"#" + id} strokeWidth="11.5" stroke="#60121c" />
+      <use href={"#" + id} strokeWidth="10" stroke="#d77172" />
+      <use href={"#" + id} strokeWidth="9" stroke="currentColor" />
+      <use href={"#" + id} strokeWidth="8" stroke="#ffd6bd99" strokeDasharray="2 2.8" strokeLinecap="butt" />
+      <use href={"#" + id} strokeWidth="6.8" stroke="currentColor" />
+      <use href={"#" + id} strokeWidth="10" stroke="#ffebd726" strokeDasharray=".5 1.2" strokeLinecap="butt" />
+      <use href={"#" + id} strokeWidth="24" stroke="transparent" data-strap="" />
+    </g>
+  );
+}
+
+function BadgeCard(props: {
+  label: string;
+  threadId: string | undefined;
+  disabled: boolean;
+  onVerify: () => void;
+}) {
+  const card = useRef<HTMLButtonElement>(null);
+  const id = useId();
+  const en = useNavigatorLang() === "en";
+  const verify = useStableCallback(props.onVerify);
+  useLayoutEffect(() => {
+    if (card.current) return attachBadgeMotion(card.current, verify);
+  }, [verify]);
+  return (
+    <div className="xt-badge-pocket">
+      <button
+        type="button"
+        ref={card}
+        draggable={false}
+        aria-label={props.label}
+        className="xt-badge-card"
+        aria-disabled={props.disabled}
+        onClick={props.onVerify}
+      >
+        <svg className="xt-badge-strap" viewBox="-100 -80 200 200" aria-hidden="true">
+          <Strap id={id + "back"} />
+          <Strap id={id + "front"} />
+        </svg>
+        <span className="xt-badge-sleeve" aria-hidden="true">
+          <span className="xt-badge-stock">
+            <span className="xt-badge-ink">XTWork!</span>
+            <BadgePortrait threadId={props.threadId} size={44} />
+            <span className="xt-badge-foil">
+              <svg viewBox="0 0 20 20" fill="currentColor">
+                <path d="M11 3a7 7 0 1 0 6 9 7 7 0 0 1-6-9ZM15 3l.8 2.3L18 6l-2.2.7L15 9l-.8-2.3L12 6l2.2-.7Z" />
+              </svg>
+            </span>
+            <b>小瞳</b>
+            <span className="xt-badge-caption">{en ? "Team models" : "公司模型"}</span>
+            <span className="xt-badge-bars">XTWork</span>
+          </span>
+          <span className="xt-badge-slot" />
+        </span>
+        <span className="xt-badge-clip" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
+export function XtworkCompanyBadge(props: {
+  catalog: ReadonlyArray<ServerProviderModel> | undefined;
+  threadId: string | undefined;
+  modelName: string | undefined;
+  canSelect: boolean;
+  onSelect: (slug: string) => void;
+  onClose: () => void;
+}) {
+  const en = useNavigatorLang() === "en";
+  const navigate = useNavigate();
+  const tray = useRef<HTMLDivElement>(null);
+  const primary = useRef<HTMLButtonElement>(null);
+  const request = useRef<AbortController | null>(null);
+  const ownedLogin = useRef<number | undefined>(undefined);
+  const [state, setState] = useState<ModelChannelsStateView>();
+  const [error, setError] = useState<{ message: string; revision?: number }>();
+  const [ownsLogin, setOwnsLogin] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [success, setSuccess] = useState(false);
+  const phase = state?.companyAuth.phase;
+  const waiting = phase === "waiting" || phase === "connecting";
+  const signedIn = phase === "signed-in";
+  const team = state && companyChannel(state);
+  const titleId = useId();
+
+  const close = useStableCallback(() => {
+    if (tray.current?.contains(document.activeElement)) {
+      tray.current.closest("form")?.querySelector<HTMLElement>('[data-testid="composer-editor"]')
+        ?.focus({ preventScroll: true });
+    }
+    props.onClose();
+  });
+
+  const cancelOwnedLogin = () => {
+    const revision = ownedLogin.current;
+    ownedLogin.current = undefined;
+    if (revision !== undefined) return cancelCompanyLogin(revision);
+  };
+
+  const complete = useStableCallback((next: ModelChannelsStateView, startedEmpty: boolean) => {
+    const slug = firstCompanyModel(next, startedEmpty, props.canSelect);
+    if (slug) props.onSelect(slug);
+    revealDesktopWindow();
+    toastManager.add({
+      type: "success",
+      title: slug
+        ? en ? "Company model connected" : "已连接公司模型"
+        : en ? "Company models verified" : "公司模型验证通过",
+      description: slug
+        ? en ? "You can change models before sending." : "发送前仍可切换模型。"
+        : en ? "Your conversation and draft are unchanged." : "已保留当前对话和草稿，可在模型列表中选择。",
+    });
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) close();
+    else setSuccess(true);
+  });
+
+  const update = useStableCallback(async (action: "load" | "verify" | "cancel") => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
+    setBusy(true);
+    if (action !== "load") setError(undefined);
+    if (action === "verify") primary.current?.focus({ preventScroll: true });
+    const verifying = action === "verify";
+    const startedEmpty = verifying && !signedIn && state?.zeroChannelState === true && props.canSelect;
+    try {
+      let next: ModelChannelsStateView;
+      if (action === "cancel") {
+        await cancelOwnedLogin();
+        if (signal.aborted) return;
+        setOwnsLogin(false);
+        next = await loadModelChannels(signal);
+      } else if (verifying && signedIn) {
+        next = (await syncCompanyModels(signal)).state;
+      } else {
+        if (verifying) {
+          const login = await startCompanyLogin();
+          if (login.authUrl) {
+            if (signal.aborted) {
+              await cancelCompanyLogin(login.state.revision);
+              return;
+            }
+            ownedLogin.current = login.state.revision;
+            const opened = await openExternalUrl(login.authUrl);
+            if (signal.aborted) return;
+            if (opened) {
+              setOwnsLogin(true);
+            } else {
+              const cancelled = await cancelOwnedLogin();
+              if (signal.aborted) return;
+              if (cancelled?.companyAuth.phase === "signed-out") {
+                setError({
+                  message: en ? "Couldn’t open your browser. Try again." : "无法打开浏览器，请重试。",
+                  revision: cancelled.companyAuth.revision,
+                });
+                setBusy(false);
+                return;
+              }
+            }
+          }
+        }
+        next = await loadModelChannels(signal);
+      }
+      while (!signal.aborted) {
+        setState(next);
+        setBusy(false);
+        const auth = next.companyAuth;
+        setError((current) => current?.revision === auth.revision ? current : undefined);
+        if (auth.phase !== "waiting" && auth.phase !== "connecting") {
+          if (verifying && (signedIn || ownedLogin.current !== undefined) && !auth.error && companyChannel(next)) {
+            complete(next, startedEmpty);
+          }
+          ownedLogin.current = undefined;
+          setOwnsLogin(false);
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            window.clearTimeout(timer);
+            signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          const timer = window.setTimeout(finish, 1200);
+          signal.addEventListener("abort", finish, { once: true });
+        });
+        if (signal.aborted) return;
+        next = await loadModelChannels(signal);
+      }
+    } catch (cause) {
+      if (signal.aborted) return;
+      setBusy(false);
+      setError({
+        message: cause instanceof Error ? cause.message : en ? "Verification failed." : "验证失败，请重试。",
+      });
+    }
+  });
+
+  const refreshDetails = useStableCallback(() => {
+    if (!request.current || (!busy && !waiting && !success)) void update("load");
+  });
+  useLayoutEffect(refreshDetails, [refreshDetails, props.catalog]);
+
+  useLayoutEffect(() => {
+    primary.current?.focus({ preventScroll: true });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+      if (event.target instanceof Node && event.target !== document.body &&
+          !tray.current?.closest("form")?.contains(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      request.current?.abort();
+      request.current = null;
+      void cancelOwnedLogin()?.catch((cause) => {
+        toastManager.add({ type: "error", title: cause.message });
+      });
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [close]);
+  useLayoutEffect(() => {
+    if (success && !tray.current?.getAnimations().length) close();
+  }, [success, close]);
+  const failure = error?.message ?? state?.companyAuth.error;
+  const disabled = busy || success || waiting;
+  const verify = () => {
+    if (!disabled) void update(state ? "verify" : "load");
+  };
+  const retry = en ? "Try again" : "重试";
+  const action = waiting ? ownsLogin ? en ? "Cancel" : "取消验证" : en ? "Close" : "收起"
+    : failure ? retry
+    : signedIn ? en ? "Verify again" : "重新验证"
+    : en ? "Verify with WeCom" : "用企业微信验证";
+  const target = props.modelName || (en ? "Connect a model" : "连接模型");
+  const heading = failure ? en ? "Verification incomplete" : "验证未通过"
+    : waiting ? en ? "Verify with WeCom" : "企业微信验证"
+    : signedIn ? en ? "Xiaotong’s badge" : "小瞳的工牌"
+    : en ? "Drag to “" + target + "”" : "拖到「" + target + "」上刷一下";
+  const detail = failure ?? (waiting || (busy && signedIn)
+    ? phase === "waiting" ? en ? "Scan the QR code in your browser." : "请在浏览器中用企业微信扫码，完成后会自动返回。"
+      : en ? "Checking model access…" : "正在核验公司模型权限…"
+    : signedIn
+      ? team ? en ? "Connected to company models. Manage your account in Settings." : "已连接公司模型。可以在模型渠道中管理或退出登录。"
+        : en ? "No company models are enabled." : "当前没有启用的公司模型，请前往模型渠道查看。"
+      : props.canSelect ? en ? "Or click the badge. This empty chat will use a company model after verification." : "也可以直接点卡身。验证通过后，这段空白对话将用公司模型。"
+        : en ? "Or click the badge. Your model and draft will stay as they are." : "也可以直接点卡身。验证后保留当前模型和草稿，由你选择是否切换。");
+  return (
+    <div className="xt-badge-dock" data-composer-banner-surface="attached">
+      <div
+        ref={tray}
+        role="dialog"
+        aria-labelledby={titleId}
+        className="xt-badge-tray"
+        data-company-badge=""
+        data-success={success || undefined}
+        onAnimationEnd={(event) => {
+          if (event.animationName === "xt-badge-close") close();
+        }}
+      >
+        <BadgeCard
+          label={en ? "Drag the badge or strap to the model, or click to verify" : "拎挂绳或卡身拖到模型处，也可点卡身验证"}
+          threadId={props.threadId}
+          disabled={disabled}
+          onVerify={verify}
+        />
+        <div className="xt-badge-copy">
+          <div className="xt-badge-kicker">
+            {signedIn || waiting ? <ShieldCheckIcon /> : <ScanLineIcon />}
+            {signedIn || waiting ? (en ? "Company models" : "公司模型") : (en ? "Badge invitation" : "收到一张工牌")}
+          </div>
+          <h3 id={titleId}>{heading}</h3>
+          <p role="status">{detail}</p>
+          <div className="xt-badge-actions">
+            <button
+              ref={primary}
+              type="button"
+              aria-disabled={busy || success}
+              onClick={() => {
+                if (busy || success) return;
+                if (waiting && !ownsLogin) close();
+                else if (waiting) void update("cancel");
+                else verify();
+              }}
+            >
+              {action}
+            </button>
+            {signedIn || failure ? (
+              <button type="button" onClick={() => void navigate({ to: "/settings/channels" })}>
+                {en ? "Manage" : "管理"}
+              </button>
+            ) : waiting && state?.companyAuth.authUrl ? (
+              <button type="button" onClick={() => openExternalUrl(state.companyAuth.authUrl!)}>
+                {en ? "Reopen" : "重新打开"}
+              </button>
+            ) : !waiting ? (
+              <button type="button" onClick={close}>{en ? "Later" : "稍后"}</button>
+            ) : null}
+          </div>
+        </div>
+        <button className="xt-badge-close" type="button" aria-label={en ? "Close badge" : "收起工牌"} onClick={close}>
+          <XIcon />
+        </button>
+      </div>
+    </div>
+  );
+}

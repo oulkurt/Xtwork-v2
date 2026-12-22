@@ -148,8 +148,8 @@ async function readBoundedText(response: Response, maxBytes = MAX_RESPONSE_BYTES
 async function readCompanyJson(response: Response, operation: string): Promise<unknown> {
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
-    if (response.status === 401) throw new Error("公司登录已失效，请重新扫码登录。");
-    if (response.status === 403) throw new Error("公司模型访问已被停用，请联系管理员。");
+    if (response.status === 401) throw new Error("公司登录已失效，请重新扫码登录。", { cause: response.status });
+    if (response.status === 403) throw new Error("公司模型访问已被停用，请联系管理员。", { cause: response.status });
     if (response.status === 429) throw new Error("请求过于频繁，请稍后重试。");
     throw new Error(`${operation}失败（HTTP ${response.status}），请稍后重试。`);
   }
@@ -577,8 +577,9 @@ export class CompanyAuthService {
   private credentials: CompanyStoredCredentials | undefined;
   private state: CompanyAuthState = { revision: 0, phase: "signed-out" };
   private activeController: AbortController | undefined;
+  private loginRevision: number | undefined;
   private activeOperation: Promise<CompanyAuthState> | undefined;
-  private activeAuthUrl: string | undefined;
+  private starting: Promise<{ readonly state: CompanyAuthState; readonly authUrl: string }> | undefined;
 
   constructor(options: CompanyAuthServiceOptions) {
     this.secretStore = options.secretStore;
@@ -684,18 +685,23 @@ export class CompanyAuthService {
     }
   }
 
-  /**
-   * Start WeCom OIDC + PKCE login:
-   * 1. Binds loopback callback listener on `127.0.0.1:49160` + `[::1]:49160` immediately (so port
-   *    conflicts return an immediate, actionable error before opening any browser).
-   * 2. Returns `{ state, authUrl }` so desktop UI can call `window.desktopBridge.openExternal(authUrl)`.
-   * 3. Continues awaiting callback -> token exchange -> JWKS RS256 verify -> keycloak exchange ->
-   *    fenced verified `SecretStore.set` -> `/v1/models` sync in the background.
-   */
   async startLogin(): Promise<{ readonly state: CompanyAuthState; readonly authUrl: string }> {
-    if (this.activeOperation && this.activeAuthUrl && this.state.phase === "waiting") {
-      return { state: this.getState(), authUrl: this.activeAuthUrl };
+    if (this.starting) {
+      await this.starting;
+      return { state: this.getState(), authUrl: "" };
     }
+    if (this.state.phase === "waiting" || this.state.phase === "connecting") {
+      return { state: this.getState(), authUrl: "" };
+    }
+    this.starting = this.beginLogin();
+    try {
+      return await this.starting;
+    } finally {
+      this.starting = undefined;
+    }
+  }
+
+  private async beginLogin(): Promise<{ readonly state: CompanyAuthState; readonly authUrl: string }> {
     if (this.credentials) {
       await this.syncModels(false);
       return { state: this.getState(), authUrl: "" };
@@ -703,6 +709,7 @@ export class CompanyAuthService {
 
     const controller = new AbortController();
     this.activeController = controller;
+    this.loginRevision = undefined;
     const lease = this.fence.acquire(COMPANY_SECRET_REF, controller.signal);
     const signal = AbortSignal.any([lease.signal, AbortSignal.timeout(this.loginTimeoutMs)]);
 
@@ -745,8 +752,13 @@ export class CompanyAuthService {
       throw error;
     }
 
-    this.activeAuthUrl = authUrl;
+    if (signal.aborted) {
+      await callbackHandle.close();
+      lease.release();
+      return { state: this.getState(), authUrl: "" };
+    }
     const waitingState = this.publish("waiting", { authUrl });
+    this.loginRevision = waitingState.revision;
 
     if (this.openBrowser) {
       try {
@@ -755,7 +767,6 @@ export class CompanyAuthService {
         await callbackHandle.close();
         lease.release();
         if (this.activeController === controller) this.activeController = undefined;
-        this.activeAuthUrl = undefined;
         const err = new Error("无法打开系统浏览器，请重试。");
         this.publish("signed-out", { error: err.message });
         throw err;
@@ -878,6 +889,8 @@ export class CompanyAuthService {
           },
         };
 
+        const models = await this.fetchModels(signal, nextCreds.apiKey);
+        if (models.length === 0) throw new Error("当前账号没有可用的公司模型，请联系管理员。");
         await this.fence.writeIfCurrent(
           this.secretStore,
           COMPANY_SECRET_REF,
@@ -885,25 +898,14 @@ export class CompanyAuthService {
           JSON.stringify(nextCreds),
           lease.generation,
         );
+        if (!lease.isCurrent()) return this.getState();
+        this.activeController = undefined;
         this.credentials = nextCreds;
         this.publish("connecting");
-
-        // Sync models right after persisting credentials; if model sync fails, keep signed-in state with warning.
-        try {
-          await this.fetchAndApplyModels(signal, true, lease, nextCreds.apiKey);
-          if (!lease.isCurrent() || !this.isSignedIn()) {
-            return this.getState();
-          }
-          return this.publish("signed-in");
-        } catch (syncErr) {
-          if (!lease.isCurrent() || !this.isSignedIn()) {
-            return this.getState();
-          }
-          const msg =
-            syncErr instanceof Error ? syncErr.message : "已登录，但同步公司模型列表失败，请稍后刷新。";
-          return this.publish("signed-in", { error: msg });
-        }
+        await this.onModelsSynced?.(models, false);
+        return lease.isCurrent() ? this.publish("signed-in") : this.getState();
       } catch (error) {
+        if (!lease.isCurrent()) return this.getState();
         const message = signal.aborted
           ? controller.signal.aborted
             ? undefined
@@ -923,7 +925,6 @@ export class CompanyAuthService {
         lease.release();
         if (this.activeController === controller) this.activeController = undefined;
         if (this.activeOperation === operation) this.activeOperation = undefined;
-        this.activeAuthUrl = undefined;
       }
     })();
 
@@ -937,24 +938,20 @@ export class CompanyAuthService {
     return this.getState();
   }
 
-  cancelLogin(): CompanyAuthState {
-    if (this.activeController) {
+  cancelLogin(loginRevision?: number): CompanyAuthState {
+    if (this.activeController && (loginRevision === undefined || loginRevision === this.loginRevision)) {
       this.activeController.abort();
+      this.fence.invalidate(COMPANY_SECRET_REF, "company login cancelled");
       this.activeController = undefined;
-      this.activeAuthUrl = undefined;
       return this.publish(this.credentials ? "signed-in" : "signed-out");
     }
     return this.getState();
   }
 
-  private async fetchAndApplyModels(
+  private async fetchModels(
     signal: AbortSignal,
-    selectDefault: boolean,
-    lease?: { readonly isCurrent: () => boolean },
-    apiKeyOverride?: string,
+    apiKey: string,
   ): Promise<readonly StoredChannelModel[]> {
-    const apiKey = apiKeyOverride ?? this.credentials?.apiKey;
-    if (!apiKey) throw new Error("请先使用企业微信登录。");
     const modelsUrl = this.assertOutbound(`${this.apiBase}/v1/models`, this.apiBase);
     const resp = await this.fetchImpl(modelsUrl, {
       method: "GET",
@@ -974,18 +971,16 @@ export class CompanyAuthService {
       }
     }
     signal.throwIfAborted();
-    if ((lease && !lease.isCurrent()) || !this.isSignedIn()) {
-      return [];
-    }
-    const models = normalizeCompanyTeamModels(rawModels, { selectDefault });
-    await this.onModelsSynced?.(models, selectDefault);
-    return models;
+    return normalizeCompanyTeamModels(rawModels);
   }
 
   async syncModels(selectDefault = false): Promise<{
     readonly state: CompanyAuthState;
     readonly models: readonly StoredChannelModel[];
   }> {
+    if (this.state.phase === "waiting" || this.state.phase === "connecting") {
+      return { state: this.getState(), models: [] };
+    }
     const lease = this.fence.acquire(COMPANY_SECRET_REF);
     try {
       const apiKey = this.credentials?.apiKey;
@@ -996,16 +991,27 @@ export class CompanyAuthService {
       const signal = AbortSignal.any([lease.signal, AbortSignal.timeout(this.requestTimeoutMs)]);
       this.publish("connecting");
       try {
-        const models = await this.fetchAndApplyModels(signal, selectDefault, lease, apiKey);
+        const models = await this.fetchModels(signal, apiKey);
+        if (!lease.isCurrent()) return { state: this.getState(), models: [] };
+        await this.onModelsSynced?.(models, selectDefault);
         // Re-verify fence & signed-in state after await: if logout() invalidated the fence
         // while /v1/models was in flight, discard late results without reviving "signed-in"!
         if (!lease.isCurrent() || !this.isSignedIn()) {
           return { state: this.getState(), models: [] };
         }
-        return { state: this.publish("signed-in"), models };
+        const error = models.length === 0 ? "当前账号没有可用的公司模型，请联系管理员。" : undefined;
+        return { state: this.publish("signed-in", error ? { error } : {}), models };
       } catch (error) {
         if (!lease.isCurrent() || !this.isSignedIn()) {
           return { state: this.getState(), models: [] };
+        }
+        if (error instanceof Error && (error.cause === 401 || error.cause === 403)) {
+          try {
+            return { state: await this.logout(error.message), models: [] };
+          } catch (cause) {
+            if (this.credentials) await this.onModelsSynced?.([], false);
+            throw cause;
+          }
         }
         const msg =
           error instanceof Error && !["TypeError", "AbortError"].includes(error.name)
@@ -1024,7 +1030,7 @@ export class CompanyAuthService {
    * - If SecretStore deletion succeeds, clear in-memory credentials, notify gateway/Pi to stop exposing
    *   `xiaotong-work-team`, and best-effort revoke OIDC `refresh_token` at Keycloak.
    */
-  async logout(): Promise<CompanyAuthState> {
+  async logout(reason?: string): Promise<CompanyAuthState> {
     this.cancelLogin();
     const previousRefreshToken = this.credentials?.refreshToken;
 
@@ -1051,7 +1057,7 @@ export class CompanyAuthService {
     } catch (err) {
       logoutHookError = err;
     }
-    const signedOutState = this.publish("signed-out");
+    const signedOutState = this.publish("signed-out", reason ? { error: reason } : {});
 
     if (previousRefreshToken) {
       try {

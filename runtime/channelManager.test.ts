@@ -244,6 +244,8 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
     const jwk = publicKey.export({ format: "jwk" });
     const kid = "team-key-1";
     let pendingNonce = "";
+    let modelsStatus = 200;
+    let grants = [{ id: "deepseek-v4-flash-0731" }, { id: "claude-sonnet-4-6" }];
     let stubBaseUrl = "";
 
     const stub = await startStubServer(async (req, res) => {
@@ -285,12 +287,8 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
         return;
       }
       if (url.pathname === "/v1/models") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            data: [{ id: "deepseek-v4-flash-0731" }, { id: "claude-sonnet-4-6" }],
-          }),
-        );
+        res.writeHead(modelsStatus, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: grants }));
         return;
       }
       if (url.pathname === "/keycloak/realms/sci-it/protocol/openid-connect/revoke") {
@@ -334,7 +332,13 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       await manager.initialize();
       assert.equal(manager.listRedacted().some((c) => c.id === COMPANY_CHANNEL_ID), false);
 
-      const { authUrl } = await manager.startCompanyLogin();
+      const [{ authUrl }, duplicate] = await Promise.all([
+        manager.startCompanyLogin(),
+        manager.startCompanyLogin(),
+      ]);
+      assert.equal(duplicate.state.phase, "waiting");
+      assert.equal(duplicate.authUrl, "");
+      assert.equal(manager.cancelCompanyLogin(duplicate.state.revision - 1).phase, "waiting");
       const authParsed = new URL(authUrl);
       pendingNonce = authParsed.searchParams.get("nonce")!;
       const state = authParsed.searchParams.get("state")!;
@@ -380,6 +384,19 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
         ],
       });
       assert.equal(toggled.models.filter((m) => m.enabled).length, 2);
+      await assert.rejects(
+        manager.updateChannel(COMPANY_CHANNEL_ID, {
+          models: [{ id: "not-granted", name: "not-granted", enabled: true }],
+        }),
+        /授权/,
+      );
+      grants = [];
+      await manager.syncCompanyModels();
+      assert.equal(manager.getState().zeroChannelState, true);
+      assert.equal(manager.getState().enabledModelCount, 0);
+      grants = [{ id: "deepseek-flash" }];
+      await manager.syncCompanyModels();
+      assert.equal(manager.getState().enabledModelCount, 1);
 
       // Logout fails if SecretStore.delete fails -> team channel stays visible & signed in!
       failCompanyDelete = true;
@@ -393,6 +410,15 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       assert.equal(afterLogout.companyAuth.phase, "signed-out");
       assert.equal(afterLogout.channels.some((c) => c.id === COMPANY_CHANNEL_ID), false);
       assert.equal(afterLogout.zeroChannelState, true);
+
+      const retry = new URL((await manager.startCompanyLogin()).authUrl);
+      pendingNonce = retry.searchParams.get("nonce")!;
+      await fetch(`http://127.0.0.1:${cbPort}/callback?state=${retry.searchParams.get("state")}&code=auth-code-2`);
+      assert.equal((await manager.companyAuth.waitForActiveOperation()).phase, "signed-in");
+      modelsStatus = 401;
+      assert.equal((await manager.syncCompanyModels()).state.phase, "signed-out");
+      assert.equal(manager.getState().zeroChannelState, true);
+      assert.equal(manager.getState().channels.length, 0);
     } finally {
       await manager.close();
       await stub.close();

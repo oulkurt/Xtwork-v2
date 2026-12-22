@@ -152,6 +152,9 @@ export function computeReconciledDefaultSelection(
   event: CatalogChangeEvent,
 ): ModelSelection | undefined {
   const fallbackSlug = event.defaultModelSlug;
+  const companyPrefix = COMPANY_CHANNEL_ID + "/";
+  if (current?.model.startsWith(companyPrefix)) return undefined;
+  if (fallbackSlug?.startsWith(companyPrefix) && !event.selectCompanyDefault) return undefined;
   const legacyDevSlug = `${MODEL_PROVIDER}/${STANDARD_MODEL}`;
 
   if (!current) {
@@ -507,7 +510,11 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
   }
 
   if (action === "company/cancel") {
-    const companyAuth = service.manager.cancelCompanyLogin();
+    const revision = body.loginRevision;
+    if (revision !== undefined && (typeof revision !== "number" || !Number.isSafeInteger(revision))) {
+      return errorResponse("无效的登录请求。", 400);
+    }
+    const companyAuth = service.manager.cancelCompanyLogin(revision);
     return jsonResponse({ companyAuth });
   }
 

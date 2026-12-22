@@ -1,6 +1,7 @@
 import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ALL_AVATARS } from "@winkfold/avatars/core";
 import { build } from "esbuild";
 import { findSticker } from "trazo-stickers/svg";
 import { CURATED_TRAZO_STICKERS } from "./src/curatedStickers.mjs";
@@ -8,6 +9,7 @@ import { CURATED_TRAZO_STICKERS } from "./src/curatedStickers.mjs";
 const rootDir = dirname(fileURLToPath(import.meta.url));
 const distDir = join(rootDir, "dist");
 const fontsOutDir = join(distDir, "fonts");
+const winkfoldPacks = [...new Set(ALL_AVATARS.map((entry) => entry.pack))];
 
 const seenIds = new Set();
 const curatedDefs = [];
@@ -87,7 +89,7 @@ writeFileSync(
   join(distDir, "winkfold.d.mts"),
   [
     'import type { ForwardRefExoticComponent, RefAttributes, SVGProps } from "react";',
-    'export type WinkfoldAvatarPack = "doodles" | "blocks" | "profiles" | "bloom";',
+    `export type WinkfoldAvatarPack = ${winkfoldPacks.map((pack) => JSON.stringify(pack)).join(" | ")};`,
     'export type WinkfoldAvatarMotion = "auto" | "hover" | "always" | "off";',
     'export type WinkfoldAvatarShape = "auto" | "circle" | "squircle" | "square";',
     'export type WinkfoldProfileReaction = "delight" | "curious" | "sleepy";',
@@ -171,4 +173,4 @@ writeFileSync(
   `${JSON.stringify({ name: "xtwork-brand-assets-vendor", type: "module", sideEffects: false }, null, 2)}\n`,
 );
 
-console.log(`Built Winkfold avatar bundle + ${curatedDefs.length} curated Trazo stickers + AlloVariable.woff2.`);
+console.log(`Built ${ALL_AVATARS.length} Winkfold avatars in ${winkfoldPacks.length} packs + ${curatedDefs.length} curated Trazo stickers + AlloVariable.woff2.`);

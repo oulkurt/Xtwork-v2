@@ -1,4 +1,3 @@
-// @effect-diagnostics extendsNativeError:off
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangleIcon,
@@ -19,7 +18,15 @@ import {
   SparklesIcon,
   Trash2Icon,
 } from "lucide-react";
-import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
+import {
+  cancelCompanyLogin,
+  channelsApi,
+  loadModelChannels,
+  openExternalUrl,
+  revealDesktopWindow,
+  startCompanyLogin,
+  syncCompanyModels,
+} from "../xtwork/modelChannelsApi";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -172,61 +179,6 @@ export interface ChannelPlanQuotaView {
   readonly error?: string;
 }
 
-class ChannelsApiError extends Error {
-  readonly status: number;
-  readonly code: string | undefined;
-  constructor(message: string, status: number, code?: string) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-async function channelsApi<T>(
-  path: string,
-  options: {
-    readonly method?: "GET" | "POST";
-    readonly body?: unknown;
-    readonly signal?: AbortSignal;
-  } = {},
-): Promise<T> {
-  const token = await readDesktopPrimaryBearerToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  if (options.body !== undefined) headers["Content-Type"] = "application/json";
-  const resp = await fetch(`/api/xtwork/channels/${path}`, {
-    method: options.method ?? "GET",
-    headers,
-    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
-  const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!resp.ok) {
-    throw new ChannelsApiError(
-      typeof payload.error === "string" ? payload.error : `请求失败 (HTTP ${resp.status})`,
-      resp.status,
-      typeof payload.code === "string" ? payload.code : undefined,
-    );
-  }
-  return payload as T;
-}
-
-function openExternalUrl(url: string): void {
-  const bridge = window.desktopBridge;
-  if (bridge && typeof bridge.openExternal === "function") {
-    void bridge.openExternal(url);
-    return;
-  }
-  window.open(url, "_blank", "noopener,noreferrer");
-}
-
-function revealDesktopWindow(): void {
-  const bridge = window.desktopBridge;
-  if (bridge && typeof bridge.revealWindow === "function") {
-    void bridge.revealWindow();
-  }
-}
-
 function formatProtocolBadge(api: string): string {
   switch (api) {
     case "anthropic-messages":
@@ -357,9 +309,7 @@ export function XtworkModelChannelsSettings() {
     };
     if (!silent) setLoading(true);
     try {
-      const next = await channelsApi<ModelChannelsStateView>("state", {
-        signal: controller.signal,
-      });
+      const next = await loadModelChannels(controller.signal);
       // Ignore superseded / out-of-order responses so slow polls never overwrite newer state.
       if (seq !== loadSeqRef.current) {
         finishLoad();
@@ -371,7 +321,8 @@ export function XtworkModelChannelsSettings() {
       prevCompanyPhaseRef.current = next.companyAuth.phase;
       if (
         (prevPhase === "waiting" || prevPhase === "connecting") &&
-        next.companyAuth.phase === "signed-in"
+        next.companyAuth.phase === "signed-in" &&
+        !next.companyAuth.error
       ) {
         revealDesktopWindow();
         setCompanyNotice("企业微信登录成功，已自动同步公司团队模型。");
@@ -475,16 +426,12 @@ export function XtworkModelChannelsSettings() {
     setCompanyNotice(null);
     setCompanyPortConflict(false);
     try {
-      const res = await channelsApi<{
-        readonly state: CompanyAuthStateView;
-        readonly authUrl: string;
-      }>("company/login", { method: "POST", body: {} });
+      const res = await startCompanyLogin();
       applyAuthoritativeCompanyAuth(res.state);
-      openExternalUrl(res.authUrl);
+      if (res.authUrl) openExternalUrl(res.authUrl);
     } catch (error) {
       const isConflict =
-        error instanceof ChannelsApiError &&
-        (error.code === "CALLBACK_PORT_IN_USE" || error.status === 409);
+        error instanceof Error && (error.cause === "CALLBACK_PORT_IN_USE" || error.cause === 409);
       setCompanyPortConflict(isConflict);
       setCompanyError(error instanceof Error ? error.message : "启动企业微信登录失败");
     }
@@ -494,10 +441,7 @@ export function XtworkModelChannelsSettings() {
   const handleCancelCompanyLogin = async () => {
     setCompanyBusy(true);
     try {
-      const res = await channelsApi<{ readonly companyAuth: CompanyAuthStateView }>(
-        "company/cancel",
-        { method: "POST", body: {} },
-      );
+      const res = await cancelCompanyLogin();
       applyAuthoritativeCompanyAuth(res.companyAuth);
       setCompanyError(null);
     } catch (error) {
@@ -512,10 +456,7 @@ export function XtworkModelChannelsSettings() {
     setCompanyError(null);
     setCompanyNotice(null);
     try {
-      const res = await channelsApi<{
-        readonly state: ModelChannelsStateView;
-        readonly models: ReadonlyArray<ChannelModelView>;
-      }>("company/sync", { method: "POST", body: { selectDefault: false } });
+      const res = await syncCompanyModels();
       applyAuthoritativeState(res.state);
       if (res.state.companyAuth.error) {
         setCompanyError(res.state.companyAuth.error);

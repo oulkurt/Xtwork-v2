@@ -170,6 +170,17 @@ try {
   assert.ok(auth.ok, `Desktop bootstrap returned HTTP ${auth.status}`);
   const { access_token: bearer } = await auth.json();
   assert.ok(bearer);
+  const primary = await fetch(`${origin}/api/xtwork/im/leaders/primary`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      clientRequestId: "desktop-ui-chief",
+      name: "小瞳",
+      avatar: "wf:v1:pixels:sprout:#108dfb",
+    }),
+  });
+  assert.equal(primary.status, 200);
+  assert.equal((await primary.json()).leader.avatar, "wf:v1:pixels:sprout:#108dfb");
 
   browser = await chromium.launch();
   page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
@@ -330,7 +341,16 @@ try {
       Math.abs(centerY(navManageAfter) - centerY(navManageBefore)) <= 0.5,
     "Opening Navigator config drawer must not shift the topbar vertically",
   );
-  const drawerGeometry = await page.evaluate(() => {
+  const catalog = JSON.parse(
+    await readFile(join(root, "brand-assets-kit", "node_modules", "@winkfold", "avatars", "catalog.json"), "utf8"),
+  );
+  const packs = Object.groupBy(catalog, (entry) => entry.pack);
+  const packTabs = page.getByTestId("leader-avatar-pack-tabs").getByRole("tab");
+  assert.deepEqual(
+    await packTabs.evaluateAll((tabs) => tabs.map((tab) => tab.dataset.testid)),
+    Object.keys(packs).map((pack) => `leader-avatar-pack-tab-${pack}`),
+  );
+  const readDrawerGeometry = () => page.evaluate(() => {
     const panel = document.querySelector('[data-testid="leader-config-panel"]');
     const grid = document.querySelector('[data-testid="leader-avatar-shape-grid"]');
     const composer =
@@ -342,7 +362,7 @@ try {
     const svgBoxes = buttons.map((btn) => {
       const svg = btn.querySelector("svg");
       const r = svg?.getBoundingClientRect();
-      return r ? { w: r.width, h: r.height } : null;
+      return r ? { id: svg.dataset.wfId, w: r.width, h: r.height } : null;
     });
     let maxOverlap = 0;
     for (let i = 0; i < buttons.length; i += 1) {
@@ -363,7 +383,6 @@ try {
     );
     const composerOverlap = composer ? panelRect.bottom - composer.getBoundingClientRect().top : 0;
     return {
-      buttonCount: buttons.length,
       svgBoxes,
       maxOverlap,
       horizontalOverflow: panel.scrollWidth - panel.clientWidth,
@@ -371,24 +390,29 @@ try {
       composerOverlap,
     };
   });
-  assert.ok(drawerGeometry && drawerGeometry.buttonCount === 23, "Expected 23 bot shape buttons in Manage drawer");
-  assert.ok(
-    drawerGeometry.svgBoxes.every((box) => box && box.w > 0 && box.w <= 26 && box.h > 0 && box.h <= 26),
-    `Every static avatar SVG must stay within 26x26: ${JSON.stringify(drawerGeometry.svgBoxes)}`,
-  );
-  assert.ok(drawerGeometry.maxOverlap <= 0.5, `Shape buttons must not overlap (got ${drawerGeometry.maxOverlap}px)`);
-  assert.ok(
-    drawerGeometry.horizontalOverflow <= 1,
-    `Manage drawer must not overflow horizontally (got ${drawerGeometry.horizontalOverflow}px)`,
-  );
-  assert.ok(
-    drawerGeometry.maxSelectOverflow <= 1,
-    `IM policy selects must stay inside Manage drawer (got ${drawerGeometry.maxSelectOverflow}px)`,
-  );
-  assert.ok(
-    drawerGeometry.composerOverlap <= 0.5,
-    `Manage drawer must not overlap chat composer (got ${drawerGeometry.composerOverlap}px)`,
-  );
+  for (const [pack, avatars] of Object.entries(packs)) {
+    await page.getByTestId(`leader-avatar-pack-tab-${pack}`).click();
+    const drawerGeometry = await readDrawerGeometry();
+    assert.ok(drawerGeometry, `Missing Manage drawer for ${pack}`);
+    assert.deepEqual(
+      drawerGeometry.svgBoxes,
+      avatars.map(({ id }) => ({ id, w: 28, h: 28 })),
+      `Expected every ${pack} avatar in catalog order at 28×28`,
+    );
+    assert.ok(drawerGeometry.maxOverlap <= 0.5, `Shape buttons must not overlap (got ${drawerGeometry.maxOverlap}px)`);
+    assert.ok(
+      drawerGeometry.horizontalOverflow <= 1,
+      `Manage drawer must not overflow horizontally (got ${drawerGeometry.horizontalOverflow}px)`,
+    );
+    assert.ok(
+      drawerGeometry.maxSelectOverflow <= 1,
+      `IM policy selects must stay inside Manage drawer (got ${drawerGeometry.maxSelectOverflow}px)`,
+    );
+    assert.ok(
+      drawerGeometry.composerOverlap <= 0.5,
+      `Manage drawer must not overlap chat composer (got ${drawerGeometry.composerOverlap}px)`,
+    );
+  }
   const leaderViewText = await page.locator("body").innerText();
   assert.doesNotMatch(leaderViewText, /无文件夹|Unknown Subject|T3 Code|会话|线程/);
   await page.screenshot({ path: join(testOutput, "leader-desktop-zh.png") });
