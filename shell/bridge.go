@@ -21,6 +21,7 @@ type Desktop struct {
 	brand   branding
 
 	windowMu        sync.Mutex
+	clientStateMu   sync.Mutex
 	updateMu        sync.Mutex
 	updates         updateState
 	candidate       *mygo.Update
@@ -216,7 +217,11 @@ func nativeMenuItems(items []contextMenuItem, selectItem func(string)) []*mygo.M
 	return native
 }
 
+const maxComposerDraftsBytes = 32 << 20
+
 func (d *Desktop) ReadClientState(kind string) (*string, error) {
+	d.clientStateMu.Lock()
+	defer d.clientStateMu.Unlock()
 	path, err := d.clientStatePath(kind)
 	if err != nil {
 		return nil, err
@@ -228,14 +233,31 @@ func (d *Desktop) ReadClientState(kind string) (*string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if kind == "composer-drafts" && !json.Valid(data) {
+		return nil, errors.New("corrupt desktop composer drafts")
+	}
 	value := string(data)
 	return &value, nil
 }
 
 func (d *Desktop) WriteClientState(kind, value string) error {
+	d.clientStateMu.Lock()
+	defer d.clientStateMu.Unlock()
 	path, err := d.clientStatePath(kind)
 	if err != nil {
 		return err
+	}
+	if kind == "composer-drafts" {
+		if len(value) > maxComposerDraftsBytes {
+			return errors.New("desktop state exceeds size limit")
+		}
+		if strings.TrimSpace(value) == "null" {
+			err := os.Remove(path)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			return nil
+		}
 	}
 	if !json.Valid([]byte(value)) {
 		return errors.New("desktop state must be JSON")
@@ -254,7 +276,7 @@ func (d *Desktop) WriteClientState(kind, value string) error {
 
 func (d *Desktop) clientStatePath(kind string) (string, error) {
 	switch kind {
-	case "client-settings", "connection-catalog":
+	case "client-settings", "connection-catalog", "composer-drafts":
 		return filepath.Join(d.dataDir, kind+".json"), nil
 	default:
 		return "", errors.New("unknown desktop state file")

@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json/v2"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -430,5 +432,220 @@ const source = fs.readFileSync(0, "utf8");
 	cmd.Stdin = strings.NewReader(preload)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("preload.js notification runtime verification failed: %v: %s", err, string(out))
+	}
+}
+
+func TestComposerDraftsClientStatePersistenceIsolationAndErrors(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	desktopA1 := &Desktop{
+		server:  &backend{origin: "http://127.0.0.1:41001"},
+		dataDir: dirA,
+	}
+	desktopA2 := &Desktop{
+		server:  &backend{origin: "http://127.0.0.1:49002"},
+		dataDir: dirA,
+	}
+	desktopB := &Desktop{
+		server:  &backend{origin: "http://127.0.0.1:49003"},
+		dataDir: dirB,
+	}
+
+	initial, err := desktopA1.ReadClientState("composer-drafts")
+	if err != nil {
+		t.Fatalf("unexpected initial read error: %v", err)
+	}
+	if initial != nil {
+		t.Fatalf("expected nil initial state, got %q", *initial)
+	}
+
+	payload := `{"version":9,"state":{"draftsByThreadKey":{"env-1:leader-1":{"prompt":"跨端口草稿","attachments":[{"id":"img-1","name":"a.png","mimeType":"image/png","sizeBytes":3,"dataUrl":"data:image/png;base64,YQ=="}]}},"draftThreadsByThreadKey":{},"logicalProjectDraftThreadKeyByLogicalProjectKey":{}}}`
+	if err := desktopA1.WriteClientState("composer-drafts", payload); err != nil {
+		t.Fatalf("unexpected write error: %v", err)
+	}
+
+	draftPath := filepath.Join(dirA, "composer-drafts.json")
+	info, err := os.Stat(draftPath)
+	if err != nil {
+		t.Fatalf("expected composer-drafts.json to exist: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions, got %o", info.Mode().Perm())
+	}
+
+	restored, err := desktopA2.ReadClientState("composer-drafts")
+	if err != nil {
+		t.Fatalf("unexpected cross-port read error: %v", err)
+	}
+	if restored == nil || *restored != payload {
+		t.Fatalf("unexpected restored payload: got %v, want %q", restored, payload)
+	}
+
+	isolated, err := desktopB.ReadClientState("composer-drafts")
+	if err != nil {
+		t.Fatalf("unexpected isolated dir read error: %v", err)
+	}
+	if isolated != nil {
+		t.Fatalf("expected isolated data dir to be empty, got %q", *isolated)
+	}
+
+	if err := desktopA1.WriteClientState("composer-drafts", "{not valid json"); err == nil {
+		t.Fatal("expected error for invalid JSON")
+	}
+	afterInvalid, err := desktopA2.ReadClientState("composer-drafts")
+	if err != nil || afterInvalid == nil || *afterInvalid != payload {
+		t.Fatalf("invalid write must preserve prior draft: got %v, err=%v", afterInvalid, err)
+	}
+
+	oversized := `{"p":"` + strings.Repeat("a", maxComposerDraftsBytes) + `"}`
+	if err := desktopA1.WriteClientState("composer-drafts", oversized); err == nil {
+		t.Fatal("expected error for oversized composer drafts payload")
+	}
+	afterOversized, err := desktopA2.ReadClientState("composer-drafts")
+	if err != nil || afterOversized == nil || *afterOversized != payload {
+		t.Fatalf("oversized write must preserve prior draft: got %v, err=%v", afterOversized, err)
+	}
+
+	if err := desktopA2.WriteClientState("composer-drafts", "null"); err != nil {
+		t.Fatalf("unexpected clear error: %v", err)
+	}
+	if _, err := os.Stat(draftPath); !os.IsNotExist(err) {
+		t.Fatalf("expected composer-drafts.json to be removed after clear, err=%v", err)
+	}
+	cleared, err := desktopA2.ReadClientState("composer-drafts")
+	if err != nil || cleared != nil {
+		t.Fatalf("expected nil after clear, got %v, err=%v", cleared, err)
+	}
+
+	if err := os.WriteFile(draftPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("failed to write corrupt fixture: %v", err)
+	}
+	if _, err := desktopA2.ReadClientState("composer-drafts"); err == nil {
+		t.Fatal("expected corrupt composer-drafts.json to return error instead of nil")
+	}
+
+	if err := os.Remove(draftPath); err != nil {
+		t.Fatalf("failed to remove corrupt fixture: %v", err)
+	}
+	if err := os.Mkdir(draftPath, 0o700); err != nil {
+		t.Fatalf("failed to create directory fixture: %v", err)
+	}
+	if _, err := desktopA2.ReadClientState("composer-drafts"); err == nil {
+		t.Fatal("expected unreadable composer-drafts path to return error")
+	}
+
+	if _, err := desktopA1.ReadClientState("unknown-state"); err == nil {
+		t.Fatal("expected unknown desktop state kind to fail")
+	}
+}
+
+func TestPreloadComposerDraftsBridgeRuntime(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const source = fs.readFileSync(0, "utf8");
+
+function mountPreload({ origin, locationOrigin, topMatchesWindow, handler }) {
+  const win = {
+    addEventListener: () => {},
+    mygo: {
+      call: (method, ...args) => handler(method, ...args),
+      on: () => () => {},
+    },
+  };
+  win.top = topMatchesWindow ? win : {};
+  class FakeCSSStyleSheet { replaceSync() {} }
+  const sandbox = {
+    window: win,
+    location: { origin: locationOrigin },
+    navigator: { language: "zh-CN" },
+    document: { documentElement: null, adoptedStyleSheets: [], addEventListener: () => {} },
+    CSSStyleSheet: FakeCSSStyleSheet,
+    Object,
+    Number,
+    setTimeout,
+    clearTimeout,
+  };
+  const fn = vm.runInNewContext("(" + source + ")", sandbox);
+  fn({
+    origin,
+    wsOrigin: origin.replace(/^http/, "ws"),
+    bootstrapToken: "tok",
+    platform: "darwin",
+    preferredLanguages: ["zh-CN"],
+    backendLogPath: "/tmp/backend.log",
+    branding: { baseName: "小瞳 Work", displayName: "小瞳 Work", stageLabel: "" },
+  });
+  return win;
+}
+
+(async () => {
+  const store = new Map();
+  let failRead = false;
+  let failWrite = false;
+  const calls = [];
+  const win = mountPreload({
+    origin: "http://127.0.0.1:43123",
+    locationOrigin: "http://127.0.0.1:43123",
+    topMatchesWindow: true,
+    handler: async (method, ...args) => {
+      calls.push({ method, args });
+      if (method === "Desktop.ReadClientState") {
+        if (failRead) throw new Error("read failed");
+        return store.has(args[0]) ? store.get(args[0]) : null;
+      }
+      if (method === "Desktop.WriteClientState") {
+        if (failWrite) throw new Error("write failed");
+        store.set(args[0], args[1]);
+        return null;
+      }
+      return 0;
+    },
+  });
+
+  assert.strictEqual(await win.desktopBridge.getComposerDrafts(), null);
+  const sample = JSON.stringify({ version: 9, state: { draftsByThreadKey: { "env:t1": { prompt: "hello", attachments: [] } } } });
+  assert.strictEqual(await win.desktopBridge.setComposerDrafts(sample), true);
+  assert.strictEqual(await win.desktopBridge.getComposerDrafts(), sample);
+  assert.strictEqual(await win.desktopBridge.setComposerDrafts(null), true);
+  assert.strictEqual(store.get("composer-drafts"), "null");
+  assert.strictEqual(await win.desktopBridge.getComposerDrafts(), null);
+
+  failRead = true;
+  await assert.rejects(() => win.desktopBridge.getComposerDrafts(), /read failed/);
+  failRead = false;
+  failWrite = true;
+  await assert.rejects(() => win.desktopBridge.setComposerDrafts(sample), /write failed/);
+
+  const untrustedOriginWin = mountPreload({
+    origin: "http://127.0.0.1:43123",
+    locationOrigin: "http://127.0.0.1:49999",
+    topMatchesWindow: true,
+    handler: async () => null,
+  });
+  assert.strictEqual(untrustedOriginWin.desktopBridge, undefined);
+
+  const iframeWin = mountPreload({
+    origin: "http://127.0.0.1:43123",
+    locationOrigin: "http://127.0.0.1:43123",
+    topMatchesWindow: false,
+    handler: async () => null,
+  });
+  assert.strictEqual(iframeWin.desktopBridge, undefined);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodePath, "-e", script)
+	cmd.Stdin = strings.NewReader(preload)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("preload.js composer drafts runtime verification failed: %v: %s", err, string(out))
 	}
 }
