@@ -12,18 +12,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import {
+  CommandId,
   EnvironmentId,
   EventId,
   MessageId,
   PositiveInt,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -35,15 +40,20 @@ import * as ServerConfig from "../config.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
+import * as ThreadTitleRegenerationService from "../orchestration-v2/ThreadTitleRegenerationService.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
+import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -55,6 +65,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -131,6 +142,92 @@ const makeServerHarness = (baseDir: string, dbPath?: string) => {
     Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provideMerge(ServerConfig.layerTest(baseDir, baseDir)),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+};
+
+const makeOrchestratorImportHarness = (options: {
+  readonly baseDir: string;
+  readonly name: string;
+  readonly adapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>;
+  readonly wrapProjectionStore?: (
+    store: ProjectionStore.ProjectionStoreV2Shape,
+  ) => ProjectionStore.ProjectionStoreV2Shape;
+  readonly generateThreadTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
+}) => {
+  const layerDatabase = SqlitePersistence.layerMemory;
+  const layerRegistry = ProviderAdapterRegistry.layerFromAdapters(options.adapters);
+  const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+    { name: options.name },
+    layerRegistry,
+    {
+      databaseLayer: layerDatabase,
+      runEffectWorker: false,
+      ...(options.wrapProjectionStore === undefined
+        ? {}
+        : { wrapProjectionStore: options.wrapProjectionStore }),
+    },
+  );
+  const layerPlatform = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+  const layerServerSettings = ServerSettings.layerTest({});
+  const layerServerConfig = ServerConfig.layerTest(options.baseDir, options.baseDir);
+  const layerConfigAndSettings = Layer.mergeAll(layerServerConfig, layerServerSettings).pipe(
+    Layer.provideMerge(layerPlatform),
+  );
+  const layerVcs = Layer.mergeAll(
+    layerEnrichment,
+    WorkspacePaths.layer,
+    layerGitWorkflow.pipe(Layer.provideMerge(layerRealGit)),
+  ).pipe(Layer.provideMerge(layerConfigAndSettings));
+  const layerProjectStore = ProjectStore.layer.pipe(Layer.provide(layerDatabase));
+  const layerProjectionStore = ProjectionStore.layer.pipe(Layer.provide(layerDatabase));
+  const layerProjectService = RuntimeLayer.layerProjectService.pipe(
+    Layer.provide(Layer.mergeAll(layerDatabase, layerVcs)),
+  );
+  const layerManagedFolders = ManagedProjectFolders.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerProjectService, layerVcs)),
+  );
+  const layerImporter = importerLayer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerDatabase,
+        layerOrchestrator,
+        layerProjectionStore,
+        layerManagedFolders,
+        layerProjectService,
+        layerVcs,
+      ),
+    ),
+  );
+  const layerThreadManagement = ThreadManagementService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestrator,
+        layerServerSettings,
+        CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase)),
+      ),
+    ),
+  );
+  const layerTitleRegeneration = ThreadTitleRegenerationService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerThreadManagement,
+        layerProjectStore,
+        Layer.mock(TextGeneration.TextGeneration)({
+          generateThreadTitle:
+            options.generateThreadTitle ?? (() => Effect.succeed({ title: "Clean Fork Topic" })),
+        }),
+        layerServerSettings,
+        layerPlatform,
+      ),
+    ),
+  );
+  return Layer.mergeAll(
+    layerDatabase,
+    layerOrchestrator,
+    layerProjectionStore,
+    layerImporter,
+    layerThreadManagement,
+    layerTitleRegeneration,
   );
 };
 
@@ -1937,6 +2034,797 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
             assert.notInclude(handoffText, "第一轮私密");
             assert.include(handoffText, "第二轮内容");
           }).pipe(Effect.provide(makeServerHarness(baseDir)));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "assigns neutral titles to all unnamed normal chats, preserves explicit/manual titles, and parses colon filenames in mixed Agent attached_files",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-title-colon-"));
+        try {
+          const orphanDir = join(tempRoot, "orphan-only");
+          mkdirSync(join(orphanDir, "conversations"), { recursive: true });
+          writeJsonl(join(orphanDir, "conversations", "orphan-chat.jsonl"), [
+            { id: "ou1", role: "user", content: "OLD_CLOSED_730 私密首句", createdAt: 1700009001000 },
+            { id: "oa1", role: "assistant", content: "收到", createdAt: 1700009002000 },
+          ]);
+
+          const orphanInspected = yield* Effect.promise(() =>
+            inspectLegacyConversationSource({ sourceDir: orphanDir }),
+          );
+          const orphanConv = orphanInspected.conversations[0]!;
+          assert.match(orphanConv.title, /^旧版对话 \d{4}-\d{2}-\d{2} · [0-9a-f]{6}$/);
+          assert.notInclude(orphanConv.title, "OLD_CLOSED_730");
+
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const baseDir = join(tempRoot, "v2-base");
+          const agentAttachDir = join(
+            sourceDir,
+            "agent-workspaces",
+            "work",
+            "agent-colon",
+            "attachments",
+          );
+          mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+          mkdirSync(agentAttachDir, { recursive: true });
+          mkdirSync(baseDir, { recursive: true });
+          writeFileSync(join(agentAttachDir, "normal.png"), VALID_PNG_A);
+          writeFileSync(join(agentAttachDir, "second.png"), VALID_PNG_B);
+
+          writeJson(join(sourceDir, "conversations.json"), {
+            version: 1,
+            conversations: [
+              {
+                id: "chat-unnamed-open",
+                title: "",
+                createdAt: 1700009100000,
+                updatedAt: 1700009102000,
+              },
+              {
+                id: "chat-unnamed-divided",
+                contextDividers: ["du1"],
+                createdAt: 1700009110000,
+                updatedAt: 1700009112000,
+              },
+              {
+                id: "chat-explicit",
+                title: "用户明确命名",
+                createdAt: 1700009120000,
+                updatedAt: 1700009122000,
+              },
+            ],
+          });
+          writeJsonl(join(sourceDir, "conversations", "chat-unnamed-open.jsonl"), [
+            { id: "uo1", role: "user", content: "OLD_CLOSED_730 无限制首句", createdAt: 1700009101000 },
+            { id: "ua1", role: "assistant", content: "答复", createdAt: 1700009102000 },
+          ]);
+          writeJsonl(join(sourceDir, "conversations", "chat-unnamed-divided.jsonl"), [
+            { id: "du1", role: "user", content: "OLD_CLOSED_730 分隔前首句", createdAt: 1700009111000 },
+            { id: "du2", role: "user", content: "分隔后新句", createdAt: 1700009112000 },
+          ]);
+          writeJsonl(join(sourceDir, "conversations", "chat-explicit.jsonl"), [
+            { id: "eu1", role: "user", content: "显式标题内容", createdAt: 1700009121000 },
+          ]);
+
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 1,
+            workspaces: [{ id: "ws-work", name: "工作区", slug: "work" }],
+          });
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: [
+              {
+                id: "agent-colon",
+                title: "混排冒号文件名",
+                workspaceId: "ws-work",
+                createdAt: 1700009200000,
+                updatedAt: 1700009205000,
+              },
+            ],
+          });
+
+          const mixedAttachedMsg = [
+            "<attached_files>",
+            "- Q4: notes.txt: /old-machine/side/Q4: notes.txt",
+            "- Q4: win.txt: C:\\old-machine\\side\\Q4: win.txt",
+            "- normal.png: /old-machine/.xiaotong-work/agent-workspaces/work/agent-colon/attachments/normal.png",
+            "- second.png: C:\\old-machine\\.xiaotong-work\\agent-workspaces\\work\\agent-colon\\attachments\\second.png",
+            "</attached_files>",
+            "",
+            "请分析这两张合法图，忽略外部引用。",
+          ].join("\n");
+          const handwrittenXmlExample = [
+            "<attached_files>",
+            "- demo: hello world",
+            "- docs: https://example.com/a.png",
+            "</attached_files>",
+          ].join("\n");
+
+          writeJsonl(join(sourceDir, "agent-sessions", "agent-colon.jsonl"), [
+            { type: "user", _createdAt: 1700009201000, message: { content: mixedAttachedMsg } },
+            { type: "assistant", _createdAt: 1700009202000, message: { content: "收到图片" } },
+            { type: "user", _createdAt: 1700009203000, message: { content: handwrittenXmlExample } },
+          ]);
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const threadSearch = yield* ThreadSearch.ThreadSearch;
+
+            const preview = yield* importer.previewSource({ sourceDir });
+            const openItem = preview.sessions.find((s) => s.sessionKey === "chat:chat-unnamed-open")!;
+            const divItem = preview.sessions.find(
+              (s) => s.sessionKey === "chat:chat-unnamed-divided",
+            )!;
+            const explicitItem = preview.sessions.find((s) => s.sessionKey === "chat:chat-explicit")!;
+            assert.match(openItem.title, /^旧版对话 \d{4}-\d{2}-\d{2} · [0-9a-f]{6}$/);
+            assert.match(divItem.title, /^旧版对话 \d{4}-\d{2}-\d{2} · [0-9a-f]{6}$/);
+            assert.notInclude(openItem.title, "OLD_CLOSED_730");
+            assert.notInclude(divItem.title, "OLD_CLOSED_730");
+            assert.equal(explicitItem.title, "用户明确命名");
+
+            const agentPreview = preview.sessions.find((s) => s.sessionKey === "agent:agent-colon")!;
+            assert.equal(agentPreview.attachmentStats.importableImages, 2);
+            assert.equal(agentPreview.attachmentStats.blockedExternal, 2);
+
+            const res = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: preview.previewFingerprint,
+            });
+            assert.equal(res.summary.imported, 4);
+
+            const openThreadId = ThreadId.make(
+              res.items.find((i) => i.sessionKey === "chat:chat-unnamed-open")!.threadId!,
+            );
+            const openProj = yield* projectionStore.getThreadProjection(openThreadId);
+            assert.notInclude(openProj.thread.title, "OLD_CLOSED_730");
+
+            const uiSearch = yield* threadSearch.search({ query: "OLD_CLOSED_730" });
+            assert.isTrue(uiSearch.matches.some((m) => m.threadId === openThreadId));
+
+            const renameNow = DateTime.makeUnsafe(1700009300000);
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("ev-manual-rename-open"),
+                  type: "thread.metadata-updated",
+                  threadId: openThreadId,
+                  occurredAt: renameNow,
+                  payload: { ...openProj.thread, title: "用户手动重命名", updatedAt: renameNow },
+                },
+              ],
+            });
+
+            writeJson(join(sourceDir, "conversations.json"), {
+              version: 1,
+              conversations: [
+                {
+                  id: "chat-unnamed-open",
+                  title: "",
+                  contextDividers: ["ua1"],
+                  createdAt: 1700009100000,
+                  updatedAt: 1700009400000,
+                },
+                {
+                  id: "chat-unnamed-divided",
+                  contextDividers: ["du1"],
+                  createdAt: 1700009110000,
+                  updatedAt: 1700009112000,
+                },
+                {
+                  id: "chat-explicit",
+                  title: "用户明确命名",
+                  createdAt: 1700009120000,
+                  updatedAt: 1700009122000,
+                },
+              ],
+            });
+            writeJsonl(join(sourceDir, "conversations", "chat-unnamed-open.jsonl"), [
+              { id: "uo1", role: "user", content: "OLD_CLOSED_730 无限制首句", createdAt: 1700009101000 },
+              { id: "ua1", role: "assistant", content: "答复", createdAt: 1700009102000 },
+              { id: "uo2", role: "user", content: "追加分隔后消息", createdAt: 1700009400000 },
+            ]);
+            const pAppend = yield* importer.previewSource({ sourceDir });
+            const rAppend = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: pAppend.previewFingerprint,
+            });
+            assert.equal(rAppend.summary.updated, 1);
+            const openAfterAppend = yield* projectionStore.getThreadProjection(openThreadId);
+            assert.equal(openAfterAppend.thread.title, "用户手动重命名");
+
+            const agentThreadId = ThreadId.make(
+              res.items.find((i) => i.sessionKey === "agent:agent-colon")!.threadId!,
+            );
+            const agentProj = yield* projectionStore.getThreadProjection(agentThreadId);
+            const agentUsers = agentProj.turnItems.filter((item) => item.type === "user_message");
+            assert.equal(agentUsers.length, 2);
+            const firstUser = agentUsers[0]!;
+            assert.equal(firstUser.type, "user_message");
+            if (firstUser.type === "user_message") {
+              assert.equal(firstUser.attachments.length, 2);
+              assert.include(firstUser.text, "请分析这两张合法图，忽略外部引用。");
+              assert.notInclude(firstUser.text, "/old-machine/");
+              assert.notInclude(firstUser.text, "C:\\old-machine\\");
+            }
+            const secondUser = agentUsers[1]!;
+            assert.equal(secondUser.type, "user_message");
+            if (secondUser.type === "user_message") {
+              assert.equal(secondUser.text, handwrittenXmlExample);
+            }
+          }).pipe(Effect.provide(makeServerHarness(baseDir)));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "intersects freshContext boundary with legacy policy in portable fork, side chat, and thread title generation while honoring scheduled fresh runs",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-clear-fork-"));
+        try {
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const baseDir = join(tempRoot, "v2-base");
+          mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+          mkdirSync(baseDir, { recursive: true });
+
+          writeJson(join(sourceDir, "conversations.json"), {
+            version: 1,
+            conversations: [
+              {
+                id: "chat-clear",
+                title: "LEGACY_SECRET_TITLE_901",
+                contextDividers: ["c1"],
+                createdAt: 1700010000000,
+                updatedAt: 1700010005000,
+              },
+            ],
+          });
+          writeJsonl(join(sourceDir, "conversations", "chat-clear.jsonl"), [
+            { id: "c1", role: "user", content: "OLD_CLOSED_730", createdAt: 1700010001000 },
+            { id: "c2", role: "user", content: "LEGACY_AFTER_DIVIDER_200", createdAt: 1700010002000 },
+          ]);
+
+          const codexSelection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.1-codex",
+          } as const;
+          const claudeSelection = {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-sonnet-4-5",
+          } as const;
+          const codexAdapter = {
+            instanceId: codexSelection.instanceId,
+            driver: ProviderDriverKind.make("codex"),
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () => Effect.die("unused"),
+          } as ProviderAdapter.ProviderAdapterV2["Service"];
+          const claudeAdapter = {
+            instanceId: claudeSelection.instanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () => Effect.die("unused"),
+          } as ProviderAdapter.ProviderAdapterV2["Service"];
+
+          const titleCalls: Array<
+            Parameters<TextGeneration.TextGeneration["Service"]["generateThreadTitle"]>[0]
+          > = [];
+          const generateThreadTitle = vi.fn(
+            (
+              input: Parameters<TextGeneration.TextGeneration["Service"]["generateThreadTitle"]>[0],
+            ) => {
+              titleCalls.push(input);
+              return Effect.succeed({ title: "Clean Fork Topic" });
+            },
+          );
+
+          const fullLayer = makeOrchestratorImportHarness({
+            baseDir,
+            name: "legacy-clear-fork",
+            adapters: [codexAdapter, claudeAdapter],
+            generateThreadTitle,
+          });
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+            const titleService = yield* ThreadTitleRegenerationService.ThreadTitleRegenerationService;
+
+            const preview = yield* importer.previewSource({ sourceDir });
+            const imported = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: preview.previewFingerprint,
+            });
+            const sourceThreadId = ThreadId.make(imported.items[0]!.threadId!);
+            const providerThreadId = ProviderThreadId.make(`${sourceThreadId}:codex`);
+
+            const seedRun = (opts: {
+              readonly runId: RunId;
+              readonly ordinal: number;
+              readonly user: string;
+              readonly assistant: string;
+              readonly freshContext?: boolean;
+              readonly scheduledTaskId?: ScheduledTaskId;
+              readonly ts: number;
+            }) =>
+              Effect.gen(function* () {
+                const t = DateTime.makeUnsafe(opts.ts);
+                const userMsgId = MessageId.make(`${opts.runId}:u`);
+                const asstMsgId = MessageId.make(`${opts.runId}:a`);
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make(`${opts.runId}:run`),
+                      type: "run.created",
+                      threadId: sourceThreadId,
+                      runId: opts.runId,
+                      occurredAt: t,
+                      payload: {
+                        id: opts.runId,
+                        threadId: sourceThreadId,
+                        ordinal: PositiveInt.make(opts.ordinal),
+                        providerInstanceId: codexSelection.instanceId,
+                        modelSelection: codexSelection,
+                        providerThreadId,
+                        userMessageId: userMsgId,
+                        rootNodeId: null,
+                        activeAttemptId: null,
+                        status: "completed",
+                        ...(opts.freshContext ? { freshContext: true as const } : {}),
+                        requestedAt: t,
+                        startedAt: t,
+                        completedAt: t,
+                        checkpointId: null,
+                        contextHandoffId: null,
+                      },
+                    },
+                    {
+                      id: EventId.make(`${opts.runId}:pt`),
+                      type: "provider-thread.updated",
+                      threadId: sourceThreadId,
+                      occurredAt: t,
+                      payload: {
+                        id: providerThreadId,
+                        driver: codexAdapter.driver,
+                        providerInstanceId: codexSelection.instanceId,
+                        providerSessionId: null,
+                        appThreadId: sourceThreadId,
+                        ownerNodeId: null,
+                        nativeThreadRef: {
+                          driver: codexAdapter.driver,
+                          nativeId: "native-codex",
+                          strength: "strong",
+                        },
+                        nativeConversationHeadRef: null,
+                        status: "idle",
+                        firstRunOrdinal: 1,
+                        lastRunOrdinal: opts.ordinal,
+                        handoffIds: [],
+                        forkedFrom: null,
+                        createdAt: t,
+                        updatedAt: t,
+                      },
+                    },
+                    {
+                      id: EventId.make(`${opts.runId}:umsg`),
+                      type: "message.updated",
+                      threadId: sourceThreadId,
+                      runId: opts.runId,
+                      occurredAt: t,
+                      payload: {
+                        id: userMsgId,
+                        threadId: sourceThreadId,
+                        runId: opts.runId,
+                        nodeId: null,
+                        role: "user",
+                        text: opts.user,
+                        attachments: [],
+                        streaming: false,
+                        createdBy: "user",
+                        creationSource: "web",
+                        createdAt: t,
+                        updatedAt: t,
+                      },
+                    },
+                    {
+                      id: EventId.make(`${opts.runId}:uitem`),
+                      type: "turn-item.updated",
+                      threadId: sourceThreadId,
+                      runId: opts.runId,
+                      occurredAt: t,
+                      payload: {
+                        id: TurnItemId.make(`${opts.runId}:uitem`),
+                        threadId: sourceThreadId,
+                        runId: opts.runId,
+                        nodeId: null,
+                        providerThreadId,
+                        providerTurnId: null,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: opts.ordinal * 10 + 1,
+                        title: null,
+                        status: "completed",
+                        startedAt: t,
+                        completedAt: t,
+                        updatedAt: t,
+                        type: "user_message",
+                        createdBy: "user",
+                        creationSource: "web",
+                        inputIntent: "turn_start",
+                        ...(opts.scheduledTaskId !== undefined
+                          ? { scheduledTaskId: opts.scheduledTaskId }
+                          : {}),
+                        messageId: userMsgId,
+                        text: opts.user,
+                        attachments: [],
+                      },
+                    },
+                    {
+                      id: EventId.make(`${opts.runId}:amsg`),
+                      type: "message.updated",
+                      threadId: sourceThreadId,
+                      runId: opts.runId,
+                      occurredAt: t,
+                      payload: {
+                        id: asstMsgId,
+                        threadId: sourceThreadId,
+                        runId: opts.runId,
+                        nodeId: null,
+                        role: "assistant",
+                        text: opts.assistant,
+                        attachments: [],
+                        streaming: false,
+                        createdBy: "agent",
+                        creationSource: "provider",
+                        createdAt: t,
+                        updatedAt: t,
+                      },
+                    },
+                    {
+                      id: EventId.make(`${opts.runId}:aitem`),
+                      type: "turn-item.updated",
+                      threadId: sourceThreadId,
+                      runId: opts.runId,
+                      occurredAt: t,
+                      payload: {
+                        id: TurnItemId.make(`${opts.runId}:aitem`),
+                        threadId: sourceThreadId,
+                        runId: opts.runId,
+                        nodeId: null,
+                        providerThreadId,
+                        providerTurnId: null,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: opts.ordinal * 10 + 2,
+                        title: null,
+                        status: "completed",
+                        startedAt: t,
+                        completedAt: t,
+                        updatedAt: t,
+                        type: "assistant_message",
+                        messageId: asstMsgId,
+                        text: opts.assistant,
+                        attachments: [],
+                        streaming: false,
+                      },
+                    },
+                  ],
+                });
+              });
+
+            const run1Id = RunId.make("run:clear-1");
+            const run2Id = RunId.make("run:clear-2");
+            const run3Id = RunId.make("run:clear-3");
+            const run4Id = RunId.make("run:clear-4");
+            yield* seedRun({
+              runId: run1Id,
+              ordinal: 1,
+              user: "HARNESS_NEW",
+              assistant: "HARNESS_REPLY",
+              ts: 1700010100000,
+            });
+            const sideChatId = ThreadId.make("thread:side-chat-after-clear");
+            yield* threads.dispatch({
+              type: "thread.fork",
+              commandId: CommandId.make("cmd:side-chat-fork"),
+              sourceThreadId,
+              targetThreadId: sideChatId,
+              sourcePoint: { type: "run", runId: run1Id },
+              sideChat: true,
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* seedRun({
+              runId: run2Id,
+              ordinal: 2,
+              user: "PRE_CLEAR_EXTRA_88",
+              assistant: "PRE_CLEAR_REPLY_88",
+              ts: 1700010150000,
+            });
+            yield* seedRun({
+              runId: run3Id,
+              ordinal: 3,
+              user: "FIRST_TURN_100",
+              assistant: "FIRST_REPLY_100",
+              freshContext: true,
+              ts: 1700010200000,
+            });
+            yield* seedRun({
+              runId: run4Id,
+              ordinal: 4,
+              user: "SCHEDULED_CHECK_55",
+              assistant: "SCHEDULED_REPLY_55",
+              freshContext: true,
+              scheduledTaskId: ScheduledTaskId.make("sched-task-1"),
+              ts: 1700010300000,
+            });
+
+            const forkThreadId = ThreadId.make("thread:fork-after-clear");
+            yield* threads.dispatch({
+              type: "thread.fork",
+              commandId: CommandId.make("cmd:fork-after-clear"),
+              sourceThreadId,
+              targetThreadId: forkThreadId,
+              sourcePoint: { type: "run", runId: run4Id },
+              createdBy: "user",
+              creationSource: "web",
+            });
+
+            const forkMsgCmdId = CommandId.make("cmd:fork-msg-1");
+            const forkMsgId = MessageId.make("msg:fork-msg-1");
+            yield* threads.dispatch({
+              type: "message.dispatch",
+              commandId: forkMsgCmdId,
+              threadId: forkThreadId,
+              messageId: forkMsgId,
+              text: "AGENT_TOPIC_48",
+              titleSeed: "AGENT_TOPIC_48",
+              attachments: [],
+              modelSelection: claudeSelection,
+              dispatchMode: { type: "defer_start" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+
+            const forkProj = yield* projectionStore.getThreadProjection(forkThreadId);
+            assert.isAbove(forkProj.contextHandoffs.length, 0);
+            const portableHandoffText = forkProj.contextHandoffs
+              .map((h) => h.summaryText)
+              .join("\n");
+            assert.include(portableHandoffText, "FIRST_TURN_100");
+            assert.include(portableHandoffText, "SCHEDULED_CHECK_55");
+            assert.notInclude(portableHandoffText, "HARNESS_NEW");
+            assert.notInclude(portableHandoffText, "OLD_CLOSED_730");
+            assert.notInclude(portableHandoffText, "LEGACY_AFTER_DIVIDER_200");
+
+            yield* titleService.execute({
+              threadId: forkThreadId,
+              requestId: forkMsgCmdId,
+              kind: { type: "initial", messageId: forkMsgId },
+            });
+            const initialCall = titleCalls[0]!;
+            assert.equal(initialCall.message, "AGENT_TOPIC_48");
+            assert.include(initialCall.forkSource?.history ?? "", "FIRST_TURN_100");
+            assert.include(initialCall.forkSource?.history ?? "", "SCHEDULED_CHECK_55");
+            assert.notInclude(initialCall.forkSource?.history ?? "", "HARNESS_NEW");
+            assert.notInclude(initialCall.forkSource?.history ?? "", "OLD_CLOSED_730");
+            assert.notInclude(initialCall.forkSource?.history ?? "", "LEGACY_AFTER_DIVIDER_200");
+            assert.notInclude(initialCall.forkSource?.title ?? "", "LEGACY_SECRET_TITLE_901");
+
+            const forkRegenId = CommandId.make("cmd:fork-regen");
+            yield* threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: forkRegenId,
+              threadId: forkThreadId,
+              regenerateTitle: true,
+            });
+            yield* titleService.execute({
+              threadId: forkThreadId,
+              requestId: forkRegenId,
+              kind: { type: "regenerate" },
+            });
+            const forkRegenCall = titleCalls[1]!;
+            assert.notInclude(forkRegenCall.forkSource?.history ?? "", "HARNESS_NEW");
+            assert.notInclude(forkRegenCall.forkSource?.title ?? "", "LEGACY_SECRET_TITLE_901");
+            assert.isUndefined(forkRegenCall.previousTitle);
+
+            const sourceRegenId = CommandId.make("cmd:source-regen");
+            yield* threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: sourceRegenId,
+              threadId: sourceThreadId,
+              regenerateTitle: true,
+            });
+            yield* titleService.execute({
+              threadId: sourceThreadId,
+              requestId: sourceRegenId,
+              kind: { type: "regenerate" },
+            });
+            const sourceRegenCall = titleCalls[2]!;
+            assert.include(sourceRegenCall.message, "FIRST_TURN_100");
+            assert.include(sourceRegenCall.message, "SCHEDULED_CHECK_55");
+            assert.notInclude(sourceRegenCall.message, "HARNESS_NEW");
+            assert.notInclude(sourceRegenCall.message, "OLD_CLOSED_730");
+            assert.notInclude(sourceRegenCall.message, "LEGACY_AFTER_DIVIDER_200");
+            assert.isUndefined(sourceRegenCall.previousTitle);
+
+            yield* threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd:side-chat-msg"),
+              threadId: sideChatId,
+              messageId: MessageId.make("msg:side-chat-msg"),
+              text: "SIDE_QUESTION_77",
+              attachments: [],
+              modelSelection: codexSelection,
+              dispatchMode: { type: "defer_start" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            const sideProj = yield* projectionStore.getThreadProjection(sideChatId);
+            const sideHandoffText = sideProj.contextHandoffs.map((h) => h.summaryText).join("\n");
+            assert.include(sideHandoffText, "FIRST_TURN_100");
+            assert.include(sideHandoffText, "SCHEDULED_CHECK_55");
+            assert.notInclude(sideHandoffText, "PRE_CLEAR_EXTRA_88");
+            assert.notInclude(sideHandoffText, "HARNESS_NEW");
+            assert.notInclude(sideHandoffText, "OLD_CLOSED_730");
+            assert.notInclude(sideHandoffText, "LEGACY_AFTER_DIVIDER_200");
+          }).pipe(Effect.provide(fullLayer));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "retries first continuation handoff atomically when concurrent in-place append tightens the legacy boundary before commit",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-race-"));
+        try {
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const baseDir = join(tempRoot, "v2-base");
+          mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+          mkdirSync(baseDir, { recursive: true });
+
+          writeJson(join(sourceDir, "conversations.json"), {
+            version: 1,
+            conversations: [
+              {
+                id: "chat-race",
+                title: "并发续聊边界测试",
+                createdAt: 1700011000000,
+                updatedAt: 1700011002000,
+              },
+            ],
+          });
+          writeJsonl(join(sourceDir, "conversations", "chat-race.jsonl"), [
+            { id: "r1", role: "user", content: "OLD_CLOSED_730", createdAt: 1700011001000 },
+            { id: "r2", role: "assistant", content: "OLD_REPLY_730", createdAt: 1700011002000 },
+          ]);
+
+          const codexSelection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.1-codex",
+          } as const;
+          const codexAdapter = {
+            instanceId: codexSelection.instanceId,
+            driver: ProviderDriverKind.make("codex"),
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () => Effect.die("unused"),
+          } as ProviderAdapter.ProviderAdapterV2["Service"];
+
+          let watchedThreadId: ThreadId | null = null;
+          let legacyTurnItemReads = 0;
+          let onFirstLegacyRead: (() => Effect.Effect<void>) | null = null;
+
+          const fullLayer = makeOrchestratorImportHarness({
+            baseDir,
+            name: "legacy-boundary-race",
+            adapters: [codexAdapter],
+            wrapProjectionStore: (store) => ({
+              ...store,
+              getThreadRecords: ((threadId, fields, filter) =>
+                Effect.gen(function* () {
+                  const result = yield* store.getThreadRecords(threadId, fields, filter);
+                  if (
+                    watchedThreadId !== null &&
+                    threadId === watchedThreadId &&
+                    (fields as ReadonlyArray<string>).includes("turnItems")
+                  ) {
+                    legacyTurnItemReads += 1;
+                    if (legacyTurnItemReads === 1 && onFirstLegacyRead !== null) {
+                      const runHook = onFirstLegacyRead;
+                      onFirstLegacyRead = null;
+                      yield* runHook();
+                    }
+                  }
+                  return result;
+                })) as ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"],
+            }),
+          });
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+
+            const p1 = yield* importer.previewSource({ sourceDir });
+            const r1 = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: p1.previewFingerprint,
+            });
+            const threadId = ThreadId.make(r1.items[0]!.threadId!);
+
+            writeJson(join(sourceDir, "conversations.json"), {
+              version: 1,
+              conversations: [
+                {
+                  id: "chat-race",
+                  title: "并发续聊边界测试",
+                  contextDividers: ["r2"],
+                  createdAt: 1700011000000,
+                  updatedAt: 1700011005000,
+                },
+              ],
+            });
+            writeJsonl(join(sourceDir, "conversations", "chat-race.jsonl"), [
+              { id: "r1", role: "user", content: "OLD_CLOSED_730", createdAt: 1700011001000 },
+              { id: "r2", role: "assistant", content: "OLD_REPLY_730", createdAt: 1700011002000 },
+              { id: "r3", role: "user", content: "AFTER_DIVIDER_999", createdAt: 1700011005000 },
+            ]);
+            const pUpdate = yield* importer.previewSource({ sourceDir });
+            assert.equal(pUpdate.sessions[0]!.action, "update");
+
+            watchedThreadId = threadId;
+            onFirstLegacyRead = () =>
+              importer
+                .executeImport({
+                  sourceDir,
+                  expectedPreviewFingerprint: pUpdate.previewFingerprint,
+                })
+                .pipe(Effect.asVoid, Effect.orDie);
+
+            yield* threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("cmd:race-first-continue"),
+              threadId,
+              messageId: MessageId.make("msg:race-first-continue"),
+              text: "CONTINUE_AFTER_RACE",
+              attachments: [],
+              modelSelection: codexSelection,
+              dispatchMode: { type: "defer_start" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+
+            assert.equal(legacyTurnItemReads, 2);
+            const finalProj = yield* projectionStore.getThreadProjection(threadId);
+            assert.equal(finalProj.contextHandoffs.length, 1);
+            const handoffText = finalProj.contextHandoffs[0]!.summaryText;
+            assert.include(handoffText, "AFTER_DIVIDER_999");
+            assert.notInclude(handoffText, "OLD_CLOSED_730");
+            assert.notInclude(handoffText, "OLD_REPLY_730");
+
+            const staleAppendExit = yield* Effect.exit(
+              importer.executeImport({
+                sourceDir,
+                expectedPreviewFingerprint: pUpdate.previewFingerprint,
+              }),
+            );
+            assert.isTrue(Exit.isFailure(staleAppendExit));
+          }).pipe(Effect.provide(fullLayer));
         } finally {
           rmSync(tempRoot, { recursive: true, force: true });
         }

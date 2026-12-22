@@ -1080,6 +1080,7 @@ export interface LegacyConversationImporterShape {
     readonly includeDefaultPaths?: boolean | undefined;
     readonly customDir?: string | undefined;
     readonly homeDir?: string | undefined;
+    readonly includeCalendarAndVault?: boolean | undefined;
   }) => Effect.Effect<ReadonlyArray<UnifiedLegacySourceSummary>, LegacyImportValidationError>;
   readonly previewSource: (input: {
     readonly sourceDir: string;
@@ -1476,6 +1477,7 @@ const make = Effect.gen(function* () {
     "XtworkLegacyImport.detectSources",
   )(function* (options) {
     const includeDefaults = options?.includeDefaultPaths !== false;
+    const includeCalendarAndVault = options?.includeCalendarAndVault !== false;
     const customDirRaw = options?.customDir?.trim();
     if (customDirRaw) {
       const check = validateLegacySourceDir(customDirRaw);
@@ -1514,7 +1516,9 @@ const make = Effect.gen(function* () {
         candidate.label,
         candidate.sourceKind,
       );
-      const electronInfo = inspectElectronSourceDir(validated.realDir, candidate.label);
+      const electronInfo = includeCalendarAndVault
+        ? inspectElectronSourceDir(validated.realDir, candidate.label)
+        : null;
       if (!convInfo && !electronInfo) continue;
 
       results.push({
@@ -2129,6 +2133,37 @@ const make = Effect.gen(function* () {
           yield* eventSink.withProviderBatch(
             Effect.gen(function* () {
               if (isUpdate) {
+                const expectedHash = classified.ledgerRow?.content_hash ?? "";
+                const expectedMinOrdinal = classified.ledgerRow?.min_continuation_ordinal ?? null;
+                yield* sql`
+                  UPDATE xtwork_legacy_import_threads
+                  SET updated_at = ${nowIso}
+                  WHERE ledger_key = ${ledgerKey}
+                    AND content_hash = ${expectedHash}
+                `;
+                const currentLedgerRows = yield* sql<{
+                  readonly content_hash: string;
+                  readonly status: string;
+                  readonly min_continuation_ordinal: number | null;
+                  readonly updated_at: string;
+                }>`
+                  SELECT content_hash, status, min_continuation_ordinal, updated_at
+                  FROM xtwork_legacy_import_threads
+                  WHERE ledger_key = ${ledgerKey}
+                  LIMIT 1
+                `;
+                const currentLedger = currentLedgerRows[0];
+                if (
+                  !currentLedger ||
+                  (currentLedger.status !== "completed" && currentLedger.status !== "partial") ||
+                  currentLedger.content_hash !== expectedHash ||
+                  currentLedger.min_continuation_ordinal !== expectedMinOrdinal ||
+                  currentLedger.updated_at !== nowIso
+                ) {
+                  return yield* new LegacyImportExecutionError({
+                    message: "目标对话导入记录在写入期间发生变化，已取消原地追加并回滚，请刷新预览后重试。",
+                  });
+                }
                 const threadRows = yield* sql<{ readonly deleted_at: string | null }>`
                   SELECT deleted_at
                   FROM orchestration_v2_projection_threads
@@ -2148,20 +2183,6 @@ const make = Effect.gen(function* () {
                 if ((runRows[0]?.count ?? 0) > 0) {
                   return yield* new LegacyImportExecutionError({
                     message: "目标对话在写入期间已有新续聊，已取消原地追加并回滚，请刷新预览后重新导入。",
-                  });
-                }
-                const currentLedgerRows = yield* sql<{ readonly content_hash: string }>`
-                  SELECT content_hash
-                  FROM xtwork_legacy_import_threads
-                  WHERE ledger_key = ${ledgerKey}
-                  LIMIT 1
-                `;
-                if (
-                  currentLedgerRows.length === 0 ||
-                  currentLedgerRows[0]?.content_hash !== classified.ledgerRow?.content_hash
-                ) {
-                  return yield* new LegacyImportExecutionError({
-                    message: "目标对话导入记录在写入期间发生变化，已取消原地追加并回滚，请刷新预览后重试。",
                   });
                 }
               } else {

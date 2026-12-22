@@ -139,6 +139,7 @@ const detectSourcesHandler = Effect.fn("XtworkLegacyImportRoutes.detectSources")
     .detectSources({
       includeDefaultPaths: optionalBoolean(body.value, "includeDefaultPaths"),
       customDir: optionalString(body.value, "customDir"),
+      includeCalendarAndVault: optionalBoolean(body.value, "includeCalendarAndVault"),
     })
     .pipe(
       Effect.map((sources) => jsonResponse({ sources })),

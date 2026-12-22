@@ -228,7 +228,13 @@ export function XtworkLegacyImportSection({
       setAuxError(null);
 
       try {
-        const found = await detectLegacyImportSources(mode, controller.signal);
+        const found = await detectLegacyImportSources(
+          {
+            ...mode,
+            includeCalendarAndVault: showCalendarAndVaultActions,
+          },
+          controller.signal,
+        );
         if (seq !== detectSeqRef.current || controller.signal.aborted) return;
         setSources(found);
         setDetectState("ready");
@@ -238,7 +244,7 @@ export function XtworkLegacyImportSection({
         setDetectState("error");
       }
     },
-    [],
+    [showCalendarAndVaultActions],
   );
 
   const handleDetectDefaultSources = () => {
@@ -592,7 +598,9 @@ export function XtworkLegacyImportSection({
 
         {detectState === "idle" ? (
           <div className="px-4 py-4 text-sm text-muted-foreground">
-            支持从旧版小瞳 Work（含开发版与备份目录）导入全部普通对话、Agent 会话及附件，并保留原有日程与笔记库导入入口。未点击检测前不会读取本机目录；确认预览后才会写入「无项目工作区」。
+            {showCalendarAndVaultActions
+              ? "支持从旧版小瞳 Work（含开发版与备份目录）导入全部普通对话、Agent 会话及附件，并保留原有日程与笔记库导入入口。未点击检测前不会读取本机目录；确认预览后才会写入「无项目工作区」。"
+              : "支持从旧版小瞳 Work（含开发版与备份目录）导入全部普通对话、Agent 会话及附件（日程和笔记库可在「插件」中导入）。未点击检测前不会读取本机目录；确认预览后才会写入「无项目工作区」。"}
           </div>
         ) : detectState === "loading" ? (
           <div className="flex items-center gap-2 px-4 py-4 text-sm text-muted-foreground">
@@ -601,7 +609,9 @@ export function XtworkLegacyImportSection({
           </div>
         ) : detectState === "ready" && sources.length === 0 ? (
           <div className="px-4 py-4 text-sm text-muted-foreground">
-            未检测到旧版小瞳 Work 数据目录（.xiaotong-work、.xiaotong-work-dev）。如数据存放在备份文件夹中，请点击右上角「选择旧目录或备份」。
+            {showCalendarAndVaultActions
+              ? "未检测到旧版小瞳 Work 数据目录（.xiaotong-work、.xiaotong-work-dev）。如数据存放在备份文件夹中，请点击右上角「选择旧目录或备份」。"
+              : "未检测到包含旧版对话或 Agent 记录的小瞳 Work 目录（.xiaotong-work、.xiaotong-work-dev）。如数据存放在备份文件夹中，请点击右上角「选择旧目录或备份」；日程和笔记库可在「插件」中导入。"}
           </div>
         ) : (
           sources.map((source) => {

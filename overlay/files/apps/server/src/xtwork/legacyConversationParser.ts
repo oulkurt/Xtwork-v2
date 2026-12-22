@@ -433,6 +433,12 @@ export function computeLegacyChatContinuationMessageIndex(
   return { mode: "from_index", index: filtered[0]!.index };
 }
 
+function formatNeutralLegacyChatTitle(createdAtMs: number, fallbackId: string): string {
+  const datePart = new Date(clampSafeTimestampMs(createdAtMs)).toISOString().slice(0, 10);
+  const shortTag = sha256Hex(fallbackId).slice(0, 6);
+  return `旧版对话 ${datePart} · ${shortTag}`;
+}
+
 function summarizeTitleFromEntries(
   entries: ReadonlyArray<LegacyParsedTurnEntry>,
   fallbackId: string,
@@ -1092,7 +1098,7 @@ async function parseChatConversation(input: {
   const empty = !unreadable && rawEntries.length === 0 && corruptedLineCount === 0;
   const title =
     asNonEmptyString(input.indexMeta?.title) ??
-    summarizeTitleFromEntries(rawEntries, input.conversationId);
+    formatNeutralLegacyChatTitle(createdAtMs, input.conversationId);
 
   const entries: LegacyParsedTurnEntry[] =
     rawEntries.length > 0
@@ -1486,6 +1492,36 @@ function isPlausibleAttachmentPath(rawPath: string, label: string): boolean {
   return false;
 }
 
+function parseAttachedFileLine(
+  rawLine: string,
+): { readonly label: string; readonly rawPath: string } | null {
+  const bulletMatch = /^-\s+/.exec(rawLine);
+  if (!bulletMatch) return null;
+  const body = rawLine.slice(bulletMatch[0].length).trimEnd();
+  const candidates: Array<{ readonly label: string; readonly rawPath: string }> = [];
+  const separatorRegex = /:\s+/g;
+  let sepMatch: RegExpExecArray | null;
+  while ((sepMatch = separatorRegex.exec(body)) !== null) {
+    const label = body.slice(0, sepMatch.index).trim();
+    const rawPath = body.slice(sepMatch.index + sepMatch[0].length).trim();
+    if (label.length === 0 || rawPath.length === 0) continue;
+    if (isPlausibleAttachmentPath(rawPath, label)) {
+      candidates.push({ label, rawPath });
+    }
+  }
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0]!;
+  const exactTail = candidates.find(({ label, rawPath }) => {
+    const normalizedPath = rawPath.replaceAll("\\", "/");
+    const normalizedLabel = label.replaceAll("\\", "/");
+    return (
+      normalizedPath === normalizedLabel ||
+      normalizedPath.endsWith(`/${normalizedLabel}`)
+    );
+  });
+  return exactTail ?? candidates[0]!;
+}
+
 function extractAttachedFileRefsFromUserText(text: string): {
   readonly cleanedText: string;
   readonly refs: ReadonlyArray<{ readonly label: string; readonly rawPath: string }>;
@@ -1509,16 +1545,11 @@ function extractAttachedFileRefsFromUserText(text: string): {
   const refs: Array<{ readonly label: string; readonly rawPath: string }> = [];
   for (const rawLine of body.split(/\r?\n/)) {
     if (rawLine.trim().length === 0) continue;
-    const match = /^-\s+(.+?):\s+(.+?)\s*$/.exec(rawLine);
-    if (!match?.[1] || !match[2]) {
+    const parsed = parseAttachedFileLine(rawLine);
+    if (!parsed) {
       return { cleanedText: withoutMarker, refs: [] };
     }
-    const label = match[1].trim();
-    const rawPath = match[2].trim();
-    if (!isPlausibleAttachmentPath(rawPath, label)) {
-      return { cleanedText: withoutMarker, refs: [] };
-    }
-    refs.push({ label, rawPath });
+    refs.push(parsed);
   }
 
   if (refs.length === 0) {

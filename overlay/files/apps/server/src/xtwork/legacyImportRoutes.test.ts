@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -284,6 +285,132 @@ describe("legacy import HTTP routes security and validation", () => {
         readOnlyDesktopHandler.dispose(),
         fullDesktopHandler.dispose(),
       ]);
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("skips planning.db and vault inspection when includeCalendarAndVault is false while keeping plugin full detection intact", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-sources-scope-"));
+    const baseDir = join(tempRoot, "state");
+    const backupWithBoth = join(tempRoot, "backup-both");
+    const backupCalendarOnly = join(tempRoot, "backup-calendar-only");
+    const vaultRoot = join(tempRoot, "obsidian-vault");
+    mkdirSync(baseDir, { recursive: true });
+    mkdirSync(join(backupWithBoth, "conversations"), { recursive: true });
+    mkdirSync(backupCalendarOnly, { recursive: true });
+    mkdirSync(vaultRoot, { recursive: true });
+
+    const createClosedWalPlanningDb = (dir: string) => {
+      const dbPath = join(dir, "planning.db");
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.exec("PRAGMA journal_mode = WAL;");
+        db.exec("CREATE TABLE calendar_events (id TEXT PRIMARY KEY, title TEXT);");
+        db.exec("INSERT INTO calendar_events (id, title) VALUES ('e1', '周会');");
+      } finally {
+        db.close();
+      }
+      assert.isFalse(existsSync(`${dbPath}-shm`));
+      assert.isFalse(existsSync(`${dbPath}-wal`));
+      return dbPath;
+    };
+
+    const bothDbPath = createClosedWalPlanningDb(backupWithBoth);
+    const calOnlyDbPath = createClosedWalPlanningDb(backupCalendarOnly);
+    writeFileSync(
+      join(backupWithBoth, "vault.json"),
+      JSON.stringify({ rootPath: vaultRoot, displayName: "工作笔记" }),
+    );
+    writeFileSync(
+      join(backupCalendarOnly, "vault.json"),
+      JSON.stringify({ rootPath: vaultRoot, displayName: "工作笔记" }),
+    );
+    writeFileSync(
+      join(backupWithBoth, "conversations.json"),
+      JSON.stringify({
+        version: 1,
+        conversations: [{ id: "c1", title: "测试对话", createdAt: 1700003000000 }],
+      }),
+    );
+    writeFileSync(
+      join(backupWithBoth, "conversations", "c1.jsonl"),
+      `${JSON.stringify({ id: "m1", role: "user", content: "你好", createdAt: 1700003001000 })}\n`,
+    );
+
+    const handler = makeWebHandler(baseDir, {
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      subject: "desktop-bootstrap",
+    });
+
+    try {
+      const postSources = (body: unknown) =>
+        handler.handler(
+          new Request("http://127.0.0.1/api/xtwork/legacy-import/sources", {
+            method: "POST",
+            headers: {
+              authorization: "Bearer desktop-token",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(body),
+          }),
+        );
+
+      const chatOnlyRes = await postSources({
+        includeDefaultPaths: false,
+        customDir: backupWithBoth,
+        includeCalendarAndVault: false,
+      });
+      assert.equal(chatOnlyRes.status, 200);
+      const chatOnlyJson = (await chatOnlyRes.json()) as {
+        readonly sources: ReadonlyArray<{
+          readonly hasConversations: boolean;
+          readonly chatConversationCount: number;
+          readonly planningDbPath?: string;
+          readonly calendarEventCount: number;
+          readonly vaultRootPath?: string;
+        }>;
+      };
+      assert.equal(chatOnlyJson.sources.length, 1);
+      assert.isTrue(chatOnlyJson.sources[0]!.hasConversations);
+      assert.equal(chatOnlyJson.sources[0]!.chatConversationCount, 1);
+      assert.isUndefined(chatOnlyJson.sources[0]!.planningDbPath);
+      assert.equal(chatOnlyJson.sources[0]!.calendarEventCount, 0);
+      assert.isUndefined(chatOnlyJson.sources[0]!.vaultRootPath);
+      assert.isFalse(existsSync(`${bothDbPath}-shm`));
+      assert.isFalse(existsSync(`${bothDbPath}-wal`));
+
+      const calOnlySkippedRes = await postSources({
+        includeDefaultPaths: false,
+        customDir: backupCalendarOnly,
+        includeCalendarAndVault: false,
+      });
+      assert.equal(calOnlySkippedRes.status, 200);
+      const calOnlySkippedJson = (await calOnlySkippedRes.json()) as {
+        readonly sources: ReadonlyArray<unknown>;
+      };
+      assert.equal(calOnlySkippedJson.sources.length, 0);
+      assert.isFalse(existsSync(`${calOnlyDbPath}-shm`));
+      assert.isFalse(existsSync(`${calOnlyDbPath}-wal`));
+
+      const pluginFullRes = await postSources({
+        includeDefaultPaths: false,
+        customDir: backupCalendarOnly,
+        includeCalendarAndVault: true,
+      });
+      assert.equal(pluginFullRes.status, 200);
+      const pluginFullJson = (await pluginFullRes.json()) as {
+        readonly sources: ReadonlyArray<{
+          readonly planningDbPath?: string;
+          readonly calendarEventCount: number;
+          readonly vaultRootPath?: string;
+        }>;
+      };
+      assert.equal(pluginFullJson.sources.length, 1);
+      assert.isDefined(pluginFullJson.sources[0]!.planningDbPath);
+      assert.equal(pluginFullJson.sources[0]!.calendarEventCount, 1);
+      assert.equal(pluginFullJson.sources[0]!.vaultRootPath, vaultRoot);
+    } finally {
+      await handler.dispose();
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });

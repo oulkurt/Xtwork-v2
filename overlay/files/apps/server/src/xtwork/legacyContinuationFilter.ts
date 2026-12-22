@@ -22,6 +22,13 @@ export class LegacyContinuationPolicyError extends Schema.TaggedError<
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
+export interface LegacyContinuationPolicySnapshot {
+  readonly threadId: ThreadId;
+  readonly status: string;
+  readonly minContinuationOrdinal: number | null;
+  readonly contentHash: string;
+}
+
 export const LEGACY_IMPORT_LEDGER_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS xtwork_legacy_import_threads (
   ledger_key TEXT PRIMARY KEY,
@@ -66,18 +73,19 @@ export function filterLegacyContinuationTurnItems(
   });
 }
 
-export const readLegacyContinuationMinOrdinal = (
+export const readLegacyContinuationPolicySnapshot = (
   sql: SqlClient.SqlClient,
   threadId: ThreadId,
-): Effect.Effect<number | null, LegacyContinuationPolicyError> => {
+): Effect.Effect<LegacyContinuationPolicySnapshot | null, LegacyContinuationPolicyError> => {
   if (!isXtworkLegacyImportedThreadId(threadId)) {
     return Effect.succeed(null);
   }
   return sql<{
     readonly status: string;
     readonly min_continuation_ordinal: number | null;
+    readonly content_hash: string;
   }>`
-    SELECT status, min_continuation_ordinal
+    SELECT status, min_continuation_ordinal, content_hash
     FROM xtwork_legacy_import_threads
     WHERE thread_id = ${threadId}
     LIMIT 1
@@ -90,42 +98,62 @@ export const readLegacyContinuationMinOrdinal = (
           cause,
         }),
     ),
-    Effect.flatMap((rows) => {
-      const row = rows[0];
-      if (!row) {
+    Effect.flatMap(
+      (rows): Effect.Effect<LegacyContinuationPolicySnapshot, LegacyContinuationPolicyError> => {
+        const row = rows[0];
+        if (!row) {
+          return Effect.fail(
+            new LegacyContinuationPolicyError({
+              threadId,
+              message: "缺少该旧版导入对话的上下文边界记录，已阻止向模型发送历史记录，请重新导入后重试。",
+            }),
+          );
+        }
+        if (row.status !== "completed" && row.status !== "partial") {
+          return Effect.fail(
+            new LegacyContinuationPolicyError({
+              threadId,
+              message: "该旧版导入对话尚未完成写入，已阻止向模型发送历史记录，请重新导入后再续聊。",
+            }),
+          );
+        }
+        if (row.min_continuation_ordinal === null) {
+          return Effect.succeed({
+            threadId,
+            status: row.status,
+            minContinuationOrdinal: null,
+            contentHash: row.content_hash,
+          });
+        }
+        if (
+          typeof row.min_continuation_ordinal === "number" &&
+          Number.isFinite(row.min_continuation_ordinal)
+        ) {
+          return Effect.succeed({
+            threadId,
+            status: row.status,
+            minContinuationOrdinal: row.min_continuation_ordinal,
+            contentHash: row.content_hash,
+          });
+        }
         return Effect.fail(
           new LegacyContinuationPolicyError({
             threadId,
-            message: "缺少该旧版导入对话的上下文边界记录，已阻止向模型发送历史记录，请重新导入后重试。",
+            message: "旧版导入对话的上下文边界记录无效，已阻止向模型发送历史记录。",
           }),
         );
-      }
-      if (row.status !== "completed" && row.status !== "partial") {
-        return Effect.fail(
-          new LegacyContinuationPolicyError({
-            threadId,
-            message: "该旧版导入对话尚未完成写入，已阻止向模型发送历史记录，请重新导入后再续聊。",
-          }),
-        );
-      }
-      if (row.min_continuation_ordinal === null) {
-        return Effect.succeed(null);
-      }
-      if (
-        typeof row.min_continuation_ordinal === "number" &&
-        Number.isFinite(row.min_continuation_ordinal)
-      ) {
-        return Effect.succeed(row.min_continuation_ordinal);
-      }
-      return Effect.fail(
-        new LegacyContinuationPolicyError({
-          threadId,
-          message: "旧版导入对话的上下文边界记录无效，已阻止向模型发送历史记录。",
-        }),
-      );
-    }),
+      },
+    ),
   );
 };
+
+export const readLegacyContinuationMinOrdinal = (
+  sql: SqlClient.SqlClient,
+  threadId: ThreadId,
+): Effect.Effect<number | null, LegacyContinuationPolicyError> =>
+  readLegacyContinuationPolicySnapshot(sql, threadId).pipe(
+    Effect.map((snapshot) => (snapshot === null ? null : snapshot.minContinuationOrdinal)),
+  );
 
 export const applyLegacyContinuationPolicy = <E>(input: {
   readonly threadId: ThreadId;

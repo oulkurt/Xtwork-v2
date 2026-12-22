@@ -226,6 +226,7 @@ export async function detectLegacyImportSources(
   options?: {
     readonly includeDefaultPaths?: boolean | undefined;
     readonly customDir?: string | undefined;
+    readonly includeCalendarAndVault?: boolean | undefined;
   },
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<UnifiedLegacySourceSummary>> {
@@ -236,6 +237,9 @@ export async function detectLegacyImportSources(
     {
       includeDefaultPaths: options?.includeDefaultPaths ?? true,
       ...(options?.customDir ? { customDir: options.customDir } : {}),
+      ...(options?.includeCalendarAndVault !== undefined
+        ? { includeCalendarAndVault: options.includeCalendarAndVault }
+        : {}),
     },
     signal,
   );

@@ -493,3 +493,44 @@ it("does not auto-scan on mount, distinguishes scan errors from empty results, p
   expect(openedThreads).toEqual(["legacy-agent-333"]);
   expect(openedArchivedCount).toBe(0);
 });
+
+it("sends includeCalendarAndVault: false in general settings mode and shows plugin hint when idle or empty", async () => {
+  const sourceRequests: Array<Record<string, unknown>> = [];
+
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    pickFolder: vi.fn(async () => "/tmp/backup-cal-only"),
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/xtwork/legacy-import/sources") {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        sourceRequests.push(body);
+        return Response.json({ sources: [] });
+      }
+      return Response.json({});
+    }),
+  );
+
+  await using screen = await render(
+    <XtworkLegacyImportSection sectionId="legacy-import" showCalendarAndVaultActions={false} />,
+  );
+
+  await expect.element(screen.getByText(/日程和笔记库可在「插件」中导入/)).toBeVisible();
+  expect(sourceRequests).toHaveLength(0);
+
+  await screen.getByRole("button", { name: "检测本机旧版目录" }).click();
+  await vi.waitFor(() => {
+    expect(sourceRequests).toHaveLength(1);
+  });
+  expect(sourceRequests[0]).toEqual({
+    includeDefaultPaths: true,
+    includeCalendarAndVault: false,
+  });
+  await expect
+    .element(screen.getByText(/未检测到包含旧版对话或 Agent 记录的小瞳 Work 目录/))
+    .toBeVisible();
+});

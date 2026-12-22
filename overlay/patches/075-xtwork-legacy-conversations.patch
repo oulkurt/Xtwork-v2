@@ -33,22 +33,26 @@ index 3d60cc61..a30117f8 100644
          })
          .pipe(Effect.mapError(threadManagementFailure));
 diff --git a/apps/server/src/orchestration-v2/ContextHandoffService.ts b/apps/server/src/orchestration-v2/ContextHandoffService.ts
-index ca6b5ff0..ecdc516f 100644
+index ca6b5ff0..a90c2eb5 100644
 --- a/apps/server/src/orchestration-v2/ContextHandoffService.ts
 +++ b/apps/server/src/orchestration-v2/ContextHandoffService.ts
-@@ -25,7 +25,8 @@ import {
+@@ -25,7 +25,9 @@ import {
  } from "@t3tools/provider-core/server/handoffBudget";
  import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
  import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 -import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 +import { ProjectionStoreReadError, type ProjectionStoreV2Shape } from "./ProjectionStore.ts";
++import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 +import { applyLegacyContinuationPolicy } from "../xtwork/legacyContinuationFilter.ts";
  
  export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
    "ContextHandoffPrepareError",
-@@ -150,7 +151,10 @@ type ForkHistorySource = Pick<OrchestrationV2ThreadProjection, "thread" | "runs"
+@@ -148,19 +150,46 @@ export function visibleConversationItems(
+ type ForkHistorySource = Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "attempts">;
+ 
  /** Visible rows of `source`'s own runs through `throughRun`, plus its v1 imported rows. */
- const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHistoryItems")(
+-const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHistoryItems")(
++const readOwnHistorySegment = Effect.fn("orchestrationV2.contextHandoff.readOwnHistorySegment")(
    function* (
 -    projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords">,
 +    projectionStore: Pick<
@@ -58,26 +62,43 @@ index ca6b5ff0..ecdc516f 100644
      source: ForkHistorySource,
      throughRun: Pick<OrchestrationV2Run, "ordinal">,
    ) {
-@@ -160,7 +164,17 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
++    const eligibleRuns = source.runs.filter((run) => run.ordinal <= throughRun.ordinal);
+     const { turnItems } = yield* projectionStore.getThreadRecords(source.thread.id, ["turnItems"], {
+       turnItemRunIds: [
+-        ...source.runs.filter((run) => run.ordinal <= throughRun.ordinal).map((run) => run.id),
++        ...eligibleRuns.map((run) => run.id),
          ...(source.thread.historyOrigin === "v1_import" ? [null] : []),
        ],
      });
 -    return visibleConversationItems(source, turnItems);
-+    const filteredTurnItems = yield* applyLegacyContinuationPolicy({
-+      threadId: source.thread.id,
-+      items: turnItems,
-+      getLegacyContinuationMinOrdinal: projectionStore.getLegacyContinuationMinOrdinal,
-+      onMissingPolicyProvider: (id) =>
-+        new ProjectionStoreReadError({
-+          threadId: id,
-+          cause: "Legacy continuation policy provider unavailable.",
-+        }),
-+    });
-+    return visibleConversationItems(source, filteredTurnItems);
++    const boundary = contextBoundaryOrdinal({ runs: eligibleRuns, turnItems });
++    const allowedRunIds = new Set(
++      eligibleRuns.filter((run) => run.ordinal >= boundary).map((run) => run.id),
++    );
++    const boundedTurnItems = turnItems.filter((item) =>
++      item.runId === null ? boundary === 0 : allowedRunIds.has(item.runId),
++    );
++    const filteredTurnItems =
++      boundary === 0
++        ? yield* applyLegacyContinuationPolicy({
++            threadId: source.thread.id,
++            items: boundedTurnItems,
++            getLegacyContinuationMinOrdinal: projectionStore.getLegacyContinuationMinOrdinal,
++            onMissingPolicyProvider: (id) =>
++              new ProjectionStoreReadError({
++                threadId: id,
++                cause: "Legacy continuation policy provider unavailable.",
++              }),
++          })
++        : boundedTurnItems;
++    return {
++      boundary,
++      items: visibleConversationItems(source, filteredTurnItems),
++    };
    },
  );
  
-@@ -168,7 +182,10 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
+@@ -168,7 +197,10 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
  export const readInheritedHandoffItems = Effect.fn(
    "orchestrationV2.contextHandoff.readInheritedHandoffItems",
  )(function* (
@@ -89,7 +110,18 @@ index ca6b5ff0..ecdc516f 100644
    thread: OrchestrationV2AppThread,
  ) {
    const segments: Array<ReadonlyArray<OrchestrationV2TurnItem>> = [];
-@@ -196,7 +213,10 @@ export const readInheritedHandoffItems = Effect.fn(
+@@ -186,7 +218,9 @@ export const readInheritedHandoffItems = Effect.fn(
+       .pipe(Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }));
+     const forkRun = source?.runs.find((run) => run.id === runId);
+     if (source === null || forkRun === undefined) break;
+-    segments.unshift(yield* readOwnHistoryItems(projectionStore, source, forkRun));
++    const segment = yield* readOwnHistorySegment(projectionStore, source, forkRun);
++    segments.unshift(segment.items);
++    if (segment.boundary > 0) break;
+     current = source.thread;
+   }
+   return segments.flat();
+@@ -196,13 +230,20 @@ export const readInheritedHandoffItems = Effect.fn(
  export const readForkHistoryItems = Effect.fn(
    "orchestrationV2.contextHandoff.readForkHistoryItems",
  )(function* (
@@ -101,19 +133,160 @@ index ca6b5ff0..ecdc516f 100644
    source: ForkHistorySource,
    throughRun: Pick<OrchestrationV2Run, "ordinal">,
  ) {
++  const own = yield* readOwnHistorySegment(projectionStore, source, throughRun);
++  if (own.boundary > 0) {
++    return own.items;
++  }
+   return [
+     ...(yield* readInheritedHandoffItems(projectionStore, source.thread)),
+-    ...(yield* readOwnHistoryItems(projectionStore, source, throughRun)),
++    ...own.items,
+   ];
+ });
+ 
+diff --git a/apps/server/src/orchestration-v2/EventSink.ts b/apps/server/src/orchestration-v2/EventSink.ts
+index 69f59598..f95e0132 100644
+--- a/apps/server/src/orchestration-v2/EventSink.ts
++++ b/apps/server/src/orchestration-v2/EventSink.ts
+@@ -44,6 +44,11 @@ import {
+   publishXtworkBoundRunPolicySync,
+ } from "../im/XtworkImService.ts";
+ import type { PersistedRunPolicy } from "../im/XtworkLeaderStore.ts";
++import type { LegacyContinuationPolicySnapshot } from "../xtwork/legacyContinuationFilter.ts";
++
++class LegacyBoundaryConflictSentinel {
++  readonly _tag = "LegacyBoundaryConflictSentinel";
++}
+ 
+ export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
+   "EventSinkWriteError",
+@@ -221,11 +226,13 @@ export interface EventSinkV2Shape {
+     };
+     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
+     readonly updateDelegatedCompletionOnlyRunId?: RunId;
++    readonly expectedLegacyBoundaries?: ReadonlyArray<LegacyContinuationPolicySnapshot>;
+   }) => Effect.Effect<
+     {
+       readonly receipt: CommandReceiptStore.CommandReceiptV2;
+       readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
+       readonly committed: boolean;
++      readonly legacyBoundaryConflict?: boolean;
+       readonly cancelledEffectCount: number;
+     },
+     EventSinkV2Error
+@@ -804,7 +811,36 @@ const layerBase: Layer.Layer<
+           });
+           if (!reserved) {
+             const existing = yield* existingCommandResult(input.commandId);
+-            return { ...existing, committed: false as const, cancelledEffectIds: [], xtworkBoundPolicies: [] as ReadonlyArray<PersistedRunPolicy> };
++            return { ...existing, committed: false as const, legacyBoundaryConflict: false as const, cancelledEffectIds: [], xtworkBoundPolicies: [] as ReadonlyArray<PersistedRunPolicy> };
++          }
++
++          if (
++            input.expectedLegacyBoundaries !== undefined &&
++            input.expectedLegacyBoundaries.length > 0
++          ) {
++            for (const expected of input.expectedLegacyBoundaries) {
++              const rows = yield* sql<{
++                readonly status: string;
++                readonly min_continuation_ordinal: number | null;
++                readonly content_hash: string;
++              }>`
++                SELECT status, min_continuation_ordinal, content_hash
++                FROM xtwork_legacy_import_threads
++                WHERE thread_id = ${expected.threadId}
++                LIMIT 1
++              `;
++              const current = rows[0];
++              const validStatus =
++                current !== undefined &&
++                (current.status === "completed" || current.status === "partial");
++              if (
++                !validStatus ||
++                current.content_hash !== expected.contentHash ||
++                current.min_continuation_ordinal !== expected.minContinuationOrdinal
++              ) {
++                return yield* Effect.fail(new LegacyBoundaryConflictSentinel());
++              }
++            }
+           }
+ 
+           // Planning does not lock the source. Once deletion commits, maintenance
+@@ -833,6 +869,7 @@ const layerBase: Layer.Layer<
+                   receipt,
+                   storedEvents: [],
+                   committed: false as const,
++                  legacyBoundaryConflict: false as const,
+                   cancelledEffectIds: [],
+                   xtworkBoundPolicies: [] as ReadonlyArray<PersistedRunPolicy>,
+                 };
+@@ -893,7 +930,7 @@ const layerBase: Layer.Layer<
+                   threadId: input.threadId,
+                   ...input.cancelUnsettledEffects,
+                 });
+-          return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds, xtworkBoundPolicies };
++          return { receipt, storedEvents, outcomes, committed: true as const, legacyBoundaryConflict: false as const, cancelledEffectIds, xtworkBoundPolicies };
+         }),
+         (result) =>
+           Effect.gen(function* () {
+@@ -908,11 +945,34 @@ const layerBase: Layer.Layer<
+             }
+             if (result.committed) yield* publishStoredEvents(result.storedEvents, result.outcomes);
+           }),
++      ).pipe(
++        Effect.catchIf(
++          (error): error is LegacyBoundaryConflictSentinel =>
++            error instanceof LegacyBoundaryConflictSentinel,
++          () =>
++            Effect.succeed({
++              receipt: {
++                commandId: input.commandId,
++                threadId: input.threadId,
++                commandType: input.commandType,
++                acceptedAt: input.acceptedAt,
++                resultSequence: 0,
++                status: "rejected" as const,
++                error: "Legacy continuation boundary changed during dispatch.",
++              },
++              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
++              committed: false as const,
++              legacyBoundaryConflict: true as const,
++              cancelledEffectIds: [] as ReadonlyArray<never>,
++              xtworkBoundPolicies: [] as ReadonlyArray<PersistedRunPolicy>,
++            }),
++        ),
+       );
+       return {
+         receipt: result.receipt,
+         storedEvents: result.storedEvents,
+         committed: result.committed,
++        ...(result.legacyBoundaryConflict === true ? { legacyBoundaryConflict: true } : {}),
+         cancelledEffectCount: result.cancelledEffectIds.length,
+       };
+     });
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index c5369faf..94a52eaf 100644
+index c5369faf..b544414d 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -87,6 +87,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
+@@ -87,6 +87,17 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
  import { modelSelectionsEqual } from "@t3tools/shared/model";
  import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
  import { modelSwitchSince } from "./modelSwitch.ts";
-+import { applyLegacyContinuationPolicy } from "../xtwork/legacyContinuationFilter.ts";
++import {
++  filterLegacyContinuationTurnItems,
++  isXtworkLegacyImportedThreadId,
++  type LegacyContinuationPolicySnapshot,
++} from "../xtwork/legacyContinuationFilter.ts";
++
++const LegacyBoundaryRecorder = Context.Reference<
++  Map<ThreadId, LegacyContinuationPolicySnapshot> | undefined
++>("t3/orchestration-v2/Orchestrator/LegacyBoundaryRecorder", {
++  defaultValue: () => undefined,
++});
  import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
  import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
  import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
-@@ -174,6 +175,7 @@ import {
+@@ -174,6 +185,7 @@ import {
    applyToProjection,
    emptyProjection,
    threadShellFromProjection,
@@ -121,40 +294,261 @@ index c5369faf..94a52eaf 100644
    ProjectionStoreV2,
    type ProjectionRecordField,
    type ProjectionTimelinePage,
-@@ -1787,7 +1789,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -1779,20 +1791,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+           );
+ 
+-  const readHandoffItems = (threadId: ThreadId, runIds?: ReadonlyArray<RunId | null>) =>
+-    projectionStore
+-      .getThreadRecords(
++  const readAndRecordLegacyMinOrdinal = Effect.fnUntraced(function* (threadId: ThreadId) {
++      if (!isXtworkLegacyImportedThreadId(threadId)) {
++        return null;
++      }
++      if (projectionStore.getLegacyContinuationPolicySnapshot) {
++        const snapshot = yield* projectionStore.getLegacyContinuationPolicySnapshot(threadId);
++        const recorder = yield* LegacyBoundaryRecorder;
++        if (recorder !== undefined && snapshot !== null) {
++          recorder.set(threadId, snapshot);
++        }
++        return snapshot === null ? null : snapshot.minContinuationOrdinal;
++      }
++      if (!projectionStore.getLegacyContinuationMinOrdinal) {
++        return yield* new ProjectionStoreReadError({
++          threadId,
++          cause: "Legacy continuation policy provider unavailable.",
++        });
++      }
++      return yield* projectionStore.getLegacyContinuationMinOrdinal(threadId);
++  });
++
++  const legacyAwareProjectionStore = {
++    getThreadRecords: projectionStore.getThreadRecords,
++    getLegacyContinuationMinOrdinal: readAndRecordLegacyMinOrdinal,
++  };
++
++  const readHandoffItems = Effect.fnUntraced(
++    function* (threadId: ThreadId, runIds?: ReadonlyArray<RunId | null>) {
++      const mayReadLegacy =
++        isXtworkLegacyImportedThreadId(threadId) &&
++        (runIds === undefined || runIds.includes(null));
++      const minOrdinal = mayReadLegacy
++        ? yield* readAndRecordLegacyMinOrdinal(threadId)
++        : null;
++      const records = yield* projectionStore.getThreadRecords(
+         threadId,
+         ["turnItems"],
          runIds === undefined ? undefined : { turnItemRunIds: runIds },
-       )
-       .pipe(
+-      )
+-      .pipe(
 -        Effect.map((records) => records.turnItems),
-+        Effect.flatMap((records) =>
-+          applyLegacyContinuationPolicy({
-+            threadId,
-+            items: records.turnItems,
-+            getLegacyContinuationMinOrdinal: projectionStore.getLegacyContinuationMinOrdinal,
-+            onMissingPolicyProvider: (id) =>
-+              new ProjectionStoreReadError({
-+                threadId: id,
-+                cause: "Legacy continuation policy provider unavailable.",
-+              }),
-+          }),
-+        ),
-         Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+-        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+       );
++      if (!mayReadLegacy || !records.turnItems.some((item) => item.runId === null)) {
++        return records.turnItems;
++      }
++      return filterLegacyContinuationTurnItems(records.turnItems, minOrdinal);
++    },
++    (effect, threadId, _runIds) =>
++      effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
++  );
+ 
+   const readInheritedItems = (thread: OrchestrationV2AppThread) =>
+-    readInheritedHandoffItems(projectionStore, thread).pipe(
++    readInheritedHandoffItems(legacyAwareProjectionStore, thread).pipe(
+       Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
+     );
+ 
+@@ -8635,7 +8683,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     const portableForkItems =
+       !requiresPortableFork || sourceProjection === null || sourceRun === null
+         ? []
+-        : yield* readForkHistoryItems(projectionStore, sourceProjection, sourceRun).pipe(
++        : yield* readForkHistoryItems(
++            legacyAwareProjectionStore,
++            sourceProjection,
++            sourceRun,
++          ).pipe(
+             Effect.mapError(
+               (cause) =>
+                 new OrchestratorProjectionError({ threadId: sourceProjection.thread.id, cause }),
+@@ -8676,10 +8728,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             );
+     // Without a source run the digest covers the parent's whole history: inherited fork rows
+     // first, so the cap truncates them first, then imported and run items.
++    const sourceContextBoundary =
++      !sideChatFork || sourceProjection === null
++        ? 0
++        : contextBoundaryOrdinal({
++            runs: sourceProjection.runs,
++            turnItems: (
++              yield* projectionStore
++                .getThreadRecords(sourceProjection.thread.id, ["turnItems"], {
++                  turnItemTypes: ["user_message"],
++                })
++                .pipe(
++                  Effect.mapError(
++                    (cause) =>
++                      new OrchestratorProjectionError({
++                        threadId: sourceProjection.thread.id,
++                        cause,
++                      }),
++                  ),
++                )
++            ).turnItems,
++          });
+     const sideChatParentRunIds = [
+-      // Queued messages have not reached the main thread yet.
+-      ...sourceRunsAfterFork.filter((run) => run.status !== "queued").map((run) => run.id),
+-      ...(sourceRun === null && sourceProjection?.thread.historyOrigin === "v1_import"
++      ...sourceRunsAfterFork
++        .filter((run) => run.status !== "queued" && run.ordinal >= sourceContextBoundary)
++        .map((run) => run.id),
++      ...(sourceRun === null &&
++      sourceContextBoundary === 0 &&
++      sourceProjection?.thread.historyOrigin === "v1_import"
+         ? [null]
+         : []),
+     ];
+@@ -8687,7 +8763,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       !sideChatFork || sourceProjection === null
+         ? []
+         : [
+-            ...(sideChatWithoutSource ? yield* readInheritedItems(sourceProjection.thread) : []),
++            ...(sideChatWithoutSource && sourceContextBoundary === 0
++              ? yield* readInheritedItems(sourceProjection.thread)
++              : []),
+             ...(sideChatParentRunIds.length === 0
+               ? []
+               : visibleConversationItems(
+@@ -8902,16 +8980,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         }),
+       );
+     }
++    const mergeBackEligibleRuns =
++      mergeBackSourceProjection === null || mergeBackSourceRun === null
++        ? []
++        : mergeBackSourceProjection.runs.filter(
++            (run) => run.ordinal <= mergeBackSourceRun.ordinal,
++          );
++    const mergeBackRawItems =
++      mergeBackSourceProjection === null || mergeBackEligibleRuns.length === 0
++        ? []
++        : yield* readHandoffItems(
++            mergeBackSourceProjection.thread.id,
++            mergeBackEligibleRuns.map((run) => run.id),
++          );
++    const mergeBackBoundary = contextBoundaryOrdinal({
++      runs: mergeBackEligibleRuns,
++      turnItems: mergeBackRawItems,
++    });
++    const mergeBackAllowedRunIds = new Set(
++      mergeBackEligibleRuns
++        .filter((run) => run.ordinal >= mergeBackBoundary)
++        .map((run) => run.id),
++    );
+     const mergeBackDeltaItems =
+       mergeBackSourceProjection === null || mergeBackSourceRun === null
+         ? []
+         : visibleConversationItems(
+             mergeBackSourceProjection,
+-            yield* readHandoffItems(
+-              mergeBackSourceProjection.thread.id,
+-              mergeBackSourceProjection.runs
+-                .filter((run) => run.ordinal <= mergeBackSourceRun.ordinal)
+-                .map((run) => run.id),
++            mergeBackRawItems.filter(
++              (item) => item.runId !== null && mergeBackAllowedRunIds.has(item.runId),
+             ),
+           );
+     const mergeBackHandoff =
+@@ -15508,10 +15605,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+   });
+ 
+   /** `sideChatIds` are the live side chats a `thread.delete` cascades to, read under their locks. */
+-  const dispatchWithReceiptEffect = Effect.fn("orchestrationV2.dispatch.withReceipt")(function* (
++  const dispatchWithReceiptEffect: (
++    command: OrchestrationV2ServerCommand,
++    sideChatIds?: ReadonlyArray<ThreadId>,
++    cancelledTask?: OrchestrationV2Subagent,
++    legacyBoundaryAttempt?: number,
++  ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error> = Effect.fn(
++    "orchestrationV2.dispatch.withReceipt",
++  )(function* (
+     command: OrchestrationV2ServerCommand,
+     sideChatIds: ReadonlyArray<ThreadId> = [],
+     cancelledTask?: OrchestrationV2Subagent,
++    legacyBoundaryAttempt = 1,
+   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
+     yield* Effect.annotateCurrentSpan({
+       "orchestration_v2.command_id": command.commandId,
+@@ -15548,6 +15653,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
+     // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
+     if (
++      legacyBoundaryAttempt === 1 &&
+       command.type === "message.dispatch" &&
+       command.restartContinuationOfRunId === undefined &&
+       (command.dispatchMode.type === "start_immediately" ||
+@@ -15559,7 +15665,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       );
+     }
+ 
++    const legacyBoundaryRecorder = new Map<ThreadId, LegacyContinuationPolicySnapshot>();
+     const plan = yield* dispatchOnce(command, sideChatIds).pipe(
++      Effect.provideService(LegacyBoundaryRecorder, legacyBoundaryRecorder),
+       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
+       Effect.filterOrFail(
+         (planned) =>
+@@ -15710,6 +15818,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
+           ? {}
+           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
++        ...(legacyBoundaryRecorder.size === 0
++          ? {}
++          : { expectedLegacyBoundaries: Array.from(legacyBoundaryRecorder.values()) }),
+       })
+       .pipe(
+         Effect.mapError(
+@@ -15722,6 +15833,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         ),
        );
  
++    if (committed.legacyBoundaryConflict === true) {
++      if (legacyBoundaryAttempt < 3) {
++        return yield* dispatchWithReceiptEffect(
++          command,
++          sideChatIds,
++          cancelledTask,
++          legacyBoundaryAttempt + 1,
++        );
++      }
++      return yield* new OrchestratorDispatchError({
++        commandId: command.commandId,
++        commandType: command.type,
++        cause: "Legacy continuation boundary changed concurrently during dispatch.",
++      });
++    }
++
+     if (committed.receipt.status === "rejected") {
+       return yield* new OrchestratorCommandPreviouslyRejectedError({
+         commandId: command.commandId,
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index be816dbd..1792180c 100644
+index be816dbd..91883f1e 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
-@@ -1,4 +1,8 @@
+@@ -1,4 +1,10 @@
  import { readPluginActionReceipt } from "@t3tools/shared/xtworkPluginReceipt";
 +import {
 +  isXtworkLegacyImportedThreadId,
 +  readLegacyContinuationMinOrdinal,
++  readLegacyContinuationPolicySnapshot,
++  type LegacyContinuationPolicySnapshot,
 +} from "../xtwork/legacyContinuationFilter.ts";
  import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
  import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
  import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
-@@ -442,6 +446,7 @@ export interface ProjectionTimelinePageOptions {
+@@ -442,6 +448,7 @@ export interface ProjectionTimelinePageOptions {
    readonly attachmentId?: string;
    readonly view?: "messages" | "activity";
    readonly limit: number;
@@ -162,17 +556,20 @@ index be816dbd..1792180c 100644
  }
  export interface ProjectionTimelinePage {
    readonly items: ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
-@@ -696,6 +701,9 @@ export interface ProjectionStoreV2Shape {
+@@ -696,6 +703,12 @@ export interface ProjectionStoreV2Shape {
      threadId: ThreadId,
      runIds?: ReadonlyArray<RunId>,
    ) => Effect.Effect<ReadonlyArray<OrchestrationV2TurnItem>, ProjectionStoreV2Error>;
 +  readonly getLegacyContinuationMinOrdinal?: (
 +    threadId: ThreadId,
 +  ) => Effect.Effect<number | null, ProjectionStoreReadError>;
++  readonly getLegacyContinuationPolicySnapshot?: (
++    threadId: ThreadId,
++  ) => Effect.Effect<LegacyContinuationPolicySnapshot | null, ProjectionStoreReadError>;
    readonly getThreadProjection: (
      threadId: ThreadId,
    ) => Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error>;
-@@ -5380,6 +5388,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -5380,6 +5393,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
          effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
      );
  
@@ -186,10 +583,20 @@ index be816dbd..1792180c 100644
 +        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
 +    );
 +
++    const getLegacyContinuationPolicySnapshot = Effect.fn(
++      "ProjectionStore.getLegacyContinuationPolicySnapshot",
++    )(
++      function* (threadId: ThreadId) {
++        return yield* readLegacyContinuationPolicySnapshot(sql, threadId);
++      },
++      (effect, threadId) =>
++        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
++    );
++
      const getThreadProjection: ProjectionStoreV2Shape["getThreadProjection"] = (threadId) =>
        sql
          .withTransaction(readProjection(threadId, new Set()))
-@@ -7720,6 +7738,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -7720,6 +7753,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
          .withTransaction(
            Effect.gen(function* () {
              const local =
@@ -197,7 +604,7 @@ index be816dbd..1792180c 100644
                options.attachmentId === undefined &&
                Number.isSafeInteger(options.limit) &&
                options.limit >= 0 &&
-@@ -7731,21 +7750,55 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -7731,21 +7765,55 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                  : null;
              const whole = Effect.gen(function* () {
                const index = yield* readSnapshotTimelineIndex(threadId, false);
@@ -260,7 +667,7 @@ index be816dbd..1792180c 100644
                  .map((row, position) => ({ ...row, position }))
                  .filter((row) =>
                    options.itemId === undefined
-@@ -7772,7 +7825,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -7772,7 +7840,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                const pageStart = page[0]?.position ?? (options.afterPosition ?? -1) + 1;
                return {
                  page,
@@ -269,11 +676,12 @@ index be816dbd..1792180c 100644
                  hasMore:
                    options.beforePosition === undefined
                      ? matching.length > page.length
-@@ -9479,6 +9532,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+@@ -9479,6 +9547,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
        getThreadProjection: readOnReader(getThreadProjection),
        getTurnStartContext: readOnReader(getTurnStartContext),
        getTurnStartHistory: readOnReader(getTurnStartHistory),
 +      getLegacyContinuationMinOrdinal: readOnReader(getLegacyContinuationMinOrdinal),
++      getLegacyContinuationPolicySnapshot: readOnReader(getLegacyContinuationPolicySnapshot),
        getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
        getRunningTurnContext: readOnReader(getRunningTurnContext),
        getThreadProviderContext: readOnReader(getThreadProviderContext),
@@ -444,41 +852,135 @@ index 3ad48b26..9533c773 100644
      const messageHits = matches
        .filter((match) => subjectById.has(match.threadId))
 diff --git a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts b/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
-index b161fd50..39c6233d 100644
+index b161fd50..b5d8515b 100644
 --- a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
-@@ -28,6 +28,7 @@ import * as ProjectStore from "./ProjectStore.ts";
+@@ -26,8 +26,10 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+ import type { OrchestratorV2Error } from "./Orchestrator.ts";
+ import * as ProjectStore from "./ProjectStore.ts";
  import { forkInheritedRunOrdinals, ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
++import { contextBoundaryOrdinal } from "./contextBoundary.ts";
  import * as ThreadManagementService from "./ThreadManagementService.ts";
  import { isXtworkLeaderPinnedThread } from "../im/XtworkImService.ts";
 +import { isXtworkLegacyImportedThreadId } from "../xtwork/legacyContinuationFilter.ts";
  
  import { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
  export { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
-@@ -116,7 +117,12 @@ const make = Effect.gen(function* () {
+@@ -108,18 +110,34 @@ const make = Effect.gen(function* () {
+ 
+   const messagesThroughRun = Effect.fn("ThreadTitleRegenerationService.messagesThroughRun")(
+     function* (threadId: ThreadId, runId: RunId, forkCreatedAt: DateTime.Utc) {
+-      const source = yield* threads.getThreadRecords(threadId, ["messages", "runs"], {
++      const source = yield* threads.getThreadRecords(threadId, ["messages", "runs", "turnItems"], {
+         messageRoles: ["user", "assistant"],
++        turnItemTypes: ["user_message"],
+       });
+       const ordinals = forkInheritedRunOrdinals(source.runs, forkCreatedAt);
+       const forkOrdinal = ordinals.get(runId);
        if (forkOrdinal === undefined) return undefined;
++      const eligibleRuns = source.runs.filter((run) => {
++        const ord = ordinals.get(run.id);
++        return ord !== undefined && ord <= forkOrdinal;
++      });
++      const boundary = contextBoundaryOrdinal({
++        runs: eligibleRuns,
++        turnItems: source.turnItems,
++      });
        const messages = source.messages.filter((message) => {
          if (message.streaming) return false;
 -        if (message.runId === null) return source.thread.historyOrigin === "v1_import";
+-        return (ordinals.get(message.runId) ?? Infinity) <= forkOrdinal;
 +        if (message.runId === null) {
 +          return (
++            boundary === 0 &&
 +            source.thread.historyOrigin === "v1_import" &&
 +            !isXtworkLegacyImportedThreadId(source.thread.id)
 +          );
 +        }
-         return (ordinals.get(message.runId) ?? Infinity) <= forkOrdinal;
++        const ord = ordinals.get(message.runId);
++        return ord !== undefined && ord >= boundary && ord <= forkOrdinal;
        });
-       return { thread: source.thread, messages };
-@@ -190,9 +196,15 @@ const make = Effect.gen(function* () {
+-      return { thread: source.thread, messages };
++      return { thread: source.thread, messages, boundary };
+     },
+   );
+ 
+@@ -128,6 +146,7 @@ const make = Effect.gen(function* () {
+     thread: OrchestrationV2AppThread,
+   ) {
+     let title: string | undefined;
++    let hideSourceTitle = false;
+     const history: Array<ReadonlyArray<OrchestrationV2ConversationMessage>> = [];
+     const seen = new Set([thread.id]);
+     let current = thread;
+@@ -142,12 +161,23 @@ const make = Effect.gen(function* () {
+       if (source === undefined) break;
+       history.push(source.messages);
+       title ??= source.thread.title;
++      if (source.boundary > 0 || isXtworkLegacyImportedThreadId(source.thread.id)) {
++        hideSourceTitle = true;
++      }
++      if (source.boundary > 0) break;
+       current = source.thread;
+     }
+     const context = formatThreadTitleContext(history.reverse().flat());
+-    return title === undefined || context.message.length === 0
+-      ? undefined
+-      : { title, history: context.message };
++    return {
++      forkSource:
++        title === undefined || context.message.length === 0
++          ? undefined
++          : {
++              title: hideSourceTitle ? "New topic" : title,
++              history: context.message,
++            },
++      hideSourceTitle,
++    };
+   });
+ 
+   const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
+@@ -156,10 +186,10 @@ const make = Effect.gen(function* () {
+     const outcome: Outcome | { readonly status: "stale" } = yield* Effect.gen(function* () {
+       const projection = yield* threads.getThreadRecords(
+         input.threadId,
+-        ["messages"],
++        ["messages", "runs", "turnItems"],
+         input.kind.type === "initial"
+-          ? { messageIds: [input.kind.messageId] }
+-          : { messageRoles: ["user", "assistant"] },
++          ? { messageIds: [input.kind.messageId], turnItemTypes: ["user_message"] }
++          : { messageRoles: ["user", "assistant"], turnItemTypes: ["user_message"] },
+       );
+       if (projection.thread.titleRegeneration?.requestId !== input.requestId) {
+         return { status: "stale" as const };
+@@ -173,6 +203,11 @@ const make = Effect.gen(function* () {
+         return { status: "failed" as const, message: "This thread's project no longer exists." };
+       }
+ 
++      const ownBoundary = contextBoundaryOrdinal({
++        runs: projection.runs,
++        turnItems: projection.turnItems,
++      });
++
+       let context: {
+         readonly message: string;
+         readonly attachments: ReadonlyArray<ChatAttachment>;
+@@ -190,19 +225,34 @@ const make = Effect.gen(function* () {
                  attachments: message.attachments,
                };
        } else {
 -        context = formatThreadTitleContext(
 -          projection.messages.filter((message) => !message.streaming),
++        const allowedRunIds = new Set(
++          projection.runs.filter((run) => run.ordinal >= ownBoundary).map((run) => run.id),
++        );
 +        const eligibleMessages = projection.messages.filter(
 +          (message) =>
 +            !message.streaming &&
-+            (!isXtworkLegacyImportedThreadId(input.threadId) || message.runId !== null),
++            (message.runId === null
++              ? ownBoundary === 0 && !isXtworkLegacyImportedThreadId(input.threadId)
++              : allowedRunIds.has(message.runId)),
          );
 +        if (isXtworkLegacyImportedThreadId(input.threadId) && eligibleMessages.length === 0) {
 +          return { status: "unchanged" as const };
@@ -486,7 +988,49 @@ index b161fd50..39c6233d 100644
 +        context = formatThreadTitleContext(eligibleMessages);
        }
        // A deleted source should not cost the fork its title.
-       const inherited = yield* forkSource(projection.thread).pipe(
+-      const inherited = yield* forkSource(projection.thread).pipe(
+-        Effect.catchTags({
+-          OrchestratorProjectionError: (error) =>
+-            isProjectionStoreThreadNotFoundError(error.cause)
+-              ? Effect.undefined
+-              : Effect.fail(error),
+-        }),
+-      );
++      const inheritedResult =
++        ownBoundary > 0
++          ? { forkSource: undefined, hideSourceTitle: true }
++          : yield* forkSource(projection.thread).pipe(
++              Effect.catchTags({
++                OrchestratorProjectionError: (error) =>
++                  isProjectionStoreThreadNotFoundError(error.cause)
++                    ? Effect.succeed({ forkSource: undefined, hideSourceTitle: false })
++                    : Effect.fail(error),
++              }),
++            );
++      const inherited = inheritedResult.forkSource;
+       if (
+         context.message.length === 0 &&
+         context.attachments.length === 0 &&
+@@ -222,12 +272,18 @@ const make = Effect.gen(function* () {
+       const worktreeExists =
+         worktreePath !== null &&
+         (yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => false)));
++      const hidePreviousTitle =
++        ownBoundary > 0 ||
++        isXtworkLegacyImportedThreadId(input.threadId) ||
++        inheritedResult.hideSourceTitle;
+       const result = yield* textGeneration.generateThreadTitle({
+         cwd: worktreeExists ? worktreePath : project.value.workspaceRoot,
+         message: context.message,
+         projectTitle: project.value.title,
+         attachments: context.attachments,
+-        ...(input.kind.type === "regenerate" ? { previousTitle: projection.thread.title } : {}),
++        ...(input.kind.type === "regenerate" && !hidePreviousTitle
++          ? { previousTitle: projection.thread.title }
++          : {}),
+         ...(inherited === undefined ? {} : { forkSource: inherited }),
+         instructions: settings.threadTitleInstructions,
+         modelSelection: settings.textGenerationModelSelection,
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
 index 9c36a7fc..ffdd737a 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.ts
@@ -640,7 +1184,7 @@ index e86a23b2..8508da6c 100644
      ? []
      : [{ kind: "viewed-images", id: `${groupId}:viewed-images`, createdAt, paths }];
 diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
-index 7f9e4479..8283dc50 100644
+index 29cccc75..aee7aaf4 100644
 --- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
 +++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
 @@ -4,7 +4,21 @@ import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thr
@@ -856,7 +1400,7 @@ index 7f9e4479..8283dc50 100644
            <AssistantChangedFilesSection
              turnSummary={row.assistantTurnDiffSummary}
 diff --git a/apps/web/src/components/chat/TimelineUserMessageRow.tsx b/apps/web/src/components/chat/TimelineUserMessageRow.tsx
-index 6fc9ccc7..46ee9f76 100644
+index 7d1a576f..6d639f73 100644
 --- a/apps/web/src/components/chat/TimelineUserMessageRow.tsx
 +++ b/apps/web/src/components/chat/TimelineUserMessageRow.tsx
 @@ -87,7 +87,12 @@ import { useMediaQuery } from "~/hooks/useMediaQuery";
@@ -934,7 +1478,7 @@ index 6fc9ccc7..46ee9f76 100644
        renderContextReference={props.renderContextReference}
        headingLevelOffset={MESSAGE_HEADING_LEVEL}
 diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
-index f82c6aa5..00de14b1 100644
+index 74d2f2c9..28725947 100644
 --- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
 +++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
 @@ -61,6 +61,7 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
@@ -1092,7 +1636,7 @@ index 05b503cf..186aee60 100644
 +  return typeof input.id === "string" && input.id.startsWith(LEGACY_IMPORT_ITEM_ID_PREFIX);
 +}
 diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
-index db6c2f70..474d4133 100644
+index db6c2f70..4d07749f 100644
 --- a/apps/web/src/components/settings/SettingsPanels.tsx
 +++ b/apps/web/src/components/settings/SettingsPanels.tsx
 @@ -126,6 +126,7 @@ import { AdvancedSettings } from "./AdvancedSettings";
@@ -1107,7 +1651,7 @@ index db6c2f70..474d4133 100644
        <SettingsSection id="no-project-workspace" title={gt("No project workspace")}>
          <XtworkScratchDirectoryRow />
        </SettingsSection>
-+      <XtworkLegacyImportSection sectionId="legacy-import" />
++      <XtworkLegacyImportSection sectionId="legacy-import" showCalendarAndVaultActions={false} />
        <SettingsSection id="notifications" title={gt("Notifications")}>
          <NotificationSettings />
          <SettingsRow
