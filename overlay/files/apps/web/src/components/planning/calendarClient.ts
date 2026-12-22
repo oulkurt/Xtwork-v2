@@ -150,6 +150,8 @@ export interface ElectronDataSourceInfo {
   readonly sourceDir: string;
   readonly label: string;
   readonly planningDbPath?: string;
+  readonly planningDbError?: string;
+  readonly planningDbErrorCode?: string;
   readonly calendarEventCount: number;
   readonly calendarGroupCount: number;
   readonly tagCount: number;
@@ -159,6 +161,8 @@ export interface ElectronDataSourceInfo {
   readonly vaultDisplayName?: string;
   readonly vaultInboxPath?: string;
   readonly vaultAllowAgentWrites?: boolean;
+  readonly vaultRootOutsideSourceDir?: boolean;
+  readonly vaultRequiresManualSelection?: boolean;
 }
 
 export interface ElectronCalendarImportResult {

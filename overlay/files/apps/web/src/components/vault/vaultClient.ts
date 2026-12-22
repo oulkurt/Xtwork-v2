@@ -81,6 +81,7 @@ export interface VaultImportImageResult {
 export interface ElectronVaultImportResult {
   readonly sourceDir: string;
   readonly summary: VaultSummary;
+  readonly alreadyConfigured?: boolean;
 }
 
 export function dispatchVaultChanged(): void {
@@ -416,9 +417,13 @@ export async function setVaultFocus(sessionId: string, focus: VaultFocus | null)
 
 export async function importElectronVaultData(
   sourceDir: string,
+  expectedRootPath: string,
 ): Promise<ElectronVaultImportResult> {
   return await requestVaultJson<ElectronVaultImportResult>(
     "/api/xtwork/vault/import-electron",
-    { method: "POST", body: { sourceDir } },
+    {
+      method: "POST",
+      body: { sourceDir, expectedRootPath },
+    },
   );
 }

@@ -46,7 +46,7 @@
 
 其它安全约束：
 
-- 所有导入接口（`POST /api/xtwork/legacy-import/{sources,preview,execute}`）仅限已认证的本机桌面客户端访问，且写入入口要求 `orchestration.operate` 权限；`/sources` 支持 `includeCalendarAndVault` 参数，通用设置传入 `false` 以跳过 `inspectElectronSourceDir`（不打开 `planning.db` 也不读笔记库配置，避免仅有日程/笔记时产生空行或生成 `-wal`/`-shm`），插件页传入 `true` 保持按需展示。
+- 所有导入接口（`POST /api/xtwork/legacy-import/{sources,preview,execute}`）仅限已认证的本机桌面客户端访问，且写入入口要求 `orchestration.operate` 权限；`/sources` 支持 `includeCalendarAndVault` 参数，通用设置传入 `false` 以跳过 `inspectElectronSourceDir`（不打开 `planning.db` 也不读笔记库配置，避免仅有日程/笔记时产生空行），插件页传入 `true` 保持按需展示；检测与导入旧版 `planning.db` 均遵循零副作用只读（无非空 WAL 时直读 `immutable=1` 不产生 `-shm`/`-wal`，有非空 WAL 时于私有临时目录隔离恢复并清理、保留已提交日程、源变动时提示关闭旧版重试，损坏或不可读数据库显式报错而不伪装为 0 条），旧版笔记库统一以“连接已有文件夹（不复制）+ 首次只读 + 弹窗核对完整路径”执行，不沿用备份写权限，对手动备份指向外部目录的 `vault.json` 路径不自动信任。
 - 预览阶段完全只读，不创建目标工作区也不建账本表；预览指纹同时绑定来源快照、筛选范围与目标会话的计划动作；执行前若源内容或目标对话状态发生变化（例如另一窗口已有续聊）则立即拒绝写入并引导刷新预览（单项重试仅校验待重试会话的目标状态，不会因前次已成功会话的状态变化而失效）；原地追加与首次续聊交接在 SQLite 写事务内通过账本版本核对（`content_hash`、`min_continuation_ordinal`、`status` 与运行数）严格互斥，若续聊准备期间另一窗口提交了收紧边界的原地追加，事件落盘将回滚命令回执并由编排器按最新边界重试（重试耗尽则 fail-closed 并向界面返回可读中文提示「旧版对话正在更新，这条消息还没发出。请稍后重试。」），避免 check-then-act 泄漏旧历史。
 - 所有新导入线程统一归入新版「无项目工作区（No project）」，且默认运行模式固定为最低权限 `approval-required`，绝不沿用旧权限或提升为全权限，也不改动已存在线程的权限或全局设置；前端展示层仅依据可靠的 `isScratch` 工作区元数据与默认占位标题在中文界面显示「无项目工作区」（侧栏、窗口标题、已归档分组与设置项一致，同时修复已归档时间行中文渲染），保持英文界面「No project」及用户手动命名为 `No project` 的真实项目不受影响（若远端/离线环境的 `serverConfig` 尚未加载导致无法确认 `isScratch`，则按安全原则回退显示原项目标题）。
 - 未配置模型渠道时仍可完整导入与查阅历史记录，不会自动向任何渠道发起网络请求；历史工具调用与思考仅作只读展示，不会重新执行。导入历史行仅自动加载已安全复制到新版附件目录的原生附件，不会在回看 Markdown/HTML 时自动通过 `media-file` 读取旧路径或本机外部图片/音视频，也不会自动加载外链图片、`<picture>` 主题源或站点图标（原文 Markdown 仍可查看与复制，且不影响新增消息的正规媒体预览）。

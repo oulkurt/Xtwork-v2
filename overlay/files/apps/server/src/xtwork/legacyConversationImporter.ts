@@ -49,7 +49,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { PI_INHERIT_MODEL, PI_INSTANCE_ID } from "./bundledPiSettings.ts";
-import { inspectElectronSourceDir } from "./electronImporter.ts";
+import { inspectElectronSourceDir, type PlanningDbReadErrorCode } from "./electronImporter.ts";
 import {
   LEGACY_CONTINUATION_NONE,
   LEGACY_IMPORT_LEDGER_SCHEMA_SQL,
@@ -134,6 +134,8 @@ export interface UnifiedLegacySourceSummary {
   readonly agentSessionCount: number;
   readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
   readonly planningDbPath?: string | undefined;
+  readonly planningDbError?: string | undefined;
+  readonly planningDbErrorCode?: PlanningDbReadErrorCode | undefined;
   readonly calendarEventCount: number;
   readonly calendarGroupCount: number;
   readonly tagCount: number;
@@ -143,6 +145,8 @@ export interface UnifiedLegacySourceSummary {
   readonly vaultDisplayName?: string | undefined;
   readonly vaultInboxPath?: string | undefined;
   readonly vaultAllowAgentWrites?: boolean | undefined;
+  readonly vaultRootOutsideSourceDir?: boolean | undefined;
+  readonly vaultRequiresManualSelection?: boolean | undefined;
 }
 
 export type LegacySessionPreviewAction =
@@ -1517,7 +1521,9 @@ const make = Effect.gen(function* () {
         candidate.sourceKind,
       );
       const electronInfo = includeCalendarAndVault
-        ? inspectElectronSourceDir(validated.realDir, candidate.label)
+        ? inspectElectronSourceDir(validated.realDir, candidate.label, {
+            homeDir: options?.homeDir,
+          })
         : null;
       if (!convInfo && !electronInfo) continue;
 
@@ -1531,6 +1537,8 @@ const make = Effect.gen(function* () {
         agentSessionCount: convInfo?.agentSessionCount ?? 0,
         indexDiagnostics: convInfo?.indexDiagnostics ?? [],
         planningDbPath: electronInfo?.planningDbPath,
+        planningDbError: electronInfo?.planningDbError,
+        planningDbErrorCode: electronInfo?.planningDbErrorCode,
         calendarEventCount: electronInfo?.calendarEventCount ?? 0,
         calendarGroupCount: electronInfo?.calendarGroupCount ?? 0,
         tagCount: electronInfo?.tagCount ?? 0,
@@ -1540,6 +1548,8 @@ const make = Effect.gen(function* () {
         vaultDisplayName: electronInfo?.vaultDisplayName,
         vaultInboxPath: electronInfo?.vaultInboxPath,
         vaultAllowAgentWrites: electronInfo?.vaultAllowAgentWrites,
+        vaultRootOutsideSourceDir: electronInfo?.vaultRootOutsideSourceDir,
+        vaultRequiresManualSelection: electronInfo?.vaultRequiresManualSelection,
       });
     }
 

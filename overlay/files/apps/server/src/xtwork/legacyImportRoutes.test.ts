@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -408,7 +408,9 @@ describe("legacy import HTTP routes security and validation", () => {
       assert.equal(pluginFullJson.sources.length, 1);
       assert.isDefined(pluginFullJson.sources[0]!.planningDbPath);
       assert.equal(pluginFullJson.sources[0]!.calendarEventCount, 1);
-      assert.equal(pluginFullJson.sources[0]!.vaultRootPath, vaultRoot);
+      assert.equal(pluginFullJson.sources[0]!.vaultRootPath, realpathSync(vaultRoot));
+      assert.isFalse(existsSync(`${calOnlyDbPath}-shm`));
+      assert.isFalse(existsSync(`${calOnlyDbPath}-wal`));
     } finally {
       await handler.dispose();
       rmSync(tempRoot, { recursive: true, force: true });

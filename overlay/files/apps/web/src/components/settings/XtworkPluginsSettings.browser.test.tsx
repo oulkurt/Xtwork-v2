@@ -388,7 +388,7 @@ it("toggles obsidian allowAgentWrites and triggers manual Electron calendar and 
   devState.enabled = false;
   let allowAgentWrites = false;
   const importedCalendarDirs: string[] = [];
-  const importedVaultDirs: string[] = [];
+  const importedVaultRequests: Array<{ readonly sourceDir: string; readonly expectedRootPath?: string }> = [];
   vi.stubGlobal("desktopBridge", {
     xtwork: true,
     pickFolder: vi.fn(async () => "/Users/test/.xiaotong-work"),
@@ -467,10 +467,14 @@ it("toggles obsidian allowAgentWrites and triggers manual Electron calendar and 
         });
       }
       if (url === "/api/xtwork/vault/import-electron") {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { sourceDir: string };
-        importedVaultDirs.push(body.sourceDir);
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          sourceDir: string;
+          expectedRootPath?: string;
+        };
+        importedVaultRequests.push(body);
         return Response.json({
           sourceDir: body.sourceDir,
+          alreadyConfigured: false,
           summary: {
             vaultId: "vault-2",
             displayName: "ObsidianVault",
@@ -502,9 +506,22 @@ it("toggles obsidian allowAgentWrites and triggers manual Electron calendar and 
   });
   await expect.element(screen.getByText(/5 条日程/)).toBeVisible();
 
-  await screen.getByRole("button", { name: /导入笔记库/ }).click();
+  await screen.getByRole("button", { name: /连接笔记库/ }).click();
+  await expect.element(screen.getByText("连接已有笔记库文件夹")).toBeVisible();
+  await expect.element(screen.getByTestId("vault-confirm-root-path")).toHaveTextContent(
+    "/Users/test/ObsidianVault",
+  );
+  await expect.element(screen.getByText(/使用原文件夹，不复制笔记/)).toBeVisible();
+  expect(importedVaultRequests).toEqual([]);
+
+  await screen.getByRole("button", { name: "连接", exact: true }).click();
   await vi.waitFor(() => {
-    expect(importedVaultDirs).toEqual(["/Users/test/.xiaotong-work"]);
+    expect(importedVaultRequests).toEqual([
+      {
+        sourceDir: "/Users/test/.xiaotong-work",
+        expectedRootPath: "/Users/test/ObsidianVault",
+      },
+    ]);
   });
-  await expect.element(screen.getByText(/已连接旧版笔记库/)).toBeVisible();
+  await expect.element(screen.getByText(/已只读连接「ObsidianVault」/)).toBeVisible();
 });
