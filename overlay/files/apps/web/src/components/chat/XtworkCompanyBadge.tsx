@@ -16,6 +16,7 @@ import {
   startCompanyLogin,
   syncCompanyModels,
 } from "../xtwork/modelChannelsApi";
+import { emitModelChannelsChanged } from "../xtwork/modelChannelsStore";
 import { ComposerControl } from "./ComposerControl";
 import { companyChannel, firstCompanyModel } from "./companyBadge";
 import { attachBadgeMotion } from "./companyBadgeMotion";
@@ -169,6 +170,7 @@ export function XtworkCompanyBadge(props: {
   };
 
   const complete = useStableCallback((next: ModelChannelsStateView, startedEmpty: boolean) => {
+    emitModelChannelsChanged();
     const slug = firstCompanyModel(next, startedEmpty, props.canSelect);
     if (slug) props.onSelect(slug);
     revealDesktopWindow();
@@ -239,6 +241,7 @@ export function XtworkCompanyBadge(props: {
         const auth = next.companyAuth;
         setError((current) => current?.revision === auth.revision ? current : undefined);
         if (auth.phase !== "waiting" && auth.phase !== "connecting") {
+          if (verifying) emitModelChannelsChanged();
           if (verifying && (signedIn || ownedLogin.current !== undefined) && !auth.error && companyChannel(next)) {
             complete(next, startedEmpty);
           }

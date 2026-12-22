@@ -1,4 +1,8 @@
-import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -205,6 +209,22 @@ const executeImportHandler = Effect.fn("XtworkLegacyImportRoutes.executeImport")
     );
 });
 
+const threadPolicyHandler = Effect.fn("XtworkLegacyImportRoutes.threadPolicy")(function* (
+  authService: EnvironmentAuthService,
+  importer: LegacyConversationImporterShape,
+) {
+  const auth = yield* authorize(authService, false);
+  if (!auth.ok) return auth.response;
+  const body = yield* readJsonObject(auth.request, 32);
+  if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体。", 400);
+  const threadId = optionalString(body.value, "threadId");
+  if (!threadId) return errorResponse("缺少 threadId 参数。", 400);
+  return yield* importer.readThreadContinuationPolicy(ThreadId.make(threadId)).pipe(
+    Effect.map((policy) => jsonResponse(policy)),
+    Effect.catch((error) => Effect.succeed(mapImportError(error))),
+  );
+});
+
 export const layer = importerLayer;
 
 export const route = Layer.unwrap(
@@ -226,6 +246,11 @@ export const route = Layer.unwrap(
         "POST",
         "/api/xtwork/legacy-import/execute",
         executeImportHandler(authService, importer),
+      ),
+      HttpRouter.add(
+        "POST",
+        "/api/xtwork/legacy-import/thread-policy",
+        threadPolicyHandler(authService, importer),
       ),
     );
   }),

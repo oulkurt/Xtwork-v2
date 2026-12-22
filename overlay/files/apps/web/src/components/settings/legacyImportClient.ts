@@ -263,6 +263,35 @@ export async function previewLegacyConversationSource(
   );
 }
 
+export type LegacyThreadContinuationScope =
+  | "full"
+  | "partial"
+  | "none_boundary_unclear"
+  | "unavailable";
+
+export interface LegacyThreadContinuationPolicyView {
+  readonly threadId: string;
+  readonly isLegacyThread: boolean;
+  readonly scope: LegacyThreadContinuationScope;
+}
+
+const LEGACY_THREAD_ID_PATTERN = /^legacy-(?:chat|agent)-/;
+
+export function isXtworkLegacyThreadId(threadId: string | null | undefined): boolean {
+  return typeof threadId === "string" && LEGACY_THREAD_ID_PATTERN.test(threadId);
+}
+
+export async function fetchLegacyThreadContinuationPolicy(
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<LegacyThreadContinuationPolicyView> {
+  return requestLegacyImportJson<LegacyThreadContinuationPolicyView>(
+    "/api/xtwork/legacy-import/thread-policy",
+    { threadId },
+    signal,
+  );
+}
+
 export async function executeLegacyConversationImport(
   input: {
     readonly sourceDir: string;

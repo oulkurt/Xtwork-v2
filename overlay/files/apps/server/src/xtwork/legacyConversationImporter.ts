@@ -51,9 +51,11 @@ import * as ServerSettings from "../serverSettings.ts";
 import { PI_INHERIT_MODEL, PI_INSTANCE_ID } from "./bundledPiSettings.ts";
 import { inspectElectronSourceDir } from "./electronImporter.ts";
 import {
+  isXtworkLegacyImportedThreadId,
   LEGACY_CONTINUATION_NONE,
   LEGACY_IMPORT_LEDGER_SCHEMA_SQL,
   LEGACY_IMPORT_LEDGER_TABLE,
+  readLegacyContinuationPolicySnapshot,
 } from "./legacyContinuationFilter.ts";
 import {
   inspectLegacyConversationSource,
@@ -1075,6 +1077,18 @@ function buildChunks<A>(items: ReadonlyArray<A>, size: number): Array<ReadonlyAr
   return result;
 }
 
+export type LegacyThreadContinuationScope =
+  | "full"
+  | "partial"
+  | "none_boundary_unclear"
+  | "unavailable";
+
+export interface LegacyThreadContinuationPolicyView {
+  readonly threadId: string;
+  readonly isLegacyThread: boolean;
+  readonly scope: LegacyThreadContinuationScope;
+}
+
 export interface LegacyConversationImporterShape {
   readonly detectSources: (options?: {
     readonly includeDefaultPaths?: boolean | undefined;
@@ -1098,6 +1112,9 @@ export interface LegacyConversationImporterShape {
     readonly expectedPreviewFingerprint: string;
     readonly retrySessionKeys?: ReadonlyArray<string> | undefined;
   }) => Effect.Effect<LegacyConversationImportResult, LegacyImportError>;
+  readonly readThreadContinuationPolicy: (
+    threadId: ThreadId,
+  ) => Effect.Effect<LegacyThreadContinuationPolicyView, LegacyImportExecutionError>;
 }
 
 export class XtworkLegacyConversationImporter extends Context.Service<
@@ -2419,10 +2436,51 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const readThreadContinuationPolicy = Effect.fn(
+    "XtworkLegacyConversationImporter.readThreadContinuationPolicy",
+  )(function* (
+    threadId: ThreadId,
+  ): Effect.fn.Return<LegacyThreadContinuationPolicyView, LegacyImportExecutionError> {
+    if (!isXtworkLegacyImportedThreadId(threadId)) {
+      return {
+        threadId,
+        isLegacyThread: false,
+        scope: "full",
+      };
+    }
+    const exists = yield* ledgerTableExists;
+    if (!exists) {
+      return {
+        threadId,
+        isLegacyThread: true,
+        scope: "unavailable",
+      };
+    }
+    const snapshot = yield* readLegacyContinuationPolicySnapshot(sql, threadId).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (snapshot === null) {
+      return {
+        threadId,
+        isLegacyThread: true,
+        scope: "unavailable",
+      };
+    }
+    const minOrdinal = snapshot.minContinuationOrdinal;
+    const scope: LegacyThreadContinuationScope =
+      minOrdinal === null ? "full" : minOrdinal < 0 ? "none_boundary_unclear" : "partial";
+    return {
+      threadId,
+      isLegacyThread: true,
+      scope,
+    };
+  });
+
   return XtworkLegacyConversationImporter.of({
     detectSources,
     previewSource,
     executeImport,
+    readThreadContinuationPolicy,
   });
 });
 

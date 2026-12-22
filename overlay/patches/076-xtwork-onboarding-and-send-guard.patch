@@ -1,0 +1,550 @@
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 6005f834..bfad0a03 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -3,6 +3,7 @@ import { useOpenInPreferredEditor } from "../editorPreferences";
+ import { useDesktopDeveloperFeatures } from "../hooks/useDeveloperFeatures";
+ import { isXtworkDesktop, resolveVisibleProviderStatuses } from "../desktopFeatureVisibility";
+ import { isXtworkZeroChannelStatus } from "./chat/XtworkZeroChannelBanner";
++import { isXtworkLegacyThreadId } from "./settings/legacyImportClient";
+ import { XtworkSkillSuggestionCard } from "./chat/XtworkSkillSuggestionCard";
+ import { m } from "../i18n/messages";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+@@ -512,6 +513,12 @@ export default function ChatView(props: ChatViewProps) {
+     label: "load earlier thread history",
+     reportFailure: false,
+   });
++  const refreshProviderStatuses = useAtomCommand(serverEnvironment.refreshProviders, {
++    reportFailure: false,
++  });
++  const onRefreshProviderStatusStable = useStableCallback(() => {
++    void refreshProviderStatuses({ environmentId, input: { refreshModels: true } });
++  });
+   const { environments } = useEnvironments();
+   const providersByEnvironment = useEnvironmentProviders();
+   const primaryEnvironment = usePrimaryEnvironment();
+@@ -1805,7 +1812,14 @@ export default function ChatView(props: ChatViewProps) {
+     activeProviderStatus,
+   );
+   const providerStatusDismissed = useProviderStatusBannerDismissed(providerStatusDismissalKey);
++  const isPrimaryDesktopView = isPrimaryDesktopEnvironment(
++    environmentId,
++    primaryEnvironment?.environmentId ?? null,
++  );
++  const suppressZeroChannelTopBanner =
++    isPrimaryDesktopView && !isProviderSubagent && isXtworkZeroChannelStatus(activeProviderStatus);
+   const visibleProviderStatus =
++    !suppressZeroChannelTopBanner &&
+     (developerFeatures || isXtworkZeroChannelStatus(activeProviderStatus)) &&
+     shouldShowProviderStatusBanner(activeProviderStatus, providerStatusDismissed)
+       ? activeProviderStatus
+@@ -1967,6 +1981,11 @@ export default function ChatView(props: ChatViewProps) {
+     if (!isServerThread || activeThreadId === null) {
+       throw new Error(gt("Messages from apps need a started thread."));
+     }
++    if (!composerRef.current?.getSendContext().providerAvailable) {
++      throw new Error(
++        gt("Selected model is not ready. Configure or choose an available model before sending."),
++      );
++    }
+     const result = await startThreadTurn({
+       environmentId,
+       input: {
+@@ -2651,6 +2670,13 @@ export default function ChatView(props: ChatViewProps) {
+   const toggleKeepFullHistory = () => setKeepFullHistory(routeThreadKey, !keepFullHistory);
+   const toggleKeepFullHistoryStable = useStableCallback(toggleKeepFullHistory);
+   const armFreshSessionStable = useStableCallback(() => armFreshSession(routeThreadKey));
++  const disarmFreshSessionStable = useStableCallback(() => disarmFreshSession(routeThreadKey));
++  const isLegacyFirstContinuation =
++    isServerThread &&
++    !threadDetailLoading &&
++    activeThreadId !== null &&
++    isXtworkLegacyThreadId(activeThreadId) &&
++    (serverProjection?.runs.length ?? 0) === 0;
+   const handleRestoreThreadBranch = () => {
+     if (!developerFeatures || !canWriteSourceControl) return;
+     if (gitStatusQuery.data?.hasWorkingTreeChanges) {
+@@ -3957,6 +3983,14 @@ export default function ChatView(props: ChatViewProps) {
+                                 onFreshSession={
+                                   freshSessionCommandAvailable ? armFreshSessionStable : undefined
+                                 }
++                                freshSessionAvailable={freshSessionCommandAvailable}
++                                onDisarmFreshSession={
++                                  freshSessionCommandAvailable
++                                    ? disarmFreshSessionStable
++                                    : undefined
++                                }
++                                isLegacyFirstContinuation={isLegacyFirstContinuation}
++                                onRefreshProviderStatus={onRefreshProviderStatusStable}
+                                 onUsageLimitsCommand={
+                                   usageLimitsOffered &&
+                                   usageLimitsKey !== null &&
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index f307cee8..83399854 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -1,9 +1,17 @@
+ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
+ import { showAssistantModelPicker, BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
+-import { isPrimaryDesktopEnvironment } from "../leader/leaderDirectoryStore";
++import { isPrimaryDesktopEnvironment, useLeaderDirectory } from "../leader/leaderDirectoryStore";
+ import { useNavigatorLang } from "../leader/leaderTypes";
++import { useModelChannelsState } from "../xtwork/modelChannelsStore";
+ import { CompanyBadgeControl, XtworkCompanyBadge } from "./XtworkCompanyBadge";
+ import { isCompanyInvitation, hasAssignedModel, useCompanySelection } from "./companyBadge";
++import { evaluateModelReadiness, isLocalOnlyComposerCommand } from "./xtworkModelReadiness";
++import { XtworkComposerReadinessBar } from "./XtworkComposerReadinessBar";
++import {
++  getLegacyBoundaryBlockReason,
++  useLegacyThreadContinuationPolicy,
++  XtworkLegacyContinuationBar,
++} from "./XtworkLegacyContinuationBar";
+ import { copySnapshot } from "./copySnapshot";
+ import { VoiceInputSetup } from "./VoiceInputSetup";
+ import { useComposerTypingGuard } from "./useComposerTypingGuard";
+@@ -415,6 +423,10 @@ export interface ChatComposerProps {
+   sideChatDisabledReason?: string | null;
+   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
+   onFreshSession?: (() => void) | undefined;
++  freshSessionAvailable?: boolean;
++  onDisarmFreshSession?: (() => void) | undefined;
++  isLegacyFirstContinuation?: boolean;
++  onRefreshProviderStatus?: (() => void) | undefined;
+   environmentUnavailable: {
+     readonly label: string;
+     readonly connection: EnvironmentConnectionPresentation;
+@@ -966,8 +978,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+ 
+   const backgroundThread = use(BackgroundThreadContext);
+   const hiddenThread = use(HiddenThreadContext);
++  const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
+   const badgeAvailable =
+-    isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId) &&
++    isPrimaryDesktop &&
+     !backgroundThread &&
+     !hiddenThread &&
+     canOperateThread &&
+@@ -978,15 +991,76 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     !incomingPendingProgress;
+   const badgeLang = useNavigatorLang();
+   const company = useCompanySelection(
+-    badgeAvailable && multipleModelSelections === null ? selectedProviderEntry : undefined,
++    isPrimaryDesktop && multipleModelSelections === null ? selectedProviderEntry : undefined,
+     selectedModel,
+   );
++  const modelChannelsStore = useModelChannelsState(
++    isPrimaryDesktop &&
++      (selectedProviderEntry === undefined ||
++        selectedProviderEntry.instanceId === BUILT_IN_ASSISTANT_ID),
++    selectedProviderEntry?.snapshot.checkedAt,
++  );
++  const { leaderByPinnedThreadId } = useLeaderDirectory();
++  const isLeaderThread = Boolean(activeThreadId && leaderByPinnedThreadId.has(activeThreadId));
++  const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
++  const legacyFirstContinuationActive = Boolean(
++    props.isLegacyFirstContinuation && activeThreadId && !activePendingProgress,
++  );
++  const legacyPolicy = useLegacyThreadContinuationPolicy(
++    activeThreadId,
++    legacyFirstContinuationActive && isPrimaryDesktop,
++  );
++  const legacyBoundaryBlockReason = getLegacyBoundaryBlockReason({
++    enabled: legacyFirstContinuationActive,
++    isPrimaryDesktop,
++    freshSessionArmed,
++    policy: legacyPolicy,
++    lang: badgeLang,
++  });
++  const modelReadiness = evaluateModelReadiness({
++    selectedProviderEntry,
++    selectedModel,
++    providerCatalogKnown,
++    channelsState: modelChannelsStore.state,
++    channelsLoaded: modelChannelsStore.loaded,
++    lastSyncError: modelChannelsStore.lastSyncError,
++    companyBlocked: company.blocked,
++    isPrimaryDesktop,
++    lang: badgeLang,
++  });
++  const hasNonPromptDraftContent =
++    composerImages.length > 0 ||
++    composerFiles.length > 0 ||
++    composerTerminalContexts.length > 0 ||
++    composerPreviewAnnotations.length > 0 ||
++    composerReviewComments.length > 0 ||
++    composerThreadContexts.length > 0 ||
++    composerEnvironmentContexts.length > 0 ||
++    (composerDraft?.replyTo ?? null) !== null;
++  const localOnlyCommand = isLocalOnlyComposerCommand({
++    prompt,
++    hasNonPromptContent: hasNonPromptDraftContent,
++    isEditingQueuedMessage,
++    freshSessionAvailable: props.freshSessionAvailable === true,
++    isLeaderThread,
++  });
+   const [badge, setBadge] = useState<{ target: string; empty: boolean } | null>(null);
++  const [modelBlockedAttemptNotice, setModelBlockedAttemptNotice] = useState<{
++    readonly targetKey: string;
++    readonly message: string;
++  } | null>(null);
+   const badgeEnterHeld = useRef(false);
+   if (badge && (!badgeAvailable || badge.target !== composerDraftTargetKey)) setBadge(null);
+-  const providerSendBlockReason = company.blocked
+-    ? badgeLang === "en" ? "Choose an available model before sending." : "请先选择可用模型，再发送。"
+-    : getAntigravitySendBlockReason(selectedProviderEntry?.snapshot, selectedModel, m);
++  const rawProviderBlockReason = !modelReadiness.ready
++    ? modelReadiness.shortReason
++    : legacyBoundaryBlockReason;
++  const activeBlockedAttemptNotice =
++    modelBlockedAttemptNotice &&
++    modelBlockedAttemptNotice.targetKey === composerDraftTargetKey &&
++    rawProviderBlockReason !== null
++      ? modelBlockedAttemptNotice.message
++      : null;
++  const providerSendBlockReason = localOnlyCommand ? null : rawProviderBlockReason;
+   const sendDisabledReason =
+     externalSendDisabledReason ??
+     (multipleModelSelections?.length === 0 ? gt("Select at least one model.") : null) ??
+@@ -1954,7 +2028,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const submissionTarget = activePendingProgress ? "pending-user-input" : "provider-turn";
+   const submissionBlocked = isComposerSubmissionBlocked({
+     submissionTarget,
+-    noProviderAvailable,
++    noProviderAvailable: localOnlyCommand ? false : noProviderAvailable,
+     sendDisabledReason,
+     attachmentBlockReason,
+     environmentUnavailable: environmentUnavailable !== null,
+@@ -1970,7 +2044,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     (activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
+     (speechInput.preparing ? gt("Preparing voice input") : null);
+   const primaryActionEnvironmentUnavailable =
+-    !isFeedbackSlashDraft &&
++    !localOnlyCommand &&
+     (environmentUnavailable !== null ||
+       (!activePendingProgress && (noProviderAvailable || projectSelectionRequired)));
+   const dictationShortcutLabel = useDictationShortcut({
+@@ -2304,6 +2378,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     }
+     if (submissionBlocked || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+       event?.preventDefault();
++      if (
++        !activePendingProgress &&
++        !localOnlyCommand &&
++        multipleModelSelections === null &&
++        rawProviderBlockReason &&
++        (composerSendState.hasSendableContent || promptRef.current.trim().length > 0)
++      ) {
++        const suffix =
++          badgeLang === "en"
++            ? " Draft and attachments are preserved and were not sent."
++            : " 当前草稿与附件已保留，未发送。";
++        setModelBlockedAttemptNotice({
++          targetKey: composerDraftTargetKey,
++          message: `${rawProviderBlockReason}${suffix}`,
++        });
++      }
+       return false;
+     }
+     // Sending now would leave a still-compressing image out of the turn, so wait for it.
+@@ -2474,8 +2564,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     activeThread,
+     activeThreadRuns,
+   );
+-  // After /clear the next message starts a fresh session that cannot see what the suggestion refers to.
+-  const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
+   // Offered only where the default placeholder would show, so it never hides a pending question.
+   const offeredPromptSuggestion =
+     phase !== "running" &&
+@@ -3454,7 +3542,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+             : null,
+         providerAvailable:
+           multipleModelSelections !== null ||
+-          (!noProviderAvailable && providerSendBlockReason === null),
++          (!noProviderAvailable && modelReadiness.ready && legacyBoundaryBlockReason === null),
+         selectedProvider,
+         selectedModel,
+         selectedProviderModels,
+@@ -3516,7 +3604,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       setMultipleModelSelections,
+       routeKind,
+       noProviderAvailable,
+-      providerSendBlockReason,
++      modelReadiness.ready,
++      legacyBoundaryBlockReason,
+       selectedPromptEffort,
+       selectedProvider,
+       selectedProviderModels,
+@@ -3698,6 +3787,47 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       ) : null}
+       <LeaderReplyQuoteBar environmentId={environmentId} activeThreadId={activeThreadId} />
+       <LeaderComposerBanner prompt={prompt} activeThreadId={activeThreadId} environmentId={environmentId} />
++      {legacyFirstContinuationActive && activeThreadId && legacyPolicy ? (
++        <XtworkLegacyContinuationBar
++          key={activeThreadId}
++          policy={legacyPolicy}
++          readiness={modelReadiness}
++          freshSessionAvailable={props.freshSessionAvailable === true}
++          freshSessionArmed={freshSessionArmed}
++          badgeOpen={badge !== null}
++          canOpenBadge={badgeAvailable}
++          syncingCompany={modelChannelsStore.syncingCompany}
++          onStartFreshTopic={() => props.onFreshSession?.()}
++          onCancelFreshTopic={() => props.onDisarmFreshSession?.()}
++          onOpenBadge={openBadge}
++          onOpenProviderSetup={
++            (selectedProviderEntry?.instanceId ?? providerSetupInstanceId)
++              ? () => onOpenProviderSetup((selectedProviderEntry?.instanceId ?? providerSetupInstanceId)!)
++              : undefined
++          }
++          onOpenModelPicker={showModelPicker ? openModelPickerStable : undefined}
++          onRefreshProvider={props.onRefreshProviderStatus}
++        />
++      ) : null}
++      {!activePendingProgress && multipleModelSelections === null ? (
++        <XtworkComposerReadinessBar
++          readiness={modelReadiness}
++          blockedAttemptNotice={activeBlockedAttemptNotice}
++          hideCompactBar={Boolean(legacyFirstContinuationActive && activeThreadId && legacyPolicy)}
++          badgeOpen={badge !== null}
++          canOpenBadge={badgeAvailable}
++          syncingCompany={modelChannelsStore.syncingCompany}
++          onOpenBadge={openBadge}
++          onOpenProviderSetup={
++            (selectedProviderEntry?.instanceId ?? providerSetupInstanceId)
++              ? () => onOpenProviderSetup((selectedProviderEntry?.instanceId ?? providerSetupInstanceId)!)
++              : undefined
++          }
++          onOpenModelPicker={showModelPicker ? openModelPickerStable : undefined}
++          onRefreshProvider={props.onRefreshProviderStatus}
++          onDismissBlockedAttempt={() => setModelBlockedAttemptNotice(null)}
++        />
++      ) : null}
+       <div className="relative">
+         <ComposerSurface.Main
+           ref={composerMainSurfaceRef}
+diff --git a/apps/web/src/components/chat/chatViewSend.ts b/apps/web/src/components/chat/chatViewSend.ts
+index b78fc6a0..445d7559 100644
+--- a/apps/web/src/components/chat/chatViewSend.ts
++++ b/apps/web/src/components/chat/chatViewSend.ts
+@@ -48,6 +48,8 @@ import {
+   waitForRevertedMessage,
+ } from "../ChatView.logic";
+ import { readPreparedConnection } from "../../state/session";
++import { readModelChannelsStoreSnapshot } from "../xtwork/modelChannelsStore";
++import { evaluateModelReadiness } from "./xtworkModelReadiness";
+ import { recallComposerMessage } from "./composerPromptHistory";
+ 
+ // Kept per route so a send in flight, and the multiple-model selections, survive
+@@ -346,8 +348,22 @@ export function resolveMultipleModelTargets(input: {
+     const provider = input.providerInstanceEntries.find(
+       (entry) => entry.instanceId === selection.instanceId,
+     );
+-    if (!provider?.enabled || !provider.isAvailable || provider.status !== "ready") {
+-      return { error: m(msg("Provider for {model} is unavailable.", { model: selection.model })) };
++    const channelsSnapshot = readModelChannelsStoreSnapshot();
++    const readiness = evaluateModelReadiness({
++      selectedProviderEntry: provider,
++      selectedModel: selection.model,
++      providerCatalogKnown: true,
++      channelsState: channelsSnapshot.state,
++      channelsLoaded: channelsSnapshot.loaded,
++      lastSyncError: channelsSnapshot.lastSyncError,
++      isPrimaryDesktop: typeof window !== "undefined" && Boolean(window.desktopBridge),
++    });
++    if (!provider || !readiness.ready) {
++      return {
++        error:
++          readiness.shortReason ??
++          m(msg("Provider for {model} is unavailable.", { model: selection.model })),
++      };
+     }
+     const providerBlockReason = getAntigravitySendBlockReason(provider.snapshot, selection.model);
+     if (providerBlockReason) return { error: providerBlockReason };
+diff --git a/apps/web/src/components/chat/useComposerResume.ts b/apps/web/src/components/chat/useComposerResume.ts
+index a38800c3..972e33d1 100644
+--- a/apps/web/src/components/chat/useComposerResume.ts
++++ b/apps/web/src/components/chat/useComposerResume.ts
+@@ -102,6 +102,13 @@ export function useComposerResume(input: ComposerResumeInput) {
+       return;
+     }
+     const threadId = activeThread.id;
++    if (resumableRunId !== null && !composerRef.current?.getSendContext().providerAvailable) {
++      setThreadError(
++        threadId,
++        m(msg("Selected model is not ready. Configure or choose an available model before resuming.")),
++      );
++      return;
++    }
+     sendInFlightRef.current = true;
+     setResumingThreadKeys((current) => new Set(current).add(routeThreadKey));
+     setThreadError(threadId, null);
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index 95f8cf48..57c635da 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -62,6 +62,7 @@ import {
+   interceptLeaderComposerSend,
+   interceptWorkCardReplyQuoteSend,
+ } from "../leader/useLeaderComposerIntercept";
++import { parseRememberCommand } from "../leader/leaderMentionParser";
+ import { isPrimaryDesktopEnvironment } from "../leader/leaderDirectoryStore";
+ import { getActiveReplyQuote } from "../leader/leaderWorkCardsStore";
+ import { useNavigatorLang } from "../leader/leaderTypes";
+@@ -453,6 +454,20 @@ export function useComposerSend(input: ComposerSendInput) {
+       const answeringForReplyQuote =
+         Boolean(activePendingUserInput) && replySendCtx?.answeringPendingUserInput !== false;
+       if (!hasShownPendingApproval && !answeringForReplyQuote) {
++        if (!replySendCtx?.providerAvailable) {
++          toastManager.add(
++            stackedThreadToast({
++              type: "warning",
++              title:
++                navigatorLang === "en" ? "Model not ready — reply not sent" : "尚未就绪可用模型，未发送回复",
++              description:
++                navigatorLang === "en"
++                  ? "Your draft and reply quote are preserved. Connect or choose an available model first."
++                  : "当前草稿与引用已保留，请先配置或选择可用模型后再发送。",
++            }),
++          );
++          return;
++        }
+         const originRouteThreadKey = routeThreadKey;
+         const originDraftTarget = composerDraftTarget;
+         const replyQuoteIntercepted = await interceptWorkCardReplyQuoteSend({
+@@ -552,12 +567,30 @@ export function useComposerSend(input: ComposerSendInput) {
+       }
+     }
+ 
++    if (
++      freshSessionAvailable &&
++      !directAnnotation &&
++      !queuedRunEdit.isEditing &&
++      !startsSideChat &&
++      !answeringQuestion &&
++      !draftHasNonPromptContent(composerDraftTarget) &&
++      isClearComposerCommand(promptAtSend.trim())
++    ) {
++      armFreshSession(routeThreadKey);
++      promptRef.current = "";
++      clearComposerDraftContent(composerDraftTarget);
++      composerRef.current?.resetCursorState();
++      return;
++    }
++
++    const isRememberCmd = parseRememberCommand(promptAtSend) !== null;
+     if (
+       !directAnnotation &&
+       !queuedRunEdit.isEditing &&
+       !startsSideChat &&
+       !answeringQuestion &&
+-      !draftHasNonPromptContent(composerDraftTarget)
++      !draftHasNonPromptContent(composerDraftTarget) &&
++      (isRememberCmd || sendCtx?.providerAvailable)
+     ) {
+       const intercepted = await interceptLeaderComposerSend({
+         prompt: promptAtSend,
+@@ -737,6 +770,22 @@ export function useComposerSend(input: ComposerSendInput) {
+         );
+         return;
+       }
++      if (hasSendableContent && !sendCtx.providerAvailable) {
++        toastManager.add(
++          stackedThreadToast({
++            type: "warning",
++            title:
++              navigatorLang === "en"
++                ? "Model not ready — side chat not started"
++                : "尚未就绪可用模型，未发起侧边对话",
++            description:
++              navigatorLang === "en"
++                ? "Your draft and attachments are preserved. Connect or choose an available model first."
++                : "当前草稿与附件已保留，请先配置或选择可用模型后再发送。",
++          }),
++        );
++        return;
++      }
+       if (warnStrandedThreadContext(prompt, sendCtx.threadContexts)) return;
+       const snapshot = snapshotComposerSend({
+         ...sendCtx,
+@@ -844,6 +893,19 @@ export function useComposerSend(input: ComposerSendInput) {
+     }
+     if (!sendCtx?.providerAvailable) {
+       notifyDirectAnnotationAttached();
++      if (!directAnnotation && (promptAtSend.trim().length > 0 || draftHasNonPromptContent(composerDraftTarget))) {
++        toastManager.add(
++          stackedThreadToast({
++            type: "warning",
++            title:
++              navigatorLang === "en" ? "Model not ready — message not sent" : "尚未就绪可用模型，未发送消息",
++            description:
++              navigatorLang === "en"
++                ? "Your draft and attachments are preserved. Configure or choose an available model first."
++                : "当前草稿与附件已保留，请先配置或选择可用模型后再发送。",
++          }),
++        );
++      }
+       return;
+     }
+     const multipleModelSelections = sendCtx.multipleModelSelections;
+diff --git a/apps/web/src/components/chat/useThreadLifecycle.tsx b/apps/web/src/components/chat/useThreadLifecycle.tsx
+index 54989e73..b88f6ca6 100644
+--- a/apps/web/src/components/chat/useThreadLifecycle.tsx
++++ b/apps/web/src/components/chat/useThreadLifecycle.tsx
+@@ -527,7 +527,16 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
+   const sendStandaloneCommand = async (text: string, failureMessage: string) => {
+     if (!activeThread || !clientSettingsHydrated || sendInFlightRef.current) return;
+     const context = composerRef.current?.getSendContext();
+-    if (!context?.providerAvailable) return;
++    if (!context?.providerAvailable) {
++      toastManager.add(
++        stackedThreadToast({
++          type: "warning",
++          title: m(msg("Selected model is not ready")),
++          description: m(msg("Configure or choose an available model before running this command.")),
++        }),
++      );
++      return;
++    }
+ 
+     const threadId = activeThread.id;
+     const messageId = newMessageId();
+diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
+index 25c01f6c..b449e7c6 100644
+--- a/apps/web/src/components/sidebar/SidebarChrome.tsx
++++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
+@@ -37,6 +37,7 @@ import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
+ import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
+ import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
+ import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
++import { XtworkHelpMenu } from "./XtworkHelpMenu";
+ import { observeResize } from "~/lib/observeResize";
+ 
+ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
+@@ -274,6 +275,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+             label={gt("Usage")}
+             onClick={handleUsageClick}
+           />
++          <XtworkHelpMenu />
+         </>
+       )}
+       <SidebarThreadUndoNotice />
+diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
+index a48cf4c5..580038c3 100644
+--- a/apps/web/src/routes/__root.tsx
++++ b/apps/web/src/routes/__root.tsx
+@@ -26,6 +26,7 @@ import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
+ import { DevReplayHost } from "../components/DevReplayHost";
+ import { FirstRunGate } from "../components/onboarding/FirstRunGate";
+ import { ChiefNavigatorOnboardingGate } from "../components/leader/ChiefNavigatorOnboardingGate";
++import { XtworkOnboardingHosts } from "../components/onboarding/XtworkOnboardingHosts";
+ import { ConnectOnboardingDialog } from "../components/cloud/ConnectOnboardingDialog";
+ import { RelayClientInstallDialog } from "../components/cloud/RelayClientInstallDialog";
+ import { SshPasswordPromptDialog } from "../components/desktop/SshPasswordPromptDialog";
+@@ -212,6 +213,7 @@ function RootRouteBranch() {
+       {!isXtworkDesktop() ? <ConnectDeviceApprovalCoordinator /> : null}
+       <AddProjectToMachineDialogHost />
+       <UseInAnotherAppDialogHost />
++      <XtworkOnboardingHosts />
+       {import.meta.env.DEV && primaryEnvironmentAuthenticated ? <DevReplayHost /> : null}
+     </>
+   );

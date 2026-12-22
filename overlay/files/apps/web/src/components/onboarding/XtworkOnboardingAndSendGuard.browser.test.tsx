@@ -1,0 +1,692 @@
+import "~/index.css";
+import { useRef, useState } from "react";
+import { afterEach, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_UNIFIED_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { render } from "../../../test/render";
+import { makeThreadFixture } from "../../test-fixtures";
+import {
+  type ComposerFileAttachment,
+  type ComposerImageAttachment,
+  useComposerDraftStore,
+} from "../../composerDraftStore";
+import type { TerminalContextDraft } from "../../lib/terminalContext";
+import { ChatComposer, type ChatComposerHandle } from "../chat/ChatComposer";
+import { resetComposerReadinessDismissalForTests } from "../chat/XtworkComposerReadinessBar";
+import {
+  getLegacyBoundaryBlockReason,
+  useLegacyThreadContinuationPolicy,
+  XtworkLegacyContinuationBar,
+} from "../chat/XtworkLegacyContinuationBar";
+import type { ModelReadinessEvaluation } from "../chat/xtworkModelReadiness";
+import { ChiefNavigatorOnboardingGate } from "../leader/ChiefNavigatorOnboardingGate";
+import {
+  resetLeaderDirectorySnapshotForTests,
+  setLeaderDirectorySnapshot,
+  setPrimaryLeaderState,
+} from "../leader/leaderDirectoryStore";
+import { DEFAULT_IM_DELEGATION_POLICY, type LeaderListItem } from "../leader/leaderTypes";
+import { XtworkHelpMenu } from "../sidebar/XtworkHelpMenu";
+import { SidebarProvider } from "../ui/sidebar";
+import { ToastProvider } from "../ui/toast";
+import { TooltipProvider } from "../ui/tooltip";
+import {
+  resetModelChannelsStoreForTests,
+  setModelChannelsStoreForTests,
+} from "../xtwork/modelChannelsStore";
+import { XtworkOnboardingHosts } from "./XtworkOnboardingHosts";
+import { resetXtworkOnboardingUiForTests } from "./xtworkOnboardingStore";
+
+const testEnv = vi.hoisted(() => ({
+  primaryEnvironmentId: "local" as EnvironmentId,
+}));
+
+vi.mock("../../environments/primary/desktopAuth", () => ({
+  readDesktopPrimaryBearerToken: async () => "test-desktop-bearer",
+}));
+
+vi.mock("../../state/environments", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/environments")>();
+  return {
+    ...actual,
+    usePrimaryEnvironmentId: () => testEnv.primaryEnvironmentId,
+    readPrimaryEnvironmentId: () => testEnv.primaryEnvironmentId,
+  };
+});
+
+vi.mock("../../state/entities", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/entities")>();
+  return {
+    ...actual,
+    useProjects: () => [],
+  };
+});
+
+vi.mock("../../state/session", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/session")>();
+  return {
+    ...actual,
+    readEnvironmentScope: () => true,
+    useEnvironmentScope: () => true,
+  };
+});
+
+function stubDesktopBridge() {
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    getLocalEnvironmentEnabled: () => true,
+    getLocalEnvironmentBootstraps: () => [],
+  });
+}
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeLeader(id: string, name: string, pinnedThreadId: string): LeaderListItem {
+  return {
+    leader: {
+      id,
+      name,
+      avatar: "",
+      role: "帮我安排工作、跟进进度、汇总结果",
+      status: "active",
+      pinnedThreadId,
+      defaultProjectId: null,
+      awarenessScope: { kind: "all_local", projectIds: [] },
+      ownerDmDesktopGrants: [],
+      imPolicy: DEFAULT_IM_DELEGATION_POLICY,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    bindings: [],
+    connections: [],
+    needsYouCount: 0,
+    runningCount: 0,
+    pendingApprovalCount: 0,
+    pausedPendingCount: 0,
+  };
+}
+
+function makePiProvider(models: ServerProvider["models"], status: ServerProvider["status"] = "warning"): ServerProvider {
+  return {
+    instanceId: ProviderInstanceId.make("xtworkPi"),
+    driver: ProviderDriverKind.make("pi"),
+    displayName: "小瞳 Agent",
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status,
+    auth: { status: status === "ready" ? "authenticated" : "unauthenticated" },
+    checkedAt: "2026-01-01T00:00:00.000Z",
+    models,
+    slashCommands: [],
+    skills: [],
+  };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  resetLeaderDirectorySnapshotForTests();
+  resetModelChannelsStoreForTests();
+  resetXtworkOnboardingUiForTests();
+  resetComposerReadinessDismissalForTests();
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+  });
+});
+
+it("personalization Cancel and Esc discard edits, empty name disables Save, Save applies, and starter fills editable draft without auto-sending", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const createdBodies: Record<string, unknown>[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/model-channels")) {
+        return jsonResponse({
+          catalogVersion: "test",
+          catalog: [],
+          channels: [],
+          companyAuth: { phase: "signed-out", revision: 1 },
+          oauthSessions: [],
+          defaultModelSlug: null,
+          enabledModelCount: 0,
+          zeroChannelState: true,
+        });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        createdBodies.push(body);
+        return jsonResponse({
+          primaryLeaderId: "leader-default",
+          leader: {
+            id: "leader-default",
+            name: String(body.name),
+            avatar: String(body.avatar ?? ""),
+            role: String(body.role ?? ""),
+            status: "active",
+            pinnedThreadId: "xtwork-leader-main",
+            defaultProjectId: null,
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            ownerDmDesktopGrants: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          threadId: "xtwork-leader-main",
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  let completedThreadId: string | null = null;
+  await using _screen = await render(
+    <ToastProvider>
+      <ChiefNavigatorOnboardingGate
+        enabled
+        onCompleted={(res) => {
+          completedThreadId = res.threadId;
+        }}
+      >
+        <div data-testid="workspace-shell">WORKSPACE_READY</div>
+      </ChiefNavigatorOnboardingGate>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+
+  await page.getByTestId("chief-onboarding-customize-btn").click();
+  await expect.element(page.getByTestId("chief-personalize-dialog")).toBeVisible();
+  await page.getByTestId("chief-onboarding-name").fill("临时取消名");
+  await page.getByTestId("chief-personalize-cancel").click();
+  await expect.element(page.getByTestId("chief-onboarding-title")).toHaveTextContent("和「小瞳」开始今天的工作");
+
+  await page.getByTestId("chief-onboarding-customize-btn").click();
+  await page.getByTestId("chief-onboarding-name").fill("   ");
+  await expect.element(page.getByTestId("chief-personalize-name-error")).toBeVisible();
+  await expect.element(page.getByTestId("chief-personalize-save")).toBeDisabled();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("chief-onboarding-title")).toHaveTextContent("和「小瞳」开始今天的工作");
+
+  await page.getByTestId("chief-onboarding-customize-btn").click();
+  await page.getByTestId("chief-onboarding-name").fill("小星");
+  await page.getByTestId("chief-personalize-save").click();
+  await expect.element(page.getByTestId("chief-onboarding-title")).toHaveTextContent("和「小星」开始今天的工作");
+  await expect.element(page.getByTestId("chief-onboarding-submit")).toHaveTextContent("直接开始工作");
+
+  await page.getByTestId("onboarding-starter-work-to-todos").click();
+  await expect.element(page.getByTestId("workspace-shell")).toBeVisible();
+  expect(completedThreadId).toBe("xtwork-leader-main");
+  expect(createdBodies).toHaveLength(1);
+  expect(createdBodies[0]?.name).toBe("小星");
+
+  const draft = useComposerDraftStore
+    .getState()
+    .getComposerDraft(scopeThreadRef(testEnv.primaryEnvironmentId, ThreadId.make("xtwork-leader-main")));
+  expect(draft?.prompt).toBe("帮我把这周的工作安排整理成待办清单，先挑出最急的两件");
+});
+
+it("opens legacy import from first screen without background scanning and without Proma, and supports Help menu reopen without disturbing drafts", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const fetchUrls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      fetchUrls.push(url);
+      if (url.endsWith("/api/xtwork/im/leaders/primary")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/model-channels")) {
+        return jsonResponse({
+          catalogVersion: "test",
+          catalog: [],
+          channels: [],
+          companyAuth: { phase: "signed-out", revision: 1 },
+          oauthSessions: [],
+          defaultModelSlug: null,
+          enabledModelCount: 0,
+          zeroChannelState: true,
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div>READY</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+    await page.getByTestId("chief-onboarding-legacy-import-btn").click();
+    await expect.element(page.getByTestId("xtwork-legacy-import-dialog")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "检测本机旧版目录" })).toBeVisible();
+    expect(fetchUrls.some((url) => url.includes("/api/xtwork/legacy-import/"))).toBe(false);
+    expect(document.body.textContent ?? "").not.toContain("Proma");
+  }
+
+  setLeaderDirectorySnapshot([makeLeader("leader-default", "小瞳", "xtwork-leader-main")]);
+  setPrimaryLeaderState({ primaryLeaderId: "leader-default", onboardingRequired: false });
+  const activeRef = scopeThreadRef(testEnv.primaryEnvironmentId, ThreadId.make("thr-active-work"));
+  useComposerDraftStore.getState().setPrompt(activeRef, "正在写的草稿不能丢");
+
+  await using _reopenScreen = await render(
+    <ToastProvider>
+      <TooltipProvider>
+        <SidebarProvider>
+          <XtworkHelpMenu />
+          <XtworkOnboardingHosts />
+          <div data-testid="active-conversation-marker">ACTIVE_THREAD</div>
+        </SidebarProvider>
+      </TooltipProvider>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await page.getByTestId("sidebar-help-menu-trigger").click();
+  await expect.element(page.getByTestId("help-reopen-onboarding-item")).toBeVisible();
+  await page.getByTestId("help-reopen-onboarding-item").click();
+  await expect.element(page.getByTestId("reopened-onboarding-dialog")).toBeVisible();
+  await page.getByTestId("onboarding-return-btn").click();
+  await expect.element(page.getByTestId("reopened-onboarding-dialog")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("active-conversation-marker")).toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(activeRef)?.prompt).toBe("正在写的草稿不能丢");
+
+  await page.getByTestId("sidebar-help-menu-trigger").click();
+  await expect.element(page.getByTestId("help-whatsnew-item")).toBeVisible();
+  await page.getByTestId("help-whatsnew-item").click();
+  await expect.element(page.getByTestId("xtwork-whatsnew-drawer")).toBeVisible();
+});
+
+it("blocks legacy continuation synchronously on A to B thread switch and ignores late A responses", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  let resolveA!: (res: Response) => void;
+  let resolveB!: (res: Response) => void;
+  let callCount = 0;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/legacy-import/thread-policy")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { threadId?: string };
+        callCount += 1;
+        if (body.threadId === "legacy-chat-a") {
+          return new Promise<Response>((resolve) => {
+            resolveA = resolve;
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveB = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({}));
+    }),
+  );
+
+  const readyEval: ModelReadinessEvaluation = {
+    ready: true,
+    kind: "ready",
+    action: "none",
+    shortReason: null,
+    activeSourceLabel: "个人渠道 · DeepSeek",
+  };
+
+  const observedRenderBlocks: Array<{ threadId: string; blocked: boolean }> = [];
+
+  function Harness() {
+    const [threadId, setThreadId] = useState("legacy-chat-a");
+    const [freshArmed, setFreshArmed] = useState(false);
+    const policy = useLegacyThreadContinuationPolicy(threadId, true);
+    const blockReason = getLegacyBoundaryBlockReason({
+      enabled: true,
+      isPrimaryDesktop: true,
+      freshSessionArmed: freshArmed,
+      policy,
+      lang: "zh",
+    });
+    observedRenderBlocks.push({ threadId, blocked: blockReason !== null });
+    return (
+      <div>
+        <button type="button" data-testid="switch-to-b" onClick={() => setThreadId("legacy-chat-b")}>
+          B
+        </button>
+        <div data-testid="block-state">{blockReason ?? "ALLOWED"}</div>
+        {policy ? (
+          <XtworkLegacyContinuationBar
+            key={threadId}
+            policy={policy}
+            readiness={readyEval}
+            freshSessionAvailable
+            freshSessionArmed={freshArmed}
+            badgeOpen={false}
+            canOpenBadge
+            syncingCompany={false}
+            onStartFreshTopic={() => setFreshArmed(true)}
+            onCancelFreshTopic={() => setFreshArmed(false)}
+            onOpenBadge={() => {}}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
+  await using _screen = await render(<Harness />, { router: "/" });
+  await expect.element(page.getByTestId("block-state")).not.toHaveTextContent("ALLOWED");
+
+  resolveA(jsonResponse({ threadId: "legacy-chat-a", isLegacyThread: true, scope: "full" }));
+  await expect.element(page.getByTestId("block-state")).toHaveTextContent("ALLOWED");
+
+  observedRenderBlocks.length = 0;
+  await page.getByTestId("switch-to-b").click();
+  await expect.element(page.getByTestId("block-state")).not.toHaveTextContent("ALLOWED");
+  const firstRenderForB = observedRenderBlocks.find((entry) => entry.threadId === "legacy-chat-b");
+  expect(firstRenderForB?.blocked).toBe(true);
+  expect(callCount).toBe(2);
+
+  resolveB(new Response("err", { status: 500 }));
+  await expect.element(page.getByTestId("xtwork-legacy-continuation-bar")).toHaveAttribute(
+    "data-legacy-state",
+    "boundary-unavailable",
+  );
+  await expect.element(page.getByTestId("block-state")).not.toHaveTextContent("ALLOWED");
+
+  await page.getByTestId("legacy-start-fresh-topic-btn").click();
+  await expect.element(page.getByTestId("block-state")).toHaveTextContent("ALLOWED");
+  await expect.element(page.getByTestId("xtwork-legacy-continuation-bar")).toHaveAttribute(
+    "data-legacy-state",
+    "fresh-topic",
+  );
+});
+
+it("blocks Enter submission in ChatComposer when no model is ready or selected personal model was deleted, preserving draft text and attachments without auto-sending", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  let channelsPayload: Record<string, unknown> = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [],
+    companyAuth: { phase: "signed-out", revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: 0,
+    zeroChannelState: true,
+  };
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/model-channels")) {
+        return jsonResponse(channelsPayload);
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  const envId = testEnv.primaryEnvironmentId;
+  const threadId = ThreadId.make("xtwork-leader-main");
+  const threadRef = scopeThreadRef(envId, threadId);
+  const onSend = vi.fn();
+
+  useComposerDraftStore.getState().setPrompt(threadRef, "先整理本周最急两件事");
+  const attachmentFile = new File(["hello"], "plan.txt", { type: "text/plain" });
+  useComposerDraftStore.getState().addFiles(threadRef, [
+    {
+      type: "file",
+      id: "file-1",
+      name: "plan.txt",
+      mimeType: "text/plain",
+      sizeBytes: 5,
+      file: attachmentFile,
+    },
+  ]);
+
+  function ComposerHarness() {
+    const promptRef = useRef("先整理本周最急两件事");
+    const imagesRef = useRef<ComposerImageAttachment[]>([]);
+    const filesRef = useRef<ComposerFileAttachment[]>([]);
+    const terminalRef = useRef<TerminalContextDraft[]>([]);
+    const composerRef = useRef<ChatComposerHandle | null>(null);
+    const [providers, setProviders] = useState<ServerProvider[]>([
+      makePiProvider(
+        [{ slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null }],
+        "warning",
+      ),
+    ]);
+
+    return (
+      <ToastProvider>
+        <TooltipProvider>
+          <button
+            type="button"
+            data-testid="simulate-channel-ready"
+            onClick={() => {
+              const nextChannelsState = {
+                catalogVersion: "test",
+                catalog: [],
+                channels: [
+                  {
+                    id: "personal-b",
+                    name: "个人 DeepSeek",
+                    provider: "deepseek",
+                    baseUrl: "https://api.deepseek.com/v1",
+                    enabled: true,
+                    hasCredentials: true,
+                    isTeamChannel: false,
+                    mixEnabled: false,
+                    immutableFields: [],
+                    createdAt: 1,
+                    updatedAt: 1,
+                    models: [{ id: "deepseek-r1", name: "DeepSeek R1", enabled: true }],
+                  },
+                ],
+                companyAuth: { phase: "signed-out" as const, revision: 2 },
+                oauthSessions: [],
+                defaultModelSlug: "personal-b/deepseek-r1",
+                enabledModelCount: 1,
+                zeroChannelState: false,
+              };
+              channelsPayload = nextChannelsState;
+              setModelChannelsStoreForTests({
+                state: nextChannelsState,
+                loaded: true,
+              });
+              setProviders([
+                {
+                  ...makePiProvider(
+                    [
+                      { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
+                      {
+                        slug: "personal-b/deepseek-r1",
+                        name: "DeepSeek R1",
+                        subProvider: "personal-b",
+                        isCustom: false,
+                        capabilities: null,
+                      },
+                    ],
+                    "ready",
+                  ),
+                  checkedAt: "2026-01-01T00:00:01.000Z",
+                },
+              ]);
+            }}
+          >
+            Make Ready
+          </button>
+          <ChatComposer
+            composerDraftTarget={threadRef}
+            environmentId={envId}
+            canOperateThread
+            attachmentUploadsCapabilityKnown
+            supportsAttachmentUploads
+            supportsQuestionAttachments={false}
+            maxFileAttachmentBytes={10_000_000}
+            routeKind="server"
+            routeThreadRef={threadRef}
+            draftId={null}
+            multipleModelSelections={null}
+            supportsMultipleModels={false}
+            onMultipleModelSelectionsChange={() => {}}
+            activeThreadId={threadId}
+            activeThread={makeThreadFixture({
+              environmentId: envId,
+              id: threadId,
+              projectId: ProjectId.make("proj-1"),
+              title: "小瞳",
+            })}
+            activeThreadRuns={[]}
+            promptHistoryEntries={[]}
+            forceExpandedOnMobile={false}
+            projectSelectionRequired={false}
+            phase="ready"
+            canInterrupt={false}
+            isSendBusy={false}
+            canResume={false}
+            sendDisabledReason={null}
+            isPreparingWorktree={false}
+            canSteer={false}
+            bannerItems={[]}
+            resumeCompactionTokens={null}
+            keepFullHistory={false}
+            onToggleKeepFullHistory={() => {}}
+            environmentUnavailable={null}
+            activePendingApproval={null}
+            pendingApprovals={[]}
+            onHeldRequestIdsChange={() => {}}
+            pendingUserInputs={[]}
+            activePendingIsResponding={false}
+            respondingRequestIds={[]}
+            runtimeMode="full-access"
+            lockedProvider={null}
+            providerStatuses={providers}
+            providerCatalogKnown
+            activeProjectDefaultModelSelection={null}
+            activeThreadModelSelection={{
+              instanceId: ProviderInstanceId.make("xtworkPi"),
+              model: "personal-a/gpt-4o",
+            }}
+            activeProjectId={ProjectId.make("proj-1")}
+            compactThreadUnavailable
+            compactDisabled
+            resolvedTheme="light"
+            settings={{
+              ...DEFAULT_UNIFIED_SETTINGS,
+              ...DEFAULT_CLIENT_SETTINGS,
+              providerInstances: {
+                ...DEFAULT_UNIFIED_SETTINGS.providerInstances,
+                [ProviderInstanceId.make("xtworkPi")]: {
+                  driver: ProviderDriverKind.make("pi"),
+                  enabled: true,
+                  config: {},
+                },
+              },
+            }}
+            keybindings={DEFAULT_RESOLVED_KEYBINDINGS}
+            getShortcutContext={() => ({
+              terminalFocus: false,
+              terminalOpen: false,
+              modelPickerOpen: false,
+              previewFocus: false,
+              previewOpen: false,
+              isWeb: false,
+              isDesktop: true,
+            })}
+            terminalOpen={false}
+            gitCwd={null}
+            pullRequestProjectId={null}
+            pullRequestRepository={null}
+            threadPullRequests={undefined}
+            onComposerOverlayHeightChange={() => {}}
+            permissionsShownInStrip={false}
+            promptRef={promptRef}
+            composerImagesRef={imagesRef}
+            composerFilesRef={filesRef}
+            composerTerminalContextsRef={terminalRef}
+            composerRef={composerRef}
+            onPageScrollKeyDown={() => {}}
+            onPageScrollKeyUp={() => {}}
+            onPageScrollRelease={() => {}}
+            editingQueuedAttachments={null}
+            onRemoveEditingQueuedAttachment={() => {}}
+            onCompactContext={() => {}}
+            onSend={onSend}
+            onResume={() => {}}
+            onInterrupt={() => {}}
+            onSelectActivePendingUserInputOption={() => {}}
+            onAdvanceActivePendingUserInput={() => {}}
+            onDismissActivePendingUserInput={() => {}}
+            onPreviousActivePendingUserInputQuestion={() => {}}
+            onChangeActivePendingUserInputCustomAnswer={() => {}}
+            onProviderModelSelect={() => {}}
+            onOpenProviderSetup={() => {}}
+            getModelDisabledReason={() => null}
+            handleRuntimeModeChange={() => {}}
+            focusComposer={() => {}}
+            scheduleComposerFocus={() => {}}
+            setThreadError={() => {}}
+            onExpandImage={() => {}}
+            onFileOpen={() => {}}
+          />
+        </TooltipProvider>
+      </ToastProvider>
+    );
+  }
+
+  await using _screen = await render(<ComposerHarness />, { router: "/" });
+  await expect.element(page.getByTestId("xtwork-composer-readiness-bar")).toBeVisible();
+
+  await page.getByTestId("composer-editor").click();
+  await userEvent.keyboard("{Enter}");
+
+  await expect.element(page.getByTestId("composer-model-blocked-alert")).toBeVisible();
+  expect(onSend).not.toHaveBeenCalled();
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("先整理本周最急两件事");
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.files).toHaveLength(1);
+
+  await page.getByTestId("simulate-channel-ready").click();
+  await expect.element(page.getByTestId("xtwork-composer-readiness-bar")).toHaveAttribute(
+    "data-readiness-kind",
+    "selected-model-unavailable",
+  );
+  expect(onSend).not.toHaveBeenCalled();
+
+  await page.getByTestId("composer-editor").click();
+  await userEvent.keyboard("{Enter}");
+  expect(onSend).not.toHaveBeenCalled();
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("先整理本周最急两件事");
+});
