@@ -57,57 +57,14 @@ export function escapeNsisString(value) {
   });
 }
 
-export function renderWindowsInstallerEntryNsh(brand) {
+export function renderWindowsInstallerEntryNsh(brand, guardSource) {
+  if (typeof guardSource !== "string" || guardSource.trim().length === 0) {
+    throw new Error("Windows NSIS guard source must be a non-empty string");
+  }
+  const normalizedGuard = guardSource.replace(/^\uFEFF/, "");
   const appId = escapeNsisString(brand.identifier);
   const appExe = escapeNsisString(`${brand.displayName}.exe`);
-  return `\uFEFF!define XTWORK_APP_ID "${appId}"\r\n!define XTWORK_APP_EXE "${appExe}"\r\n!define XTWORK_INSTALL_MARKER ".xtwork-v2-install-marker"\r\n!include "installer.windows.nsh"\r\n`;
-}
-
-export function validateWindowsInstallerGuardScript(scriptContent) {
-  const errors = [];
-  const lines = String(scriptContent ?? "").split(/\r?\n/);
-  const requiredSnippets = [
-    "Function .onVerifyInstDir",
-    "!macro customInit",
-    'Section "-XtworkPreInstallGuard"',
-    "!macro customInstall",
-    "Function un.onInit",
-    "!macro customUnInstall",
-    "GetFileAttributes",
-    "0x400",
-    "app.asar",
-    'RMDir "$INSTDIR"',
-  ];
-  for (const snippet of requiredSnippets) {
-    if (!scriptContent.includes(snippet)) {
-      errors.push(`Windows NSIS guard script is missing required construct: ${snippet}`);
-    }
-  }
-  let fnDepth = 0;
-  let secDepth = 0;
-  let macroDepth = 0;
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const trimmed = lines[idx].trim();
-    if (trimmed.startsWith(";") || trimmed.startsWith("#") || trimmed.startsWith("//")) {
-      errors.push(`Windows NSIS guard script must not contain comment at line ${idx + 1}`);
-    }
-    if (/^Function\s+/i.test(trimmed)) fnDepth += 1;
-    else if (/^FunctionEnd\b/i.test(trimmed)) fnDepth -= 1;
-    if (/^Section\b/i.test(trimmed) && !/^SectionEnd\b/i.test(trimmed)) secDepth += 1;
-    else if (/^SectionEnd\b/i.test(trimmed)) secDepth -= 1;
-    if (/^!macro\s+/i.test(trimmed)) macroDepth += 1;
-    else if (/^!macroend\b/i.test(trimmed)) macroDepth -= 1;
-    if (fnDepth < 0 || secDepth < 0 || macroDepth < 0) {
-      errors.push(`Unbalanced NSIS block end at line ${idx + 1}`);
-    }
-  }
-  if (fnDepth !== 0) errors.push(`Unbalanced NSIS Function/FunctionEnd blocks (${fnDepth})`);
-  if (secDepth !== 0) errors.push(`Unbalanced NSIS Section/SectionEnd blocks (${secDepth})`);
-  if (macroDepth !== 0) errors.push(`Unbalanced NSIS !macro/!macroend blocks (${macroDepth})`);
-  if (/[^\x00-\x7F]/.test(scriptContent)) {
-    errors.push("shell/installer.windows.nsh must stay pure ASCII to avoid Windows code-page drift");
-  }
-  return { ok: errors.length === 0, errors };
+  return `\uFEFF!define XTWORK_APP_ID "${appId}"\r\n!define XTWORK_APP_EXE "${appExe}"\r\n!define XTWORK_INSTALL_MARKER ".xtwork-v2-install-marker"\r\n${normalizedGuard}`;
 }
 
 export function parseFlagValue(argv, flagName) {
@@ -1176,6 +1133,8 @@ export function inspectWindowsReleaseArtifacts({
       buildEvidence.installerGuardIncluded === true &&
       typeof buildEvidence.installerGuardSha256 === "string" &&
       /^[0-9a-f]{64}$/i.test(buildEvidence.installerGuardSha256) &&
+      typeof buildEvidence.installerEntrySha256 === "string" &&
+      /^[0-9a-f]{64}$/i.test(buildEvidence.installerEntrySha256) &&
       buildEvidence.version === expectedBrand.version &&
       buildEvidence.identifier === expectedBrand.identifier,
   );
@@ -1257,6 +1216,7 @@ export function inspectWindowsReleaseArtifacts({
       pluginHost,
       installerGuardVerified,
       installerGuardSha256: buildEvidence?.installerGuardSha256 ?? null,
+      installerEntrySha256: buildEvidence?.installerEntrySha256 ?? null,
     },
   };
 }
@@ -1266,6 +1226,7 @@ export function validateWindowsAttestationPayload(
   brand,
   expectedInstallerSha256,
   expectedInstallerGuardSha256 = null,
+  expectedInstallerEntrySha256 = null,
 ) {
   const errors = [];
   if (!attestation || typeof attestation !== "object") {
@@ -1334,10 +1295,25 @@ export function validateWindowsAttestationPayload(
       errors.push("Windows attestation plugin-host is missing signing timestamp proof");
     }
   }
-  if (dist.installerGuardVerified !== true || !/^[0-9a-f]{64}$/i.test(String(dist.installerGuardSha256 ?? ""))) {
+  if (
+    dist.installerGuardVerified !== true ||
+    !/^[0-9a-f]{64}$/i.test(String(dist.installerGuardSha256 ?? "")) ||
+    !/^[0-9a-f]{64}$/i.test(String(dist.installerEntrySha256 ?? ""))
+  ) {
     errors.push("Windows attestation did not verify NSIS pre-install and uninstall guard build evidence");
-  } else if (expectedInstallerGuardSha256 && dist.installerGuardSha256.toLowerCase() !== expectedInstallerGuardSha256.toLowerCase()) {
-    errors.push("Windows attestation NSIS guard SHA-256 does not match repository shell/installer.windows.nsh");
+  } else {
+    if (
+      expectedInstallerGuardSha256 &&
+      dist.installerGuardSha256.toLowerCase() !== expectedInstallerGuardSha256.toLowerCase()
+    ) {
+      errors.push("Windows attestation NSIS guard SHA-256 does not match repository shell/installer.windows.nsh");
+    }
+    if (
+      expectedInstallerEntrySha256 &&
+      dist.installerEntrySha256.toLowerCase() !== expectedInstallerEntrySha256.toLowerCase()
+    ) {
+      errors.push("Windows attestation rendered installer.entry.nsh SHA-256 does not match repository single-source guard");
+    }
   }
   return errors;
 }
@@ -1350,6 +1326,7 @@ export function validateWindowsReleaseProof({
   attestation,
   mode,
   expectedInstallerGuardSha256 = null,
+  expectedInstallerEntrySha256 = null,
   runProbe = defaultWindowsAuthenticodeProbe,
   platformOverride = process.platform,
 }) {
@@ -1372,6 +1349,14 @@ export function validateWindowsReleaseProof({
     ) {
       live.errors.push("Windows build evidence NSIS guard SHA-256 does not match repository shell/installer.windows.nsh");
     }
+    if (
+      mode === "release" &&
+      expectedInstallerEntrySha256 &&
+      live.distribution?.installerEntrySha256 &&
+      live.distribution.installerEntrySha256.toLowerCase() !== expectedInstallerEntrySha256.toLowerCase()
+    ) {
+      live.errors.push("Windows build evidence rendered installer.entry.nsh SHA-256 does not match repository single-source guard");
+    }
     return {
       ok: live.errors.length === 0,
       errors: live.errors,
@@ -1389,7 +1374,13 @@ export function validateWindowsReleaseProof({
       return { ok: false, errors, warnings, hostPlatform: platformOverride, verified: null };
     }
     errors.push(
-      ...validateWindowsAttestationPayload(attestation, brand, installerSha256, expectedInstallerGuardSha256),
+      ...validateWindowsAttestationPayload(
+        attestation,
+        brand,
+        installerSha256,
+        expectedInstallerGuardSha256,
+        expectedInstallerEntrySha256,
+      ),
     );
     return {
       ok: errors.length === 0,
@@ -1721,10 +1712,13 @@ export function stageReleaseBundle({
 
     if (item.target === "windows-amd64" && item.kind === "nsis-exe") {
       const guardPath = repoRoot ? join(repoRoot, "shell", "installer.windows.nsh") : null;
-      const expectedInstallerGuardSha256 =
-        guardPath && existsSync(guardPath)
-          ? createHash("sha256").update(readFileSync(guardPath, "utf8"), "utf8").digest("hex")
-          : null;
+      const guardSource = guardPath && existsSync(guardPath) ? readFileSync(guardPath, "utf8") : null;
+      const expectedInstallerGuardSha256 = guardSource
+        ? createHash("sha256").update(guardSource, "utf8").digest("hex")
+        : null;
+      const expectedInstallerEntrySha256 = guardSource
+        ? createHash("sha256").update(renderWindowsInstallerEntryNsh(brand, guardSource), "utf8").digest("hex")
+        : null;
       const winProof = validateWindowsReleaseProof({
         targetDir: join(distDir, item.target),
         installerPath: sourcePath,
@@ -1733,6 +1727,7 @@ export function stageReleaseBundle({
         attestation: platformAttestations["windows-amd64"] ?? null,
         mode,
         expectedInstallerGuardSha256,
+        expectedInstallerEntrySha256,
       });
       verificationEvidence["windows-amd64"] = {
         hostPlatform: winProof.hostPlatform,
