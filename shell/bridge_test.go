@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -538,6 +541,233 @@ func TestComposerDraftsClientStatePersistenceIsolationAndErrors(t *testing.T) {
 	if _, err := desktopA1.ReadClientState("unknown-state"); err == nil {
 		t.Fatal("expected unknown desktop state kind to fail")
 	}
+}
+
+func TestExitFlushGuardLifecycleAndUserChoice(t *testing.T) {
+	t.Run("proceeds without confirmation when flush succeeds", func(t *testing.T) {
+		var guard exitFlushGuard
+		proceeded := make(chan struct{}, 1)
+		var confirmCalls atomic.Int32
+		var flushCalls atomic.Int32
+		blockFlush := make(chan struct{})
+
+		if guard.handle(
+			200*time.Millisecond,
+			func(ctx context.Context) bool {
+				flushCalls.Add(1)
+				<-blockFlush
+				return true
+			},
+			func() bool {
+				confirmCalls.Add(1)
+				return false
+			},
+			func() {
+				proceeded <- struct{}{}
+			},
+		) {
+			t.Fatal("first handle must defer exit until flush completes")
+		}
+		if guard.handle(200*time.Millisecond, func(context.Context) bool {
+			flushCalls.Add(1)
+			return true
+		}, nil, nil) {
+			t.Fatal("duplicate trigger while flushing must stay deferred")
+		}
+		close(blockFlush)
+
+		select {
+		case <-proceeded:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for proceed")
+		}
+		if flushCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 flush call, got %d", flushCalls.Load())
+		}
+		if confirmCalls.Load() != 0 {
+			t.Fatalf("expected no confirmation dialog on successful flush, got %d", confirmCalls.Load())
+		}
+		if !guard.isApproved() {
+			t.Fatal("expected guard to be approved after successful flush")
+		}
+		if !guard.handle(200*time.Millisecond, nil, nil, nil) {
+			t.Fatal("approved guard must allow subsequent close/quit immediately")
+		}
+	})
+
+	t.Run("asks confirmation on explicit flush failure and stays retryable after cancel", func(t *testing.T) {
+		var guard exitFlushGuard
+		confirmStarted := make(chan struct{}, 2)
+		confirmDecision := make(chan bool, 2)
+		proceeded := make(chan struct{}, 1)
+		var flushCalls atomic.Int32
+
+		if guard.handle(
+			200*time.Millisecond,
+			func(context.Context) bool {
+				flushCalls.Add(1)
+				return false
+			},
+			func() bool {
+				confirmStarted <- struct{}{}
+				return <-confirmDecision
+			},
+			func() {
+				proceeded <- struct{}{}
+			},
+		) {
+			t.Fatal("expected initial exit to defer")
+		}
+
+		select {
+		case <-confirmStarted:
+		case <-time.After(time.Second):
+			t.Fatal("expected confirmation prompt when flush returns false")
+		}
+		confirmDecision <- false
+
+		deadline := time.Now().Add(time.Second)
+		for guard.isRunning() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if guard.isRunning() || guard.isApproved() {
+			t.Fatalf("expected canceled exit to reset guard, running=%v approved=%v", guard.isRunning(), guard.isApproved())
+		}
+		select {
+		case <-proceeded:
+			t.Fatal("canceled confirmation must not proceed with exit")
+		default:
+		}
+
+		if guard.handle(
+			200*time.Millisecond,
+			func(context.Context) bool {
+				flushCalls.Add(1)
+				return false
+			},
+			func() bool {
+				confirmStarted <- struct{}{}
+				return <-confirmDecision
+			},
+			func() {
+				proceeded <- struct{}{}
+			},
+		) {
+			t.Fatal("second exit attempt after cancel must run flush again")
+		}
+
+		select {
+		case <-confirmStarted:
+		case <-time.After(time.Second):
+			t.Fatal("expected second confirmation prompt")
+		}
+		confirmDecision <- true
+
+		select {
+		case <-proceeded:
+		case <-time.After(time.Second):
+			t.Fatal("expected confirmed exit to proceed")
+		}
+		if flushCalls.Load() != 2 {
+			t.Fatalf("expected 2 flush attempts, got %d", flushCalls.Load())
+		}
+		if !guard.isApproved() {
+			t.Fatal("expected guard to approve after user confirmed leaving")
+		}
+	})
+
+	t.Run("prompts on bounded unfinished write and skips confirmation on non-interactive exit", func(t *testing.T) {
+		var timeoutGuard exitFlushGuard
+		confirmCalled := make(chan struct{}, 1)
+		proceeded := make(chan struct{}, 1)
+		start := time.Now()
+		timeoutGuard.handle(
+			50*time.Millisecond,
+			func(ctx context.Context) bool {
+				<-ctx.Done()
+				return false
+			},
+			func() bool {
+				confirmCalled <- struct{}{}
+				return true
+			},
+			func() {
+				proceeded <- struct{}{}
+			},
+		)
+		select {
+		case <-confirmCalled:
+		case <-time.After(time.Second):
+			t.Fatal("expected confirmation when bounded flush reports unfinished write")
+		}
+		select {
+		case <-proceeded:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for confirmed exit after bounded flush timeout")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("expected bounded flush timeout, took %v", elapsed)
+		}
+
+		var forcedGuard exitFlushGuard
+		forcedProceeded := make(chan struct{}, 1)
+		forcedGuard.handle(
+			50*time.Millisecond,
+			func(context.Context) bool { return false },
+			nil,
+			func() { forcedProceeded <- struct{}{} },
+		)
+		select {
+		case <-forcedProceeded:
+		case <-time.After(time.Second):
+			t.Fatal("non-interactive exit must not block even when flush returns false")
+		}
+	})
+}
+
+func TestWaitClientStateWritesRespectsContextBound(t *testing.T) {
+	desktop := &Desktop{dataDir: t.TempDir()}
+
+	finished := make(chan struct{})
+	desktop.clientStateWrites.begin()
+	desktop.clientStateMu.Lock()
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		desktop.clientStateMu.Unlock()
+		desktop.clientStateWrites.end()
+		close(finished)
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer waitCancel()
+	if !desktop.flushComposerDrafts(waitCtx, nil) {
+		t.Fatal("expected in-flight client state write to complete within timeout")
+	}
+	<-finished
+
+	stuckRelease := make(chan struct{})
+	stuckDone := make(chan struct{})
+	desktop.clientStateWrites.begin()
+	desktop.clientStateMu.Lock()
+	go func() {
+		<-stuckRelease
+		desktop.clientStateMu.Unlock()
+		desktop.clientStateWrites.end()
+		close(stuckDone)
+	}()
+
+	start := time.Now()
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer shortCancel()
+	if desktop.flushComposerDrafts(shortCtx, nil) {
+		t.Fatal("expected stuck write flush to return false when context expires")
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("expected flushComposerDrafts to respect timeout without blocking on mutex, took %v", elapsed)
+	}
+
+	close(stuckRelease)
+	<-stuckDone
 }
 
 func TestPreloadComposerDraftsBridgeRuntime(t *testing.T) {

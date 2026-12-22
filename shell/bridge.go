@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -20,9 +21,11 @@ type Desktop struct {
 	dataDir string
 	brand   branding
 
-	windowMu        sync.Mutex
-	clientStateMu   sync.Mutex
-	updateMu        sync.Mutex
+	windowMu          sync.Mutex
+	clientStateMu     sync.Mutex
+	clientStateWrites writeTracker
+	quitGuard         exitFlushGuard
+	updateMu          sync.Mutex
 	updates         updateState
 	candidate       *mygo.Update
 	notifyShow      func(mygo.NotificationOptions) error
@@ -217,7 +220,170 @@ func nativeMenuItems(items []contextMenuItem, selectItem func(string)) []*mygo.M
 	return native
 }
 
-const maxComposerDraftsBytes = 32 << 20
+const (
+	maxComposerDraftsBytes    = 32 << 20
+	draftFlushTimeout         = 2 * time.Second
+	sessionEndingWriteTimeout = 200 * time.Millisecond
+)
+
+type writeTracker struct {
+	mu     sync.Mutex
+	active int
+	done   chan struct{}
+}
+
+func (w *writeTracker) begin() {
+	w.mu.Lock()
+	if w.active == 0 {
+		w.done = make(chan struct{})
+	}
+	w.active++
+	w.mu.Unlock()
+}
+
+func (w *writeTracker) end() {
+	w.mu.Lock()
+	w.active--
+	if w.active == 0 && w.done != nil {
+		close(w.done)
+		w.done = nil
+	}
+	w.mu.Unlock()
+}
+
+func (w *writeTracker) wait(ctx context.Context) bool {
+	w.mu.Lock()
+	if w.active == 0 {
+		w.mu.Unlock()
+		return true
+	}
+	done := w.done
+	w.mu.Unlock()
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+type exitFlushGuard struct {
+	mu       sync.Mutex
+	running  bool
+	approved bool
+}
+
+func (g *exitFlushGuard) isApproved() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.approved
+}
+
+func (g *exitFlushGuard) isRunning() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.running
+}
+
+func (g *exitFlushGuard) handle(
+	timeout time.Duration,
+	flush func(context.Context) bool,
+	confirmDiscard func() bool,
+	proceed func(),
+) bool {
+	g.mu.Lock()
+	if g.approved {
+		g.mu.Unlock()
+		return true
+	}
+	if g.running {
+		g.mu.Unlock()
+		return false
+	}
+	g.running = true
+	g.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		saved := true
+		if flush != nil {
+			saved = flush(ctx)
+		}
+		cancel()
+
+		allow := saved
+		if !allow {
+			if confirmDiscard == nil {
+				allow = true
+			} else {
+				allow = confirmDiscard()
+			}
+		}
+
+		g.mu.Lock()
+		g.running = false
+		if allow {
+			g.approved = true
+		}
+		g.mu.Unlock()
+
+		if allow && proceed != nil {
+			proceed()
+		}
+	}()
+	return false
+}
+
+func (d *Desktop) waitClientStateWrites(ctx context.Context) bool {
+	return d.clientStateWrites.wait(ctx)
+}
+
+func (d *Desktop) flushComposerDrafts(ctx context.Context, win *mygo.Window) bool {
+	saved := true
+	if win != nil {
+		if page := win.Page(); page != nil {
+			val, err := page.EvalContext(
+				ctx,
+				"typeof window.__xtworkFlushComposerDrafts === 'function' ? window.__xtworkFlushComposerDrafts() : true",
+			)
+			if err == nil {
+				if ok, isBool := val.(bool); isBool && !ok {
+					saved = false
+				}
+			}
+		}
+	}
+	if !d.waitClientStateWrites(ctx) {
+		saved = false
+	}
+	return saved
+}
+
+func (d *Desktop) confirmDiscardUnsavedDrafts(win *mygo.Window, action, confirmButton string) bool {
+	if !mygo.App.IsReady() {
+		return true
+	}
+	res, err := mygo.Dialog.Message(mygo.MessageOptions{
+		Parent:             win,
+		Type:               mygo.MessageWarning,
+		Title:              d.brand.DisplayName,
+		Message:            "草稿尚未保存",
+		Detail:             "当前草稿保存尚未成功，现在" + action + "可能会丢失未保存草稿，或导致旧草稿再次出现。",
+		Buttons:            []string{"取消", confirmButton},
+		DefaultButton:      0,
+		CancelButton:       0,
+		DestructiveButtons: []int{1},
+	})
+	if err != nil {
+		return true
+	}
+	return res.Button == 1
+}
 
 func (d *Desktop) ReadClientState(kind string) (*string, error) {
 	d.clientStateMu.Lock()
@@ -241,6 +407,8 @@ func (d *Desktop) ReadClientState(kind string) (*string, error) {
 }
 
 func (d *Desktop) WriteClientState(kind, value string) error {
+	d.clientStateWrites.begin()
+	defer d.clientStateWrites.end()
 	d.clientStateMu.Lock()
 	defer d.clientStateMu.Unlock()
 	path, err := d.clientStatePath(kind)
