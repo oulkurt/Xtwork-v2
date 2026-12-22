@@ -20,6 +20,7 @@ import { dirname, join } from "node:path";
 import {
   CompanyAuthService,
   COMPANY_SECRET_REF,
+  normalizeCompanyTeamModels,
   type CompanyAuthServiceOptions,
   type CompanyAuthState,
   type CompanyUrlValidator,
@@ -27,7 +28,6 @@ import {
 import {
   CODING_PLAN_USER_AGENT,
   COMPANY_CHANNEL_ID,
-  COMPANY_DEFAULT_MODEL_ID,
   formatModelSlug,
   MIX_MODEL_ID,
   parseZhipuTeamCredentials,
@@ -243,6 +243,7 @@ export interface CatalogChangeEvent {
   readonly defaultModelSlug: string | null;
   readonly zeroChannelState: boolean;
   readonly enabledModelSlugs: readonly string[];
+  readonly selectCompanyDefault?: boolean;
 }
 
 export interface GatewayCoordinator {
@@ -606,8 +607,8 @@ export class ChannelManager {
       fetchImpl: options.companyAuthOptions?.fetchImpl ?? this.fetchImpl,
       ...(companyValidateUrl ? { validateUrl: companyValidateUrl } : {}),
       now: this.now,
-      onModelsSynced: async (models) => {
-        await this.applyCompanyModelsSynced(models);
+      onModelsSynced: async (models, selectDefault) => {
+        await this.applyCompanyModelsSynced(models, selectDefault);
       },
       onLoggedOut: async () => {
         await this.applyCompanyLoggedOut();
@@ -743,28 +744,9 @@ export class ChannelManager {
     const existingIdx = this.channels.findIndex((c) => c.id === COMPANY_CHANNEL_ID);
     const existing = existingIdx >= 0 ? this.channels[existingIdx] : undefined;
 
-    let mergedModels: StoredChannelModel[];
-    if (models && models.length > 0) {
-      const prevEnabled = new Map(existing?.models.map((m) => [m.id, m.enabled]) ?? []);
-      mergedModels = sanitizeModels(
-        COMPANY_CHANNEL_ID,
-        models.map((m) => ({
-          ...m,
-          enabled: prevEnabled.has(m.id) ? Boolean(prevEnabled.get(m.id)) : m.enabled,
-        })),
-      );
-      if (mergedModels.length > 0 && !mergedModels.some((m) => m.enabled)) {
-        const preferred =
-          mergedModels.find((m) => m.id === COMPANY_DEFAULT_MODEL_ID) ?? mergedModels[0]!;
-        mergedModels = mergedModels.map((m) =>
-          m.id === preferred.id ? { ...m, enabled: true } : m,
-        );
-      }
-    } else if (existing && existing.models.length > 0) {
-      mergedModels = [...existing.models];
-    } else {
-      mergedModels = defaultModelsForProvider("company-team");
-    }
+    const mergedModels = models === undefined
+      ? existing?.models ?? defaultModelsForProvider("company-team")
+      : normalizeCompanyTeamModels(models, { previous: existing?.models ?? [] });
 
     const memberName = this.companyAuth.getState().member?.name;
     const record: StoredChannelRecord = {
@@ -959,7 +941,7 @@ export class ChannelManager {
     return compiled;
   }
 
-  private async syncGatewayAndNotify(): Promise<void> {
+  private async syncGatewayAndNotify(selectCompanyDefault = false): Promise<void> {
     const compiled = await this.compileGatewayChannels();
     let revision: number;
     let defaultSlug: string | null;
@@ -1001,6 +983,7 @@ export class ChannelManager {
       defaultModelSlug: defaultSlug,
       zeroChannelState: zeroState,
       enabledModelSlugs,
+      ...(selectCompanyDefault ? { selectCompanyDefault } : {}),
     });
   }
 
@@ -1060,8 +1043,8 @@ export class ChannelManager {
     return await this.companyAuth.startLogin();
   }
 
-  cancelCompanyLogin(): CompanyAuthState {
-    return this.companyAuth.cancelLogin();
+  cancelCompanyLogin(loginRevision?: number): CompanyAuthState {
+    return this.companyAuth.cancelLogin(loginRevision);
   }
 
   async syncCompanyModels(selectDefault = false): Promise<{
@@ -1077,7 +1060,7 @@ export class ChannelManager {
     return this.getState();
   }
 
-  private async applyCompanyModelsSynced(models: readonly StoredChannelModel[]): Promise<void> {
+  private async applyCompanyModelsSynced(models: readonly StoredChannelModel[], selectDefault: boolean): Promise<void> {
     await this.runSerialized(async () => {
       // Guard against syncModels() vs logout() race: if company account is no longer signed in,
       // discard late model sync results without recreating the team channel or writing metadata.
@@ -1085,8 +1068,11 @@ export class ChannelManager {
         return;
       }
       this.ensureCompanyTeamChannelRecord(models);
-      await this.persistToDisk();
-      await this.syncGatewayAndNotify();
+      try {
+        await this.persistToDisk();
+      } finally {
+        await this.syncGatewayAndNotify(selectDefault);
+      }
     });
   }
 
@@ -1335,6 +1321,10 @@ export class ChannelManager {
 
       const nextModels =
         patch.models !== undefined ? sanitizeModels(current.id, patch.models) : current.models;
+
+      if (isTeam && nextModels.some((model) => !current.models.some((m) => m.id === model.id))) {
+        throw new Error("公司团队渠道仅支持启用或停用账号已获授权的模型。");
+      }
 
       const updated: StoredChannelRecord = {
         ...current,

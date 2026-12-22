@@ -207,6 +207,7 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
       computeReconciledDefaultSelection(
         { instanceId: PI_INSTANCE_ID, model: "default" },
         {
+          selectCompanyDefault: true,
           revision: 2,
           defaultModelSlug: "xiaotong-work-team/deepseek-flash",
           zeroChannelState: false,
@@ -214,6 +215,24 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
         },
       ),
     ).toEqual({ instanceId: PI_INSTANCE_ID, model: "xiaotong-work-team/deepseek-flash" });
+
+    for (const [model, fallback] of [
+      ["default", "xiaotong-work-team/mix"],
+      ["personal/mix", "xiaotong-work-team/mix"],
+      ["xiaotong-work-team/mix", "personal/mix"],
+    ] as const) {
+      expect(
+        computeReconciledDefaultSelection(
+          { instanceId: PI_INSTANCE_ID, model },
+          {
+            revision: 3,
+            defaultModelSlug: fallback,
+            zeroChannelState: false,
+            enabledModelSlugs: [fallback],
+          },
+        ),
+      ).toBeUndefined();
+    }
 
     // Keeps user's still-valid xtworkPi model untouched
     expect(
@@ -248,6 +267,7 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
       computeReconciledDefaultSelection(
         { instanceId: PI_INSTANCE_ID, model: "deleted-ch/old-model" },
         {
+          selectCompanyDefault: true,
           revision: 4,
           defaultModelSlug: "xiaotong-work-team/deepseek-flash",
           zeroChannelState: false,
