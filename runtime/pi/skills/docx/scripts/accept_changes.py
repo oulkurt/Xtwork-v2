@@ -126,7 +126,8 @@ def _setup_libreoffice_macro() -> bool:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Accept all tracked changes in a DOCX file"
+        description="Accept all tracked changes in a DOCX file",
+        epilog=f"Modified by 小瞳 Work v2 from anthropics/skills@e4bb5d960d87126ff3b3a8af1a104b7db67560ba (Apache-2.0): cross-platform LibreOffice temp profile path.",
     )
     parser.add_argument("input_file", help="Input DOCX file with tracked changes")
     parser.add_argument(

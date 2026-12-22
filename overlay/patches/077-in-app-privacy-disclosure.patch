@@ -1,0 +1,170 @@
+diff --git a/apps/web/src/components/settings/SettingsBreadcrumb.tsx b/apps/web/src/components/settings/SettingsBreadcrumb.tsx
+index 8b20e93..5e4c4c1 100644
+--- a/apps/web/src/components/settings/SettingsBreadcrumb.tsx
++++ b/apps/web/src/components/settings/SettingsBreadcrumb.tsx
+@@ -15,6 +15,7 @@ const SETTINGS_BREADCRUMB_LABELS: Readonly<Record<string, string>> = {
+   ...SETTINGS_SECTION_LABELS,
+   "/settings/diagnostics": msg("Diagnostics"),
+   "/settings/open-source-licenses": msg("Open source licenses"),
++  "/settings/privacy": msg("Data & privacy"),
+ };
+ 
+ function settingsBreadcrumbLabel(pathname: string): string | null {
+diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+index 5c55b47..87591ff 100644
+--- a/apps/web/src/components/settings/SettingsScopeSentence.tsx
++++ b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+@@ -64,6 +64,7 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
+   "/settings/access",
+   "/settings/feedback",
+   "/settings/about",
++  "/settings/privacy",
+ ]);
+ 
+ interface SettingsScopeMenuProps {
+diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+index 945d7d9..4da0f38 100644
+--- a/apps/web/src/components/settings/SettingsSidebarNav.tsx
++++ b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+@@ -132,6 +132,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
+ const SETTINGS_DETAIL_PAGE_PARENTS: Readonly<Record<string, SettingsPath>> = {
+   "/settings/diagnostics": "/settings/maintenance",
+   "/settings/open-source-licenses": "/settings/about",
++  "/settings/privacy": "/settings/about",
+ };
+ 
+ // Attached only to the highlighted result, so it runs whenever the highlight lands on a row.
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index 30990c8..2c8bfdf 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -962,7 +962,11 @@ export const SETTINGS_SEARCH_ITEMS = [
+     id: "privacy-policy",
+     title: msg("Privacy policy"),
+     to: "/settings/about",
+-    searchTerms: [msg("telemetry analytics usage data tracking legal opt out")],
++    searchTerms: [
++      msg(
++        "privacy data local storage draft legacy import continuation wecom personal channel feedback install id diagnostics delete offline 隐私 数据 本地存储 草稿 旧版导入 续聊 企业微信 个人渠道 意见箱 安装标识 诊断附件 删除 离线",
++      ),
++    ],
+   },
+   {
+     id: "telemetry-export",
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index 01afdee..5072446 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -9880,6 +9880,10 @@
+   "99ceba64591c9257": "查看诊断",
+   "eb576a5feda7b535": "打开",
+   "66647e8c8123a51f": "查看政策",
++  "a6c86d55687c9729": "数据与隐私",
++  "a4c62f9830ae17c9": "我们如何处理你的数据。",
++  "ef4b2a065aa1a46a": "了解对话、草稿和文件存在哪里、何时会发往外部服务，以及如何清理删除。",
++  "e6bb23066956c654": "依赖项、素材与内置工具的开源许可和第三方声明。",
+   "6d59e1e516e53d17": "查看许可证",
+   "941d08db15f62d17": "已归档",
+   "e122b2428c0d03a5": "打开所有环境",
+diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
+index 1ade9e6..8b4e26a 100644
+--- a/apps/web/src/routeTree.gen.ts
++++ b/apps/web/src/routeTree.gen.ts
+@@ -37,6 +37,7 @@ import { Route as ChatSettingsScheduledTasksRouteImport } from './routes/_chat.s
+ import { Route as ChatSettingsRemoteConnectionsRouteImport } from './routes/_chat.settings.remote-connections'
+ import { Route as ChatSettingsProvidersRouteImport } from './routes/_chat.settings.providers'
+ import { Route as ChatSettingsProjectsRouteImport } from './routes/_chat.settings.projects'
++import { Route as ChatSettingsPrivacyRouteImport } from './routes/_chat.settings.privacy'
+ import { Route as ChatSettingsPluginsRouteImport } from './routes/_chat.settings.plugins'
+ import { Route as ChatSettingsOpenSourceLicensesRouteImport } from './routes/_chat.settings.open-source-licenses'
+ import { Route as ChatSettingsMcpRouteImport } from './routes/_chat.settings.mcp'
+@@ -204,6 +205,11 @@ const ChatSettingsProjectsRoute = ChatSettingsProjectsRouteImport.update({
+   path: '/projects',
+   getParentRoute: () => ChatSettingsRoute,
+ } as any)
++const ChatSettingsPrivacyRoute = ChatSettingsPrivacyRouteImport.update({
++  id: '/privacy',
++  path: '/privacy',
++  getParentRoute: () => ChatSettingsRoute,
++} as any)
+ const ChatSettingsPluginsRoute = ChatSettingsPluginsRouteImport.update({
+   id: '/plugins',
+   path: '/plugins',
+@@ -361,6 +367,7 @@ export interface FileRoutesByFullPath {
+   '/settings/mcp': typeof ChatSettingsMcpRoute
+   '/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
+   '/settings/plugins': typeof ChatSettingsPluginsRoute
++  '/settings/privacy': typeof ChatSettingsPrivacyRoute
+   '/settings/projects': typeof ChatSettingsProjectsRoute
+   '/settings/providers': typeof ChatSettingsProvidersRoute
+   '/settings/remote-connections': typeof ChatSettingsRemoteConnectionsRoute
+@@ -413,6 +420,7 @@ export interface FileRoutesByTo {
+   '/settings/mcp': typeof ChatSettingsMcpRoute
+   '/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
+   '/settings/plugins': typeof ChatSettingsPluginsRoute
++  '/settings/privacy': typeof ChatSettingsPrivacyRoute
+   '/settings/projects': typeof ChatSettingsProjectsRoute
+   '/settings/providers': typeof ChatSettingsProvidersRoute
+   '/settings/remote-connections': typeof ChatSettingsRemoteConnectionsRoute
+@@ -467,6 +475,7 @@ export interface FileRoutesById {
+   '/_chat/settings/mcp': typeof ChatSettingsMcpRoute
+   '/_chat/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
+   '/_chat/settings/plugins': typeof ChatSettingsPluginsRoute
++  '/_chat/settings/privacy': typeof ChatSettingsPrivacyRoute
+   '/_chat/settings/projects': typeof ChatSettingsProjectsRoute
+   '/_chat/settings/providers': typeof ChatSettingsProvidersRoute
+   '/_chat/settings/remote-connections': typeof ChatSettingsRemoteConnectionsRoute
+@@ -521,6 +530,7 @@ export interface FileRouteTypes {
+     | '/settings/mcp'
+     | '/settings/open-source-licenses'
+     | '/settings/plugins'
++    | '/settings/privacy'
+     | '/settings/projects'
+     | '/settings/providers'
+     | '/settings/remote-connections'
+@@ -573,6 +583,7 @@ export interface FileRouteTypes {
+     | '/settings/mcp'
+     | '/settings/open-source-licenses'
+     | '/settings/plugins'
++    | '/settings/privacy'
+     | '/settings/projects'
+     | '/settings/providers'
+     | '/settings/remote-connections'
+@@ -626,6 +637,7 @@ export interface FileRouteTypes {
+     | '/_chat/settings/mcp'
+     | '/_chat/settings/open-source-licenses'
+     | '/_chat/settings/plugins'
++    | '/_chat/settings/privacy'
+     | '/_chat/settings/projects'
+     | '/_chat/settings/providers'
+     | '/_chat/settings/remote-connections'
+@@ -851,6 +863,13 @@ declare module '@tanstack/react-router' {
+       preLoaderRoute: typeof ChatSettingsProjectsRouteImport
+       parentRoute: typeof ChatSettingsRoute
+     }
++    '/_chat/settings/privacy': {
++      id: '/_chat/settings/privacy'
++      path: '/privacy'
++      fullPath: '/settings/privacy'
++      preLoaderRoute: typeof ChatSettingsPrivacyRouteImport
++      parentRoute: typeof ChatSettingsRoute
++    }
+     '/_chat/settings/plugins': {
+       id: '/_chat/settings/plugins'
+       path: '/plugins'
+@@ -1037,6 +1056,7 @@ interface ChatSettingsRouteChildren {
+   ChatSettingsMcpRoute: typeof ChatSettingsMcpRoute
+   ChatSettingsOpenSourceLicensesRoute: typeof ChatSettingsOpenSourceLicensesRoute
+   ChatSettingsPluginsRoute: typeof ChatSettingsPluginsRoute
++  ChatSettingsPrivacyRoute: typeof ChatSettingsPrivacyRoute
+   ChatSettingsProjectsRoute: typeof ChatSettingsProjectsRoute
+   ChatSettingsProvidersRoute: typeof ChatSettingsProvidersRoute
+   ChatSettingsRemoteConnectionsRoute: typeof ChatSettingsRemoteConnectionsRoute
+@@ -1073,6 +1093,7 @@ const ChatSettingsRouteChildren: ChatSettingsRouteChildren = {
+   ChatSettingsMcpRoute: ChatSettingsMcpRoute,
+   ChatSettingsOpenSourceLicensesRoute: ChatSettingsOpenSourceLicensesRoute,
+   ChatSettingsPluginsRoute: ChatSettingsPluginsRoute,
++  ChatSettingsPrivacyRoute: ChatSettingsPrivacyRoute,
+   ChatSettingsProjectsRoute: ChatSettingsProjectsRoute,
+   ChatSettingsProvidersRoute: ChatSettingsProvidersRoute,
+   ChatSettingsRemoteConnectionsRoute: ChatSettingsRemoteConnectionsRoute,

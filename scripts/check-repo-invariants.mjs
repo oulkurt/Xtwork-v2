@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,9 +9,22 @@ const ALLOWED_IM_BRIDGE_DEPS = new Set(["@larksuiteoapi/node-sdk", "@wecom/aibot
 const EXPECTED_VIEW_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
 const CODE_EXTENSIONS = /\.(?:go|ts|tsx|js|mjs|cjs)$/;
+const OFFICE_SKILL_NAMES = ["docx", "pdf", "pptx", "xlsx"];
+const OFFICE_SKILLS_PROVENANCE_PATH = "runtime/pi/skills/OFFICE_SKILLS_PROVENANCE.json";
+const RESTRICTED_OFFICE_SKILL_PATTERNS = [
+  /ADDITIONAL RESTRICTIONS/i,
+  /Extract these materials from the Services/i,
+  /Proprietary\.\s*LICENSE\.txt/i,
+];
 const REQUIRED_LICENSE_FILES = [
   "im-bridge/THIRD_PARTY_NOTICES",
   "plugin-host/THIRD_PARTY_NOTICES",
+  "runtime/pi/skills/THIRD_PARTY_NOTICES",
+  OFFICE_SKILLS_PROVENANCE_PATH,
+  "runtime/pi/skills/docx/LICENSE.txt",
+  "runtime/pi/skills/pdf/LICENSE.txt",
+  "runtime/pi/skills/pptx/LICENSE.txt",
+  "runtime/pi/skills/xlsx/LICENSE.txt",
   "overlay/files/apps/web/public/LICENSE.Kero",
   "overlay/files/apps/web/public/LICENSE.Allo",
   "overlay/files/apps/web/public/LICENSE.trazo",
@@ -26,7 +40,14 @@ function walkFiles(dir, predicate) {
     for (const entry of readdirSync(current, { withFileTypes: true })) {
       const full = join(current, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name === "node_modules" || entry.name === ".git" || entry.name === "dist") continue;
+        if (
+          entry.name === "node_modules" ||
+          entry.name === ".git" ||
+          entry.name === "dist" ||
+          entry.name === "__pycache__"
+        ) {
+          continue;
+        }
         stack.push(full);
       } else if (entry.isFile() && predicate(full, entry.name)) {
         results.push(full);
@@ -40,8 +61,136 @@ function readJson(path) {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
+function sha256File(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
 function pushError(errors, rule, file, message) {
   errors.push({ rule, file, message });
+}
+
+export function checkOfficeSkillsProvenance(rootDir, errors) {
+  const manifestPath = join(rootDir, OFFICE_SKILLS_PROVENANCE_PATH);
+  const existingSkillDirs = OFFICE_SKILL_NAMES.filter((skill) =>
+    existsSync(join(rootDir, "runtime", "pi", "skills", skill)),
+  );
+  if (existingSkillDirs.length === 0 && !existsSync(manifestPath)) {
+    return new Set();
+  }
+
+  for (const skill of existingSkillDirs) {
+    const licenseRel = `runtime/pi/skills/${skill}/LICENSE.txt`;
+    const licensePath = join(rootDir, licenseRel);
+    if (existsSync(licensePath)) {
+      const licenseText = readFileSync(licensePath, "utf8");
+      if (!licenseText.includes("Apache License") || !licenseText.includes("Version 2.0")) {
+        pushError(errors, "office-skill-license", licenseRel, "Office skill LICENSE.txt must contain Apache License Version 2.0");
+      }
+      for (const pattern of RESTRICTED_OFFICE_SKILL_PATTERNS) {
+        if (pattern.test(licenseText)) {
+          pushError(errors, "office-skill-restricted-license", licenseRel, `Office skill LICENSE.txt matches restricted license pattern ${pattern}`);
+        }
+      }
+    }
+
+    const skillMdRel = `runtime/pi/skills/${skill}/SKILL.md`;
+    const skillMdPath = join(rootDir, skillMdRel);
+    if (existsSync(skillMdPath)) {
+      const skillText = readFileSync(skillMdPath, "utf8");
+      for (const pattern of RESTRICTED_OFFICE_SKILL_PATTERNS) {
+        if (pattern.test(skillText)) {
+          pushError(errors, "office-skill-restricted-license", skillMdRel, `Office skill SKILL.md matches restricted license pattern ${pattern}`);
+        }
+      }
+    }
+  }
+
+  if (!existsSync(manifestPath)) {
+    pushError(errors, "office-skills-provenance", OFFICE_SKILLS_PROVENANCE_PATH, "Missing office skills provenance manifest");
+    return new Set();
+  }
+
+  let manifest;
+  try {
+    manifest = readJson(manifestPath);
+  } catch (error) {
+    pushError(
+      errors,
+      "office-skills-provenance",
+      OFFICE_SKILLS_PROVENANCE_PATH,
+      `Invalid JSON in provenance manifest: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return new Set();
+  }
+
+  if (!/^[0-9a-f]{40}$/.test(String(manifest.upstreamCommit ?? ""))) {
+    pushError(errors, "office-skills-provenance", OFFICE_SKILLS_PROVENANCE_PATH, "upstreamCommit must be a 40-char lowercase hex SHA");
+  }
+  if (manifest.upstreamLicense !== "Apache-2.0") {
+    pushError(errors, "office-skills-provenance", OFFICE_SKILLS_PROVENANCE_PATH, 'upstreamLicense must be "Apache-2.0"');
+  }
+  if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+    pushError(errors, "office-skills-provenance", OFFICE_SKILLS_PROVENANCE_PATH, "files array must be non-empty");
+    return new Set();
+  }
+
+  const diskFiles = new Set();
+  for (const skill of OFFICE_SKILL_NAMES) {
+    const dir = join(rootDir, "runtime", "pi", "skills", skill);
+    for (const full of walkFiles(dir, () => true)) {
+      diskFiles.add(relative(rootDir, full).replaceAll("\\", "/"));
+    }
+  }
+
+  const manifestFiles = new Set();
+  const verifiedVerbatimFiles = new Set();
+  for (const entry of manifest.files) {
+    const relPath = typeof entry?.path === "string" ? entry.path : "";
+    if (!relPath || !/^runtime\/pi\/skills\/(?:docx|pdf|pptx|xlsx)\//.test(relPath)) {
+      pushError(errors, "office-skills-provenance", OFFICE_SKILLS_PROVENANCE_PATH, `Invalid provenance file path "${relPath}"`);
+      continue;
+    }
+    if (manifestFiles.has(relPath)) {
+      pushError(errors, "office-skills-provenance", relPath, "Duplicate file entry in provenance manifest");
+      continue;
+    }
+    manifestFiles.add(relPath);
+
+    if (entry.origin !== "upstream-verbatim" && entry.origin !== "upstream-modified") {
+      pushError(errors, "office-skills-provenance", relPath, `Invalid provenance origin "${entry.origin}"`);
+      continue;
+    }
+    if (!/^[0-9a-f]{64}$/.test(String(entry.sha256 ?? "")) || !/^[0-9a-f]{64}$/.test(String(entry.upstreamSha256 ?? ""))) {
+      pushError(errors, "office-skills-provenance", relPath, "sha256 and upstreamSha256 must be 64-char hex digests");
+      continue;
+    }
+    if (entry.origin === "upstream-verbatim" && entry.sha256 !== entry.upstreamSha256) {
+      pushError(errors, "office-skills-provenance", relPath, "upstream-verbatim entry must have sha256 equal to upstreamSha256");
+      continue;
+    }
+
+    const fullPath = join(rootDir, relPath);
+    if (!existsSync(fullPath)) {
+      pushError(errors, "office-skills-provenance", relPath, "File listed in provenance manifest is missing on disk");
+      continue;
+    }
+    const actualSha = sha256File(fullPath);
+    if (actualSha !== entry.sha256) {
+      pushError(errors, "office-skills-provenance", relPath, `SHA-256 mismatch (expected ${entry.sha256}, got ${actualSha})`);
+      continue;
+    }
+    if (entry.origin === "upstream-verbatim") {
+      verifiedVerbatimFiles.add(relPath);
+    }
+  }
+
+  for (const relPath of diskFiles) {
+    if (!manifestFiles.has(relPath)) {
+      pushError(errors, "office-skills-provenance", relPath, "File exists on disk under office skills but is missing from provenance manifest");
+    }
+  }
+
+  return verifiedVerbatimFiles;
 }
 
 export function checkLockAndBrand(rootDir, errors) {
@@ -413,7 +562,8 @@ export function stripQuotedStrings(line) {
   return out;
 }
 
-export function checkDiffNoComments(diffText) {
+export function checkDiffNoComments(diffText, options = {}) {
+  const exemptFiles = options.exemptFiles ?? new Set();
   const violations = [];
   let currentFile = null;
   let lineNumber = 0;
@@ -429,7 +579,7 @@ export function checkDiffNoComments(diffText) {
       lineNumber = Number.parseInt(hunkMatch[1], 10) - 1;
       continue;
     }
-    if (!currentFile || !CODE_EXTENSIONS.test(currentFile)) continue;
+    if (!currentFile || !CODE_EXTENSIONS.test(currentFile) || exemptFiles.has(currentFile)) continue;
     if (line.startsWith("+") && !line.startsWith("+++")) {
       lineNumber += 1;
       const body = line.slice(1);
@@ -462,6 +612,7 @@ export function checkRepositoryInvariants(rootDir, options = {}) {
   const absRoot = resolve(rootDir);
   const errors = [];
   checkLockAndBrand(absRoot, errors);
+  const verifiedVerbatimUpstreamFiles = checkOfficeSkillsProvenance(absRoot, errors);
   checkOverlayPatches(absRoot, errors);
   checkSecurityAndArchitectureBoundaries(absRoot, errors);
   if (options.diffBase) {
@@ -469,7 +620,9 @@ export function checkRepositoryInvariants(rootDir, options = {}) {
       encoding: "utf8",
     });
     if (diffRes.status === 0) {
-      errors.push(...checkDiffNoComments(diffRes.stdout));
+      errors.push(
+        ...checkDiffNoComments(diffRes.stdout, { exemptFiles: verifiedVerbatimUpstreamFiles }),
+      );
     }
   }
   return { errors };

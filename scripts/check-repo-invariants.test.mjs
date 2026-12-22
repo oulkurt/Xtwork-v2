@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import { checkDiffNoComments, checkRepositoryInvariants } from "./check-repo-invariants.mjs";
+import {
+  checkDiffNoComments,
+  checkOfficeSkillsProvenance,
+  checkRepositoryInvariants,
+} from "./check-repo-invariants.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -117,7 +122,7 @@ test("checkRepositoryInvariants catches lock drift, forbidden patches, platform 
   }
 });
 
-test("checkDiffNoComments catches added comments while allowing directives and URLs in strings", () => {
+test("checkDiffNoComments catches added comments while allowing directives, URLs in strings, and verified verbatim upstream files", () => {
   const diff = [
     "+++ b/plugin-host/sample.go",
     "@@ -1,0 +1,6 @@",
@@ -127,11 +132,77 @@ test("checkDiffNoComments catches added comments while allowing directives and U
     "+// forbidden comment",
     "+const x = 1 /* block comment */",
     "+const ok = 2",
+    "+++ b/runtime/pi/skills/pptx/scripts/apply_theme.js",
+    "@@ -1,0 +1,2 @@",
+    "+// upstream apache comment",
+    "+const theme = 1;",
   ].join("\n");
-  const violations = checkDiffNoComments(diff);
-  assert.equal(violations.length, 2);
-  assert.equal(violations[0].line, 4);
-  assert.equal(violations[1].line, 5);
+  const withoutExempt = checkDiffNoComments(diff);
+  assert.equal(withoutExempt.length, 3);
+  const withExempt = checkDiffNoComments(diff, {
+    exemptFiles: new Set(["runtime/pi/skills/pptx/scripts/apply_theme.js"]),
+  });
+  assert.equal(withExempt.length, 2);
+  assert.equal(withExempt[0].line, 4);
+  assert.equal(withExempt[1].line, 5);
+});
+
+test("checkOfficeSkillsProvenance detects restricted licenses, hash drift, and untracked files", () => {
+  const apache = "Apache License\nVersion 2.0, January 2004\n";
+  const skill = "---\nname: docx\ndescription: 文档\nlicense: Complete terms in LICENSE.txt\n---\n";
+  const js = "// upstream comment\nmodule.exports = {};\n";
+  const hash = (text) => createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+  const root = makeFixture({
+    "runtime/pi/skills/docx/LICENSE.txt": apache,
+    "runtime/pi/skills/docx/SKILL.md": skill,
+    "runtime/pi/skills/pptx/scripts/apply_theme.js": js,
+    "runtime/pi/skills/OFFICE_SKILLS_PROVENANCE.json": JSON.stringify({
+      upstreamCommit: "e4bb5d960d87126ff3b3a8af1a104b7db67560ba",
+      upstreamLicense: "Apache-2.0",
+      files: [
+        {
+          path: "runtime/pi/skills/docx/LICENSE.txt",
+          upstreamPath: "skills/docx/LICENSE.txt",
+          origin: "upstream-verbatim",
+          sha256: hash(apache),
+          upstreamSha256: hash(apache),
+        },
+        {
+          path: "runtime/pi/skills/docx/SKILL.md",
+          upstreamPath: "skills/docx/SKILL.md",
+          origin: "upstream-modified",
+          sha256: hash(skill),
+          upstreamSha256: hash("upstream"),
+        },
+        {
+          path: "runtime/pi/skills/pptx/scripts/apply_theme.js",
+          upstreamPath: "skills/pptx/scripts/apply_theme.js",
+          origin: "upstream-verbatim",
+          sha256: hash(js),
+          upstreamSha256: hash(js),
+        },
+      ],
+    }),
+  });
+  try {
+    const cleanErrors = [];
+    const exempt = checkOfficeSkillsProvenance(root, cleanErrors);
+    assert.deepEqual(cleanErrors, []);
+    assert.equal(exempt.has("runtime/pi/skills/pptx/scripts/apply_theme.js"), true);
+    assert.equal(exempt.has("runtime/pi/skills/docx/SKILL.md"), false);
+
+    writeFileSync(join(root, "runtime/pi/skills/docx/LICENSE.txt"), "ADDITIONAL RESTRICTIONS\n");
+    writeFileSync(join(root, "runtime/pi/skills/docx/extra.py"), "print(1)\n");
+    const dirtyErrors = [];
+    const dirtyExempt = checkOfficeSkillsProvenance(root, dirtyErrors);
+    const rules = new Set(dirtyErrors.map((e) => e.rule));
+    assert.equal(rules.has("office-skill-license"), true);
+    assert.equal(rules.has("office-skill-restricted-license"), true);
+    assert.equal(rules.has("office-skills-provenance"), true);
+    assert.equal(dirtyExempt.has("runtime/pi/skills/docx/LICENSE.txt"), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("runtime/pi/pi-shell scrubs product credentials before running child commands", () => {

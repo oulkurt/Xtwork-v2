@@ -1,15 +1,14 @@
 ---
 name: pdf
 description: "读取、总结、编辑与生成 PDF 文件（.pdf）。只读任务（阅读、摘要、提取纯文本或基于 PDF 问答）优先使用内置 Read 工具且不写脚本，超过 100 页时优先用 markitdown；仅在合并、拆分、旋转、加水印、填表单、加解密、提取图片、OCR 或新建 PDF（merge / split / watermark / form / OCR）时调用 PDF 处理库与脚本。"
-license: Proprietary. LICENSE.txt has complete terms
-version: "1.0.5"
+license: Complete terms in LICENSE.txt
 ---
 
 # PDF Processing Guide
 
 ## Overview
 
-This guide defines how to handle PDF files. Read-only tasks must be handled with built-in tools first. Python libraries and scripts are fallback tools for PDF modification, OCR, form filling, or other operations that cannot be completed by direct reading.
+This guide defines how to handle PDF files. Read-only tasks must be handled with built-in tools first. Python libraries and command-line tools are fallback tools for PDF modification, OCR, form filling, or other operations that cannot be completed by direct reading. For advanced features, JavaScript libraries, and detailed examples, see REFERENCE.md. If you need to fill out a PDF form, read FORMS.md and follow its instructions.
 
 ## Read-Only Routing Rules
 
@@ -19,12 +18,10 @@ Use this section for requests like "read this PDF", "summarize this PDF", "answe
    - Do not write Python, JavaScript, shell scripts, or temporary extraction files for simple reading.
    - Do not use the Python examples below for read-only tasks unless the built-in Read tool fails or the user explicitly asks for a generated file.
 
-2. If the PDF has more than 100 pages, prefer markitdown before Python libraries.
-   - First check whether a global `markitdown` command is available.
-   - If global `markitdown` exists, use it directly.
-   - If global `markitdown` is missing, install it globally for the user, then use it.
-   - Do not create wrapper scripts around markitdown.
-   - If installation fails because of network, permissions, or missing Python tooling, say so briefly and fall back to the built-in Read tool or ask which page range to inspect.
+2. If the PDF has more than 100 pages, prefer `markitdown` when available before Python libraries.
+   - First check on demand whether `markitdown` is available (`command -v markitdown`).
+   - If `markitdown` exists, use it directly without creating wrapper scripts around it.
+   - If `markitdown` is missing, do not install it globally or modify the system without explicit user permission; inform the user clearly that `markitdown` is not installed and fall back to the built-in Read tool or ask which page range to inspect.
 
 3. Only move to PDF processing libraries or scripts when the task needs document transformation, complex table extraction, OCR, form filling, image extraction, or PDF generation.
 
@@ -52,21 +49,7 @@ If it exists, convert to Markdown directly:
 markitdown input.pdf
 ```
 
-If `markitdown` is not installed, install it globally before converting. Prefer direct `pip` installation because it is usually faster and has fewer network/toolchain dependencies than Homebrew-based flows.
-
-Before installing, quickly verify the package source/version if tooling is available:
-
-```bash
-python3 -m pip index versions markitdown
-```
-
-Then install:
-
-```bash
-python3 -m pip install --user "markitdown[all]"
-```
-
-After installation, run `markitdown input.pdf`. If the command is not on PATH, try `python3 -m markitdown input.pdf` or use the user's Python user-base bin path.
+If `markitdown` is not installed, do not install it globally or modify the system without explicit user permission. Briefly report that `markitdown` is unavailable and fall back to the built-in Read tool or ask which page range to inspect. Only if the user explicitly approves installing it, use a user-approved isolated environment rather than mutating the global system unprompted.
 
 If the output is too long for the response, inspect or summarize relevant sections instead of dumping the full text. When saving a converted Markdown file is useful, ask only if the user did not already request a file output.
 
@@ -363,3 +346,11 @@ with open("encrypted.pdf", "wb") as output:
 - For JavaScript libraries (pdf-lib), see REFERENCE.md
 - If you need to fill out a PDF form, follow the instructions in FORMS.md
 - For troubleshooting guides, see REFERENCE.md
+
+## Dependencies
+
+Built-in PDF reading uses the app's `Read` tool with no external dependencies. Optional CLI tools and libraries (`markitdown`, `pdfinfo`/`pdftotext`/`pdfimages`/`pdftoppm` from Poppler, `qpdf`, `pdftk`, `pypdf`, `pdfplumber`, `reportlab`, `pypdfium2`, `pytesseract`, `pdf2image`, `pdf-lib`) are not bundled in the desktop app. Check availability on demand before running them; if any required tool or package is missing, inform the user clearly and do not install globally or modify the system without explicit user permission.
+
+## Modification Notice
+
+Modified by 小瞳 Work v2 from `anthropics/skills` commit `e4bb5d960d87126ff3b3a8af1a104b7db67560ba` (Apache License 2.0): localized YAML frontmatter `description` into Chinese, migrated local read-only PDF routing rules (built-in Read tool first, `markitdown` when available for >100-page PDFs) while preserving `FORMS.md` and `REFERENCE.md` references, and added on-demand dependency checks, clear missing-dependency reporting, and no global installation or system modification without explicit user permission.
