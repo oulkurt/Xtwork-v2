@@ -5,6 +5,7 @@ import {
   ArrowUpRightIcon,
   BotIcon,
   CheckCircle2Icon,
+  ChevronRightIcon,
   DownloadIcon,
   FolderOpenIcon,
   Loader2Icon,
@@ -111,8 +112,15 @@ function outcomePriority(item: LegacySessionImportOutcome): number {
 
 function shortPathLabel(fullPath: string): string {
   const parts = fullPath.replaceAll("\\", "/").split("/").filter(Boolean);
-  if (parts.length <= 2) return fullPath;
-  return `…/${parts.slice(-2).join("/")}`;
+  if (parts.length === 0) return fullPath;
+  const leaf = parts[parts.length - 1]!;
+  if (parts.length === 1) return fullPath;
+  const parent = parts[parts.length - 2]!;
+  if (parent.length > 24 || parent.length + leaf.length > 48) {
+    return `…/${leaf}`;
+  }
+  if (parts.length === 2) return fullPath;
+  return `…/${parent}/${leaf}`;
 }
 
 interface ImportOptionsState {
@@ -489,6 +497,26 @@ export function XtworkLegacyImportSection({
   const totalCorruptedPreview = preview
     ? preview.counts.chat.corrupted + preview.counts.agent.corrupted
     : 0;
+  const isAllAlreadyImportedPreview = Boolean(
+    !importResult &&
+      !previewLoading &&
+      !previewError &&
+      !importError &&
+      !importDrifted &&
+      preview &&
+      preview.targetWorkspace.available &&
+      preview.indexDiagnostics.length === 0 &&
+      totalActionable === 0 &&
+      totalCorruptedPreview === 0 &&
+      preview.counts.chat.empty === 0 &&
+      preview.counts.agent.empty === 0 &&
+      totalSkippedExistingPreview > 0 &&
+      preview.sessions.length > 0 &&
+      preview.sessions.every(
+        (session) =>
+          session.action === "skip_existing" && !session.error && session.corruptedLineCount === 0,
+      ),
+  );
 
   const failedOutcomeKeys = importResult
     ? importResult.items.filter((item) => item.status === "failed").map((item) => item.sessionKey)
@@ -504,7 +532,9 @@ export function XtworkLegacyImportSection({
   );
 
   const resultDialogTitle = !importResult
-    ? "确认导入旧版对话"
+    ? isAllAlreadyImportedPreview
+      ? "当前范围已全部导入"
+      : "确认导入旧版对话"
     : importResult.summary.failed > 0
       ? succeededOutcomeCount > 0
         ? `部分对话导入失败（${importResult.summary.failed} 条需处理）`
@@ -648,22 +678,32 @@ export function XtworkLegacyImportSection({
                   </span>
                 }
                 status={
-                  <div className="space-y-1 pt-1">
-                    <details className="text-xs text-muted-foreground">
-                      <summary className="cursor-pointer select-none hover:text-foreground">
-                        目录位置：{shortPathLabel(source.sourceDir)}
+                  <div className="min-w-0 max-w-full space-y-1 pt-1">
+                    <details className="group min-w-0 max-w-full text-xs text-muted-foreground">
+                      <summary
+                        title={source.sourceDir}
+                        className="flex max-w-full min-w-0 cursor-pointer list-none items-start gap-1 rounded-sm select-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden"
+                      >
+                        <ChevronRightIcon
+                          aria-hidden="true"
+                          className="mt-0.5 size-3.5 shrink-0 transition-transform group-open:rotate-90"
+                        />
+                        <span className="shrink-0 whitespace-nowrap">目录位置：</span>
+                        <span className="min-w-0 flex-1 break-all [overflow-wrap:anywhere]">
+                          {shortPathLabel(source.sourceDir)}
+                        </span>
                       </summary>
-                      <div className="mt-1 break-all font-mono text-[11px] text-muted-foreground">
+                      <div className="mt-1 pl-4.5 break-all [overflow-wrap:anywhere] font-mono text-[11px] text-muted-foreground">
                         {source.sourceDir}
                       </div>
                     </details>
                     {source.indexDiagnostics.map((diag, idx) => (
                       <div
                         key={`${diag.kind}:${diag.code}:${idx}`}
-                        className="flex items-center gap-1.5 text-xs text-amber-800 dark:text-amber-300"
+                        className="flex min-w-0 items-start gap-1.5 text-xs text-amber-800 dark:text-amber-300"
                       >
-                        <AlertTriangleIcon className="size-3.5 shrink-0" />
-                        <span>{diag.message}</span>
+                        <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                        <span className="min-w-0 break-words">{diag.message}</span>
                       </div>
                     ))}
                   </div>
@@ -735,8 +775,12 @@ export function XtworkLegacyImportSection({
               {resultDialogTitle}
             </DialogTitle>
             {activeSource ? (
-              <DialogDescription>
-                来源：{activeSource.label} → 无项目工作区
+              <DialogDescription className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
+                <span className="min-w-0 break-words">
+                  <span className="whitespace-nowrap">来源：</span>
+                  {activeSource.label}
+                </span>
+                <span className="whitespace-nowrap">→ 无项目工作区</span>
               </DialogDescription>
             ) : null}
           </DialogHeader>
@@ -973,13 +1017,36 @@ export function XtworkLegacyImportSection({
                       </Alert>
                     ) : null}
 
+                    {isAllAlreadyImportedPreview ? (
+                      <Alert variant="success">
+                        <CheckCircle2Icon />
+                        <AlertTitle>
+                          当前所选 {totalSkippedExistingPreview} 条会话均已导入
+                        </AlertTitle>
+                        <AlertDescription>
+                          这些旧版对话已存在且没有新增消息，无需重复导入；如需检查其他类型，可调整上方筛选范围。
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
                     <div className="xtwork-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                      <span>
-                        待写入 <strong className="text-foreground">{totalActionable}</strong> 条会话
-                      </span>
-                      {totalSkippedExistingPreview > 0 ? (
-                        <span>已存在跳过 {totalSkippedExistingPreview} 条</span>
-                      ) : null}
+                      {isAllAlreadyImportedPreview ? (
+                        <span>
+                          已全部导入{" "}
+                          <strong className="text-foreground">{totalSkippedExistingPreview}</strong>{" "}
+                          条会话
+                        </span>
+                      ) : (
+                        <>
+                          <span>
+                            待写入 <strong className="text-foreground">{totalActionable}</strong>{" "}
+                            条会话
+                          </span>
+                          {totalSkippedExistingPreview > 0 ? (
+                            <span>已存在跳过 {totalSkippedExistingPreview} 条</span>
+                          ) : null}
+                        </>
+                      )}
                       <span>
                         消息 {totalMessagesPreview} 条 / 原始 {totalRawLinesPreview} 行
                       </span>
@@ -1079,12 +1146,18 @@ export function XtworkLegacyImportSection({
                       </div>
                     )}
 
-                    <details className="text-xs text-muted-foreground">
-                      <summary className="cursor-pointer select-none hover:text-foreground">
-                        查看源目录路径与不会迁移的范围说明
+                    <details className="group min-w-0 max-w-full text-xs text-muted-foreground">
+                      <summary className="flex max-w-full min-w-0 cursor-pointer list-none items-center gap-1 rounded-sm select-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+                        <ChevronRightIcon
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 transition-transform group-open:rotate-90"
+                        />
+                        <span>查看源目录路径与不会迁移的范围说明</span>
                       </summary>
-                      <div className="mt-2 space-y-1.5 pl-1">
-                        <div className="break-all font-mono text-[11px]">{preview.sourceDir}</div>
+                      <div className="mt-2 space-y-1.5 pl-4.5">
+                        <div className="break-all [overflow-wrap:anywhere] font-mono text-[11px]">
+                          {preview.sourceDir}
+                        </div>
                         <ul className="space-y-0.5">
                           {preview.notMigratedNotes.map((note, idx) => (
                             <li key={`note:${idx}`}>· {note}</li>
@@ -1138,6 +1211,14 @@ export function XtworkLegacyImportSection({
                   </Button>
                 ) : null}
               </>
+            ) : isAllAlreadyImportedPreview ? (
+              <DialogClose
+                render={
+                  <Button variant="default" disabled={importing}>
+                    完成
+                  </Button>
+                }
+              />
             ) : (
               <>
                 <DialogClose
