@@ -14,7 +14,11 @@ import {
   resolvePlanningDeletionPermission,
 } from "./planningPermissionPolicy.ts";
 import { createPlanningReminderScheduler } from "./planningReminderScheduler.ts";
-import { createPlanningStore, planningNativeCalendarHash } from "./planningStore.ts";
+import {
+  createPlanningStore,
+  PLANNING_OPERATION_CONFLICT_ERROR,
+  planningNativeCalendarHash,
+} from "./planningStore.ts";
 import { createPlanningSyncCoordinator } from "./planningSyncCoordinator.ts";
 import {
   PLANNING_CONFLICT_ERROR,
@@ -486,6 +490,59 @@ describe("planningStore", () => {
 
       const spy = vi.fn();
       expect(spy).not.toHaveBeenCalled();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("deduplicates calendar__create by thread and operationKey across restarts, rejects payload mismatch, and cascade-cleans on delete", () => {
+    const dbPath = createTempDbPath();
+    const now = Date.now();
+    let store = createPlanningStore(dbPath);
+    try {
+      expect(() =>
+        store.createCalendarEventIdempotent(
+          { title: "失败回滚日程", startAt: now, groupId: "missing-group" },
+          { threadId: "thread-a", operationKey: "op-fail" },
+        ),
+      ).toThrow(/日程分组不存在/);
+
+      const first = store.createCalendarEventIdempotent(
+        { title: "幂等日程", startAt: now },
+        { threadId: "thread-a", operationKey: "op-1" },
+      );
+      expect(first.replayed).toBe(false);
+
+      const otherThread = store.createCalendarEventIdempotent(
+        { title: "幂等日程", startAt: now },
+        { threadId: "thread-b", operationKey: "op-1" },
+      );
+      expect(otherThread.replayed).toBe(false);
+      expect(otherThread.event.id).not.toBe(first.event.id);
+      store.close();
+
+      store = createPlanningStore(dbPath);
+      const replayed = store.createCalendarEventIdempotent(
+        { startAt: now, title: "幂等日程" },
+        { threadId: "thread-a", operationKey: "op-1" },
+      );
+      expect(replayed.replayed).toBe(true);
+      expect(replayed.event.id).toBe(first.event.id);
+
+      expect(() =>
+        store.createCalendarEventIdempotent(
+          { title: "不同内容", startAt: now },
+          { threadId: "thread-a", operationKey: "op-1" },
+        ),
+      ).toThrow(PLANNING_OPERATION_CONFLICT_ERROR);
+
+      expect(store.deleteCalendarEvent(first.event.id)).toBe(true);
+      const rawDb = new DatabaseSync(dbPath, { readOnly: true });
+      const keyCount = rawDb
+        .prepare("SELECT COUNT(*) AS count FROM calendar_event_operation_keys WHERE thread_id = ? AND operation_key = ?")
+        .get("thread-a", "op-1") as { count: number };
+      rawDb.close();
+      expect(keyCount.count).toBe(0);
     } finally {
       store.close();
     }

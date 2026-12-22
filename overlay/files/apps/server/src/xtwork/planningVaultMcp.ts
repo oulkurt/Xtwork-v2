@@ -17,6 +17,8 @@ export interface FirstPartyToolSpec extends PluginTool {
 export interface FirstPartyToolInvokeContext {
   readonly threadId: string;
   readonly runId?: string;
+  readonly operationKey?: string;
+  readonly signal?: AbortSignal;
   readonly triggeredBy?: PlanningTriggerSource;
   readonly requestApproval: (
     pluginId: string,
@@ -538,6 +540,9 @@ export async function invokeFirstPartyPlanningVaultTool(
         return { event };
       }
       case "calendar__create": {
+        if (ctx.signal?.aborted) {
+          throw new Error("The plugin tool call was canceled.");
+        }
         const title = optionalString(args, "title");
         const startAt = optionalNumber(args, "startAt");
         if (!title || startAt === undefined) throw new Error("缺少 title 或 startAt");
@@ -547,7 +552,7 @@ export async function invokeFirstPartyPlanningVaultTool(
           const triggerAt = optionalNumber(rec, "triggerAt");
           return triggerAt !== undefined ? [{ triggerAt }] : [];
         });
-        const event = store.createCalendarEvent({
+        const createInput = {
           title,
           notes: optionalString(args, "notes"),
           startAt,
@@ -558,9 +563,18 @@ export async function invokeFirstPartyPlanningVaultTool(
           reminders,
           workspaceId: optionalString(args, "workspaceId"),
           todoId: optionalString(args, "todoId"),
-        });
-        runtime.emitPlanningChanged(["calendar_events", "reminders"]);
-        runtime.syncCoordinator.notifyLocalChanged();
+        };
+        const operationKey = ctx.operationKey?.trim() || undefined;
+        const { event, replayed } = operationKey
+          ? store.createCalendarEventIdempotent(createInput, {
+              threadId: ctx.threadId,
+              operationKey,
+            })
+          : { event: store.createCalendarEvent(createInput), replayed: false };
+        if (!replayed) {
+          runtime.emitPlanningChanged(["calendar_events", "reminders"]);
+          runtime.syncCoordinator.notifyLocalChanged();
+        }
         return { event };
       }
       case "calendar__update": {

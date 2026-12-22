@@ -49,6 +49,28 @@ export const getActivePluginTools = (
 const toolError = (message: string) =>
   new McpSchema.CallToolResult({ isError: true, content: [{ type: "text", text: message }] });
 
+const buildToolSuccessResult = (value: unknown): McpSchema.CallToolResult => {
+  if (typeof value === "string") {
+    return new McpSchema.CallToolResult({
+      isError: false,
+      content: [{ type: "text", text: value }],
+    });
+  }
+  const text = JSON.stringify(value);
+  if (text === undefined) {
+    return new McpSchema.CallToolResult({
+      isError: false,
+      content: [{ type: "text", text: "null" }],
+    });
+  }
+  const parsed: unknown = JSON.parse(text);
+  return new McpSchema.CallToolResult({
+    isError: false,
+    content: [{ type: "text", text }],
+    ...(isRecord(parsed) ? { structuredContent: parsed } : {}),
+  });
+};
+
 const isReadOnlyPluginTool = (tool: PluginTool): boolean =>
   tool.readOnly === true ||
   tool.name.endsWith("__list") ||
@@ -196,39 +218,38 @@ export const layer = Layer.effectDiscard(
                   toolError("Calendar and Obsidian tools are unavailable on IM threads."),
                 );
               }
-              return Effect.tryPromise({
-                try: (signal) =>
-                  invokeFirstPartyPlanningVaultTool(planningVault, spec.name, input, {
-                    threadId: thread.threadId,
-                    ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
-                    triggeredBy: thread.subagent === true ? "delegation" : "user",
-                    requestApproval: (pluginId, toolName, approvalInput) =>
-                      plugins.approvals.require(
-                        {
-                          threadId: thread.threadId,
-                          ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
-                          pluginId,
-                          toolName,
-                          input: approvalInput,
-                        },
+              const request = Context.getOrUndefined(
+                fiber.context,
+                HttpServerRequest.HttpServerRequest,
+              );
+              return requestOperationKey(request, thread, spec.name).pipe(
+                Effect.flatMap((operationKey) =>
+                  Effect.tryPromise({
+                    try: (signal) =>
+                      invokeFirstPartyPlanningVaultTool(planningVault, spec.name, input, {
+                        threadId: thread.threadId,
+                        ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
+                        ...(operationKey !== undefined ? { operationKey } : {}),
                         signal,
-                      ),
+                        triggeredBy: thread.subagent === true ? "delegation" : "user",
+                        requestApproval: (pluginId, toolName, approvalInput) =>
+                          plugins.approvals.require(
+                            {
+                              threadId: thread.threadId,
+                              ...(thread.runId !== undefined ? { runId: thread.runId } : {}),
+                              pluginId,
+                              toolName,
+                              input: approvalInput,
+                            },
+                            signal,
+                          ),
+                      }),
+                    catch: pluginHostError,
                   }),
-                catch: pluginHostError,
-              }).pipe(
+                ),
                 Effect.match({
                   onFailure: (error) => toolError(error.message),
-                  onSuccess: (value) =>
-                    new McpSchema.CallToolResult({
-                      isError: false,
-                      content: [
-                        {
-                          type: "text",
-                          text: typeof value === "string" ? value : JSON.stringify(value),
-                        },
-                      ],
-                      ...(isRecord(value) ? { structuredContent: value } : {}),
-                    }),
+                  onSuccess: buildToolSuccessResult,
                 }),
               );
             }),
@@ -398,17 +419,7 @@ export const layer = Layer.effectDiscard(
                 ),
                 Effect.match({
                   onFailure: (error) => toolError(error.message),
-                  onSuccess: (value) =>
-                    new McpSchema.CallToolResult({
-                      isError: false,
-                      content: [
-                        {
-                          type: "text",
-                          text: typeof value === "string" ? value : JSON.stringify(value),
-                        },
-                      ],
-                      ...(isRecord(value) ? { structuredContent: value } : {}),
-                    }),
+                  onSuccess: buildToolSuccessResult,
                 }),
               );
             }),
