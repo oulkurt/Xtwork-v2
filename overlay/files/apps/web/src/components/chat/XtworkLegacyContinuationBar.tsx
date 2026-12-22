@@ -283,40 +283,40 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
   if (!readiness.ready) {
     const leadText = syncingCompany
       ? isEn
-        ? "Syncing company models… Viewing locally only — nothing is sent."
-        : "正在同步公司模型… 当前仅本地回看，不会发给模型。"
+        ? "Syncing company models — viewing locally only."
+        : "正在同步公司模型，当前只在本机回看。"
       : readiness.kind === "signed-in-no-model"
         ? isEn
           ? "Verified with WeCom, but no models are enabled; viewing locally only."
-          : "已验证企业微信，但暂无可用模型；当前仅本地回看，不会发给模型。"
+          : "已验证企业微信，但暂无可用模型；当前只在本机回看。"
         : readiness.kind === "company-sync-failed"
           ? isEn
             ? "Verified with WeCom, model sync failed; viewing locally only."
-            : "已验证企业微信，模型同步失败；当前仅本地回看，不会发给模型。"
+            : "已验证企业微信，模型同步失败；当前只在本机回看。"
           : readiness.kind === "selected-model-unavailable"
             ? isEn
-              ? "Previous model unavailable; viewing locally only — choose a model before continuing."
-              : "原选模型已移除或停用；当前仅本地回看，不会自动改发给其他渠道。"
+              ? "Previous model unavailable — viewing locally only; choose a model to continue."
+              : "原选模型已不可用，当前只在本机回看，请重选模型后再续聊。"
             : isEn
-              ? "Local review only — imported records are never sent automatically."
-              : "当前仅本地回看，不会自动发给模型。";
+              ? "No model connected — viewing locally only."
+              : "未连接模型，当前只在本机回看。";
 
     const detailText =
       scope === "partial"
         ? isEn
-          ? "After connecting a model, continuing sends only the allowed messages after the legacy divider/context limit (earlier history stays local). Click 'Start fresh topic' to exclude all imported history."
-          : "连接模型后，直接在这条旧对话续聊仅会带上分隔线或上下文范围之后的允许历史给所选渠道（更早记录仍仅留本地）；不想带旧记录可点「改开新话题」。"
+          ? "After connecting a model, continuing sends only the usable part of this legacy chat (earlier messages stay on this device). Click 'Start fresh topic' to start clean."
+          : "连接模型后，续聊只会把这段旧对话中可用的部分发给所选渠道，更早的记录只在本机显示；不想带旧记录可点「改开新话题」。"
         : scope === "none_boundary_unclear"
           ? isEn
-            ? "The original context range for this legacy chat could not be confirmed, so imported history above will not be sent — only your new message."
-            : "这条旧记录无法确认上下文范围，续聊时不会把上方旧记录发给模型，只会发送你新写的内容。"
+            ? "The history range for this legacy chat is unclear, so only your new message will be sent after connecting a model."
+            : "这段旧对话的范围不明确，连接模型后也只会发你新写的内容，不会发上方旧记录。"
           : scope === "unavailable"
             ? isEn
-              ? "Could not confirm the history range for this imported chat. Continue reading locally, retry, or click 'Start fresh topic' before sending."
-              : "暂未确认这条旧记录的历史范围，目前无法带旧历史续聊；你可以重试确认、继续本地回看，或先点「改开新话题」。"
+              ? "History range not confirmed yet. Retry, keep reading locally, or click 'Start fresh topic'."
+              : "暂未确认这段旧对话的范围，可重试、继续本地回看，或点「改开新话题」。"
             : isEn
-              ? "After connecting a model, continuing may send this imported history to the selected channel. Click 'Start fresh topic' to send only new messages."
-              : "连接模型后，直接续聊可能会带上这段对话中的旧版历史给所选渠道；不想带旧记录可先点「改开新话题」。";
+              ? "After connecting a model, continuing may send this legacy chat to the selected channel. Click 'Start fresh topic' to start clean."
+              : "连接模型后，续聊可能会把这段旧对话发给所选渠道；不想带旧记录可点「改开新话题」。";
 
     return (
       <div
@@ -437,15 +437,15 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
   const readyText =
     scope === "partial"
       ? isEn
-        ? `First continuation sends only the allowed history after the legacy divider/context limit to "${channelLabel}" (earlier history stays local).`
-        : `续聊仅会带上分隔线或上下文范围之后的允许历史发给「${channelLabel}」（更早记录仅本地查看）。`
+        ? `Continuing sends only the usable part of this legacy chat to "${channelLabel}". Earlier messages stay on this device.`
+        : `续聊时，只会把这段旧对话中可用的部分发给「${channelLabel}」，更早的记录只在本机显示。`
       : scope === "none_boundary_unclear"
         ? isEn
-          ? `Original context range could not be confirmed: continuing will NOT send imported history above to "${channelLabel}", only your new message.`
-          : `这条旧记录无法确认上下文范围：续聊不会把上方旧记录发给「${channelLabel}」，只发送你新写的内容。`
+          ? `The history range for this legacy chat is unclear. Continuing won't send the messages above to "${channelLabel}"—only your new message.`
+          : `这段旧对话的范围不明确，续聊时不会把上方记录发给「${channelLabel}」，只会发你新写的内容。`
         : isEn
-          ? `First continuation may send this imported history to "${channelLabel}".`
-          : `续聊可能带上这段对话中的旧版历史发给「${channelLabel}」。`;
+          ? `Continuing may send this legacy chat to "${channelLabel}".`
+          : `续聊时，可能会把这段旧对话发给「${channelLabel}」。`;
 
   return (
     <div

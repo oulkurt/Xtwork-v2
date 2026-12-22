@@ -336,8 +336,8 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
     >
       <p className="xtwork-cjk-prose break-words leading-relaxed">
         {isEn
-          ? "Use WeCom badge for company models or configure personal channels. Drafts and attachments stay preserved and are never auto-sent."
-          : "企业微信领工牌核验公司模型权限，或配置个人渠道；草稿与附件会保留，不会自动发送。"}
+          ? "Use a WeCom badge for company models or set up a personal channel. Your draft and attachments stay saved."
+          : "可领企业微信工牌用公司模型，或配置个人渠道；草稿和附件会保留。"}
       </p>
       <div className="flex flex-wrap items-center gap-1.5">
         {canOpenBadge ? (

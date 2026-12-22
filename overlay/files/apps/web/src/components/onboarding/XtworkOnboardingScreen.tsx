@@ -33,16 +33,16 @@ export const ONBOARDING_STARTER_ITEMS: readonly OnboardingStarterItem[] = [
     icon: "todo",
     titleZh: "帮我把这周的工作安排整理成待办清单，先挑出最急的两件",
     titleEn: "Turn this week's work plan into a todo list and highlight the top two urgent items",
-    descZh: "确认后再发送；拆出的待办可在侧栏「待办」同步跟进",
-    descEn: "Send only when ready; track items in sidebar Todo",
+    descZh: "拆出的待办可在侧栏「待办」继续跟进",
+    descEn: "Track extracted items in sidebar Todo",
   },
   {
     id: "parallel-prep",
     icon: "layers",
     titleZh: "帮我筹备本周重点事项：一边整理要点，一边核对需要我拍板的问题",
     titleEn: "Help prepare this week's key milestones: summarize highlights and list decisions I need to make",
-    descZh: "总主管分派多项工作线程并行推进，同目录操作自动排队，卡片里可直接回复",
-    descEn: "Splits parallel work threads with automatic same-folder queueing and inline card replies",
+    descZh: "小瞳会分头跟进，你可以在任务卡片上直接回复",
+    descEn: "Follows up in parallel, and you can reply right on each task card",
   },
   {
     id: "no-project-notes",
@@ -85,26 +85,54 @@ export function XtworkOnboardingScreen({
     channelsState !== null &&
     (channelsState.enabledModelCount > 0 || channelsState.defaultModelSlug === "xtwork/standard");
 
+  const readyChannelName = (() => {
+    if (!channelsState) return null;
+    if (channelsState.defaultModelSlug) {
+      const channelId = channelsState.defaultModelSlug.split("/")[0];
+      const matched = channelsState.channels.find(
+        (channel) => channel.id === channelId && channel.enabled,
+      );
+      if (matched?.name.trim()) return matched.name.trim();
+    }
+    const firstEnabled = channelsState.channels.find(
+      (channel) => channel.enabled && channel.models.some((model) => model.enabled),
+    );
+    return firstEnabled?.name.trim() || null;
+  })();
+
   const modelStatusSummary =
     channelsState === null
       ? isEn
-        ? "Write drafts first and send after connecting a model; legacy chats stay readable without a model."
-        : "先写草稿，连接模型后再发送；没配模型也能导入并回看旧版对话。"
+        ? "No model connected yet — write drafts or import and read legacy chats first."
+        : "未连接模型，可先写草稿或导入回看旧版对话。"
       : hasEnabledModel
-        ? isEn
-          ? "Model ready. Picking an example fills an editable draft without auto-sending."
-          : "模型已就绪，点选示例不会自动发送。"
+        ? channelsState.enabledModelCount === 0 &&
+          channelsState.defaultModelSlug === "xtwork/standard"
+          ? isEn
+            ? "Model ready (default: Standard)"
+            : "模型已就绪（当前默认：标准）"
+          : readyChannelName
+            ? channelsState.enabledModelCount > 1
+              ? isEn
+                ? `Model ready: using ${readyChannelName} (${channelsState.enabledModelCount} models available)`
+                : `模型已就绪：当前使用「${readyChannelName}」，可用 ${channelsState.enabledModelCount} 个模型`
+              : isEn
+                ? `Model ready: using ${readyChannelName}`
+                : `模型已就绪：当前使用「${readyChannelName}」`
+            : isEn
+              ? `Model ready (${channelsState.enabledModelCount} available)`
+              : `模型已就绪，当前可用 ${channelsState.enabledModelCount} 个模型`
         : channelsState.companyAuth.phase === "signed-in" && channelsState.companyAuth.error
           ? isEn
-            ? "Signed in to WeCom, but company model sync failed — retry or add a personal channel inside."
-            : "已登录企业微信，但公司模型同步失败；进入后可重试同步或改配个人渠道。"
+            ? "Verified with WeCom, but model sync failed — retry or add a personal channel inside."
+            : "已验证企业微信，但模型同步失败；进入后可重试或配置个人渠道。"
           : channelsState.companyAuth.phase === "signed-in"
             ? isEn
-              ? "Signed in to WeCom, but no company models are enabled yet."
-              : "已登录企业微信，账号下还没有可用公司模型；进入后可查看渠道或改配个人渠道。"
+              ? "Verified with WeCom, but no company models are enabled yet."
+              : "已验证企业微信，暂无可用公司模型；进入后可查看渠道或配置个人渠道。"
             : isEn
-              ? "Write drafts first and send after connecting a WeCom badge or personal channel."
-              : "先写草稿，连接模型后再发送；进入后可用企业微信领工牌或配置个人渠道。";
+              ? "No model connected yet — write drafts first, then connect WeCom badge or a personal channel inside."
+              : "未连接模型，可先写草稿；进入后可用企业微信领工牌或配置个人渠道。";
 
   return (
     <div
@@ -266,7 +294,15 @@ export function XtworkOnboardingScreen({
         <div className="flex flex-col gap-2">
           {ONBOARDING_STARTER_ITEMS.map((item) => {
             const title = isEn ? item.titleEn : item.titleZh;
-            const desc = isEn ? item.descEn : item.descZh;
+            const chiefName = chiefDraft.name.trim() || (isEn ? "Xiaotong" : "小瞳");
+            const desc =
+              item.id === "parallel-prep"
+                ? isEn
+                  ? `${chiefName} follows up in parallel, and you can reply right on each task card`
+                  : `${chiefName}会分头跟进，你可以在任务卡片上直接回复`
+                : isEn
+                  ? item.descEn
+                  : item.descZh;
             const Icon =
               item.icon === "todo"
                 ? ListChecksIcon

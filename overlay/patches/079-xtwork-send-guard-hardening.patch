@@ -1,8 +1,8 @@
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index 2a8c9d5d..307fe301 100644
+index 2a8c9d5d..5c3f38cf 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -1591,6 +1591,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -1591,6 +1591,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
    const fileSystem = yield* FileSystem.FileSystem;
    const path = yield* Path.Path;
    const providerAdapters = yield* ProviderAdapterRegistryV2;
@@ -13,12 +13,18 @@ index 2a8c9d5d..307fe301 100644
 +          ? Effect.succeed<string | null>(null)
 +          : adapter.validateModelSelection(modelSelection),
 +      ),
-+      Effect.orElseSucceed(() => null),
++      Effect.catch((error) =>
++        Effect.succeed<string | null>(
++          error._tag === "ProviderAdapterRegistryLookupError"
++            ? "该任务指定的模型渠道已移除，无法继续发送。请重新配置渠道，或移除该任务后用当前模型重发。"
++            : "该任务指定的模型渠道当前不可用，无法继续发送。请检查渠道配置后再试。",
++        ),
++      ),
 +    );
    const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
    const providerSessions = yield* ProviderSessionManagerV2;
    const providerSwitchService = yield* ProviderSwitchServiceV2;
-@@ -2566,10 +2575,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -2566,10 +2581,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          failureClass !== undefined &&
          failureClass !== "validation_error" &&
          failedRun?.providerInstanceId === queuedRun.providerInstanceId;
@@ -39,7 +45,7 @@ index 2a8c9d5d..307fe301 100644
              ? []
              : queuedRunsInDeliveryOrder(projection).filter((run) => {
                  const message = projection.messages.find(
-@@ -5817,6 +5833,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -5817,6 +5839,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          cause: `Thread ${command.sourceThreadId} has no worktree yet. Start the side chat once its worktree is set up.`,
        });
      }
@@ -56,7 +62,28 @@ index 2a8c9d5d..307fe301 100644
      if ((yield* findThread(command.targetThreadId)) !== null) {
        return yield* new OrchestratorThreadAlreadyExistsError({
          commandId: command.commandId,
-@@ -7679,6 +7705,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -6369,6 +6401,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       }),
+     );
+ 
++    if (
++      steeringPolicy === "active_steering" &&
++      input.command.type === "queued-message.promote-to-steer" &&
++      (input.modelSelection.instanceId !== targetRun.modelSelection.instanceId ||
++        input.modelSelection.model !== targetRun.modelSelection.model)
++    ) {
++      return yield* new OrchestratorDispatchError({
++        commandId: input.command.commandId,
++        commandType: input.command.type,
++        cause:
++          "这条排队消息指定的模型与当前正在运行的模型不同，不能直接插入当前回复。请等待当前回复结束后处理，或移除后用当前模型重新发送。",
++      });
++    }
++
+     if (steeringPolicy === "active_steering") {
+       const instanceChanged =
+         input.projection.thread.providerInstanceId !== input.modelSelection.instanceId;
+@@ -7679,6 +7725,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          : [];
      const releasedAt = yield* DateTime.now;
      for (const held of heldRunsToRelease) {
@@ -67,7 +94,7 @@ index 2a8c9d5d..307fe301 100644
        yield* emit(
          events,
          command,
-@@ -8597,6 +8627,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8597,6 +8647,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
            undefined);
      const sideChatFork =
        pendingForkTransfer !== undefined && projection.thread.lineage.sideChat === true;
@@ -85,7 +112,7 @@ index 2a8c9d5d..307fe301 100644
      // Opened during the parent's first turn: the digest is the whole context.
      const sideChatWithoutSource =
        sideChatFork && pendingForkTransfer.sourcePoint.runId === undefined;
-@@ -8672,8 +8713,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8672,8 +8733,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          : sourceProjection.runs.filter(
              (candidate) => sourceRun === null || candidate.ordinal > sourceRun.ordinal,
            );
@@ -120,7 +147,7 @@ index 2a8c9d5d..307fe301 100644
          ? null
          : yield* mapDispatchError(command)(
              commandPolicy.decideForkExecution({
-@@ -8786,29 +8852,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8786,29 +8872,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                    }),
                ),
              );
@@ -150,7 +177,7 @@ index 2a8c9d5d..307fe301 100644
      const sideChatParentRunIds = [
        ...sourceRunsAfterFork
          .filter((run) => run.status !== "queued" && run.ordinal >= sourceContextBoundary)
-@@ -9321,7 +9364,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9321,7 +9384,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              providerThreadRef: providerThread.nativeThreadRef,
            };
      const portableForkContext =
@@ -160,7 +187,50 @@ index 2a8c9d5d..307fe301 100644
      const portableForkResolution: OrchestrationV2ContextTransferResolution | null =
        pendingForkTransfer === undefined || portableForkContext === null
          ? null
-@@ -15513,9 +15557,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -11590,6 +11654,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     const emitEvent = emit(events, command);
+     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
+     const modelSelection = queuedRunModelSelection(projection, queuedRun);
++    const unavailableReason = yield* validateModelSelectionForAdapter(modelSelection);
++    if (unavailableReason !== null) {
++      return yield* new OrchestratorDispatchError({
++        commandId: command.commandId,
++        commandType: command.type,
++        cause: unavailableReason,
++      });
++    }
+     const parsedGoalCommand = parseGoalCommand(queuedMessage);
+     const goalCommand =
+       parsedGoalCommand === null ||
+@@ -11684,7 +11756,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         .get(target.providerInstanceId)
+         .pipe(mapDispatchError(command));
+       const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
+-      yield* commandPolicy
++      const deferredPolicy = yield* commandPolicy
+         .decideSteeringExecution({
+           commandId: command.commandId,
+           threadId: command.threadId,
+@@ -11692,6 +11764,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           capabilities,
+         })
+         .pipe(mapDispatchError(command));
++      if (
++        deferredPolicy === "active_steering" &&
++        (modelSelection.instanceId !== target.modelSelection.instanceId ||
++          modelSelection.model !== target.modelSelection.model)
++      ) {
++        return yield* new OrchestratorDispatchError({
++          commandId: command.commandId,
++          commandType: command.type,
++          cause:
++            "这条排队消息指定的模型与当前正在运行的模型不同，不能直接插入当前回复。请等待当前回复结束后处理，或移除后用当前模型重新发送。",
++        });
++      }
+       yield* emitEvent({
+         type: "run.updated",
+         threadId: command.threadId,
+@@ -15513,9 +15597,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              cause: "Retry worktree setup or choose a workspace before resuming the queue.",
            });
          }
@@ -186,7 +256,7 @@ index 2a8c9d5d..307fe301 100644
              events,
              command,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index bfad0a03..395dfaa8 100644
+index bfad0a03..af1913dc 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -322,6 +322,7 @@ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
@@ -283,8 +353,8 @@ index bfad0a03..395dfaa8 100644
 +    activeThread?.lineage.sideChat === true && (serverProjection?.runs.length ?? 0) === 0
 +      ? sideChatForkPredatesParentBoundary
 +        ? navigatorLang === "en"
-+          ? "The main thread started a fresh topic after this empty side chat was opened. Close and reopen a new side chat; your draft is preserved."
-+          : "主对话已开启新话题，当前空侧边对话创建于新话题之前，请关闭后重新发起侧边对话（当前输入已保留）。"
++          ? "The main thread started a fresh topic after this side chat was opened. Your draft stays here—copy it first before closing and opening a new side chat."
++          : "主对话已开始新话题，此侧边对话创建于之前。当前草稿仍保留在这里，如需在新侧边对话继续，请先复制再关闭重开。"
 +        : sideChatParentFreshArmed || sideChatParentHasPendingFreshQueued
 +          ? navigatorLang === "en"
 +            ? "The main thread has a fresh topic pending. Send in the main thread first or cancel fresh topic so this side chat does not inherit old history."
@@ -351,7 +421,7 @@ index bfad0a03..395dfaa8 100644
                                  isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                  bannerItems={
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 83399854..fd8353a0 100644
+index 83399854..6522dcae 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -1003,12 +1003,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
@@ -403,7 +473,7 @@ index 83399854..fd8353a0 100644
      readonly message: string;
    } | null>(null);
    const badgeEnterHeld = useRef(false);
-@@ -1054,12 +1068,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -1054,12 +1068,33 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    const rawProviderBlockReason = !modelReadiness.ready
      ? modelReadiness.shortReason
      : legacyBoundaryBlockReason;
@@ -422,10 +492,27 @@ index 83399854..fd8353a0 100644
 -      ? modelBlockedAttemptNotice.message
 -      : null;
 +    !noticeStale && modelBlockedAttemptNotice ? modelBlockedAttemptNotice.message : null;
++  const externalSendDisabledToastId = `composer-external-send-disabled:${composerDraftTargetKey}`;
++  const activeExternalSendDisabledReason = activePendingProgress
++    ? null
++    : externalSendDisabledReason;
++  const activeExternalSendDisabledToastRef = useRef<string | null>(null);
++  useEffect(() => {
++    if (activeExternalSendDisabledToastRef.current !== null) {
++      toastManager.close(activeExternalSendDisabledToastRef.current);
++      activeExternalSendDisabledToastRef.current = null;
++    }
++    return () => {
++      if (activeExternalSendDisabledToastRef.current !== null) {
++        toastManager.close(activeExternalSendDisabledToastRef.current);
++        activeExternalSendDisabledToastRef.current = null;
++      }
++    };
++  }, [externalSendDisabledToastId, activeExternalSendDisabledReason]);
    const providerSendBlockReason = localOnlyCommand ? null : rawProviderBlockReason;
    const sendDisabledReason =
      externalSendDisabledReason ??
-@@ -2391,8 +2409,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2391,8 +2426,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
              : " 当前草稿与附件已保留，未发送。";
          setModelBlockedAttemptNotice({
            targetKey: composerDraftTargetKey,
@@ -437,7 +524,9 @@ index 83399854..fd8353a0 100644
 +        externalSendDisabledReason &&
 +        (composerSendState.hasSendableContent || promptRef.current.trim().length > 0)
 +      ) {
++        activeExternalSendDisabledToastRef.current = externalSendDisabledToastId;
 +        toastManager.add({
++          id: externalSendDisabledToastId,
 +          type: "warning",
 +          title: badgeLang === "en" ? "Message not sent" : "暂不可发送",
 +          description: externalSendDisabledReason,
@@ -445,7 +534,7 @@ index 83399854..fd8353a0 100644
        }
        return false;
      }
-@@ -2713,6 +2742,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2713,6 +2761,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
          : null,
      );
    const openBadge = () => {
@@ -453,7 +542,7 @@ index 83399854..fd8353a0 100644
      setBadge({
        target: composerDraftTargetKey,
        empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
-@@ -3782,6 +3812,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3782,6 +3831,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
              });
              if (routeKind === "server") void applyThreadModelPick(composerDraftTarget);
            }}
@@ -461,7 +550,7 @@ index 83399854..fd8353a0 100644
            onClose={() => setBadge(null)}
          />
        ) : null}
-@@ -3807,6 +3838,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3807,6 +3857,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            }
            onOpenModelPicker={showModelPicker ? openModelPickerStable : undefined}
            onRefreshProvider={props.onRefreshProviderStatus}
@@ -469,6 +558,78 @@ index 83399854..fd8353a0 100644
          />
        ) : null}
        {!activePendingProgress && multipleModelSelections === null ? (
+diff --git a/apps/web/src/components/chat/QueuedRunsControl.tsx b/apps/web/src/components/chat/QueuedRunsControl.tsx
+index d367ded7..51a07013 100644
+--- a/apps/web/src/components/chat/QueuedRunsControl.tsx
++++ b/apps/web/src/components/chat/QueuedRunsControl.tsx
+@@ -48,6 +48,7 @@ import { GuestMessageName } from "./guestMessageStyle";
+ import { TimelineRowTimestamp } from "./TimelineRowParts";
+ import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessageRow";
+ import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
++import { useNavigatorLang } from "../leader/leaderTypes";
+ 
+ export interface EditQueuedRunRequest {
+   readonly runId: RunId;
+@@ -100,6 +101,7 @@ export function QueuedRunsControl({
+ }) {
+   const gt = useGT();
+   const messages = useMessages();
++  const navigatorLang = useNavigatorLang();
+   const projection = useQuietThreadProjection(
+     scopeThreadRef(props.environmentId, props.threadId),
+   )?.projection;
+@@ -172,10 +174,40 @@ export function QueuedRunsControl({
+   ];
+ 
+   const sendQueuedMessage = async (queuedRunId: RunId) => {
+-    const freshContext = queued.some(
+-      ({ run }) => run.id === queuedRunId && run.freshContext === true,
+-    );
++    const entry = queued.find(({ run }) => run.id === queuedRunId);
++    const freshContext = entry?.run.freshContext === true;
+     if (!canSendRun(freshContext) || steerInFlightRef.current) return;
++    const activeRunSession =
++      activeRun === null
++        ? undefined
++        : projection?.providerSessions.find(
++            (session) => session.providerInstanceId === activeRun.providerInstanceId,
++          );
++    const queuedSelection = entry?.run.modelSelection;
++    const activeSelection = activeRun?.modelSelection;
++    if (
++      !workflow?.canSendNow &&
++      !workflow?.promoteSkipsCompaction &&
++      activeRun !== null &&
++      activeRunSession?.capabilities.turns.supportsActiveSteering !== false &&
++      entry !== undefined &&
++      entry.message?.scheduledTaskId === undefined &&
++      queuedSelection !== undefined &&
++      activeSelection !== undefined &&
++      (queuedSelection.instanceId !== activeSelection.instanceId ||
++        queuedSelection.model !== activeSelection.model)
++    ) {
++      toastManager.add({
++        id: `queued-send-blocked:${props.threadId}`,
++        type: "warning",
++        title: m(msg("Could not send queued message")),
++        description:
++          navigatorLang === "en"
++            ? "This queued message targets a different model than the active reply and can't be injected into it. Wait for the reply to finish, or remove and resend it with the current model."
++            : "这条排队消息指定的模型与当前正在运行的模型不同，不能直接插入当前回复。请等待当前回复结束后处理，或移除后用当前模型重新发送。",
++      });
++      return;
++    }
+     steerInFlightRef.current = true;
+     setBusyRunId(queuedRunId);
+     const result = workflow?.canSendNow
+@@ -194,6 +226,7 @@ export function QueuedRunsControl({
+     if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+       const error = squashAtomCommandFailure(result);
+       toastManager.add({
++        id: `queued-send-blocked:${props.threadId}`,
+         type: "error",
+         title: m(msg("Could not send queued message")),
+         description:
 diff --git a/apps/web/src/components/chat/chatViewSend.ts b/apps/web/src/components/chat/chatViewSend.ts
 index 445d7559..0d7a76ea 100644
 --- a/apps/web/src/components/chat/chatViewSend.ts
@@ -668,7 +829,7 @@ index 6749d2d8..45739477 100644
          assert.isTrue(
            zeroResult._tag === "Failure" &&
 diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
-index a08c86c5..00f6f90d 100644
+index a08c86c5..ebe83629 100644
 --- a/packages/provider-pi/src/server/adapter.ts
 +++ b/packages/provider-pi/src/server/adapter.ts
 @@ -537,6 +537,90 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
@@ -743,7 +904,7 @@ index a08c86c5..00f6f90d 100644
 +    }
 +    if (slug === PI_INHERIT_MODEL_SLUG) {
 +      if (listed.length === 0) {
-+        return "No enabled models are available in 小瞳. Configure a model channel in Settings.";
++        return "当前没有可用的小瞳模型，请先在设置中连接模型渠道后再发送。";
 +      }
 +      return null;
 +    }
@@ -751,12 +912,12 @@ index a08c86c5..00f6f90d 100644
 +      return null;
 +    }
 +    if (listed.length === 0) {
-+      return "No enabled models are available in 小瞳. Configure a model channel in Settings.";
++      return "当前没有可用的小瞳模型，请先在设置中连接模型渠道后再发送。";
 +    }
 +    if (slug.startsWith(COMPANY_PROVIDER + "/")) {
-+      return CHOOSE_MODEL;
++      return "原选公司模型当前不可用，请先切换可用模型后再发送。";
 +    }
-+    return `Selected model '${slug}' is no longer available. Choose an available model before sending.`;
++    return `原选模型「${slug}」已不可用，请移除该任务后用当前模型重发，或恢复原渠道后再试。`;
 +  });
 +
    return ProviderAdapter.ProviderAdapterV2.of({

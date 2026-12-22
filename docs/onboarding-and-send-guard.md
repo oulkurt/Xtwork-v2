@@ -28,8 +28,8 @@
 2. **全入口发送拦截（`overlay/patches/076-xtwork-onboarding-and-send-guard.patch` + `overlay/patches/079-xtwork-send-guard-hardening.patch`）**
    - 统一覆盖主对话与侧边对话的 `ChatComposer`（含 Enter 快捷键与发送按钮）、`useComposerSend`（含引用回复、`@领航员` 分派、`/side` 侧聊与常规发送）、`useComposerResume`（含挂起队列恢复与续跑）、`chatViewSend`（多模型并发）、`useThreadLifecycle`（独立指令）与 `ChatView.sendAppMessage`。
    - 被拦截时完整保留文字、附件与各对话草稿，同一状态仅在一处报告（打开工牌或状态切换/模型就绪时自动清理旧的发送拦截通知，等待同步时不展示旧错误）；窄视口（320px/390px）下提示条文案独占整行，动作按钮自动换行至次行。
-   - **侧聊 `/side` 与新话题边界保护**：旧版导入对话首次成功续聊前、主对话已开启「新话题」（`freshSessionArmed`）或存在排队中的 `freshContext` 任务时，禁止发起新侧聊（含 `/side` 命令、空侧聊与侧栏按钮）；对于预先打开的空侧聊，若主对话已开启或完成新话题导致侧聊分叉点早于主线当前边界，提交前拦截并保留侧聊输入、提示关闭重开，服务端在 `Orchestrator` 中亦跳过早于边界的原生/便携分叉，严禁串发分隔线前后两段历史。
-   - **排队与 Pi 底层跨渠道防回落**：显式选择的个人模型失效且存在其他个人渠道时，`provider-pi` 不再静默回落至其他渠道（保留无显式 `default` 初始默认与直接会话的 `xtwork/standard` 合法回退）；已入队的显式模型（含 `xtwork/standard`）从 `models.json` 消失即在 `Orchestrator` 出队、`queue.resume`、`queued-run.start` 与普通消息发包时保持 `queueHeld: true` 暂停，不批量换绑模型、不被普通发送解开暂停，保留原目标由用户手动移除或重发。
+   - **侧聊 `/side` 与新话题边界保护**：旧版导入对话首次成功续聊前、主对话已开启「新话题」（`freshSessionArmed`）或存在排队中的 `freshContext` 任务时，禁止发起新侧聊（含 `/side` 命令、空侧聊与侧栏按钮）；对于预先打开的空侧聊，若主对话已开启或完成新话题导致侧聊分叉点早于主线当前边界，提交前拦截并保留侧聊输入、提示先复制草稿再关闭重开，`ChatComposer` 外部禁发 toast 按对话稳定 ID 去重并在原因变化、解除或离开时立即关闭旧提示；服务端在 `Orchestrator` 中亦跳过早于边界的原生/便携分叉，严禁串发分隔线前后两段历史。
+   - **排队与 Pi 底层跨渠道防回落**：显式选择的个人模型失效且存在其他个人渠道时，`provider-pi` 不再静默回落至其他渠道（保留无显式 `default` 初始默认与直接会话的 `xtwork/standard` 合法回退）；已入队的显式模型（含 `xtwork/standard`）从 `models.json` 消失或对应提供方实例被删除时，均在 `Orchestrator` 出队、`queue.resume`、`queued-run.start`、`queued-message.promote-to-steer` 与普通消息发包时保持 `queueHeld: true` 暂停，不批量换绑模型、不被普通发送解开暂停，也不允许原目标失效或与当前运行模型不同的旧排队项通过「立即发送」注入运行中的其他回复，保留原任务与线程选择并提示等待或手动重发。
    - **远端会话渠道隔离**：`useModelChannelsState(false)`、`evaluateModelReadiness` 与多模型 `resolveMultipleModelTargets` 在非主桌面环境下均不读取本机渠道缓存，按远端自身模型目录判定。
 3. **旧版记录首次续聊告知（`XtworkLegacyContinuationBar.tsx`）**
    - 在导入对话未被真正非定时新话题（`freshContext: true`）切断之前，依据既有投影事实核对当前选定目标是否已有成功投递记录；首次发送失败或切换至尚未收到旧历史的其他渠道/模型时继续保留简洁范围告知与「改开新话题」入口，新话题切断后不再误提示。
