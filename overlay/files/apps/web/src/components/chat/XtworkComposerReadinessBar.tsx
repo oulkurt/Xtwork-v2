@@ -445,7 +445,7 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {!readiness.ready && !hideCompactBar ? (
+              {!readiness.ready ? (
                 readiness.kind === "no-channel" ? (
                   renderConnectActions(false)
                 ) : (
@@ -475,7 +475,7 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
               </Button>
             </div>
           </div>
-          {expanded && readiness.kind === "no-channel" && !hideCompactBar
+          {expanded && readiness.kind === "no-channel"
             ? renderConnectExpandedPanel()
             : null}
         </div>

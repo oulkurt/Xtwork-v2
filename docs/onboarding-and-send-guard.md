@@ -34,7 +34,7 @@
 3. **旧版记录首次续聊告知（`XtworkLegacyContinuationBar.tsx`）**
    - 在导入对话未被真正非定时新话题（`freshContext: true`）切断之前，依据既有投影事实核对当前选定目标是否已有成功投递记录；首次发送失败或切换至尚未收到旧历史的其他渠道/模型时继续保留简洁范围告知与「改开新话题」入口，新话题切断后不再误提示。
    - 按 `(environmentId, threadId, reconnectEpoch, retryNonce)` 递增请求轮次同步派生策略状态（`useLegacyThreadContinuationPolicy` + `getLegacyBoundaryBlockReason`），从旧记录 A 切到 B 或在 B 返回前切回 A 都会使旧结果立即失效；断线重连后自动重查，失败时提供原地「重试」按钮，且在本地认证 401 时通过 `refreshDesktopPrimaryBearerToken` 重新获取桌面令牌并重试一次。
-   - 策略请求失败或账本缺失时采用 fail-closed 禁止带旧历史续聊，并提供「改开新话题」（`/clear` `freshContext`）入口；模型未就绪时明确提示仅本地回看，模型就绪时告知实际历史范围（完整 / 分隔线后部分 / 边界不明仅发新消息）及目标渠道名称。
+   - 策略请求失败或账本缺失时采用 fail-closed 禁止带旧历史续聊，并提供「改开新话题」（`/clear` `freshContext`）入口；当 `ChatComposer` 展示旧版专属提示条时收起重复的通用 `fresh-session` 提示，无模型开启新话题时中间条只说明新话题边界、下方未发送红色提示保留唯一一套连接动作，模型就绪时继续告知实际历史范围及目标渠道名称。
 
 ## 模型选择器中「标准」的当前含义
 
