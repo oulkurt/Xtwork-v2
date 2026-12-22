@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { assertNoLeakedRuntimeBrand, assertNoLeakedUserVisibleBrand } from "./brandCatalog.mjs";
@@ -17,10 +17,14 @@ import {
 } from "./desktop-packaging.mjs";
 import { brand, build, lock, overlay, readJson, root, run, t3 } from "./project.mjs";
 import {
+  WINDOWS_BUILD_EVIDENCE_FILENAME,
   inspectMacosAppBundle,
+  inspectWindowsReleaseArtifacts,
   parseReleaseBuildOptions,
+  renderWindowsInstallerEntryNsh,
   stageReleaseBundle,
   validateReleasePreflight,
+  validateWindowsInstallerGuardScript,
   verifyEd25519UpdateManifest,
 } from "./release-verification.mjs";
 
@@ -299,8 +303,21 @@ if (isMac) {
     };
   }
 }
-if (isWindows && (buildOptions.winSignCertificate || buildOptions.winSignCommand)) {
+let windowsInstallerGuardSha256 = null;
+if (isWindows) {
+  const guardPath = join(desktop, "installer.windows.nsh");
+  if (!existsSync(guardPath)) {
+    throw new Error(`Missing Windows NSIS install guard script: ${guardPath}`);
+  }
+  const guardSource = readFileSync(guardPath, "utf8");
+  const guardValidation = validateWindowsInstallerGuardScript(guardSource);
+  if (!guardValidation.ok) {
+    throw new Error(`Invalid Windows NSIS install guard script:\n- ${guardValidation.errors.join("\n- ")}`);
+  }
+  windowsInstallerGuardSha256 = createHash("sha256").update(guardSource, "utf8").digest("hex");
+  writeFileSync(join(desktop, "installer.entry.nsh"), renderWindowsInstallerEntryNsh(brand), "utf8");
   config.windows = {
+    installerInclude: "installer.entry.nsh",
     ...(buildOptions.winSignCertificate ? { certificate: buildOptions.winSignCertificate } : {}),
     ...(buildOptions.winSignCommand ? { signCommand: buildOptions.winSignCommand } : {}),
     ...(buildOptions.winTimestampUrl ? { timestampUrl: buildOptions.winTimestampUrl } : {}),
@@ -339,6 +356,38 @@ if (isMac) {
   );
   appResources = join(app, "Contents", "Resources");
   desktopExe = join(app, "Contents", "MacOS", brand.displayName);
+}
+if (isWindows) {
+  const winEvidence = {
+    schemaVersion: 1,
+    mode: buildOptions.mode,
+    hostPlatform: process.platform,
+    targetArch: target.arch,
+    version: brand.version,
+    identifier: brand.identifier,
+    installerInclude: "installer.entry.nsh",
+    installerGuardIncluded: Boolean(windowsInstallerGuardSha256),
+    installerGuardSha256: windowsInstallerGuardSha256,
+  };
+  writeFileSync(join(release, WINDOWS_BUILD_EVIDENCE_FILENAME), `${JSON.stringify(winEvidence, null, 2)}\n`);
+  const installerPath = join(release, `${brand.slug}-setup-${brand.version}-${target.goarch}.exe`);
+  if (!skipInstaller && !skipDmg && process.platform === "win32") {
+    const winAudit = inspectWindowsReleaseArtifacts({
+      targetDir: release,
+      installerPath,
+      expectedBrand: brand,
+      mode: buildOptions.mode,
+    });
+    for (const warning of winAudit.warnings) {
+      console.warn(`[windows-audit] ${warning}`);
+    }
+    if (!winAudit.ok) {
+      throw new Error(`Windows release artifact verification failed:\n- ${winAudit.errors.join("\n- ")}`);
+    }
+    console.log(
+      `Verified Windows artifacts (${buildOptions.mode}): installer=${winAudit.distribution?.installer?.authenticode?.status ?? "unknown"}, guard=${winAudit.distribution?.installerGuardVerified === true}`,
+    );
+  }
 }
 assertNoLeakedUserVisibleBrand(join(appResources, "server", "dist"));
 const packagedPiRuntime = join(appResources, "runtime", "pi");

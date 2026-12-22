@@ -60,6 +60,9 @@ jobs:
           HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
           HAS_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
           HAS_APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD != '' }}
+          HAS_WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 != '' }}
+          HAS_WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD != '' }}
+          HAS_WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND != '' }}
           HAS_XTWORK_UPDATE_PUBLIC_KEY: ${{ secrets.XTWORK_UPDATE_PUBLIC_KEY != '' }}
           HAS_MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY != '' }}
         run: |
@@ -119,6 +122,17 @@ jobs:
                   if (process.env[`HAS_${key}`] !== "true") {
                     errors.push(`Missing required macOS release secret: ${key}`);
                   }
+                }
+              }
+              if (selected.some((entry) => entry.id === "windows-x64")) {
+                const hasPfx =
+                  process.env.HAS_WINDOWS_SIGN_PFX_BASE64 === "true" &&
+                  process.env.HAS_WINDOWS_SIGN_PFX_PASSWORD === "true";
+                const hasSignCommand = process.env.HAS_WINDOWS_SIGN_COMMAND === "true";
+                if (!hasPfx && !hasSignCommand) {
+                  errors.push(
+                    "Missing required Windows release Authenticode secrets: provide WINDOWS_SIGN_PFX_BASE64 + WINDOWS_SIGN_PFX_PASSWORD, or WINDOWS_SIGN_COMMAND",
+                  );
                 }
               }
               if (updatesMode === "signed") {
@@ -223,7 +237,7 @@ jobs:
           echo "XTWORK_MACOS_NOTARY_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
           echo "XTWORK_MACOS_NOTARY_KEYCHAIN_PROFILE=xtwork-release-notary" >> "$GITHUB_ENV"
 
-      - name: Stage optional Windows Authenticode certificate
+      - name: Stage Windows Authenticode certificate
         if: runner.os == 'Windows' && inputs.mode == 'release'
         shell: bash
         env:
@@ -263,6 +277,8 @@ jobs:
         env:
           INPUT_UPDATES_MODE: ${{ inputs.updates_mode }}
           MYGO_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          XTWORK_WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+          XTWORK_WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
           XTWORK_UPDATE_PUBLIC_KEY: ${{ inputs.updates_mode == 'signed' && secrets.XTWORK_UPDATE_PUBLIC_KEY || '' }}
           MYGO_UPDATER_PRIVATE_KEY: ${{ inputs.updates_mode == 'signed' && secrets.MYGO_UPDATER_PRIVATE_KEY || '' }}
         run: |
@@ -330,7 +346,7 @@ jobs:
       - name: Upload verified platform release directory
         uses: actions/upload-artifact@v4
         with:
-          name: xtwork-v2-release-${{ matrix.release_dir }}
+          name: xtwork-v2-${{ inputs.mode }}-${{ matrix.release_dir }}
           path: .build/release-stage/${{ matrix.release_dir }}
           if-no-files-found: error
           retention-days: 14
@@ -359,7 +375,7 @@ jobs:
           set -euo pipefail
           mkdir -p .build/desktop-dist/darwin-arm64 .build/desktop-dist/windows-amd64 .build/desktop-dist/linux-arm64 .build/attestations
           for target in darwin-arm64 windows-amd64 linux-arm64; do
-            SRC=".build/downloaded-stage/xtwork-v2-release-${target}"
+            SRC=".build/downloaded-stage/xtwork-v2-candidate-${target}"
             cp "$SRC/github-release/"* ".build/desktop-dist/${target}/"
             mkdir -p ".build/attestations/${target}"
             cp "$SRC/release-manifest.json" ".build/attestations/${target}/release-manifest.json"

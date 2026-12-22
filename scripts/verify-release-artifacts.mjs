@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseDesktopTargetArg } from "./desktop-packaging.mjs";
@@ -9,6 +10,7 @@ import {
   parseReleaseBuildOptions,
   stageReleaseBundle,
   validateReleasePreflight,
+  validateWindowsReleaseProof,
   verifyEd25519UpdateManifest,
   verifyInstallerArtifactFormat,
 } from "./release-verification.mjs";
@@ -132,6 +134,29 @@ if (preflightOnly) {
       }
     }
 
+    if (target.goos === "windows") {
+      const installerPath = join(targetDir, `${brand.slug}-setup-${brand.version}-${target.goarch}.exe`);
+      if (existsSync(installerPath)) {
+        const installerSha256 = createHash("sha256").update(readFileSync(installerPath)).digest("hex");
+        const attestations = loadPlatformAttestations(attestationDir);
+        const winProof = validateWindowsReleaseProof({
+          targetDir,
+          installerPath,
+          installerSha256,
+          brand,
+          attestation: attestations["windows-amd64"] ?? null,
+          mode,
+        });
+        report.checks.windows = {
+          ok: winProof.ok,
+          hostPlatform: winProof.hostPlatform,
+          distribution: winProof.verified,
+        };
+        report.errors.push(...winProof.errors);
+        report.warnings.push(...winProof.warnings);
+      }
+    }
+
     const updateManifestPath = join(targetDir, `update-${target.mygoReleaseDir}.json`);
     if (existsSync(updateManifestPath)) {
       if (options.manualUpdateOnly) {
@@ -168,6 +193,7 @@ if (preflightOnly) {
         publicKeyBase64,
         manualUpdateOnly: options.manualUpdateOnly,
         requireAllPublicInstallers: mode === "release",
+        platformAttestations: loadPlatformAttestations(attestationDir),
       });
       report.checks.staged = staged.manifest;
       report.errors.push(...staged.errors);
@@ -176,6 +202,8 @@ if (preflightOnly) {
   }
 }
 
+report.errors = [...new Set(report.errors)];
+report.warnings = [...new Set(report.warnings)];
 const ok = report.errors.length === 0;
 if (jsonOutput) {
   console.log(JSON.stringify({ ok, ...report }, null, 2));
@@ -191,6 +219,13 @@ if (jsonOutput) {
         `  macOS DMG (${mac.distribution.dmg.path}): codesign=${mac.distribution.dmg.codesignStrict}, stapled=${mac.distribution.dmg.stapled}, spctl=${mac.distribution.dmg.spctlAccepted}`,
       );
     }
+  }
+  if (report.checks.windows) {
+    const win = report.checks.windows;
+    const auth = win.distribution?.installer?.authenticode;
+    console.log(
+      `  Windows installer: host=${win.hostPlatform}, authenticode=${auth?.status ?? "unverified"}, timestamp=${auth?.hasTimestamp === true}, guard=${win.distribution?.installerGuardVerified === true}`,
+    );
   }
   for (const warning of report.warnings) {
     console.warn(`  [warn] ${warning}`);

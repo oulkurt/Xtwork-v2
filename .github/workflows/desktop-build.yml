@@ -153,7 +153,7 @@ jobs:
       - name: Upload desktop installers
         uses: actions/upload-artifact@v4
         with:
-          name: xtwork-v2-${{ matrix.id }}
+          name: xtwork-v2-candidate-${{ matrix.id }}
           path: ${{ matrix.artifact_paths }}
           if-no-files-found: error
           retention-days: 14
