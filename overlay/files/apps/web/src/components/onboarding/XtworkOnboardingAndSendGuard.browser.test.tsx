@@ -23,6 +23,7 @@ import {
 } from "../../composerDraftStore";
 import type { TerminalContextDraft } from "../../lib/terminalContext";
 import { ChatComposer, type ChatComposerHandle } from "../chat/ChatComposer";
+import { XtworkCompanyBadge } from "../chat/XtworkCompanyBadge";
 import { resetComposerReadinessDismissalForTests } from "../chat/XtworkComposerReadinessBar";
 import {
   getLegacyBoundaryBlockReason,
@@ -44,16 +45,24 @@ import { TooltipProvider } from "../ui/tooltip";
 import {
   resetModelChannelsStoreForTests,
   setModelChannelsStoreForTests,
+  useModelChannelsState,
 } from "../xtwork/modelChannelsStore";
 import { XtworkOnboardingHosts } from "./XtworkOnboardingHosts";
 import { resetXtworkOnboardingUiForTests } from "./xtworkOnboardingStore";
 
 const testEnv = vi.hoisted(() => ({
   primaryEnvironmentId: "local" as EnvironmentId,
+  desktopToken: "test-desktop-bearer",
+  refreshTokenCalls: 0,
 }));
 
 vi.mock("../../environments/primary/desktopAuth", () => ({
-  readDesktopPrimaryBearerToken: async () => "test-desktop-bearer",
+  readDesktopPrimaryBearerToken: async () => testEnv.desktopToken,
+  refreshDesktopPrimaryBearerToken: async () => {
+    testEnv.refreshTokenCalls += 1;
+    testEnv.desktopToken = `refreshed-desktop-bearer-${testEnv.refreshTokenCalls}`;
+    return testEnv.desktopToken;
+  },
 }));
 
 vi.mock("../../state/environments", async (importOriginal) => {
@@ -140,6 +149,8 @@ function makePiProvider(models: ServerProvider["models"], status: ServerProvider
 }
 
 afterEach(() => {
+  testEnv.desktopToken = "test-desktop-bearer";
+  testEnv.refreshTokenCalls = 0;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   resetLeaderDirectorySnapshotForTests();
@@ -329,13 +340,14 @@ it("opens legacy import from first screen without background scanning and withou
   await expect.element(page.getByTestId("xtwork-whatsnew-drawer")).toBeVisible();
 });
 
-it("blocks legacy continuation synchronously on A to B thread switch and ignores late A responses", async () => {
+it("blocks legacy continuation synchronously on A->B and A->B->A switches, recovers via retry/reconnect, and refreshes bearer token on 401", async () => {
   stubDesktopBridge();
   await page.viewport(1280, 900);
 
-  let resolveA!: (res: Response) => void;
-  let resolveB!: (res: Response) => void;
+  const pendingA: Array<(res: Response) => void> = [];
+  const pendingB: Array<(res: Response) => void> = [];
   let callCount = 0;
+  let force401Once = false;
 
   vi.stubGlobal(
     "fetch",
@@ -343,14 +355,19 @@ it("blocks legacy continuation synchronously on A to B thread switch and ignores
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/xtwork/legacy-import/thread-policy")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as { threadId?: string };
+        const headers = new Headers(init?.headers);
         callCount += 1;
+        if (force401Once && headers.get("authorization") === "Bearer test-desktop-bearer") {
+          force401Once = false;
+          return Promise.resolve(new Response(JSON.stringify({ error: "expired" }), { status: 401 }));
+        }
         if (body.threadId === "legacy-chat-a") {
           return new Promise<Response>((resolve) => {
-            resolveA = resolve;
+            pendingA.push(resolve);
           });
         }
         return new Promise<Response>((resolve) => {
-          resolveB = resolve;
+          pendingB.push(resolve);
         });
       }
       return Promise.resolve(jsonResponse({}));
@@ -370,7 +387,11 @@ it("blocks legacy continuation synchronously on A to B thread switch and ignores
   function Harness() {
     const [threadId, setThreadId] = useState("legacy-chat-a");
     const [freshArmed, setFreshArmed] = useState(false);
-    const policy = useLegacyThreadContinuationPolicy(threadId, true);
+    const [online, setOnline] = useState(true);
+    const { policy, retry } = useLegacyThreadContinuationPolicy(threadId, true, {
+      environmentId: "local",
+      connectionOnline: online,
+    });
     const blockReason = getLegacyBoundaryBlockReason({
       enabled: true,
       isPrimaryDesktop: true,
@@ -381,8 +402,14 @@ it("blocks legacy continuation synchronously on A to B thread switch and ignores
     observedRenderBlocks.push({ threadId, blocked: blockReason !== null });
     return (
       <div>
+        <button type="button" data-testid="switch-to-a" onClick={() => setThreadId("legacy-chat-a")}>
+          A
+        </button>
         <button type="button" data-testid="switch-to-b" onClick={() => setThreadId("legacy-chat-b")}>
           B
+        </button>
+        <button type="button" data-testid="toggle-online" onClick={() => setOnline((v) => !v)}>
+          Online
         </button>
         <div data-testid="block-state">{blockReason ?? "ALLOWED"}</div>
         {policy ? (
@@ -398,6 +425,7 @@ it("blocks legacy continuation synchronously on A to B thread switch and ignores
             onStartFreshTopic={() => setFreshArmed(true)}
             onCancelFreshTopic={() => setFreshArmed(false)}
             onOpenBadge={() => {}}
+            onRetryPolicy={retry}
           />
         ) : null}
       </div>
@@ -407,7 +435,7 @@ it("blocks legacy continuation synchronously on A to B thread switch and ignores
   await using _screen = await render(<Harness />, { router: "/" });
   await expect.element(page.getByTestId("block-state")).not.toHaveTextContent("ALLOWED");
 
-  resolveA(jsonResponse({ threadId: "legacy-chat-a", isLegacyThread: true, scope: "full" }));
+  pendingA.shift()!(jsonResponse({ threadId: "legacy-chat-a", isLegacyThread: true, scope: "full" }));
   await expect.element(page.getByTestId("block-state")).toHaveTextContent("ALLOWED");
 
   observedRenderBlocks.length = 0;
@@ -415,21 +443,154 @@ it("blocks legacy continuation synchronously on A to B thread switch and ignores
   await expect.element(page.getByTestId("block-state")).not.toHaveTextContent("ALLOWED");
   const firstRenderForB = observedRenderBlocks.find((entry) => entry.threadId === "legacy-chat-b");
   expect(firstRenderForB?.blocked).toBe(true);
-  expect(callCount).toBe(2);
 
-  resolveB(new Response("err", { status: 500 }));
+  observedRenderBlocks.length = 0;
+  await page.getByTestId("switch-to-a").click();
+  const firstRenderBackToA = observedRenderBlocks.find((entry) => entry.threadId === "legacy-chat-a");
+  expect(firstRenderBackToA?.blocked).toBe(true);
+  await expect.element(page.getByTestId("block-state")).not.toHaveTextContent("ALLOWED");
+  pendingA.shift()!(jsonResponse({ threadId: "legacy-chat-a", isLegacyThread: true, scope: "partial" }));
+  await expect.element(page.getByTestId("block-state")).toHaveTextContent("ALLOWED");
+
+  await page.getByTestId("switch-to-b").click();
+  pendingB.pop()!(new Response("err", { status: 500 }));
   await expect.element(page.getByTestId("xtwork-legacy-continuation-bar")).toHaveAttribute(
     "data-legacy-state",
     "boundary-unavailable",
   );
   await expect.element(page.getByTestId("block-state")).not.toHaveTextContent("ALLOWED");
 
-  await page.getByTestId("legacy-start-fresh-topic-btn").click();
+  force401Once = true;
+  await page.getByTestId("legacy-retry-policy-btn").click();
+  await expect.poll(() => pendingB.length).toBeGreaterThan(0);
+  expect(testEnv.refreshTokenCalls).toBe(1);
+  pendingB.pop()!(jsonResponse({ threadId: "legacy-chat-b", isLegacyThread: true, scope: "full" }));
   await expect.element(page.getByTestId("block-state")).toHaveTextContent("ALLOWED");
+
+  await page.getByTestId("toggle-online").click();
+  await expect.element(page.getByTestId("block-state")).not.toHaveTextContent("ALLOWED");
+  await page.getByTestId("toggle-online").click();
+  await expect.poll(() => pendingB.length).toBeGreaterThan(0);
+  pendingB.pop()!(jsonResponse({ threadId: "legacy-chat-b", isLegacyThread: true, scope: "partial" }));
+  await expect.element(page.getByTestId("block-state")).toHaveTextContent("ALLOWED");
+
+  await page.getByTestId("legacy-start-fresh-topic-btn").click();
   await expect.element(page.getByTestId("xtwork-legacy-continuation-bar")).toHaveAttribute(
     "data-legacy-state",
     "fresh-topic",
   );
+  expect(callCount).toBeGreaterThanOrEqual(6);
+});
+
+it("isolates useModelChannelsState when disabled and keeps badge sync-error state honest while retrying", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+  setModelChannelsStoreForTests({
+    state: {
+      catalogVersion: "test",
+      catalog: [],
+      channels: [],
+      companyAuth: { phase: "signed-out", revision: 1 },
+      oauthSessions: [],
+      defaultModelSlug: null,
+      enabledModelCount: 0,
+      zeroChannelState: true,
+    },
+    loaded: true,
+  });
+
+  let resolveSync!: (response: Response) => void;
+  const signedInFailedState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [],
+    companyAuth: {
+      phase: "signed-in" as const,
+      revision: 2,
+      member: { subject: "u1", userId: 1, name: "Mizu", username: "mizu" },
+      error: "upstream sync timeout",
+    },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: 0,
+    zeroChannelState: true,
+  };
+  const signedInReadyState = {
+    ...signedInFailedState,
+    channels: [
+      {
+        id: "xiaotong-work-team",
+        name: "公司团队",
+        provider: "company-team",
+        baseUrl: "",
+        enabled: true,
+        hasCredentials: true,
+        isTeamChannel: true,
+        mixEnabled: true,
+        immutableFields: [],
+        createdAt: 1,
+        updatedAt: 1,
+        models: [{ id: "mix", name: "混合", enabled: true }],
+      },
+    ],
+    companyAuth: {
+      phase: "signed-in" as const,
+      revision: 3,
+      member: { subject: "u1", userId: 1, name: "Mizu", username: "mizu" },
+    },
+    defaultModelSlug: "xiaotong-work-team/mix",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  };
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return Promise.resolve(jsonResponse(signedInFailedState));
+      }
+      if (url.endsWith("/api/xtwork/channels/company/sync")) {
+        return new Promise<Response>((resolve) => {
+          resolveSync = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({}));
+    }),
+  );
+
+  const onClose = vi.fn();
+
+  function BadgeAndRemoteStoreHarness() {
+    const remoteStore = useModelChannelsState(false);
+    return (
+      <ToastProvider>
+        <div data-testid="remote-store-state">
+          {remoteStore.state === null && !remoteStore.loaded ? "EMPTY" : "LEAKED"}
+        </div>
+        <XtworkCompanyBadge
+          catalog={[]}
+          threadId="t-1"
+          modelName={undefined}
+          canSelect={false}
+          onSelect={() => {}}
+          onClose={onClose}
+        />
+      </ToastProvider>
+    );
+  }
+
+  await using _screen = await render(<BadgeAndRemoteStoreHarness />, { router: "/" });
+  await expect.element(page.getByTestId("remote-store-state")).toHaveTextContent("EMPTY");
+  await expect.element(page.getByRole("heading", { name: "已验证，模型同步失败" })).toBeVisible();
+  await expect.element(page.getByText("upstream sync timeout")).toBeVisible();
+
+  await page.getByRole("button", { name: "重新同步" }).click();
+  await expect.element(page.getByRole("heading", { name: "正在同步公司模型" })).toBeVisible();
+  await expect.element(page.getByText("upstream sync timeout")).not.toBeInTheDocument();
+
+  resolveSync(jsonResponse({ state: signedInReadyState, models: [{ id: "mix", name: "混合", enabled: true }] }));
+  await expect.poll(() => onClose.mock.calls.length).toBeGreaterThan(0);
 });
 
 it("blocks Enter submission in ChatComposer when no model is ready or selected personal model was deleted, preserving draft text and attachments without auto-sending", async () => {
@@ -451,7 +612,10 @@ it("blocks Enter submission in ChatComposer when no model is ready or selected p
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.endsWith("/api/xtwork/model-channels")) {
+      if (
+        url.endsWith("/api/xtwork/model-channels") ||
+        url.endsWith("/api/xtwork/channels/state")
+      ) {
         return jsonResponse(channelsPayload);
       }
       return jsonResponse({});

@@ -83,7 +83,15 @@ export function XtworkReadinessActions({
           ) : (
             <RefreshCwIcon className="size-3" aria-hidden="true" />
           )}
-          <span>{isEn ? "Retry sync" : "重试同步"}</span>
+          <span>
+            {syncingCompany
+              ? isEn
+                ? "Syncing…"
+                : "同步中…"
+              : isEn
+                ? "Sync again"
+                : "重新同步"}
+          </span>
         </Button>
         <Button
           type="button"
@@ -241,14 +249,15 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
     readiness.kind === "model-unselected" ||
     readiness.kind === "provider-unavailable";
 
+  const showAlert = Boolean(blockedAttemptNotice) && !badgeOpen;
+
   const showCompactStrip =
     !readiness.ready &&
     !hideCompactBar &&
     !badgeOpen &&
+    !showAlert &&
     readiness.kind !== "checking" &&
     (isAmber || !dismissed);
-
-  const showAlert = Boolean(blockedAttemptNotice);
 
   if (!showCompactStrip && !showAlert) return null;
 
@@ -264,14 +273,101 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
         ? "No model connected yet"
         : "尚未连接模型"
       : readiness.kind === "signed-in-no-model"
-        ? isEn
-          ? "Signed in to WeCom, but no company models are available"
-          : "已登录企业微信，但暂无可用公司模型"
-        : readiness.kind === "company-sync-failed"
+        ? syncingCompany
           ? isEn
-            ? "Company model sync failed"
-            : "公司模型同步失败"
+            ? "Syncing company models…"
+            : "正在同步公司模型…"
+          : isEn
+            ? "Verified with WeCom, but no company models are available"
+            : "已验证企业微信，暂无可用公司模型"
+        : readiness.kind === "company-sync-failed"
+          ? syncingCompany
+            ? isEn
+              ? "Syncing company models…"
+              : "正在同步公司模型…"
+            : isEn
+              ? "Verified with WeCom, model sync failed"
+              : "已验证，模型同步失败"
           : readiness.shortReason ?? (isEn ? "Selected model is not ready" : "当前所选模型暂不可用");
+
+  const renderConnectActions = (includeDismissCompact: boolean) => (
+    <>
+      <Button
+        type="button"
+        size="xs"
+        variant="default"
+        data-testid="readiness-toggle-setup"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+      >
+        <span>
+          {expanded
+            ? isEn
+              ? "Collapse"
+              : "收起"
+            : isEn
+              ? "Connect model"
+              : "连接模型"}
+        </span>
+        {expanded ? (
+          <ChevronDownIcon className="size-3" aria-hidden="true" />
+        ) : (
+          <ChevronRightIcon className="size-3" aria-hidden="true" />
+        )}
+      </Button>
+      {includeDismissCompact ? (
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          data-testid="readiness-dismiss-btn"
+          onClick={dismissCompact}
+        >
+          {isEn ? "Later" : "稍后再说"}
+        </Button>
+      ) : null}
+    </>
+  );
+
+  const renderConnectExpandedPanel = () => (
+    <div
+      data-testid="readiness-expanded-panel"
+      className="flex flex-col gap-2 border-t border-border/70 px-3 py-2.5 text-muted-foreground"
+    >
+      <p className="xtwork-cjk-prose break-words leading-relaxed">
+        {isEn
+          ? "Use WeCom badge for company models or configure personal channels. Drafts and attachments stay preserved and are never auto-sent."
+          : "企业微信领工牌核验公司模型权限，或配置个人渠道；草稿与附件会保留，不会自动发送。"}
+      </p>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {canOpenBadge ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="default"
+            data-testid="readiness-open-badge-btn"
+            onClick={() => {
+              setExpanded(false);
+              onOpenBadge();
+            }}
+          >
+            <ScanLineIcon className="size-3" aria-hidden="true" />
+            <span>{isEn ? "WeCom badge" : "企业微信领工牌"}</span>
+          </Button>
+        ) : null}
+        <Button
+          type="button"
+          size="xs"
+          variant={canOpenBadge ? "outline" : "default"}
+          data-testid="readiness-open-channels-btn"
+          onClick={() => void navigate({ to: "/settings/channels" })}
+        >
+          <KeyRoundIcon className="size-3" aria-hidden="true" />
+          <span>{isEn ? "Personal channels" : "个人渠道"}</span>
+        </Button>
+      </div>
+    </div>
+  );
 
   return (
     <div
@@ -289,54 +385,26 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
               : "border-border/80 bg-muted/45 text-foreground"
           }`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-3 py-2">
-            <div className="flex min-w-0 flex-1 items-center gap-2">
+          <div className="flex flex-col items-stretch gap-2 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
               {isAmber ? (
                 <AlertCircleIcon
-                  className="size-3.5 shrink-0 text-amber-700 dark:text-amber-300"
+                  className="mt-0.5 size-3.5 shrink-0 text-amber-700 dark:text-amber-300 sm:mt-0"
                   aria-hidden="true"
                 />
               ) : (
-                <CpuIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <CpuIcon
+                  className="mt-0.5 size-3.5 shrink-0 text-muted-foreground sm:mt-0"
+                  aria-hidden="true"
+                />
               )}
-              <span className="xtwork-cjk-prose min-w-0 break-words font-medium">{headline}</span>
+              <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug font-medium">
+                {headline}
+              </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               {readiness.kind === "no-channel" ? (
-                <>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="default"
-                    data-testid="readiness-toggle-setup"
-                    aria-expanded={expanded}
-                    onClick={() => setExpanded((prev) => !prev)}
-                  >
-                    <span>
-                      {expanded
-                        ? isEn
-                          ? "Collapse"
-                          : "收起"
-                        : isEn
-                          ? "Connect model"
-                          : "连接模型"}
-                    </span>
-                    {expanded ? (
-                      <ChevronDownIcon className="size-3" aria-hidden="true" />
-                    ) : (
-                      <ChevronRightIcon className="size-3" aria-hidden="true" />
-                    )}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    data-testid="readiness-dismiss-btn"
-                    onClick={dismissCompact}
-                  >
-                    {isEn ? "Later" : "稍后再说"}
-                  </Button>
-                </>
+                renderConnectActions(true)
               ) : (
                 <XtworkReadinessActions
                   readiness={readiness}
@@ -351,48 +419,12 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
             </div>
           </div>
 
-          {expanded && readiness.kind === "no-channel" ? (
-            <div
-              data-testid="readiness-expanded-panel"
-              className="flex flex-col gap-2 border-t border-border/70 px-3 py-2.5 text-muted-foreground"
-            >
-              <p className="xtwork-cjk-prose leading-relaxed">
-                {isEn
-                  ? "Use WeCom badge for company models or configure personal channels. Drafts and attachments stay preserved and are never auto-sent."
-                  : "企业微信领工牌核验公司模型权限，或配置个人渠道；草稿与附件会保留，不会自动发送。"}
-              </p>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {canOpenBadge ? (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="default"
-                    data-testid="readiness-open-badge-btn"
-                    onClick={() => {
-                      setExpanded(false);
-                      onOpenBadge();
-                    }}
-                  >
-                    <ScanLineIcon className="size-3" aria-hidden="true" />
-                    <span>{isEn ? "WeCom badge" : "企业微信领工牌"}</span>
-                  </Button>
-                ) : null}
-                <Button
-                  type="button"
-                  size="xs"
-                  variant={canOpenBadge ? "outline" : "default"}
-                  data-testid="readiness-open-channels-btn"
-                  onClick={() => void navigate({ to: "/settings/channels" })}
-                >
-                  <KeyRoundIcon className="size-3" aria-hidden="true" />
-                  <span>{isEn ? "Personal channels" : "个人渠道"}</span>
-                </Button>
-              </div>
-            </div>
-          ) : null}
+          {expanded && readiness.kind === "no-channel" ? renderConnectExpandedPanel() : null}
 
-          {readiness.kind === "company-sync-failed" && readiness.detailMessage ? (
-            <div className="border-t border-amber-500/20 px-3 py-1.5 text-[11px] leading-relaxed text-amber-900 dark:text-amber-200">
+          {!syncingCompany &&
+          readiness.kind === "company-sync-failed" &&
+          readiness.detailMessage ? (
+            <div className="xtwork-cjk-prose break-words border-t border-amber-500/20 px-3 py-1.5 text-[11px] leading-relaxed text-amber-900 dark:text-amber-200">
               {readiness.detailMessage}
             </div>
           ) : null}
@@ -403,35 +435,49 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
         <div
           role="alert"
           data-testid="composer-model-blocked-alert"
-          className="xtwork-panel-enter-bottom flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/8 px-3 py-2 text-xs text-destructive"
+          className="xtwork-panel-enter-bottom flex flex-col rounded-xl border border-destructive/30 bg-destructive/8 text-xs text-destructive"
         >
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <AlertCircleIcon className="size-3.5 shrink-0" aria-hidden="true" />
-            <span className="xtwork-cjk-prose min-w-0 break-words">{blockedAttemptNotice}</span>
+          <div className="flex flex-col items-stretch gap-2 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
+              <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0 sm:mt-0" aria-hidden="true" />
+              <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
+                {blockedAttemptNotice}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!readiness.ready && !hideCompactBar ? (
+                readiness.kind === "no-channel" ? (
+                  renderConnectActions(false)
+                ) : (
+                  <XtworkReadinessActions
+                    readiness={readiness}
+                    canOpenBadge={canOpenBadge}
+                    syncingCompany={syncingCompany}
+                    testIdPrefix="blocked-alert"
+                    onOpenBadge={onOpenBadge}
+                    onOpenProviderSetup={onOpenProviderSetup}
+                    onOpenModelPicker={onOpenModelPicker}
+                    onRefreshProvider={onRefreshProvider}
+                  />
+                )
+              ) : null}
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost-muted"
+                aria-label={isEn ? "Dismiss notice" : "收起提示"}
+                onClick={() => {
+                  setExpanded(false);
+                  onDismissBlockedAttempt();
+                }}
+              >
+                <XIcon className="size-3" />
+              </Button>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {!readiness.ready && !showCompactStrip && !hideCompactBar ? (
-              <XtworkReadinessActions
-                readiness={readiness}
-                canOpenBadge={canOpenBadge}
-                syncingCompany={syncingCompany}
-                testIdPrefix="blocked-alert"
-                onOpenBadge={onOpenBadge}
-                onOpenProviderSetup={onOpenProviderSetup}
-                onOpenModelPicker={onOpenModelPicker}
-                onRefreshProvider={onRefreshProvider}
-              />
-            ) : null}
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost-muted"
-              aria-label={isEn ? "Dismiss notice" : "收起提示"}
-              onClick={onDismissBlockedAttempt}
-            >
-              <XIcon className="size-3" />
-            </Button>
-          </div>
+          {expanded && readiness.kind === "no-channel" && !hideCompactBar
+            ? renderConnectExpandedPanel()
+            : null}
         </div>
       ) : null}
     </div>
