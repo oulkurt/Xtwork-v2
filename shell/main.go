@@ -64,7 +64,31 @@ func run() error {
 	notifyCtx, stopNotifications := context.WithCancel(shutdown)
 	defer desktop.waitNotifications()
 	defer stopNotifications()
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if e.SessionEnding {
+			ctx, cancel := context.WithTimeout(context.Background(), sessionEndingWriteTimeout)
+			desktop.waitClientStateWrites(ctx)
+			cancel()
+		} else {
+			win := desktop.currentWindow()
+			var confirm func() bool
+			if shutdown.Err() == nil {
+				confirm = func() bool {
+					return desktop.confirmDiscardUnsavedDrafts(win, "退出", "仍然退出")
+				}
+			}
+			if !desktop.quitGuard.handle(
+				draftFlushTimeout,
+				func(ctx context.Context) bool {
+					return desktop.flushComposerDrafts(ctx, win)
+				},
+				confirm,
+				mygo.App.Quit,
+			) {
+				e.PreventDefault()
+				return
+			}
+		}
 		stopNotifications()
 		ekBridge.stop()
 		server.stop()
@@ -130,6 +154,28 @@ func (d *Desktop) openWindow(brand branding) {
 	d.brand = brand
 	win := mygo.NewWindow(opts)
 	d.setWindow(win)
+	var closeGuard exitFlushGuard
+	win.OnClose(func(e *mygo.CloseEvent) {
+		if d.quitGuard.isApproved() {
+			return
+		}
+		if d.quitGuard.isRunning() {
+			e.PreventDefault()
+			return
+		}
+		if !closeGuard.handle(
+			draftFlushTimeout,
+			func(ctx context.Context) bool {
+				return d.flushComposerDrafts(ctx, win)
+			},
+			func() bool {
+				return d.confirmDiscardUnsavedDrafts(win, "关闭窗口", "仍然关闭")
+			},
+			win.Close,
+		) {
+			e.PreventDefault()
+		}
+	})
 	win.OnClosed(func() {
 		d.clearWindow(win)
 	})
