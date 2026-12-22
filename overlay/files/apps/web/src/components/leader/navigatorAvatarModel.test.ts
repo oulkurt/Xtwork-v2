@@ -53,13 +53,18 @@ function idleSignals(overrides?: Partial<NavigatorWorkSignals>): NavigatorWorkSi
 }
 
 describe("Winkfold avatar catalog & luminance helper", () => {
-  it("exposes all 80 Winkfold avatars across all 4 packs and 10 curated swatches", () => {
-    expect(WINKFOLD_PACKS).toEqual(["doodles", "blocks", "profiles", "bloom"]);
-    expect(WINKFOLD_AVATAR_CATALOG).toHaveLength(80);
-    expect(getWinkfoldPackAvatars("doodles")).toHaveLength(20);
-    expect(getWinkfoldPackAvatars("blocks")).toHaveLength(20);
-    expect(getWinkfoldPackAvatars("profiles")).toHaveLength(32);
-    expect(getWinkfoldPackAvatars("bloom")).toHaveLength(8);
+  it("exposes the complete Winkfold catalog and 10 curated swatches", () => {
+    expect(WINKFOLD_PACKS.map((pack) => [pack, getWinkfoldPackAvatars(pack).length])).toEqual([
+      ["doodles", 20],
+      ["blocks", 26],
+      ["profiles", 32],
+      ["bloom", 8],
+      ["stamps", 16],
+      ["pixels", 16],
+      ["blots", 20],
+      ["bauhaus", 25],
+    ]);
+    expect(WINKFOLD_AVATAR_CATALOG).toHaveLength(163);
     expect(WINKFOLD_AVATAR_SWATCHES).toHaveLength(10);
     for (const pack of WINKFOLD_PACKS) {
       expect(WINKFOLD_PACK_LABELS[pack].zh.length).toBeGreaterThan(0);
@@ -108,7 +113,20 @@ describe("encodeNavigatorAvatar & parseNavigatorAvatar", () => {
     );
   });
 
-  it("parses valid wf:v1 specs across all 4 packs with and without custom tint", () => {
+  it("round-trips every pack-qualified avatar with its default or custom color", () => {
+    for (const entry of WINKFOLD_AVATAR_CATALOG) {
+      const encoded = `wf:v1:${entry.pack}:${entry.slug}`;
+      expect(encodeNavigatorAvatar(entry.id)).toBe(encoded);
+      expect(parseNavigatorAvatar(encoded).entry).toBe(entry);
+      expect(parseNavigatorAvatar(encoded).color).toBe(entry.defaultBg.toLowerCase());
+      const custom = parseNavigatorAvatar(encodeNavigatorAvatar(entry.id, "#ABC"));
+      expect(custom.entry).toBe(entry);
+      expect(custom.encoded).toBe(`${encoded}:#aabbcc`);
+      expect(custom.color).toBe("#aabbcc");
+    }
+  });
+
+  it("parses valid wf:v1 specs with and without custom tint", () => {
     const plain = parseNavigatorAvatar("wf:v1:doodles:winking");
     expect(plain.kind).toBe("winkfold");
     expect(plain.avatarId).toBe("doodles/winking");
@@ -165,33 +183,19 @@ describe("encodeNavigatorAvatar & parseNavigatorAvatar", () => {
     expect(customDefault.customColor).toBe("#108dfb");
   });
 
-  it("deterministically migrates legacy bot:v1 and text avatars via FNV-1a across all 80 avatars", () => {
-    let nonProfileLeaderId = "";
-    let profileLeaderId = "";
-    for (let i = 0; i < 400; i += 1) {
-      const candidate = `leader-seed-${i}`;
-      const res = parseNavigatorAvatar("研", candidate);
-      if (!nonProfileLeaderId && res.pack !== "profiles") {
-        nonProfileLeaderId = candidate;
-      }
-      if (!profileLeaderId && res.pack === "profiles") {
-        profileLeaderId = candidate;
-      }
-      if (nonProfileLeaderId && profileLeaderId) break;
-    }
-    expect(nonProfileLeaderId).toBeTruthy();
-    expect(profileLeaderId).toBeTruthy();
-
-    const migratedNonProfile = parseNavigatorAvatar("bot:v1:rocket:#1E293B", nonProfileLeaderId);
-    expect(migratedNonProfile.pack).not.toBe("profiles");
+  it("keeps the Winkfold 2.0 FNV-1a mapping and colors for legacy bot:v1 and text avatars", () => {
+    expect(parseNavigatorAvatar("研", "leader-pm").avatarId).toBe("doodles/outraged");
+    expect(parseNavigatorAvatar("研", "leader-seed-33").avatarId).toBe("bloom/giddy");
+    const migratedNonProfile = parseNavigatorAvatar("bot:v1:rocket:#1E293B", "leader-seed-86");
+    expect(migratedNonProfile.avatarId).toBe("blocks/ecstatic-pop");
     expect(migratedNonProfile.customColor).toBe("#1e293b");
     expect(migratedNonProfile.color).toBe("#1e293b");
     expect(migratedNonProfile.encoded).toBe(
       `wf:v1:${migratedNonProfile.pack}:${migratedNonProfile.slug}:#1e293b`,
     );
 
-    const migratedProfile = parseNavigatorAvatar("bot:v1:rocket:#1E293B", profileLeaderId);
-    expect(migratedProfile.pack).toBe("profiles");
+    const migratedProfile = parseNavigatorAvatar("bot:v1:rocket:#1E293B", "leader-seed-18");
+    expect(migratedProfile.avatarId).toBe("profiles/bald-moustache");
     expect(migratedProfile.customColor).toBeNull();
     expect(migratedProfile.color).toBe(migratedProfile.entry.defaultBg.toLowerCase());
     expect(migratedProfile.encoded).toBe(`wf:v1:profiles:${migratedProfile.slug}`);
@@ -203,17 +207,17 @@ describe("encodeNavigatorAvatar & parseNavigatorAvatar", () => {
     expect(a1).toEqual(a2);
     expect(a1).toEqual(a3);
     expect(a1).toEqual(a4);
-    expect(WINKFOLD_AVATAR_CATALOG).toContain(a1.entry);
+    expect(a1.avatarId).toBe("profiles/felt-fedora");
 
     const legacyOnly1 = parseNavigatorAvatar("阿");
     const legacyOnly2 = parseNavigatorAvatar("阿");
     expect(legacyOnly1).toEqual(legacyOnly2);
-    expect(WINKFOLD_AVATAR_CATALOG).toContain(legacyOnly1.entry);
+    expect(legacyOnly1.avatarId).toBe("blocks/mischievous-plot");
   });
 });
 
 describe("NavigatorAvatarShuffleBag & pickRandomNavigatorAvatar", () => {
-  it("draws all 80 avatars once per cycle across all 4 packs and avoids repeats across refill boundaries", () => {
+  it("draws every avatar once per cycle and avoids repeats across refill boundaries", () => {
     const bag = new NavigatorAvatarShuffleBag();
     const total = WINKFOLD_AVATAR_CATALOG.length;
     const rng = createSeededRandom(42);
@@ -284,13 +288,13 @@ describe("NavigatorAvatarShuffleBag & pickRandomNavigatorAvatar", () => {
     expect(allIds).toContain(whenAllUsed);
   });
 
-  it("picks across all 4 packs by default, supports pack pinning, and resets cleanly", () => {
+  it("picks across all packs by default, supports pack pinning, and resets cleanly", () => {
     const bag = new NavigatorAvatarShuffleBag();
     const rng = createSeededRandom(7);
     const seenPacks = new Set<string>();
 
     let currentAvatarId = "doodles/sparkling";
-    for (let i = 0; i < 24; i += 1) {
+    for (let i = 0; i < WINKFOLD_AVATAR_CATALOG.length; i += 1) {
       const pick = pickRandomNavigatorAvatar({
         currentAvatarId,
         random: rng,
@@ -306,15 +310,15 @@ describe("NavigatorAvatarShuffleBag & pickRandomNavigatorAvatar", () => {
       seenPacks.add(pick.pack);
       currentAvatarId = pick.avatarId;
     }
-    expect(seenPacks.size).toBe(4);
+    expect(seenPacks).toEqual(new Set(WINKFOLD_PACKS));
 
     bag.reset();
     expect(bag.remaining).toBe(0);
 
-    for (let i = 0; i < 8; i += 1) {
-      const bloomPick = pickRandomNavigatorAvatar({ pack: "bloom", random: rng });
-      expect(bloomPick.pack).toBe("bloom");
-      expect(bloomPick.encoded.startsWith("wf:v1:bloom:")).toBe(true);
+    for (const pack of WINKFOLD_PACKS) {
+      const avatars = getWinkfoldPackAvatars(pack);
+      const picks = avatars.map(() => pickRandomNavigatorAvatar({ pack, random: rng }).avatarId);
+      expect(new Set(picks)).toEqual(new Set(avatars.map((entry) => entry.id)));
     }
   });
 });

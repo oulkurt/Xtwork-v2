@@ -21,7 +21,7 @@ test("CURATED_TRAZO_STICKERS has 40 unique entries with valid groups and labels"
   }
 });
 
-test("built brand-assets-kit dist bundles all 4 Winkfold packs, 40 non-IP Trazo stickers, and Allo font", () => {
+test("built brand-assets-kit dist bundles the complete Winkfold catalog, 40 non-IP Trazo stickers, and Allo font", async () => {
   const winkfoldBundle = join(kitDir, "dist", "winkfold.mjs");
   const trazoBundle = join(kitDir, "dist", "trazo.mjs");
   const alloFont = join(kitDir, "dist", "fonts", "AlloVariable.woff2");
@@ -31,8 +31,10 @@ test("built brand-assets-kit dist bundles all 4 Winkfold packs, 40 non-IP Trazo 
   assert.ok(existsSync(alloFont), "dist/fonts/AlloVariable.woff2 must be emitted");
 
   const winkfoldSource = readFileSync(winkfoldBundle, "utf8");
-  for (const pack of ["doodles", "blocks", "profiles", "bloom"]) {
-    assert.ok(winkfoldSource.includes(`"${pack}"`), `missing Winkfold pack ${pack}`);
+  const { ALL_AVATARS } = await import("@winkfold/avatars/core");
+  assert.equal(new Set(ALL_AVATARS.map((entry) => entry.id)).size, 163);
+  for (const { id } of ALL_AVATARS) {
+    assert.ok(winkfoldSource.includes(`"${id}"`), `missing Winkfold avatar ${id}`);
   }
 
   const trazoSource = readFileSync(trazoBundle, "utf8");

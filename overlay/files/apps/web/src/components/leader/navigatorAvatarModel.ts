@@ -15,8 +15,6 @@ export type AvatarState = "idle" | "thinking" | "working" | "waiting" | "blocked
 export type AvatarMood = "neutral" | "happy";
 export type { WinkfoldAvatarPack, WinkfoldCompiledAvatar };
 
-export const WINKFOLD_PACKS = ["doodles", "blocks", "profiles", "bloom"] as const;
-
 export const WINKFOLD_PACK_LABELS: Readonly<
   Record<WinkfoldAvatarPack, { readonly zh: string; readonly en: string }>
 > = {
@@ -24,6 +22,10 @@ export const WINKFOLD_PACK_LABELS: Readonly<
   blocks: { zh: "积木", en: "Blocks" },
   profiles: { zh: "肖像", en: "Profiles" },
   bloom: { zh: "柔光", en: "Bloom" },
+  stamps: { zh: "邮票", en: "Stamps" },
+  pixels: { zh: "像素", en: "Pixels" },
+  blots: { zh: "墨迹", en: "Blots" },
+  bauhaus: { zh: "包豪斯", en: "Bauhaus" },
 };
 
 export const WINKFOLD_AVATAR_CATALOG: readonly WinkfoldCompiledAvatar[] = WINKFOLD_ALL_AVATARS;
@@ -256,7 +258,7 @@ export const INITIAL_NAVIGATOR_AVATAR_CONTROLLER_STATE: NavigatorAvatarControlle
 
 const DEFAULT_WINKFOLD_AVATAR_ID = "doodles/sparkling";
 const WF_AVATAR_PATTERN =
-  /^wf:v1:(doodles|blocks|profiles|bloom):([a-z0-9-]+)(?::(#[0-9a-f]{3}|#[0-9a-f]{6}))?$/i;
+  /^wf:v1:([a-z0-9-]+:[a-z0-9-]{1,40})(?::(#[0-9a-f]{3}|#[0-9a-f]{6}))?$/i;
 const LEGACY_BOT_AVATAR_PATTERN =
   /^bot:v1:([a-zA-Z0-9_-]+):(#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6})(?::(#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}))?$/;
 const NAVIGATOR_CHANNEL_ORDER: readonly RemoteImChannel[] = ["wechat", "feishu", "wecom"];
@@ -269,34 +271,32 @@ const WORK_STATE_SEVERITY: Readonly<Record<NavigatorWorkState, number>> = {
 };
 
 const AVATAR_BY_ID = new Map<string, WinkfoldCompiledAvatar>();
-const AVATAR_BY_COLON_KEY = new Map<string, WinkfoldCompiledAvatar>();
 const AVATAR_BY_SLUG = new Map<string, WinkfoldCompiledAvatar>();
-const AVATARS_BY_PACK: Readonly<Record<WinkfoldAvatarPack, readonly WinkfoldCompiledAvatar[]>> = (() => {
-  const buckets: Record<WinkfoldAvatarPack, WinkfoldCompiledAvatar[]> = {
-    doodles: [],
-    blocks: [],
-    profiles: [],
-    bloom: [],
-  };
-  for (const entry of WINKFOLD_AVATAR_CATALOG) {
-    AVATAR_BY_ID.set(entry.id.toLowerCase(), entry);
-    AVATAR_BY_COLON_KEY.set(`${entry.pack}:${entry.slug}`.toLowerCase(), entry);
-    if (!AVATAR_BY_SLUG.has(entry.slug.toLowerCase())) {
-      AVATAR_BY_SLUG.set(entry.slug.toLowerCase(), entry);
-    }
-    buckets[entry.pack].push(entry);
-  }
-  return buckets;
-})();
+const AVATARS_BY_PACK = new Map<WinkfoldAvatarPack, WinkfoldCompiledAvatar[]>();
+for (const entry of WINKFOLD_AVATAR_CATALOG) {
+  AVATAR_BY_ID.set(entry.id, entry);
+  if (!AVATAR_BY_SLUG.has(entry.slug)) AVATAR_BY_SLUG.set(entry.slug, entry);
+  const pack = AVATARS_BY_PACK.get(entry.pack);
+  if (pack) pack.push(entry);
+  else AVATARS_BY_PACK.set(entry.pack, [entry]);
+}
+
+export const WINKFOLD_PACKS: readonly WinkfoldAvatarPack[] = [...AVATARS_BY_PACK.keys()];
+
+const LEGACY_WINKFOLD_2_0_AVATARS = [
+  ...getWinkfoldPackAvatars("doodles").slice(0, 20),
+  ...getWinkfoldPackAvatars("blocks").slice(0, 20),
+  ...getWinkfoldPackAvatars("profiles").slice(0, 32),
+  ...getWinkfoldPackAvatars("bloom").slice(0, 8),
+];
 
 export function getWinkfoldAvatarEntry(avatarIdOrPackSlug: string): WinkfoldCompiledAvatar | undefined {
-  const key = avatarIdOrPackSlug.trim().toLowerCase();
-  if (!key) return undefined;
-  return AVATAR_BY_ID.get(key) ?? AVATAR_BY_COLON_KEY.get(key) ?? AVATAR_BY_SLUG.get(key);
+  const key = avatarIdOrPackSlug.trim().toLowerCase().replace(":", "/");
+  return AVATAR_BY_ID.get(key) ?? AVATAR_BY_SLUG.get(key);
 }
 
 export function getWinkfoldPackAvatars(pack: WinkfoldAvatarPack): readonly WinkfoldCompiledAvatar[] {
-  return AVATARS_BY_PACK[pack];
+  return AVATARS_BY_PACK.get(pack)!;
 }
 
 function getDefaultWinkfoldEntry(): WinkfoldCompiledAvatar {
@@ -398,17 +398,9 @@ export function parseNavigatorAvatar(
 ): ResolvedNavigatorAvatar {
   const trimmedRaw = typeof rawAvatar === "string" ? rawAvatar.trim() : "";
   const wfMatch = WF_AVATAR_PATTERN.exec(trimmedRaw);
-  if (wfMatch) {
-    const rawPack = wfMatch[1];
-    const rawSlug = wfMatch[2];
-    const rawColor = wfMatch[3];
-    if (rawPack && rawSlug) {
-      const entry = getWinkfoldAvatarEntry(`${rawPack.toLowerCase()}/${rawSlug.toLowerCase()}`);
-      if (entry) {
-        const customColor = rawColor ? normalizeHexColor(rawColor) : null;
-        return buildResolvedAvatar(entry, customColor);
-      }
-    }
+  if (wfMatch?.[1]) {
+    const entry = getWinkfoldAvatarEntry(wfMatch[1]);
+    if (entry) return buildResolvedAvatar(entry, wfMatch[2] ? normalizeHexColor(wfMatch[2]) : null);
   }
 
   const trimmedLeaderId = typeof leaderId === "string" ? leaderId.trim() : "";
@@ -417,9 +409,8 @@ export function parseNavigatorAvatar(
   }
 
   const seed = trimmedLeaderId || trimmedRaw;
-  const count = WINKFOLD_AVATAR_CATALOG.length;
-  const index = count > 0 ? fnv1a32(seed) % count : 0;
-  const entry = WINKFOLD_AVATAR_CATALOG[index] ?? getDefaultWinkfoldEntry();
+  const index = fnv1a32(seed) % LEGACY_WINKFOLD_2_0_AVATARS.length;
+  const entry = LEGACY_WINKFOLD_2_0_AVATARS[index]!;
 
   const legacyMatch = LEGACY_BOT_AVATAR_PATTERN.exec(trimmedRaw);
   const legacyColor = legacyMatch?.[2] ? normalizeHexColor(legacyMatch[2]) : null;

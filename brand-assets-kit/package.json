@@ -9,7 +9,7 @@
     "build": "node build.mjs"
   },
   "dependencies": {
-    "@winkfold/avatars": "2.0.0",
+    "@winkfold/avatars": "2.5.0",
     "allo-font": "1.2.4",
     "trazo-stickers": "0.8.0"
   },

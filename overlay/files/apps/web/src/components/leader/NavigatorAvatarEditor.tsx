@@ -152,12 +152,12 @@ export function NavigatorAvatarEditor({
         </button>
       </div>
 
-      <div className="min-w-0 space-y-2">
+      <div className="@container min-w-0 space-y-2">
         <div
           data-testid="leader-avatar-pack-tabs"
           role="tablist"
           aria-label={isEn ? "Avatar style packs" : "头像风格系列"}
-          className="grid min-w-0 grid-cols-4 gap-1 rounded-lg border border-border/75 bg-muted/50 p-0.5"
+          className="grid min-w-0 grid-cols-2 gap-1 rounded-lg border border-border/75 bg-muted/50 p-0.5 @[368px]:grid-cols-4 @[736px]:grid-cols-8"
         >
           {WINKFOLD_PACKS.map((pack) => {
             const label = WINKFOLD_PACK_LABELS[pack];
@@ -177,7 +177,7 @@ export function NavigatorAvatarEditor({
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
-                <span className="truncate">{isEn ? label.en : label.zh}</span>
+                <span>{isEn ? label.en : label.zh}</span>
                 <span className="xtwork-tabular shrink-0 text-[10px] opacity-65">{count}</span>
               </button>
             );

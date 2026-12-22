@@ -72,8 +72,14 @@ if (existsSync(join(kubaiKitDir, "package.json"))) {
 }
 
 const brandAssetsKitDir = join(root, "brand-assets-kit");
-if (existsSync(join(brandAssetsKitDir, "package.json"))) {
-  if (!existsSync(join(brandAssetsKitDir, "node_modules", "esbuild"))) {
+const brandAssetsManifest = join(brandAssetsKitDir, "package.json");
+if (existsSync(brandAssetsManifest)) {
+  const winkfoldPackage = join(brandAssetsKitDir, "node_modules", "@winkfold", "avatars", "package.json");
+  if (
+    !existsSync(join(brandAssetsKitDir, "node_modules", "esbuild")) ||
+    !existsSync(winkfoldPackage) ||
+    readJson(winkfoldPackage).version !== readJson(brandAssetsManifest).dependencies["@winkfold/avatars"]
+  ) {
     run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: brandAssetsKitDir });
   }
   run(process.execPath, [join(brandAssetsKitDir, "build.mjs")], { cwd: brandAssetsKitDir });

@@ -1286,6 +1286,10 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
     expect(sanitizeLeaderAvatar("wf:v1:blocks:bright-eyed:#108DFB")).toBe("wf:v1:blocks:bright-eyed:#108dfb");
     expect(sanitizeLeaderAvatar("wf:v1:profiles:tabby-cat")).toBe("wf:v1:profiles:tabby-cat");
     expect(sanitizeLeaderAvatar("wf:v1:bloom:wink:#abc")).toBe("wf:v1:bloom:wink:#abc");
+    expect(sanitizeLeaderAvatar("wf:v1:stamps:under-review")).toBe("wf:v1:stamps:under-review");
+    expect(sanitizeLeaderAvatar("wf:v1:pixels:cat-ears:#ABC")).toBe("wf:v1:pixels:cat-ears:#abc");
+    expect(sanitizeLeaderAvatar("wf:v1:blots:mlem")).toBe("wf:v1:blots:mlem");
+    expect(sanitizeLeaderAvatar("wf:v1:bauhaus:clover:#108DFB")).toBe("wf:v1:bauhaus:clover:#108dfb");
     expect(sanitizeLeaderAvatar("wf:v1:unknown:wink")).toBe("wf:v1:un");
     expect(sanitizeLeaderAvatar("wf:v1:doodles:../evil")).toBe("wf:v1:do");
     expect(sanitizeLeaderAvatar("wf:v1:doodles:winking:nothex")).toBe("wf:v1:do");
@@ -1398,13 +1402,14 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
               new Request(`http://localhost/api/xtwork/im/leaders/${postCreate.json.leader.id}/update`, {
                 method: "POST",
                 headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
-                body: JSON.stringify({ avatar: "wf:v1:bloom:wink:#108DFB" }),
+                body: JSON.stringify({ avatar: "wf:v1:stamps:wink:#108DFB" }),
               }),
             );
             return { status: res.status, json: (await res.json()) as { leader: { avatar: string } } };
           });
           expect(postWinkfold.status).toBe(200);
-          expect(postWinkfold.json.leader.avatar).toBe("wf:v1:bloom:wink:#108dfb");
+          expect(postWinkfold.json.leader.avatar).toBe("wf:v1:stamps:wink:#108dfb");
+          expect((yield* leaders.getLeader(postCreate.json.leader.id))?.avatar).toBe("wf:v1:stamps:wink:#108dfb");
         } finally {
           yield* Effect.promise(() => dispose());
         }
