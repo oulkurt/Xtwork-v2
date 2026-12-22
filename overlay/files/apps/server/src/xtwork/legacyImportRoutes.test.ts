@@ -1,0 +1,290 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  type AuthEnvironmentScope,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { HttpRouter } from "effect/http";
+
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerConfig from "../config.ts";
+import * as GitManager from "../git/GitManager.ts";
+import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import * as LegacyImportRoutes from "./legacyImportRoutes.ts";
+
+const layerRealGit = GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer));
+
+const layerGitWorkflow = GitWorkflow.layer.pipe(
+  Layer.provide(VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer))),
+  Layer.provide(Layer.mock(GitManager.GitManager)({})),
+);
+
+const layerEnrichment = ProjectEnrichmentService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: () => Effect.succeed(null),
+      }),
+      Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
+        invalidate: () => Effect.void,
+        resolvePath: () => Effect.succeed(null),
+      }),
+    ),
+  ),
+);
+
+function makeAuthLayer(options: {
+  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly subject?: string;
+  readonly reject?: boolean;
+}) {
+  return Layer.mock(EnvironmentAuth.EnvironmentAuth, {
+    authenticateHttpRequest: () =>
+      options.reject
+        ? Effect.fail(new EnvironmentAuth.ServerAuthMissingCredentialError({}))
+        : Effect.succeed({
+            sessionId: AuthSessionId.make("legacy-route-test"),
+            subject: options.subject ?? "desktop-bootstrap",
+            method: "bearer-access-token" as const,
+            scopes: options.scopes,
+          }),
+  });
+}
+
+function makeWebHandler(
+  baseDir: string,
+  auth: {
+    readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+    readonly subject?: string;
+    readonly reject?: boolean;
+  },
+) {
+  const infraLayer = Layer.mergeAll(
+    RuntimeLayer.layerEventSink,
+    ProjectionStore.layer,
+    RuntimeLayer.layerProjectService,
+    ManagedProjectFolders.layer.pipe(Layer.provide(RuntimeLayer.layerProjectService)),
+  );
+  const fullLayer = LegacyImportRoutes.route.pipe(
+    Layer.provide(LegacyImportRoutes.layer),
+    Layer.provideMerge(makeAuthLayer(auth)),
+    Layer.provide(infraLayer),
+    Layer.provide(layerEnrichment),
+    Layer.provide(WorkspacePaths.layer),
+    Layer.provide(layerGitWorkflow),
+    Layer.provide(layerRealGit),
+    Layer.provide(SqlitePersistence.layerMemory),
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(ServerConfig.layerTest(baseDir, baseDir)),
+    Layer.provide(NodeHttpPlatform.layer),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+  return HttpRouter.toWebHandler(fullLayer, { disableLogger: true });
+}
+
+describe("legacy import HTTP routes security and validation", () => {
+  it("enforces local desktop authentication on all three routes, rejects missing fingerprint / empty retrySessionKeys / preview drift, and succeeds on confirmed preview", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-routes-"));
+    const baseDir = join(tempRoot, "state");
+    const sourceDir = join(tempRoot, "legacy-backup");
+    mkdirSync(baseDir, { recursive: true });
+    mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+    writeFileSync(
+      join(sourceDir, "conversations.json"),
+      JSON.stringify({
+        version: 1,
+        conversations: [{ id: "c1", title: "测试会话", createdAt: 1700003000000 }],
+      }),
+    );
+    writeFileSync(
+      join(sourceDir, "conversations", "c1.jsonl"),
+      `${JSON.stringify({ id: "m1", role: "user", content: "SENSITIVE_BODY_NEVER_LEAK", createdAt: 1700003001000 })}\n`,
+    );
+
+    const pairedHandler = makeWebHandler(baseDir, {
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      subject: "paired-remote-device",
+    });
+    const readOnlyDesktopHandler = makeWebHandler(baseDir, {
+      scopes: [AuthOrchestrationReadScope],
+      subject: "desktop-bootstrap",
+    });
+    const fullDesktopHandler = makeWebHandler(baseDir, {
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      subject: "desktop-bootstrap",
+    });
+
+    try {
+      const post = (
+        target: ReturnType<typeof makeWebHandler>,
+        path: string,
+        body: unknown,
+        headers: Record<string, string>,
+      ) =>
+        target.handler(
+          new Request(`http://127.0.0.1${path}`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+          }),
+        );
+
+      const unauth = await post(
+        fullDesktopHandler,
+        "/api/xtwork/legacy-import/sources",
+        { includeDefaultPaths: false, customDir: sourceDir },
+        { "content-type": "application/json", cookie: "session=fake" },
+      );
+      assert.equal(unauth.status, 401);
+
+      for (const path of [
+        "/api/xtwork/legacy-import/sources",
+        "/api/xtwork/legacy-import/preview",
+        "/api/xtwork/legacy-import/execute",
+      ]) {
+        const res = await post(
+          pairedHandler,
+          path,
+          {
+            sourceDir,
+            customDir: sourceDir,
+            includeDefaultPaths: false,
+            expectedPreviewFingerprint: "abc",
+          },
+          {
+            authorization: "Bearer paired-token",
+            "content-type": "application/json",
+          },
+        );
+        assert.equal(res.status, 403);
+      }
+
+      const readOnlyExec = await post(
+        readOnlyDesktopHandler,
+        "/api/xtwork/legacy-import/execute",
+        { sourceDir, expectedPreviewFingerprint: "abc" },
+        {
+          authorization: "Bearer desktop-token",
+          "content-type": "application/json",
+        },
+      );
+      assert.equal(readOnlyExec.status, 403);
+
+      const desktopHeaders = {
+        authorization: "Bearer desktop-token",
+        "content-type": "application/json",
+      };
+
+      const sourcesRes = await post(
+        fullDesktopHandler,
+        "/api/xtwork/legacy-import/sources",
+        { includeDefaultPaths: false, customDir: sourceDir },
+        desktopHeaders,
+      );
+      assert.equal(sourcesRes.status, 200);
+      const sourcesJson = (await sourcesRes.json()) as {
+        readonly sources: ReadonlyArray<{ readonly chatConversationCount: number }>;
+      };
+      assert.equal(sourcesJson.sources.length, 1);
+      assert.equal(sourcesJson.sources[0]!.chatConversationCount, 1);
+
+      const previewRes = await post(
+        fullDesktopHandler,
+        "/api/xtwork/legacy-import/preview",
+        { sourceDir },
+        desktopHeaders,
+      );
+      assert.equal(previewRes.status, 200);
+      const previewJson = (await previewRes.json()) as { readonly previewFingerprint: string };
+      assert.isTrue(previewJson.previewFingerprint.length > 0);
+
+      const noFpExec = await post(
+        fullDesktopHandler,
+        "/api/xtwork/legacy-import/execute",
+        { sourceDir },
+        desktopHeaders,
+      );
+      assert.equal(noFpExec.status, 400);
+
+      const emptyRetryExec = await post(
+        fullDesktopHandler,
+        "/api/xtwork/legacy-import/execute",
+        {
+          sourceDir,
+          expectedPreviewFingerprint: previewJson.previewFingerprint,
+          retrySessionKeys: [],
+        },
+        desktopHeaders,
+      );
+      assert.equal(emptyRetryExec.status, 400);
+
+      writeFileSync(
+        join(sourceDir, "conversations", "c1.jsonl"),
+        `${JSON.stringify({ id: "m1", role: "user", content: "SENSITIVE_BODY_CHANGED", createdAt: 1700003001000 })}\n`,
+      );
+      const driftedExec = await post(
+        fullDesktopHandler,
+        "/api/xtwork/legacy-import/execute",
+        {
+          sourceDir,
+          expectedPreviewFingerprint: previewJson.previewFingerprint,
+        },
+        desktopHeaders,
+      );
+      assert.equal(driftedExec.status, 409);
+      const driftedText = await driftedExec.text();
+      assert.include(driftedText, "preview_drifted");
+      assert.notInclude(driftedText, "SENSITIVE_BODY");
+
+      const refreshedPreview = (await (
+        await post(
+          fullDesktopHandler,
+          "/api/xtwork/legacy-import/preview",
+          { sourceDir },
+          desktopHeaders,
+        )
+      ).json()) as { readonly previewFingerprint: string };
+
+      const okExec = await post(
+        fullDesktopHandler,
+        "/api/xtwork/legacy-import/execute",
+        {
+          sourceDir,
+          expectedPreviewFingerprint: refreshedPreview.previewFingerprint,
+        },
+        desktopHeaders,
+      );
+      assert.equal(okExec.status, 200);
+      const okJson = (await okExec.json()) as { readonly summary: { readonly imported: number } };
+      assert.equal(okJson.summary.imported, 1);
+    } finally {
+      await Promise.all([
+        pairedHandler.dispose(),
+        readOnlyDesktopHandler.dispose(),
+        fullDesktopHandler.dispose(),
+      ]);
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,6 +1,5 @@
 import {
   AlertTriangleIcon,
-  DownloadIcon,
   FolderOpenIcon,
   PuzzleIcon,
   RefreshCwIcon,
@@ -9,17 +8,10 @@ import {
 import { useCallback, useEffect, useState } from "react";
 import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
 import { isThemeColor } from "../../themePalette";
-import {
-  dispatchPlanningChanged,
-  importElectronCalendarData,
-  listElectronImportSources,
-  type ElectronDataSourceInfo,
-} from "../planning/calendarClient";
 import { syncAppearancePluginTheme } from "../plugins/appearanceSync";
 import {
   dispatchVaultChanged,
   getVaultConfig,
-  importElectronVaultData,
   updateVaultConfig,
   type VaultSummary,
 } from "../vault/vaultClient";
@@ -60,6 +52,7 @@ import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { Switch } from "../ui/switch";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
+import { XtworkLegacyImportSection } from "./XtworkLegacyImportSection";
 
 type PendingConsentState =
   | {
@@ -173,11 +166,6 @@ export function XtworkPluginsSettings() {
   const [vaultSummary, setVaultSummary] = useState<VaultSummary | null>(null);
   const [vaultWriteBusy, setVaultWriteBusy] = useState(false);
   const [vaultWriteError, setVaultWriteError] = useState<string | null>(null);
-  const [electronSources, setElectronSources] = useState<ReadonlyArray<ElectronDataSourceInfo>>([]);
-  const [customElectronDir, setCustomElectronDir] = useState<string | null>(null);
-  const [electronImportBusyKey, setElectronImportBusyKey] = useState<string | null>(null);
-  const [electronImportMessage, setElectronImportMessage] = useState<string | null>(null);
-  const [electronImportError, setElectronImportError] = useState<string | null>(null);
 
   const refreshAll = useCallback(
     async (signal?: AbortSignal) => {
@@ -190,11 +178,8 @@ export function XtworkPluginsSettings() {
         listPlugins(signal),
         listPluginAudit({ limit: 30 }, signal).catch((): ReadonlyArray<PluginAuditRecord> => []),
         getVaultConfig().catch(() => ({ summary: null, configured: false })),
-        listElectronImportSources(customElectronDir ?? undefined).catch(
-          (): ReadonlyArray<ElectronDataSourceInfo> => [],
-        ),
       ])
-        .then(([nextPlugins, nextAudit, nextVaultConfig, nextElectronSources]) => {
+        .then(([nextPlugins, nextAudit, nextVaultConfig]) => {
           if (!signal?.aborted) {
             setPlugins(nextPlugins);
             setAuditRecords(nextAudit);
@@ -206,7 +191,6 @@ export function XtworkPluginsSettings() {
                 ? nextVaultConfig.summary
                 : null,
             );
-            setElectronSources(Array.isArray(nextElectronSources) ? nextElectronSources : []);
             syncAppearancePluginTheme(nextPlugins);
           }
         })
@@ -221,7 +205,7 @@ export function XtworkPluginsSettings() {
           }
         });
     },
-    [desktopSupported, customElectronDir],
+    [desktopSupported],
   );
 
   useEffect(() => {
@@ -333,60 +317,6 @@ export function XtworkPluginsSettings() {
       setVaultWriteError(error instanceof Error ? error.message : "更新笔记库写入权限失败");
     } finally {
       setVaultWriteBusy(false);
-    }
-  };
-
-  const handlePickElectronDir = async () => {
-    const picked = await window.desktopBridge?.pickFolder?.();
-    if (!picked) return;
-    setCustomElectronDir(picked);
-    setElectronImportError(null);
-    try {
-      const sources = await listElectronImportSources(picked);
-      setElectronSources(Array.isArray(sources) ? sources : []);
-      if (sources.length === 0) {
-        setElectronImportError("所选目录未发现 planning.db 或 vault.json");
-      }
-    } catch (error) {
-      setElectronImportError(error instanceof Error ? error.message : "扫描旧版目录失败");
-    }
-  };
-
-  const handleImportElectronCalendar = async (source: ElectronDataSourceInfo) => {
-    const key = `calendar:${source.sourceDir}`;
-    setElectronImportBusyKey(key);
-    setElectronImportError(null);
-    setElectronImportMessage(null);
-    try {
-      const result = await importElectronCalendarData(source.sourceDir);
-      dispatchPlanningChanged(["events", "groups", "tags", "reminders"]);
-      const skippedText =
-        result.skippedExisting > 0 ? `，跳过 ${result.skippedExisting} 条已存在项` : "";
-      setElectronImportMessage(
-        `已从「${source.label}」导入 ${result.eventsImported} 条日程、${result.groupsImported} 个分类、${result.tagsImported} 个标签、${result.remindersImported} 条提醒${skippedText}。`,
-      );
-    } catch (error) {
-      setElectronImportError(error instanceof Error ? error.message : "导入旧版日程失败");
-    } finally {
-      setElectronImportBusyKey(null);
-    }
-  };
-
-  const handleImportElectronVault = async (source: ElectronDataSourceInfo) => {
-    const key = `vault:${source.sourceDir}`;
-    setElectronImportBusyKey(key);
-    setElectronImportError(null);
-    setElectronImportMessage(null);
-    try {
-      const result = await importElectronVaultData(source.sourceDir);
-      setVaultSummary(result.summary);
-      dispatchVaultChanged();
-      await refreshAll();
-      setElectronImportMessage(`已连接旧版笔记库「${result.summary.displayName}」。`);
-    } catch (error) {
-      setElectronImportError(error instanceof Error ? error.message : "导入旧版笔记库配置失败");
-    } finally {
-      setElectronImportBusyKey(null);
     }
   };
 
@@ -882,99 +812,12 @@ export function XtworkPluginsSettings() {
         </SettingsSection>
       ) : null}
 
-      <SettingsSection
-        id="plugins-electron-import"
+      <XtworkLegacyImportSection
+        sectionId="plugins-electron-import"
         title="从旧版小瞳 Work 手动导入"
-        icon={<DownloadIcon className="size-4" />}
-        headerAction={
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={electronImportBusyKey !== null}
-            className="xtwork-press"
-            onClick={() => void handlePickElectronDir()}
-          >
-            指定旧版目录
-          </Button>
-        }
-      >
-        {electronImportError ? (
-          <div className="px-4 py-3">
-            <Alert variant="error">
-              <AlertTriangleIcon />
-              <AlertTitle>导入失败</AlertTitle>
-              <AlertDescription>{electronImportError}</AlertDescription>
-            </Alert>
-          </div>
-        ) : null}
-        {electronImportMessage ? (
-          <div className="px-4 py-3 text-xs text-foreground" data-testid="electron-import-status">
-            {electronImportMessage}
-          </div>
-        ) : null}
-        {electronSources.length === 0 ? (
-          <div className="px-4 py-4 text-sm text-muted-foreground">
-            未在默认路径检测到旧版数据目录，可点击右上角“指定旧版目录”手动选择包含 planning.db 或 vault.json 的目录。
-          </div>
-        ) : (
-          electronSources.map((source) => {
-            const calendarBusy = electronImportBusyKey === `calendar:${source.sourceDir}`;
-            const vaultBusy = electronImportBusyKey === `vault:${source.sourceDir}`;
-            const anyBusy = electronImportBusyKey !== null;
-            const summaryParts: string[] = [];
-            if (source.planningDbPath) {
-              summaryParts.push(
-                `日程 ${source.calendarEventCount} 条，分类 ${source.calendarGroupCount} 个，提醒 ${source.calendarReminderCount} 条`,
-              );
-            }
-            if (source.vaultRootPath) {
-              summaryParts.push(`笔记库 ${source.vaultDisplayName ?? source.vaultRootPath}`);
-            }
-            return (
-              <SettingsRow
-                key={source.sourceDir}
-                title={
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span>{source.label}</span>
-                    <span className="break-all font-mono text-xs font-normal text-muted-foreground">
-                      {source.sourceDir}
-                    </span>
-                  </span>
-                }
-                description={
-                  <span className="xtwork-tabular">{summaryParts.join("；") || "未检测到可导入内容"}</span>
-                }
-                control={
-                  <div className="flex flex-wrap items-center gap-2">
-                    {source.planningDbPath ? (
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={anyBusy}
-                        className="xtwork-press"
-                        onClick={() => void handleImportElectronCalendar(source)}
-                      >
-                        {calendarBusy ? "正在导入…" : "导入日程"}
-                      </Button>
-                    ) : null}
-                    {source.vaultRootPath ? (
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={anyBusy}
-                        className="xtwork-press"
-                        onClick={() => void handleImportElectronVault(source)}
-                      >
-                        {vaultBusy ? "正在导入…" : "导入笔记库"}
-                      </Button>
-                    ) : null}
-                  </div>
-                }
-              />
-            );
-          })
-        )}
-      </SettingsSection>
+        showCalendarAndVaultActions
+        onVaultImported={refreshAll}
+      />
 
       <SettingsSection id="plugins-audit" title="近期调用记录">
         {auditRecords.length === 0 ? (

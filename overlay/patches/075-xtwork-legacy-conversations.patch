@@ -1,0 +1,555 @@
+diff --git a/apps/server/src/orchestration-v2/ContextHandoffService.ts b/apps/server/src/orchestration-v2/ContextHandoffService.ts
+index ca6b5ff0..ecdc516f 100644
+--- a/apps/server/src/orchestration-v2/ContextHandoffService.ts
++++ b/apps/server/src/orchestration-v2/ContextHandoffService.ts
+@@ -25,7 +25,8 @@ import {
+ } from "@t3tools/provider-core/server/handoffBudget";
+ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+ import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
+-import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
++import { ProjectionStoreReadError, type ProjectionStoreV2Shape } from "./ProjectionStore.ts";
++import { applyLegacyContinuationPolicy } from "../xtwork/legacyContinuationFilter.ts";
+ 
+ export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
+   "ContextHandoffPrepareError",
+@@ -150,7 +151,10 @@ type ForkHistorySource = Pick<OrchestrationV2ThreadProjection, "thread" | "runs"
+ /** Visible rows of `source`'s own runs through `throughRun`, plus its v1 imported rows. */
+ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHistoryItems")(
+   function* (
+-    projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords">,
++    projectionStore: Pick<
++      ProjectionStoreV2Shape,
++      "getThreadRecords" | "getLegacyContinuationMinOrdinal"
++    >,
+     source: ForkHistorySource,
+     throughRun: Pick<OrchestrationV2Run, "ordinal">,
+   ) {
+@@ -160,7 +164,17 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
+         ...(source.thread.historyOrigin === "v1_import" ? [null] : []),
+       ],
+     });
+-    return visibleConversationItems(source, turnItems);
++    const filteredTurnItems = yield* applyLegacyContinuationPolicy({
++      threadId: source.thread.id,
++      items: turnItems,
++      getLegacyContinuationMinOrdinal: projectionStore.getLegacyContinuationMinOrdinal,
++      onMissingPolicyProvider: (id) =>
++        new ProjectionStoreReadError({
++          threadId: id,
++          cause: "Legacy continuation policy provider unavailable.",
++        }),
++    });
++    return visibleConversationItems(source, filteredTurnItems);
+   },
+ );
+ 
+@@ -168,7 +182,10 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
+ export const readInheritedHandoffItems = Effect.fn(
+   "orchestrationV2.contextHandoff.readInheritedHandoffItems",
+ )(function* (
+-  projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords">,
++  projectionStore: Pick<
++    ProjectionStoreV2Shape,
++    "getThreadRecords" | "getLegacyContinuationMinOrdinal"
++  >,
+   thread: OrchestrationV2AppThread,
+ ) {
+   const segments: Array<ReadonlyArray<OrchestrationV2TurnItem>> = [];
+@@ -196,7 +213,10 @@ export const readInheritedHandoffItems = Effect.fn(
+ export const readForkHistoryItems = Effect.fn(
+   "orchestrationV2.contextHandoff.readForkHistoryItems",
+ )(function* (
+-  projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords">,
++  projectionStore: Pick<
++    ProjectionStoreV2Shape,
++    "getThreadRecords" | "getLegacyContinuationMinOrdinal"
++  >,
+   source: ForkHistorySource,
+   throughRun: Pick<OrchestrationV2Run, "ordinal">,
+ ) {
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index c5369faf..94a52eaf 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -87,6 +87,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
+ import { modelSelectionsEqual } from "@t3tools/shared/model";
+ import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+ import { modelSwitchSince } from "./modelSwitch.ts";
++import { applyLegacyContinuationPolicy } from "../xtwork/legacyContinuationFilter.ts";
+ import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
+ import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
+ import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
+@@ -174,6 +175,7 @@ import {
+   applyToProjection,
+   emptyProjection,
+   threadShellFromProjection,
++  ProjectionStoreReadError,
+   ProjectionStoreV2,
+   type ProjectionRecordField,
+   type ProjectionTimelinePage,
+@@ -1787,7 +1789,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         runIds === undefined ? undefined : { turnItemRunIds: runIds },
+       )
+       .pipe(
+-        Effect.map((records) => records.turnItems),
++        Effect.flatMap((records) =>
++          applyLegacyContinuationPolicy({
++            threadId,
++            items: records.turnItems,
++            getLegacyContinuationMinOrdinal: projectionStore.getLegacyContinuationMinOrdinal,
++            onMissingPolicyProvider: (id) =>
++              new ProjectionStoreReadError({
++                threadId: id,
++                cause: "Legacy continuation policy provider unavailable.",
++              }),
++          }),
++        ),
+         Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+       );
+ 
+diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
+index be816dbd..37ec20c1 100644
+--- a/apps/server/src/orchestration-v2/ProjectionStore.ts
++++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
+@@ -1,4 +1,5 @@
+ import { readPluginActionReceipt } from "@t3tools/shared/xtworkPluginReceipt";
++import { readLegacyContinuationMinOrdinal } from "../xtwork/legacyContinuationFilter.ts";
+ import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
+ import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
+ import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
+@@ -696,6 +697,9 @@ export interface ProjectionStoreV2Shape {
+     threadId: ThreadId,
+     runIds?: ReadonlyArray<RunId>,
+   ) => Effect.Effect<ReadonlyArray<OrchestrationV2TurnItem>, ProjectionStoreV2Error>;
++  readonly getLegacyContinuationMinOrdinal?: (
++    threadId: ThreadId,
++  ) => Effect.Effect<number | null, ProjectionStoreReadError>;
+   readonly getThreadProjection: (
+     threadId: ThreadId,
+   ) => Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error>;
+@@ -5380,6 +5384,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
+     );
+ 
++    const getLegacyContinuationMinOrdinal = Effect.fn(
++      "ProjectionStore.getLegacyContinuationMinOrdinal",
++    )(
++      function* (threadId: ThreadId) {
++        return yield* readLegacyContinuationMinOrdinal(sql, threadId);
++      },
++      (effect, threadId) =>
++        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
++    );
++
+     const getThreadProjection: ProjectionStoreV2Shape["getThreadProjection"] = (threadId) =>
+       sql
+         .withTransaction(readProjection(threadId, new Set()))
+@@ -9479,6 +9493,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+       getThreadProjection: readOnReader(getThreadProjection),
+       getTurnStartContext: readOnReader(getTurnStartContext),
+       getTurnStartHistory: readOnReader(getTurnStartHistory),
++      getLegacyContinuationMinOrdinal: readOnReader(getLegacyContinuationMinOrdinal),
+       getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
+       getRunningTurnContext: readOnReader(getRunningTurnContext),
+       getThreadProviderContext: readOnReader(getThreadProviderContext),
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+index 69b9003d..fb37ba94 100644
+--- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -81,6 +81,7 @@ import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDeliv
+ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+ import * as ProjectionStore from "./ProjectionStore.ts";
++import { applyLegacyContinuationPolicy } from "../xtwork/legacyContinuationFilter.ts";
+ import { unsentManualContinuationSource } from "./manualContinuation.ts";
+ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+ import {
+@@ -1392,6 +1393,19 @@ export const layer: Layer.Layer<
+           const createdAt = yield* DateTime.now;
+           const history = yield* projectionStore.getTurnStartHistory(input.threadId);
+           const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
++          const safeHistory =
++            boundary === 0
++              ? yield* applyLegacyContinuationPolicy({
++                  threadId: projection.thread.id,
++                  items: history,
++                  getLegacyContinuationMinOrdinal: projectionStore.getLegacyContinuationMinOrdinal,
++                  onMissingPolicyProvider: (id) =>
++                    new ProjectionStore.ProjectionStoreReadError({
++                      threadId: id,
++                      cause: "Legacy continuation policy provider unavailable.",
++                    }),
++                })
++              : history;
+           const from = Math.max(1, boundary);
+           const handoff = yield* contextHandoffService.prepareProviderHandoff({
+             threadId: projection.thread.id,
+@@ -1411,7 +1425,7 @@ export const layer: Layer.Layer<
+                     projection.thread,
+                   )
+                 : []),
+-              ...history.filter((item) =>
++              ...safeHistory.filter((item) =>
+                 item.runId === null
+                   ? boundary === 0
+                   : projection.runs.some(
+diff --git a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts b/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
+index b161fd50..39c6233d 100644
+--- a/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
++++ b/apps/server/src/orchestration-v2/ThreadTitleRegenerationService.ts
+@@ -28,6 +28,7 @@ import * as ProjectStore from "./ProjectStore.ts";
+ import { forkInheritedRunOrdinals, ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
+ import * as ThreadManagementService from "./ThreadManagementService.ts";
+ import { isXtworkLeaderPinnedThread } from "../im/XtworkImService.ts";
++import { isXtworkLegacyImportedThreadId } from "../xtwork/legacyContinuationFilter.ts";
+ 
+ import { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
+ export { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
+@@ -116,7 +117,12 @@ const make = Effect.gen(function* () {
+       if (forkOrdinal === undefined) return undefined;
+       const messages = source.messages.filter((message) => {
+         if (message.streaming) return false;
+-        if (message.runId === null) return source.thread.historyOrigin === "v1_import";
++        if (message.runId === null) {
++          return (
++            source.thread.historyOrigin === "v1_import" &&
++            !isXtworkLegacyImportedThreadId(source.thread.id)
++          );
++        }
+         return (ordinals.get(message.runId) ?? Infinity) <= forkOrdinal;
+       });
+       return { thread: source.thread, messages };
+@@ -190,9 +196,15 @@ const make = Effect.gen(function* () {
+                 attachments: message.attachments,
+               };
+       } else {
+-        context = formatThreadTitleContext(
+-          projection.messages.filter((message) => !message.streaming),
++        const eligibleMessages = projection.messages.filter(
++          (message) =>
++            !message.streaming &&
++            (!isXtworkLegacyImportedThreadId(input.threadId) || message.runId !== null),
+         );
++        if (isXtworkLegacyImportedThreadId(input.threadId) && eligibleMessages.length === 0) {
++          return { status: "unchanged" as const };
++        }
++        context = formatThreadTitleContext(eligibleMessages);
+       }
+       // A deleted source should not cost the fork its title.
+       const inherited = yield* forkSource(projection.thread).pipe(
+diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
+index 9c36a7fc..ffdd737a 100644
+--- a/apps/server/src/orchestration-v2/runtimeLayer.ts
++++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
+@@ -396,6 +396,7 @@ export const layerProduction = Layer.mergeAll(
+     Layer.provide(Layer.merge(layerThreadManagementProvided, ProjectionStore.layer)),
+   ),
+   layer,
++  layerEventSink,
+   ProjectionStore.layer,
+   EffectOutbox.layer,
+   layerManagedProjectFoldersProvided,
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 496203a0..f5088da2 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -100,6 +100,7 @@ import * as XtworkTeamRoutes from "./xtwork/teamRoutes.ts";
+ import * as XtworkTeamService from "./xtwork/teamService.ts";
+ import * as XtworkMcpRoutes from "./xtwork/mcpRoutes.ts";
+ import * as XtworkSkillsRoutes from "./xtwork/skillsRoutes.ts";
++import * as XtworkLegacyImportRoutes from "./xtwork/legacyImportRoutes.ts";
+ import * as PeerForwarding from "./peer/PeerForwarding.ts";
+ import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
+ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+@@ -884,6 +885,7 @@ const layerMakeRoutes = Layer.mergeAll(
+     XtworkTeamRoutes.route,
+     XtworkMcpRoutes.route,
+     XtworkSkillsRoutes.route,
++    XtworkLegacyImportRoutes.route,
+     GuestHttp.layer,
+     DeviceHubProxy.layer,
+     ServerBrowserStream.routeLayer,
+@@ -946,6 +948,7 @@ const layerMakeRoutes = Layer.mergeAll(
+   Layer.provide(XtworkTeamService.layer),
+   Layer.provide(XtworkMcpRoutes.layer),
+   Layer.provide(XtworkSkillsRoutes.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
++  Layer.provide(XtworkLegacyImportRoutes.layer.pipe(Layer.provide(layerServerSettings))),
+   Layer.provide(XtworkModelChannels.layer),
+ );
+ 
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index 7f9e4479..8c5e67a3 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -4,7 +4,21 @@ import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thr
+ import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
+ import { T, useGT, useMessages } from "gt-react";
+ import { memo, use, useState } from "react";
+-import { type ChatMessage, type TurnDiffSummary } from "../../types";
++import {
++  type ChatMessage,
++  type TurnDiffSummary,
++  isFileAttachment,
++  isImageAttachment,
++} from "../../types";
++import {
++  createMessageAttachmentPreviewProjector,
++  selectMessageImageResources,
++} from "../../session-logic";
++import { useAssetUrls } from "../../assets/assetUrls";
++import { AttachmentImage } from "../media/AttachmentImage";
++import { buildExpandedImagePreview } from "./ExpandedImagePreview";
++import { PierreEntryIcon } from "./PierreEntryIcon";
++import { formatBytes } from "../../lib/formatBytes";
+ import ChatMarkdown from "../ChatMarkdown";
+ import { GitForkIcon, ReplyIcon } from "lucide-react";
+ import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
+@@ -48,41 +62,141 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
+     row.projectedItem?.item.id,
+   );
+   const text = liveText ?? row.message.text;
++  const resources = selectMessageImageResources(row.message.attachments);
++  const previewUrls = useAssetUrls(ctx.activeThreadEnvironmentId, resources);
++  const [projectPreviews] = useState(createMessageAttachmentPreviewProjector);
++  const previewUrlsById = new Map(
++    resources.flatMap((resource, index) => {
++      const url = previewUrls[index];
++      return url ? [[resource.attachmentId, url] as const] : [];
++    }),
++  );
++  const messageWithPreviews = projectPreviews(row.message, (attachment) =>
++    previewUrlsById.get(attachment.id),
++  );
++  const assistantImages = (messageWithPreviews.attachments ?? []).filter(isImageAttachment);
++  const assistantFiles = (row.message.attachments ?? []).filter(isFileAttachment);
++  const hasAttachments = assistantImages.length > 0 || assistantFiles.length > 0;
+   const messageText =
+-    text || (row.message.streaming || row.suppressEmptyResponse ? "" : gt("(empty response)"));
++    text ||
++    (row.message.streaming || row.suppressEmptyResponse || hasAttachments
++      ? ""
++      : gt("(empty response)"));
+ 
+   return (
+     <>
+       <div className="relative min-w-0 px-1 py-0.5">
+         <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
+-        <div data-thread-find-text="true">
+-          <AssistantCitationSource
+-            messageId={row.message.id}
+-            {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+-            itemKey={row.id}
+-            request={ctx.citationRequest}
+-            listRef={ctx.listRef}
+-          >
+-            <ChatMarkdown
+-              text={messageText}
+-              renderInsights
+-              cwd={ctx.markdownCwd}
+-              agentDirectories={() =>
+-                ctx.threadRef && row.projectedItem
+-                  ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
+-                  : []
+-              }
+-              threadRef={ctx.threadRef ?? undefined}
+-              isStreaming={Boolean(row.message.streaming)}
+-              lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
+-              skills={ctx.skills}
+-              headingLevelOffset={MESSAGE_HEADING_LEVEL}
+-              onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+-              onRunShellCommand={ctx.onRunShellCommand}
+-              onImageExpand={ctx.onImageExpand}
+-            />
+-          </AssistantCitationSource>
+-        </div>
++        {messageText.length > 0 ? (
++          <div data-thread-find-text="true">
++            <AssistantCitationSource
++              messageId={row.message.id}
++              {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
++              itemKey={row.id}
++              request={ctx.citationRequest}
++              listRef={ctx.listRef}
++            >
++              <ChatMarkdown
++                text={messageText}
++                renderInsights
++                cwd={ctx.markdownCwd}
++                agentDirectories={() =>
++                  ctx.threadRef && row.projectedItem
++                    ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
++                    : []
++                }
++                threadRef={ctx.threadRef ?? undefined}
++                isStreaming={Boolean(row.message.streaming)}
++                lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
++                skills={ctx.skills}
++                headingLevelOffset={MESSAGE_HEADING_LEVEL}
++                onUseArtifactTemplate={ctx.onUseArtifactTemplate}
++                onRunShellCommand={ctx.onRunShellCommand}
++                onImageExpand={ctx.onImageExpand}
++              />
++            </AssistantCitationSource>
++          </div>
++        ) : null}
++        {hasAttachments ? (
++          <div className={cn("flex flex-col gap-2", messageText.length > 0 && "mt-2")}>
++            {assistantImages.length > 0 ? (
++              <div className="flex flex-wrap gap-2">
++                {assistantImages.map((image) => (
++                  <div
++                    key={image.id}
++                    className="overflow-hidden rounded-xl border border-border/80 bg-background/70"
++                  >
++                    {image.previewUrl ? (
++                      <button
++                        type="button"
++                        className="block cursor-zoom-in"
++                        aria-label={gt("Preview {label}", { label: image.name })}
++                        onClick={() => {
++                          const preview = buildExpandedImagePreview(assistantImages, image.id);
++                          if (preview) ctx.onImageExpand(preview);
++                        }}
++                      >
++                        <AttachmentImage
++                          name={image.name}
++                          mimeType={image.mimeType}
++                          src={image.previewUrl}
++                          alt={image.name}
++                          decoding="async"
++                          loading="lazy"
++                          className="block max-h-64 w-auto max-w-full transform-gpu object-contain"
++                        />
++                      </button>
++                    ) : (
++                      <div className="flex min-h-[72px] min-w-[120px] items-center justify-center px-3 py-2 text-center text-2xs text-muted-foreground/70">
++                        {image.name}
++                      </div>
++                    )}
++                  </div>
++                ))}
++              </div>
++            ) : null}
++            {assistantFiles.length > 0 ? (
++              <div className="flex flex-wrap gap-2">
++                {assistantFiles.map((file) =>
++                  ctx.onFileOpen ? (
++                    <button
++                      key={file.id}
++                      type="button"
++                      aria-label={gt("Preview {name}", { name: file.name })}
++                      onClick={() => ctx.onFileOpen?.(file)}
++                      className="inline-flex max-w-full cursor-pointer items-center gap-2 rounded-lg border border-border/80 bg-muted/30 px-2.5 py-1.5 text-xs text-foreground hover:bg-muted/60"
++                    >
++                      <PierreEntryIcon
++                        pathValue={file.name}
++                        kind="file"
++                        theme={ctx.resolvedTheme}
++                      />
++                      <span className="min-w-0 truncate">{file.name}</span>
++                      <span className="shrink-0 text-muted-foreground">
++                        {formatBytes(file.sizeBytes)}
++                      </span>
++                    </button>
++                  ) : (
++                    <div
++                      key={file.id}
++                      className="inline-flex max-w-full items-center gap-2 rounded-lg border border-border/80 bg-muted/30 px-2.5 py-1.5 text-xs text-foreground"
++                    >
++                      <PierreEntryIcon
++                        pathValue={file.name}
++                        kind="file"
++                        theme={ctx.resolvedTheme}
++                      />
++                      <span className="min-w-0 truncate">{file.name}</span>
++                      <span className="shrink-0 text-muted-foreground">
++                        {formatBytes(file.sizeBytes)}
++                      </span>
++                    </div>
++                  ),
++                )}
++              </div>
++            ) : null}
++          </div>
++        ) : null}
+         {ctx.onOpenTurnDiff ? (
+           <AssistantChangedFilesSection
+             turnSummary={row.assistantTurnDiffSummary}
+diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
+index db6c2f70..474d4133 100644
+--- a/apps/web/src/components/settings/SettingsPanels.tsx
++++ b/apps/web/src/components/settings/SettingsPanels.tsx
+@@ -126,6 +126,7 @@ import { AdvancedSettings } from "./AdvancedSettings";
+ import { PullRequestLinksOpenInAppSetting } from "./IntegrationsSettings";
+ import { StorageCleanupSections } from "./StorageSettings";
+ import { XtworkScratchDirectoryRow } from "./XtworkScratchDirectoryRow";
++import { XtworkLegacyImportSection } from "./XtworkLegacyImportSection";
+ import { UpdateTrackSwitchDialog } from "./UpdateTrackSwitchDialog";
+ import { environmentIdsKey } from "~/state/environmentAtomList";
+ import { environmentSessionStatesAtom } from "~/state/session";
+@@ -845,6 +846,7 @@ export function GeneralSettingsPanel() {
+       <SettingsSection id="no-project-workspace" title={gt("No project workspace")}>
+         <XtworkScratchDirectoryRow />
+       </SettingsSection>
++      <XtworkLegacyImportSection sectionId="legacy-import" />
+       <SettingsSection id="notifications" title={gt("Notifications")}>
+         <NotificationSettings />
+         <SettingsRow
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index 60c22346..4db7ee46 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -309,6 +309,24 @@ export const SETTINGS_SEARCH_ITEMS = [
+       msg("no project scratch default workspace folder directory path drive disk outputs work tmp 无项目 默认目录 文件夹 盘符 产物"),
+     ],
+   },
++  {
++    id: "legacy-import",
++    title: msg("从旧版小瞳 Work 导入"),
++    to: "/settings/general",
++    desktopOnly: true,
++    searchTerms: [
++      msg("import legacy migration old conversations chat agent history electron backup 导入 旧版 迁移 历史 对话 会话 备份"),
++    ],
++  },
++  {
++    id: "plugins-electron-import",
++    title: msg("从旧版小瞳 Work 手动导入"),
++    to: "/settings/plugins",
++    desktopOnly: true,
++    searchTerms: [
++      msg("import legacy electron calendar vault conversations chat agent 导入 旧版 日程 笔记库 对话"),
++    ],
++  },
+   {
+     id: "storage-artifacts",
+     title: msg("Artifacts and logs"),
+diff --git a/tsconfig.effect.json b/tsconfig.effect.json
+index 19f3121c..4590ef76 100644
+--- a/tsconfig.effect.json
++++ b/tsconfig.effect.json
+@@ -133,6 +133,24 @@
+             ],
+             "options": { "diagnosticSeverity": { "nodeBuiltinImport": "off", "effectTryWithoutCatch": "off" } }
+           },
++          {
++            "include": [
++              "apps/server/src/xtwork/legacySourceSecurity.ts",
++              "apps/server/src/xtwork/legacyConversationParser.ts",
++              "apps/server/src/xtwork/legacyConversationImporter.ts",
++              "apps/server/src/xtwork/legacyConversationImport.test.ts",
++              "apps/server/src/xtwork/legacyImportRoutes.test.ts"
++            ],
++            "options": {
++              "diagnosticSeverity": {
++                "nodeBuiltinImport": "off",
++                "globalDate": "off",
++                "globalDateInEffect": "off",
++                "globalJsonInEffect": "off",
++                "effectTryWithoutCatch": "off"
++              }
++            }
++          },
+           {
+             "include": [
+               "apps/server/src/im/XtworkNavigatorTaskQueue.test.ts",

@@ -1,0 +1,279 @@
+import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
+import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+
+export type LegacyConversationKind = "chat" | "agent";
+
+export interface LegacyIndexDiagnostic {
+  readonly kind: LegacyConversationKind | "workspace";
+  readonly code: "missing_index" | "corrupted_index" | "unreadable_directory" | "symlink_blocked";
+  readonly message: string;
+}
+
+export interface UnifiedLegacySourceSummary {
+  readonly sourceDir: string;
+  readonly label: string;
+  readonly sourceKind: "xiaotong-work" | "xiaotong-work-dev" | "custom";
+  readonly hasConversations: boolean;
+  readonly hasAgentSessions: boolean;
+  readonly chatConversationCount: number;
+  readonly agentSessionCount: number;
+  readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
+  readonly planningDbPath?: string | undefined;
+  readonly calendarEventCount: number;
+  readonly calendarGroupCount: number;
+  readonly tagCount: number;
+  readonly calendarReminderCount: number;
+  readonly vaultConfigPath?: string | undefined;
+  readonly vaultRootPath?: string | undefined;
+  readonly vaultDisplayName?: string | undefined;
+  readonly vaultInboxPath?: string | undefined;
+  readonly vaultAllowAgentWrites?: boolean | undefined;
+}
+
+export interface LegacyAttachmentStats {
+  readonly totalReferenced: number;
+  readonly importableImages: number;
+  readonly importableFiles: number;
+  readonly missing: number;
+  readonly blockedExternal: number;
+  readonly oversized: number;
+}
+
+export type LegacySessionPreviewAction =
+  | "import"
+  | "update"
+  | "import_as_copy"
+  | "skip_existing"
+  | "skip_empty"
+  | "error";
+
+export interface LegacySessionPreviewItem {
+  readonly sessionKey: string;
+  readonly kind: LegacyConversationKind;
+  readonly sourceSessionId: string;
+  readonly title: string;
+  readonly action: LegacySessionPreviewAction;
+  readonly existingThreadId?: string | undefined;
+  readonly orphaned: boolean;
+  readonly missingRecordFile: boolean;
+  readonly rawLineCount: number;
+  readonly corruptedLineCount: number;
+  readonly messageCount: number;
+  readonly newMessageCount: number;
+  readonly archived: boolean;
+  readonly pinned: boolean;
+  readonly starred: boolean;
+  readonly hasContextDivider: boolean;
+  readonly contextLength?: number | "infinite" | undefined;
+  readonly relationshipSummary?: string | undefined;
+  readonly attachmentStats: LegacyAttachmentStats;
+  readonly warnings: ReadonlyArray<string>;
+  readonly error?: string | undefined;
+}
+
+export interface LegacyKindPreviewCounts {
+  readonly total: number;
+  readonly importable: number;
+  readonly updatable: number;
+  readonly importAsCopy: number;
+  readonly alreadyImported: number;
+  readonly empty: number;
+  readonly corrupted: number;
+  readonly rawLines: number;
+  readonly messages: number;
+  readonly archived: number;
+  readonly pinned: number;
+  readonly withRelationships: number;
+}
+
+export interface LegacyConversationPreviewResult {
+  readonly sourceDir: string;
+  readonly label: string;
+  readonly previewFingerprint: string;
+  readonly targetWorkspace: {
+    readonly projectId?: string | undefined;
+    readonly title: string;
+    readonly isScratch: boolean;
+    readonly available: boolean;
+    readonly unavailableReason?: string | undefined;
+  };
+  readonly modelStatus: {
+    readonly hasConfiguredModel: boolean;
+    readonly defaultModelLabel?: string | undefined;
+  };
+  readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
+  readonly counts: {
+    readonly chat: LegacyKindPreviewCounts;
+    readonly agent: LegacyKindPreviewCounts;
+    readonly attachments: LegacyAttachmentStats;
+  };
+  readonly sessions: ReadonlyArray<LegacySessionPreviewItem>;
+  readonly notMigratedNotes: ReadonlyArray<string>;
+}
+
+export type LegacySessionImportOutcomeStatus =
+  | "imported"
+  | "updated"
+  | "imported_as_copy"
+  | "skipped_existing"
+  | "skipped_empty"
+  | "failed";
+
+export interface LegacySessionImportOutcome {
+  readonly sessionKey: string;
+  readonly kind: LegacyConversationKind;
+  readonly sourceSessionId: string;
+  readonly title: string;
+  readonly status: LegacySessionImportOutcomeStatus;
+  readonly threadId?: string | undefined;
+  readonly archived: boolean;
+  readonly pinned: boolean;
+  readonly messageCount: number;
+  readonly rawLineCount: number;
+  readonly corruptedLineCount: number;
+  readonly attachmentsImported: number;
+  readonly attachmentsMissing: number;
+  readonly attachmentsBlockedExternal: number;
+  readonly warnings: ReadonlyArray<string>;
+  readonly error?: string | undefined;
+}
+
+export interface LegacyConversationImportResult {
+  readonly sourceDir: string;
+  readonly label: string;
+  readonly targetProjectId: string;
+  readonly targetProjectTitle: string;
+  readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
+  readonly summary: {
+    readonly total: number;
+    readonly imported: number;
+    readonly updated: number;
+    readonly importedAsCopy: number;
+    readonly skippedExisting: number;
+    readonly skippedEmpty: number;
+    readonly failed: number;
+    readonly messagesImported: number;
+    readonly rawLinesProcessed: number;
+    readonly corruptedLines: number;
+    readonly attachmentsImported: number;
+    readonly attachmentsMissing: number;
+    readonly attachmentsBlockedExternal: number;
+    readonly warningsCount: number;
+  };
+  readonly items: ReadonlyArray<LegacySessionImportOutcome>;
+  readonly notMigratedNotes: ReadonlyArray<string>;
+}
+
+export interface LegacyImportApiError extends Error {
+  readonly status: number;
+  readonly code?: string | undefined;
+}
+
+export function isLegacyImportDriftedError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { readonly code?: unknown }).code === "preview_drifted"
+  );
+}
+
+async function requestLegacyImportJson<T>(
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const token = await readDesktopPrimaryBearerToken();
+  if (!token) {
+    throw Object.assign(new Error("请先连接本机桌面服务后再执行旧版数据导入。"), { status: 401 });
+  }
+  const headers = new Headers({
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw error;
+    }
+    throw Object.assign(
+      new Error(formatXtworkError(error, { fallback: "无法连接本机导入服务，请稍后重试。" })),
+      { status: 0 },
+    );
+  }
+  const payload = (await response.json().catch(() => null)) as {
+    readonly error?: string;
+    readonly code?: string;
+  } | null;
+  if (!response.ok) {
+    const message = payload?.error ?? `旧版导入请求失败（HTTP ${response.status}）`;
+    throw Object.assign(new Error(message), {
+      status: response.status,
+      code: payload?.code,
+    });
+  }
+  return payload as T;
+}
+
+export async function detectLegacyImportSources(
+  options?: {
+    readonly includeDefaultPaths?: boolean | undefined;
+    readonly customDir?: string | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<UnifiedLegacySourceSummary>> {
+  const response = await requestLegacyImportJson<{
+    readonly sources?: ReadonlyArray<UnifiedLegacySourceSummary>;
+  }>(
+    "/api/xtwork/legacy-import/sources",
+    {
+      includeDefaultPaths: options?.includeDefaultPaths ?? true,
+      ...(options?.customDir ? { customDir: options.customDir } : {}),
+    },
+    signal,
+  );
+  return Array.isArray(response.sources) ? response.sources : [];
+}
+
+export async function previewLegacyConversationSource(
+  input: {
+    readonly sourceDir: string;
+    readonly label?: string | undefined;
+    readonly includeChat?: boolean | undefined;
+    readonly includeAgent?: boolean | undefined;
+    readonly includeArchived?: boolean | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<LegacyConversationPreviewResult> {
+  return requestLegacyImportJson<LegacyConversationPreviewResult>(
+    "/api/xtwork/legacy-import/preview",
+    input,
+    signal,
+  );
+}
+
+export async function executeLegacyConversationImport(
+  input: {
+    readonly sourceDir: string;
+    readonly label?: string | undefined;
+    readonly includeChat?: boolean | undefined;
+    readonly includeAgent?: boolean | undefined;
+    readonly includeArchived?: boolean | undefined;
+    readonly expectedPreviewFingerprint: string;
+    readonly retrySessionKeys?: ReadonlyArray<string> | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<LegacyConversationImportResult> {
+  return requestLegacyImportJson<LegacyConversationImportResult>(
+    "/api/xtwork/legacy-import/execute",
+    input,
+    signal,
+  );
+}

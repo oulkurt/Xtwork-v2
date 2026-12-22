@@ -313,8 +313,17 @@ describe("vaultService & electronImporter", () => {
     });
     sourceStore.close();
 
+    const ignoredDir = join(fakeHome, ".proma");
+    mkdirSync(ignoredDir, { recursive: true });
+    writeFileSync(
+      join(ignoredDir, "vault.json"),
+      JSON.stringify({ vaultPath: electronVault, inboxPath: "Inbox" }),
+      "utf8",
+    );
+
     const detected = detectElectronSources({ homeDir: fakeHome });
     expect(detected).toHaveLength(1);
+    expect(detected[0]?.sourceDir).toBe(electronDir);
     expect(detected[0]?.calendarEventCount).toBe(1);
     expect(detected[0]?.calendarGroupCount).toBe(1);
     expect(detected[0]?.calendarReminderCount).toBe(1);

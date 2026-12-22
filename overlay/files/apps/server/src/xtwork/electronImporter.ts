@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { PlanningStore } from "./planningStore.ts";
 import type { VaultService } from "./vaultService.ts";
 import type { VaultSummary } from "./vaultTypes.ts";
+import { DEFAULT_LEGACY_XIAOTONG_SOURCES } from "./legacyDefaultSources.ts";
 
 export interface ElectronDataSourceInfo {
   readonly sourceDir: string;
@@ -188,14 +189,13 @@ export function detectElectronSources(options?: {
   readonly customDir?: string | undefined;
 }): ElectronDataSourceInfo[] {
   const home = options?.homeDir ?? homedir();
-  const candidates: Array<{ readonly dir: string; readonly label: string }> = [
-    { dir: join(home, ".xiaotong-work"), label: "小瞳 Work Electron（正式版）" },
-    { dir: join(home, ".xiaotong-work-dev"), label: "小瞳 Work Electron（开发版）" },
-    { dir: join(home, ".proma"), label: "Proma Electron（正式版）" },
-    { dir: join(home, ".proma-dev"), label: "Proma Electron（开发版）" },
-  ];
+  const candidates: Array<{ readonly dir: string; readonly label: string }> =
+    DEFAULT_LEGACY_XIAOTONG_SOURCES.map((entry) => ({
+      dir: join(home, entry.dirName),
+      label: entry.label,
+    }));
   if (options?.customDir?.trim()) {
-    candidates.unshift({ dir: options.customDir.trim(), label: "自定义 Electron 数据目录" });
+    candidates.unshift({ dir: options.customDir.trim(), label: "手动选择的备份目录" });
   }
 
   const seen = new Set<string>();

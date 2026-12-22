@@ -430,12 +430,18 @@ it("toggles obsidian allowAgentWrites and triggers manual Electron calendar and 
           },
         });
       }
-      if (url.startsWith("/api/xtwork/calendar/import-electron/sources")) {
+      if (url === "/api/xtwork/legacy-import/sources") {
         return Response.json({
           sources: [
             {
               sourceDir: "/Users/test/.xiaotong-work",
               label: "小瞳 Work (Electron)",
+              sourceKind: "xiaotong-work",
+              hasConversations: false,
+              hasAgentSessions: false,
+              chatConversationCount: 0,
+              agentSessionCount: 0,
+              indexDiagnostics: [],
               planningDbPath: "/Users/test/.xiaotong-work/planning.db",
               calendarEventCount: 5,
               calendarGroupCount: 2,
@@ -487,13 +493,16 @@ it("toggles obsidian allowAgentWrites and triggers manual Electron calendar and 
     expect(allowAgentWrites).toBe(true);
   });
 
-  await screen.getByRole("button", { name: "导入日程" }).click();
+  await screen.getByRole("button", { name: "检测本机旧版目录" }).click();
+  await expect.element(screen.getByText("小瞳 Work (Electron)")).toBeVisible();
+
+  await screen.getByRole("button", { name: /导入日程/ }).click();
   await vi.waitFor(() => {
     expect(importedCalendarDirs).toEqual(["/Users/test/.xiaotong-work"]);
   });
   await expect.element(screen.getByText(/5 条日程/)).toBeVisible();
 
-  await screen.getByRole("button", { name: "导入笔记库" }).click();
+  await screen.getByRole("button", { name: /导入笔记库/ }).click();
   await vi.waitFor(() => {
     expect(importedVaultDirs).toEqual(["/Users/test/.xiaotong-work"]);
   });

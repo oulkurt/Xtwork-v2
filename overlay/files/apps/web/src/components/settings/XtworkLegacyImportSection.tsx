@@ -1,0 +1,1113 @@
+import { useRouter } from "@tanstack/react-router";
+import {
+  AlertTriangleIcon,
+  ArchiveIcon,
+  ArrowUpRightIcon,
+  BotIcon,
+  CheckCircle2Icon,
+  DownloadIcon,
+  FolderOpenIcon,
+  Loader2Icon,
+  MessageSquareIcon,
+  PaperclipIcon,
+  RefreshCwIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import {
+  dispatchPlanningChanged,
+  importElectronCalendarData,
+} from "../planning/calendarClient";
+import { dispatchVaultChanged, importElectronVaultData } from "../vault/vaultClient";
+import "../xtwork/xtworkMotion.css";
+import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import {
+  Dialog,
+  DialogClose,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
+import { SettingsRow, SettingsSection } from "./settingsLayout";
+import {
+  detectLegacyImportSources,
+  executeLegacyConversationImport,
+  isLegacyImportDriftedError,
+  previewLegacyConversationSource,
+  type LegacyConversationImportResult,
+  type LegacyConversationPreviewResult,
+  type LegacySessionImportOutcome,
+  type LegacySessionImportOutcomeStatus,
+  type LegacySessionPreviewAction,
+  type LegacySessionPreviewItem,
+  type UnifiedLegacySourceSummary,
+} from "./legacyImportClient";
+
+const PREVIEW_ACTION_META: Readonly<
+  Record<
+    LegacySessionPreviewAction,
+    {
+      readonly label: string;
+      readonly variant: "default" | "secondary" | "outline" | "success" | "warning" | "error";
+    }
+  >
+> = {
+  import: { label: "新导入", variant: "default" },
+  update: { label: "追加新消息", variant: "secondary" },
+  import_as_copy: { label: "新建副本", variant: "warning" },
+  skip_existing: { label: "已存在", variant: "outline" },
+  skip_empty: { label: "空会话", variant: "outline" },
+  error: { label: "无法解析", variant: "error" },
+};
+
+const OUTCOME_STATUS_META: Readonly<
+  Record<
+    LegacySessionImportOutcomeStatus,
+    {
+      readonly label: string;
+      readonly variant: "default" | "secondary" | "outline" | "success" | "warning" | "error";
+    }
+  >
+> = {
+  imported: { label: "已导入", variant: "success" },
+  updated: { label: "已追加", variant: "success" },
+  imported_as_copy: { label: "已建副本", variant: "warning" },
+  skipped_existing: { label: "已存在", variant: "outline" },
+  skipped_empty: { label: "空会话", variant: "outline" },
+  failed: { label: "失败", variant: "error" },
+};
+
+function previewPriority(session: LegacySessionPreviewItem): number {
+  if (session.action === "error") return 0;
+  if (session.warnings.length > 0) return 1;
+  if (
+    session.action === "import" ||
+    session.action === "update" ||
+    session.action === "import_as_copy"
+  ) {
+    return 2;
+  }
+  return 3;
+}
+
+function outcomePriority(item: LegacySessionImportOutcome): number {
+  if (item.status === "failed") return 0;
+  if (item.warnings.length > 0) return 1;
+  if (
+    item.status === "imported" ||
+    item.status === "updated" ||
+    item.status === "imported_as_copy"
+  ) {
+    return 2;
+  }
+  return 3;
+}
+
+function shortPathLabel(fullPath: string): string {
+  const parts = fullPath.replaceAll("\\", "/").split("/").filter(Boolean);
+  if (parts.length <= 2) return fullPath;
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
+interface ImportOptionsState {
+  readonly includeChat: boolean;
+  readonly includeAgent: boolean;
+  readonly includeArchived: boolean;
+}
+
+export interface XtworkLegacyImportSectionProps {
+  readonly sectionId?: string;
+  readonly title?: string;
+  readonly showCalendarAndVaultActions?: boolean;
+  readonly onVaultImported?: () => void | Promise<void>;
+  readonly onOpenThread?: (threadId: string) => void;
+  readonly onOpenArchived?: () => void;
+}
+
+export function XtworkLegacyImportSection({
+  sectionId = "legacy-import",
+  title = "从旧版小瞳 Work 导入",
+  showCalendarAndVaultActions = true,
+  onVaultImported,
+  onOpenThread,
+  onOpenArchived,
+}: XtworkLegacyImportSectionProps) {
+  const desktopSupported = typeof window !== "undefined" && Boolean(window.desktopBridge);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const router = useRouter({ warn: false });
+
+  const [detectState, setDetectState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [detectError, setDetectError] = useState<string | null>(null);
+  const [sources, setSources] = useState<ReadonlyArray<UnifiedLegacySourceSummary>>([]);
+  const [lastDetectMode, setLastDetectMode] = useState<{
+    readonly includeDefaultPaths: boolean;
+    readonly customDir?: string | undefined;
+  }>({ includeDefaultPaths: true });
+
+  const [auxBusyKey, setAuxBusyKey] = useState<string | null>(null);
+  const [auxMessage, setAuxMessage] = useState<string | null>(null);
+  const [auxError, setAuxError] = useState<string | null>(null);
+
+  const [activeSource, setActiveSource] = useState<UnifiedLegacySourceSummary | null>(null);
+  const [options, setOptions] = useState<ImportOptionsState>({
+    includeChat: true,
+    includeAgent: true,
+    includeArchived: true,
+  });
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<LegacyConversationPreviewResult | null>(null);
+
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importDrifted, setImportDrifted] = useState(false);
+  const [importResult, setImportResult] = useState<LegacyConversationImportResult | null>(null);
+
+  const detectSeqRef = useRef(0);
+  const detectAbortRef = useRef<AbortController | null>(null);
+  const previewSeqRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const importLockRef = useRef(false);
+  const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const resultHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+
+  useEffect(() => {
+    return () => {
+      detectAbortRef.current?.abort();
+      previewAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!importResult) return;
+    const succeeded =
+      importResult.summary.imported +
+      importResult.summary.updated +
+      importResult.summary.importedAsCopy;
+    const message =
+      importResult.summary.failed > 0
+        ? succeeded > 0
+          ? `部分对话导入失败，已成功 ${succeeded} 条，仍有 ${importResult.summary.failed} 条失败可重试。`
+          : `旧版对话导入失败，共 ${importResult.summary.failed} 条失败可重试。`
+        : `旧版对话导入完成，已处理 ${succeeded} 条会话。`;
+    setLiveAnnouncement(message);
+    requestAnimationFrame(() => {
+      resultHeadingRef.current?.focus();
+    });
+  }, [importResult]);
+
+  const runDetect = useCallback(
+    async (mode: {
+      readonly includeDefaultPaths: boolean;
+      readonly customDir?: string | undefined;
+    }) => {
+      detectAbortRef.current?.abort();
+      const controller = new AbortController();
+      detectAbortRef.current = controller;
+      const seq = ++detectSeqRef.current;
+
+      setLastDetectMode(mode);
+      setDetectState("loading");
+      setDetectError(null);
+      setAuxError(null);
+
+      try {
+        const found = await detectLegacyImportSources(mode, controller.signal);
+        if (seq !== detectSeqRef.current || controller.signal.aborted) return;
+        setSources(found);
+        setDetectState("ready");
+      } catch (error) {
+        if (seq !== detectSeqRef.current || controller.signal.aborted) return;
+        setDetectError(error instanceof Error ? error.message : "检测旧版目录失败，请稍后重试。");
+        setDetectState("error");
+      }
+    },
+    [],
+  );
+
+  const handleDetectDefaultSources = () => {
+    void runDetect({ includeDefaultPaths: true });
+  };
+
+  const handlePickCustomDir = async () => {
+    const picked = await window.desktopBridge?.pickFolder?.();
+    if (!picked) return;
+    await runDetect({ includeDefaultPaths: false, customDir: picked });
+  };
+
+  const runPreview = useCallback(
+    async (source: UnifiedLegacySourceSummary, nextOptions: ImportOptionsState) => {
+      previewAbortRef.current?.abort();
+      const controller = new AbortController();
+      previewAbortRef.current = controller;
+      const seq = ++previewSeqRef.current;
+
+      setPreviewLoading(true);
+      setPreviewError(null);
+      setImportError(null);
+      setImportDrifted(false);
+
+      try {
+        const data = await previewLegacyConversationSource(
+          {
+            sourceDir: source.sourceDir,
+            label: source.label,
+            includeChat: nextOptions.includeChat,
+            includeAgent: nextOptions.includeAgent,
+            includeArchived: nextOptions.includeArchived,
+          },
+          controller.signal,
+        );
+        if (seq !== previewSeqRef.current || controller.signal.aborted) return;
+        setPreview(data);
+      } catch (error) {
+        if (seq !== previewSeqRef.current || controller.signal.aborted) return;
+        setPreview(null);
+        setPreviewError(error instanceof Error ? error.message : "生成导入预览失败，请稍后重试。");
+      } finally {
+        if (seq === previewSeqRef.current && !controller.signal.aborted) {
+          setPreviewLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleOpenPreview = (
+    source: UnifiedLegacySourceSummary,
+    triggerEl?: HTMLButtonElement | null,
+  ) => {
+    if (triggerEl) {
+      triggerButtonRef.current = triggerEl;
+    }
+    const initialOptions: ImportOptionsState = {
+      includeChat: true,
+      includeAgent: true,
+      includeArchived: true,
+    };
+    setActiveSource(source);
+    setOptions(initialOptions);
+    setPreview(null);
+    setPreviewError(null);
+    setImportResult(null);
+    setImportError(null);
+    setImportDrifted(false);
+    setLiveAnnouncement("");
+    void runPreview(source, initialOptions);
+  };
+
+  const handleCloseDialog = (restoreFocus = true) => {
+    if (importing) return;
+    previewAbortRef.current?.abort();
+    setActiveSource(null);
+    setPreview(null);
+    setPreviewError(null);
+    setImportError(null);
+    setImportDrifted(false);
+    setImportResult(null);
+    setLiveAnnouncement("");
+    if (restoreFocus) {
+      const target = triggerButtonRef.current;
+      requestAnimationFrame(() => {
+        target?.focus();
+      });
+    }
+  };
+
+  const handleUpdateOptions = (patch: Partial<ImportOptionsState>) => {
+    if (!activeSource || importing) return;
+    const next: ImportOptionsState = { ...options, ...patch };
+    setOptions(next);
+    setImportResult(null);
+    void runPreview(activeSource, next);
+  };
+
+  const handleConfirmImport = async (retrySessionKeys?: ReadonlyArray<string>) => {
+    if (!activeSource || !preview || importLockRef.current || previewLoading) return;
+    importLockRef.current = true;
+    setImporting(true);
+    setImportError(null);
+    setImportDrifted(false);
+
+    try {
+      const result = await executeLegacyConversationImport({
+        sourceDir: activeSource.sourceDir,
+        label: activeSource.label,
+        includeChat: options.includeChat,
+        includeAgent: options.includeAgent,
+        includeArchived: options.includeArchived,
+        expectedPreviewFingerprint: preview.previewFingerprint,
+        ...(retrySessionKeys && retrySessionKeys.length > 0 ? { retrySessionKeys } : {}),
+      });
+      setImportResult(result);
+    } catch (error) {
+      if (isLegacyImportDriftedError(error)) {
+        setImportDrifted(true);
+      }
+      setImportError(error instanceof Error ? error.message : "导入旧版对话失败，请稍后重试。");
+    } finally {
+      importLockRef.current = false;
+      setImporting(false);
+    }
+  };
+
+  const handleImportCalendar = async (source: UnifiedLegacySourceSummary) => {
+    const key = `calendar:${source.sourceDir}`;
+    if (auxBusyKey !== null) return;
+    setAuxBusyKey(key);
+    setAuxError(null);
+    setAuxMessage(null);
+    try {
+      const result = await importElectronCalendarData(source.sourceDir);
+      dispatchPlanningChanged(["events", "groups", "tags", "reminders"]);
+      const skippedText =
+        result.skippedExisting > 0 ? `，跳过 ${result.skippedExisting} 条已存在项` : "";
+      setAuxMessage(
+        `已从「${source.label}」导入 ${result.eventsImported} 条日程、${result.groupsImported} 个分类、${result.tagsImported} 个标签、${result.remindersImported} 条提醒${skippedText}。`,
+      );
+    } catch (error) {
+      setAuxError(error instanceof Error ? error.message : "导入旧版日程失败");
+    } finally {
+      setAuxBusyKey(null);
+    }
+  };
+
+  const handleImportVault = async (source: UnifiedLegacySourceSummary) => {
+    const key = `vault:${source.sourceDir}`;
+    if (auxBusyKey !== null) return;
+    setAuxBusyKey(key);
+    setAuxError(null);
+    setAuxMessage(null);
+    try {
+      const result = await importElectronVaultData(source.sourceDir);
+      dispatchVaultChanged();
+      await onVaultImported?.();
+      setAuxMessage(`已连接旧版笔记库「${result.summary.displayName}」。`);
+    } catch (error) {
+      setAuxError(error instanceof Error ? error.message : "导入旧版笔记库配置失败");
+    } finally {
+      setAuxBusyKey(null);
+    }
+  };
+
+  const navigateToThread = (threadId: string) => {
+    if (onOpenThread) {
+      onOpenThread(threadId);
+      handleCloseDialog(false);
+      return;
+    }
+    if (router && primaryEnvironmentId) {
+      void router.navigate({
+        to: "/$environmentId/$threadId",
+        params: {
+          environmentId: primaryEnvironmentId,
+          threadId,
+        },
+      });
+      handleCloseDialog(false);
+    }
+  };
+
+  const navigateToArchived = () => {
+    if (onOpenArchived) {
+      onOpenArchived();
+      handleCloseDialog(false);
+      return;
+    }
+    if (router) {
+      void router.navigate({ to: "/settings/archived" });
+      handleCloseDialog(false);
+    }
+  };
+
+  const sortedPreviewSessions = useMemo(() => {
+    if (!preview) return [];
+    return [...preview.sessions].sort((a, b) => previewPriority(a) - previewPriority(b));
+  }, [preview]);
+
+  const sortedOutcomeItems = useMemo(() => {
+    if (!importResult) return [];
+    return [...importResult.items].sort((a, b) => outcomePriority(a) - outcomePriority(b));
+  }, [importResult]);
+
+  const totalActionable = preview
+    ? preview.counts.chat.importable +
+      preview.counts.chat.updatable +
+      preview.counts.chat.importAsCopy +
+      preview.counts.agent.importable +
+      preview.counts.agent.updatable +
+      preview.counts.agent.importAsCopy
+    : 0;
+
+  const totalMessagesPreview = preview
+    ? preview.counts.chat.messages + preview.counts.agent.messages
+    : 0;
+  const totalRawLinesPreview = preview
+    ? preview.counts.chat.rawLines + preview.counts.agent.rawLines
+    : 0;
+  const totalSkippedExistingPreview = preview
+    ? preview.counts.chat.alreadyImported + preview.counts.agent.alreadyImported
+    : 0;
+  const totalCorruptedPreview = preview
+    ? preview.counts.chat.corrupted + preview.counts.agent.corrupted
+    : 0;
+
+  const failedOutcomeKeys = importResult
+    ? importResult.items.filter((item) => item.status === "failed").map((item) => item.sessionKey)
+    : [];
+
+  const succeededOutcomeCount = importResult
+    ? importResult.summary.imported +
+      importResult.summary.updated +
+      importResult.summary.importedAsCopy
+    : 0;
+
+  const resultDialogTitle = !importResult
+    ? "确认导入旧版对话"
+    : importResult.summary.failed > 0
+      ? succeededOutcomeCount > 0
+        ? `部分对话导入失败（${importResult.summary.failed} 条需处理）`
+        : "旧版对话导入失败"
+      : "旧版对话导入完成";
+
+  if (!desktopSupported) {
+    return (
+      <SettingsSection id={sectionId} title={title} icon={<DownloadIcon className="size-4" />}>
+        <div className="px-4 py-4 text-sm text-muted-foreground">
+          旧版数据导入仅在本机桌面客户端中可用。
+        </div>
+      </SettingsSection>
+    );
+  }
+
+  return (
+    <>
+      <SettingsSection
+        id={sectionId}
+        title={title}
+        icon={<DownloadIcon className="size-4" />}
+        headerAction={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={detectState === "loading" || auxBusyKey !== null}
+              className="xtwork-press"
+              onClick={handleDetectDefaultSources}
+            >
+              {detectState === "loading" && lastDetectMode.includeDefaultPaths ? (
+                <Loader2Icon className="size-3.5 animate-spin" />
+              ) : (
+                <RefreshCwIcon className="size-3.5" />
+              )}
+              {detectState === "ready" ? "重新检测" : "检测本机旧版目录"}
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={detectState === "loading" || auxBusyKey !== null}
+              className="xtwork-press"
+              onClick={() => void handlePickCustomDir()}
+            >
+              <FolderOpenIcon className="size-3.5" />
+              选择旧目录或备份
+            </Button>
+          </div>
+        }
+      >
+        {detectState === "error" && detectError ? (
+          <div className="px-4 py-3">
+            <Alert variant="error">
+              <AlertTriangleIcon />
+              <AlertTitle>检测旧版目录失败</AlertTitle>
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>{detectError}</span>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  className="xtwork-press"
+                  onClick={() => void runDetect(lastDetectMode)}
+                >
+                  重试检测
+                </Button>
+              </AlertDescription>
+            </Alert>
+          </div>
+        ) : null}
+
+        {auxError ? (
+          <div className="px-4 py-3">
+            <Alert variant="error">
+              <AlertTriangleIcon />
+              <AlertTitle>导入失败</AlertTitle>
+              <AlertDescription>{auxError}</AlertDescription>
+            </Alert>
+          </div>
+        ) : null}
+
+        {auxMessage ? (
+          <div
+            className="flex items-center gap-2 px-4 py-3 text-xs text-foreground"
+            data-testid="electron-import-status"
+          >
+            <CheckCircle2Icon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <span>{auxMessage}</span>
+          </div>
+        ) : null}
+
+        {detectState === "idle" ? (
+          <div className="px-4 py-4 text-sm text-muted-foreground">
+            支持从旧版小瞳 Work（含开发版与备份目录）导入全部普通对话、Agent 会话及附件，并保留原有日程与笔记库导入入口。未点击检测前不会读取本机目录；确认预览后才会写入「无项目工作区」。
+          </div>
+        ) : detectState === "loading" ? (
+          <div className="flex items-center gap-2 px-4 py-4 text-sm text-muted-foreground">
+            <Loader2Icon className="size-4 animate-spin" />
+            <span>正在扫描旧版数据目录…</span>
+          </div>
+        ) : detectState === "ready" && sources.length === 0 ? (
+          <div className="px-4 py-4 text-sm text-muted-foreground">
+            未检测到旧版小瞳 Work 数据目录（.xiaotong-work、.xiaotong-work-dev）。如数据存放在备份文件夹中，请点击右上角「选择旧目录或备份」。
+          </div>
+        ) : (
+          sources.map((source) => {
+            const calendarBusy = auxBusyKey === `calendar:${source.sourceDir}`;
+            const vaultBusy = auxBusyKey === `vault:${source.sourceDir}`;
+            const anyAuxBusy = auxBusyKey !== null;
+            const hasConversationData =
+              source.hasConversations ||
+              source.hasAgentSessions ||
+              source.indexDiagnostics.length > 0;
+            const summaryParts: string[] = [];
+            if (source.hasConversations) {
+              summaryParts.push(`普通对话 ${source.chatConversationCount} 条`);
+            }
+            if (source.hasAgentSessions) {
+              summaryParts.push(`Agent 会话 ${source.agentSessionCount} 条`);
+            }
+            if (showCalendarAndVaultActions && source.planningDbPath) {
+              summaryParts.push(
+                `日程 ${source.calendarEventCount} 条，分类 ${source.calendarGroupCount} 个，提醒 ${source.calendarReminderCount} 条`,
+              );
+            }
+            if (showCalendarAndVaultActions && source.vaultRootPath) {
+              summaryParts.push(`笔记库 ${source.vaultDisplayName ?? source.vaultRootPath}`);
+            }
+
+            return (
+              <SettingsRow
+                key={source.sourceDir}
+                title={<span>{source.label}</span>}
+                description={
+                  <span className="xtwork-tabular">
+                    {summaryParts.join(" · ") || "目录存在但未发现可导入内容"}
+                  </span>
+                }
+                status={
+                  <div className="space-y-1 pt-1">
+                    <details className="text-xs text-muted-foreground">
+                      <summary className="cursor-pointer select-none hover:text-foreground">
+                        目录位置：{shortPathLabel(source.sourceDir)}
+                      </summary>
+                      <div className="mt-1 break-all font-mono text-[11px] text-muted-foreground">
+                        {source.sourceDir}
+                      </div>
+                    </details>
+                    {source.indexDiagnostics.map((diag, idx) => (
+                      <div
+                        key={`${diag.kind}:${diag.code}:${idx}`}
+                        className="flex items-center gap-1.5 text-xs text-amber-800 dark:text-amber-300"
+                      >
+                        <AlertTriangleIcon className="size-3.5 shrink-0" />
+                        <span>{diag.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                }
+                control={
+                  <div className="flex flex-wrap items-center gap-2">
+                    {hasConversationData ? (
+                      <Button
+                        size="xs"
+                        variant="default"
+                        aria-label={`预览并导入对话：${source.label}`}
+                        disabled={anyAuxBusy}
+                        className="xtwork-press"
+                        onClick={(event) => handleOpenPreview(source, event.currentTarget)}
+                      >
+                        <DownloadIcon className="size-3.5" />
+                        预览并导入对话
+                      </Button>
+                    ) : null}
+                    {showCalendarAndVaultActions && source.planningDbPath ? (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        aria-label={`导入日程：${source.label}`}
+                        disabled={anyAuxBusy}
+                        className="xtwork-press"
+                        onClick={() => void handleImportCalendar(source)}
+                      >
+                        {calendarBusy ? "正在导入…" : "导入日程"}
+                      </Button>
+                    ) : null}
+                    {showCalendarAndVaultActions && source.vaultRootPath ? (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        aria-label={`导入笔记库：${source.label}`}
+                        disabled={anyAuxBusy}
+                        className="xtwork-press"
+                        onClick={() => void handleImportVault(source)}
+                      >
+                        {vaultBusy ? "正在导入…" : "导入笔记库"}
+                      </Button>
+                    ) : null}
+                  </div>
+                }
+              />
+            );
+          })
+        )}
+      </SettingsSection>
+
+      <Dialog
+        open={activeSource !== null}
+        onOpenChange={(open) => {
+          if (!open) handleCloseDialog();
+        }}
+      >
+        <DialogPopup
+          className="flex max-h-[calc(100dvh-1.5rem)] max-w-xl flex-col overflow-hidden"
+          showCloseButton={!importing}
+          finalFocus={triggerButtonRef}
+        >
+          <DialogHeader className="shrink-0 pr-8">
+            <DialogTitle
+              ref={resultHeadingRef}
+              tabIndex={-1}
+              className="outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {resultDialogTitle}
+            </DialogTitle>
+            {activeSource ? (
+              <DialogDescription>
+                来源：{activeSource.label} → 无项目工作区
+              </DialogDescription>
+            ) : null}
+          </DialogHeader>
+
+          <span role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+            {liveAnnouncement}
+          </span>
+
+          <DialogPanel className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+            {importResult ? (
+              <div className="xtwork-enter space-y-3">
+                {importResult.summary.failed > 0 ? (
+                  <Alert variant="error">
+                    <AlertTriangleIcon />
+                    <AlertTitle>
+                      {succeededOutcomeCount > 0
+                        ? `已成功处理 ${succeededOutcomeCount} 条，仍有 ${importResult.summary.failed} 条失败`
+                        : `${importResult.summary.failed} 条会话导入失败`}
+                    </AlertTitle>
+                    <AlertDescription>
+                      失败条目已置顶显示，排查后可点击底部「重试失败项」单独补导。
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+
+                <div className="xtwork-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                  <span>
+                    新增 <strong className="text-foreground">{importResult.summary.imported + importResult.summary.importedAsCopy}</strong>
+                  </span>
+                  {importResult.summary.updated > 0 ? (
+                    <span>
+                      追加 <strong className="text-foreground">{importResult.summary.updated}</strong>
+                    </span>
+                  ) : null}
+                  {importResult.summary.skippedExisting > 0 ? (
+                    <span>已存在跳过 {importResult.summary.skippedExisting}</span>
+                  ) : null}
+                  <span>新增消息 {importResult.summary.messagesImported} 条（原始 {importResult.summary.rawLinesProcessed} 行）</span>
+                  {importResult.summary.attachmentsImported > 0 ? (
+                    <span>附件 {importResult.summary.attachmentsImported} 个</span>
+                  ) : null}
+                  {importResult.summary.attachmentsMissing > 0 ? (
+                    <span className="text-amber-800 dark:text-amber-300">
+                      缺失附件 {importResult.summary.attachmentsMissing} 个
+                    </span>
+                  ) : null}
+                  {importResult.summary.corruptedLines > 0 ? (
+                    <span className="text-amber-800 dark:text-amber-300">
+                      损坏行 {importResult.summary.corruptedLines} 条
+                    </span>
+                  ) : null}
+                </div>
+
+                {importError ? (
+                  <Alert variant="error">
+                    <AlertTriangleIcon />
+                    <AlertTitle>重试未完成</AlertTitle>
+                    <AlertDescription>{importError}</AlertDescription>
+                  </Alert>
+                ) : null}
+
+                <div className="divide-y divide-border rounded-lg border border-border">
+                  {sortedOutcomeItems.map((item) => {
+                    const meta = OUTCOME_STATUS_META[item.status];
+                    const canOpen = Boolean(item.threadId);
+                    return (
+                      <div key={item.sessionKey} className="px-3 py-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {item.kind === "agent" ? (
+                              <BotIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                            ) : (
+                              <MessageSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                            )}
+                            <span className="truncate font-medium text-foreground">{item.title}</span>
+                            <Badge variant={meta.variant} size="sm">
+                              {meta.label}
+                            </Badge>
+                            {item.archived ? (
+                              <Badge variant="outline" size="sm">
+                                已归档
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {canOpen && item.archived ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                aria-label={`查看归档：${item.title}`}
+                                className="xtwork-press"
+                                onClick={navigateToArchived}
+                              >
+                                <ArchiveIcon className="size-3" />
+                                查看归档
+                              </Button>
+                            ) : canOpen && item.threadId ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                aria-label={`打开对话：${item.title}`}
+                                className="xtwork-press"
+                                onClick={() => navigateToThread(item.threadId!)}
+                              >
+                                <ArrowUpRightIcon className="size-3" />
+                                打开对话
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="xtwork-tabular mt-1 text-muted-foreground">
+                          新增消息 {item.messageCount} 条 · 原始 {item.rawLineCount} 行
+                          {item.attachmentsImported > 0 ? ` · 附件 ${item.attachmentsImported} 个` : ""}
+                        </div>
+                        {item.error ? (
+                          <div role="alert" className="mt-1 text-destructive">
+                            {item.error}
+                          </div>
+                        ) : null}
+                        {item.warnings.length > 0 ? (
+                          <ul className="mt-1 space-y-0.5 text-amber-800 dark:text-amber-300">
+                            {item.warnings.map((warning, wIdx) => (
+                              <li key={`${item.sessionKey}:w:${wIdx}`}>· {warning}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <Checkbox
+                      aria-label="导入普通对话"
+                      checked={options.includeChat}
+                      disabled={importing}
+                      onCheckedChange={(checked) =>
+                        handleUpdateOptions({ includeChat: checked === true })
+                      }
+                    />
+                    <span>普通对话</span>
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <Checkbox
+                      aria-label="导入 Agent 会话"
+                      checked={options.includeAgent}
+                      disabled={importing}
+                      onCheckedChange={(checked) =>
+                        handleUpdateOptions({ includeAgent: checked === true })
+                      }
+                    />
+                    <span>Agent 会话</span>
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <Checkbox
+                      aria-label="包含已归档对话"
+                      checked={options.includeArchived}
+                      disabled={importing}
+                      onCheckedChange={(checked) =>
+                        handleUpdateOptions({ includeArchived: checked === true })
+                      }
+                    />
+                    <span>包含已归档</span>
+                  </label>
+                </div>
+
+                {previewLoading ? (
+                  <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+                    <Loader2Icon className="size-4 animate-spin" />
+                    <span>正在扫描旧版记录并校验附件…</span>
+                  </div>
+                ) : previewError ? (
+                  <Alert variant="error">
+                    <AlertTriangleIcon />
+                    <AlertTitle>预览加载失败</AlertTitle>
+                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                      <span>{previewError}</span>
+                      {activeSource ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          className="xtwork-press"
+                          onClick={() => void runPreview(activeSource, options)}
+                        >
+                          重新预览
+                        </Button>
+                      ) : null}
+                    </AlertDescription>
+                  </Alert>
+                ) : preview ? (
+                  <div className="xtwork-enter space-y-3">
+                    {importError ? (
+                      <Alert variant={importDrifted ? "warning" : "error"}>
+                        <AlertTriangleIcon />
+                        <AlertTitle>
+                          {importDrifted ? "源目录已变动，已取消写入" : "导入失败"}
+                        </AlertTitle>
+                        <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                          <span>{importError}</span>
+                          {importDrifted && activeSource ? (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              className="xtwork-press"
+                              onClick={() => void runPreview(activeSource, options)}
+                            >
+                              刷新预览
+                            </Button>
+                          ) : null}
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    {!preview.targetWorkspace.available ? (
+                      <Alert variant="error">
+                        <AlertTriangleIcon />
+                        <AlertTitle>目标工作区暂不可用</AlertTitle>
+                        <AlertDescription>
+                          {preview.targetWorkspace.unavailableReason ??
+                            "请先在「通用设置 → 无项目工作区」配置有效目录。"}
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    <div className="xtwork-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                      <span>
+                        待写入 <strong className="text-foreground">{totalActionable}</strong> 条会话
+                      </span>
+                      {totalSkippedExistingPreview > 0 ? (
+                        <span>已存在跳过 {totalSkippedExistingPreview} 条</span>
+                      ) : null}
+                      <span>
+                        消息 {totalMessagesPreview} 条 / 原始 {totalRawLinesPreview} 行
+                      </span>
+                      {preview.counts.attachments.totalReferenced > 0 ? (
+                        <span className="inline-flex items-center gap-1">
+                          <PaperclipIcon className="size-3" />
+                          附件{" "}
+                          {preview.counts.attachments.importableImages +
+                            preview.counts.attachments.importableFiles}{" "}
+                          个
+                          {preview.counts.attachments.missing > 0
+                            ? ` · 缺失 ${preview.counts.attachments.missing}`
+                            : ""}
+                          {preview.counts.attachments.blockedExternal > 0
+                            ? ` · 外部跳过 ${preview.counts.attachments.blockedExternal}`
+                            : ""}
+                        </span>
+                      ) : null}
+                      {totalCorruptedPreview > 0 ? (
+                        <span className="text-amber-800 dark:text-amber-300">
+                          {totalCorruptedPreview} 个会话含损坏记录
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {!preview.modelStatus.hasConfiguredModel ? (
+                      <div className="text-xs text-muted-foreground">
+                        当前未配置默认模型：仍会完整保留历史对话，不会自动发起任何模型请求。
+                      </div>
+                    ) : null}
+
+                    {preview.indexDiagnostics.length > 0 ? (
+                      <Alert variant="warning">
+                        <AlertTriangleIcon />
+                        <AlertTitle>索引异常提示</AlertTitle>
+                        <AlertDescription>
+                          <ul className="space-y-0.5">
+                            {preview.indexDiagnostics.map((diag, idx) => (
+                              <li key={`${diag.kind}:${diag.code}:${idx}`}>· {diag.message}</li>
+                            ))}
+                          </ul>
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    {sortedPreviewSessions.length === 0 ? (
+                      <div className="py-5 text-center text-sm text-muted-foreground">
+                        当前筛选范围内没有可导入的对话记录。
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-border rounded-lg border border-border">
+                        {sortedPreviewSessions.map((session) => {
+                          const meta = PREVIEW_ACTION_META[session.action];
+                          return (
+                            <div key={session.sessionKey} className="px-3 py-2 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  {session.kind === "agent" ? (
+                                    <BotIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                  ) : (
+                                    <MessageSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                  )}
+                                  <span className="truncate font-medium text-foreground">
+                                    {session.title}
+                                  </span>
+                                  <Badge variant={meta.variant} size="sm">
+                                    {meta.label}
+                                  </Badge>
+                                  {session.archived ? (
+                                    <Badge variant="outline" size="sm">
+                                      已归档
+                                    </Badge>
+                                  ) : null}
+                                  {session.relationshipSummary ? (
+                                    <Badge variant="secondary" size="sm">
+                                      {session.relationshipSummary}
+                                    </Badge>
+                                  ) : null}
+                                </div>
+                                <span className="xtwork-tabular shrink-0 text-muted-foreground">
+                                  {session.messageCount} 条 · {session.rawLineCount} 行
+                                </span>
+                              </div>
+                              {session.error ? (
+                                <div className="mt-1 text-destructive">{session.error}</div>
+                              ) : null}
+                              {session.warnings.length > 0 ? (
+                                <ul className="mt-1 space-y-0.5 text-amber-800 dark:text-amber-300">
+                                  {session.warnings.map((warning, wIdx) => (
+                                    <li key={`${session.sessionKey}:pw:${wIdx}`}>· {warning}</li>
+                                  ))}
+                                </ul>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <details className="text-xs text-muted-foreground">
+                      <summary className="cursor-pointer select-none hover:text-foreground">
+                        查看源目录路径与不会迁移的范围说明
+                      </summary>
+                      <div className="mt-2 space-y-1.5 pl-1">
+                        <div className="break-all font-mono text-[11px]">{preview.sourceDir}</div>
+                        <ul className="space-y-0.5">
+                          {preview.notMigratedNotes.map((note, idx) => (
+                            <li key={`note:${idx}`}>· {note}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </details>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </DialogPanel>
+
+          <DialogFooter className="shrink-0">
+            {importResult ? (
+              <>
+                {failedOutcomeKeys.length > 0 && activeSource ? (
+                  <Button
+                    variant="outline"
+                    disabled={importing}
+                    className="xtwork-press"
+                    onClick={() => void handleConfirmImport(failedOutcomeKeys)}
+                  >
+                    {importing ? (
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCwIcon className="size-3.5" />
+                    )}
+                    重试失败项（{failedOutcomeKeys.length}）
+                  </Button>
+                ) : null}
+                <DialogClose render={<Button variant="default">完成</Button>} />
+              </>
+            ) : (
+              <>
+                <DialogClose
+                  render={
+                    <Button variant="outline" disabled={importing}>
+                      取消
+                    </Button>
+                  }
+                />
+                <Button
+                  data-slot="dialog-action"
+                  variant="default"
+                  disabled={
+                    importing ||
+                    previewLoading ||
+                    !preview ||
+                    !preview.targetWorkspace.available ||
+                    totalActionable === 0 ||
+                    importDrifted
+                  }
+                  className="xtwork-press"
+                  onClick={() => void handleConfirmImport()}
+                >
+                  {importing ? (
+                    <>
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                      正在导入…
+                    </>
+                  ) : (
+                    `确认导入（${totalActionable} 条会话）`
+                  )}
+                </Button>
+              </>
+            )}
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+    </>
+  );
+}
