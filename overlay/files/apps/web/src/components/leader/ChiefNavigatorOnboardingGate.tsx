@@ -1,9 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import type { EnvironmentId } from "@t3tools/contracts";
-import { DicesIcon, Loader2Icon, RefreshCwIcon, RotateCwIcon, SparklesIcon } from "lucide-react";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { RotateCwIcon } from "lucide-react";
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { useProjects } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import {
+  CHIEF_ROLE_PRESETS,
+  XtworkChiefPersonalizeDialog,
+  type ChiefProfileDraft,
+} from "../onboarding/XtworkChiefPersonalizeDialog";
+import { XtworkLegacyImportDialog } from "../onboarding/XtworkLegacyImportDialog";
+import { XtworkOnboardingScreen } from "../onboarding/XtworkOnboardingScreen";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import {
@@ -21,13 +30,7 @@ import {
   type LeaderProfile,
 } from "./leaderTypes";
 import { createClientRequestId } from "./leaderWorkCardsStore";
-import {
-  isLightAvatarBodyColor,
-  parseNavigatorAvatar,
-  pickRandomNavigatorAvatar,
-  pickRandomNavigatorName,
-} from "./navigatorAvatarModel";
-import { NavigatorBotAvatar } from "./NavigatorBotAvatar";
+import { pickRandomNavigatorAvatar } from "./navigatorAvatarModel";
 
 export interface ChiefNavigatorOnboardingGateProps {
   readonly enabled: boolean;
@@ -40,29 +43,10 @@ export interface ChiefNavigatorOnboardingGateProps {
   }) => void;
 }
 
-const CHIEF_ROLE_PRESETS = [
-  {
-    id: "chief",
-    labelZh: "总协调",
-    labelEn: "Chief Coordinator",
-    roleZh: "帮我安排工作、跟进进度、汇总结果",
-    roleEn: "Help me plan work, track progress, and summarize results",
-  },
-  {
-    id: "engineering",
-    labelZh: "研发主管",
-    labelEn: "Engineering Lead",
-    roleZh: "帮我拆解研发任务、跟进代码与测试进展、汇总结论",
-    roleEn: "Break down engineering tasks, track code and test progress, and summarize outcomes",
-  },
-  {
-    id: "assistant",
-    labelZh: "日常助理",
-    labelEn: "Daily Assistant",
-    roleZh: "帮我安排日常工作、整理待办与资料、及时提醒关键决策",
-    roleEn: "Organize daily work, maintain todos and notes, and surface key decisions promptly",
-  },
-] as const;
+type PostOnboardingTarget =
+  | { readonly kind: "chief"; readonly prefillPrompt?: string }
+  | { readonly kind: "thread"; readonly threadId: string }
+  | { readonly kind: "archived" };
 
 export function ChiefNavigatorOnboardingGate({
   enabled,
@@ -82,13 +66,14 @@ export function ChiefNavigatorOnboardingGate({
   const [checking, setChecking] = useState(() => active && onboardingRequired === null);
   const [bypassGate, setBypassGate] = useState(false);
   const [checkError, setCheckError] = useState("");
-  const [avatar, setAvatar] = useState(() => pickRandomNavigatorAvatar().encoded);
-  const [avatarPopKey, setAvatarPopKey] = useState(0);
-  const [name, setName] = useState(() => (isEn ? "Xiaotong" : "小瞳"));
-  const [role, setRole] = useState<string>(() =>
-    isEn ? CHIEF_ROLE_PRESETS[0].roleEn : CHIEF_ROLE_PRESETS[0].roleZh,
-  );
-  const [defaultProjectId, setDefaultProjectId] = useState<string>("");
+  const [chiefDraft, setChiefDraft] = useState<ChiefProfileDraft>(() => ({
+    name: isEn ? "Xiaotong" : "小瞳",
+    avatar: pickRandomNavigatorAvatar().encoded,
+    role: isEn ? CHIEF_ROLE_PRESETS[0]!.roleEn : CHIEF_ROLE_PRESETS[0]!.roleZh,
+    defaultProjectId: "",
+  }));
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [legacyImportOpen, setLegacyImportOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
 
@@ -169,6 +154,130 @@ export function ChiefNavigatorOnboardingGate({
     };
   }, [active, onboardingRequired]);
 
+  const finalizeOnboarding = useCallback(
+    async (target: PostOnboardingTarget) => {
+      const trimmedName = chiefDraft.name.trim();
+      if (!trimmedName || submitting) return;
+      setSubmitting(true);
+      setSubmitError("");
+      const submittedName = trimmedName;
+      const submittedAvatar = chiefDraft.avatar.trim();
+      const submittedRole = chiefDraft.role.trim();
+      const submittedDefaultProjectId = chiefDraft.defaultProjectId
+        ? chiefDraft.defaultProjectId
+        : null;
+      try {
+        const created = await leaderApiRequest<CreatePrimaryLeaderResponse>("leaders/primary", {
+          method: "POST",
+          body: {
+            clientRequestId: clientRequestIdRef.current,
+            name: submittedName,
+            avatar: submittedAvatar,
+            role: submittedRole,
+            defaultProjectId: submittedDefaultProjectId,
+          },
+        });
+        const returnedLeader = created.leader;
+        const resolvedLeaderId = returnedLeader?.id || created.primaryLeaderId;
+        const patchBody: Record<string, unknown> = {};
+        if (returnedLeader) {
+          if (returnedLeader.name !== submittedName) {
+            patchBody.name = submittedName;
+          }
+          if (returnedLeader.avatar !== submittedAvatar) {
+            patchBody.avatar = submittedAvatar;
+          }
+          if (returnedLeader.role !== submittedRole) {
+            patchBody.role = submittedRole;
+          }
+          if ((returnedLeader.defaultProjectId ?? null) !== submittedDefaultProjectId) {
+            patchBody.defaultProjectId = submittedDefaultProjectId;
+          }
+        }
+        if (resolvedLeaderId && Object.keys(patchBody).length > 0) {
+          await leaderApiRequest<{ readonly leader?: LeaderProfile }>(
+            `leaders/${encodeURIComponent(resolvedLeaderId)}`,
+            {
+              method: "PATCH",
+              body: patchBody,
+            },
+          );
+        }
+        if (
+          target.kind === "chief" &&
+          target.prefillPrompt &&
+          primaryEnvironmentId &&
+          created.threadId
+        ) {
+          useComposerDraftStore
+            .getState()
+            .setPrompt(
+              scopeThreadRef(primaryEnvironmentId, created.threadId as ThreadId),
+              target.prefillPrompt,
+            );
+        }
+        setPrimaryLeaderState({
+          primaryLeaderId: created.primaryLeaderId,
+          onboardingRequired: false,
+        });
+        emitNavigatorsChanged();
+        if (target.kind === "thread" && primaryEnvironmentId) {
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: { environmentId: primaryEnvironmentId, threadId: target.threadId },
+            replace: true,
+          });
+          return;
+        }
+        if (target.kind === "archived") {
+          void navigate({ to: "/settings/archived", replace: true });
+          return;
+        }
+        if (onCompleted) {
+          onCompleted({
+            environmentId: primaryEnvironmentId,
+            threadId: created.threadId,
+            primaryLeaderId: created.primaryLeaderId,
+          });
+        } else if (primaryEnvironmentId && created.threadId) {
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: { environmentId: primaryEnvironmentId, threadId: created.threadId },
+            replace: true,
+          });
+        }
+      } catch (cause) {
+        if (isLeaderApiError(cause) && cause.code === "PRIMARY_LEADER_ALREADY_EXISTS") {
+          const refreshed = await fetchPrimaryLeaderState().catch(() => null);
+          if (refreshed && !refreshed.onboardingRequired) {
+            emitNavigatorsChanged();
+            if (target.kind === "thread" && primaryEnvironmentId) {
+              void navigate({
+                to: "/$environmentId/$threadId",
+                params: { environmentId: primaryEnvironmentId, threadId: target.threadId },
+                replace: true,
+              });
+            } else if (target.kind === "archived") {
+              void navigate({ to: "/settings/archived", replace: true });
+            }
+            return;
+          }
+        }
+        setSubmitError(
+          formatXtworkError(cause, {
+            lang,
+            draftPreserved: true,
+            fallback: isEn
+              ? "Failed to initialize your Chief Navigator. Please try again."
+              : "初始化总主管失败，请重试。",
+          }),
+        );
+        setSubmitting(false);
+      }
+    },
+    [chiefDraft, isEn, lang, navigate, onCompleted, primaryEnvironmentId, submitting],
+  );
+
   if (!active || bypassGate || onboardingRequired === false) {
     return <>{children}</>;
   }
@@ -206,286 +315,46 @@ export function ChiefNavigatorOnboardingGate({
     );
   }
 
-  const avatarLight = isLightAvatarBodyColor(parseNavigatorAvatar(avatar).color);
-
-  const handleRandomizeAvatar = () => {
-    const current = parseNavigatorAvatar(avatar);
-    const picked = pickRandomNavigatorAvatar({
-      currentAvatarId: current.avatarId,
-      currentPack: current.pack,
-    });
-    setAvatar(picked.encoded);
-    setAvatarPopKey((prev) => prev + 1);
-  };
-
-  const handleRandomizeName = () => {
-    setName(
-      pickRandomNavigatorName({
-        lang,
-        currentName: name,
-      }),
-    );
-  };
-
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    const trimmedName = name.trim();
-    if (!trimmedName || submitting) return;
-    setSubmitting(true);
-    setSubmitError("");
-    const submittedName = trimmedName;
-    const submittedAvatar = avatar.trim();
-    const submittedRole = role.trim();
-    const submittedDefaultProjectId = defaultProjectId ? defaultProjectId : null;
-    try {
-      const created = await leaderApiRequest<CreatePrimaryLeaderResponse>("leaders/primary", {
-        method: "POST",
-        body: {
-          clientRequestId: clientRequestIdRef.current,
-          name: submittedName,
-          avatar: submittedAvatar,
-          role: submittedRole,
-          defaultProjectId: submittedDefaultProjectId,
-        },
-      });
-      const returnedLeader = created.leader;
-      const resolvedLeaderId = returnedLeader?.id || created.primaryLeaderId;
-      const patchBody: Record<string, unknown> = {};
-      if (returnedLeader) {
-        if (returnedLeader.name !== submittedName) {
-          patchBody.name = submittedName;
-        }
-        if (returnedLeader.avatar !== submittedAvatar) {
-          patchBody.avatar = submittedAvatar;
-        }
-        if (returnedLeader.role !== submittedRole) {
-          patchBody.role = submittedRole;
-        }
-        if ((returnedLeader.defaultProjectId ?? null) !== submittedDefaultProjectId) {
-          patchBody.defaultProjectId = submittedDefaultProjectId;
-        }
-      }
-      if (resolvedLeaderId && Object.keys(patchBody).length > 0) {
-        await leaderApiRequest<{ readonly leader?: LeaderProfile }>(
-          `leaders/${encodeURIComponent(resolvedLeaderId)}`,
-          {
-            method: "PATCH",
-            body: patchBody,
-          },
-        );
-      }
-      setPrimaryLeaderState({
-        primaryLeaderId: created.primaryLeaderId,
-        onboardingRequired: false,
-      });
-      emitNavigatorsChanged();
-      if (onCompleted) {
-        onCompleted({
-          environmentId: primaryEnvironmentId,
-          threadId: created.threadId,
-          primaryLeaderId: created.primaryLeaderId,
-        });
-      } else if (primaryEnvironmentId && created.threadId) {
-        void navigate({
-          to: "/$environmentId/$threadId",
-          params: { environmentId: primaryEnvironmentId, threadId: created.threadId },
-          replace: true,
-        });
-      }
-    } catch (cause) {
-      if (isLeaderApiError(cause) && cause.code === "PRIMARY_LEADER_ALREADY_EXISTS") {
-        const refreshed = await fetchPrimaryLeaderState().catch(() => null);
-        if (refreshed && !refreshed.onboardingRequired) {
-          emitNavigatorsChanged();
-          return;
-        }
-      }
-      setSubmitError(
-        formatXtworkError(cause, {
-          lang,
-          draftPreserved: true,
-          fallback: isEn
-            ? "Failed to create your Chief Navigator. Please try again."
-            : "创建总主管失败，请重试。",
-        }),
-      );
-      setSubmitting(false);
-    }
-  };
-
   return (
-    <main
-      data-testid="chief-navigator-onboarding"
-      className="flex h-dvh min-h-0 w-full items-center justify-center overflow-y-auto bg-background px-6 py-10 text-foreground"
-    >
-      <div className="xtwork-panel-enter-fade w-full max-w-md rounded-2xl border border-border/80 bg-card/85 p-6 shadow-sm sm:p-7">
-        <div className="flex flex-col items-center text-center">
-          <div className="relative mb-4">
-            <button
-              type="button"
-              data-testid="chief-onboarding-avatar-randomize"
-              aria-label={isEn ? "Randomize avatar" : "随机更换头像"}
-              title={isEn ? "Randomize avatar" : "随机更换头像"}
-              onClick={handleRandomizeAvatar}
-              className={`xtwork-press relative flex size-16 items-center justify-center rounded-2xl border border-border/80 shadow-2xs transition-colors hover:border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                avatarLight ? "bg-foreground/[0.06] dark:bg-white/10" : "bg-background"
-              }`}
-            >
-              <span
-                key={avatarPopKey}
-                className={avatarPopKey > 0 ? "xtwork-avatar-done-pop inline-flex" : "inline-flex"}
-              >
-                <NavigatorBotAvatar
-                  avatar={avatar}
-                  size={52}
-                  followPointer
-                  testId="chief-onboarding-avatar-preview"
-                />
-              </span>
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute -right-1.5 -bottom-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-2xs"
-              >
-                <RefreshCwIcon className="size-3" />
-              </span>
-            </button>
-          </div>
-
-          <h1 className="xtwork-cjk-heading text-lg font-semibold tracking-tight text-foreground">
-            {isEn ? "Create your Chief Navigator" : "创建你的总主管"}
-          </h1>
-          <p className="xtwork-cjk-prose mt-1.5 text-xs leading-relaxed text-muted-foreground">
-            {isEn
-              ? "Your Chief Navigator breaks down goals, dispatches parallel work threads, and brings results back to one place."
-              : "总主管负责帮你拆解任务、并行派发工作线程并汇总结果，随时可以继续调整。"}
-          </p>
-        </div>
-
-        <form onSubmit={(event) => void handleSubmit(event)} className="mt-6 space-y-4">
-          <div className="space-y-1.5">
-            <label
-              htmlFor="chief-onboarding-name"
-              className="block text-xs font-medium text-foreground"
-            >
-              {isEn ? "Name" : "名称"}
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                id="chief-onboarding-name"
-                type="text"
-                data-testid="chief-onboarding-name"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder={isEn ? "Xiaotong" : "小瞳"}
-                autoFocus
-                required
-                className="h-9 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              />
-              <button
-                type="button"
-                data-testid="chief-onboarding-name-randomize"
-                aria-label={isEn ? "Randomize name" : "随机名字"}
-                title={isEn ? "Randomize name" : "随机名字"}
-                onClick={handleRandomizeName}
-                className="xtwork-press inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-input bg-background text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <DicesIcon className="size-4" aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label
-              htmlFor="chief-onboarding-role"
-              className="block text-xs font-medium text-foreground"
-            >
-              {isEn ? "Responsibilities" : "职责"}
-            </label>
-            <textarea
-              id="chief-onboarding-role"
-              data-testid="chief-onboarding-role"
-              rows={2}
-              value={role}
-              onChange={(event) => setRole(event.target.value)}
-              placeholder={
-                isEn
-                  ? "Help me plan work, track progress, and summarize results"
-                  : "帮我安排工作、跟进进度、汇总结果"
-              }
-              className="w-full resize-none rounded-lg border border-input bg-background px-3 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-            <div className="flex flex-wrap gap-1.5 pt-0.5">
-              {CHIEF_ROLE_PRESETS.map((preset) => {
-                const presetText = isEn ? preset.roleEn : preset.roleZh;
-                const activePreset = role.trim() === presetText;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    data-testid={`chief-onboarding-preset-${preset.id}`}
-                    aria-pressed={activePreset}
-                    onClick={() => setRole(presetText)}
-                    className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                      activePreset
-                        ? "border-primary/60 bg-primary/10 font-medium text-foreground"
-                        : "border-border/80 bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    }`}
-                  >
-                    {isEn ? preset.labelEn : preset.labelZh}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label
-              htmlFor="chief-onboarding-project"
-              className="block text-xs font-medium text-foreground"
-            >
-              {isEn ? "Default project" : "默认项目"}
-            </label>
-            <select
-              id="chief-onboarding-project"
-              data-testid="chief-onboarding-project"
-              value={defaultProjectId}
-              onChange={(event) => setDefaultProjectId(event.target.value)}
-              className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <option value="">{isEn ? "No project" : "无项目"}</option>
-              {selectableProjects.map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.title}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {submitError ? (
-            <p
-              data-testid="chief-onboarding-error"
-              role="alert"
-              className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
-            >
-              {submitError}
-            </p>
-          ) : null}
-
-          <button
-            type="submit"
-            data-testid="chief-onboarding-submit"
-            disabled={submitting || !name.trim()}
-            className="xtwork-press inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:opacity-50"
-          >
-            {submitting ? (
-              <Loader2Icon className="size-4 motion-safe:animate-spin" aria-hidden="true" />
-            ) : (
-              <SparklesIcon className="size-4" aria-hidden="true" />
-            )}
-            {isEn ? "Start working" : "开始工作"}
-          </button>
-        </form>
+    <main className="flex h-dvh min-h-0 w-full flex-col overflow-y-auto bg-background px-4 py-6 text-foreground sm:px-6 sm:py-10">
+      <div className="my-auto w-full">
+        <XtworkOnboardingScreen
+          mode="initial"
+          chiefDraft={chiefDraft}
+          submitting={submitting}
+          submitError={submitError}
+          onOpenCustomize={() => setCustomizeOpen(true)}
+          onOpenLegacyImport={() => setLegacyImportOpen(true)}
+          onPickStarter={(promptText) => {
+            void finalizeOnboarding({ kind: "chief", prefillPrompt: promptText });
+          }}
+          onPrimaryAction={() => {
+            void finalizeOnboarding({ kind: "chief" });
+          }}
+        />
       </div>
+
+      <XtworkChiefPersonalizeDialog
+        open={customizeOpen}
+        onOpenChange={setCustomizeOpen}
+        initialDraft={chiefDraft}
+        selectableProjects={selectableProjects}
+        onSave={(nextDraft) => {
+          setChiefDraft(nextDraft);
+          setCustomizeOpen(false);
+        }}
+      />
+
+      <XtworkLegacyImportDialog
+        open={legacyImportOpen}
+        onOpenChange={setLegacyImportOpen}
+        onOpenThread={(threadId) => {
+          void finalizeOnboarding({ kind: "thread", threadId });
+        }}
+        onOpenArchived={() => {
+          void finalizeOnboarding({ kind: "archived" });
+        }}
+      />
     </main>
   );
 }

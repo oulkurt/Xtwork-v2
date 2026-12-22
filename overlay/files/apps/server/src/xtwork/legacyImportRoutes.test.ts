@@ -414,4 +414,135 @@ describe("legacy import HTTP routes security and validation", () => {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("enforces desktop auth on thread-policy and returns real full, partial, and unavailable legacy scopes", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-policy-route-"));
+    const baseDir = join(tempRoot, "state");
+    const sourceDir = join(tempRoot, "legacy-backup");
+    mkdirSync(baseDir, { recursive: true });
+    mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+    writeFileSync(
+      join(sourceDir, "conversations.json"),
+      JSON.stringify({
+        version: 1,
+        conversations: [
+          { id: "c-full", title: "完整旧对话", createdAt: 1700004000000 },
+          { id: "c-split", title: "含分隔线旧对话", createdAt: 1700004100000, contextDividers: ["m-old"] },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(sourceDir, "conversations", "c-full.jsonl"),
+      `${JSON.stringify({ id: "mf1", role: "user", content: "你好", createdAt: 1700004001000 })}\n`,
+    );
+    writeFileSync(
+      join(sourceDir, "conversations", "c-split.jsonl"),
+      [
+        JSON.stringify({ id: "m-old", role: "user", content: "更早的旧内容", createdAt: 1700004101000 }),
+        JSON.stringify({ id: "m-new", role: "user", content: "分隔线后内容", createdAt: 1700004102000 }),
+      ].join("\n") + "\n",
+    );
+
+    const pairedHandler = makeWebHandler(baseDir, {
+      scopes: [AuthOrchestrationReadScope],
+      subject: "paired-remote-device",
+    });
+    const fullDesktopHandler = makeWebHandler(baseDir, {
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      subject: "desktop-bootstrap",
+    });
+
+    try {
+      const desktopHeaders = {
+        authorization: "Bearer desktop-token",
+        "content-type": "application/json",
+      };
+
+      const pairedRes = await pairedHandler.handler(
+        new Request("http://127.0.0.1/api/xtwork/legacy-import/thread-policy", {
+          method: "POST",
+          headers: desktopHeaders,
+          body: JSON.stringify({ threadId: "legacy-chat-unknown" }),
+        }),
+      );
+      assert.equal(pairedRes.status, 403);
+
+      const previewRes = await fullDesktopHandler.handler(
+        new Request("http://127.0.0.1/api/xtwork/legacy-import/preview", {
+          method: "POST",
+          headers: desktopHeaders,
+          body: JSON.stringify({ sourceDir }),
+        }),
+      );
+      assert.equal(previewRes.status, 200);
+      const preview = (await previewRes.json()) as { readonly previewFingerprint: string };
+
+      const execRes = await fullDesktopHandler.handler(
+        new Request("http://127.0.0.1/api/xtwork/legacy-import/execute", {
+          method: "POST",
+          headers: desktopHeaders,
+          body: JSON.stringify({
+            sourceDir,
+            expectedPreviewFingerprint: preview.previewFingerprint,
+          }),
+        }),
+      );
+      assert.equal(execRes.status, 200);
+      const execJson = (await execRes.json()) as {
+        readonly items: ReadonlyArray<{ readonly title: string; readonly threadId?: string }>;
+      };
+      const fullThreadId = execJson.items.find((s) => s.title === "完整旧对话")?.threadId;
+      const splitThreadId = execJson.items.find((s) => s.title === "含分隔线旧对话")?.threadId;
+      assert.isDefined(fullThreadId);
+      assert.isDefined(splitThreadId);
+
+      const queryPolicy = async (threadId: string) => {
+        const res = await fullDesktopHandler.handler(
+          new Request("http://127.0.0.1/api/xtwork/legacy-import/thread-policy", {
+            method: "POST",
+            headers: desktopHeaders,
+            body: JSON.stringify({ threadId }),
+          }),
+        );
+        assert.equal(res.status, 200);
+        return (await res.json()) as {
+          readonly threadId: string;
+          readonly isLegacyThread: boolean;
+          readonly scope: string;
+        };
+      };
+
+      const normalPolicy = await queryPolicy("thr-normal-1");
+      assert.deepEqual(normalPolicy, {
+        threadId: "thr-normal-1",
+        isLegacyThread: false,
+        scope: "full",
+      });
+
+      const fullPolicy = await queryPolicy(fullThreadId!);
+      assert.deepEqual(fullPolicy, {
+        threadId: fullThreadId,
+        isLegacyThread: true,
+        scope: "full",
+      });
+
+      const splitPolicy = await queryPolicy(splitThreadId!);
+      assert.deepEqual(splitPolicy, {
+        threadId: splitThreadId,
+        isLegacyThread: true,
+        scope: "partial",
+      });
+
+      const missingPolicy = await queryPolicy("legacy-chat-missing-record");
+      assert.deepEqual(missingPolicy, {
+        threadId: "legacy-chat-missing-record",
+        isLegacyThread: true,
+        scope: "unavailable",
+      });
+    } finally {
+      await pairedHandler.dispose();
+      await fullDesktopHandler.dispose();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });

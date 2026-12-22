@@ -379,12 +379,15 @@ it("gates fresh installs with Chief Navigator onboarding, preserves idempotent c
     await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
     expect(page.getByTestId("app-shell-ready").query()).toBeNull();
 
+    await page.getByTestId("chief-onboarding-customize-btn").click();
+    await expect.element(page.getByTestId("chief-personalize-dialog")).toBeVisible();
     const projectSelect = page.getByTestId("chief-onboarding-project").element() as HTMLSelectElement;
     expect(Array.from(projectSelect.options).map((o) => o.textContent)).toEqual(["无项目", "官网项目"]);
 
     await page.getByTestId("chief-onboarding-name").fill("阿星总主管");
     await page.getByTestId("chief-onboarding-preset-engineering").click();
     await page.getByTestId("chief-onboarding-project").selectOptions("proj-web");
+    await page.getByTestId("chief-personalize-save").click();
 
     await page.getByTestId("chief-onboarding-submit").click();
     await expect.element(page.getByTestId("chief-onboarding-error")).toBeVisible();
@@ -1754,12 +1757,16 @@ it("patches modified name and defaultProjectId when onboarding retry replays the
   );
 
   await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+  await page.getByTestId("chief-onboarding-customize-btn").click();
   await page.getByTestId("chief-onboarding-name").fill("旧名称主管");
+  await page.getByTestId("chief-personalize-save").click();
   await page.getByTestId("chief-onboarding-submit").click();
   await expect.element(page.getByTestId("chief-onboarding-error")).toBeVisible();
 
+  await page.getByTestId("chief-onboarding-customize-btn").click();
   await page.getByTestId("chief-onboarding-name").fill("新名称总主管");
   await page.getByTestId("chief-onboarding-project").selectOptions("proj-web");
+  await page.getByTestId("chief-personalize-save").click();
   await page.getByTestId("chief-onboarding-submit").click();
 
   await expect.element(page.getByTestId("chief-onboarding-error")).toBeVisible();

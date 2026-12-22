@@ -27,6 +27,7 @@ import {
   startCompanyLogin,
   syncCompanyModels,
 } from "../xtwork/modelChannelsApi";
+import { emitModelChannelsChanged } from "../xtwork/modelChannelsStore";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -285,6 +286,7 @@ export function XtworkModelChannelsSettings() {
     prevCompanyPhaseRef.current = next.companyAuth.phase;
     setState(next);
     setLoadError(null);
+    emitModelChannelsChanged();
   }, []);
 
   const applyAuthoritativeCompanyAuth = useCallback((nextCompanyAuth: CompanyAuthStateView) => {
@@ -293,6 +295,7 @@ export function XtworkModelChannelsSettings() {
     loadAbortRef.current = null;
     prevCompanyPhaseRef.current = nextCompanyAuth.phase;
     setState((prev) => (prev ? { ...prev, companyAuth: nextCompanyAuth } : prev));
+    emitModelChannelsChanged();
   }, []);
 
   const loadState = useCallback(async (silent = false) => {
