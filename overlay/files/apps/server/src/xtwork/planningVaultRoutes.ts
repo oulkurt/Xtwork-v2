@@ -14,6 +14,7 @@ import {
   detectElectronSources,
   importElectronCalendar,
   importElectronVault,
+  isPlanningDbReadError,
 } from "./electronImporter.ts";
 import {
   PLANNING_CONFLICT_ERROR,
@@ -96,9 +97,27 @@ function parseOptionalNumberParam(raw: string | null): number | undefined {
 }
 
 function handleDomainError(error: unknown) {
+  if (isPlanningDbReadError(error)) {
+    if (error.code === "source_unstable") {
+      return errorResponse(error.message, 409, { code: error.code });
+    }
+    if (error.code === "symlink_blocked" || error.code === "unreadable") {
+      return errorResponse(error.message, 403, { code: error.code });
+    }
+    if (error.code === "missing") {
+      return errorResponse(error.message, 404, { code: error.code });
+    }
+    return errorResponse(error.message, 400, { code: error.code });
+  }
   const message = error instanceof Error ? error.message : String(error);
   if (message === PLANNING_CONFLICT_ERROR || message.includes("刷新后再")) {
     return errorResponse(message, 409, { code: "conflict" });
+  }
+  if (message.includes("目标文件夹已发生变化")) {
+    return errorResponse(message, 409, { code: "vault_path_changed" });
+  }
+  if (message.includes("备份指向另一个文件夹")) {
+    return errorResponse(message, 403, { code: "vault_external_backup_path" });
   }
   if (message.includes("尚未选择 Vault") || message.includes("不存在")) {
     return errorResponse(message, 404);
@@ -1041,8 +1060,14 @@ export function makePlanningVaultRoutes(runtime: PlanningVaultRuntime) {
     if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体", 400);
     const sourceDir = optionalString(body.value, "sourceDir");
     if (!sourceDir) return errorResponse("缺少 sourceDir", 400);
+    const expectedRootPath = optionalString(body.value, "expectedRootPath");
+    if (!expectedRootPath) return errorResponse("请先确认要连接的本机笔记库文件夹路径", 400);
     return yield* domainResponse(() => {
-      const result = importElectronVault({ vaultService: runtime.vaultService, sourceDir });
+      const result = importElectronVault({
+        vaultService: runtime.vaultService,
+        sourceDir,
+        expectedRootPath,
+      });
       return jsonResponse(result);
     });
   });

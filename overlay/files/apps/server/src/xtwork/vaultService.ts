@@ -1037,6 +1037,14 @@ export function createVaultService(options: {
   const configureVault = (rootPath: string, opts: VaultConfigureOptions = {}): VaultSummary => {
     const root = assertVaultRoot(rootPath);
     const current = getConfig();
+    if (
+      current !== null &&
+      current.rootPath === root &&
+      opts.inboxPath === undefined &&
+      opts.allowAgentWrites === undefined
+    ) {
+      return vaultSummaryFromConfig(current);
+    }
     const inboxPath = opts.inboxPath !== undefined ? opts.inboxPath.trim() : current?.inboxPath ?? "小瞳 Work Inbox";
     const normalizedInboxPath = normalizeInboxFolderPath(inboxPath);
     const isManagedRoot = existsSync(defaultVaultDir) && root === realpathSync(defaultVaultDir);
@@ -1071,10 +1079,12 @@ export function createVaultService(options: {
   const disconnectVault = (): void => {
     focusBySession.clear();
     lastFocusedSessionId = null;
-    if (existsSync(configPath)) {
-      try {
-        unlinkSync(configPath);
-      } catch {}
+    for (const path of [configPath, `${configPath}.tmp`, `${configPath}.bak`]) {
+      if (existsSync(path)) {
+        try {
+          unlinkSync(path);
+        } catch {}
+      }
     }
     options.onConfigChanged?.();
   };

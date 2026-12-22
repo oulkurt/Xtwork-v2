@@ -1,20 +1,28 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import {
   detectElectronSources,
   importElectronCalendar,
   importElectronVault,
+  inspectElectronSourceDir,
+  isPlanningDbReadError,
+  withReadOnlyPlanningDb,
 } from "./electronImporter.ts";
 import { createPlanningStore } from "./planningStore.ts";
 import {
@@ -321,13 +329,20 @@ describe("vaultService & electronImporter", () => {
       "utf8",
     );
 
+    const beforeDbStat = statSync(sourceDbPath, { bigint: true });
+    expect(readdirSync(electronDir).sort()).toEqual(["planning.db", "vault.json"]);
+
     const detected = detectElectronSources({ homeDir: fakeHome });
     expect(detected).toHaveLength(1);
-    expect(detected[0]?.sourceDir).toBe(electronDir);
+    expect(detected[0]?.sourceDir).toBe(realpathSync(electronDir));
+    expect(detected[0]?.planningDbError).toBeUndefined();
     expect(detected[0]?.calendarEventCount).toBe(1);
     expect(detected[0]?.calendarGroupCount).toBe(1);
     expect(detected[0]?.calendarReminderCount).toBe(1);
-    expect(detected[0]?.vaultRootPath).toBe(electronVault);
+    expect(detected[0]?.vaultRootPath).toBe(realpathSync(electronVault));
+    expect(detected[0]?.vaultAllowAgentWrites).toBe(false);
+    expect(readdirSync(electronDir).sort()).toEqual(["planning.db", "vault.json"]);
+    expect(statSync(sourceDbPath, { bigint: true }).mtimeNs).toBe(beforeDbStat.mtimeNs);
 
     const targetStateDir = createTempDir("xtwork-target-state-");
     const targetStore = createPlanningStore(join(targetStateDir, "planning.db"));
@@ -341,6 +356,8 @@ describe("vaultService & electronImporter", () => {
       expect(firstImport.tagsImported).toBe(1);
       expect(firstImport.eventsImported).toBe(1);
       expect(firstImport.remindersImported).toBe(1);
+      expect(readdirSync(electronDir).sort()).toEqual(["planning.db", "vault.json"]);
+      expect(statSync(sourceDbPath, { bigint: true }).mtimeNs).toBe(beforeDbStat.mtimeNs);
 
       const importedEvent = targetStore.getCalendarEvent(evt.id);
       expect(importedEvent?.title).toBe("Electron 日程");
@@ -354,20 +371,288 @@ describe("vaultService & electronImporter", () => {
       });
       expect(secondImport.eventsImported).toBe(0);
       expect(secondImport.skippedExisting).toBeGreaterThanOrEqual(4);
+      expect(readdirSync(electronDir).sort()).toEqual(["planning.db", "vault.json"]);
 
       const vaultImport = importElectronVault({
         vaultService: targetVaultService,
         sourceDir: electronDir,
+        expectedRootPath: detected[0]!.vaultRootPath!,
+        homeDir: fakeHome,
       });
+      expect(vaultImport.alreadyConfigured).toBe(false);
       expect(vaultImport.summary.inboxPath).toBe("Inbox");
-      expect(vaultImport.summary.allowAgentWrites).toBe(true);
+      expect(vaultImport.summary.allowAgentWrites).toBe(false);
       expect(readFileSync(join(electronVault, "welcome.md"), "utf-8")).toBe("# From Electron");
+
+      const upgraded = targetVaultService.updateConfig({
+        allowAgentWrites: true,
+        inboxPath: "CustomInbox",
+      });
+      const configStatBeforeRepeat = statSync(targetVaultService.configPath, { bigint: true });
+      const repeatedVaultImport = importElectronVault({
+        vaultService: targetVaultService,
+        sourceDir: electronDir,
+        expectedRootPath: detected[0]!.vaultRootPath!,
+        homeDir: fakeHome,
+      });
+      expect(repeatedVaultImport.alreadyConfigured).toBe(true);
+      expect(repeatedVaultImport.summary.allowAgentWrites).toBe(true);
+      expect(repeatedVaultImport.summary.inboxPath).toBe("CustomInbox");
+      expect(repeatedVaultImport.summary.configuredAt).toBe(upgraded.configuredAt);
+      expect(statSync(targetVaultService.configPath, { bigint: true }).mtimeNs).toBe(
+        configStatBeforeRepeat.mtimeNs,
+      );
+
+      const otherVault = createTempDir("xtwork-other-vault-");
+      expect(() =>
+        importElectronVault({
+          vaultService: targetVaultService,
+          sourceDir: electronDir,
+          expectedRootPath: otherVault,
+          homeDir: fakeHome,
+        }),
+      ).toThrow(/目标文件夹已发生变化/);
+
+      expect(() =>
+        importElectronVault({
+          vaultService: targetVaultService,
+          sourceDir: electronDir,
+          expectedRootPath: "",
+          homeDir: fakeHome,
+        }),
+      ).toThrow(/确认要连接的本机笔记库文件夹路径/);
+
+      const customBackupDir = createTempDir("xtwork-custom-backup-");
+      writeFileSync(
+        join(customBackupDir, "vault.json"),
+        JSON.stringify({ rootPath: otherVault, allowAgentWrites: true }),
+      );
+      const customInspected = inspectElectronSourceDir(customBackupDir, "外部备份", {
+        homeDir: fakeHome,
+      });
+      expect(customInspected?.vaultRequiresManualSelection).toBe(true);
+      expect(() =>
+        importElectronVault({
+          vaultService: targetVaultService,
+          sourceDir: customBackupDir,
+          expectedRootPath: otherVault,
+          homeDir: fakeHome,
+        }),
+      ).toThrow(/备份指向另一个文件夹/);
 
       targetVaultService.disconnectVault();
       expect(targetVaultService.getSummary()).toBeNull();
     } finally {
       targetStore.close();
     }
+  });
+
+  it("reads WAL-committed legacy calendar rows without sidecar mutations, skips system events, handles older schemas, and surfaces corruption or instability", () => {
+    const legacyDir = createTempDir("xtwork-legacy-wal-");
+    const dbPath = join(legacyDir, "planning.db");
+    const baseStore = createPlanningStore(dbPath);
+    const now = Date.now();
+    const localMain = baseStore.createCalendarEvent({
+      title: "主库本地日程",
+      startAt: now,
+      reminders: [{ triggerAt: now - 60_000 }],
+    });
+    const sysConn = baseStore.connectPlanningNativeConnection({
+      entity: "calendar",
+      target: {
+        id: "sys-cal-1",
+        title: "iCloud",
+        sourceTitle: "iCloud",
+        sourceType: "caldav",
+        canWrite: true,
+        isCloudBacked: true,
+      },
+    });
+    baseStore.applyPlanningNativeConnectionItems(sysConn.id, [
+      {
+        calendarItemIdentifier: "ek-1",
+        title: "系统日历条目",
+        startAt: now + 3_600_000,
+        lastModifiedAt: now,
+      },
+    ]);
+    baseStore.close();
+
+    chmodSync(legacyDir, 0o555);
+    try {
+      const roInfo = inspectElectronSourceDir(legacyDir, "只读目录测试");
+      expect(roInfo?.planningDbError).toBeUndefined();
+      expect(roInfo?.calendarEventCount).toBe(1);
+      expect(roInfo?.calendarReminderCount).toBe(1);
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
+      expect(existsSync(`${dbPath}-wal`)).toBe(false);
+    } finally {
+      chmodSync(legacyDir, 0o755);
+    }
+
+    const walWriter = new DatabaseSync(dbPath);
+    try {
+      walWriter.exec("PRAGMA wal_autocheckpoint = 0;");
+      walWriter
+        .prepare(
+          "INSERT INTO calendar_events (id, title, start_at, all_day, created_at, updated_at) VALUES (:id, :title, :startAt, 0, :now, :now)",
+        )
+        .run({ id: "wal-local-1", title: "WAL 已提交日程", startAt: now + 7_200_000, now });
+      walWriter
+        .prepare(
+          "INSERT INTO planning_reminders (id, target_type, target_id, trigger_at, status, origin, created_at, updated_at) VALUES (:id, 'calendar_event', :targetId, :triggerAt, 'pending', 'manual', :now, :now)",
+        )
+        .run({
+          id: "wal-rem-1",
+          targetId: "wal-local-1",
+          triggerAt: now + 6_600_000,
+          now,
+        });
+      walWriter
+        .prepare(
+          "INSERT INTO calendar_events (id, title, start_at, all_day, native_connection_id, created_at, updated_at) VALUES (:id, :title, :startAt, 0, :connId, :now, :now)",
+        )
+        .run({
+          id: "wal-sys-1",
+          title: "WAL 系统日程",
+          startAt: now + 9_000_000,
+          connId: sysConn.id,
+          now,
+        });
+
+      const walBefore = statSync(`${dbPath}-wal`, { bigint: true });
+      const dbBefore = statSync(dbPath, { bigint: true });
+      const entriesBefore = readdirSync(legacyDir).sort();
+      const stageBefore = readdirSync(tmpdir()).filter((name) =>
+        name.startsWith("xtwork-legacy-planning-"),
+      );
+
+      const inspected = inspectElectronSourceDir(legacyDir, "WAL 样例");
+      expect(inspected?.planningDbError).toBeUndefined();
+      expect(inspected?.calendarEventCount).toBe(2);
+      expect(inspected?.calendarReminderCount).toBe(2);
+
+      const targetStore = createPlanningStore(join(createTempDir("xtwork-wal-target-"), "planning.db"));
+      try {
+        const imported = importElectronCalendar({ store: targetStore, sourceDir: legacyDir });
+        expect(imported.eventsImported).toBe(2);
+        expect(imported.remindersImported).toBe(2);
+        expect(targetStore.getCalendarEvent(localMain.id)?.title).toBe("主库本地日程");
+        expect(targetStore.getCalendarEvent("wal-local-1")?.title).toBe("WAL 已提交日程");
+        expect(targetStore.getCalendarEvent("wal-sys-1")).toBeUndefined();
+
+        const reimported = importElectronCalendar({ store: targetStore, sourceDir: legacyDir });
+        expect(reimported.eventsImported).toBe(0);
+      } finally {
+        targetStore.close();
+      }
+
+      expect(readdirSync(legacyDir).sort()).toEqual(entriesBefore);
+      expect(statSync(dbPath, { bigint: true }).mtimeNs).toBe(dbBefore.mtimeNs);
+      expect(statSync(`${dbPath}-wal`, { bigint: true }).mtimeNs).toBe(walBefore.mtimeNs);
+      expect(statSync(`${dbPath}-wal`, { bigint: true }).size).toBe(walBefore.size);
+      const stageAfter = readdirSync(tmpdir()).filter((name) =>
+        name.startsWith("xtwork-legacy-planning-"),
+      );
+      expect(stageAfter).toEqual(stageBefore);
+
+      let stagedInstabilityError: unknown;
+      try {
+        withReadOnlyPlanningDb(dbPath, (db) => {
+          walWriter
+            .prepare(
+              "INSERT INTO calendar_events (id, title, start_at, all_day, created_at, updated_at) VALUES ('wal-drift-1', '并发写入', :startAt, 0, :now, :now)",
+            )
+            .run({ startAt: now + 10_000_000, now });
+          return db.prepare("SELECT COUNT(*) AS count FROM calendar_events").get();
+        });
+      } catch (error) {
+        stagedInstabilityError = error;
+      }
+      expect(isPlanningDbReadError(stagedInstabilityError)).toBe(true);
+      if (isPlanningDbReadError(stagedInstabilityError)) {
+        expect(stagedInstabilityError.code).toBe("source_unstable");
+        expect(stagedInstabilityError.message).toContain("关闭旧版");
+      }
+    } finally {
+      walWriter.close();
+    }
+
+    let directInstabilityError: unknown;
+    try {
+      withReadOnlyPlanningDb(dbPath, (db) => {
+        writeFileSync(`${dbPath}-wal`, Buffer.from("x"));
+        return db.prepare("SELECT COUNT(*) AS count FROM calendar_events").get();
+      });
+    } catch (error) {
+      directInstabilityError = error;
+    } finally {
+      rmSync(`${dbPath}-wal`, { force: true });
+    }
+    expect(isPlanningDbReadError(directInstabilityError)).toBe(true);
+    if (isPlanningDbReadError(directInstabilityError)) {
+      expect(directInstabilityError.code).toBe("source_unstable");
+    }
+
+    const minimalDir = createTempDir("xtwork-legacy-minimal-");
+    const minimalDb = new DatabaseSync(join(minimalDir, "planning.db"));
+    minimalDb.exec("CREATE TABLE calendar_events (id TEXT PRIMARY KEY, title TEXT NOT NULL, start_at INTEGER NOT NULL);");
+    minimalDb
+      .prepare("INSERT INTO calendar_events (id, title, start_at) VALUES ('old-1', '老库日程', ?)")
+      .run(now);
+    minimalDb.close();
+    const minimalInspected = inspectElectronSourceDir(minimalDir, "旧精简库");
+    expect(minimalInspected?.planningDbError).toBeUndefined();
+    expect(minimalInspected?.calendarEventCount).toBe(1);
+    const minimalTarget = createPlanningStore(join(createTempDir("xtwork-min-target-"), "planning.db"));
+    try {
+      const res = importElectronCalendar({ store: minimalTarget, sourceDir: minimalDir });
+      expect(res.eventsImported).toBe(1);
+      expect(minimalTarget.getCalendarEvent("old-1")?.title).toBe("老库日程");
+    } finally {
+      minimalTarget.close();
+    }
+
+    const corruptDir = createTempDir("xtwork-legacy-corrupt-");
+    writeFileSync(join(corruptDir, "planning.db"), "corrupted-not-sqlite");
+    const corruptInspected = inspectElectronSourceDir(corruptDir, "损坏库");
+    expect(corruptInspected?.planningDbErrorCode).toBe("corrupted");
+    expect(corruptInspected?.planningDbError).toBeTruthy();
+    const corruptTarget = createPlanningStore(join(createTempDir("xtwork-corrupt-target-"), "planning.db"));
+    try {
+      let corruptErr: unknown;
+      try {
+        importElectronCalendar({ store: corruptTarget, sourceDir: corruptDir });
+      } catch (error) {
+        corruptErr = error;
+      }
+      expect(isPlanningDbReadError(corruptErr)).toBe(true);
+      if (isPlanningDbReadError(corruptErr)) {
+        expect(corruptErr.code).toBe("corrupted");
+      }
+    } finally {
+      corruptTarget.close();
+    }
+
+    const badWalDir = createTempDir("xtwork-legacy-badwal-");
+    const badWalStore = createPlanningStore(join(badWalDir, "planning.db"));
+    badWalStore.createCalendarEvent({ title: "正常主库", startAt: now });
+    badWalStore.close();
+    writeFileSync(join(badWalDir, "planning.db-wal"), Buffer.alloc(64, 0xaa));
+    const badWalInspected = inspectElectronSourceDir(badWalDir, "损坏WAL");
+    expect(badWalInspected?.planningDbErrorCode).toBe("corrupted");
+
+    const missingTableDir = createTempDir("xtwork-legacy-notable-");
+    const missingTableDb = new DatabaseSync(join(missingTableDir, "planning.db"));
+    missingTableDb.exec("CREATE TABLE unrelated (id TEXT);");
+    missingTableDb.close();
+    expect(inspectElectronSourceDir(missingTableDir)?.planningDbErrorCode).toBe(
+      "schema_incompatible",
+    );
+
+    const symlinkDir = createTempDir("xtwork-legacy-symlink-");
+    symlinkSync(dbPath, join(symlinkDir, "planning.db"));
+    expect(inspectElectronSourceDir(symlinkDir)?.planningDbErrorCode).toBe("symlink_blocked");
   });
 
   it("blocks hidden and non-image files in resolveMedia, rejects dangling symlinks, and normalizes dot inboxPath", () => {

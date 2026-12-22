@@ -19,7 +19,12 @@ import {
   dispatchPlanningChanged,
   importElectronCalendarData,
 } from "../planning/calendarClient";
-import { dispatchVaultChanged, importElectronVaultData } from "../vault/vaultClient";
+import {
+  dispatchVaultChanged,
+  getVaultConfig,
+  importElectronVaultData,
+  selectVaultFolder,
+} from "../vault/vaultClient";
 import "../xtwork/xtworkMotion.css";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
@@ -198,6 +203,8 @@ export function XtworkLegacyImportSection({
   const [auxBusyKey, setAuxBusyKey] = useState<string | null>(null);
   const [auxMessage, setAuxMessage] = useState<string | null>(null);
   const [auxError, setAuxError] = useState<string | null>(null);
+  const [pendingVaultSource, setPendingVaultSource] = useState<UnifiedLegacySourceSummary | null>(null);
+  const [vaultDialogError, setVaultDialogError] = useState<string | null>(null);
 
   const [activeSource, setActiveSource] = useState<UnifiedLegacySourceSummary | null>(null);
   const [options, setOptions] = useState<ImportOptionsState>({
@@ -220,6 +227,7 @@ export function XtworkLegacyImportSection({
   const previewAbortRef = useRef<AbortController | null>(null);
   const importLockRef = useRef(false);
   const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const vaultTriggerButtonRef = useRef<HTMLButtonElement | null>(null);
   const resultHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const refreshPreviewButtonRef = useRef<HTMLButtonElement | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
@@ -455,19 +463,73 @@ export function XtworkLegacyImportSection({
     }
   };
 
-  const handleImportVault = async (source: UnifiedLegacySourceSummary) => {
-    const key = `vault:${source.sourceDir}`;
+  const handleOpenVaultConfirm = (
+    source: UnifiedLegacySourceSummary,
+    triggerEl?: HTMLButtonElement | null,
+  ) => {
     if (auxBusyKey !== null) return;
+    if (triggerEl) {
+      vaultTriggerButtonRef.current = triggerEl;
+    }
+    setVaultDialogError(null);
+    setAuxError(null);
+    setPendingVaultSource(source);
+  };
+
+  const handleCloseVaultDialog = () => {
+    if (auxBusyKey !== null) return;
+    setPendingVaultSource(null);
+    setVaultDialogError(null);
+  };
+
+  const handleConfirmImportVault = async () => {
+    if (!pendingVaultSource?.vaultRootPath || auxBusyKey !== null) return;
+    const source = pendingVaultSource;
+    const key = `vault:${source.sourceDir}`;
     setAuxBusyKey(key);
     setAuxError(null);
     setAuxMessage(null);
+    setVaultDialogError(null);
     try {
-      const result = await importElectronVaultData(source.sourceDir);
+      const result = await importElectronVaultData(source.sourceDir, source.vaultRootPath!);
       dispatchVaultChanged();
       await onVaultImported?.();
-      setAuxMessage(`已连接旧版笔记库「${result.summary.displayName}」。`);
+      setPendingVaultSource(null);
+      setAuxMessage(
+        result.alreadyConfigured
+          ? `已连接「${result.summary.displayName}」，保留现有设置。`
+          : `已只读连接「${result.summary.displayName}」，不复制笔记。可在插件设置里开启写入。`,
+      );
     } catch (error) {
-      setAuxError(error instanceof Error ? error.message : "导入旧版笔记库配置失败");
+      setVaultDialogError(error instanceof Error ? error.message : "连接旧版笔记库失败");
+    } finally {
+      setAuxBusyKey(null);
+    }
+  };
+
+  const handlePickAndConnectVault = async () => {
+    if (!pendingVaultSource || auxBusyKey !== null) return;
+    const picked = await window.desktopBridge?.pickFolder?.();
+    if (!picked) return;
+    const key = `vault:${pendingVaultSource.sourceDir}`;
+    setAuxBusyKey(key);
+    setAuxError(null);
+    setAuxMessage(null);
+    setVaultDialogError(null);
+    try {
+      const before = await getVaultConfig().catch(() => ({ summary: null, configured: false }));
+      const summary = await selectVaultFolder({ rootPath: picked });
+      dispatchVaultChanged();
+      await onVaultImported?.();
+      setPendingVaultSource(null);
+      const keptExisting = before.summary?.vaultId === summary.vaultId;
+      setAuxMessage(
+        keptExisting
+          ? `已连接「${summary.displayName}」，保留现有设置。`
+          : `已只读连接「${summary.displayName}」，不复制笔记。可在插件设置里开启写入。`,
+      );
+    } catch (error) {
+      setVaultDialogError(error instanceof Error ? error.message : "连接本机笔记库文件夹失败");
     } finally {
       setAuxBusyKey(null);
     }
@@ -698,12 +760,17 @@ export function XtworkLegacyImportSection({
               summaryParts.push(`Agent 会话 ${source.agentSessionCount} 条`);
             }
             if (showCalendarAndVaultActions && source.planningDbPath) {
-              summaryParts.push(
-                `日程 ${source.calendarEventCount} 条，分类 ${source.calendarGroupCount} 个，提醒 ${source.calendarReminderCount} 条`,
-              );
+              if (source.planningDbError) {
+                summaryParts.push("日程数据库读取失败");
+              } else {
+                summaryParts.push(
+                  `日程 ${source.calendarEventCount} 条，分类 ${source.calendarGroupCount} 个，提醒 ${source.calendarReminderCount} 条`,
+                );
+              }
             }
             if (showCalendarAndVaultActions && source.vaultRootPath) {
-              summaryParts.push(`笔记库 ${source.vaultDisplayName ?? source.vaultRootPath}`);
+              const vaultName = source.vaultDisplayName ?? shortPathLabel(source.vaultRootPath);
+              summaryParts.push(`笔记库 ${vaultName}`);
             }
 
             return (
@@ -737,6 +804,38 @@ export function XtworkLegacyImportSection({
                         {source.sourceDir}
                       </div>
                     </details>
+                    {showCalendarAndVaultActions && source.planningDbPath && source.planningDbError ? (
+                      <div
+                        role="alert"
+                        className="flex min-w-0 items-start gap-1.5 text-xs text-destructive"
+                      >
+                        <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                        <span className="min-w-0 break-words">{source.planningDbError}</span>
+                      </div>
+                    ) : null}
+                    {showCalendarAndVaultActions && source.vaultRootPath ? (
+                      <details className="group min-w-0 max-w-full text-xs text-muted-foreground">
+                        <summary
+                          title={source.vaultRootPath}
+                          className="flex max-w-full min-w-0 cursor-pointer list-none items-start gap-1 rounded-sm select-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden"
+                        >
+                          <ChevronRightIcon
+                            aria-hidden="true"
+                            className="mt-0.5 size-3.5 shrink-0 motion-safe:transition-transform group-open:rotate-90"
+                          />
+                          <span className="shrink-0 whitespace-nowrap">
+                            笔记库文件夹
+                            <span className="group-open:hidden">：</span>
+                          </span>
+                          <span className="min-w-0 flex-1 break-all [overflow-wrap:anywhere] group-open:hidden">
+                            {shortPathLabel(source.vaultRootPath)}
+                          </span>
+                        </summary>
+                        <div className="mt-1 select-text pl-4.5 break-all [overflow-wrap:anywhere] font-mono text-[11px] text-muted-foreground">
+                          {source.vaultRootPath}
+                        </div>
+                      </details>
+                    ) : null}
                     {source.indexDiagnostics.map((diag, idx) => (
                       <div
                         key={`${diag.kind}:${diag.code}:${idx}`}
@@ -768,7 +867,7 @@ export function XtworkLegacyImportSection({
                         size="xs"
                         variant="outline"
                         aria-label={`导入日程：${source.label}`}
-                        disabled={anyAuxBusy}
+                        disabled={anyAuxBusy || Boolean(source.planningDbError)}
                         className="xtwork-press"
                         onClick={() => void handleImportCalendar(source)}
                       >
@@ -779,12 +878,11 @@ export function XtworkLegacyImportSection({
                       <Button
                         size="xs"
                         variant="outline"
-                        aria-label={`导入笔记库：${source.label}`}
+                        aria-label={`连接笔记库：${source.label}`}
                         disabled={anyAuxBusy}
-                        className="xtwork-press"
-                        onClick={() => void handleImportVault(source)}
+                        onClick={(event) => handleOpenVaultConfirm(source, event.currentTarget)}
                       >
-                        {vaultBusy ? "正在导入…" : "导入笔记库"}
+                        {vaultBusy ? "正在连接…" : "连接笔记库"}
                       </Button>
                     ) : null}
                   </div>
@@ -1299,6 +1397,98 @@ export function XtworkLegacyImportSection({
             )}
           </DialogFooter>
         </DialogPopup>
+      </Dialog>
+
+      <Dialog
+        open={pendingVaultSource !== null}
+        onOpenChange={(open) => {
+          if (!open) handleCloseVaultDialog();
+        }}
+      >
+        {(() => {
+          const vaultSource = pendingVaultSource;
+          const requiresManualPick = vaultSource?.vaultRequiresManualSelection === true;
+          const vaultDialogBusy = auxBusyKey !== null;
+          return (
+            <DialogPopup
+              className="flex max-h-[calc(100dvh-1.5rem)] max-w-md flex-col overflow-hidden"
+              showCloseButton={!vaultDialogBusy}
+              finalFocus={vaultTriggerButtonRef}
+            >
+              <DialogHeader className="shrink-0 pr-8">
+                <DialogTitle>连接已有笔记库文件夹</DialogTitle>
+              </DialogHeader>
+
+              <DialogPanel className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+                {vaultSource?.vaultRootPath ? (
+                  <div
+                    data-testid="vault-confirm-root-path"
+                    className="select-text break-all [overflow-wrap:anywhere] rounded-md border border-border bg-muted/20 px-3 py-2 font-mono text-xs text-foreground"
+                  >
+                    {vaultSource.vaultRootPath}
+                  </div>
+                ) : null}
+
+                {requiresManualPick ? (
+                  <Alert variant="warning">
+                    <AlertTriangleIcon />
+                    <AlertDescription>备份指向另一个文件夹，请重新选择</AlertDescription>
+                  </Alert>
+                ) : null}
+
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  使用原文件夹，不复制笔记。首次连接只读，可在插件设置里开启写入；若已连接同一文件夹，将保留现有设置。
+                </p>
+
+                {vaultDialogError ? (
+                  <Alert variant="error">
+                    <AlertTriangleIcon />
+                    <AlertDescription>{vaultDialogError}</AlertDescription>
+                  </Alert>
+                ) : null}
+              </DialogPanel>
+
+              <DialogFooter className="shrink-0">
+                <DialogClose
+                  render={
+                    <Button variant="outline" disabled={vaultDialogBusy}>
+                      取消
+                    </Button>
+                  }
+                />
+                {requiresManualPick ? (
+                  <Button
+                    variant="default"
+                    disabled={vaultDialogBusy}
+                    onClick={() => void handlePickAndConnectVault()}
+                  >
+                    {vaultDialogBusy ? (
+                      <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
+                    ) : (
+                      <FolderOpenIcon className="size-3.5" />
+                    )}
+                    {vaultDialogBusy ? "正在连接…" : "选择本机文件夹"}
+                  </Button>
+                ) : (
+                  <Button
+                    variant="default"
+                    disabled={vaultDialogBusy}
+                    onClick={() => void handleConfirmImportVault()}
+                  >
+                    {vaultDialogBusy ? (
+                      <>
+                        <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
+                        正在连接…
+                      </>
+                    ) : (
+                      "连接"
+                    )}
+                  </Button>
+                )}
+              </DialogFooter>
+            </DialogPopup>
+          );
+        })()}
       </Dialog>
     </>
   );

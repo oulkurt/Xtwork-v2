@@ -255,6 +255,121 @@ it.effect("serves calendar CRUD, OCC conflicts, reminders, EventKit sync, and El
     expect(yield* Effect.promise(() => importRes.json())).toMatchObject({
       eventsImported: 1,
     });
+
+    const corruptElectronDir = join(stateDir, "mock-electron-corrupt");
+    mkdirSync(corruptElectronDir, { recursive: true });
+    writeFileSync(join(corruptElectronDir, "planning.db"), "broken-sqlite-header");
+    const corruptImportRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/api/xtwork/calendar/import-electron", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ sourceDir: corruptElectronDir }),
+        }),
+      ),
+    );
+    expect(corruptImportRes.status).toBe(400);
+
+    const externalVaultFolder = join(stateDir, "external-vault-folder");
+    mkdirSync(externalVaultFolder, { recursive: true });
+    const managedBackupVault = join(electronDir, "vault");
+    mkdirSync(managedBackupVault, { recursive: true });
+    writeFileSync(
+      join(electronDir, "vault.json"),
+      JSON.stringify({
+        rootPath: externalVaultFolder,
+        inboxPath: "OldInbox",
+        allowAgentWrites: true,
+      }),
+    );
+
+    const missingExpectedRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/api/xtwork/vault/import-electron", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ sourceDir: electronDir }),
+        }),
+      ),
+    );
+    expect(missingExpectedRes.status).toBe(400);
+
+    const externalBackupRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/api/xtwork/vault/import-electron", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ sourceDir: electronDir, expectedRootPath: externalVaultFolder }),
+        }),
+      ),
+    );
+    expect(externalBackupRes.status).toBe(403);
+
+    writeFileSync(
+      join(electronDir, "vault.json"),
+      JSON.stringify({
+        rootPath: managedBackupVault,
+        inboxPath: "OldInbox",
+        allowAgentWrites: true,
+      }),
+    );
+
+    const mismatchVaultRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/api/xtwork/vault/import-electron", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ sourceDir: electronDir, expectedRootPath: corruptElectronDir }),
+        }),
+      ),
+    );
+    expect(mismatchVaultRes.status).toBe(409);
+
+    const firstVaultImportRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/api/xtwork/vault/import-electron", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ sourceDir: electronDir, expectedRootPath: managedBackupVault }),
+        }),
+      ),
+    );
+    expect(firstVaultImportRes.status).toBe(200);
+    expect(yield* Effect.promise(() => firstVaultImportRes.json())).toMatchObject({
+      alreadyConfigured: false,
+      summary: {
+        allowAgentWrites: false,
+        inboxPath: "OldInbox",
+      },
+    });
+
+    yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/api/xtwork/vault/config", {
+          method: "PATCH",
+          headers: authHeaders,
+          body: JSON.stringify({ allowAgentWrites: true }),
+        }),
+      ),
+    );
+
+    const repeatVaultImportRes = yield* Effect.promise(() =>
+      handler(
+        new Request("http://t3.test/api/xtwork/vault/import-electron", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ sourceDir: electronDir, expectedRootPath: managedBackupVault }),
+        }),
+      ),
+    );
+    expect(repeatVaultImportRes.status).toBe(200);
+    expect(yield* Effect.promise(() => repeatVaultImportRes.json())).toMatchObject({
+      alreadyConfigured: true,
+      summary: {
+        allowAgentWrites: true,
+        inboxPath: "OldInbox",
+      },
+    });
   }).pipe(Effect.scoped),
 );
 

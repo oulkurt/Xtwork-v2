@@ -534,3 +534,97 @@ it("sends includeCalendarAndVault: false in general settings mode and shows plug
     .element(screen.getByText(/未检测到包含旧版对话或 Agent 记录的小瞳 Work 目录/))
     .toBeVisible();
 });
+
+it("surfaces corrupted planning.db errors without faking zero counts and requires manual folder pick for external backup vault paths", async () => {
+  const selectVaultCalls: Array<Record<string, unknown>> = [];
+  const importVaultCalls: Array<Record<string, unknown>> = [];
+  const pickFolder = vi.fn(async () => "/Users/test/UserConfirmedVault");
+
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    pickFolder,
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url === "/api/xtwork/legacy-import/sources") {
+        return Response.json({
+          sources: [
+            {
+              sourceDir: "/Users/test/Backups/legacy-copy",
+              label: "手动选择的备份目录",
+              sourceKind: "custom",
+              hasConversations: false,
+              hasAgentSessions: false,
+              chatConversationCount: 0,
+              agentSessionCount: 0,
+              indexDiagnostics: [],
+              planningDbPath: "/Users/test/Backups/legacy-copy/planning.db",
+              planningDbError: "检测到旧版日程数据库正在变动，请先关闭旧版小瞳 Work 后重试。",
+              planningDbErrorCode: "source_unstable",
+              calendarEventCount: 0,
+              calendarGroupCount: 0,
+              tagCount: 0,
+              calendarReminderCount: 0,
+              vaultConfigPath: "/Users/test/Backups/legacy-copy/vault.json",
+              vaultRootPath: "/Users/test/UntrustedExternalDir",
+              vaultDisplayName: "UntrustedExternalDir",
+              vaultRootOutsideSourceDir: true,
+              vaultRequiresManualSelection: true,
+            },
+          ],
+        });
+      }
+      if (url === "/api/xtwork/vault/config") {
+        return Response.json({ configured: false, summary: null });
+      }
+      if (url === "/api/xtwork/vault/import-electron") {
+        importVaultCalls.push(body);
+        return Response.json({});
+      }
+      if (url === "/api/xtwork/vault/select") {
+        selectVaultCalls.push(body);
+        return Response.json({
+          summary: {
+            vaultId: "vault-picked",
+            displayName: "UserConfirmedVault",
+            inboxPath: "小瞳 Work Inbox",
+            allowAgentWrites: false,
+            configuredAt: 1700000000000,
+          },
+        });
+      }
+      return Response.json({});
+    }),
+  );
+
+  await using screen = await render(
+    <XtworkLegacyImportSection sectionId="plugins-electron-import" showCalendarAndVaultActions />,
+  );
+
+  await screen.getByRole("button", { name: "检测本机旧版目录" }).click();
+  await expect.element(screen.getByText(/日程数据库读取失败/)).toBeVisible();
+  await expect
+    .element(screen.getByText("检测到旧版日程数据库正在变动，请先关闭旧版小瞳 Work 后重试。"))
+    .toBeVisible();
+  expect(screen.container.textContent).not.toContain("日程 0 条");
+  await expect.element(screen.getByRole("button", { name: /导入日程/ })).toBeDisabled();
+
+  await screen.getByRole("button", { name: /连接笔记库/ }).click();
+  await expect.element(screen.getByText("连接已有笔记库文件夹")).toBeVisible();
+  await expect.element(screen.getByText("备份指向另一个文件夹，请重新选择")).toBeVisible();
+  await expect.element(screen.getByTestId("vault-confirm-root-path")).toHaveTextContent(
+    "/Users/test/UntrustedExternalDir",
+  );
+  expect(screen.getByRole("button", { name: "连接", exact: true }).query()).toBeNull();
+
+  await screen.getByRole("button", { name: "选择本机文件夹" }).click();
+  await vi.waitFor(() => {
+    expect(selectVaultCalls).toEqual([{ rootPath: "/Users/test/UserConfirmedVault" }]);
+  });
+  expect(importVaultCalls).toEqual([]);
+  await expect.element(screen.getByText(/已只读连接「UserConfirmedVault」/)).toBeVisible();
+});

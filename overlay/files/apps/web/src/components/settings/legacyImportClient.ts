@@ -19,6 +19,8 @@ export interface UnifiedLegacySourceSummary {
   readonly agentSessionCount: number;
   readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
   readonly planningDbPath?: string | undefined;
+  readonly planningDbError?: string | undefined;
+  readonly planningDbErrorCode?: string | undefined;
   readonly calendarEventCount: number;
   readonly calendarGroupCount: number;
   readonly tagCount: number;
@@ -28,6 +30,8 @@ export interface UnifiedLegacySourceSummary {
   readonly vaultDisplayName?: string | undefined;
   readonly vaultInboxPath?: string | undefined;
   readonly vaultAllowAgentWrites?: boolean | undefined;
+  readonly vaultRootOutsideSourceDir?: boolean | undefined;
+  readonly vaultRequiresManualSelection?: boolean | undefined;
 }
 
 export interface LegacyAttachmentStats {
