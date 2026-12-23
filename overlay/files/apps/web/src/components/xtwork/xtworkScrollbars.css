@@ -15,7 +15,6 @@
 [data-theme="dark"] {
   --xtwork-sb-sticky-thumb: color-mix(in srgb, var(--xtwork-sb-ink) 44%, var(--xtwork-sb-surface));
   --xtwork-sb-pill-bg: #27272a;
-  --xtwork-sb-pill-fg: #fafafa;
   --xtwork-sb-pill-border: rgb(255 255 255 / 16%);
 }
 
@@ -67,9 +66,7 @@
   pointer-events: none;
   opacity: 0;
   background-color: transparent;
-  transition:
-    opacity 200ms ease-out,
-    background-color 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  transition: opacity 200ms ease-out, background-color 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   will-change: opacity;
 }
 
@@ -79,9 +76,7 @@
 
 .xtwork-sb-track[data-visible="true"] {
   opacity: 1;
-  transition:
-    opacity 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-    background-color 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  transition: opacity 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), background-color 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .xtwork-sb-track[data-hovered="true"],
@@ -96,13 +91,6 @@
 .xtwork-sb-track[data-sticky="true"][data-hovered="true"],
 .xtwork-sb-track[data-sticky="true"][data-dragging="true"] {
   background-color: color-mix(in srgb, var(--xtwork-sb-ink) 8%, transparent);
-}
-
-.xtwork-sb-hit {
-  position: absolute;
-  inset: 0;
-  border-radius: 9999px;
-  pointer-events: none;
 }
 
 .xtwork-sb-thumb {
@@ -175,23 +163,11 @@
   right: 0;
   width: 12px;
   height: 4px;
-  border: 0;
-  padding: 0;
-  margin: 0;
   border-radius: 9999px;
   transform: translateY(-50%);
   background-color: color-mix(in srgb, var(--xtwork-sb-accent) 62%, var(--xtwork-sb-ink) 18%);
   pointer-events: none;
-  transition:
-    width 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-    background-color 150ms ease-out,
-    box-shadow 150ms ease-out;
-}
-
-.xtwork-sb-tick::before {
-  content: "";
-  position: absolute;
-  inset: -5px -4px;
+  transition: width 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)), background-color 150ms ease-out, box-shadow 150ms ease-out;
 }
 
 .xtwork-sb-tick[data-hovered="true"] {
@@ -226,9 +202,6 @@
   right: 0;
   width: var(--xtwork-lm-w, 8px);
   height: 3px;
-  border: 0;
-  padding: 0;
-  margin: 0;
   border-radius: 9999px;
   transform: translateY(-50%);
   background-color: color-mix(in srgb, var(--xtwork-sb-ink) 22%, transparent);
@@ -242,12 +215,6 @@
 
 .xtwork-sb-landmarks[data-open="true"] .xtwork-sb-landmark {
   opacity: 1;
-}
-
-.xtwork-sb-landmark::before {
-  content: "";
-  position: absolute;
-  inset: -5px -6px;
 }
 
 .xtwork-sb-landmark[data-active="true"] {
@@ -268,18 +235,14 @@
   background-color: var(--xtwork-sb-card-bg);
   color: var(--xtwork-sb-card-fg);
   border: 1px solid var(--xtwork-sb-card-border);
-  box-shadow:
-    0 12px 32px rgb(0 0 0 / 16%),
-    0 2px 8px rgb(0 0 0 / 8%);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 16%), 0 2px 8px rgb(0 0 0 / 8%);
   font-size: 13px;
   line-height: 1.5;
   pointer-events: none;
   z-index: 110;
   opacity: 0;
   visibility: hidden;
-  transition:
-    opacity 140ms ease-out,
-    visibility 140ms ease-out;
+  transition: opacity 140ms ease-out, visibility 140ms ease-out;
 }
 
 .xtwork-sb-card[data-open="true"] {
@@ -350,17 +313,13 @@
   transform: translateY(-50%);
   opacity: 0;
   visibility: hidden;
-  transition:
-    opacity 140ms ease-out,
-    visibility 140ms ease-out;
+  transition: opacity 140ms ease-out, visibility 140ms ease-out;
 }
 
 .xtwork-sb-pill[data-open="true"] {
   opacity: 1;
   visibility: visible;
-  transition:
-    opacity 90ms ease-out,
-    visibility 90ms ease-out;
+  transition: opacity 90ms ease-out, visibility 90ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -377,29 +336,13 @@
 }
 
 @media (hover: none) and (pointer: coarse) {
-  [data-xtwork-scroll="managed"] {
-    scrollbar-width: auto;
-  }
-  [data-xtwork-scroll="managed"]::-webkit-scrollbar {
-    display: initial;
-    width: initial;
-    height: initial;
-  }
-  [data-xtwork-scroll-host="true"] {
-    display: none !important;
-  }
+  [data-xtwork-scroll="managed"] { scrollbar-width: auto; }
+  [data-xtwork-scroll="managed"]::-webkit-scrollbar { display: initial; width: initial; height: initial; }
+  [data-xtwork-scroll-host="true"] { display: none !important; }
 }
 
 @media (forced-colors: active) {
-  [data-xtwork-scroll="managed"] {
-    scrollbar-width: auto !important;
-  }
-  [data-xtwork-scroll="managed"]::-webkit-scrollbar {
-    display: initial !important;
-    width: initial !important;
-    height: initial !important;
-  }
-  [data-xtwork-scroll-host="true"] {
-    display: none !important;
-  }
+  [data-xtwork-scroll="managed"] { scrollbar-width: auto !important; }
+  [data-xtwork-scroll="managed"]::-webkit-scrollbar { display: initial !important; width: initial !important; height: initial !important; }
+  [data-xtwork-scroll-host="true"] { display: none !important; }
 }
