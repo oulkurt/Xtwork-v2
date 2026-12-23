@@ -210,6 +210,18 @@ it.effect(
         supportedRuntimeModes: PI_MODES,
         model: "xtwork/standard",
       });
+      const externalPi = makeProvider({
+        instanceId: "pi",
+        driver: "pi",
+        supportedRuntimeModes: PI_MODES,
+        model: "pi-model",
+      });
+      const fullOnlyExternal = makeProvider({
+        instanceId: "external-full-only",
+        driver: "custom",
+        supportedRuntimeModes: ["full-access"],
+        model: "custom-model",
+      });
 
       const codexDefault = yield* launchOutsideThread({
         callerCeiling: "full-access",
@@ -258,7 +270,23 @@ it.effect(
         providers: [importedExternalPi],
         modelSelection: { instanceId: importedExternalPi.instanceId, model: "xtwork/standard" },
       });
-      expect(externalXtworkPi.launched[0]?.runtimeMode).toBe("auto-accept-edits");
+      expect(externalXtworkPi.launched[0]?.runtimeMode).toBe("approval-required");
+
+      const externalPiDefault = yield* launchOutsideThread({
+        callerCeiling: "full-access",
+        projectDefaultRuntimeMode: null,
+        providers: [externalPi],
+        modelSelection: { instanceId: externalPi.instanceId, model: "pi-model" },
+      });
+      expect(externalPiDefault.launched[0]?.runtimeMode).toBe("approval-required");
+
+      const fullOnlyDefault = yield* launchOutsideThread({
+        callerCeiling: "full-access",
+        projectDefaultRuntimeMode: null,
+        providers: [fullOnlyExternal],
+        modelSelection: { instanceId: fullOnlyExternal.instanceId, model: "custom-model" },
+      });
+      expect(fullOnlyDefault.launched[0]?.runtimeMode).toBe("approval-required");
 
       const manualFullAccess = yield* launchOutsideThread({
         callerCeiling: "full-access",

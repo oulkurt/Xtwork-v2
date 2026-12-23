@@ -103,25 +103,36 @@ index 49a1dd84..6bdf69f0 100644
  }
  
  export function compatibleRuntimeModeForChoices(
+diff --git a/apps/server/src/mcp/toolkits/project/handlers.test.ts b/apps/server/src/mcp/toolkits/project/handlers.test.ts
+index 2bfcd896..f57ebddd 100644
+--- a/apps/server/src/mcp/toolkits/project/handlers.test.ts
++++ b/apps/server/src/mcp/toolkits/project/handlers.test.ts
+@@ -302,6 +302,7 @@ it.effect("a launch steps an inherited mode down to the provider's, and refuses
+       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+       const { projectId, dependencies } = clientLaunchHarness({
+         runtimeModeCeiling: "auto",
++        defaultRuntimeMode: "full-access",
+         launched,
+         providers: [
+           {
 diff --git a/apps/server/src/mcp/toolkits/project/handlers.ts b/apps/server/src/mcp/toolkits/project/handlers.ts
-index 86e3350b..ca3d0189 100644
+index 86e3350b..15b7d136 100644
 --- a/apps/server/src/mcp/toolkits/project/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/project/handlers.ts
-@@ -1,10 +1,13 @@
+@@ -1,10 +1,12 @@
  import {
    CommandId,
-+  isBuiltInXtworkAssistant,
 +  isRuntimeModeAbove,
    MessageId,
    ThreadId,
    OrchestratorMcpFailure,
    type OrchestrationV2ThreadLaunchWorkspaceStrategy,
    ProjectId,
-+  type RuntimeMode,
++  resolveDefaultRuntimeModeForAgent,
    T3_PROJECT_FILE_NAME,
  } from "@t3tools/contracts";
  import * as Digest from "effect/crypto/Digest";
-@@ -253,11 +256,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -253,11 +255,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
            if (provider !== undefined)
              yield* OrchestrationMcp.requireAdvertisedModel(provider, model);
          }
@@ -139,7 +150,7 @@ index 86e3350b..ca3d0189 100644
                  Effect.mapError(unavailable),
                  Effect.map(
                    (settings) => resolveProjectSettings(settings, projectId, project).settings,
-@@ -326,19 +332,36 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -326,19 +331,32 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
              message:
                "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
            });
@@ -161,18 +172,14 @@ index 86e3350b..ca3d0189 100644
              : runtimeMode;
 +        let startedRuntimeMode = runtimeMode;
 +        if (projectDefaults !== undefined && input.runtimeMode === undefined) {
-+          const desiredDefault: RuntimeMode =
-+            projectDefaults.defaultRuntimeMode ??
-+            (isBuiltInXtworkAssistant(
-+              modelSelection.instanceId,
-+              targetProvider?.driver ?? null,
-+              targetProvider?.isBuiltInAssistant,
-+            )
-+              ? "full-access"
-+              : "auto");
-+          startedRuntimeMode = isRuntimeModeAbove(desiredDefault, effectiveCeiling)
-+            ? effectiveCeiling
-+            : desiredDefault;
++          startedRuntimeMode = resolveDefaultRuntimeModeForAgent({
++            configuredDefault: projectDefaults.defaultRuntimeMode,
++            instanceId: modelSelection.instanceId,
++            driver: targetProvider?.driver ?? null,
++            isBuiltInAssistant: targetProvider?.isBuiltInAssistant,
++            supportedRuntimeModes: targetProvider?.supportedRuntimeModes,
++            maxRuntimeMode: effectiveCeiling,
++          });
 +        }
          if (!replaying) {
 -          const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
