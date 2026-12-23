@@ -577,6 +577,9 @@ export class ChannelManager {
   private localRevision = 0;
   private defaultModelSlug: string | null = null;
   private zeroChannelState = true;
+  private compiledEnabledModelCount = 0;
+  private compiledPersonalEnabledModelCount = 0;
+  private compiledPersonalFallbackSlug: string | null = null;
   private mutex: Promise<void> = Promise.resolve();
 
   constructor(options: ChannelManagerOptions) {
@@ -975,11 +978,17 @@ export class ChannelManager {
     this.zeroChannelState = zeroState;
 
     const enabledModelSlugs: string[] = [];
+    let compiledEnabledModelCount = 0;
+    let compiledPersonalEnabledModelCount = 0;
     for (const ch of compiled) {
       if (!ch.enabled) continue;
       for (const m of ch.models) {
         if (m.enabled) {
           enabledModelSlugs.push(formatModelSlug(ch.id, m.id));
+          compiledEnabledModelCount += 1;
+          if (ch.id !== COMPANY_CHANNEL_ID) {
+            compiledPersonalEnabledModelCount += 1;
+          }
         }
       }
       if (
@@ -989,6 +998,12 @@ export class ChannelManager {
         enabledModelSlugs.push(formatModelSlug(ch.id, MIX_MODEL_ID));
       }
     }
+    this.compiledEnabledModelCount = compiledEnabledModelCount;
+    this.compiledPersonalEnabledModelCount = compiledPersonalEnabledModelCount;
+    this.compiledPersonalFallbackSlug = resolveFallbackModel(
+      compiled.filter((ch) => ch.id !== COMPANY_CHANNEL_ID),
+      this.devFallbackActive,
+    );
 
     await this.onCatalogChanged?.({
       revision,
@@ -1059,26 +1074,24 @@ export class ChannelManager {
     const companyAccess = this.companyAccess.getState();
     const companyEligible = companyAccess.eligible;
     const channels = this.listRedacted();
-    let enabledModelCount = 0;
-    for (const ch of channels) {
-      if (!ch.enabled || !ch.hasCredentials) continue;
-      for (const m of ch.models) {
-        if (m.enabled) enabledModelCount += 1;
-      }
-    }
+    const enabledModelCount = companyEligible
+      ? this.compiledEnabledModelCount
+      : this.compiledPersonalEnabledModelCount;
     const rawCompanyAuth = this.companyAuth.getState();
     const companyAuth: CompanyAuthState = companyEligible
       ? rawCompanyAuth
       : { revision: rawCompanyAuth.revision, phase: "signed-out" };
     const rawDefaultSlug = this.gateway ? this.gateway.getDefaultModelSlug() : this.defaultModelSlug;
-    const defaultModelSlug =
-      !companyEligible && rawDefaultSlug?.startsWith(`${COMPANY_CHANNEL_ID}/`)
-        ? null
-        : rawDefaultSlug;
-    const rawZero = this.gateway ? this.gateway.isZeroChannelState() : this.zeroChannelState;
-    const zeroChannelState = companyEligible
-      ? rawZero
-      : defaultModelSlug === null && enabledModelCount === 0;
+    const staleCompanyDefault =
+      !companyEligible && Boolean(rawDefaultSlug?.startsWith(`${COMPANY_CHANNEL_ID}/`));
+    const defaultModelSlug = staleCompanyDefault
+      ? this.compiledPersonalFallbackSlug
+      : rawDefaultSlug;
+    const zeroChannelState = staleCompanyDefault
+      ? defaultModelSlug === null
+      : this.gateway
+        ? this.gateway.isZeroChannelState()
+        : this.zeroChannelState;
     const catalog = companyEligible
       ? listProviderCatalogSpecs()
       : listProviderCatalogSpecs().filter((spec) => spec.category !== "company");

@@ -598,6 +598,42 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       assert.equal(reclaimed.state.companyAuth.phase, "signed-out");
       assert.equal(reclaimed.state.zeroChannelState, true);
       await restartedManager.close();
+
+      const uncompiledDir = join(rootDir, "uncompiled-personal");
+      await mkdir(join(uncompiledDir, "channels"), { recursive: true });
+      await writeFile(
+        join(uncompiledDir, "channels", "channels.json"),
+        JSON.stringify({
+          version: 1,
+          channels: [
+            {
+              id: "personal-bad-url",
+              name: "Bad Personal",
+              provider: "openai",
+              baseUrl: "http://127.0.0.1:18080/v1",
+              secretRef: "channel:personal-bad-url",
+              enabled: true,
+              models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        }),
+      );
+      const uncompiledSecrets = memorySecrets();
+      await uncompiledSecrets.set("channel:personal-bad-url", "sk-personal-invalid-host");
+      const uncompiledGw = createFakeGateway();
+      const uncompiledManager = new ChannelManager({
+        dataDir: uncompiledDir,
+        secretStore: uncompiledSecrets,
+        gateway: uncompiledGw.coordinator,
+      });
+      const uncompiledState = await uncompiledManager.initialize();
+      assert.equal(uncompiledState.companyAccess.eligible, false);
+      assert.equal(uncompiledState.defaultModelSlug, null);
+      assert.equal(uncompiledState.zeroChannelState, true);
+      assert.equal(uncompiledState.enabledModelCount, 0);
+      await uncompiledManager.close();
     } finally {
       await rm(rootDir, { recursive: true, force: true });
     }
