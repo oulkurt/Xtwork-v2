@@ -15,27 +15,40 @@ const REST_SHADOW_OPACITY = 0.52;
 const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)";
 const NORMAL_EYE_TRANSFORM = "rotate(11deg) scale(1, 1)";
 
+function eyeVerticalScale(transform: string) {
+  if (transform === "none") return 1;
+  try {
+    const matrix = new DOMMatrixReadOnly(transform);
+    return matrix.d;
+  } catch {
+    return 1;
+  }
+}
+
 function restoreEyes(eyes: HTMLElement[], arcs: HTMLElement[]) {
   eyes.forEach((eye, eyeIndex) => {
-    const animations = eye.getAnimations({ subtree: false });
-    const blink = animations[0];
-    const localTime = typeof blink?.currentTime === "number" ? blink.currentTime - BLINK_DELAY_MS : -1;
-    const compressing = localTime >= 10 && localTime <= BLINK_MS - 10;
+    const arc = arcs[eyeIndex];
+    const eyeAnimations = eye.getAnimations({ subtree: false });
+    const arcAnimations = arc?.getAnimations({ subtree: false }) ?? [];
     const transform = window.getComputedStyle(eye).transform;
-    for (const animation of animations) animation.cancel();
+    const compressing = eyeVerticalScale(transform) < 0.96;
+    const arcOpacity = arc ? Number.parseFloat(window.getComputedStyle(arc).opacity) : 0;
+    for (const animation of eyeAnimations) animation.cancel();
+    for (const animation of arcAnimations) animation.cancel();
+    if (arc && arcOpacity > 0.02) {
+      arc.animate([{ opacity: arcOpacity }, { opacity: 0 }], {
+        duration: 45,
+        easing: "ease-out",
+      });
+    }
     if (!compressing) return;
     eye.animate(
       [
         { transform: transform === "none" ? NORMAL_EYE_TRANSFORM : transform },
         { transform: NORMAL_EYE_TRANSFORM },
       ],
-      { duration: 70, easing: "ease-out", fill: "forwards" },
+      { duration: 70, easing: "ease-out" },
     );
-    arcs[eyeIndex]?.animate([{ opacity: 0 }], {
-      duration: 45,
-      easing: "ease-out",
-      fill: "forwards",
-    });
   });
 }
 
@@ -247,8 +260,8 @@ export function XtworkBluePlush({ quiet }: { readonly quiet: boolean }) {
         />
         {(
           [
-            ["left", eyeLeftUrl, 131, 179, "50.201% 50.281%"],
-            ["right", eyeRightUrl, 134, 186, "50.241% 50.368%"],
+            ["left", eyeLeftUrl, 144, 216, "50% 50%"],
+            ["right", eyeRightUrl, 146, 224, "50% 50%"],
           ] as const
         ).map(([eye, source, width, height, origin]) => (
           <div key={eye} className={`xtwork-blue-plush-eye xtwork-blue-plush-eye-${eye}`}>
