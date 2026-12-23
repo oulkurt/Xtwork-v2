@@ -370,6 +370,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
   let activeDrag = null;
   let hoveredController = null;
   let hoveredTick = null;
+  let hoveredTickSnippetCache = null;
   let hoveredLandmark = null;
   let passthroughMode = false;
   let disposed = false;
@@ -691,6 +692,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
       return;
     }
     ctrl.renderedTickSignature = signature;
+    if (hoveredTickSnippetCache?.ctrl === ctrl) hoveredTickSnippetCache = null;
     ctrl.yTicksWrap.replaceChildren();
     ctrl.tickButtons = ticks.map((tick) => {
       const btn = doc.createElement("div");
@@ -1154,9 +1156,29 @@ export function installXtworkScrollbars(doc = document, options = {}) {
       const tick = ctrl.ticks[index];
       const yRect = ctrl.lastYTrackRect;
       if (tick && yRect) {
-        setCardContent({ kind: "search", before: tick.before, match: tick.match, after: tick.after }, yRect.right + EDGE_INSET, yRect.top + Math.max(2, Math.min(yRect.height - 2, tick.ratio * yRect.height)));
+        let snippet = null;
+        if (typeof tick.getSnippet === "function") {
+          if (hoveredTickSnippetCache?.ctrl === ctrl && hoveredTickSnippetCache.id === tick.id) {
+            snippet = hoveredTickSnippetCache.data;
+          } else {
+            snippet = tick.getSnippet();
+            hoveredTickSnippetCache = { ctrl, id: tick.id, data: snippet };
+          }
+        } else {
+          snippet = { before: tick.before, match: tick.match, after: tick.after };
+        }
+        if (snippet && (snippet.before || snippet.match || snippet.after)) {
+          setCardContent(
+            { kind: "search", before: snippet.before, match: snippet.match, after: snippet.after },
+            yRect.right + EDGE_INSET,
+            yRect.top + Math.max(2, Math.min(yRect.height - 2, tick.ratio * yRect.height)),
+          );
+        } else {
+          hideCard();
+        }
       }
     } else if (hoveredLandmark) {
+      hoveredTickSnippetCache = null;
       const { ctrl, index } = hoveredLandmark;
       const item = ctrl.landmarks[index];
       const lmRect = ctrl.lastLandmarksRect;
@@ -1165,6 +1187,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
         setCardContent({ kind: "landmark", primary: item.primary, secondary: item.secondary }, yRect.right + EDGE_INSET, lmRect.top + Math.max(4, Math.min(lmRect.height - 4, item.ratio * lmRect.height)));
       }
     } else {
+      hoveredTickSnippetCache = null;
       hideCard();
     }
 
@@ -1188,7 +1211,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
   const onPointerLeaveWindow = () => {
     pointerX = pointerY = -9999;
     passthroughMode = false;
-    hoveredTick = hoveredLandmark = hoveredController = null;
+    hoveredTick = hoveredLandmark = hoveredController = hoveredTickSnippetCache = null;
     for (const ctrl of controllers.values()) ctrl.yHovered = ctrl.xHovered = ctrl.railHovered = false;
     hideCard();
     requestUpdate();

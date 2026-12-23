@@ -1,3 +1,60 @@
+diff --git a/apps/server/src/orchestration-v2/ThreadFind.test.ts b/apps/server/src/orchestration-v2/ThreadFind.test.ts
+index c3cb93da..486dfecf 100644
+--- a/apps/server/src/orchestration-v2/ThreadFind.test.ts
++++ b/apps/server/src/orchestration-v2/ThreadFind.test.ts
+@@ -291,6 +291,19 @@ describe("V2 thread find", () => {
+       });
+       assert.equal(current.totalMatches, 60);
+       assert.equal(current.activeIndex, 28);
++      assert.equal(current.documentCount, 30);
++      assert.equal(current.matchEntries?.length, 30);
++      assert.deepEqual(
++        current.matchEntries?.map((entry) => entry.entryId),
++        Array.from({ length: 30 }, (_, i) => `message:${i}`),
++      );
++      assert.deepEqual(current.matchEntries?.[14], {
++        entryId: "message:14",
++        runId,
++        startIndex: 27,
++        count: 3,
++        documentIndex: 14,
++      });
+       assert.equal(current.navigation?.length, 17);
+       assert.deepEqual(
+         current.navigation?.map((entry) => entry.entryId),
+diff --git a/apps/server/src/orchestration-v2/ThreadFind.ts b/apps/server/src/orchestration-v2/ThreadFind.ts
+index e0f732ba..cf8b4deb 100644
+--- a/apps/server/src/orchestration-v2/ThreadFind.ts
++++ b/apps/server/src/orchestration-v2/ThreadFind.ts
+@@ -162,11 +162,17 @@ function resultForSelection(
+   snapshotSequence: number,
+ ): OrchestrationV2SearchThreadResult {
+   let startIndex = 0;
+-  const entries = documents.flatMap(({ entryId, runId, count }) => {
+-    const entry = { entryId, runId, count, startIndex };
++  const matchEntries = documents.flatMap(({ entryId, runId, count }, documentIndex) => {
++    const entry = { entryId, runId, count, startIndex, documentIndex };
+     startIndex += count;
+     return count > 0 ? [entry] : [];
+   });
++  const entries = matchEntries.map(({ entryId, runId, count, startIndex }) => ({
++    entryId,
++    runId,
++    count,
++    startIndex,
++  }));
+   const selectedEntry = entries.findIndex((entry) => entry.entryId === selected.document?.entryId);
+   const navigation =
+     entries.length <= 17
+@@ -179,6 +185,8 @@ function resultForSelection(
+     snapshotSequence,
+     totalMatches: selected.totalMatches,
+     activeIndex: selected.activeIndex,
++    documentCount: documents.length,
++    matchEntries,
+     navigation,
+     match:
+       selected.document === null
 diff --git a/apps/web/src/components/CommandPaletteResults.tsx b/apps/web/src/components/CommandPaletteResults.tsx
 index 0ed0a723..e9d06d0a 100644
 --- a/apps/web/src/components/CommandPaletteResults.tsx
@@ -74,44 +131,49 @@ index 54ae776e..fa09dfa7 100644
                    <TerminalSidebarGroup
                      key={terminalGroup.id}
 diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
-index 9f157b74..16016289 100644
+index 9f157b74..a7f12e6c 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.tsx
 +++ b/apps/web/src/components/chat/MessagesTimeline.tsx
-@@ -10,7 +10,11 @@ import { useChatCanvas } from "./ChatCanvasContext";
+@@ -10,7 +10,12 @@ import { useChatCanvas } from "./ChatCanvasContext";
  import { WorkLogBlock } from "./WorkLog";
  import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
  import type { WorktreeSetupSnapshot } from "@t3tools/contracts";
 -import { deriveTimelineMinimapItems } from "./timelineMinimapItems";
 +import { deriveTimelineMinimapItems, markdownPlainText, resolveTimelineMinimapPreview } from "./timelineMinimapItems";
-+import { type ThreadFindNavigationEntry } from "./useThreadFind";
++import { type ThreadFindMatchEntry, type ThreadFindNavigationEntry } from "./useThreadFind";
 +import { notifyScrollProviderUpdated, registerScrollProvider, smoothScrollElementTo, type ScrollLandmarkItem, type ScrollSearchTick } from "../xtwork/xtworkScrollbars";
-+import { findTextOccurrenceSnippet, resolveVirtualizedRowRatio, resolveVirtualizedRowTop } from "../xtwork/xtworkScrollSmartHelpers";
++import { buildTimelineSearchTicks, findTextOccurrenceSnippet, resolveVirtualizedRowRatio, resolveVirtualizedRowTop } from "../xtwork/xtworkScrollSmartHelpers";
 +const EMPTY_FIND_NAVIGATION: ReadonlyArray<ThreadFindNavigationEntry> = [];
++const EMPTY_FIND_MATCH_ENTRIES: ReadonlyArray<ThreadFindMatchEntry> = [];
  import {
    type AssistantCitation,
    type CodingAgentTurnOverride,
-@@ -333,6 +337,10 @@ interface MessagesTimelineProps {
+@@ -333,6 +338,12 @@ interface MessagesTimelineProps {
    findQuery?: string;
    activeFindMatch?: ThreadFindMatch | null;
    findNavigationId?: number;
 +  findNavigation?: ReadonlyArray<ThreadFindNavigationEntry>;
++  findMatchEntries?: ReadonlyArray<ThreadFindMatchEntry>;
++  findDocumentCount?: number;
 +  findActiveIndex?: number;
 +  findTotalMatches?: number;
 +  onSelectFindMatchIndex?: (targetIndex: number) => void;
  }
  
  export function MessagesTimeline(props: MessagesTimelineProps) {
-@@ -379,6 +387,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -379,6 +390,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
    findQuery = "",
    activeFindMatch = null,
    findNavigationId = 0,
 +  findNavigation = EMPTY_FIND_NAVIGATION,
++  findMatchEntries = EMPTY_FIND_MATCH_ENTRIES,
++  findDocumentCount = 0,
 +  findActiveIndex = 0,
 +  onSelectFindMatchIndex,
    latestRun,
    announcedRun = null,
    detailBehindShell = false,
-@@ -1249,6 +1260,50 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1249,6 +1265,56 @@ const ConversationTimeline = memo(function ConversationTimeline({
      </>
    );
  
@@ -122,6 +184,8 @@ index 9f157b74..16016289 100644
 +    findOpen,
 +    findQuery: normalizedFindQuery,
 +    findNavigation,
++    findMatchEntries,
++    findDocumentCount,
 +    findActiveIndex,
 +    onSelectFindMatchIndex,
 +    contentInsetEndAdjustment,
@@ -135,6 +199,8 @@ index 9f157b74..16016289 100644
 +      findOpen,
 +      findQuery: normalizedFindQuery,
 +      findNavigation,
++      findMatchEntries,
++      findDocumentCount,
 +      findActiveIndex,
 +      onSelectFindMatchIndex,
 +      contentInsetEndAdjustment,
@@ -150,6 +216,8 @@ index 9f157b74..16016289 100644
 +  }, [
 +    contentInsetEndAdjustment,
 +    findActiveIndex,
++    findDocumentCount,
++    findMatchEntries,
 +    findNavigation,
 +    findOpen,
 +    minimapItems,
@@ -162,7 +230,7 @@ index 9f157b74..16016289 100644
    const canvas = useChatCanvas();
    const registerTimeline = canvas?.registerTimeline;
    // Stable so the list attaches once per mount, not on every render.
-@@ -1256,6 +1311,132 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1256,6 +1322,138 @@ const ConversationTimeline = memo(function ConversationTimeline({
      listRef.current = list;
      const scrollNode: HTMLElement | null = list?.getScrollableNode() ?? null;
      registerTimeline?.(scrollNode);
@@ -192,7 +260,11 @@ index 9f157b74..16016289 100644
 +          },
 +          getSearchTicks: (): readonly ScrollSearchTick[] => {
 +            const current = timelineScrollStateRef.current;
-+            if (!current.findOpen || !current.findQuery || current.findNavigation.length === 0) {
++            if (
++              !current.findOpen ||
++              !current.findQuery ||
++              (current.findMatchEntries.length === 0 && current.findNavigation.length === 0)
++            ) {
 +              return [];
 +            }
 +            const state = listRef.current?.getState?.();
@@ -201,48 +273,50 @@ index 9f157b74..16016289 100644
 +            for (let i = 0; i < current.rows.length; i += 1) {
 +              rowIndexById.set(current.rows[i]!.id, i);
 +            }
-+            const ticks: ScrollSearchTick[] = [];
-+            for (let i = 0; i < current.findNavigation.length; i += 1) {
-+              const nav = current.findNavigation[i]!;
-+              const rowIdx = rowIndexById.get(nav.entryId) ?? 0;
-+              const row = current.rows[rowIdx];
-+              let text = "";
-+              if (row?.kind === "message") {
-+                text = markdownPlainText(row.message.text ?? "");
-+              } else {
-+                const domRow = scrollNode.querySelector<HTMLElement>(
-+                  `[data-timeline-row-id="${CSS.escape(nav.entryId)}"]`,
-+                );
-+                text = domRow?.textContent ?? "";
-+              }
-+              for (let occ = 0; occ < nav.count; occ += 1) {
-+                const matchIdx = nav.startIndex + occ;
-+                const subRatio = nav.count > 1 ? (occ + 0.5) / nav.count : 0.5;
-+                const ratio = resolveVirtualizedRowRatio(
-+                  state,
-+                  rowIdx,
-+                  current.rows.length,
-+                  subRatio,
-+                  totalHeight,
-+                );
-+                const snippet = findTextOccurrenceSnippet(text, current.findQuery, occ);
-+                ticks.push({
-+                  id: `${nav.entryId}:${occ}`,
-+                  ratio,
-+                  active: matchIdx === current.findActiveIndex,
++            return buildTimelineSearchTicks({
++              entries: current.findMatchEntries,
++              fallbackNavigation: current.findNavigation,
++              documentCount: current.findDocumentCount,
++              rowIndexById,
++              rowCount: current.rows.length,
++              listState: state,
++              totalHeight,
++              activeIndex: current.findActiveIndex,
++              resolveSnippet: (entry, occ, matchIndex) => {
++                const latest = timelineScrollStateRef.current;
++                const row = latest.rows.find((candidate) => candidate.id === entry.entryId);
++                let text = "";
++                if (row?.kind === "message") {
++                  text = markdownPlainText(row.message.text ?? "");
++                } else {
++                  const domRow = scrollNode.querySelector<HTMLElement>(
++                    `[data-timeline-row-id="${CSS.escape(entry.entryId)}"]`,
++                  );
++                  text = domRow?.textContent ?? "";
++                }
++                if (!text) {
++                  return {
++                    before: `#${matchIndex + 1} · `,
++                    match: latest.findQuery,
++                    after: "",
++                  };
++                }
++                const snippet = findTextOccurrenceSnippet(text, latest.findQuery, occ);
++                return {
 +                  before: snippet.before,
-+                  match: snippet.match || current.findQuery,
++                  match: snippet.match || latest.findQuery,
 +                  after: snippet.after,
-+                });
-+              }
-+            }
-+            return ticks;
++                };
++              },
++            });
 +          },
-+          onSelectSearchTick: (_tick, index) => {
++          onSelectSearchTick: (tick, index) => {
 +            const current = timelineScrollStateRef.current;
 +            smoothTickJumpRef.current = true;
 +            current.navigateTimeline();
-+            current.onSelectFindMatchIndex?.(index);
++            current.onSelectFindMatchIndex?.(
++              typeof tick.matchIndex === "number" ? tick.matchIndex : index,
++            );
 +          },
 +          getLandmarks: (): readonly ScrollLandmarkItem[] => {
 +            const current = timelineScrollStateRef.current;
@@ -295,7 +369,7 @@ index 9f157b74..16016289 100644
      const viewport = scrollNode
        ? attachTimelineViewport(scrollNode, (frame) => {
            const rowId = frame.closest<HTMLElement>("[data-timeline-row-id]")?.dataset.timelineRowId;
-@@ -1301,6 +1482,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1301,6 +1499,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
          cancelAnimationFrame(disclosureRevealFrameRef.current);
          disclosureRevealFrameRef.current = null;
        }
@@ -303,7 +377,7 @@ index 9f157b74..16016289 100644
        detachViewport?.();
        viewport?.dispose();
        if (viewportRef.current === viewport) viewportRef.current = null;
-@@ -1341,6 +1523,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1341,6 +1540,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
      rowIndex: activeFindMatch ? rows.findIndex((row) => row.id === activeFindMatch.entryId) : -1,
      listRef,
      contentInsetEndAdjustment,
@@ -395,24 +469,29 @@ index 9bd5e050..2845f2aa 100644
                  if (legacySection?.key === modelKey) {
                    return (
 diff --git a/apps/web/src/components/chat/useThreadFind.ts b/apps/web/src/components/chat/useThreadFind.ts
-index ada7955e..84e7028f 100644
+index ada7955e..8aa8a685 100644
 --- a/apps/web/src/components/chat/useThreadFind.ts
 +++ b/apps/web/src/components/chat/useThreadFind.ts
-@@ -18,6 +18,7 @@ import {
+@@ -18,6 +18,8 @@ import {
  } from "./threadFindStore";
  
  const EMPTY_SKILLS: readonly InlineSkill[] = [];
 +const EMPTY_FIND_NAVIGATION: ReadonlyArray<ThreadFindNavigationEntry> = [];
++const EMPTY_FIND_MATCH_ENTRIES: ReadonlyArray<ThreadFindMatchEntry> = [];
  
  export function useThreadFind({
    thread,
-@@ -74,6 +75,13 @@ export function useThreadFind({
+@@ -74,6 +76,17 @@ export function useThreadFind({
    const navigationId = localSelection?.navigationId ?? remote.navigationId;
    const findExpanded = isOpen && state.query.trim().length > 0;
    const findQuery = isOpen && remote.data?.match ? state.query : "";
 +  const findNavigation = isOpen
 +    ? (remote.data?.navigation ?? EMPTY_FIND_NAVIGATION)
 +    : EMPTY_FIND_NAVIGATION;
++  const findMatchEntries = isOpen
++    ? (remote.data?.matchEntries ?? EMPTY_FIND_MATCH_ENTRIES)
++    : EMPTY_FIND_MATCH_ENTRIES;
++  const findDocumentCount = isOpen ? (remote.data?.documentCount ?? 0) : 0;
 +  const selectMatchIndexRef = useRef<(targetIndex: number) => void>(() => {});
 +  const [onSelectFindMatchIndex] = useState(
 +    () => (targetIndex: number) => selectMatchIndexRef.current(targetIndex),
@@ -420,18 +499,20 @@ index ada7955e..84e7028f 100644
    const nextTimeline: TimelineFields = {
      findOpen: isOpen,
      findExpanded,
-@@ -83,6 +91,10 @@ export function useThreadFind({
+@@ -83,6 +96,12 @@ export function useThreadFind({
          ? { entryId, runId: runId ?? null, occurrence }
          : null,
      findNavigationId: navigationId,
 +    findNavigation,
++    findMatchEntries,
++    findDocumentCount,
 +    findActiveIndex: activeIndex,
 +    findTotalMatches: count,
 +    onSelectFindMatchIndex,
    };
    // Keep timeline identity stable during count and response updates to avoid extra jumps.
    const [storedTimeline, setTimeline] = useState(nextTimeline);
-@@ -92,17 +104,15 @@ export function useThreadFind({
+@@ -92,18 +111,17 @@ export function useThreadFind({
      setTimeline(timeline);
    }
    const match = timeline.activeFindMatch;
@@ -448,12 +529,24 @@ index ada7955e..84e7028f 100644
 -        count,
 -        delta,
 -      );
+-      const entry = remote.data?.navigation?.find(
 +      const nextIndex = resolveIndex(currentIdx);
 +      const delta = fallbackDelta(currentIdx, nextIndex);
-       const entry = remote.data?.navigation?.find(
++      const searchableEntries = remote.data?.matchEntries ?? remote.data?.navigation;
++      const entry = searchableEntries?.find(
          (entry) => nextIndex >= entry.startIndex && nextIndex < entry.startIndex + entry.count,
        );
-@@ -149,6 +159,20 @@ export function useThreadFind({
+       const nextNavigationId = previous.navigationId + 1;
+@@ -114,7 +132,7 @@ export function useThreadFind({
+         remote.data &&
+         (!local ||
+           local.base === remote.data ||
+-          remote.data.navigation?.some(
++          searchableEntries?.some(
+             (entry) =>
+               entry.entryId === local.match.entryId && local.match.occurrence < entry.count,
+           )) &&
+@@ -149,6 +167,20 @@ export function useThreadFind({
        };
      });
    };
@@ -474,12 +567,16 @@ index ada7955e..84e7028f 100644
  
    // Runs from the refresh timer and after a coalesced search settles, against
    // the results and selection showing by then.
-@@ -230,12 +254,41 @@ export function useThreadFind({
+@@ -230,12 +262,69 @@ export function useThreadFind({
    };
  }
  
 +export type ThreadFindNavigationEntry = NonNullable<
 +  OrchestrationV2SearchThreadResult["navigation"]
++>[number];
++
++export type ThreadFindMatchEntry = NonNullable<
++  OrchestrationV2SearchThreadResult["matchEntries"]
 +>[number];
 +
  export interface TimelineFields {
@@ -489,9 +586,33 @@ index ada7955e..84e7028f 100644
    readonly activeFindMatch: ThreadFindMatch | null;
    readonly findNavigationId: number;
 +  readonly findNavigation: ReadonlyArray<ThreadFindNavigationEntry>;
++  readonly findMatchEntries: ReadonlyArray<ThreadFindMatchEntry>;
++  readonly findDocumentCount: number;
 +  readonly findActiveIndex: number;
 +  readonly findTotalMatches: number;
 +  readonly onSelectFindMatchIndex: (targetIndex: number) => void;
++}
++
++function sameFindMatchEntries(
++  a: ReadonlyArray<ThreadFindMatchEntry>,
++  b: ReadonlyArray<ThreadFindMatchEntry>,
++) {
++  if (a === b) return true;
++  if (a.length !== b.length) return false;
++  for (let i = 0; i < a.length; i += 1) {
++    const left = a[i]!;
++    const right = b[i]!;
++    if (
++      left.entryId !== right.entryId ||
++      left.runId !== right.runId ||
++      left.startIndex !== right.startIndex ||
++      left.count !== right.count ||
++      left.documentIndex !== right.documentIndex
++    ) {
++      return false;
++    }
++  }
++  return true;
 +}
 +
 +function sameFindNavigation(
@@ -516,16 +637,29 @@ index ada7955e..84e7028f 100644
  }
  
  function sameTimeline(a: TimelineFields, b: TimelineFields) {
-@@ -246,6 +299,9 @@ function sameTimeline(a: TimelineFields, b: TimelineFields) {
+@@ -246,6 +335,11 @@ function sameTimeline(a: TimelineFields, b: TimelineFields) {
      a.findExpanded === b.findExpanded &&
      a.findQuery === b.findQuery &&
      a.findNavigationId === b.findNavigationId &&
 +    a.findActiveIndex === b.findActiveIndex &&
 +    a.findTotalMatches === b.findTotalMatches &&
++    a.findDocumentCount === b.findDocumentCount &&
 +    sameFindNavigation(a.findNavigation, b.findNavigation) &&
++    sameFindMatchEntries(a.findMatchEntries, b.findMatchEntries) &&
      (aMatch === null || bMatch === null
        ? aMatch === bMatch
        : aMatch.entryId === bMatch.entryId &&
+@@ -262,7 +356,9 @@ function rebaseLocalSelection(
+   if (!selection || !data) return null;
+   if (selection.base === data && selection.baseNavigationId === navigationId) return selection;
+   if (navigationId >= selection.navigationId) return null;
+-  const entry = data.navigation?.find((entry) => entry.entryId === selection.match.entryId);
++  const entry = (data.matchEntries ?? data.navigation)?.find(
++    (entry) => entry.entryId === selection.match.entryId,
++  );
+   if (!entry || selection.match.occurrence >= entry.count) return selection;
+   const activeIndex = entry.startIndex + selection.match.occurrence;
+   return activeIndex === selection.activeIndex ? selection : { ...selection, activeIndex };
 diff --git a/apps/web/src/components/chat/useThreadFindNavigation.ts b/apps/web/src/components/chat/useThreadFindNavigation.ts
 index 054faa23..79f572bd 100644
 --- a/apps/web/src/components/chat/useThreadFindNavigation.ts
@@ -778,3 +912,27 @@ index e78300ee..ca5665e1 100644
          // Rows provide keyboard access; exclude the viewport from tab order to flatten VoiceOver's WebKit
          // interaction boundary.
          viewportTabIndex={-1}
+diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
+index 48ccf7c3..f34b4e50 100644
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -4493,7 +4493,19 @@ export const OrchestrationV2SearchThreadResult = Schema.Struct({
+   snapshotSequence: NonNegativeInt,
+   totalMatches: NonNegativeInt,
+   activeIndex: NonNegativeInt,
++  documentCount: Schema.optionalKey(NonNegativeInt),
+   match: Schema.NullOr(OrchestrationV2ThreadFindMatch),
++  matchEntries: Schema.optionalKey(
++    Schema.Array(
++      Schema.Struct({
++        entryId: TrimmedNonEmptyString,
++        runId: Schema.NullOr(RunId),
++        startIndex: NonNegativeInt,
++        count: NonNegativeInt,
++        documentIndex: NonNegativeInt,
++      }),
++    ),
++  ),
+   navigation: Schema.optionalKey(
+     Schema.Array(
+       Schema.Struct({

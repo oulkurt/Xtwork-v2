@@ -8,6 +8,7 @@ import {
   smoothThumbLength,
 } from "./xtworkScrollbars";
 import {
+  buildTimelineSearchTicks,
   findTextOccurrenceSnippet,
   resolveVirtualizedGroupLabel,
   resolveVirtualizedRowRatio,
@@ -175,5 +176,130 @@ describe("xtworkScrollbars core calculations", () => {
       expect(out).not.toMatch(/<\/script[\s\S]*<\/script>[\s\S]*<\/script>/i);
     }
     expect(withBundledPluginScrollbars(sample, "third-party")).toBe(sample);
+  });
+
+  it("builds ordered global search ticks across >17 messages, multi-occurrence rows, and unloaded history with lazy snippets", () => {
+    let snippetCalls = 0;
+    const entries = Array.from({ length: 21 }, (_, i) => ({
+      entryId: `msg-${i + 1}`,
+      startIndex: i,
+      count: 1,
+      documentIndex: i,
+    }));
+    const rowIndexById = new Map<string, number>(
+      Array.from({ length: 21 }, (_, i) => [`msg-${i + 1}`, i]),
+    );
+    const ticks = buildTimelineSearchTicks({
+      entries,
+      documentCount: 21,
+      rowIndexById,
+      rowCount: 21,
+      listState: {
+        scroll: 0,
+        contentLength: 2100,
+        positionAtIndex: (i: number) => i * 100,
+        sizeAtIndex: () => 100,
+      },
+      totalHeight: 2100,
+      activeIndex: 0,
+      resolveSnippet: (entry, _occ, matchIndex) => {
+        snippetCalls += 1;
+        return { before: `第${matchIndex + 1}条 `, match: "归档编号", after: ` ${entry.entryId}` };
+      },
+    });
+    expect(ticks).toHaveLength(21);
+    expect(snippetCalls).toBe(0);
+    for (let i = 0; i < 21; i += 1) {
+      expect(ticks[i]!.matchIndex).toBe(i);
+      expect(ticks[i]!.active).toBe(i === 0);
+      if (i > 0) expect(ticks[i]!.ratio).toBeGreaterThan(ticks[i - 1]!.ratio);
+    }
+    const lazySnippet = ticks[13]!.getSnippet?.();
+    expect(snippetCalls).toBe(1);
+    expect(lazySnippet).toEqual({ before: "第14条 ", match: "归档编号", after: " msg-14" });
+
+    const rotatedFallback = [
+      ...entries.slice(13),
+      ...entries.slice(0, 9),
+    ].map(({ documentIndex: _doc, ...rest }) => rest);
+    const fallbackTicks = buildTimelineSearchTicks({
+      entries: [],
+      fallbackNavigation: rotatedFallback,
+      documentCount: 21,
+      rowIndexById,
+      rowCount: 21,
+      listState: {
+        scroll: 0,
+        contentLength: 2100,
+        positionAtIndex: (i: number) => i * 100,
+        sizeAtIndex: () => 100,
+      },
+      totalHeight: 2100,
+      activeIndex: 0,
+      resolveSnippet: () => null,
+    });
+    expect(fallbackTicks[0]!.matchIndex).toBe(0);
+    expect(fallbackTicks[fallbackTicks.length - 1]!.matchIndex).toBe(20);
+    for (let i = 1; i < fallbackTicks.length; i += 1) {
+      expect(fallbackTicks[i]!.ratio).toBeGreaterThanOrEqual(fallbackTicks[i - 1]!.ratio);
+    }
+
+    const multiOccTicks = buildTimelineSearchTicks({
+      entries: [
+        { entryId: "m-a", startIndex: 0, count: 1, documentIndex: 0 },
+        { entryId: "m-b", startIndex: 1, count: 3, documentIndex: 1 },
+        { entryId: "m-c", startIndex: 4, count: 1, documentIndex: 2 },
+      ],
+      documentCount: 3,
+      rowIndexById: new Map([
+        ["m-a", 0],
+        ["m-b", 1],
+        ["m-c", 2],
+      ]),
+      rowCount: 3,
+      listState: {
+        scroll: 0,
+        contentLength: 1200,
+        positionAtIndex: (i: number) => [0, 200, 1000][i] ?? 0,
+        sizeAtIndex: (i: number) => [200, 800, 200][i] ?? 200,
+      },
+      totalHeight: 1200,
+      activeIndex: 3,
+      resolveSnippet: () => null,
+    });
+    expect(multiOccTicks.map((t) => t.matchIndex)).toEqual([0, 1, 2, 3, 4]);
+    expect(multiOccTicks[3]!.active).toBe(true);
+    expect(multiOccTicks[1]!.ratio).toBeLessThan(multiOccTicks[2]!.ratio);
+    expect(multiOccTicks[2]!.ratio).toBeLessThan(multiOccTicks[3]!.ratio);
+
+    const unloadedTicks = buildTimelineSearchTicks({
+      entries: [
+        { entryId: "old-1", startIndex: 0, count: 1, documentIndex: 2 },
+        { entryId: "old-2", startIndex: 1, count: 1, documentIndex: 10 },
+        { entryId: "old-3", startIndex: 2, count: 1, documentIndex: 18 },
+        { entryId: "loaded-1", startIndex: 3, count: 1, documentIndex: 22 },
+        { entryId: "loaded-2", startIndex: 4, count: 1, documentIndex: 28 },
+      ],
+      documentCount: 30,
+      rowIndexById: new Map([
+        ["loaded-1", 2],
+        ["loaded-2", 8],
+      ]),
+      rowCount: 10,
+      listState: {
+        scroll: 0,
+        contentLength: 1000,
+        positionAtIndex: (i: number) => i * 100,
+        sizeAtIndex: () => 100,
+      },
+      totalHeight: 1000,
+      activeIndex: 3,
+      resolveSnippet: () => null,
+    });
+    expect(unloadedTicks[0]!.ratio).toBeGreaterThan(0);
+    expect(unloadedTicks[1]!.ratio).toBeGreaterThan(unloadedTicks[0]!.ratio);
+    expect(unloadedTicks[2]!.ratio).toBeGreaterThan(unloadedTicks[1]!.ratio);
+    expect(unloadedTicks[3]!.ratio).toBeGreaterThan(unloadedTicks[2]!.ratio);
+    expect(unloadedTicks[4]!.ratio).toBeGreaterThan(unloadedTicks[3]!.ratio);
   });
 });

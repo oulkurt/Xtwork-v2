@@ -13,13 +13,21 @@ import {
   unregisterScrollProvider,
 } from "./xtworkScrollbarsCore.mjs";
 
+export interface ScrollSearchTickSnippet {
+  readonly before: string;
+  readonly match: string;
+  readonly after: string;
+}
+
 export interface ScrollSearchTick {
   readonly id: string;
   readonly ratio: number;
   readonly active: boolean;
-  readonly before: string;
-  readonly match: string;
-  readonly after: string;
+  readonly matchIndex?: number;
+  readonly before?: string;
+  readonly match?: string;
+  readonly after?: string;
+  readonly getSnippet?: () => ScrollSearchTickSnippet | null;
   readonly targetTop?: number;
 }
 

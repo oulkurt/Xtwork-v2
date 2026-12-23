@@ -119,6 +119,8 @@ Xiaotong Work v2 replaces browser-styled WebKit scrollbars and Base UI scrollbar
   - Grouped lists (Sidebar, virtualized Command Palette & Model Picker, Terminal groups, Feedback list, Team channels, Todo plugin) sample the active group at the rendered thumb center (passing `sampleContentY` to virtualizers) and show a `15px` semibold `9×14px` dark pill fading out over `140ms`.
 - **Accessibility, touch, and isolation**: Overlay chrome is `aria-hidden="true"` and non-focusable while preserving native scroll focus; `prefers-reduced-motion: reduce` switches instantaneously; `forced-colors: active` and `@media (hover: none) and (pointer: coarse)` restore native scrollbars and hide hover cards; `<select>`, `<iframe>`, Ghostty terminal buffers, and `DocumentPages` remain isolated.
 
+- **Full-thread search ticks & lazy hover snippets (`089-xtwork-scrollbars-smart-nav.patch`, `xtworkScrollSmartHelpers.ts`, `xtworkScrollbarsCore.mjs`)**: `OrchestrationV2SearchThreadResult` retains the bounded 17-entry circular `navigation` window while adding lightweight ordered `documentCount` and `matchEntries` (`entryId`, `runId`, `startIndex`, `count`, `documentIndex`). `buildTimelineSearchTicks` renders monotonically ordered ticks across all reachable matches (including >17 messages, multiple occurrences inside multi-line messages, and unloaded earlier history mapped proportionally without piling on row 0), routes tick clicks by exact global `matchIndex = startIndex + occurrence`, and computes hover preview snippets lazily on hover with per-tick caching instead of scanning message bodies every frame.
+
 ## Visual snapshots
 
 ![Remote IM holographic cards in light mode](screenshots/ui-materials/remote-im-light.png)

@@ -486,3 +486,68 @@ it("lands useThreadFindNavigation tick jumps at 35% band across rapid clicks, ca
   expect(top2 - top1).toBeGreaterThan((top3 - top2) * 3);
   unregister();
 });
+
+it("renders all 21 ordered search ticks, computes hover snippet lazily, and selects exact global matchIndex", async () => {
+  await using screen = await render(
+    <div id="long-find-host" style={{ width: 420, height: 320, overflowY: "auto" }}>
+      <div style={{ height: 4200 }} />
+    </div>,
+    { router: false },
+  );
+  const scroller = screen.container.querySelector<HTMLElement>("#long-find-host")!;
+  disposeScrollbars = installXtworkScrollbars(document, { forceMode: "classic" });
+
+  let snippetCalls = 0;
+  const selectedGlobal: number[] = [];
+  const unregister = registerScrollProvider(scroller, {
+    getSearchTicks: () =>
+      Array.from({ length: 21 }, (_, i) => ({
+        id: `msg-${i + 1}:0:${i}`,
+        ratio: (i + 0.5) / 21,
+        active: i === 0,
+        matchIndex: i,
+        getSnippet: () => {
+          snippetCalls += 1;
+          return { before: "记录 ", match: "归档编号", after: ` ${String(i + 1).padStart(2, "0")}` };
+        },
+      })),
+    onSelectSearchTick: (tick, localIdx) => {
+      selectedGlobal.push(typeof tick.matchIndex === "number" ? tick.matchIndex : localIdx);
+    },
+  });
+  await waitFrames(6);
+
+  const tickNodes = Array.from(document.querySelectorAll<HTMLElement>(".xtwork-sb-tick"));
+  expect(tickNodes.length).toBe(21);
+  expect(snippetCalls).toBe(0);
+  const tops = tickNodes.map((node) => parseFloat(node.style.top));
+  for (let i = 1; i < tops.length; i += 1) {
+    expect(tops[i]!).toBeGreaterThan(tops[i - 1]!);
+  }
+
+  const targetTickRect = tickNodes[13]!.getBoundingClientRect();
+  scroller.dispatchEvent(
+    new PointerEvent("pointermove", {
+      clientX: targetTickRect.left + targetTickRect.width / 2,
+      clientY: targetTickRect.top + targetTickRect.height / 2,
+      bubbles: true,
+    }),
+  );
+  await waitFrames(3);
+  expect(snippetCalls).toBe(1);
+  const card = document.querySelector<HTMLElement>(".xtwork-sb-card");
+  expect(card?.getAttribute("data-open")).toBe("true");
+  expect(card?.textContent).toContain("归档编号 14");
+
+  scroller.dispatchEvent(
+    new PointerEvent("pointerdown", {
+      button: 0,
+      clientX: targetTickRect.left + targetTickRect.width / 2,
+      clientY: targetTickRect.top + targetTickRect.height / 2,
+      bubbles: true,
+    }),
+  );
+  await waitFrames(2);
+  expect(selectedGlobal).toEqual([13]);
+  unregister();
+});

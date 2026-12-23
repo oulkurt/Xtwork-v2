@@ -1,4 +1,8 @@
-import { extractWordBoundarySnippet } from "./xtworkScrollbars";
+import {
+  extractWordBoundarySnippet,
+  type ScrollSearchTick,
+  type ScrollSearchTickSnippet,
+} from "./xtworkScrollbars";
 
 export interface LegendListMetricsLike {
   readonly scroll?: number;
@@ -197,4 +201,168 @@ export function resolveVirtualizedGroupLabel<T>(
     if (label) return label;
   }
   return null;
+}
+
+export interface TimelineSearchMatchEntryLike {
+  readonly entryId: string;
+  readonly startIndex: number;
+  readonly count: number;
+  readonly documentIndex?: number;
+}
+
+export function buildTimelineSearchTicks<T extends TimelineSearchMatchEntryLike>(input: {
+  readonly entries: ReadonlyArray<T>;
+  readonly fallbackNavigation?: ReadonlyArray<T>;
+  readonly documentCount: number;
+  readonly rowIndexById: ReadonlyMap<string, number>;
+  readonly rowCount: number;
+  readonly listState: LegendListMetricsLike | null | undefined;
+  readonly totalHeight: number;
+  readonly activeIndex: number;
+  readonly maxTicks?: number;
+  readonly resolveSnippet: (
+    entry: T,
+    occurrence: number,
+    matchIndex: number,
+  ) => ScrollSearchTickSnippet | null;
+}): readonly ScrollSearchTick[] {
+  const rawSource =
+    input.entries.length > 0 ? input.entries : (input.fallbackNavigation ?? []);
+  if (rawSource.length === 0) return [];
+  const orderedEntries = [...rawSource].sort((left, right) => {
+    if (left.startIndex !== right.startIndex) return left.startIndex - right.startIndex;
+    return (left.documentIndex ?? 0) - (right.documentIndex ?? 0);
+  });
+
+  const totalMatches = orderedEntries.reduce(
+    (max, entry) => Math.max(max, entry.startIndex + entry.count),
+    0,
+  );
+  const totalDocs = Math.max(1, input.documentCount, input.rowCount, orderedEntries.length);
+
+  const loadedMeta = orderedEntries.map((entry, idx) => {
+    const rowIdx = input.rowIndexById.get(entry.entryId);
+    const docIdx =
+      typeof entry.documentIndex === "number"
+        ? entry.documentIndex
+        : rowIdx !== undefined
+          ? rowIdx
+          : Math.floor(((entry.startIndex + 0.5) / Math.max(1, totalMatches)) * totalDocs);
+    return { entry, idx, rowIdx, docIdx };
+  });
+
+  let firstLoadedMeta: (typeof loadedMeta)[number] | null = null;
+  let lastLoadedMeta: (typeof loadedMeta)[number] | null = null;
+  let hasUnloaded = false;
+  for (const meta of loadedMeta) {
+    if (meta.rowIdx !== undefined) {
+      if (firstLoadedMeta === null) firstLoadedMeta = meta;
+      lastLoadedMeta = meta;
+    } else {
+      hasUnloaded = true;
+    }
+  }
+
+  const hasUnloadedBefore =
+    hasUnloaded &&
+    firstLoadedMeta !== null &&
+    loadedMeta.some((meta) => meta.rowIdx === undefined && meta.docIdx < firstLoadedMeta!.docIdx);
+  const hasUnloadedAfter =
+    hasUnloaded &&
+    lastLoadedMeta !== null &&
+    loadedMeta.some((meta) => meta.rowIdx === undefined && meta.docIdx > lastLoadedMeta!.docIdx);
+
+  const bandStart =
+    hasUnloadedBefore && firstLoadedMeta !== null
+      ? Math.min(0.85, Math.max(0.05, firstLoadedMeta.docIdx / totalDocs))
+      : 0;
+  const bandEnd =
+    hasUnloadedAfter && lastLoadedMeta !== null
+      ? Math.max(bandStart + 0.1, Math.min(0.95, (lastLoadedMeta.docIdx + 1) / totalDocs))
+      : 1;
+
+  const loadedAnchorRatio = (rowIdx: number, subRatio: number) => {
+    const localRatio = resolveVirtualizedRowRatio(
+      input.listState,
+      rowIdx,
+      input.rowCount,
+      subRatio,
+      input.totalHeight,
+    );
+    return bandStart + (bandEnd - bandStart) * localRatio;
+  };
+
+  const resolveEntryRatio = (metaIndex: number, subRatio: number): number => {
+    const meta = loadedMeta[metaIndex]!;
+    if (meta.rowIdx !== undefined) {
+      return loadedAnchorRatio(meta.rowIdx, subRatio);
+    }
+    if (firstLoadedMeta === null || lastLoadedMeta === null) {
+      return Math.max(0, Math.min(1, (meta.docIdx + subRatio) / totalDocs));
+    }
+    if (meta.docIdx < firstLoadedMeta.docIdx) {
+      const span = Math.max(1, firstLoadedMeta.docIdx);
+      return Math.max(0, Math.min(bandStart, ((meta.docIdx + subRatio) / span) * bandStart));
+    }
+    if (meta.docIdx > lastLoadedMeta.docIdx) {
+      const span = Math.max(1, totalDocs - lastLoadedMeta.docIdx);
+      const frac = Math.max(0, Math.min(1, (meta.docIdx - lastLoadedMeta.docIdx + subRatio) / span));
+      return bandEnd + (1 - bandEnd) * frac;
+    }
+    let prevLoaded: (typeof loadedMeta)[number] | null = null;
+    for (let i = metaIndex - 1; i >= 0; i -= 1) {
+      if (loadedMeta[i]!.rowIdx !== undefined) {
+        prevLoaded = loadedMeta[i]!;
+        break;
+      }
+    }
+    let nextLoaded: (typeof loadedMeta)[number] | null = null;
+    for (let i = metaIndex + 1; i < loadedMeta.length; i += 1) {
+      if (loadedMeta[i]!.rowIdx !== undefined) {
+        nextLoaded = loadedMeta[i]!;
+        break;
+      }
+    }
+    if (prevLoaded && nextLoaded && prevLoaded.rowIdx !== undefined && nextLoaded.rowIdx !== undefined) {
+      const prevR = loadedAnchorRatio(prevLoaded.rowIdx, 1);
+      const nextR = loadedAnchorRatio(nextLoaded.rowIdx, 0);
+      const docSpan = Math.max(1, nextLoaded.docIdx - prevLoaded.docIdx);
+      const t = Math.max(0, Math.min(1, (meta.docIdx - prevLoaded.docIdx + subRatio) / docSpan));
+      return prevR + (nextR - prevR) * t;
+    }
+    return Math.max(0, Math.min(1, (meta.docIdx + subRatio) / totalDocs));
+  };
+
+  const maxTicks = Math.max(1, input.maxTicks ?? 300);
+  const totalOccurrences = orderedEntries.reduce((sum, entry) => sum + Math.max(0, entry.count), 0);
+  const stride = totalOccurrences > maxTicks ? totalOccurrences / maxTicks : 1;
+
+  const ticks: ScrollSearchTick[] = [];
+  let cursor = 0;
+  let nextSample = 0;
+
+  for (let metaIndex = 0; metaIndex < loadedMeta.length; metaIndex += 1) {
+    const { entry } = loadedMeta[metaIndex]!;
+    for (let occ = 0; occ < entry.count; occ += 1) {
+      const matchIndex = entry.startIndex + occ;
+      const isActive = matchIndex === input.activeIndex;
+      const take = stride <= 1 || isActive || cursor >= nextSample;
+      if (take) {
+        if (cursor >= nextSample) {
+          nextSample = Math.floor(cursor / stride + 1) * stride;
+        }
+        const subRatio = entry.count > 1 ? (occ + 0.5) / entry.count : 0.5;
+        const ratio = resolveEntryRatio(metaIndex, subRatio);
+        ticks.push({
+          id: `${entry.entryId}:${occ}:${matchIndex}`,
+          ratio,
+          active: isActive,
+          matchIndex,
+          getSnippet: () => input.resolveSnippet(entry, occ, matchIndex),
+        });
+      }
+      cursor += 1;
+    }
+  }
+  return ticks;
 }
