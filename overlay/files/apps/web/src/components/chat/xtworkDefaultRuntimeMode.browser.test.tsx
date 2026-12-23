@@ -116,9 +116,9 @@ function SingleAgentControlsHarness(props: { readonly showModelPicker: boolean }
         selectedInstanceId={entry.instanceId}
         selectedModel="xtwork/standard"
         selectedProviderModels={entry.models}
-        composerModelOptions={undefined}
+        composerModelOptions={null}
         reportedModelSelection={null}
-        promptUltrathink={{ active: false }}
+        promptUltrathink="none"
         onPromptEdit={() => {}}
         effortDisplay="label"
         permissionsShownInStrip={false}

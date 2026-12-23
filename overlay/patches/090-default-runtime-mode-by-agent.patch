@@ -135,10 +135,26 @@ index 55abaef6..3c96affe 100644
            createdBy: "system",
            creationSource: "server",
 diff --git a/apps/web/src/components/ChatView.logic.ts b/apps/web/src/components/ChatView.logic.ts
-index 1992b748..4b951910 100644
+index 1992b748..aed55e23 100644
 --- a/apps/web/src/components/ChatView.logic.ts
 +++ b/apps/web/src/components/ChatView.logic.ts
-@@ -454,6 +454,7 @@ export function buildLocalDraftThread(
+@@ -21,6 +21,7 @@ import { sanitizeThreadErrorMessage, thrownErrorMessage } from "@t3tools/client-
+ import type { EnvironmentThread, ThreadStructure } from "@t3tools/client-runtime/state/shell";
+ import {
+   ANTIGRAVITY_DEFAULT_MODEL,
++  DEFAULT_RUNTIME_MODE,
+   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+   type AssetCreateUrlInput,
+   type AssetCreateUrlResult,
+@@ -36,6 +37,7 @@ import {
+   ProviderDriverKind,
+   type ProviderInstanceId,
+   type ProviderThreadId,
++  type RuntimeMode,
+   type ServerProvider,
+   type ScopedProjectRef,
+   type ScopedThreadRef,
+@@ -454,6 +456,7 @@ export function buildLocalDraftThread(
    draftThread: DraftThreadState,
    fallbackModelSelection: ModelSelection,
    resolve: MessageResolver = m,
@@ -146,7 +162,7 @@ index 1992b748..4b951910 100644
  ): Thread {
    const timestamp = DateTime.makeUnsafe(draftThread.createdAt);
    return presentThreadShell(draftThread.environmentId, {
-@@ -462,7 +463,7 @@ export function buildLocalDraftThread(
+@@ -462,7 +465,7 @@ export function buildLocalDraftThread(
      title: resolve(msg("New thread")),
      providerInstanceId: fallbackModelSelection.instanceId,
      modelSelection: fallbackModelSelection,
@@ -156,7 +172,7 @@ index 1992b748..4b951910 100644
      branch: draftThread.branch,
      worktreePath: draftThread.worktreePath,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index c0b7e737..4bb1057d 100644
+index c0b7e737..b3bacf19 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -87,11 +87,15 @@ import {
@@ -316,7 +332,7 @@ index c0b7e737..4bb1057d 100644
 +    activeRuntime === null &&
 +    activeThread.forkedFrom === null &&
 +    activeThread.lineage.parentThreadId === null &&
-+    activeThread.createdBy === "user" &&
++    activeThread.source.createdBy === "user" &&
 +    selectedProviderEntry !== undefined &&
 +    selectedProviderEntry.instanceId !== activeThread.modelSelection.instanceId;
 +  const explicitDraftRuntimeMode = isServerThread
@@ -850,16 +866,16 @@ index b4f77f2c..249c31a4 100644
    runtimeMode: RuntimeMode,
    supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined,
 diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
-index 9df4bfe7..6378fafc 100644
+index 9df4bfe7..db2ad57c 100644
 --- a/apps/web/src/components/chat/useComposerSend.ts
 +++ b/apps/web/src/components/chat/useComposerSend.ts
 @@ -239,6 +239,9 @@ interface ComposerSendInput {
    readonly isGitRepo: boolean;
    readonly phase: SessionPhase;
    readonly runtimeMode: RuntimeMode;
-+  readonly configuredDefaultRuntimeMode: RuntimeMode | null;
-+  readonly explicitRuntimeMode: RuntimeMode | null;
-+  readonly managedRuntimeModeCeiling: RuntimeMode | undefined;
++  readonly configuredDefaultRuntimeMode?: RuntimeMode | null;
++  readonly explicitRuntimeMode?: RuntimeMode | null;
++  readonly managedRuntimeModeCeiling?: RuntimeMode | undefined;
    readonly sendEnvMode: DraftThreadEnvMode;
    readonly startFromOrigin: boolean;
    readonly localCheckoutBranchMismatch: {
@@ -867,8 +883,8 @@ index 9df4bfe7..6378fafc 100644
      isGitRepo,
      phase,
      runtimeMode,
-+    configuredDefaultRuntimeMode,
-+    explicitRuntimeMode,
++    configuredDefaultRuntimeMode = null,
++    explicitRuntimeMode = null,
 +    managedRuntimeModeCeiling,
      sendEnvMode,
      startFromOrigin,
@@ -885,7 +901,7 @@ index 9df4bfe7..6378fafc 100644
      resetLocalDispatch,
      setThreadError,
 diff --git a/apps/web/src/components/chat/useMultipleModelSend.ts b/apps/web/src/components/chat/useMultipleModelSend.ts
-index 7d43596c..4a491b57 100644
+index 7d43596c..cbe745cd 100644
 --- a/apps/web/src/components/chat/useMultipleModelSend.ts
 +++ b/apps/web/src/components/chat/useMultipleModelSend.ts
 @@ -4,9 +4,11 @@ import { m } from "~/i18n/messages";
@@ -904,10 +920,10 @@ index 7d43596c..4a491b57 100644
    readonly composerRef: ComposerHandleRef;
    readonly promptRef: { current: string };
    readonly runtimeMode: RuntimeMode;
-+  readonly configuredDefaultRuntimeMode: RuntimeMode | null;
-+  readonly explicitRuntimeMode: RuntimeMode | null;
-+  readonly managedRuntimeModeCeiling: RuntimeMode | undefined;
-+  readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
++  readonly configuredDefaultRuntimeMode?: RuntimeMode | null;
++  readonly explicitRuntimeMode?: RuntimeMode | null;
++  readonly managedRuntimeModeCeiling?: RuntimeMode | undefined;
++  readonly providerInstanceEntries?: ReadonlyArray<ProviderInstanceEntry>;
    readonly startFromOrigin: boolean;
    readonly resetLocalDispatch: ReturnType<typeof useLocalDispatchState>["resetLocalDispatch"];
    readonly setThreadError: ReturnType<typeof makeThreadErrorSetter>;
@@ -916,10 +932,10 @@ index 7d43596c..4a491b57 100644
      composerRef,
      promptRef,
 -    runtimeMode,
-+    configuredDefaultRuntimeMode,
-+    explicitRuntimeMode,
++    configuredDefaultRuntimeMode = null,
++    explicitRuntimeMode = null,
 +    managedRuntimeModeCeiling,
-+    providerInstanceEntries,
++    providerInstanceEntries = [],
      startFromOrigin,
      resetLocalDispatch,
      setThreadError,

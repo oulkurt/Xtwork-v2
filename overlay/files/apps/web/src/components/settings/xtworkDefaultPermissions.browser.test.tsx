@@ -24,8 +24,8 @@ const scopeState = vi.hoisted(() => ({
   onUpdate: null as ((patch: ServerSettingsPatch) => void) | null,
 }));
 
-vi.mock(import("./SettingsScopeContext"), async (original) => {
-  const actual = await original();
+vi.mock("./SettingsScopeContext", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./SettingsScopeContext")>();
   return {
     ...actual,
     useSettingsScope: () => {
@@ -46,7 +46,8 @@ vi.mock(import("./SettingsScopeContext"), async (original) => {
         environmentId: envId,
         environmentIds: [envId],
         label: "Local",
-      };
+        sectionLabel: "Local",
+      } as never;
       const targets = resolveScopedSettingsTargets(scope, connected);
       return {
         scope,
@@ -61,8 +62,8 @@ vi.mock(import("./SettingsScopeContext"), async (original) => {
   };
 });
 
-vi.mock(import("./useScopedSettings"), async (original) => {
-  const actual = await original();
+vi.mock("./useScopedSettings", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./useScopedSettings")>();
   return {
     ...actual,
     useScopedSettings: () => scopeState.settings ?? DEFAULT_SERVER_SETTINGS,
@@ -75,14 +76,14 @@ vi.mock(import("./useScopedSettings"), async (original) => {
   };
 });
 
-vi.mock(import("../../state/session"), async (original) => ({
-  ...(await original()),
+vi.mock("../../state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/session")>()),
   useEnvironmentScope: () => true,
   useEnvironmentsWithScope: () => [envId],
 }));
 
-vi.mock(import("../../state/environments"), async (original) => ({
-  ...(await original()),
+vi.mock("../../state/environments", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/environments")>()),
   usePrimaryEnvironmentId: () => envId,
   useEnvironmentProviders: () => new Map(),
   useEnvironments: () => ({
@@ -100,8 +101,8 @@ vi.mock(import("../../state/environments"), async (original) => ({
   }),
 }));
 
-vi.mock(import("../../state/entities"), async (original) => ({
-  ...(await original()),
+vi.mock("../../state/entities", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/entities")>()),
   useServerConfigs: () =>
     new Map([
       [
