@@ -230,7 +230,7 @@ func (d *Desktop) openWindow(brand branding) {
 	win.OnUnmaximize(func() { _ = windowStateEvent.Emit(win, "unmaximize") })
 	if !d.starting {
 		page.LoadURL(d.server.origin + "/")
-	} else if startup.Returning {
+	} else {
 		go func() {
 			html := startupDocument(d.clientDir, startup)
 			if html != "" {

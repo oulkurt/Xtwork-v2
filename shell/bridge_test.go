@@ -973,6 +973,7 @@ function mountPreload({ origin, locationOrigin, topMatchesWindow, handler, start
     location: { origin: locationOrigin, pathname: "/" },
     sessionStorage,
     localStorage,
+    queueMicrotask,
     navigator: { language: "zh-CN" },
     document: { documentElement: null, adoptedStyleSheets: [], addEventListener: () => {} },
     CSSStyleSheet: FakeCSSStyleSheet,
@@ -1047,11 +1048,36 @@ function mountPreload({ origin, locationOrigin, topMatchesWindow, handler, start
   firstStorage.setItem("t3code:theme", "ocean");
   firstStorage.setItem("unrelated", "private");
   first.emit("xtwork:onboarding", false);
+  const appliedTheme = "t3code:default-theme-applied:v2:env-1";
+  const appliedAppearance = "t3code:default-appearance-applied:v1:env-1";
+  const other = "t3code:default-theme-applied:v2:env-2";
+  const extra = appliedTheme + ":private";
+  firstStorage.setItem(other, "private");
+  firstStorage.setItem(extra, "private");
+  first.emit("xtwork:theme", extra);
+  first.emit("xtwork:theme");
+  firstStorage.setItem(appliedTheme, "grove@1");
+  first.emit("xtwork:theme", appliedTheme);
+  firstStorage.setItem(appliedAppearance, "dark@1");
+  first.emit("xtwork:theme", appliedAppearance);
+  await Promise.resolve();
+  firstStorage.setItem("t3code:theme-appearance-mode", "light");
+  first.emit("xtwork:theme");
+  await Promise.resolve();
   const nextStorage = storage();
   const session = storage();
   const next = launch(49999, 2, nextStorage, session);
   assert.strictEqual(next.__xtworkStartup.returning, true);
   assert.strictEqual(nextStorage.getItem("t3code:theme"), "ocean");
+  assert.strictEqual(nextStorage.getItem("t3code:theme-appearance-mode"), "light");
+  assert.strictEqual(nextStorage.getItem(appliedTheme), "grove@1");
+  assert.strictEqual(nextStorage.getItem(appliedAppearance), "dark@1");
+  assert.strictEqual(nextStorage.getItem(other), null);
+  assert.strictEqual(nextStorage.getItem(extra), null);
+  nextStorage.setItem(appliedTheme, "grove@2");
+  next.emit("xtwork:theme", appliedTheme);
+  await Promise.resolve();
+  assert.strictEqual(JSON.parse(store.get("startup")).theme[appliedTheme], "grove@2");
   assert.strictEqual(nextStorage.getItem("unrelated"), null);
   assert.strictEqual(launch(49999, 2, nextStorage, session).__xtworkStartup, undefined);
   const reopened = launch(49999, 3, nextStorage, storage());

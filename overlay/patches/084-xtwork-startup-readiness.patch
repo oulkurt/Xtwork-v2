@@ -1,0 +1,43 @@
+diff --git a/apps/web/src/hooks/useDefaultTheme.ts b/apps/web/src/hooks/useDefaultTheme.ts
+index 0f13d757..5919530d 100644
+--- a/apps/web/src/hooks/useDefaultTheme.ts
++++ b/apps/web/src/hooks/useDefaultTheme.ts
+@@ -55,2 +55,3 @@ function writeAppliedGeneration(storageKey: string, generation: string): void {
+     window.localStorage.setItem(storageKey, generation);
++    window.dispatchEvent(new CustomEvent("xtwork:theme", { detail: storageKey }));
+   } catch {}
+diff --git a/apps/web/src/routes/_chat.index.tsx b/apps/web/src/routes/_chat.index.tsx
+index 9220f72c..adf2c71f 100644
+--- a/apps/web/src/routes/_chat.index.tsx
++++ b/apps/web/src/routes/_chat.index.tsx
+@@ -12,3 +12,3 @@ import { Button } from "../components/ui/button";
+ import { HostedEmptyState } from "../components/HostedEmptyState";
+-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/ui/empty";
++import { Empty, EmptyHeader, EmptyTitle } from "../components/ui/empty";
+ import { SidebarInset } from "../components/ui/sidebar";
+@@ -24,2 +24,3 @@ import {
+ import { useEnvironments, usePrimaryEnvironment } from "../state/environments";
++import { useEnvironmentShellHasSnapshot } from "../state/shell";
+
+@@ -40,4 +41,5 @@ function DesktopDraftLanding() {
+   const environmentId = primaryScratchEnvironmentId();
+-  const phase = usePrimaryEnvironment()?.connection.phase;
+-  const bootstrapped = useAllEnvironmentShellsBootstrapped();
++  const primary = usePrimaryEnvironment();
++  const phase = primary?.connection.phase;
++  const hasSnapshot = useEnvironmentShellHasSnapshot(primary?.environmentId ?? null);
+   const handleNewThread = useNewThreadHandler();
+@@ -77,4 +79,6 @@ function DesktopDraftLanding() {
+   }
+-  if (environmentId === null && bootstrapped) return <NoProjectsHero />;
+   if (phase && !["available", "connecting", "connected"].includes(phase)) return null;
++  if (phase === "connected" && hasSnapshot && primary?.serverConfig && environmentId === null) {
++    return <NoProjectsHero />;
++  }
+   return <span hidden data-xtwork-startup-pending="" />;
+@@ -154,5 +158,2 @@ function DraftStartError({ onRetry }: { readonly onRetry: () => void }) {
+           </EmptyTitle>
+-          <EmptyDescription>
+-            <T>Try opening the draft again.</T>
+-          </EmptyDescription>
+           <div className="mt-5 flex justify-center">

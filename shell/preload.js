@@ -6,10 +6,12 @@
   const call = (method, ...args) => native.call(`Desktop.${method}`, ...args);
   if (init.startup) {
     const { theme, startedAt } = init.startup;
-    const keys = [
+    const generationKey = /^t3code:(?:default-theme-applied:v2|default-appearance-applied:v1):[a-zA-Z0-9_-]+$/;
+    const keys = new Set([
       "t3code:theme", "t3code:theme-appearance-mode", "t3code:theme-follow-system",
       "t3code:theme-halves:v1", "t3code:themes:v1", "t3code:environment-themes:v1",
-    ];
+      ...Object.keys(theme ?? {}).filter((key) => generationKey.test(key)),
+    ]);
     let returning = init.startup.returning;
     const launch = String(startedAt);
     let firstPage = true;
@@ -40,14 +42,19 @@
           if (value !== null) current[key] = value;
         }
       } catch {
-        Object.assign(current, theme);
+        for (const key of keys) {
+          if (typeof theme?.[key] === "string") current[key] = theme[key];
+        }
       }
       const next = JSON.stringify({ returning, theme: current });
       if (next === previous) return;
       previous = next;
       void call("WriteClientState", "startup", next).catch(console.error);
     };
-    window.addEventListener("xtwork:theme", save);
+    window.addEventListener("xtwork:theme", ({ detail }) => {
+      if (typeof detail === "string" && generationKey.test(detail)) keys.add(detail);
+      queueMicrotask(save);
+    });
     window.addEventListener("xtwork:onboarding", ({ detail }) => {
       returning = detail === false;
       save();

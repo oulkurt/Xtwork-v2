@@ -1,16 +1,14 @@
 (() => {
   const startup = window.__xtworkStartup;
   const shell = document.getElementById("boot-shell");
-  if (!startup?.returning) {
-    const fallback = shell.querySelector("template");
-    fallback.replaceWith(fallback.content);
-  }
+  const status = document.createElement("span");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-label", navigator.language.startsWith("zh") ? "正在启动" : "Starting");
+  shell.append(status);
   if (!startup) return;
   const root = document.getElementById("root");
   const scheme = matchMedia("(prefers-color-scheme: dark)");
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
-  shell.setAttribute("role", "status");
-  shell.setAttribute("aria-label", navigator.language.startsWith("zh") ? "正在启动" : "Starting");
   document.body.append(shell);
 
   let poster;
@@ -20,7 +18,7 @@
     poster = new Image();
     poster.alt = "";
     poster.src = "/xtwork-startup.webp";
-    shell.replaceChildren(poster);
+    shell.append(poster);
     syncPlayback();
   }
 
@@ -85,12 +83,7 @@
     window.removeEventListener("xtwork:onboarding", onboarding);
     window.removeEventListener("pagehide", finish);
     stop();
-    if (shell.querySelector("#boot-error")) {
-      shell.removeAttribute("role");
-      shell.removeAttribute("aria-label");
-    } else {
-      shell.remove();
-    }
+    if (!shell.querySelector("#boot-error")) shell.remove();
   }
   const observer = new MutationObserver(() => {
     if (shell.querySelector("#boot-error") || (root.childElementCount && !root.querySelector("[data-xtwork-startup-pending]"))) {

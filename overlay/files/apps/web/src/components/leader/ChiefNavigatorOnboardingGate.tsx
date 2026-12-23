@@ -760,10 +760,8 @@ export function ChiefNavigatorOnboardingGate({
         aria-busy="true"
         role="status"
         aria-label={isEn ? "Checking workspace" : "正在检查工作区"}
-        className="grid h-dvh w-full place-items-center bg-background"
-      >
-        <img src="/apple-touch-icon.png" alt="" className="size-16" />
-      </div>
+        className="drag-region h-dvh w-full bg-background"
+      />
     );
   }
 

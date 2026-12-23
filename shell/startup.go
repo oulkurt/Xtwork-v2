@@ -73,6 +73,10 @@ func startupDocument(dir string, hint startupHint) string {
 	if err != nil {
 		return ""
 	}
+	state, _ := json.Marshal(hint)
+	if !hint.Returning {
+		return strings.Replace(string(template), "__XTWORK_STARTUP__", string(state), 1)
+	}
 	asset := func(name, mime string) string {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
@@ -80,7 +84,6 @@ func startupDocument(dir string, hint startupHint) string {
 		}
 		return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
 	}
-	state, _ := json.Marshal(hint)
 	return strings.NewReplacer(
 		"__XTWORK_STARTUP__", string(state),
 		"/xtwork-startup.webp", asset("xtwork-startup.webp", "image/webp"),
