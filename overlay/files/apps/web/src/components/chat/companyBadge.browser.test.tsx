@@ -1,6 +1,11 @@
 import { COMPANY_INVITATION } from "@t3tools/shared/xtworkCompanyInvitation";
 import { expect, it } from "vite-plus/test";
 import { DraftId, partializeComposerDraftStoreState, useComposerDraftStore } from "../../composerDraftStore";
+import {
+  PROMPT_STASH_STORAGE_KEY,
+  usePromptStashStore,
+  writePromptStashStorageForTest,
+} from "../../promptStashStore";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
 import {
   companyChannel,
@@ -89,4 +94,55 @@ it("never persists a standalone company invitation in composer drafts", () => {
   expect(persistedWithFile.draftsByThreadKey[draftId]?.prompt).toBe("");
   expect(persistedWithFile.draftsByThreadKey[draftId]?.files).toHaveLength(1);
   store.clearComposerContent(draftId);
+});
+
+it("never persists a standalone company invitation in prompt stash or restored storage", () => {
+  const stash = usePromptStashStore.getState();
+  const initialCount = stash.entries.length;
+  const blocked = stash.stashEntry({
+    id: "stash-invite-only",
+    prompt: COMPANY_INVITATION,
+    createdAt: new Date().toISOString(),
+    attachments: [],
+    droppedImageNames: [],
+    unreadableImageNames: [],
+    pendingImageCount: 0,
+  });
+  expect(blocked.written).toBe(false);
+  expect(usePromptStashStore.getState().entries).toHaveLength(initialCount);
+  expect(window.localStorage.getItem(PROMPT_STASH_STORAGE_KEY) ?? "").not.toContain(
+    COMPANY_INVITATION,
+  );
+
+  writePromptStashStorageForTest(
+    JSON.stringify({
+      version: 2,
+      state: {
+        entries: [
+          {
+            id: "tampered-invite",
+            prompt: `${COMPANY_INVITATION}\n`,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            attachments: [],
+            droppedImageNames: [],
+            unreadableImageNames: [],
+            pendingImageCount: 0,
+          },
+          {
+            id: "normal-stash",
+            prompt: "keep normal prompt",
+            createdAt: "2026-01-01T00:00:01.000Z",
+            attachments: [],
+            droppedImageNames: [],
+            unreadableImageNames: [],
+            pendingImageCount: 0,
+          },
+        ],
+      },
+    }),
+  );
+  const restored = usePromptStashStore.getState().entries;
+  expect(restored.map((entry) => entry.id)).toEqual(["normal-stash"]);
+  expect(JSON.stringify(restored)).not.toContain(COMPANY_INVITATION);
+  usePromptStashStore.getState().takeEntry("normal-stash");
 });
