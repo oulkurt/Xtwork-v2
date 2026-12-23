@@ -11,6 +11,8 @@
 - **其余不支持 `auto` 的外部智能体（如外部 `pi`、Antigravity、Kiro、Muse）**：回落到各自支持的保守兼容模式 `approval-required`。
 - **不自动越级与上限约束**：若外部实例不支持目标低权限档或处于组织 `limits.maxRuntimeMode` 上限之下，解析结果绝不会越过目标档或组织上限提升权限。
 - **保持不变的边界**：手动选过的权限、已有具体权限的会话或草稿、只读会话、旧版历史导入、分叉对话、远程 IM、团队频道、领航员 `open-thread`/`reset-session`/@提及、被委派工作线程以及无人值守定时任务的既有约束均不提高。
+  - **跨对话 `@领航员`**：[XtworkLeaderMentions.ts](../overlay/files/apps/server/src/im/XtworkLeaderMentions.ts) 直接读取已校验的来源对话壳层 `runtimeMode`/`interactionMode`，在发前检查与领航员队列锁内复用 `DispatchModeLimit`（并在 `Orchestrator.ts` 提交锁内对带更严上限的忙目标启用 `refuseQueuedBehindActive` 直接拒绝排队，不静默取消重试、不产生重复投递、也不在目标后续提权时越界），提示用户前往目标领航员对话发送并保留原草稿。
+  - **绑定本机领航员的无人值守定时任务（含 Webhook）**：`ScheduledTaskService.ts` 对 `xtwork-leader-` 固有前缀及 `xtwork_leaders.pinned_thread_id` 统一做本机领航员线程判定（仅在无 `xtwork_leaders` 表的隔离单测回落 `false`，其余读错误一律 fail-closed）。因 Web 定时任务表单无权限选择器且硬编码 `full-access`，对绑定本机领航员的隐式来源（`web` 及 `mcp` 代理创建）按 `approval-required` 落盘与校验，在 `upsert`/`setEnabled` 与 `fire`（定时/手动/Webhook）锁内经 `DispatchModeLimit` 拦截向更宽松领航员线程的越界放宽；普通非领航员线程、已有明确授权的任务（含在 Web 修改非绑定字段时保留原明确来源）及组织上限策略均保持不变。
 
 ## 关键交互与实现落点
 
@@ -23,6 +25,7 @@
 
 - 契约与矩阵单测：[xtworkDefaultRuntimeMode.test.ts](../overlay/files/packages/contracts/src/xtworkDefaultRuntimeMode.test.ts)
 - 服务端首次领航员与 fail-closed 测试：[XtworkPrimaryLeaderRuntimeMode.test.ts](../overlay/files/apps/server/src/im/XtworkPrimaryLeaderRuntimeMode.test.ts)
+- 跨对话 `@领航员` 锁内边界与领航员定时任务（含 Webhook）测试：[XtworkLeaderDispatchPermissions.test.ts](../overlay/files/apps/server/src/im/XtworkLeaderDispatchPermissions.test.ts)
 - 单智能体权限入口与多模型扇出浏览器测试：[xtworkDefaultRuntimeMode.browser.test.tsx](../overlay/files/apps/web/src/components/chat/xtworkDefaultRuntimeMode.browser.test.tsx)
 - 设置页「跟随智能体」与重置浏览器测试：[xtworkDefaultPermissions.browser.test.tsx](../overlay/files/apps/web/src/components/settings/xtworkDefaultPermissions.browser.test.tsx)
 - 仅外部 Codex 首次引导直发首句浏览器测试：[xtworkOnboardingCodexAuto.browser.test.tsx](../overlay/files/apps/web/src/components/onboarding/xtworkOnboardingCodexAuto.browser.test.tsx)

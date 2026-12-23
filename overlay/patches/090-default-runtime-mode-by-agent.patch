@@ -34,6 +34,41 @@ index 86e3350b..cb71decf 100644
                  Effect.orElseSucceed(() => runtimeMode),
                )
              : runtimeMode;
+diff --git a/apps/server/src/orchestration-v2/DispatchModeLimit.ts b/apps/server/src/orchestration-v2/DispatchModeLimit.ts
+index 62780634..ce925664 100644
+--- a/apps/server/src/orchestration-v2/DispatchModeLimit.ts
++++ b/apps/server/src/orchestration-v2/DispatchModeLimit.ts
+@@ -21,6 +21,7 @@ export interface DispatchModeRefusal extends DispatchModes {
+ /** Recheck target modes under the command lock; the user can raise them after preflight. */
+ export interface DispatchModeLimitValue extends DispatchModes {
+   readonly refused?: Ref.Ref<DispatchModeRefusal | undefined>;
++  readonly refuseQueuedBehindActive?: boolean;
+ }
+ 
+ export const DispatchModeLimit = Context.Reference<DispatchModeLimitValue | undefined>(
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index c05ffd0b..7b13cb44 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -7742,6 +7742,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       });
+     }
+     if (shouldQueue) {
++      const dispatchModeLimit = yield* DispatchModeLimit;
++      if (
++        dispatchModeLimit?.refuseQueuedBehindActive === true &&
++        (dispatchModeLimit.runtimeMode !== "full-access" ||
++          dispatchModeLimit.interactionMode !== "default")
++      ) {
++        return yield* new OrchestratorDispatchError({
++          commandId: command.commandId,
++          commandType: command.type,
++          cause: "DISPATCH_MODE_LIMIT_TARGET_BUSY",
++        });
++      }
+       if (pendingMergeBackTransfers.length > 0) {
+         return yield* new OrchestratorDispatchError({
+           commandId: command.commandId,
 diff --git a/apps/server/src/policy/managedSettings.ts b/apps/server/src/policy/managedSettings.ts
 index 0d41d18d..2ad727c6 100644
 --- a/apps/server/src/policy/managedSettings.ts
@@ -82,6 +117,219 @@ index 0f873698..419f727d 100644
                return isRuntimeModeAbove(mode, ceiling) ? ceiling : mode;
              }),
            );
+diff --git a/apps/server/src/scheduledTasks/ScheduledTaskService.ts b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
+index 50df4491..795af911 100644
+--- a/apps/server/src/scheduledTasks/ScheduledTaskService.ts
++++ b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
+@@ -53,6 +53,10 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
+ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+ import * as Metrics from "../observability/Metrics.ts";
+ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
++import {
++  DispatchModeLimit,
++  exceededDispatchModeLimit,
++} from "../orchestration-v2/DispatchModeLimit.ts";
+ import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
+ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
+ import * as SecretRequests from "../secrets/SecretRequests.ts";
+@@ -1175,11 +1179,26 @@ export const layer = Layer.effect(
+                   ),
+               )
+             : yield* Effect.exit(
+-                // The stored selection only seeds fresh threads. A bound run
+-                // follows the thread's current provider, so it passes none.
+-                sendBound(ThreadId.make(active.threadId), active.projectId, 2).pipe(
+-                  Effect.as(ThreadId.make(active.threadId)),
+-                ),
++                Effect.gen(function* () {
++                  const boundThreadId = ThreadId.make(active.threadId!);
++                  const leaderBound = yield* isLeaderBoundThread(boundThreadId, active.id);
++                  const send = sendBound(boundThreadId, active.projectId, 2).pipe(
++                    Effect.as(boundThreadId),
++                  );
++                  if (!leaderBound) {
++                    return yield* send;
++                  }
++                  const effectiveModes = resolveLeaderBoundDispatchModes(active);
++                  return yield* send.pipe(
++                    Effect.provideService(DispatchModeLimit, {
++                      runtimeMode: effectiveModes.runtimeMode,
++                      interactionMode: effectiveModes.interactionMode,
++                      refuseQueuedBehindActive:
++                        effectiveModes.runtimeMode !== "full-access" ||
++                        effectiveModes.interactionMode !== "default",
++                    }),
++                  );
++                }),
+               );
+ 
+         const runSucceeded = result._tag === "Success";
+@@ -1497,6 +1516,101 @@ export const layer = Layer.effect(
+       },
+     );
+ 
++    const isMissingLeaderTableError = (cause: unknown): boolean => {
++      const queue: unknown[] = [cause];
++      const seen = new Set<unknown>();
++      while (queue.length > 0) {
++        const current = queue.pop();
++        if (current == null || seen.has(current)) continue;
++        seen.add(current);
++        const text = current instanceof Error ? current.message : String(current);
++        if (text.includes("no such table") && text.includes("xtwork_leaders")) {
++          return true;
++        }
++        if (typeof current === "object" && "cause" in current) {
++          queue.push((current as { readonly cause?: unknown }).cause);
++        }
++      }
++      return false;
++    };
++
++    const isLeaderBoundThread = Effect.fn("ScheduledTaskService.isLeaderBoundThread")(
++      function* (threadId: ThreadId, taskId: ScheduledTaskId) {
++        if (threadId.startsWith("xtwork-leader-")) {
++          return true;
++        }
++        return yield* sql<{ readonly id: string }>`
++          SELECT id FROM xtwork_leaders WHERE pinned_thread_id = ${threadId} AND status != 'archived' LIMIT 1
++        `.pipe(
++          Effect.map((rows) => rows.length > 0),
++          Effect.catch((cause) =>
++            isMissingLeaderTableError(cause)
++              ? Effect.succeed(false)
++              : Effect.fail(
++                  taskError("Could not verify whether the destination thread is a navigator thread.", {
++                    taskId,
++                    cause,
++                  }),
++                ),
++          ),
++        );
++      },
++    );
++
++    const isImplicitLeaderTaskSource = (task: {
++      readonly createdBy: ScheduledTask["createdBy"];
++      readonly creationSource: ScheduledTask["creationSource"];
++    }) =>
++      task.creationSource === "web" ||
++      (task.creationSource === "mcp" && task.createdBy === "agent");
++
++    const resolveLeaderBoundDispatchModes = (task: {
++      readonly runtimeMode: ScheduledTask["runtimeMode"];
++      readonly interactionMode: ScheduledTask["interactionMode"];
++      readonly createdBy: ScheduledTask["createdBy"];
++      readonly creationSource: ScheduledTask["creationSource"];
++    }) => ({
++      runtimeMode:
++        isImplicitLeaderTaskSource(task) && task.runtimeMode !== "approval-required"
++          ? ("approval-required" as const)
++          : task.runtimeMode,
++      interactionMode: task.interactionMode,
++    });
++
++    const requireLeaderBoundMode = Effect.fn("ScheduledTaskService.requireLeaderBoundMode")(
++      function* (
++        threadId: ThreadId,
++        runtimeMode: ScheduledTask["runtimeMode"],
++        interactionMode: ScheduledTask["interactionMode"],
++        taskId: ScheduledTaskId,
++      ) {
++        const denial = managedRuntimeModeDenial(managedPolicy.summary, runtimeMode);
++        if (denial !== undefined) {
++          return yield* taskError(denial, { taskId });
++        }
++        const shell = yield* threadManagement
++          .getThreadShell(threadId)
++          .pipe(
++            Effect.mapError((cause) =>
++              taskError("Could not read the destination navigator thread.", { taskId, cause }),
++            ),
++          );
++        if (shell === null || shell.deletedAt !== null) {
++          return yield* taskError("That navigator thread no longer exists.", { taskId });
++        }
++        const exceeded = exceededDispatchModeLimit(
++          { runtimeMode, interactionMode },
++          { runtimeMode: shell.runtimeMode, interactionMode: shell.interactionMode },
++        );
++        if (exceeded !== undefined) {
++          return yield* taskError(
++            "That navigator thread has broader permissions than this scheduled task allows.",
++            { taskId },
++          );
++        }
++      },
++    );
++
+     const upsert: ScheduledTaskService["Service"]["upsert"] = Effect.fn(
+       "ScheduledTaskService.upsert",
+     )(function* (input) {
+@@ -1563,11 +1676,30 @@ export const layer = Layer.effect(
+       // stored above the ceiling can be turned off before its mode is lowered. A task bound to a
+       // thread runs in that thread's mode, which the orchestrator checks instead. Checked before
+       // the save consumes a webhook secret.
++      const effectiveCreatedBy = existingTask?.createdBy ?? input.createdBy ?? "user";
++      const sameBoundThread =
++        existingTask !== null && threadId !== null && existingTask.threadId === threadId;
++      const effectiveCreationSource = sameBoundThread
++        ? existingTask.creationSource
++        : (input.creationSource ?? "web");
++      const leaderBound =
++        threadId === null ? false : yield* isLeaderBoundThread(threadId, id);
++      const effectiveRuntimeMode = leaderBound
++        ? resolveLeaderBoundDispatchModes({
++            runtimeMode: input.runtimeMode,
++            interactionMode: input.interactionMode,
++            createdBy: effectiveCreatedBy,
++            creationSource: effectiveCreationSource,
++          }).runtimeMode
++        : input.runtimeMode;
+       const modeDenial =
+         effectiveEnabled && threadId === null
+           ? managedRuntimeModeDenial(managedPolicy.summary, input.runtimeMode)
+           : undefined;
+       if (modeDenial !== undefined) return yield* taskError(modeDenial, { taskId: id });
++      if (effectiveEnabled && threadId !== null && leaderBound) {
++        yield* requireLeaderBoundMode(threadId, effectiveRuntimeMode, input.interactionMode, id);
++      }
+       // Keep the existing next_run_at when the schedule itself is untouched:
+       // editing a title or prompt must not postpone (or resurrect) a due
+       // run — only schedule/enabled changes restart the clock.
+@@ -1662,10 +1794,10 @@ export const layer = Layer.effect(
+         threadMode,
+         workspaceStrategy,
+         modelSelection: input.modelSelection,
+-        runtimeMode: input.runtimeMode,
++        runtimeMode: effectiveRuntimeMode,
+         interactionMode: input.interactionMode,
+-        createdBy: existingTask?.createdBy ?? input.createdBy ?? "user",
+-        creationSource: input.creationSource ?? "web",
++        createdBy: effectiveCreatedBy,
++        creationSource: effectiveCreationSource,
+         createdAt: existingTask?.createdAt ?? iso(now),
+         updatedAt: iso(now),
+         nextRunAt: scheduleUnchanged
+@@ -1710,6 +1842,18 @@ export const layer = Layer.effect(
+       if (modeDenial !== undefined) {
+         return yield* taskError(modeDenial, { taskId: input.id });
+       }
++      if (input.enabled && existing.threadId !== null) {
++        const leaderBound = yield* isLeaderBoundThread(existing.threadId, input.id);
++        if (leaderBound) {
++          const effectiveModes = resolveLeaderBoundDispatchModes(existing);
++          yield* requireLeaderBoundMode(
++            existing.threadId,
++            effectiveModes.runtimeMode,
++            effectiveModes.interactionMode,
++            input.id,
++          );
++        }
++      }
+       const now = yield* localNow;
+       yield* requireFutureOnce(
+         { enabled: input.enabled, schedule: existing.schedule },
 diff --git a/apps/server/src/serverRuntimeStartup.ts b/apps/server/src/serverRuntimeStartup.ts
 index 99961da4..13847aa5 100644
 --- a/apps/server/src/serverRuntimeStartup.ts
@@ -484,7 +732,7 @@ index deaa5966..bb790fd9 100644
          />
        </MenuPopup>
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 36c7786a..cacb0e68 100644
+index c23adeb1..35940118 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -28,6 +28,7 @@ import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion
@@ -515,7 +763,7 @@ index 36c7786a..cacb0e68 100644
      );
    // Modes above an administrator's ceiling stay listed, disabled with the reason.
    const compatibleRuntimeModeOptions = resolveRuntimeModeOptions(
-@@ -2849,6 +2854,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2847,6 +2852,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        compatibleRuntimeMode={compatibleRuntimeMode}
        defaultRuntimeMode={props.defaultRuntimeMode}
        compatibleRuntimeModeOptions={compatibleRuntimeModeOptions}
@@ -934,10 +1182,10 @@ index 77fdd4a4..1ecc855e 100644
      if (isLocalDraftThread) {
        setDraftThreadContext(composerDraftTarget, { runtimeMode: mode });
 diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
-index 9df4bfe7..30dff51a 100644
+index 2a35e3d6..a429ab9f 100644
 --- a/apps/web/src/components/chat/useComposerSend.ts
 +++ b/apps/web/src/components/chat/useComposerSend.ts
-@@ -239,6 +239,9 @@ interface ComposerSendInput {
+@@ -240,6 +240,9 @@ interface ComposerSendInput {
    readonly isGitRepo: boolean;
    readonly phase: SessionPhase;
    readonly runtimeMode: RuntimeMode;
@@ -947,7 +1195,7 @@ index 9df4bfe7..30dff51a 100644
    readonly sendEnvMode: DraftThreadEnvMode;
    readonly startFromOrigin: boolean;
    readonly localCheckoutBranchMismatch: {
-@@ -340,6 +343,9 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -341,6 +344,9 @@ export function useComposerSend(input: ComposerSendInput) {
      isGitRepo,
      phase,
      runtimeMode,
@@ -957,7 +1205,7 @@ index 9df4bfe7..30dff51a 100644
      sendEnvMode,
      startFromOrigin,
      localCheckoutBranchMismatch,
-@@ -434,6 +440,10 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -435,6 +441,10 @@ export function useComposerSend(input: ComposerSendInput) {
      composerRef,
      promptRef,
      runtimeMode,
@@ -968,7 +1216,7 @@ index 9df4bfe7..30dff51a 100644
      startFromOrigin,
      resetLocalDispatch,
      setThreadError,
-@@ -1748,7 +1758,11 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -1765,7 +1775,11 @@ export function useComposerSend(input: ComposerSendInput) {
        freshContext: freshArm !== undefined,
        freshSessionArm: freshArm,
        modelSelection: ctxSelectedModelSelection,
@@ -1211,10 +1459,10 @@ index 18461f3c..72daebae 100644
                      const option = runtimeModeConfig[mode];
                      const Icon = option.icon;
 diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
-index f85192e8..b9320945 100644
+index 8c48dbb6..60ed33be 100644
 --- a/apps/web/src/composerDraftStore.ts
 +++ b/apps/web/src/composerDraftStore.ts
-@@ -1671,7 +1671,7 @@ const PersistedDraftThreadState = Schema.Struct({
+@@ -1672,7 +1672,7 @@ const PersistedDraftThreadState = Schema.Struct({
    environmentSelection: Schema.optionalKey(Schema.Literals(["auto", "manual"])),
    loadBalancedEnvironmentId: Schema.optionalKey(Schema.NullOr(Schema.String)),
    createdAt: Schema.String,
@@ -1223,7 +1471,7 @@ index f85192e8..b9320945 100644
    interactionMode: ProviderInteractionMode,
    branch: Schema.NullOr(Schema.String),
    worktreePath: Schema.NullOr(Schema.String),
-@@ -1776,7 +1776,7 @@ export interface DraftSessionState {
+@@ -1777,7 +1777,7 @@ export interface DraftSessionState {
    environmentSelection?: "auto" | "manual";
    loadBalancedEnvironmentId?: EnvironmentId | null;
    createdAt: string;
@@ -1232,7 +1480,7 @@ index f85192e8..b9320945 100644
    interactionMode: ProviderInteractionMode;
    branch: string | null;
    worktreePath: string | null;
-@@ -1853,7 +1853,7 @@ interface ComposerDraftStoreState {
+@@ -1854,7 +1854,7 @@ interface ComposerDraftStoreState {
        createdAt?: string;
        envMode?: DraftThreadEnvMode;
        startFromOrigin?: boolean;
@@ -1241,7 +1489,7 @@ index f85192e8..b9320945 100644
        interactionMode?: ProviderInteractionMode;
        environmentSelection?: "auto" | "manual";
        loadBalancedEnvironmentId?: EnvironmentId | null;
-@@ -1870,7 +1870,7 @@ interface ComposerDraftStoreState {
+@@ -1871,7 +1871,7 @@ interface ComposerDraftStoreState {
        createdAt?: string;
        envMode?: DraftThreadEnvMode;
        startFromOrigin?: boolean;
@@ -1250,7 +1498,7 @@ index f85192e8..b9320945 100644
        interactionMode?: ProviderInteractionMode;
        environmentSelection?: "auto" | "manual";
        loadBalancedEnvironmentId?: EnvironmentId | null;
-@@ -1886,7 +1886,7 @@ interface ComposerDraftStoreState {
+@@ -1887,7 +1887,7 @@ interface ComposerDraftStoreState {
        createdAt?: string;
        envMode?: DraftThreadEnvMode;
        startFromOrigin?: boolean;
@@ -1259,7 +1507,7 @@ index f85192e8..b9320945 100644
        interactionMode?: ProviderInteractionMode;
        environmentSelection?: "auto" | "manual";
        loadBalancedEnvironmentId?: EnvironmentId | null;
-@@ -2084,7 +2084,7 @@ interface ComposerDraftStoreState {
+@@ -2085,7 +2085,7 @@ interface ComposerDraftStoreState {
        readonly branch: string | null;
        readonly worktreePath: string | null;
        readonly envMode: DraftThreadEnvMode;
@@ -1268,7 +1516,7 @@ index f85192e8..b9320945 100644
      },
    ) =>
      | { readonly status: "not-found" }
-@@ -3074,7 +3074,7 @@ function createDraftThreadState(
+@@ -3075,7 +3075,7 @@ function createDraftThreadState(
      createdAt?: string;
      envMode?: DraftThreadEnvMode;
      startFromOrigin?: boolean;
@@ -1277,7 +1525,7 @@ index f85192e8..b9320945 100644
      interactionMode?: ProviderInteractionMode;
      environmentSelection?: "auto" | "manual";
      loadBalancedEnvironmentId?: EnvironmentId | null;
-@@ -3124,7 +3124,10 @@ function createDraftThreadState(
+@@ -3125,7 +3125,10 @@ function createDraftThreadState(
            }
          : {}),
      createdAt: options?.createdAt ?? existingThread?.createdAt ?? new Date().toISOString(),
@@ -1289,7 +1537,7 @@ index f85192e8..b9320945 100644
      interactionMode:
        options?.interactionMode ?? existingThread?.interactionMode ?? DEFAULT_INTERACTION_MODE,
      branch: nextBranch,
-@@ -3368,7 +3371,7 @@ function normalizePersistedDraftThreads(
+@@ -3369,7 +3372,7 @@ function normalizePersistedDraftThreads(
              : new Date().toISOString(),
          runtimeMode: isRuntimeMode(candidateDraftThread.runtimeMode)
            ? candidateDraftThread.runtimeMode
@@ -1298,7 +1546,7 @@ index f85192e8..b9320945 100644
          interactionMode:
            candidateDraftThread.interactionMode === "plan" ||
            candidateDraftThread.interactionMode === "default"
-@@ -3433,7 +3436,7 @@ function normalizePersistedDraftThreads(
+@@ -3434,7 +3437,7 @@ function normalizePersistedDraftThreads(
            projectId: projectRef.projectId,
            logicalProjectKey,
            createdAt: new Date().toISOString(),
@@ -1307,7 +1555,7 @@ index f85192e8..b9320945 100644
            interactionMode: DEFAULT_INTERACTION_MODE,
            branch: null,
            worktreePath: null,
-@@ -4671,7 +4674,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+@@ -4672,7 +4675,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                  options.createdAt === undefined
                    ? existing.createdAt
                    : options.createdAt || existing.createdAt,

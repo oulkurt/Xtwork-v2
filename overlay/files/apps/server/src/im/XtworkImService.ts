@@ -3632,10 +3632,12 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             ? 404
             : code === "PROTECTED_ORIGIN_FORBIDDEN"
               ? 403
-              : code === "LEADER_PAUSED"
+              : code === "LEADER_PAUSED" ||
+                  code === "ORIGIN_MODE_STRICTER_THAN_TARGET" ||
+                  code === "LEADER_BUSY_UNDER_MODE_LIMIT"
                 ? 409
                 : 400;
-        return failure(submitted.failure.message, status);
+        return failure(submitted.failure.message, status, code);
       }
       return response(submitted.success);
     }

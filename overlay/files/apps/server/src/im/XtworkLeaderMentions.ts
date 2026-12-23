@@ -1,9 +1,21 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
-import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { randomUUID } from "node:crypto";
+import {
+  DispatchModeLimit,
+  type DispatchModeRefusal,
+  type DispatchModes,
+  exceededDispatchModeLimit,
+} from "../orchestration-v2/DispatchModeLimit.ts";
 import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
 import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
@@ -57,6 +69,30 @@ interface MentionRow {
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly completedAt: number | null;
+}
+
+function formatMentionModeRefusal(
+  leaderName: string,
+  exceeded: "runtime" | "interaction",
+  origin: DispatchModes,
+): string {
+  if (exceeded === "interaction") {
+    return `这条对话处于规划模式。请到「${leaderName}」对话里发送。`;
+  }
+  switch (origin.runtimeMode) {
+    case "approval-required":
+      return `这条对话需要审批。请到「${leaderName}」对话里发送。`;
+    case "auto-accept-edits":
+      return `这条对话仅自动接受编辑。请到「${leaderName}」对话里发送。`;
+    case "auto":
+      return `这条对话为自动权限。请到「${leaderName}」对话里发送。`;
+    default:
+      return `这条对话权限更严格。请到「${leaderName}」对话里发送。`;
+  }
+}
+
+function hasStricterMentionCeiling(origin: DispatchModes): boolean {
+  return origin.runtimeMode !== "full-access" || origin.interactionMode !== "default";
 }
 
 export interface ExcerptMessageInput {
@@ -267,6 +303,7 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
     readonly mentionId: string;
     readonly leaderId: string;
     readonly dispatchText: string;
+    readonly originModes: DispatchModes;
   }) {
     if (!deps.orchestrator) {
       yield* markMention(input.mentionId, {
@@ -307,6 +344,60 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
           return;
         }
         const targetThreadId = ThreadId.make(ensured.success.threadId);
+        const targetShell = yield* orchestrator
+          .getThreadShell(targetThreadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (!targetShell || targetShell.deletedAt !== null || targetShell.archivedAt !== null) {
+          yield* markMention(input.mentionId, {
+            status: "failed",
+            targetThreadId,
+            error: "无法核验目标领航员对话权限，已阻止本次跨对话执行。",
+            completedAt: Date.now(),
+          });
+          return;
+        }
+        const exceededBeforeDispatch = exceededDispatchModeLimit(input.originModes, {
+          runtimeMode: targetShell.runtimeMode,
+          interactionMode: targetShell.interactionMode,
+        });
+        if (exceededBeforeDispatch !== undefined) {
+          yield* markMention(input.mentionId, {
+            status: "failed",
+            targetThreadId,
+            error: formatMentionModeRefusal(
+              freshLeader.name,
+              exceededBeforeDispatch,
+              input.originModes,
+            ),
+            completedAt: Date.now(),
+          });
+          return;
+        }
+
+        if (hasStricterMentionCeiling(input.originModes)) {
+          const activeTargetRuns = yield* orchestrator
+            .getThreadRecords(targetThreadId, ["runs"], {
+              runStatuses: [...activeStatuses],
+            })
+            .pipe(
+              Effect.map((records) =>
+                records.runs.filter((run) =>
+                  (activeStatuses as readonly string[]).includes(run.status),
+                ),
+              ),
+              Effect.orElseSucceed(() => []),
+            );
+          if (activeTargetRuns.length > 0) {
+            yield* markMention(input.mentionId, {
+              status: "failed",
+              targetThreadId,
+              error: `「${freshLeader.name}」正在处理其他任务。请稍后再试，或到「${freshLeader.name}」对话里发送。`,
+              completedAt: Date.now(),
+            });
+            return;
+          }
+        }
+
         yield* markMention(input.mentionId, {
           status: "running",
           targetThreadId,
@@ -314,6 +405,7 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
 
         const messageId = MessageId.make(`xtwork-mention:${input.mentionId}`);
         const commandId = CommandId.make(`xtwork-mention:${input.mentionId}`);
+        const refusedRef = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
         const dispatched = yield* orchestrator
           .dispatch({
             type: "message.dispatch",
@@ -328,18 +420,50 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
             },
             createdBy: "user",
             creationSource: "server",
-            dispatchMode: { type: "queue_after_active" },
+            dispatchMode: {
+              type: hasStricterMentionCeiling(input.originModes)
+                ? "start_immediately"
+                : "queue_after_active",
+            },
           })
-          .pipe(Effect.result);
+          .pipe(
+            Effect.provideService(DispatchModeLimit, {
+              runtimeMode: input.originModes.runtimeMode,
+              interactionMode: input.originModes.interactionMode,
+              refused: refusedRef,
+              refuseQueuedBehindActive: hasStricterMentionCeiling(input.originModes),
+            }),
+            Effect.result,
+          );
 
         if (dispatched._tag === "Failure") {
+          const refusal = yield* Ref.get(refusedRef);
+          const err = dispatched.failure;
+          const taggedMode =
+            refusal?.mode ??
+            (typeof err === "object" &&
+            err !== null &&
+            "_tag" in err &&
+            err._tag === "OrchestratorThreadAboveModeLimitError" &&
+            "mode" in err
+              ? (err.mode as "runtime" | "interaction")
+              : undefined);
+          const isBusyRefusal =
+            typeof err === "object" &&
+            err !== null &&
+            "cause" in err &&
+            err.cause === "DISPATCH_MODE_LIMIT_TARGET_BUSY";
           yield* markMention(input.mentionId, {
             status: "failed",
             targetThreadId,
             error:
-              dispatched.failure instanceof Error
-                ? dispatched.failure.message
-                : String(dispatched.failure),
+              taggedMode !== undefined
+                ? formatMentionModeRefusal(freshLeader.name, taggedMode, input.originModes)
+                : isBusyRefusal
+                  ? `「${freshLeader.name}」正在处理其他任务。请稍后再试，或到「${freshLeader.name}」对话里发送。`
+                  : err instanceof Error
+                    ? err.message
+                    : String(err),
             completedAt: Date.now(),
           });
           return;
@@ -488,6 +612,52 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
     if (!originShell || originShell.deletedAt !== null || originShell.archivedAt !== null) {
       return yield* new ImError({ message: "找不到来源对话或来源对话已归档。", code: "ORIGIN_NOT_FOUND" });
     }
+    const originModes: DispatchModes = {
+      runtimeMode: originShell.runtimeMode,
+      interactionMode: originShell.interactionMode,
+    };
+
+    if (targetLeader.pinnedThreadId) {
+      const existingTargetShell = yield* deps.orchestrator
+        .getThreadShell(ThreadId.make(targetLeader.pinnedThreadId))
+        .pipe(Effect.orElseSucceed(() => null));
+      if (
+        existingTargetShell !== null &&
+        existingTargetShell.deletedAt === null &&
+        existingTargetShell.archivedAt === null
+      ) {
+        const exceeded = exceededDispatchModeLimit(originModes, {
+          runtimeMode: existingTargetShell.runtimeMode,
+          interactionMode: existingTargetShell.interactionMode,
+        });
+        if (exceeded !== undefined) {
+          return yield* new ImError({
+            message: formatMentionModeRefusal(targetLeader.name, exceeded, originModes),
+            code: "ORIGIN_MODE_STRICTER_THAN_TARGET",
+          });
+        }
+        if (hasStricterMentionCeiling(originModes)) {
+          const activeTargetRuns = yield* deps.orchestrator
+            .getThreadRecords(ThreadId.make(targetLeader.pinnedThreadId), ["runs"], {
+              runStatuses: [...activeStatuses],
+            })
+            .pipe(
+              Effect.map((records) =>
+                records.runs.filter((run) =>
+                  (activeStatuses as readonly string[]).includes(run.status),
+                ),
+              ),
+              Effect.orElseSucceed(() => []),
+            );
+          if (activeTargetRuns.length > 0) {
+            return yield* new ImError({
+              message: `「${targetLeader.name}」正在处理其他任务。请稍后再试，或到「${targetLeader.name}」对话里发送。`,
+              code: "LEADER_BUSY_UNDER_MODE_LIMIT",
+            });
+          }
+        }
+      }
+    }
 
     const access = evaluateThreadAccess({
       caller: { ...desktopContext, leaderId: targetLeader.id },
@@ -544,6 +714,7 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
       mentionId: record.id,
       leaderId: targetLeader.id,
       dispatchText,
+      originModes,
     }).pipe(Effect.ignore);
 
     if (input.executeInline) {

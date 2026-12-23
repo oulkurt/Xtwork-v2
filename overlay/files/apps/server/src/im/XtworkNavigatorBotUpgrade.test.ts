@@ -56,6 +56,8 @@ function makeFakeOrchestrator(options?: {
       title: string;
       deletedAt: string | null;
       archivedAt: string | null;
+      runtimeMode: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+      interactionMode: "default" | "plan";
     }
   >();
   const messagesByThread = new Map<string, Array<{ readonly id: string; readonly runId?: string; readonly role: string; readonly text: string }>>();
@@ -67,6 +69,8 @@ function makeFakeOrchestrator(options?: {
     readonly projectId: string;
     readonly title: string;
     readonly archivedAt?: string | null;
+    readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+    readonly interactionMode?: "default" | "plan";
     readonly running?: boolean;
     readonly messages?: ReadonlyArray<{ readonly role: string; readonly text: string }>;
   }) => {
@@ -76,6 +80,8 @@ function makeFakeOrchestrator(options?: {
       title: input.title,
       deletedAt: null,
       archivedAt: input.archivedAt ?? null,
+      runtimeMode: input.runtimeMode ?? "approval-required",
+      interactionMode: input.interactionMode ?? "default",
     });
     messagesByThread.set(
       input.id,
