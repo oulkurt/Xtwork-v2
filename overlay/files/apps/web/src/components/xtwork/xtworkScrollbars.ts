@@ -47,6 +47,7 @@ export interface ScrollAreaProvider {
     scrollTop: number,
     clientHeight: number,
     scrollHeight: number,
+    sampleContentY: number,
   ) => string | null;
   readonly getBottomInset?: () => number;
   readonly getVirtualMetrics?: () => ScrollVirtualMetrics | null;

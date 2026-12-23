@@ -103,17 +103,6 @@
   inset: 0;
   border-radius: 9999px;
   pointer-events: none;
-  touch-action: none;
-}
-
-.xtwork-sb-track[data-interactive="true"] > .xtwork-sb-hit {
-  pointer-events: auto;
-}
-
-.xtwork-sb-track[data-passthrough="true"] > .xtwork-sb-hit,
-.xtwork-sb-track[data-passthrough="true"] .xtwork-sb-tick,
-.xtwork-sb-track[data-passthrough="true"] .xtwork-sb-landmark {
-  pointer-events: none !important;
 }
 
 .xtwork-sb-thumb {
@@ -192,8 +181,7 @@
   border-radius: 9999px;
   transform: translateY(-50%);
   background-color: color-mix(in srgb, var(--xtwork-sb-accent) 62%, var(--xtwork-sb-ink) 18%);
-  pointer-events: auto;
-  cursor: pointer;
+  pointer-events: none;
   transition:
     width 150ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
     background-color 150ms ease-out,
@@ -246,7 +234,6 @@
   background-color: color-mix(in srgb, var(--xtwork-sb-ink) 22%, transparent);
   opacity: 0;
   pointer-events: none;
-  cursor: pointer;
   transition:
     opacity 150ms ease-out var(--xtwork-lm-delay, 0ms),
     width 110ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
@@ -255,11 +242,6 @@
 
 .xtwork-sb-landmarks[data-open="true"] .xtwork-sb-landmark {
   opacity: 1;
-  pointer-events: auto;
-}
-
-.xtwork-sb-landmarks[data-passthrough="true"] .xtwork-sb-landmark {
-  pointer-events: none !important;
 }
 
 .xtwork-sb-landmark::before {

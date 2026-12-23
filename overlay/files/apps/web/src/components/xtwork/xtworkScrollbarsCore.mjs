@@ -16,6 +16,7 @@ const LANDMARK_STAGGER_MS = 180;
 const CARD_EDGE_OFFSET = 44;
 const CARD_VIEWPORT_MARGIN = 8;
 const TICK_HIT_TOLERANCE = 5;
+const LANDMARK_HIT_TOLERANCE = 6;
 const OVERFLOW_EPSILON = 1.5;
 
 const IGNORED_TAGS = new Set([
@@ -29,6 +30,50 @@ const IGNORED_TAGS = new Set([
   "SVG",
   "SCRIPT",
   "STYLE",
+]);
+
+const SKIP_SUBTREE_TAGS = new Set([
+  "SVG",
+  "SCRIPT",
+  "STYLE",
+  "NOSCRIPT",
+  "TEMPLATE",
+  "IFRAME",
+  "SELECT",
+  "CANVAS",
+  "VIDEO",
+  "AUDIO",
+]);
+
+const SKIP_SCAN_TAGS = new Set([
+  "SPAN",
+  "A",
+  "B",
+  "I",
+  "U",
+  "S",
+  "EM",
+  "STRONG",
+  "SMALL",
+  "SUB",
+  "SUP",
+  "BR",
+  "HR",
+  "IMG",
+  "PATH",
+  "CIRCLE",
+  "RECT",
+  "LINE",
+  "POLYGON",
+  "POLYLINE",
+  "G",
+  "DEFS",
+  "USE",
+  "SYMBOL",
+  "OPTION",
+  "OPTGROUP",
+  "LINK",
+  "META",
 ]);
 
 const INTERACTIVE_SELECTOR =
@@ -159,14 +204,31 @@ export function extractWordBoundarySnippet(text, matchStart, matchEnd, beforeMax
 export function measureScrollbarMode(doc = document) {
   const root = doc.body || doc.documentElement;
   if (!root) return "overlay";
-  const probe = doc.createElement("div");
-  probe.setAttribute("data-xtwork-scroll-probe", "true");
-  probe.setAttribute("aria-hidden", "true");
-  probe.style.cssText =
-    "position:fixed;top:-9999px;left:-9999px;width:100px;height:100px;overflow:scroll;visibility:hidden;pointer-events:none;border:0;padding:0;margin:0;box-sizing:content-box;scrollbar-width:auto;scrollbar-gutter:auto;";
-  root.appendChild(probe);
+  const host = doc.createElement("div");
+  host.setAttribute("data-xtwork-scroll-probe", "true");
+  host.setAttribute("aria-hidden", "true");
+  host.style.cssText =
+    "all:initial;position:fixed;top:-9999px;left:-9999px;width:100px;height:100px;visibility:hidden;pointer-events:none;contain:strict;";
+  let probe = host;
+  if (typeof host.attachShadow === "function") {
+    try {
+      const shadow = host.attachShadow({ mode: "open" });
+      probe = doc.createElement("div");
+      probe.style.cssText =
+        "all:initial;display:block;width:100px;height:100px;overflow:scroll;border:0;padding:0;margin:0;box-sizing:content-box;scrollbar-width:auto;scrollbar-gutter:auto;";
+      shadow.appendChild(probe);
+    } catch {
+      probe = host;
+      host.style.overflow = "scroll";
+      host.style.scrollbarWidth = "auto";
+    }
+  } else {
+    host.style.overflow = "scroll";
+    host.style.scrollbarWidth = "auto";
+  }
+  root.appendChild(host);
   const width = probe.offsetWidth - probe.clientWidth;
-  probe.remove();
+  host.remove();
   return width > 0 ? "classic" : "overlay";
 }
 
@@ -205,29 +267,27 @@ function isExcludedElement(el) {
   return false;
 }
 
-function isScrollableElement(el, win) {
+function hasScrollableStyle(el, win) {
   if (isExcludedElement(el)) return false;
   if (el === el.ownerDocument.documentElement || el === el.ownerDocument.body) return false;
   const style = win.getComputedStyle(el);
   if (style.display === "none" || style.visibility === "hidden") return false;
+  if (el.tagName === "TEXTAREA") {
+    return style.overflowY !== "hidden" || style.overflowX !== "hidden";
+  }
+  return isScrollableOverflowValue(style.overflowY) || isScrollableOverflowValue(style.overflowX);
+}
+
+function isScrollableElement(el, win) {
+  if (!hasScrollableStyle(el, win)) return false;
+  const style = win.getComputedStyle(el);
   const canY =
-    isScrollableOverflowValue(style.overflowY) &&
+    (isScrollableOverflowValue(style.overflowY) || el.tagName === "TEXTAREA") &&
     el.scrollHeight > el.clientHeight + OVERFLOW_EPSILON;
   const canX =
     isScrollableOverflowValue(style.overflowX) &&
     el.scrollWidth > el.clientWidth + OVERFLOW_EPSILON;
   return canY || canX;
-}
-
-function hasScrollableStyle(el, win) {
-  if (isExcludedElement(el)) return false;
-  if (el === el.ownerDocument.documentElement || el === el.ownerDocument.body) return false;
-  const style = win.getComputedStyle(el);
-  return (
-    isScrollableOverflowValue(style.overflowY) ||
-    isScrollableOverflowValue(style.overflowX) ||
-    el.tagName === "TEXTAREA"
-  );
 }
 
 function findClipRect(el, win) {
@@ -299,11 +359,11 @@ function autoCollectHeadingLandmarks(el) {
   return items;
 }
 
-function autoResolveGroupLabel(el) {
+function autoResolveGroupLabel(el, sampleClientY) {
   const markers = el.querySelectorAll("[data-xtwork-scroll-group]");
   if (markers.length === 0) return null;
   const elRect = el.getBoundingClientRect();
-  const probeY = elRect.top + 36;
+  const probeY = Number.isFinite(sampleClientY) ? sampleClientY : elRect.top + elRect.height * 0.5;
   let current = null;
   for (let i = 0; i < markers.length; i += 1) {
     const m = markers[i];
@@ -325,7 +385,10 @@ export function smoothScrollElementTo(el, axis, target, durationMs, onCancelRef)
   const win = el.ownerDocument.defaultView;
   const reduced = isReducedMotion(win);
   const prop = axis === "x" ? "scrollLeft" : "scrollTop";
-  const max = axis === "x" ? Math.max(0, el.scrollWidth - el.clientWidth) : Math.max(0, el.scrollHeight - el.clientHeight);
+  const max =
+    axis === "x"
+      ? Math.max(0, el.scrollWidth - el.clientWidth)
+      : Math.max(0, el.scrollHeight - el.clientHeight);
   const clamped = Math.max(0, Math.min(max, target));
   if (reduced || durationMs <= 0 || !win) {
     el[prop] = clamped;
@@ -400,6 +463,21 @@ export function notifyScrollProviderUpdated(el) {
   }
 }
 
+function setAttrIfChanged(el, name, value) {
+  if (value === null || value === undefined) {
+    if (el.hasAttribute(name)) el.removeAttribute(name);
+    return;
+  }
+  const str = String(value);
+  if (el.getAttribute(name) !== str) el.setAttribute(name, str);
+}
+
+function setPropIfChanged(el, name, value) {
+  if (el.style.getPropertyValue(name) !== value) {
+    el.style.setProperty(name, value);
+  }
+}
+
 export function installXtworkScrollbars(doc = document, options = {}) {
   const existing = coordinatorsByDocument.get(doc);
   if (existing) {
@@ -452,10 +530,10 @@ export function installXtworkScrollbars(doc = document, options = {}) {
   const cancelScrollMap = new WeakMap();
 
   const applyModeToAll = () => {
-    doc.documentElement.setAttribute("data-xtwork-scrollbar-mode", mode);
+    setAttrIfChanged(doc.documentElement, "data-xtwork-scrollbar-mode", mode);
     for (const ctrl of controllers.values()) {
-      ctrl.yTrack.setAttribute("data-mode", mode);
-      ctrl.xTrack.setAttribute("data-mode", mode);
+      setAttrIfChanged(ctrl.yTrack, "data-mode", mode);
+      setAttrIfChanged(ctrl.xTrack, "data-mode", mode);
     }
     requestUpdate();
   };
@@ -473,7 +551,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
 
   const setCardContent = (data, anchorRight, anchorY) => {
     if (!data || isCoarseTouchOnly(win) || isForcedColors(win)) {
-      cardEl.setAttribute("data-open", "false");
+      setAttrIfChanged(cardEl, "data-open", "false");
       return;
     }
     cardEl.replaceChildren();
@@ -502,7 +580,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
         cardEl.append(secondary);
       }
     }
-    cardEl.setAttribute("data-open", "true");
+    setAttrIfChanged(cardEl, "data-open", "true");
     const cardRect = cardEl.getBoundingClientRect();
     const cardW = cardRect.width || Math.min(330, win.innerWidth - 60);
     const cardH = cardRect.height || 64;
@@ -518,16 +596,16 @@ export function installXtworkScrollbars(doc = document, options = {}) {
   };
 
   const hideCard = () => {
-    cardEl.setAttribute("data-open", "false");
+    setAttrIfChanged(cardEl, "data-open", "false");
   };
 
   const updatePill = (label, anchorRight, centerY) => {
     if (!label) {
-      pillEl.setAttribute("data-open", "false");
+      setAttrIfChanged(pillEl, "data-open", "false");
       return;
     }
-    pillEl.textContent = label;
-    pillEl.setAttribute("data-open", "true");
+    if (pillEl.textContent !== label) pillEl.textContent = label;
+    setAttrIfChanged(pillEl, "data-open", "true");
     const pillRect = pillEl.getBoundingClientRect();
     const pillW = pillRect.width || 120;
     const pillH = pillRect.height || 36;
@@ -544,7 +622,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
   };
 
   const hidePill = () => {
-    pillEl.setAttribute("data-open", "false");
+    setAttrIfChanged(pillEl, "data-open", "false");
   };
 
   const cancelPendingScroll = (el) => {
@@ -577,8 +655,6 @@ export function installXtworkScrollbars(doc = document, options = {}) {
     track.setAttribute("data-hovered", "false");
     track.setAttribute("data-dragging", "false");
     track.setAttribute("data-sticky", "false");
-    track.setAttribute("data-interactive", "false");
-    track.setAttribute("data-passthrough", "false");
     track.style.display = "none";
 
     const hit = doc.createElement("div");
@@ -599,120 +675,6 @@ export function installXtworkScrollbars(doc = document, options = {}) {
     return { track, hit, thumb, ticksWrap };
   };
 
-  const isUnderInteractiveElement = (clientX, clientY, trackEl) => {
-    const stack = doc.elementsFromPoint(clientX, clientY);
-    for (let i = 0; i < stack.length; i += 1) {
-      const node = stack[i];
-      if (node === trackEl || trackEl.contains(node) || node.closest('[data-xtwork-scroll-host="true"]')) {
-        continue;
-      }
-      if (node.closest(INTERACTIVE_SELECTOR)) {
-        return true;
-      }
-      return false;
-    }
-    return false;
-  };
-
-  const attachTrackEvents = (ctrl, axis) => {
-    const track = axis === "y" ? ctrl.yTrack : ctrl.xTrack;
-    const hit = axis === "y" ? ctrl.yHit : ctrl.xHit;
-
-    hit.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || isCoarseTouchOnly(win) || isForcedColors(win)) return;
-      const metrics = axis === "y" ? ctrl.lastY : ctrl.lastX;
-      if (!metrics || !metrics.needed) return;
-      const rect = track.getBoundingClientRect();
-      const pointerPos = axis === "y" ? event.clientY - rect.top : event.clientX - rect.left;
-      const onThumb =
-        pointerPos >= metrics.offset - 4 &&
-        pointerPos <= metrics.offset + metrics.renderedLength + 4;
-
-      if (!onThumb && isUnderInteractiveElement(event.clientX, event.clientY, track)) {
-        return;
-      }
-
-      event.preventDefault();
-      event.stopPropagation();
-
-      if (onThumb) {
-        cancelPendingScroll(ctrl.el);
-        const startScroll = axis === "y" ? ctrl.readScrollTop() : ctrl.el.scrollLeft;
-        activeDrag = {
-          ctrl,
-          axis,
-          pointerId: event.pointerId,
-          startClient: axis === "y" ? event.clientY : event.clientX,
-          startScroll,
-          maxScroll: metrics.maxScroll,
-          maxTravel: metrics.maxTravel,
-          hit,
-        };
-        track.setAttribute("data-dragging", "true");
-        ctrl.markActivity(axis);
-        try {
-          hit.setPointerCapture(event.pointerId);
-        } catch {}
-        requestUpdate();
-        return;
-      }
-
-      const direction = pointerPos < metrics.offset ? -1 : 1;
-      const pageStep =
-        (axis === "y" ? ctrl.el.clientHeight : ctrl.el.clientWidth) * PAGE_SCROLL_RATIO;
-      const currentScroll = axis === "y" ? ctrl.readScrollTop() : ctrl.el.scrollLeft;
-      const target = currentScroll + direction * pageStep;
-      ctrl.markActivity(axis);
-      scrollTarget(ctrl.el, axis, target, PAGE_SCROLL_MS);
-    });
-
-    hit.addEventListener("pointermove", (event) => {
-      if (!activeDrag || activeDrag.ctrl !== ctrl || activeDrag.axis !== axis) return;
-      if (event.pointerId !== activeDrag.pointerId) return;
-      const deltaPointer =
-        (axis === "y" ? event.clientY : event.clientX) - activeDrag.startClient;
-      if (activeDrag.maxTravel <= 0) return;
-      const nextScroll = Math.max(
-        0,
-        Math.min(
-          activeDrag.maxScroll,
-          activeDrag.startScroll + (deltaPointer / activeDrag.maxTravel) * activeDrag.maxScroll,
-        ),
-      );
-      if (axis === "y") {
-        const provider = providersByElement.get(ctrl.el);
-        if (provider?.scrollToOffset) {
-          provider.scrollToOffset("y", nextScroll, 0);
-        } else {
-          ctrl.el.scrollTop = nextScroll;
-        }
-      } else {
-        ctrl.el.scrollLeft = nextScroll;
-      }
-      ctrl.markActivity(axis);
-      requestUpdate();
-    });
-
-    const endDrag = (event) => {
-      if (!activeDrag || activeDrag.ctrl !== ctrl || activeDrag.axis !== axis) return;
-      if (event.pointerId !== activeDrag.pointerId) return;
-      try {
-        if (hit.hasPointerCapture(event.pointerId)) {
-          hit.releasePointerCapture(event.pointerId);
-        }
-      } catch {}
-      track.setAttribute("data-dragging", "false");
-      activeDrag = null;
-      hidePill();
-      ctrl.markActivity(axis);
-      requestUpdate();
-    };
-
-    hit.addEventListener("pointerup", endDrag);
-    hit.addEventListener("pointercancel", endDrag);
-    hit.addEventListener("lostpointercapture", endDrag);
-  };
-
   const createController = (el) => {
     const inPopup = Boolean(el.closest(POPUP_SELECTOR));
     const host = inPopup ? popupHost : mainHost;
@@ -721,14 +683,13 @@ export function installXtworkScrollbars(doc = document, options = {}) {
     const landmarksWrap = doc.createElement("div");
     landmarksWrap.className = "xtwork-sb-landmarks";
     landmarksWrap.setAttribute("data-open", "false");
-    landmarksWrap.setAttribute("data-passthrough", "false");
     landmarksWrap.style.display = "none";
 
     host.appendChild(y.track);
     host.appendChild(x.track);
     host.appendChild(landmarksWrap);
 
-    el.setAttribute("data-xtwork-scroll", "managed");
+    setAttrIfChanged(el, "data-xtwork-scroll", "managed");
 
     const ctrl = {
       el,
@@ -748,6 +709,9 @@ export function installXtworkScrollbars(doc = document, options = {}) {
       lastX: null,
       lastRect: null,
       lastClip: null,
+      lastYTrackRect: null,
+      lastXTrackRect: null,
+      lastLandmarksRect: null,
       yHideTimer: 0,
       xHideTimer: 0,
       yActive: false,
@@ -801,8 +765,6 @@ export function installXtworkScrollbars(doc = document, options = {}) {
       },
     };
 
-    attachTrackEvents(ctrl, "y");
-    attachTrackEvents(ctrl, "x");
     resizeObserver.observe(el);
     return ctrl;
   };
@@ -833,45 +795,11 @@ export function installXtworkScrollbars(doc = document, options = {}) {
     controllers.delete(el);
   };
 
-const SKIP_SCAN_TAGS = new Set([
-  "SPAN",
-  "A",
-  "B",
-  "I",
-  "U",
-  "S",
-  "EM",
-  "STRONG",
-  "SMALL",
-  "SUB",
-  "SUP",
-  "BR",
-  "HR",
-  "IMG",
-  "SVG",
-  "PATH",
-  "CIRCLE",
-  "RECT",
-  "LINE",
-  "POLYGON",
-  "POLYLINE",
-  "G",
-  "DEFS",
-  "USE",
-  "SYMBOL",
-  "OPTION",
-  "OPTGROUP",
-  "SCRIPT",
-  "STYLE",
-  "LINK",
-  "META",
-]);
-
   const discoverAncestors = (node) => {
     let cur = node instanceof Element ? node : node?.parentElement;
     let depth = 0;
-    while (cur && cur !== doc.body && cur !== doc.documentElement && depth < 6) {
-      if (!controllers.has(cur) && isScrollableElement(cur, win)) {
+    while (cur && cur !== doc.body && cur !== doc.documentElement && depth < 8) {
+      if (!controllers.has(cur) && hasScrollableStyle(cur, win)) {
         track(cur);
       }
       cur = cur.parentElement;
@@ -884,28 +812,40 @@ const SKIP_SCAN_TAGS = new Set([
     if (isExcludedElement(root)) return;
     const check = (node) => {
       if (controllers.has(node) || isExcludedElement(node)) return;
-      if (providersByElement.has(node)) {
-        track(node);
+      if (providersByElement.has(node) || node.tagName === "TEXTAREA") {
+        if (hasScrollableStyle(node, win) || providersByElement.has(node)) {
+          track(node);
+        }
         return;
       }
       if (
         node.scrollHeight > node.clientHeight + OVERFLOW_EPSILON ||
-        node.scrollWidth > node.clientWidth + OVERFLOW_EPSILON
+        node.scrollWidth > node.clientWidth + OVERFLOW_EPSILON ||
+        node.getAttribute("data-slot") === "scroll-area-viewport" ||
+        node.hasAttribute("data-xtwork-scroll-lane") ||
+        node.hasAttribute("data-xtwork-scroll-headings") ||
+        node.hasAttribute("data-xtwork-scroll-groups") ||
+        hasScrollableStyle(node, win)
       ) {
-        if (isScrollableElement(node, win)) {
+        if (hasScrollableStyle(node, win)) {
           track(node);
         }
       }
     };
     check(root);
-    const walker = doc.createTreeWalker(root, win.NodeFilter.SHOW_ELEMENT);
+    const walker = doc.createTreeWalker(root, win.NodeFilter.SHOW_ELEMENT, {
+      acceptNode(node) {
+        if (SKIP_SUBTREE_TAGS.has(node.tagName)) return win.NodeFilter.FILTER_REJECT;
+        if (node.getAttribute?.("data-xtwork-scroll-host") === "true") {
+          return win.NodeFilter.FILTER_REJECT;
+        }
+        if (SKIP_SCAN_TAGS.has(node.tagName)) return win.NodeFilter.FILTER_SKIP;
+        return win.NodeFilter.FILTER_ACCEPT;
+      },
+    });
     let current = walker.nextNode();
-    let visited = 0;
-    while (current && visited < 4000) {
-      visited += 1;
-      if (!SKIP_SCAN_TAGS.has(current.tagName)) {
-        check(current);
-      }
+    while (current) {
+      check(current);
       current = walker.nextNode();
     }
   };
@@ -919,7 +859,13 @@ const SKIP_SCAN_TAGS = new Set([
     let shouldUpdate = false;
     for (let i = 0; i < mutations.length; i += 1) {
       const m = mutations[i];
-      if (m.type === "childList") {
+      if (m.type === "characterData") {
+        const parent = m.target.parentElement;
+        if (parent && !parent.closest('[data-xtwork-scroll-host="true"]')) {
+          discoverAncestors(parent);
+          shouldUpdate = true;
+        }
+      } else if (m.type === "childList") {
         if (m.target instanceof Element && !m.target.closest('[data-xtwork-scroll-host="true"]')) {
           discoverAncestors(m.target);
         }
@@ -927,6 +873,9 @@ const SKIP_SCAN_TAGS = new Set([
           const added = m.addedNodes[j];
           if (added instanceof Element && !added.closest('[data-xtwork-scroll-host="true"]')) {
             discoverInSubtree(added);
+            shouldUpdate = true;
+          } else if (added.nodeType === 3 && m.target instanceof Element) {
+            discoverAncestors(m.target);
             shouldUpdate = true;
           }
         }
@@ -939,6 +888,9 @@ const SKIP_SCAN_TAGS = new Set([
         }
       } else if (m.type === "attributes" && m.target instanceof Element) {
         if (!m.target.closest('[data-xtwork-scroll-host="true"]')) {
+          if (m.attributeName === "hidden" || m.attributeName === "class" || m.attributeName === "style") {
+            discoverInSubtree(m.target);
+          }
           discoverAncestors(m.target);
           shouldUpdate = true;
         }
@@ -958,7 +910,10 @@ const SKIP_SCAN_TAGS = new Set([
       for (let i = 0; i < ctrl.tickButtons.length; i += 1) {
         const btn = ctrl.tickButtons[i];
         const t = ticks[i];
-        if (t) btn.style.top = `${Math.max(2, Math.min(trackHeight - 2, t.ratio * trackHeight))}px`;
+        if (t) {
+          const topPx = `${Math.max(2, Math.min(trackHeight - 2, t.ratio * trackHeight))}px`;
+          if (btn.style.top !== topPx) btn.style.top = topPx;
+        }
       }
       return;
     }
@@ -967,54 +922,12 @@ const SKIP_SCAN_TAGS = new Set([
     ctrl.tickButtons = [];
     for (let i = 0; i < ticks.length; i += 1) {
       const tick = ticks[i];
-      const btn = doc.createElement("button");
-      btn.type = "button";
-      btn.tabIndex = -1;
+      const btn = doc.createElement("div");
       btn.className = "xtwork-sb-tick";
       btn.setAttribute("aria-hidden", "true");
       btn.setAttribute("data-active", tick.active ? "true" : "false");
       btn.setAttribute("data-hovered", "false");
       btn.style.top = `${Math.max(2, Math.min(trackHeight - 2, tick.ratio * trackHeight))}px`;
-      const idx = i;
-      btn.addEventListener("pointerenter", () => {
-        if (isCoarseTouchOnly(win) || passthroughMode) return;
-        hoveredTick = { ctrl, index: idx };
-        btn.setAttribute("data-hovered", "true");
-        const rect = btn.getBoundingClientRect();
-        const rightEdge = ctrl.lastClip ? Math.min(ctrl.lastRect.right, ctrl.lastClip.right) : rect.right;
-        const current = ctrl.ticks[idx];
-        if (current) {
-          setCardContent(
-            { kind: "search", before: current.before, match: current.match, after: current.after },
-            rightEdge,
-            rect.top + rect.height / 2,
-          );
-        }
-      });
-      btn.addEventListener("pointerleave", () => {
-        btn.setAttribute("data-hovered", "false");
-        if (hoveredTick?.ctrl === ctrl && hoveredTick.index === idx) {
-          hoveredTick = null;
-          hideCard();
-        }
-      });
-      btn.addEventListener("pointerdown", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-      });
-      btn.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        const current = ctrl.ticks[idx];
-        if (!current) return;
-        const p = providersByElement.get(ctrl.el);
-        ctrl.markActivity("y");
-        if (p?.onSelectSearchTick) {
-          p.onSelectSearchTick(current, idx);
-        } else if (typeof current.targetTop === "number") {
-          scrollTarget(ctrl.el, "y", current.targetTop, SEARCH_JUMP_MS);
-        }
-      });
       ctrl.yTicksWrap.appendChild(btn);
       ctrl.tickButtons.push(btn);
     }
@@ -1038,15 +951,25 @@ const SKIP_SCAN_TAGS = new Set([
 
     if (landmarks.length < 2) {
       ctrl.landmarksWrap.style.display = "none";
-      ctrl.landmarksWrap.setAttribute("data-open", "false");
+      setAttrIfChanged(ctrl.landmarksWrap, "data-open", "false");
+      ctrl.lastLandmarksRect = null;
       return;
     }
 
+    const railLeft = Math.round(rightEdge - LANDMARK_OFFSET_EDGE - 30);
+    const railTop = Math.round(trackTop);
+    const railHeight = Math.round(trackHeight);
     ctrl.landmarksWrap.style.display = "block";
-    ctrl.landmarksWrap.style.transform = `translate3d(${Math.round(rightEdge - LANDMARK_OFFSET_EDGE - 30)}px, ${Math.round(trackTop)}px, 0)`;
-    ctrl.landmarksWrap.style.height = `${Math.round(trackHeight)}px`;
-    ctrl.landmarksWrap.setAttribute("data-open", railOpen ? "true" : "false");
-    ctrl.landmarksWrap.setAttribute("data-passthrough", passthroughMode ? "true" : "false");
+    ctrl.landmarksWrap.style.transform = `translate3d(${railLeft}px, ${railTop}px, 0)`;
+    ctrl.landmarksWrap.style.height = `${railHeight}px`;
+    setAttrIfChanged(ctrl.landmarksWrap, "data-open", railOpen ? "true" : "false");
+    ctrl.lastLandmarksRect = {
+      left: railLeft,
+      top: railTop,
+      right: rightEdge - LANDMARK_OFFSET_EDGE,
+      bottom: railTop + railHeight,
+      height: railHeight,
+    };
 
     const readingLine = scrollTop + visibleHeight * LANDMARK_READING_LINE;
     const activeIndex = resolveActiveLandmarkIndex(landmarks, readingLine);
@@ -1062,54 +985,11 @@ const SKIP_SCAN_TAGS = new Set([
       const denom = Math.max(1, landmarks.length - 1);
       for (let i = 0; i < landmarks.length; i += 1) {
         const item = landmarks[i];
-        const btn = doc.createElement("button");
-        btn.type = "button";
-        btn.tabIndex = -1;
+        const btn = doc.createElement("div");
         btn.className = "xtwork-sb-landmark";
         btn.setAttribute("aria-hidden", "true");
         btn.style.setProperty("--xtwork-lm-delay", `${Math.round((i / denom) * LANDMARK_STAGGER_MS)}ms`);
         btn.style.top = `${Math.max(4, Math.min(trackHeight - 4, item.ratio * trackHeight))}px`;
-        const idx = i;
-        btn.addEventListener("pointerenter", () => {
-          if (isCoarseTouchOnly(win) || passthroughMode) return;
-          hoveredLandmark = { ctrl, index: idx };
-          btn.setAttribute("data-hovered", "true");
-          const rect = btn.getBoundingClientRect();
-          const current = ctrl.landmarks[idx];
-          if (current) {
-            setCardContent(
-              { kind: "landmark", primary: current.primary, secondary: current.secondary },
-              rightEdge,
-              rect.top + rect.height / 2,
-            );
-          }
-          requestUpdate();
-        });
-        btn.addEventListener("pointerleave", () => {
-          btn.setAttribute("data-hovered", "false");
-          if (hoveredLandmark?.ctrl === ctrl && hoveredLandmark.index === idx) {
-            hoveredLandmark = null;
-            hideCard();
-          }
-          requestUpdate();
-        });
-        btn.addEventListener("pointerdown", (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-        });
-        btn.addEventListener("click", (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          const current = ctrl.landmarks[idx];
-          if (!current) return;
-          const p = providersByElement.get(ctrl.el);
-          ctrl.markActivity("y");
-          if (p?.onSelectLandmark) {
-            p.onSelectLandmark(current, idx);
-          } else if (typeof current.targetTop === "number") {
-            scrollTarget(ctrl.el, "y", current.targetTop, LANDMARK_JUMP_MS);
-          }
-        });
         ctrl.landmarksWrap.appendChild(btn);
         ctrl.landmarkButtons.push(btn);
       }
@@ -1120,13 +1000,16 @@ const SKIP_SCAN_TAGS = new Set([
       const item = landmarks[i];
       if (!item) continue;
       const notchY = Math.max(4, Math.min(trackHeight - 4, item.ratio * trackHeight));
-      btn.style.top = `${notchY}px`;
-      btn.setAttribute("data-active", i === activeIndex ? "true" : "false");
+      const topPx = `${notchY}px`;
+      if (btn.style.top !== topPx) btn.style.top = topPx;
+      setAttrIfChanged(btn, "data-active", i === activeIndex ? "true" : "false");
+      const isHoveredNotch = hoveredLandmark?.ctrl === ctrl && hoveredLandmark.index === i;
+      setAttrIfChanged(btn, "data-hovered", isHoveredNotch ? "true" : "false");
       if (railOpen && (ctrl.yHovered || ctrl.railHovered) && pointerY > -9000) {
-        const w = computeLandmarkWidth(pointerY - (trackTop + notchY));
-        btn.style.setProperty("--xtwork-lm-w", `${w.toFixed(2)}px`);
+        const w = `${computeLandmarkWidth(pointerY - (trackTop + notchY)).toFixed(2)}px`;
+        setPropIfChanged(btn, "--xtwork-lm-w", w);
       } else {
-        btn.style.setProperty("--xtwork-lm-w", "8px");
+        setPropIfChanged(btn, "--xtwork-lm-w", "8px");
       }
     }
   };
@@ -1152,6 +1035,9 @@ const SKIP_SCAN_TAGS = new Set([
         ctrl.yTrack.style.display = "none";
         ctrl.xTrack.style.display = "none";
         ctrl.landmarksWrap.style.display = "none";
+        ctrl.lastYTrackRect = null;
+        ctrl.lastXTrackRect = null;
+        ctrl.lastLandmarksRect = null;
         continue;
       }
       const rect = el.getBoundingClientRect();
@@ -1206,8 +1092,11 @@ const SKIP_SCAN_TAGS = new Set([
         ctrl.yTrack.style.display = "none";
         ctrl.xTrack.style.display = "none";
         ctrl.landmarksWrap.style.display = "none";
-        ctrl.el.removeAttribute("data-xtwork-overflow-y");
-        ctrl.el.removeAttribute("data-xtwork-overflow-x");
+        ctrl.lastYTrackRect = null;
+        ctrl.lastXTrackRect = null;
+        ctrl.lastLandmarksRect = null;
+        setAttrIfChanged(ctrl.el, "data-xtwork-overflow-y", null);
+        setAttrIfChanged(ctrl.el, "data-xtwork-overflow-x", null);
         continue;
       }
 
@@ -1227,27 +1116,22 @@ const SKIP_SCAN_TAGS = new Set([
       ctrl.lastRect = rect;
       ctrl.lastClip = clip;
 
-      if (hasY) ctrl.el.setAttribute("data-xtwork-overflow-y", "true");
-      else ctrl.el.removeAttribute("data-xtwork-overflow-y");
-      if (hasX) ctrl.el.setAttribute("data-xtwork-overflow-x", "true");
-      else ctrl.el.removeAttribute("data-xtwork-overflow-x");
+      setAttrIfChanged(ctrl.el, "data-xtwork-overflow-y", hasY ? "true" : null);
+      setAttrIfChanged(ctrl.el, "data-xtwork-overflow-x", hasX ? "true" : null);
 
       if (ctrl.el.getAttribute("data-slot") === "scroll-area-viewport") {
-        const yStart = Math.max(0, scrollTop);
-        const yEnd = Math.max(0, scrollHeight - clientHeight - scrollTop);
-        const xStart = Math.max(0, scrollLeft);
-        const xEnd = Math.max(0, scrollWidth - clientWidth - scrollLeft);
-        ctrl.el.style.setProperty("--scroll-area-overflow-y-start", `${Math.round(yStart)}px`);
-        ctrl.el.style.setProperty("--scroll-area-overflow-y-end", `${Math.round(yEnd)}px`);
-        ctrl.el.style.setProperty("--scroll-area-overflow-x-start", `${Math.round(xStart)}px`);
-        ctrl.el.style.setProperty("--scroll-area-overflow-x-end", `${Math.round(xEnd)}px`);
-        if (hasX) ctrl.el.setAttribute("data-has-overflow-x", "");
-        else ctrl.el.removeAttribute("data-has-overflow-x");
-        if (hasY) ctrl.el.setAttribute("data-has-overflow-y", "");
-        else ctrl.el.removeAttribute("data-has-overflow-y");
+        const yStart = `${Math.round(Math.max(0, scrollTop))}px`;
+        const yEnd = `${Math.round(Math.max(0, scrollHeight - clientHeight - scrollTop))}px`;
+        const xStart = `${Math.round(Math.max(0, scrollLeft))}px`;
+        const xEnd = `${Math.round(Math.max(0, scrollWidth - clientWidth - scrollLeft))}px`;
+        setPropIfChanged(ctrl.el, "--scroll-area-overflow-y-start", yStart);
+        setPropIfChanged(ctrl.el, "--scroll-area-overflow-y-end", yEnd);
+        setPropIfChanged(ctrl.el, "--scroll-area-overflow-x-start", xStart);
+        setPropIfChanged(ctrl.el, "--scroll-area-overflow-x-end", xEnd);
+        setAttrIfChanged(ctrl.el, "data-has-overflow-x", hasX ? "" : null);
+        setAttrIfChanged(ctrl.el, "data-has-overflow-y", hasY ? "" : null);
         if (ctrl.el.hasAttribute("data-auto-tab")) {
-          if (hasX || hasY) ctrl.el.setAttribute("tabindex", "0");
-          else ctrl.el.removeAttribute("tabindex");
+          setAttrIfChanged(ctrl.el, "tabindex", hasX || hasY ? "0" : null);
         }
       }
 
@@ -1278,6 +1162,14 @@ const SKIP_SCAN_TAGS = new Set([
           const ratio = m.maxScroll > 0 ? Math.max(0, Math.min(1, Math.abs(scrollTop) / m.maxScroll)) : 0;
           const offset = scrollTop < 0 ? maxTravel - ratio * maxTravel : ratio * maxTravel;
           ctrl.lastY = { ...m, renderedLength: nextLen, offset, maxTravel };
+          ctrl.lastYTrackRect = {
+            left: trackLeft,
+            top: trackTop,
+            right: trackLeft + TRACK_THICKNESS,
+            bottom: trackTop + trackHeight,
+            width: TRACK_THICKNESS,
+            height: trackHeight,
+          };
 
           const draggingY = activeDrag?.ctrl === ctrl && activeDrag.axis === "y";
           const visible = mode === "classic" || ctrl.yActive || ctrl.yHovered || draggingY || ctrl.ticks.length > 0;
@@ -1285,12 +1177,10 @@ const SKIP_SCAN_TAGS = new Set([
           ctrl.yTrack.style.transform = `translate3d(${Math.round(trackLeft)}px, ${Math.round(trackTop)}px, 0)`;
           ctrl.yTrack.style.width = `${TRACK_THICKNESS}px`;
           ctrl.yTrack.style.height = `${Math.round(trackHeight)}px`;
-          ctrl.yTrack.setAttribute("data-visible", visible ? "true" : "false");
-          ctrl.yTrack.setAttribute("data-active", ctrl.yActive ? "true" : "false");
-          ctrl.yTrack.setAttribute("data-hovered", ctrl.yHovered ? "true" : "false");
-          ctrl.yTrack.setAttribute("data-dragging", draggingY ? "true" : "false");
-          ctrl.yTrack.setAttribute("data-interactive", visible ? "true" : "false");
-          ctrl.yTrack.setAttribute("data-passthrough", passthroughMode ? "true" : "false");
+          setAttrIfChanged(ctrl.yTrack, "data-visible", visible ? "true" : "false");
+          setAttrIfChanged(ctrl.yTrack, "data-active", ctrl.yActive ? "true" : "false");
+          setAttrIfChanged(ctrl.yTrack, "data-hovered", ctrl.yHovered ? "true" : "false");
+          setAttrIfChanged(ctrl.yTrack, "data-dragging", draggingY ? "true" : "false");
 
           ctrl.yThumb.style.height = `${nextLen.toFixed(2)}px`;
           ctrl.yThumb.style.transform = `translate3d(0, ${offset.toFixed(2)}px, 0)`;
@@ -1299,21 +1189,28 @@ const SKIP_SCAN_TAGS = new Set([
           syncLandmarks(ctrl, trackTop, trackHeight, visRight, scrollTop, Math.max(1, visHeight));
 
           if (draggingY) {
+            const thumbCenterY = trackTop + offset + nextLen / 2;
+            const sampleContentY = Math.max(
+              0,
+              Math.min(scrollHeight, scrollTop + (thumbCenterY - rect.top)),
+            );
             const provider = providersByElement.get(ctrl.el);
             const label = provider?.getGroupLabel
-              ? provider.getGroupLabel(scrollTop, clientHeight, scrollHeight)
-              : ctrl.el.getAttribute("data-xtwork-scroll-groups") === "auto"
-                ? autoResolveGroupLabel(ctrl.el)
-                : null;
-            updatePill(label, visRight, trackTop + offset + nextLen / 2);
+              ? provider.getGroupLabel(scrollTop, clientHeight, scrollHeight, sampleContentY)
+              : autoResolveGroupLabel(ctrl.el, thumbCenterY);
+            updatePill(label, visRight, thumbCenterY);
           }
         } else {
           ctrl.yTrack.style.display = "none";
           ctrl.landmarksWrap.style.display = "none";
+          ctrl.lastYTrackRect = null;
+          ctrl.lastLandmarksRect = null;
         }
       } else {
         ctrl.yTrack.style.display = "none";
         ctrl.landmarksWrap.style.display = "none";
+        ctrl.lastYTrackRect = null;
+        ctrl.lastLandmarksRect = null;
       }
 
       if (hasX && visWidth > 12 && visBottom > visTop + 4) {
@@ -1342,6 +1239,14 @@ const SKIP_SCAN_TAGS = new Set([
           const ratio = m.maxScroll > 0 ? Math.max(0, Math.min(1, Math.abs(scrollLeft) / m.maxScroll)) : 0;
           const offset = scrollLeft < 0 ? maxTravel - ratio * maxTravel : ratio * maxTravel;
           ctrl.lastX = { ...m, renderedLength: nextLen, offset, maxTravel, sticky: stickyGeom.sticky };
+          ctrl.lastXTrackRect = {
+            left: trackLeft,
+            top: stickyGeom.top,
+            right: trackLeft + trackWidth,
+            bottom: stickyGeom.top + TRACK_THICKNESS,
+            width: trackWidth,
+            height: TRACK_THICKNESS,
+          };
 
           const draggingX = activeDrag?.ctrl === ctrl && activeDrag.axis === "x";
           const visible =
@@ -1350,23 +1255,25 @@ const SKIP_SCAN_TAGS = new Set([
           ctrl.xTrack.style.transform = `translate3d(${Math.round(trackLeft)}px, ${Math.round(stickyGeom.top)}px, 0)`;
           ctrl.xTrack.style.width = `${Math.round(trackWidth)}px`;
           ctrl.xTrack.style.height = `${TRACK_THICKNESS}px`;
-          ctrl.xTrack.setAttribute("data-sticky", stickyGeom.sticky ? "true" : "false");
-          ctrl.xTrack.setAttribute("data-visible", visible ? "true" : "false");
-          ctrl.xTrack.setAttribute("data-active", ctrl.xActive ? "true" : "false");
-          ctrl.xTrack.setAttribute("data-hovered", ctrl.xHovered ? "true" : "false");
-          ctrl.xTrack.setAttribute("data-dragging", draggingX ? "true" : "false");
-          ctrl.xTrack.setAttribute("data-interactive", visible ? "true" : "false");
-          ctrl.xTrack.setAttribute("data-passthrough", passthroughMode ? "true" : "false");
+          setAttrIfChanged(ctrl.xTrack, "data-sticky", stickyGeom.sticky ? "true" : "false");
+          setAttrIfChanged(ctrl.xTrack, "data-visible", visible ? "true" : "false");
+          setAttrIfChanged(ctrl.xTrack, "data-active", ctrl.xActive ? "true" : "false");
+          setAttrIfChanged(ctrl.xTrack, "data-hovered", ctrl.xHovered ? "true" : "false");
+          setAttrIfChanged(ctrl.xTrack, "data-dragging", draggingX ? "true" : "false");
 
           ctrl.xThumb.style.width = `${nextLen.toFixed(2)}px`;
           ctrl.xThumb.style.transform = `translate3d(${offset.toFixed(2)}px, 0, 0)`;
         } else {
           ctrl.xTrack.style.display = "none";
+          ctrl.lastXTrackRect = null;
         }
       } else {
         ctrl.xTrack.style.display = "none";
+        ctrl.lastXTrackRect = null;
       }
     }
+
+    mutationObserver.takeRecords();
 
     if (keepAnimating || dirty) {
       rafId = win.requestAnimationFrame(frame);
@@ -1388,7 +1295,7 @@ const SKIP_SCAN_TAGS = new Set([
     let node = target instanceof Element ? target : target?.parentElement;
     let depth = 0;
     while (node && node !== doc.body && node !== doc.documentElement && depth < 16) {
-      if (controllers.has(node) || isScrollableElement(node, win)) {
+      if (controllers.has(node) || hasScrollableStyle(node, win)) {
         found.push(node);
         if (found.length >= limit) break;
       }
@@ -1396,6 +1303,168 @@ const SKIP_SCAN_TAGS = new Set([
       depth += 1;
     }
     return found;
+  };
+
+  const findHitControllerAndAction = (clientX, clientY, target) => {
+    const targetEl = target instanceof Element ? target : null;
+    const ordered = Array.from(controllers.values()).reverse();
+    ordered.sort((a, b) => Number(b.inPopup) - Number(a.inPopup));
+
+    for (let i = 0; i < ordered.length; i += 1) {
+      const ctrl = ordered[i];
+      const yRect = ctrl.lastYTrackRect;
+      const xRect = ctrl.lastXTrackRect;
+      const lmRect = ctrl.lastLandmarksRect;
+
+      if (targetEl && !ctrl.el.contains(targetEl) && ctrl.el !== targetEl) {
+        continue;
+      }
+
+      const interactive = targetEl?.closest(INTERACTIVE_SELECTOR) ?? null;
+      const blockedByControl = Boolean(
+        interactive && interactive !== ctrl.el && !interactive.contains(ctrl.el),
+      );
+      if (blockedByControl) {
+        continue;
+      }
+
+      if (yRect && ctrl.ticks.length > 0 && clientX >= yRect.right - 18 && clientX <= yRect.right + 4) {
+        let bestIdx = -1;
+        let bestDist = TICK_HIT_TOLERANCE + 1;
+        for (let t = 0; t < ctrl.ticks.length; t += 1) {
+          const tickY = yRect.top + Math.max(2, Math.min(yRect.height - 2, ctrl.ticks[t].ratio * yRect.height));
+          const dist = Math.abs(clientY - tickY);
+          if (dist <= TICK_HIT_TOLERANCE && dist < bestDist) {
+            bestDist = dist;
+            bestIdx = t;
+          }
+        }
+        if (bestIdx >= 0) {
+          return { kind: "tick", ctrl, index: bestIdx };
+        }
+      }
+
+      if (
+        lmRect &&
+        ctrl.landmarksWrap.getAttribute("data-open") === "true" &&
+        clientX >= lmRect.left &&
+        clientX <= lmRect.right + 4 &&
+        clientY >= lmRect.top - LANDMARK_HIT_TOLERANCE &&
+        clientY <= lmRect.bottom + LANDMARK_HIT_TOLERANCE
+      ) {
+        let bestIdx = -1;
+        let bestDist = LANDMARK_HIT_TOLERANCE + 1;
+        for (let l = 0; l < ctrl.landmarks.length; l += 1) {
+          const lmY = lmRect.top + Math.max(4, Math.min(lmRect.height - 4, ctrl.landmarks[l].ratio * lmRect.height));
+          const dist = Math.abs(clientY - lmY);
+          if (dist <= LANDMARK_HIT_TOLERANCE && dist < bestDist) {
+            bestDist = dist;
+            bestIdx = l;
+          }
+        }
+        if (bestIdx >= 0) {
+          return { kind: "landmark", ctrl, index: bestIdx };
+        }
+      }
+
+      if (
+        yRect &&
+        ctrl.lastY?.needed &&
+        clientX >= yRect.left - 2 &&
+        clientX <= yRect.right + EDGE_INSET &&
+        clientY >= yRect.top &&
+        clientY <= yRect.bottom
+      ) {
+        const pointerPos = clientY - yRect.top;
+        const onThumb =
+          pointerPos >= ctrl.lastY.offset - 4 &&
+          pointerPos <= ctrl.lastY.offset + ctrl.lastY.renderedLength + 4;
+        return { kind: onThumb ? "thumb" : "track", axis: "y", ctrl, pointerPos };
+      }
+
+      if (
+        xRect &&
+        ctrl.lastX?.needed &&
+        clientX >= xRect.left &&
+        clientX <= xRect.right &&
+        clientY >= xRect.top - 2 &&
+        clientY <= xRect.bottom + EDGE_INSET
+      ) {
+        const pointerPos = clientX - xRect.left;
+        const onThumb =
+          pointerPos >= ctrl.lastX.offset - 4 &&
+          pointerPos <= ctrl.lastX.offset + ctrl.lastX.renderedLength + 4;
+        return { kind: onThumb ? "thumb" : "track", axis: "x", ctrl, pointerPos };
+      }
+    }
+    return null;
+  };
+
+  const onCapturePointerDown = (event) => {
+    if (event.button !== 0 || isCoarseTouchOnly(win) || isForcedColors(win)) return;
+    const hit = findHitControllerAndAction(event.clientX, event.clientY, event.target);
+    if (!hit) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const { ctrl } = hit;
+    if (hit.kind === "tick") {
+      const current = ctrl.ticks[hit.index];
+      if (!current) return;
+      const p = providersByElement.get(ctrl.el);
+      ctrl.markActivity("y");
+      if (p?.onSelectSearchTick) {
+        p.onSelectSearchTick(current, hit.index);
+      } else if (typeof current.targetTop === "number") {
+        scrollTarget(ctrl.el, "y", current.targetTop, SEARCH_JUMP_MS);
+      }
+      return;
+    }
+
+    if (hit.kind === "landmark") {
+      const current = ctrl.landmarks[hit.index];
+      if (!current) return;
+      const p = providersByElement.get(ctrl.el);
+      ctrl.markActivity("y");
+      if (p?.onSelectLandmark) {
+        p.onSelectLandmark(current, hit.index);
+      } else if (typeof current.targetTop === "number") {
+        scrollTarget(ctrl.el, "y", current.targetTop, LANDMARK_JUMP_MS);
+      }
+      return;
+    }
+
+    const axis = hit.axis;
+    const metrics = axis === "y" ? ctrl.lastY : ctrl.lastX;
+    if (!metrics || !metrics.needed) return;
+
+    if (hit.kind === "thumb") {
+      cancelPendingScroll(ctrl.el);
+      const startScroll = axis === "y" ? ctrl.readScrollTop() : ctrl.el.scrollLeft;
+      activeDrag = {
+        ctrl,
+        axis,
+        pointerId: event.pointerId,
+        startClient: axis === "y" ? event.clientY : event.clientX,
+        startScroll,
+        maxScroll: metrics.maxScroll,
+        maxTravel: metrics.maxTravel,
+      };
+      const trackEl = axis === "y" ? ctrl.yTrack : ctrl.xTrack;
+      setAttrIfChanged(trackEl, "data-dragging", "true");
+      ctrl.markActivity(axis);
+      requestUpdate();
+      return;
+    }
+
+    const direction = hit.pointerPos < metrics.offset ? -1 : 1;
+    const pageStep =
+      (axis === "y" ? ctrl.el.clientHeight : ctrl.el.clientWidth) * PAGE_SCROLL_RATIO;
+    const currentScroll = axis === "y" ? ctrl.readScrollTop() : ctrl.el.scrollLeft;
+    const target = currentScroll + direction * pageStep;
+    ctrl.markActivity(axis);
+    scrollTarget(ctrl.el, axis, target, PAGE_SCROLL_MS);
   };
 
   const onCaptureScroll = (event) => {
@@ -1406,7 +1475,7 @@ const SKIP_SCAN_TAGS = new Set([
       requestUpdate();
       return;
     }
-    const ctrl = controllers.get(target) || (isScrollableElement(target, win) ? track(target) : null);
+    const ctrl = controllers.get(target) || (hasScrollableStyle(target, win) ? track(target) : null);
     if (ctrl) {
       ctrl.markActivity("both");
     }
@@ -1420,10 +1489,45 @@ const SKIP_SCAN_TAGS = new Set([
     requestUpdate();
   };
 
+  const onInputOrChange = (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    discoverAncestors(target);
+    requestUpdate();
+  };
+
   const updatePointerHover = (event) => {
     pointerX = event.clientX;
     pointerY = event.clientY;
     pointerButtons = event.buttons;
+
+    if (activeDrag && event.pointerId === activeDrag.pointerId) {
+      const { ctrl, axis } = activeDrag;
+      const deltaPointer =
+        (axis === "y" ? event.clientY : event.clientX) - activeDrag.startClient;
+      if (activeDrag.maxTravel > 0) {
+        const nextScroll = Math.max(
+          0,
+          Math.min(
+            activeDrag.maxScroll,
+            activeDrag.startScroll + (deltaPointer / activeDrag.maxTravel) * activeDrag.maxScroll,
+          ),
+        );
+        if (axis === "y") {
+          const provider = providersByElement.get(ctrl.el);
+          if (provider?.scrollToOffset) {
+            provider.scrollToOffset("y", nextScroll, 0);
+          } else {
+            ctrl.el.scrollTop = nextScroll;
+          }
+        } else {
+          ctrl.el.scrollLeft = nextScroll;
+        }
+      }
+      ctrl.markActivity(axis);
+      requestUpdate();
+      return;
+    }
 
     if (isCoarseTouchOnly(win) || isForcedColors(win)) return;
 
@@ -1432,10 +1536,9 @@ const SKIP_SCAN_TAGS = new Set([
       passthroughMode = nextPassthrough;
       requestUpdate();
     }
-    if (activeDrag) return;
 
     const target = event.target instanceof Element ? event.target : null;
-    if (target && !target.closest('[data-xtwork-scroll-host="true"]')) {
+    if (target) {
       const ancestors = findScrollableAncestors(target, 3);
       for (let i = 0; i < ancestors.length; i += 1) {
         if (!controllers.has(ancestors[i])) track(ancestors[i]);
@@ -1444,7 +1547,8 @@ const SKIP_SCAN_TAGS = new Set([
 
     let changed = false;
     let nextHovered = null;
-    const onOverlayTarget = target?.closest('[data-xtwork-scroll-host="true"]');
+    let nextHoveredTick = null;
+    let nextHoveredLandmark = null;
 
     for (const ctrl of controllers.values()) {
       const rect = ctrl.lastRect;
@@ -1455,17 +1559,11 @@ const SKIP_SCAN_TAGS = new Set([
       const visTop = Math.max(rect.top, clip.top);
       const visBottom = Math.min(rect.bottom, clip.bottom);
 
-      const belongsToCtrl =
-        !target ||
-        ctrl.el.contains(target) ||
-        ctrl.yTrack.contains(target) ||
-        ctrl.xTrack.contains(target) ||
-        ctrl.landmarksWrap.contains(target) ||
-        Boolean(onOverlayTarget);
+      const belongsToCtrl = !target || ctrl.el.contains(target) || ctrl.el === target;
 
       const inYZone =
         belongsToCtrl &&
-        ctrl.yTrack.style.display !== "none" &&
+        ctrl.lastYTrackRect !== null &&
         pointerX >= visRight - HOVER_PROXIMITY &&
         pointerX <= visRight + 2 &&
         pointerY >= visTop &&
@@ -1475,22 +1573,21 @@ const SKIP_SCAN_TAGS = new Set([
       const inRailZone =
         belongsToCtrl &&
         hasLandmarks &&
-        ctrl.yTrack.style.display !== "none" &&
+        ctrl.lastYTrackRect !== null &&
         pointerX >= visRight - LANDMARK_OFFSET_EDGE - 30 &&
         pointerX <= visRight + 2 &&
         pointerY >= visTop &&
         pointerY <= visBottom &&
-        (ctrl.yHovered || ctrl.railHovered || ctrl.landmarksWrap.contains(target));
+        (ctrl.yHovered || ctrl.railHovered);
 
-      const xTrackRect =
-        ctrl.xTrack.style.display !== "none" ? ctrl.xTrack.getBoundingClientRect() : null;
+      const xRect = ctrl.lastXTrackRect;
       const inXZone =
         belongsToCtrl &&
-        xTrackRect !== null &&
+        xRect !== null &&
         pointerX >= visLeft &&
         pointerX <= visRight &&
-        pointerY >= xTrackRect.top - (HOVER_PROXIMITY - TRACK_THICKNESS) &&
-        pointerY <= xTrackRect.bottom + 4;
+        pointerY >= xRect.top - (HOVER_PROXIMITY - TRACK_THICKNESS) &&
+        pointerY <= xRect.bottom + 4;
 
       if (ctrl.yHovered !== inYZone) {
         ctrl.yHovered = inYZone;
@@ -1504,49 +1601,115 @@ const SKIP_SCAN_TAGS = new Set([
         ctrl.xHovered = inXZone;
         changed = true;
       }
+
       if (inYZone || inRailZone || inXZone) {
         nextHovered = ctrl;
       }
-    }
 
-    if (nextHovered !== hoveredController) {
-      hoveredController = nextHovered;
-      if (!hoveredController && !hoveredTick && !hoveredLandmark) {
-        hideCard();
-      }
-    }
-
-    if (nextHovered && nextHovered.yHovered && nextHovered.ticks.length > 0 && !hoveredTick) {
-      const yRect = nextHovered.yTrack.getBoundingClientRect();
-      let bestIdx = -1;
-      let bestDist = TICK_HIT_TOLERANCE + 1;
-      for (let i = 0; i < nextHovered.tickButtons.length; i += 1) {
-        const b = nextHovered.tickButtons[i].getBoundingClientRect();
-        const dist = Math.abs(pointerY - (b.top + b.height / 2));
-        if (dist <= TICK_HIT_TOLERANCE && dist < bestDist) {
-          bestDist = dist;
-          bestIdx = i;
+      if (inYZone && ctrl.ticks.length > 0 && ctrl.lastYTrackRect && !passthroughMode) {
+        const yRect = ctrl.lastYTrackRect;
+        let bestIdx = -1;
+        let bestDist = TICK_HIT_TOLERANCE + 1;
+        for (let i = 0; i < ctrl.ticks.length; i += 1) {
+          const tickY = yRect.top + Math.max(2, Math.min(yRect.height - 2, ctrl.ticks[i].ratio * yRect.height));
+          const dist = Math.abs(pointerY - tickY);
+          if (dist <= TICK_HIT_TOLERANCE && dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+        for (let i = 0; i < ctrl.tickButtons.length; i += 1) {
+          setAttrIfChanged(ctrl.tickButtons[i], "data-hovered", i === bestIdx ? "true" : "false");
+        }
+        if (bestIdx >= 0) {
+          nextHoveredTick = { ctrl, index: bestIdx };
+        }
+      } else {
+        for (let i = 0; i < ctrl.tickButtons.length; i += 1) {
+          setAttrIfChanged(ctrl.tickButtons[i], "data-hovered", "false");
         }
       }
-      for (let i = 0; i < nextHovered.tickButtons.length; i += 1) {
-        nextHovered.tickButtons[i].setAttribute("data-hovered", i === bestIdx ? "true" : "false");
+
+      if (
+        !nextHoveredTick &&
+        (inYZone || inRailZone) &&
+        ctrl.lastLandmarksRect &&
+        ctrl.landmarks.length >= 2 &&
+        pointerX >= ctrl.lastLandmarksRect.left &&
+        pointerX <= ctrl.lastLandmarksRect.right + 4 &&
+        !passthroughMode
+      ) {
+        const lmRect = ctrl.lastLandmarksRect;
+        let bestIdx = -1;
+        let bestDist = LANDMARK_HIT_TOLERANCE + 1;
+        for (let i = 0; i < ctrl.landmarks.length; i += 1) {
+          const lmY = lmRect.top + Math.max(4, Math.min(lmRect.height - 4, ctrl.landmarks[i].ratio * lmRect.height));
+          const dist = Math.abs(pointerY - lmY);
+          if (dist <= LANDMARK_HIT_TOLERANCE && dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) {
+          nextHoveredLandmark = { ctrl, index: bestIdx };
+        }
       }
-      if (bestIdx >= 0) {
-        const tick = nextHovered.ticks[bestIdx];
-        const b = nextHovered.tickButtons[bestIdx].getBoundingClientRect();
+    }
+
+    hoveredController = nextHovered;
+    hoveredTick = nextHoveredTick;
+    hoveredLandmark = nextHoveredLandmark;
+
+    if (hoveredTick) {
+      const { ctrl, index } = hoveredTick;
+      const tick = ctrl.ticks[index];
+      const yRect = ctrl.lastYTrackRect;
+      if (tick && yRect) {
+        const tickY = yRect.top + Math.max(2, Math.min(yRect.height - 2, tick.ratio * yRect.height));
         setCardContent(
           { kind: "search", before: tick.before, match: tick.match, after: tick.after },
           yRect.right + EDGE_INSET,
-          b.top + b.height / 2,
+          tickY,
         );
-      } else if (!hoveredLandmark) {
-        hideCard();
       }
+    } else if (hoveredLandmark) {
+      const { ctrl, index } = hoveredLandmark;
+      const item = ctrl.landmarks[index];
+      const lmRect = ctrl.lastLandmarksRect;
+      const yRect = ctrl.lastYTrackRect;
+      if (item && lmRect && yRect) {
+        const lmY = lmRect.top + Math.max(4, Math.min(lmRect.height - 4, item.ratio * lmRect.height));
+        setCardContent(
+          { kind: "landmark", primary: item.primary, secondary: item.secondary },
+          yRect.right + EDGE_INSET,
+          lmY,
+        );
+      }
+    } else {
+      hideCard();
     }
 
     if (changed || (nextHovered && (nextHovered.yHovered || nextHovered.railHovered))) {
       requestUpdate();
     }
+  };
+
+  const endActiveDrag = (event) => {
+    if (passthroughMode) {
+      passthroughMode = false;
+      requestUpdate();
+    }
+    if (!activeDrag) return;
+    if (event && typeof event.pointerId === "number" && event.pointerId !== activeDrag.pointerId) {
+      return;
+    }
+    const { ctrl, axis } = activeDrag;
+    const trackEl = axis === "y" ? ctrl.yTrack : ctrl.xTrack;
+    setAttrIfChanged(trackEl, "data-dragging", "false");
+    activeDrag = null;
+    hidePill();
+    ctrl.markActivity(axis);
+    requestUpdate();
   };
 
   const onPointerLeaveWindow = () => {
@@ -1565,13 +1728,6 @@ const SKIP_SCAN_TAGS = new Set([
     requestUpdate();
   };
 
-  const onPointerUpGlobal = () => {
-    if (passthroughMode) {
-      passthroughMode = false;
-      requestUpdate();
-    }
-  };
-
   const onWheelPassive = (event) => {
     const ancestors = findScrollableAncestors(event.target, 3);
     for (let i = 0; i < ancestors.length; i += 1) {
@@ -1583,7 +1739,7 @@ const SKIP_SCAN_TAGS = new Set([
   const onFocusIn = (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
-    if (hasScrollableStyle(target, win) && isScrollableElement(target, win)) {
+    if (hasScrollableStyle(target, win)) {
       track(target);
       requestUpdate();
     }
@@ -1608,12 +1764,21 @@ const SKIP_SCAN_TAGS = new Set([
     }
   };
 
+  const onBlur = () => {
+    endActiveDrag();
+    onPointerLeaveWindow();
+  };
+
+  doc.addEventListener("pointerdown", onCapturePointerDown, { capture: true });
   doc.addEventListener("scroll", onCaptureScroll, { capture: true, passive: true });
-  doc.addEventListener("pointermove", updatePointerHover, { passive: true });
-  doc.addEventListener("pointerup", onPointerUpGlobal, { passive: true });
+  doc.addEventListener("input", onInputOrChange, { capture: true, passive: true });
+  doc.addEventListener("change", onInputOrChange, { capture: true, passive: true });
+  win.addEventListener("pointermove", updatePointerHover, { passive: true });
+  win.addEventListener("pointerup", endActiveDrag, { passive: true });
+  win.addEventListener("pointercancel", endActiveDrag, { passive: true });
   doc.addEventListener("wheel", onWheelPassive, { passive: true });
   doc.addEventListener("focusin", onFocusIn, { passive: true });
-  win.addEventListener("blur", onPointerLeaveWindow);
+  win.addEventListener("blur", onBlur);
   doc.documentElement.addEventListener("pointerleave", onPointerLeaveWindow);
   win.addEventListener("resize", onResize, { passive: true });
   win.addEventListener("focus", onFocus, { passive: true });
@@ -1623,6 +1788,7 @@ const SKIP_SCAN_TAGS = new Set([
   mutationObserver.observe(doc.body, {
     childList: true,
     subtree: true,
+    characterData: true,
     attributes: true,
     attributeFilter: ["class", "style", "hidden", "data-xtwork-bottom-inset"],
   });
@@ -1642,12 +1808,16 @@ const SKIP_SCAN_TAGS = new Set([
       if (rafId !== null) win.cancelAnimationFrame(rafId);
       mutationObserver.disconnect();
       resizeObserver.disconnect();
+      doc.removeEventListener("pointerdown", onCapturePointerDown, { capture: true });
       doc.removeEventListener("scroll", onCaptureScroll, { capture: true });
-      doc.removeEventListener("pointermove", updatePointerHover);
-      doc.removeEventListener("pointerup", onPointerUpGlobal);
+      doc.removeEventListener("input", onInputOrChange, { capture: true });
+      doc.removeEventListener("change", onInputOrChange, { capture: true });
+      win.removeEventListener("pointermove", updatePointerHover);
+      win.removeEventListener("pointerup", endActiveDrag);
+      win.removeEventListener("pointercancel", endActiveDrag);
       doc.removeEventListener("wheel", onWheelPassive);
       doc.removeEventListener("focusin", onFocusIn);
-      win.removeEventListener("blur", onPointerLeaveWindow);
+      win.removeEventListener("blur", onBlur);
       doc.documentElement.removeEventListener("pointerleave", onPointerLeaveWindow);
       win.removeEventListener("resize", onResize);
       win.removeEventListener("focus", onFocus);
